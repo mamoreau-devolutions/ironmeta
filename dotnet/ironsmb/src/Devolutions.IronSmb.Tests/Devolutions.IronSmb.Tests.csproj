@@ -14,6 +14,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Devolutions.IronSmb/Devolutions.IronSmb.csproj" />
+    <ProjectReference Include="../Devolutions.IronSmb.Cli/Devolutions.IronSmb.Cli.csproj" />
+    <ProjectReference Include="../Devolutions.IronSmb.Proxy/Devolutions.IronSmb.Proxy.csproj" />
     <ProjectReference Include="../Devolutions.IronSmb.Server/Devolutions.IronSmb.Server.csproj" />
     <ProjectReference Include="../Devolutions.IronSmb.Pdu/Devolutions.IronSmb.Pdu.csproj" />
   </ItemGroup>

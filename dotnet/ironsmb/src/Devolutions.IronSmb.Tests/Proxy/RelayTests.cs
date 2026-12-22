@@ -1,0 +1,223 @@
+using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Proxy;
+using Devolutions.IronSmb.Tests.Client;
+
+namespace Devolutions.IronSmb.Tests.Proxy;
+
+public class RelayTests
+{
+    [Fact]
+    public async Task EnforcesAPolicyOnUnsignedSessions()
+    {
+        await using var fixture = ProxyFixture.Relay(new SmbPolicy { Shares = ["data"], ReadOnly = true });
+        var session = await fixture.AuthenticateAsync(TestServer.Credential, ProxyFixture.Unsigned);
+        await DeniedAsync(() => session.ConnectTreeAsync("other"));
+        var tree = await session.ConnectTreeAsync("data");
+        await ProxyFixture.ReadsAsync(tree, @"docs\real.txt", "the real file");
+
+        // Many denials: each one goes to the server as an ECHO, so the credits stay in step.
+        for (var index = 0; index < 300; index++)
+        {
+            await DeniedAsync(() => tree.WriteAllBytesAsync("new.txt", "x"u8.ToArray()));
+        }
+
+        await DeniedAsync(() => tree.DeleteFileAsync("secret.txt"));
+        await ProxyFixture.ReadsAsync(tree, "secret.txt", "secret");
+        Assert.False(File.Exists(fixture.PathOf("new.txt")));
+        var names = new List<string>();
+        await foreach (var entry in tree.ListAsync("docs"))
+        {
+            names.Add(entry.FileName);
+        }
+
+        Assert.Contains("real.txt", names);
+        await session.LogoffAsync();
+        await fixture.FinishAsync();
+    }
+
+    [Fact]
+    public async Task RewritesUnsignedRequests()
+    {
+        var filter = new Alias();
+        await using var fixture = ProxyFixture.Relay(filter);
+        var session = await fixture.AuthenticateAsync(TestServer.Credential, ProxyFixture.Unsigned);
+        var tree = await session.ConnectTreeAsync("data");
+        await ProxyFixture.ReadsAsync(tree, @"docs\alias.txt", "the real file");
+        await session.LogoffAsync();
+        await fixture.FinishAsync();
+        Assert.True(filter.Seen > 4);
+    }
+
+    [Fact]
+    public async Task ClosesOnADeniedSignedRequest()
+    {
+        await using var fixture = ProxyFixture.Relay(new SmbPolicy { Shares = ["data"], ReadOnly = true });
+        var session = await fixture.AuthenticateAsync(TestServer.Credential);
+        var tree = await session.ConnectTreeAsync("data");
+
+        // Signed requests are read, and allowed as they are.
+        await ProxyFixture.ReadsAsync(tree, @"docs\real.txt", "the real file");
+
+        // Denying one cannot be answered with a signed error: the connection ends.
+        await Assert.ThrowsAsync<SmbConnectionClosedException>(
+            () => tree.WriteAllBytesAsync("new.txt", "x"u8.ToArray()));
+        await fixture.FinishAsync();
+        Assert.False(File.Exists(fixture.PathOf("new.txt")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefusesEncryptedSessionsUnlessAllowed(bool allowed)
+    {
+        await using var fixture = ProxyFixture.Relay(
+            new SmbPolicy { Shares = ["data"], AllowOpaqueFrames = allowed }, new() { EncryptSessions = true });
+        var session = await fixture.AuthenticateAsync(TestServer.Credential);
+        if (allowed)
+        {
+            var tree = await session.ConnectTreeAsync("data");
+            await ProxyFixture.ReadsAsync(tree, @"docs\real.txt", "the real file");
+        }
+        else
+        {
+            await Assert.ThrowsAsync<SmbConnectionClosedException>(() => session.ConnectTreeAsync("data"));
+        }
+
+        await fixture.FinishAsync();
+    }
+
+    [Fact]
+    public async Task ReadsCompressedFrames()
+    {
+        var filter = new CountIO();
+        await using var fixture = ProxyFixture.Relay(filter);
+        var session = await fixture.AuthenticateAsync(TestServer.Credential);
+        Assert.NotNull(session.Client.ConnectionInfo.Compression);
+        var tree = await session.ConnectTreeAsync("data");
+        Assert.True(tree.CompressesData);
+        var data = Enumerable.Repeat("relayed and compressed "u8.ToArray(), 50_000).SelectMany(part => part).ToArray();
+        await tree.WriteAllBytesAsync("compressed.txt", data);
+        Assert.Equal(data, await tree.ReadAllBytesAsync("compressed.txt"));
+        Assert.Equal(data, await File.ReadAllBytesAsync(fixture.PathOf("compressed.txt")));
+        await session.LogoffAsync();
+        await fixture.FinishAsync();
+        Assert.NotEqual(0, filter.Reads);
+        Assert.NotEqual(0, filter.Writes);
+    }
+
+    /// <summary>
+    /// [MS-SMB2] 3.3.5.3 lets an SMB1 NEGOTIATE open an SMB2 connection. Any other SMB1 message is one the filter
+    /// cannot read: a policy that refuses these must not let it through.
+    /// </summary>
+    [Fact]
+    public void DoesNotForwardSmb1PastTheFilter()
+    {
+        byte[] frame = [0xFF, .. "SMB"u8, 0x72, .. new byte[59]];
+        var relay = new SmbRelay(new SmbPolicy());
+        Assert.Equal(frame, relay.FromClient(frame));
+
+        // SMB_COM_TREE_CONNECT_ANDX.
+        frame[4] = 0x75;
+        Assert.Null(relay.FromClient(frame));
+    }
+
+    /// <summary>
+    /// The relay forgets a handle opened and closed in one compound, where the CLOSE does not name it, and those of a
+    /// tree the client disconnects.
+    /// </summary>
+    [Fact]
+    public void ForgetsClosedHandles()
+    {
+        static Header On(Command command, ulong messageId, bool related = false) => new(command)
+        {
+            MessageId = messageId,
+            SessionId = 1,
+            TreeId = 5,
+            Flags = related ? HeaderFlags.RelatedOperations : 0,
+        };
+        static byte[] Ask(ulong messageId, RequestBody body, bool related = false) =>
+            body.EncodeRequest(On(body.Command, messageId, related));
+        static byte[] Answer(Command command, ulong messageId, ResponseBody body) =>
+            new ResponseMessage(On(command, messageId), body).Encode();
+        static byte[] Chain(params byte[][] messages)
+        {
+            Framing.ChainCompound(messages);
+            return [.. messages.SelectMany(message => message)];
+        }
+
+        var first = new FileId(1, 1);
+        var second = new FileId(2, 2);
+        var filter = new Paths();
+        var relay = new SmbRelay(filter);
+        relay.FromClient(Chain(
+            Ask(1, PolicyTests.Open("a.txt")), Ask(2, new CloseRequest { FileId = FileId.Related }, true)));
+        relay.FromServer(Chain(
+            Answer(Command.Create, 1, new CreateResponse { FileId = first }),
+            Answer(Command.Close, 2, new CloseResponse())));
+        relay.FromClient(Ask(3, new ReadRequest { FileId = first, Length = 100 }));
+        Assert.Null(filter.Seen[^1]);
+
+        relay.FromClient(Ask(4, PolicyTests.Open("b.txt")));
+        relay.FromServer(Answer(Command.Create, 4, new CreateResponse { FileId = second }));
+        relay.FromClient(Ask(5, new ReadRequest { FileId = second, Length = 100 }));
+        Assert.Equal("b.txt", filter.Seen[^1]);
+        relay.FromClient(Ask(6, new TreeDisconnectRequest()));
+        relay.FromServer(Answer(Command.TreeDisconnect, 6, new TreeDisconnectResponse()));
+        relay.FromClient(Ask(7, new ReadRequest { FileId = second, Length = 100 }));
+        Assert.Null(filter.Seen[^1]);
+    }
+
+    internal static async Task DeniedAsync(Func<Task> request)
+    {
+        var error = await Assert.ThrowsAsync<SmbStatusException>(request);
+        Assert.Equal(NtStatus.AccessDenied, error.Status);
+    }
+
+    /// <summary>Opens <c>docs\alias.txt</c> as <c>docs\real.txt</c>, and counts what it saw.</summary>
+    private sealed class Alias : IRequestFilter
+    {
+        public int Seen { get; private set; }
+
+        public Verdict OnRequest(RequestInfo request)
+        {
+            Seen++;
+            return request is { Body: CreateRequest { Name: @"docs\alias.txt" } create, Visibility: Visibility.Clear }
+                ? new Verdict.Rewrite(create with { Name = @"docs\real.txt" })
+                : Verdict.Allow.Instance;
+        }
+    }
+
+    /// <summary>
+    /// Counts the WRITE requests and READ responses it sees, and refuses the frames that cannot be read.
+    /// </summary>
+    private sealed class CountIO : IRequestFilter
+    {
+        public int Reads { get; private set; }
+
+        public int Writes { get; private set; }
+
+        public Verdict OnRequest(RequestInfo request)
+        {
+            Writes += request.Body is WriteRequest { Data.IsEmpty: false } ? 1 : 0;
+            return Verdict.Allow.Instance;
+        }
+
+        public bool OnOpaqueFrame(OpaqueFrame frame) => false;
+
+        public void OnResponse(RequestInfo request, NtStatus status) =>
+            Reads += request.Body is ReadRequest && status == NtStatus.Success ? 1 : 0;
+    }
+
+    /// <summary>Remembers the path of each request.</summary>
+    private sealed class Paths : IRequestFilter
+    {
+        public List<string?> Seen { get; } = [];
+
+        public Verdict OnRequest(RequestInfo request)
+        {
+            Seen.Add(request.Path);
+            return Verdict.Allow.Instance;
+        }
+    }
+}

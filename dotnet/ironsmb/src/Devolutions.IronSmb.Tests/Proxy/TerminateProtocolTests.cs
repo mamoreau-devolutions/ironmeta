@@ -1,0 +1,297 @@
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Proxy;
+using Devolutions.IronSmb.Tests.Server;
+
+namespace Devolutions.IronSmb.Tests.Proxy;
+
+/// <summary>The terminating proxy with clients whose messages the test makes.</summary>
+public sealed class TerminateProtocolTests : IAsyncLifetime
+{
+    private readonly ProxyFixture _fixture = ProxyFixture.Terminate(new SmbPolicy { AllowAnyShare = true });
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync() => await _fixture.DisposeAsync();
+
+    /// <summary>
+    /// A related call after one that failed goes on, unless that was the CREATE: the CLOSE of a CREATE, READ, CLOSE
+    /// chain is made even when the READ is past the end, or the handle would stay open on the server.
+    /// </summary>
+    [Fact]
+    public async Task AFailedReadDoesNotFailTheCloseAfterIt()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(
+            On(client, tree, PolicyTests.Open(@"docs\real.txt")),
+            On(client, tree, Read(FileId.Related, 1 << 20), related: true),
+            On(client, tree, new CloseRequest { FileId = FileId.Related }, related: true));
+        Assert.Equal(
+            [NtStatus.Success, NtStatus.EndOfFile, NtStatus.Success], Statuses(await FinalsAsync(client, 3)));
+        await FinishAsync(client);
+    }
+
+    /// <summary>The related calls after a failed CREATE have no handle: they fail as it did.</summary>
+    [Fact]
+    public async Task AFailedCreateFailsTheCallsAfterIt()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(
+            On(client, tree, PolicyTests.Open("missing.txt")),
+            On(client, tree, Read(FileId.Related, 0), related: true),
+            On(client, tree, new CloseRequest { FileId = FileId.Related }, related: true));
+        Assert.All(
+            await FinalsAsync(client, 3),
+            response => Assert.Equal(NtStatus.ObjectNameNotFound, response.Header.Status));
+        await FinishAsync(client);
+    }
+
+    /// <summary>
+    /// A chain that starts with a request naming a handle: the related requests after it mean that handle.
+    /// </summary>
+    [Fact]
+    public async Task RelatedCallsUseTheHandleTheFirstOneNames()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(On(client, tree, PolicyTests.Open(@"docs\real.txt")));
+        var opened = Assert.IsType<CreateResponse>((await FinalsAsync(client, 1))[0].Body);
+        await client.SendEncryptedAsync(
+            On(client, tree, Read(opened.FileId, 0)),
+            On(client, tree, new CloseRequest { FileId = FileId.Related }, related: true));
+        Assert.Equal([NtStatus.Success, NtStatus.Success], Statuses(await FinalsAsync(client, 2)));
+        await FinishAsync(client);
+    }
+
+    /// <summary>CANCEL ends one call of a compound; the ones after it are still made and answered.</summary>
+    [Fact]
+    public async Task CancellingOneCallOfACompoundLeavesTheOthers()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var asyncId = await WatchAsync(client, await ConnectTreeAsync(client));
+        var cancel = new Header(Command.Cancel)
+        {
+            SessionId = client.SessionId,
+            Flags = HeaderFlags.AsyncCommand,
+            AsyncId = asyncId,
+        };
+        await client.SendEncryptedAsync((cancel, new CancelRequest()));
+        Assert.Equal([NtStatus.Cancelled, NtStatus.Success], Statuses(await FinalsAsync(client, 2)));
+        await FinishAsync(client);
+    }
+
+    /// <summary>The proxy ends, and leaves its session as it was, when the client goes with a call pending.</summary>
+    [Fact]
+    public async Task EndsCleanlyWithACallPending()
+    {
+        for (var round = 0; round < 10; round++)
+        {
+            await using var fixture = ProxyFixture.Terminate(new SmbPolicy { AllowAnyShare = true });
+            using var client = await ConnectAsync(fixture);
+            await WatchAsync(client, await ConnectTreeAsync(client));
+            client.Dispose();
+            await fixture.FinishAsync();
+        }
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.2.3: a client that spends credits it was not granted is ended.</summary>
+    [Fact]
+    public async Task EndsClientsThatOverspendCredits()
+    {
+        using var client = await ConnectAsync(_fixture);
+        await client.SendEncryptedAsync((client.NextHeader(ushort.MaxValue), new EchoRequest()));
+        await EndedAsync(client);
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.2.1.1: an encrypted request names the session whose key decrypted it.</summary>
+    [Fact]
+    public async Task EndsClientsThatMixSessions()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var header = client.NextHeader() with { SessionId = client.SessionId + 1 };
+        await client.SendEncryptedAsync((header, new EchoRequest()));
+        await EndedAsync(client);
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.2.3: a message id is good for one request.</summary>
+    [Fact]
+    public async Task EndsClientsThatReplayAMessage()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var header = client.NextHeader();
+        Assert.Equal(NtStatus.Success, await client.RequestAsync(header, new EchoRequest()));
+        await client.SendEncryptedAsync((header, new EchoRequest()));
+        await EndedAsync(client);
+    }
+
+    /// <summary>
+    /// [MS-SMB2] 3.3.5.15.12: a client whose NEGOTIATE was changed on its way, to make it settle for less, is ended.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EndsClientsWhoseNegotiationWasChanged(bool changed)
+    {
+        using var client = await ConnectAsync(
+            _fixture, options => options.WithDialectRange(Dialect.Smb202, Dialect.Smb302));
+        var info = client.Info!;
+        var offer = new ValidateNegotiateInfoRequest
+        {
+            Capabilities = info.ClientCapabilities,
+            Guid = info.ClientGuid,
+            SecurityMode = info.ClientSecurityMode,
+            Dialects = changed ? [.. info.OfferedDialects, Dialect.Smb311] : info.OfferedDialects,
+        };
+        await client.SendEncryptedAsync((client.NextHeader(), new IoctlRequest
+        {
+            ControlCode = ControlCode.ValidateNegotiateInfo,
+            FileId = FileId.Related,
+            Input = offer.Encode(),
+            MaxOutputResponse = 24,
+            Flags = IoctlFlags.IsFsctl,
+        }));
+        if (changed)
+        {
+            await EndedAsync(client);
+        }
+        else
+        {
+            Assert.Equal([NtStatus.Success], Statuses(await FinalsAsync(client, 1)));
+            await FinishAsync(client);
+        }
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.2.5: a request pays for the payload it moves.</summary>
+    [Fact]
+    public async Task RefusesUnderchargedRequests()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(On(client, tree, new ReadRequest { Length = 65537 }));
+        Assert.Equal([NtStatus.InvalidParameter], Statuses(await FinalsAsync(client, 1)));
+        await FinishAsync(client);
+    }
+
+    /// <summary>
+    /// The trees and handles of one session of a client are not for its others, though all share the proxy's.
+    /// </summary>
+    [Fact]
+    public async Task KeepsTheSessionsOfAClientApart()
+    {
+        using var client = await ConnectAsync(_fixture);
+        var tree = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(On(client, tree, PolicyTests.Open(@"docs\real.txt")));
+        var opened = Assert.IsType<CreateResponse>((await FinalsAsync(client, 1))[0].Body);
+
+        await client.AuthenticateAsync();
+        await client.SendEncryptedAsync(On(client, tree, Read(opened.FileId, 0)));
+        Assert.Equal([NtStatus.NetworkNameDeleted], Statuses(await FinalsAsync(client, 1)));
+        var own = await ConnectTreeAsync(client);
+        await client.SendEncryptedAsync(On(client, own, Read(opened.FileId, 0)));
+        Assert.Equal([NtStatus.FileClosed], Statuses(await FinalsAsync(client, 1)));
+        await FinishAsync(client);
+    }
+
+    /// <summary>Sessions nobody authenticated do not pile up in the proxy.</summary>
+    [Fact]
+    public async Task LimitsSessionsBeingSetUp()
+    {
+        using var client = await RawClient.ConnectAsync(
+            _fixture.Address, _fixture.Server.Options, ProxyFixture.ProxyCredential);
+        Assert.InRange(await client.StartSessionsAsync(200), 1, 199);
+        await FinishAsync(client);
+    }
+
+    private static async Task<RawClient> ConnectAsync(
+        ProxyFixture fixture, Func<SmbClientOptions, SmbClientOptions>? customize = null)
+    {
+        var options = fixture.Server.Options;
+        var client = await RawClient.ConnectAsync(
+            fixture.Address, customize?.Invoke(options) ?? options, ProxyFixture.ProxyCredential);
+        await client.AuthenticateAsync();
+        return client;
+    }
+
+    /// <summary>Connects to the share <c>data</c>; returns the tree id.</summary>
+    private static async Task<uint> ConnectTreeAsync(RawClient client)
+    {
+        var body = new TreeConnectRequest { Path = @"\\localhost\data" };
+        await client.SendEncryptedAsync((client.NextHeader(), body));
+        var response = (await FinalsAsync(client, 1))[0];
+        Assert.Equal(NtStatus.Success, response.Header.Status);
+        return response.Header.TreeId;
+    }
+
+    private static (Header Header, RequestBody Body) On(
+        RawClient client, uint tree, RequestBody body, bool related = false)
+    {
+        var header = client.NextHeader();
+        header.TreeId = tree;
+        header.Flags = related ? HeaderFlags.RelatedOperations : 0;
+        return (header, body);
+    }
+
+    private static ReadRequest Read(FileId file, ulong offset) =>
+        new() { FileId = file, Offset = offset, Length = 100 };
+
+    /// <summary>
+    /// Watches <c>docs</c> in a compound that closes it afterwards; returns the async id of the pending CHANGE_NOTIFY.
+    /// </summary>
+    private static async Task<ulong> WatchAsync(RawClient client, uint tree)
+    {
+        var notify = new ChangeNotifyRequest
+        {
+            OutputBufferLength = 4096,
+            FileId = FileId.Related,
+            CompletionFilter = CompletionFilter.FileName,
+        };
+        await client.SendEncryptedAsync(
+            On(client, tree, PolicyTests.Open("docs")),
+            On(client, tree, notify, related: true),
+            On(client, tree, new CloseRequest { FileId = FileId.Related }, related: true));
+        while (true)
+        {
+            foreach (var response in await client.ReceiveAsync())
+            {
+                if (response.Header.Status == NtStatus.Pending)
+                {
+                    return response.Header.AsyncId;
+                }
+
+                Assert.Equal(NtStatus.Success, response.Header.Status);
+            }
+        }
+    }
+
+    /// <summary>The next final responses, by message id.</summary>
+    private static async Task<List<ResponseMessage>> FinalsAsync(RawClient client, int count)
+    {
+        var responses = new List<ResponseMessage>();
+        while (responses.Count < count)
+        {
+            responses.AddRange(
+                (await client.ReceiveAsync()).Where(response => response.Header.Status != NtStatus.Pending));
+        }
+
+        return [.. responses.OrderBy(response => response.Header.MessageId)];
+    }
+
+    private static IEnumerable<NtStatus> Statuses(List<ResponseMessage> responses) =>
+        responses.Select(response => response.Header.Status);
+
+    private Task FinishAsync(RawClient client)
+    {
+        client.Dispose();
+        return _fixture.FinishAsync();
+    }
+
+    /// <summary>The proxy closes the connection, and says why to its caller.</summary>
+    private async Task EndedAsync(RawClient client)
+    {
+        await client.ExpectEndAsync();
+        await Assert.ThrowsAnyAsync<WireFormatException>(_fixture.FinishAsync);
+    }
+}

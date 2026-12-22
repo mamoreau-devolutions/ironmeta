@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using Devolutions.IronSmb.Pdu;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -29,7 +30,8 @@ public class RustClientTests
         await RunAsync(server, "put", @"\one\two\file.txt", [local, .. options]);
         Assert.Equal(content, await File.ReadAllTextAsync(server.PathOf("one/two/file.txt")));
         Assert.Equal(content, await RunAsync(server, "cat", @"\one\two\file.txt", options));
-        Assert.Contains("300000", await RunAsync(server, "stat", @"\one\two\file.txt", options), StringComparison.Ordinal);
+        var metadata = await RunAsync(server, "stat", @"\one\two\file.txt", options);
+        Assert.Contains("300000", metadata, StringComparison.Ordinal);
         await RunAsync(server, "mv", @"\one\two\file.txt", [@"one\moved.txt", .. options]);
         var listing = await RunAsync(server, "ls", @"\one", options);
         Assert.Contains("moved.txt", listing, StringComparison.Ordinal);
@@ -83,15 +85,19 @@ public class RustClientTests
         TestServer server, string command, string path, params string[] options) =>
         RunAsync(server, command, path, TestServer.Share, options);
 
-    private static async Task<string> RunAsync(
-        TestServer server, string command, string path, string share, string[] options)
+    private static Task<string> RunAsync(
+        TestServer server, string command, string path, string share, string[] options) => RunAsync(
+            server.Address, TestServer.User, TestServer.Password, command, $@"{share}{path}", options);
+
+    /// <summary>Runs a command on <c>share\path</c>; returns what it printed.</summary>
+    internal static async Task<string> RunAsync(
+        IPEndPoint address, string user, string password, string command, string path, params string[] options)
     {
         var program = Environment.GetEnvironmentVariable(Variable);
         Skip.If(string.IsNullOrEmpty(program), $"{Variable} is not set");
         string[] arguments =
         [
-            command, $@"\\{server.Address}\{share}{path}", .. options,
-            "--user", TestServer.User, "--password", TestServer.Password, "--sspi", "sspi-rs",
+            command, $@"\\{address}\{path}", .. options, "--user", user, "--password", password, "--sspi", "sspi-rs",
         ];
         using var process = new Process
         {

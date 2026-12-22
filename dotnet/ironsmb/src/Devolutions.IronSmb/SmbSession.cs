@@ -18,7 +18,7 @@ public sealed record ChannelRefresh(IReadOnlyList<SmbClient> Added, int Removed)
 /// <summary>
 /// An authenticated session. Safe to use from several threads. Disposing it logs off, and leaves the connection open.
 /// </summary>
-public sealed class SmbSession : IAsyncDisposable
+public sealed class SmbSession : IRequestSession, IAsyncDisposable
 {
     /// <summary>
     /// How often Windows clients ask a server for its interfaces again ([MS-SMB2] 3.2.2.3), for
@@ -67,6 +67,9 @@ public sealed class SmbSession : IAsyncDisposable
     public SessionInfo Info { get; }
 
     public ulong SessionId => Info.SessionId;
+
+    uint IRequestSession.MaxIOSize =>
+        Math.Min(Client.MaxTransactSize, Math.Min(Client.MaxReadSize, Client.MaxWriteSize));
 
     /// <summary>Whether every message of the session is encrypted.</summary>
     public bool IsEncrypted => Info.EncryptData;
@@ -464,9 +467,7 @@ public sealed class SmbSession : IAsyncDisposable
 
     /// <summary>
     /// Whether a request that failed with its connection goes again on another channel: another one is open (SMB 3.x
-    /// multichannel), and sending it twice is safe (a CREATE only with a <c>CreateGuid</c>, no LOCK). Counts the loss
-    /// in
-    /// <see cref="ChannelSequence"/>.
+    /// multichannel), and sending it twice is safe (a CREATE only with a <c>CreateGuid</c>, no LOCK).
     /// </summary>
     private bool CanReplay(Channel channel, RequestBody body)
     {
@@ -475,11 +476,7 @@ public sealed class SmbSession : IAsyncDisposable
             return false;
         }
 
-        if (Interlocked.Exchange(ref channel.Lost, 1) == 0)
-        {
-            Interlocked.Increment(ref _channelSequence);
-        }
-
+        CountLoss(channel);
         var replayable = body switch
         {
             CreateRequest create => CreateContext.Find(
@@ -488,6 +485,15 @@ public sealed class SmbSession : IAsyncDisposable
             _ => true,
         };
         return replayable && ChannelCount > 0;
+    }
+
+    /// <summary>Counts a lost channel once in <see cref="ChannelSequence"/>.</summary>
+    private void CountLoss(Channel channel)
+    {
+        if (Interlocked.Exchange(ref channel.Lost, 1) == 0)
+        {
+            Interlocked.Increment(ref _channelSequence);
+        }
     }
 
     /// <summary>
@@ -503,6 +509,15 @@ public sealed class SmbSession : IAsyncDisposable
         }
 
         var open = channels.Where(c => c.Client.IsConnected).ToArray();
+        if (open.Length != channels.Length)
+        {
+            // Lost with no request on them, perhaps: nothing else tells of it.
+            foreach (var lost in channels.Except(open))
+            {
+                CountLoss(lost);
+            }
+        }
+
         if (open.Length == 0)
         {
             return channels[0];
@@ -586,7 +601,7 @@ public sealed class SmbSession : IAsyncDisposable
 
         using var gate = await _gate.EnterSharedAsync(cancellationToken).ConfigureAwait(false);
         using var setup = SessionSetup.Bind(
-            info, CurrentCredential(), Client.SecurityContextFactory, SessionId, keys.Signer);
+            info, CurrentCredential(), client.SecurityContextFactory, SessionId, keys.Signer);
 
         // The session's key signs the binding requests, which are never encrypted ([MS-SMB2] 3.2.4.1.1).
         var binding = new SessionCrypto
@@ -887,9 +902,3 @@ public sealed class SmbSession : IAsyncDisposable
         }
     }
 }
-
-/// <summary>The final response to <see cref="SmbSession.RequestRawAsync"/>.</summary>
-/// <param name="Header">Its header.</param>
-/// <param name="Body">Its body.</param>
-/// <param name="IsEncrypted">Whether the server encrypted it.</param>
-public sealed record RawResponse(Header Header, ResponseBody Body, bool IsEncrypted);

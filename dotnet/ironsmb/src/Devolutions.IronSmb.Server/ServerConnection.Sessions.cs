@@ -182,7 +182,7 @@ internal sealed partial class ServerConnection
         }
 
         // [MS-SMB2] 3.3.5.5.2: an established session, or an expired one, reauthenticates and keeps its keys.
-        var acceptor = session.Acceptor ??= new Acceptor(_options);
+        var acceptor = session.Acceptor ??= NewAcceptor();
         if (!acceptor.TryBegin())
         {
             // The step of another channel is running.
@@ -197,6 +197,8 @@ internal sealed partial class ServerConnection
         return WaitFor(
             acceptor, request, step => Authenticated(session, request, step) with { SessionId = session.Id });
     }
+
+    private Acceptor NewAcceptor() => new(_options.SecurityContextFactory, _options.Accounts);
 
     private static Reply WaitFor(
         Acceptor acceptor, SessionSetupRequest request, Func<SecurityStep?, Reply> complete) =>
@@ -344,7 +346,7 @@ internal sealed partial class ServerConnection
 
         if (!_bindings.TryGetValue(session.Id, out var binding))
         {
-            binding = new Binding(new Acceptor(_options)) { Preauth = _preauth };
+            binding = new Binding(NewAcceptor()) { Preauth = _preauth };
             _bindings.Add(session.Id, binding);
         }
 

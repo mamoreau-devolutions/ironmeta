@@ -29,7 +29,8 @@ public sealed record SmbClientOptions
 
     /// <summary>
     /// Opens the connections: directly over TCP by default. A client made over a stream opens more (to reconnect or to
-    /// add channels) only when this is set.
+    /// add channels) only when this is set. The credential and the KDC of a <see cref="ConnectedStream"/>, when it has
+    /// them, replace those of every <see cref="SmbCredential"/> on that connection.
     /// </summary>
     public IStreamConnector? Connector { get; init; }
 

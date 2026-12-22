@@ -21,15 +21,25 @@ public sealed record SmbCredential
     {
     }
 
+    private SmbCredential()
+    {
+    }
+
+    /// <summary>
+    /// The Windows user of the thread that authenticates, whose credentials Windows keeps. Elsewhere, authenticating
+    /// throws <see cref="PlatformNotSupportedException"/>.
+    /// </summary>
+    public static SmbCredential CurrentUser { get; } = new();
+
     /// <summary>Negotiate (Kerberos, falling back to NTLM) by default.</summary>
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
-    /// <summary>The account, with its password and domain.</summary>
-    public NetworkCredential Credential { get; }
+    /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/>.</summary>
+    public NetworkCredential? Credential { get; }
 
     /// <summary>
     /// The KDC (<c>tcp://dc.example.com:88</c>) or the KDC proxy (<c>https://gateway.example.com/KdcProxy</c>). When
-    /// null, the KDC is discovered.
+    /// null, the KDC is discovered, as it always is for <see cref="CurrentUser"/>.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
@@ -42,10 +52,11 @@ public sealed record SmbCredential
         {
             Package = Package,
             Credential = Credential,
+            UseCurrentUser = Credential is null,
             TargetName = ServicePrincipalName ?? $"cifs/{serverName}",
             KdcUrl = KdcUrl,
         });
 
     /// <summary>Without the password.</summary>
-    public override string ToString() => $"SmbCredential({Credential.UserName}, {Package})";
+    public override string ToString() => $"SmbCredential({Credential?.UserName ?? "current user"}, {Package})";
 }

@@ -24,8 +24,15 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     private readonly List<SmbClient> _owned = [];
     private bool _disposed;
 
-    private SmbClient(Connection connection, ConnectionInfo info, SmbClientOptions options, Endpoint? endpoint)
+    private SmbClient(
+        Connection connection,
+        ConnectionInfo info,
+        SmbClientOptions options,
+        Endpoint? endpoint,
+        ConnectedStream connected)
     {
+        SecurityContextFactory = new ConnectionFactory(
+            options.SecurityContextFactory ?? SspiSecurityContextFactory.Instance, connected);
         Connection = connection;
         ConnectionInfo = info;
         Options = options;
@@ -44,8 +51,8 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
 
     public Dialect Dialect => ConnectionInfo.Dialect;
 
-    internal ISecurityContextFactory SecurityContextFactory =>
-        Options.SecurityContextFactory ?? SspiSecurityContextFactory.Instance;
+    /// <summary>Authenticates on this connection.</summary>
+    internal ISecurityContextFactory SecurityContextFactory { get; }
 
     /// <summary>The name of the server, for its service principal name and the share paths.</summary>
     public string ServerName => ConnectionInfo.ServerName;
@@ -119,7 +126,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         options ??= new SmbClientOptions();
         var endpoint = options.Connector is null ? null : EndpointOf(serverName, options);
         return WithTimeoutAsync(
-            token => NegotiateAsync(stream, serverName, options, endpoint, false, token),
+            token => NegotiateAsync(new ConnectedStream(stream), serverName, options, endpoint, false, token),
             options.ConnectTimeout,
             serverName,
             cancellationToken);
@@ -265,14 +272,52 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         WithTimeoutAsync(
             async token =>
             {
+#if NET9_0_OR_GREATER
+                if (endpoint.Connector is SmbQuicConnector connector)
+                {
+                    return await ConnectQuicAsync(connector, endpoint, serverName, options, token)
+                        .ConfigureAwait(false);
+                }
+#endif
+
                 var connected = await endpoint.Connector.ConnectAsync(endpoint.Host, endpoint.Port, token)
                     .ConfigureAwait(false);
-                return await NegotiateAsync(connected.Stream, serverName, options, endpoint, false, token)
+                return await NegotiateAsync(connected, serverName, options, endpoint, false, token)
                     .ConfigureAwait(false);
             },
             options.ConnectTimeout,
             endpoint.Host,
             cancellationToken);
+
+#if NET9_0_OR_GREATER
+    private static async Task<SmbClient> ConnectQuicAsync(
+        SmbQuicConnector connector,
+        Endpoint endpoint,
+        string serverName,
+        SmbClientOptions options,
+        CancellationToken cancellationToken)
+    {
+        // No other dialect runs over QUIC, whatever the options offer.
+        if (!options.Dialects.Contains(Dialect.Smb311))
+        {
+            throw new ArgumentException("SMB over QUIC needs SMB 3.1.1, which the options do not offer");
+        }
+
+        // The platforms of the connector: whoever made it has one.
+#pragma warning disable CA1416
+        var connected = await connector.ConnectAsync(endpoint.Host, endpoint.Port, serverName, cancellationToken)
+            .ConfigureAwait(false);
+        var offersSecurity = connector.AcceptTransportSecurity;
+#pragma warning restore CA1416
+        return await NegotiateAsync(
+            connected,
+            serverName,
+            options with { Dialects = [Dialect.Smb311] },
+            endpoint,
+            offersSecurity,
+            cancellationToken).ConfigureAwait(false);
+    }
+#endif
 
     private static async Task<SmbClient> WithTimeoutAsync(
         Func<CancellationToken, Task<SmbClient>> connect,
@@ -293,7 +338,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <param name="stream">The connection.</param>
+    /// <param name="connected">The connection.</param>
     /// <param name="serverName">The name of the server.</param>
     /// <param name="options">What to offer.</param>
     /// <param name="endpoint">Where to connect again.</param>
@@ -302,15 +347,15 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     /// </param>
     /// <param name="cancellationToken">Gives up.</param>
     private static async Task<SmbClient> NegotiateAsync(
-        Stream stream,
+        ConnectedStream connected,
         string serverName,
         SmbClientOptions options,
         Endpoint? endpoint,
         bool transportSecurity,
         CancellationToken cancellationToken)
     {
-        var peer = (stream as NetworkStream)?.Socket.RemoteEndPoint as IPEndPoint;
-        var connection = Connection.Start(stream);
+        var peer = (connected.Stream as NetworkStream)?.Socket.RemoteEndPoint as IPEndPoint;
+        var connection = Connection.Start(connected.Stream);
         try
         {
             connection.RequestTimeout = options.RequestTimeout;
@@ -323,13 +368,23 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
             var info = negotiator.ResponseReceived(response.Raw);
             connection.LargeMtu = info.SupportsLargeMtu;
             connection.Compression = info.Compression;
-            return new SmbClient(connection, info, options, endpoint) { Peer = peer };
+            return new SmbClient(connection, info, options, endpoint, connected) { Peer = peer };
         }
         catch (Exception e)
         {
             connection.Close($"the negotiation failed: {e.Message}");
             throw;
         }
+    }
+
+    /// <summary>Authenticates with the credential and the KDC of a connection, if it came with them.</summary>
+    private sealed class ConnectionFactory(ISecurityContextFactory inner, ConnectedStream connection)
+        : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+            inner.CreateClient(options.For(connection));
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => inner.CreateServer(options);
     }
 
     private sealed record Endpoint(IStreamConnector Connector, string Host, int Port);

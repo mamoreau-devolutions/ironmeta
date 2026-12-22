@@ -33,11 +33,11 @@ public abstract class SessionTests
     /// Well under the server's oplock break timeout (35 s): an open that waited for an unanswered break took at least
     /// that long, one whose break was acknowledged takes far less, even on a loaded machine.
     /// </summary>
-    private static readonly TimeSpan Acknowledged = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan Acknowledged = TimeSpan.FromSeconds(20);
 
     private static readonly TimeSpan Moment = TimeSpan.FromMilliseconds(100);
 
-    private static SmbOpenOptions ReadWrite { get; } =
+    internal static SmbOpenOptions ReadWrite { get; } =
         SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite);
 
     public static TheoryData<EncryptionMode> Protections => [EncryptionMode.Disabled, EncryptionMode.Required];
@@ -164,6 +164,8 @@ public abstract class SessionTests
         { Dialect.Smb21, EncryptionMode.Disabled },
         { Dialect.Smb30, EncryptionMode.Disabled },
         { Dialect.Smb30, EncryptionMode.Required },
+        { Dialect.Smb302, EncryptionMode.Disabled },
+        { Dialect.Smb302, EncryptionMode.Required },
         { Dialect.Smb311, EncryptionMode.Disabled },
         { Dialect.Smb311, EncryptionMode.Required },
     };
@@ -427,8 +429,7 @@ public abstract class SessionTests
             await Task.Delay(Moment);
 
             // Once for all the requests, and without waiting for the notification.
-            server.ExpireSessions();
-            await Task.Delay(Moment);
+            await server.ExpireSessionsAsync();
             var reads = Enumerable.Range(0, 16).Select(_ => tree.ReadAllBytesAsync(name));
             Assert.All(await Task.WhenAll(reads).WaitAsync(TestServer.Patience), read => Same(data, read));
             Assert.Equal(1, tree.Session.Reauthentications);
@@ -438,6 +439,52 @@ public abstract class SessionTests
             await tree.WriteAllBytesAsync($"new-{dialect}.bin", new byte[1]);
             Assert.NotEmpty((await waiting.WaitAsync(TestServer.Patience)).Changes);
         }
+    }
+
+    [SkippableTheory]
+    [InlineData(Dialect.Smb30)]
+    [InlineData(Dialect.Smb302)]
+    [InlineData(Dialect.Smb311)]
+    public async Task ReauthenticationKeepsEncryptionAndSigning(Dialect dialect)
+    {
+        await using var server = await StartAsync(new() { RequireSigning = true });
+        var tree = await server.ConnectTreeAsync(
+            o => o.WithDialectRange(dialect, dialect) with { Encryption = EncryptionMode.Required });
+        Assert.True(tree.Session.IsEncrypted);
+        await tree.WriteAllBytesAsync("secret.txt", "classified"u8.ToArray());
+        await tree.Session.ReauthenticateAsync();
+        Assert.Equal(1, tree.Session.Reauthentications);
+        await server.ExpireSessionsAsync();
+        Assert.Equal("classified"u8.ToArray(), await tree.ReadAllBytesAsync("secret.txt"));
+        Assert.Equal(2, tree.Session.Reauthentications);
+    }
+
+    /// <summary>
+    /// CLOSE goes on with an expired session ([MS-SMB2] 3.3.5.2.9): it is not reauthenticated for that.
+    /// </summary>
+    [SkippableFact]
+    public async Task ExpiredSessionsStillCloseHandles()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        var file = await tree.OpenAsync("open.txt", ReadWrite);
+        await server.ExpireSessionsAsync();
+        await file.CloseAsync();
+        Assert.Equal(0, tree.Session.Reauthentications);
+        await tree.GetMetadataAsync("open.txt");
+        Assert.Equal(1, tree.Session.Reauthentications);
+    }
+
+    [SkippableFact]
+    public async Task SessionsExpireAfterTheirLifetime()
+    {
+        // Long enough that one request does not see the session expire twice, which fails it, on a loaded machine.
+        var lifetime = TimeSpan.FromSeconds(1);
+        await using var server = await StartAsync(new() { SessionLifetime = lifetime });
+        var tree = await server.ConnectTreeAsync();
+        await Task.Delay(lifetime);
+        await tree.WriteAllBytesAsync("aging.txt", "old"u8.ToArray());
+        Assert.InRange(tree.Session.Reauthentications, 1, long.MaxValue);
     }
 
     [SkippableFact]
@@ -536,6 +583,7 @@ public abstract class SessionTests
         {
             var alone = await single.AuthenticateAsync();
             await Assert.ThrowsAsync<NotSupportedException>(() => alone.AddChannelAsync(single.Address));
+            await FailsAsync(NtStatus.InvalidDeviceRequest, () => alone.GetNetworkInterfacesAsync());
         }
 
         await using var server = await StartAsync();
@@ -600,7 +648,7 @@ public abstract class SessionTests
     private static Task<CachingBreak> NextAsync(BreakSubscription breaks) =>
         breaks.ReadAsync().AsTask().WaitAsync(TestServer.Patience);
 
-    private static async Task<List<(FileAction Action, string Name)>> CollectAsync(
+    internal static async Task<List<(FileAction Action, string Name)>> CollectAsync(
         DirectoryWatcher watcher, int count)
     {
         var all = new List<(FileAction, string)>();

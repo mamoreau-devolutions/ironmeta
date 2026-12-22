@@ -12,7 +12,7 @@ namespace Devolutions.IronSmb.Server;
 /// It is made to test clients and proxies: it handles one request at a time, whatever the connection, and answers no
 /// request about security descriptors.
 /// </remarks>
-public sealed class SmbServer : IDisposable
+public sealed partial class SmbServer : IDisposable
 {
     private readonly ServerState _state;
 
@@ -30,28 +30,10 @@ public sealed class SmbServer : IDisposable
     /// </summary>
     /// <param name="listener">The listener, which the caller still owns.</param>
     /// <param name="cancellationToken">Stops the server.</param>
-    public async Task ListenAsync(TcpListener listener, CancellationToken cancellationToken = default)
+    public Task ListenAsync(TcpListener listener, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(listener);
-        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var connections = new HashSet<Task>();
-        try
-        {
-            while (true)
-            {
-                var client = await AcceptAsync(listener, ending.Token).ConfigureAwait(false);
-                connections.RemoveWhere(static connection => connection.IsCompleted);
-                connections.Add(ServeAsync(client, ending.Token));
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        finally
-        {
-            await ending.CancelAsync().ConfigureAwait(false);
-            await Task.WhenAll(connections).ConfigureAwait(false);
-        }
+        return ListenAsync(token => AcceptAsync(listener, token), ServeAsync, cancellationToken);
     }
 
     /// <summary>
@@ -134,6 +116,46 @@ public sealed class SmbServer : IDisposable
         }
     }
 
+    private async Task ListenAsync<T>(
+        Func<CancellationToken, Task<T>> accept,
+        Func<T, CancellationToken, Task> serve,
+        CancellationToken cancellationToken)
+    {
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var connections = new HashSet<Task>();
+        try
+        {
+            while (true)
+            {
+                var client = await accept(ending.Token).ConfigureAwait(false);
+                connections.RemoveWhere(static connection => connection.IsCompleted);
+                connections.Add(ServeOneAsync(client));
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            await ending.CancelAsync().ConfigureAwait(false);
+            await Task.WhenAll(connections).ConfigureAwait(false);
+        }
+
+        async Task ServeOneAsync(T client)
+        {
+            // The next connection does not wait for this one.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            try
+            {
+                await serve(client, ending.Token).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                Options.OnConnectionFailed?.Invoke(e);
+            }
+        }
+    }
+
     /// <summary>Accepts a connection. One that ended before it was accepted is not an error of the listener.</summary>
     private static async Task<Socket> AcceptAsync(TcpListener listener, CancellationToken cancellationToken)
     {
@@ -159,20 +181,13 @@ public sealed class SmbServer : IDisposable
 
     private async Task ServeAsync(Socket client, CancellationToken cancellationToken)
     {
-        // The next connection does not wait for this one.
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-        try
+        using (client)
         {
             client.NoDelay = true;
             await ServeAsync(
                 new NetworkStream(client, ownsSocket: true),
                 client.LocalEndPoint as IPEndPoint,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            client.Dispose();
-            Options.OnConnectionFailed?.Invoke(e);
         }
     }
 }

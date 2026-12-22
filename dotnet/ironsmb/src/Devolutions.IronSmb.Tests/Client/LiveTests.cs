@@ -1,5 +1,9 @@
+using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Proxy;
+using Devolutions.IronSmb.Tests.Proxy;
 using static Devolutions.IronSmb.Tests.Client.FileTests;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -123,6 +127,84 @@ public class LiveTests
         var error = await FailsAsync(
             NtStatus.LogonFailure, () => client.AuthenticateAsync(new SmbCredential(user, "not the password")));
         Assert.True(error.IsLogonFailure);
+    }
+
+    /// <summary>
+    /// Through the proxy: relayed as it is, signed, then terminated, the client with an account of the proxy and the
+    /// proxy with that of the server, encrypting and read-only.
+    /// </summary>
+    [SkippableFact]
+    public async Task ThroughTheProxy() => await WithDirectoryAsync(
+        o => o,
+        async (_, directory) =>
+        {
+            var (server, options, share, user, password) = Settings();
+            var path = $"{directory}/proxy.txt";
+            await using (var proxy = new OneConnection(async client =>
+            {
+                var connected = await SmbTcpConnector.Instance.ConnectAsync(server, options.Port);
+                await SmbProxy.RelayAsync(client, connected.Stream, new SmbPolicy { Shares = [share] });
+            }))
+            {
+                await using var tree = await ConnectAsync(proxy.Redirect);
+                await tree.WriteAllBytesAsync(path, "relayed"u8.ToArray());
+                Assert.Equal("relayed"u8.ToArray(), await tree.ReadAllBytesAsync(path));
+                await tree.Session.LogoffAsync();
+                tree.Session.Client.Dispose();
+                await proxy.Finished;
+            }
+
+            await using (var proxy = new OneConnection(async client =>
+            {
+                await using var upstream = await SmbClient.ConnectAsync(
+                    server, options with { Encryption = EncryptionMode.Required });
+                await using var session = await upstream.AuthenticateAsync(new SmbCredential(user, password));
+                await SmbProxy.TerminateAsync(
+                    client, session, ProxyFixture.Inbound, new SmbPolicy { Shares = [share], ReadOnly = true });
+            }))
+            {
+                await using var inbound = await SmbClient.ConnectAsync(server, proxy.Redirect(options));
+                var session = await inbound.AuthenticateAsync(ProxyFixture.ProxyCredential);
+                var tree = await session.ConnectTreeAsync(share);
+                Assert.Equal("relayed"u8.ToArray(), await tree.ReadAllBytesAsync(path));
+                await FailsAsync(NtStatus.AccessDenied, () => tree.WriteAllBytesAsync(path, "denied"u8.ToArray()));
+                await session.LogoffAsync();
+                inbound.Dispose();
+                await proxy.Finished;
+            }
+        });
+
+    /// <summary>Serves the first connection to a port.</summary>
+    private sealed class OneConnection : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly Task _served;
+
+        public OneConnection(Func<Stream, Task> serve)
+        {
+            _listener.Start();
+            _served = ServeAsync(serve);
+        }
+
+        public Task Finished => _served.WaitAsync(TestServer.Patience);
+
+        public SmbClientOptions Redirect(SmbClientOptions options)
+        {
+            var address = (IPEndPoint)_listener.LocalEndpoint;
+            return options with { Host = address.Address.ToString(), Port = address.Port };
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _listener.Dispose();
+            return ValueTask.CompletedTask;
+        }
+
+        private async Task ServeAsync(Func<Stream, Task> serve)
+        {
+            using var client = await _listener.AcceptTcpClientAsync();
+            await serve(client.GetStream());
+        }
     }
 
     private static (string Server, SmbClientOptions Options, string Share, string User, string Password) Settings()

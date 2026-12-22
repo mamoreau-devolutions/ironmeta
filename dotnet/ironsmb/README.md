@@ -9,11 +9,11 @@ both.
 | `Devolutions.IronSmb.Pdu` | `ironsmb-core`, `ironsmb-pdu` | done: messages, information classes, DFS, share listing over RPC, compression |
 | `Devolutions.IronSmb.Crypto` | `ironsmb-crypto` | done: key derivation, signing, encryption |
 | `Devolutions.IronSmb.Connector` | `ironsmb-connector` | done: negotiation, session setup, message protection, options, paths |
-| `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | the client, with the DFS resolver; not QUIC |
+| `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | done: the client, with the DFS resolver and QUIC |
 | `Devolutions.IronSmb.Server` | `ironsmb-server` | done: the test server |
-| `Devolutions.IronSmb.Tests` | the tests of every crate | follows |
-
-Not started: the proxy, the command-line tool, QUIC.
+| `Devolutions.IronSmb.Proxy` | `ironsmb-proxy` | done: the relay, the terminating proxy, the policy |
+| `Devolutions.IronSmb.Cli` | `ironsmb-cli` | done: the `ironsmb` tool |
+| `Devolutions.IronSmb.Tests` | the tests of every crate | |
 
 ```csharp
 await using var client = await SmbClient.ConnectAsync("fs1.example.com", new SmbClientOptions());
@@ -31,6 +31,45 @@ await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode
 `SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
 `SmbFile.AsStream` gives a stream.
 
+`SmbCredential.CurrentUser` authenticates as the current Windows user.
+
+SMB over QUIC is a connector, on .NET 9 and later and where `SmbQuicConnector.IsSupported` (on Linux, MsQuic has to be
+installed):
+
+```csharp
+var options = new SmbClientOptions { Connector = new SmbQuicConnector(), Port = SmbQuic.DefaultPort };
+```
+
+## Proxy
+
+`SmbProxy` works on two streams that a gateway has already opened, and asks an `IRequestFilter` about each request.
+`SmbPolicy` is one made of settings: shares, pipes, path prefixes, read-only, commands, control codes.
+
+- `RelayAsync` forwards the connection as it is. The client authenticates to the server, so the filter cannot change or answer
+  signed requests (refusing one ends the connection) and cannot read encrypted ones.
+- `TerminateAsync` injects credentials: the client authenticates to the proxy with an account of the proxy
+  (`InboundOptions.Accounts`), and each request is made again on an `SmbSession` that the proxy set up with the real ones. The
+  filter sees everything in the clear.
+
+```csharp
+await using var server = await SmbClient.ConnectAsync("fs1.example.com");
+await using var session = await server.AuthenticateAsync(new SmbCredential(@"EXAMPLE\alice", realPassword));
+await SmbProxy.TerminateAsync(
+    clientStream,
+    session,
+    new InboundOptions
+    {
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        Accounts = [new NetworkCredential("session-1234", temporaryPassword)],
+    },
+    new SmbPolicy { Shares = ["data"], ReadOnly = true });
+```
+
+## Command-line tool
+
+`dotnet run --project ironsmb/src/Devolutions.IronSmb.Cli -- --help` prints the commands, which are those of the Rust tool. The
+current user is `--current-user`: an empty user name is an error. There is no `--sspi`, `--kdc-ca` or `--verbose`.
+
 ## Test server
 
 `SmbServer` shares local directories and named pipes, with signing, encryption, compression, leases, durable handles,
@@ -47,7 +86,7 @@ await server.ListenAsync(listener, cancellationToken);
 ```
 
 `SmbServer.ServeAsync` serves one connection over any `Stream`. A named pipe is an `IPipeHandler`, which `AsyncPipe.Create`
-makes from an asynchronous method.
+makes from an asynchronous method. For QUIC, `SmbServer.ListenQuicAsync` makes the listener.
 
 ## Tests
 
@@ -58,7 +97,8 @@ dotnet test ironsmb/Devolutions.IronSmb.slnx --artifacts-path ../target/dotnet/i
 Some tests need more, and are skipped without it:
 
 - Against the Rust server: build it with `cargo build -p ironsmb-server --example test_server` and set
-  `IRONSMB_TEST_RUST_SERVER` to the program (`target/debug/examples/test_server`). The tests start and stop it.
+  `IRONSMB_TEST_RUST_SERVER` to the program (`target/debug/examples/test_server`). The tests start and stop it. That over
+  QUIC needs a server built with `--features quic`.
 - The Rust client against the C# server: `cargo build -p ironsmb-cli`, and `IRONSMB_TEST_RUST_CLIENT` names the program
   (`target/debug/ironsmb`).
 - Against a live server: `IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`, as for
@@ -77,7 +117,7 @@ key derivation, which .NET does not have in this form, are written over its AES 
 - A time that .NET cannot represent (after the year 9999) reads as "no date".
 - `SecurityPackage.Ntlm` sends NTLM without SPNEGO, which Windows and Samba accept and the Rust test server refuses. In Rust,
   NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
-- There is no login as the current Windows user, no workstation name, and no certificate authority for the KDC proxy among the
+- There is no workstation name, and no certificate authority for the KDC proxy among the
   options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
 - A connection attempt times out after 30 seconds unless told otherwise.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.

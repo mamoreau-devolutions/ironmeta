@@ -109,7 +109,7 @@ internal abstract class TestServer : IAsyncDisposable
     public string PathOf(string relative) => Path.Combine(_root.FullName, relative);
 
     /// <summary>Expires every session of the server now.</summary>
-    public abstract void ExpireSessions();
+    public abstract Task ExpireSessionsAsync();
 
     public async Task<SmbClient> ConnectAsync(Func<SmbClientOptions, SmbClientOptions>? customize = null)
     {
@@ -176,7 +176,11 @@ internal sealed class LocalServer : TestServer
         return new LocalServer(root, listener, new SmbServer(customize?.Invoke(options) ?? options));
     }
 
-    public override void ExpireSessions() => Server.ExpireSessions();
+    public override Task ExpireSessionsAsync()
+    {
+        Server.ExpireSessions();
+        return Task.CompletedTask;
+    }
 
     protected override async Task StopAsync()
     {
@@ -246,14 +250,28 @@ internal sealed class RustServer : TestServer
         _process = process;
     }
 
-    public static async Task<RustServer> StartAsync(ServerSetup? setup = null)
+    /// <summary>Where it listens on QUIC, if it does.</summary>
+    public IPEndPoint? QuicAddress { get; private init; }
+
+    /// <param name="setup">What to serve.</param>
+    /// <param name="quic">
+    /// The files of a certificate and its private key, in DER, separated by a comma: to listen on QUIC too, if the
+    /// program was built with it (<c>--features quic</c>).
+    /// </param>
+    public static async Task<RustServer> StartAsync(ServerSetup? setup = null, string? quic = null)
     {
         var program = Environment.GetEnvironmentVariable(Variable);
         Skip.If(string.IsNullOrEmpty(program), $"{Variable} is not set");
         var root = Directory.CreateTempSubdirectory("ironsmb");
+        var arguments = Arguments(setup ?? new ServerSetup(), root);
+        if (quic is not null)
+        {
+            arguments.AddRange(["--quic", quic]);
+        }
+
         var process = new Process
         {
-            StartInfo = new ProcessStartInfo(program!, Arguments(setup ?? new ServerSetup(), root))
+            StartInfo = new ProcessStartInfo(program!, arguments)
             {
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
@@ -262,16 +280,24 @@ internal sealed class RustServer : TestServer
             },
         };
         process.Start();
-        var line = await process.StandardOutput.ReadLineAsync().WaitAsync(Patience);
-        const string Prefix = "listening on ";
-        Assert.StartsWith(Prefix, line, StringComparison.Ordinal);
-        return new RustServer(process, root, IPEndPoint.Parse(line![Prefix.Length..]));
+        async Task<IPEndPoint> ReadAddressAsync(string prefix)
+        {
+            var line = await process.StandardOutput.ReadLineAsync().WaitAsync(Patience);
+            Assert.StartsWith(prefix, line, StringComparison.Ordinal);
+            return IPEndPoint.Parse(line![prefix.Length..]);
+        }
+
+        return new RustServer(process, root, await ReadAddressAsync("listening on "))
+        {
+            QuicAddress = quic is null ? null : await ReadAddressAsync("QUIC on "),
+        };
     }
 
-    public override void ExpireSessions()
+    public override async Task ExpireSessionsAsync()
     {
-        _process.StandardInput.WriteLine("expire");
-        _process.StandardInput.Flush();
+        await _process.StandardInput.WriteLineAsync("expire");
+        await _process.StandardInput.FlushAsync();
+        Assert.Equal("done", await _process.StandardOutput.ReadLineAsync().WaitAsync(Patience));
     }
 
     protected override async Task StopAsync()

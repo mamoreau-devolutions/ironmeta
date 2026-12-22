@@ -3,6 +3,7 @@ using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Server;
 using static Devolutions.IronSmb.Tests.Client.FileTests;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -15,6 +16,132 @@ public abstract class DfsTests
     {
         private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
             Task.FromResult<TestServer>(LocalServer.Start(setup));
+
+        /// <summary>
+        /// A domain-based namespace: a DC referral to the domain name lists its DCs, a root referral from one of them
+        /// names the namespace root, and the root's link leads to the share ([MS-DFSC] 3.1.4.1).
+        /// </summary>
+        [Fact]
+        public async Task FollowsDomainNamespaces()
+        {
+            await using var server = StartDomain();
+            await File.WriteAllTextAsync(server.PathOf("docs/report.txt"), "in the domain");
+
+            // The referrals as a DC answers them.
+            var session = await server.AuthenticateAsync();
+            var controllers = Assert.Single((await session.GetDfsReferralAsync(@"\corp.example")).Referrals);
+            Assert.Equal(@"\corp.example", controllers.DfsPath);
+            Assert.Equal([@"\dc1.corp.example", @"\dc2.corp.example"], controllers.ExpandedNames);
+            var shortNames = await session.GetDfsReferralAsync(@"\\CORP");
+            Assert.Equal([@"\dc1", @"\dc2"], shortNames.Referrals[0].ExpandedNames);
+            var root = (await session.GetDfsReferralAsync(@"\corp.example\ns")).Referrals[0];
+            Assert.True(root.IsRoot);
+            Assert.Equal(@"\nsserver\nsroot", root.NetworkAddress);
+            await FailsAsync(NtStatus.NotFound, () => session.GetDfsReferralAsync(@"\corp.example\nothing"));
+
+            await using var resolver = MakeResolver(_ => server.Address);
+            var found = await resolver.ResolveAsync(@"\\corp.example\ns\docs\report.txt");
+            Assert.Equal(@"\\files\data\docs\report.txt", found.Unc);
+            Assert.Equal("in the domain", Encoding.UTF8.GetString(await found.Tree.ReadAllBytesAsync(found.Path)));
+            var top = await resolver.ResolveAsync(@"\\CORP\ns\plain.txt");
+            Assert.True(top.Tree.IsDfs);
+            Assert.Equal(@"\\nsserver\nsroot\plain.txt", top.Unc);
+
+            // SYSVOL goes to a DC: this one has no such share. A name that is no domain is a server.
+            await FailsAsync(
+                NtStatus.BadNetworkName, () => resolver.ResolveAsync(@"\\corp.example\SYSVOL\policies"));
+            Assert.Equal(
+                @"\\localhost\data\x.txt", (await resolver.ResolveAsync(@"\\localhost\data\x.txt")).Unc);
+            await FailsAsync(
+                NtStatus.NotFound, () => resolver.ResolveAsync(@"\\corp.example\nothing\x.txt"));
+        }
+
+        /// <summary>A domain controller that could not be reached is tried again the next time.</summary>
+        [Fact]
+        public async Task AnUnreachableDomainIsNotRemembered()
+        {
+            await using var server = StartDomain();
+            var reachable = false;
+            await using var resolver = MakeResolver(_ => reachable ? server.Address : null);
+            const string Path = @"\\corp.example\ns\docs";
+            await Assert.ThrowsAnyAsync<IOException>(() => resolver.ResolveAsync(Path));
+            reachable = true;
+            Assert.Equal(@"\\files\data\docs", (await resolver.ResolveAsync(Path)).Unc);
+        }
+
+        /// <summary>
+        /// When an expired referral is refreshed ([MS-DFSC] 3.1.5.4.3), the hint stays on the target that worked;
+        /// with <c>TargetFailback</c>, it goes back to the first target set.
+        /// </summary>
+        [Fact]
+        public async Task RefreshedReferralsKeepTheirHintOrFailBack()
+        {
+            IReadOnlyList<IReadOnlyList<string>> sets = [[@"\\near\data"], [@"\\far\data"]];
+            await using var server = LocalServer.Start(
+                new() { Shares = [new(TestServer.Share), new("dfs") { Subdirectory = "root" }] },
+                options => options with
+                {
+                    Shares =
+                    [
+                        options.Shares[0],
+                        options.Shares[1] with
+                        {
+                            DfsLinks =
+                            [
+                                new DfsLink("once", @"\\far\data") { TimeToLive = 0 },
+                                new DfsLink("sticky", sets) { TimeToLive = 1 },
+                                new DfsLink("failback", sets) { TimeToLive = 1, TargetFailback = true },
+                            ],
+                        },
+                    ],
+                });
+            var nearIsUp = false;
+            var time = new ManualTime();
+            await using var resolver = MakeResolver(
+                host => host != "near" || nearIsUp ? server.Address : null, time);
+            async Task<string> ResolveAsync(string link) =>
+                (await resolver.ResolveAsync($@"\\localhost\dfs\{link}\file.bin")).Unc;
+            const string Near = @"\\near\data\file.bin";
+            const string Far = @"\\far\data\file.bin";
+
+            // A referral that may not be kept is still followed. The first set is down: the others go to the second.
+            Assert.Equal(Far, await ResolveAsync("once"));
+            Assert.Equal(Far, await ResolveAsync("sticky"));
+            Assert.Equal(Far, await ResolveAsync("failback"));
+            nearIsUp = true;
+            time.Advance(TimeSpan.FromSeconds(2));
+            Assert.Equal(Far, await ResolveAsync("sticky"));
+            Assert.Equal(Near, await ResolveAsync("failback"));
+        }
+
+        /// <summary>
+        /// The DC of <c>corp.example</c>, whose namespace <c>ns</c> has a <c>docs</c> link to <c>\\files\data\docs</c>.
+        /// </summary>
+        private static LocalServer StartDomain()
+        {
+            var server = LocalServer.Start(
+                new()
+                {
+                    Shares =
+                    [
+                        new(TestServer.Share),
+                        new("nsroot")
+                        {
+                            Subdirectory = "root",
+                            Links = [("docs", [@"\\files\data\docs"])],
+                        },
+                    ],
+                },
+                options => options with
+                {
+                    DfsDomain = new DfsDomain("corp.example", ["dc1.corp.example", "dc2.corp.example"])
+                    {
+                        Namespaces = new Dictionary<string, IReadOnlyList<string>> { ["ns"] = [@"\\nsserver\nsroot"] },
+                    },
+                });
+            Directory.CreateDirectory(server.PathOf("docs"));
+            return server;
+        }
     }
 
     /// <summary>Against the Rust server.</summary>
@@ -82,6 +209,34 @@ public abstract class DfsTests
         await far.Tree.WriteAllBytesAsync(far.Path, "far"u8.ToArray());
         Assert.Equal("far", await File.ReadAllTextAsync(other.PathOf("file.bin")));
         Assert.True((await resolver.ResolveAsync(@"\\localhost\dfs\away\file.bin")).Tree.IsDfs);
+    }
+
+    /// <summary>
+    /// [MS-DFSC] 3.2.5.1: a referral brings the targets that fit in the client's buffer, and fails when none does.
+    /// </summary>
+    [SkippableFact]
+    public async Task ReferralsFitInTheBuffer()
+    {
+        await using var server = await NamespaceAsync(("many", [@"\\one\data", @"\\two\data", @"\\three\data"]));
+        var session = await server.AuthenticateAsync();
+        var ipc = await session.ConnectTreeAsync("IPC$");
+        Task<RawResponse> AskAsync(uint room) => session.RequestRawAsync(
+            new IoctlRequest
+            {
+                ControlCode = ControlCode.DfsGetReferrals,
+                FileId = FileId.Related,
+                Input = new DfsReferralRequest { RequestFileName = @"\localhost\dfs\many" }.Encode(),
+                MaxOutputResponse = room,
+                Flags = IoctlFlags.IsFsctl,
+            },
+            ipc.TreeId);
+        var all = Assert.IsType<IoctlResponse>((await AskAsync(4096)).Body).Output;
+        Assert.Equal(3, DfsReferralResponse.Decode(all.Span).Referrals.Count);
+        var some = Assert.IsType<IoctlResponse>((await AskAsync((uint)all.Length - 1)).Body).Output;
+        Assert.Equal(
+            [@"\one\data", @"\two\data"],
+            DfsReferralResponse.Decode(some.Span).Referrals.Select(referral => referral.NetworkAddress));
+        Assert.Equal(NtStatus.BufferOverflow, (await AskAsync(16)).Header.Status);
     }
 
     /// <summary>With the namespace server gone, the paths it referred resolve until the cache is cleared.</summary>
@@ -209,9 +364,11 @@ public abstract class DfsTests
         });
 
     /// <param name="address">Where a server is; null when it does not answer.</param>
-    private static DfsResolver MakeResolver(Func<string, IPEndPoint?> address) => new(
+    /// <param name="time">What the lifetime of the referrals is told by.</param>
+    private static DfsResolver MakeResolver(Func<string, IPEndPoint?> address, TimeProvider? time = null) => new(
         TestServer.Credential,
-        new SmbClientOptions { RequestTimeout = TestServer.Patience, Connector = new Network(address) });
+        new SmbClientOptions { RequestTimeout = TestServer.Patience, Connector = new Network(address) },
+        time ?? TimeProvider.System);
 
     private sealed class Network(Func<string, IPEndPoint?> address) : IStreamConnector
     {

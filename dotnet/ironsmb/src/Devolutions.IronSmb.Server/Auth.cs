@@ -14,10 +14,10 @@ internal sealed class Acceptor : IDisposable
     private bool _busy;
     private bool _disposed;
 
-    public Acceptor(SmbServerOptions options)
+    public Acceptor(ISecurityContextFactory factory, IReadOnlyList<NetworkCredential> accounts)
     {
-        _accounts = options.Accounts;
-        _context = options.SecurityContextFactory.CreateServer(new ServerSecurityOptions { Accounts = _accounts });
+        _accounts = accounts;
+        _context = factory.CreateServer(new ServerSecurityOptions { Accounts = accounts });
     }
 
     /// <summary>Whether a step can begin: the last one has ended.</summary>

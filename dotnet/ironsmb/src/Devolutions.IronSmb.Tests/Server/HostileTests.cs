@@ -1,0 +1,387 @@
+using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Tests.Client;
+using static Devolutions.IronSmb.Tests.Client.SessionTests;
+
+namespace Devolutions.IronSmb.Tests.Server;
+
+/// <summary>Clients that break the rules on purpose, and servers that a man in the middle speaks for.</summary>
+public abstract class HostileTests
+{
+    /// <summary>Against the server of this library.</summary>
+    public class Local : HostileTests
+    {
+        private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            Task.FromResult<TestServer>(LocalServer.Start(setup));
+
+        // [MS-SMB2] 3.3.5.18: no directory listing larger than MaxTransactSize.
+        [Fact]
+        public async Task ResponsesAreNotLargerThanNegotiated()
+        {
+            await using var server = LocalServer.Start(customize: options => options with { MaxIOSize = 65536 });
+            using var client = await RawClient.AuthenticateAsync(server);
+            Assert.Equal(NtStatus.InvalidParameter, await client.RequestAsync(
+                client.NextHeader(2), new QueryDirectoryRequest { OutputBufferLength = 65537 }));
+        }
+    }
+
+    /// <summary>Against the Rust server.</summary>
+    public class Rust : HostileTests
+    {
+        private protected override async Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            await RustServer.StartAsync(setup);
+    }
+
+    private protected abstract Task<TestServer> StartAsync(ServerSetup? setup = null);
+
+    // [MS-SMB2] 3.3.5.2.3: whether it is one multi-credit request or the second message of a compound chain sent with
+    // one credit.
+    [SkippableFact]
+    public async Task RequestsBeyondTheCreditsGrantedEndTheConnection()
+    {
+        await using var server = await StartAsync();
+        using (var client = await NegotiatedAsync(server))
+        {
+            await client.SendAsync(Encode(1, 1, new EchoRequest()));
+            await client.ReceiveAsync();
+            await client.SendAsync(Encode(2, 64, new EchoRequest())); // It has one.
+            await client.ExpectEndAsync();
+        }
+
+        using (var client = await NegotiatedAsync(server))
+        {
+            var chain = new[] { Encode(1, 1, new EchoRequest()), Encode(2, 1, new EchoRequest()) };
+            Framing.ChainCompound(chain);
+            await client.SendAsync(chain.SelectMany(message => message).ToArray());
+            await client.ExpectEndAsync();
+        }
+    }
+
+    // A transport header announces 16 MiB, then nothing comes: the server goes on with the others.
+    [SkippableFact]
+    public async Task AnAnnouncedFrameThatNeverComes()
+    {
+        await using var server = await StartAsync();
+        var idle = new List<RawClient>();
+        for (var i = 0; i < 32; i++)
+        {
+            idle.Add(await RawClient.OpenAsync(server));
+            await idle[^1].SendUnframedAsync(new byte[] { 0, 0xFF, 0xFF, 0xFF });
+        }
+
+        using var client = await NegotiatedAsync(server);
+        await client.SendAsync(Encode(1, 1, new EchoRequest()));
+        await client.ReceiveAsync();
+        idle.ForEach(connection => connection.Dispose());
+    }
+
+    // [MS-SMB2] 3.3.5.2.1.1: the header names the session whose key decrypted the request.
+    [SkippableFact]
+    public async Task EncryptedRequestsNameTheirOwnSession()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.AuthenticateAsync(server);
+        Assert.Equal(NtStatus.Success, await client.RequestAsync(client.NextHeader(), new EchoRequest()));
+        await client.SendEncryptedAsync((
+            client.NextHeader() with { SessionId = client.SessionId + 1 }, new EchoRequest()));
+        await client.ExpectEndAsync();
+    }
+
+    // [MS-SMB2] 3.2.5.1.3: the client checks a response with the keys of the session of its request, whatever session
+    // the response names.
+    [SkippableFact]
+    public async Task ForgedResponsesAreRefused()
+    {
+        await using var server = await StartAsync();
+        await File.WriteAllBytesAsync(server.PathOf("true.txt"), "true"u8.ToArray());
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, RequireSigning = true });
+        var file = await tree.OpenAsync("true.txt", SmbOpenOptions.Read);
+        Assert.Equal("true"u8.ToArray(), (await file.ReadBlockAsync(0, 4)).ToArray());
+        relay.OnResponse = Forger.Forge;
+        await Assert.ThrowsAsync<SmbProtocolException>(() => file.ReadBlockAsync(0, 4));
+    }
+
+    // [MS-SMB2] 3.2.5.1.3, 3.2.5.3.1: the server signs it on every dialect, and a client that requires signing (or
+    // whose server does) wants to see it.
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheFinalSessionSetupResponseMustBeSigned(bool serverRequires)
+    {
+        await using var server = await StartAsync(new() { RequireSigning = serverRequires });
+        foreach (var dialect in Dialects.All)
+        {
+            var client = await server.ConnectAsync(o => o.WithDialectRange(dialect, dialect) with
+            {
+                Connector = new RelayConnector { OnResponse = Forger.UnsignSessionSetup },
+                RequireSigning = !serverRequires,
+            });
+            var error = await Assert.ThrowsAsync<SmbProtocolException>(
+                () => client.AuthenticateAsync(TestServer.Credential));
+            Assert.Contains("not signed", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    // [MS-SMB2] 3.3.5.2.3: a message id is good for one request.
+    [SkippableFact]
+    public async Task AReplayedMessageIdEndsTheConnection()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.AuthenticateAsync(server);
+        var header = client.NextHeader();
+        Assert.Equal(NtStatus.Success, await client.RequestAsync(header, new EchoRequest()));
+        await client.SendEncryptedAsync((header, new EchoRequest()));
+        await client.ExpectEndAsync();
+    }
+
+    // [MS-SMB2] 3.3.5.2.5: a request pays for the payload it moves.
+    [SkippableFact]
+    public async Task UnderchargedRequestsAreRefused()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.AuthenticateAsync(server);
+        var read = new ReadRequest { Length = 65537 };
+        Assert.Equal(NtStatus.InvalidParameter, await client.RequestAsync(client.NextHeader(1), read));
+
+        // It has no tree: that is what the server says once the charge is right.
+        Assert.Equal(NtStatus.NetworkNameDeleted, await client.RequestAsync(client.NextHeader(2), read));
+    }
+
+    // [MS-SMB2] 3.3.5.2.9: CLOSE, LOCK and LOGOFF go on while the session reauthenticates.
+    [SkippableFact]
+    public async Task ClosesGoOnDuringAReauthentication()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.AuthenticateAsync(server);
+        using var setup = client.NewSetup();
+        Assert.Equal(
+            NtStatus.MoreProcessingRequired, await client.RequestAsync(client.NextHeader(), await setup.StartAsync()));
+
+        // It has no tree: the CLOSE gets past the session, a CREATE does not.
+        Assert.Equal(
+            NtStatus.NetworkNameDeleted, await client.RequestAsync(client.NextHeader(), new CloseRequest()));
+        Assert.Equal(
+            NtStatus.UserSessionDeleted, await client.RequestAsync(client.NextHeader(), new CreateRequest()));
+    }
+
+    // Sessions nobody authenticated do not pile up on a connection.
+    [SkippableFact]
+    public async Task SessionsBeingSetUpAreLimited()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.ConnectAsync(server);
+        Assert.InRange(await client.StartSessionsAsync(200), 1, 199);
+    }
+
+    // [MS-SMB2] 3.3.5.2.6.
+    [SkippableFact]
+    public async Task AnUnknownCommandEndsTheConnection()
+    {
+        await using var server = await StartAsync();
+        using var client = await NegotiatedAsync(server);
+        var message = Encode(1, 1, new EchoRequest());
+        message[Header.CommandOffset] = 0x50;
+        await client.SendAsync(message);
+        await client.ExpectEndAsync();
+    }
+
+    // [MS-SMB2] 3.3.5.2.4: nothing can have signed it.
+    [SkippableFact]
+    public async Task ASignedNegotiateIsRefused()
+    {
+        await using var server = await StartAsync();
+        using var client = await RawClient.OpenAsync(server);
+        var message = Encode(0, 1, Negotiate());
+        message[Header.FlagsOffset] |= (byte)HeaderFlags.Signed;
+        await client.SendAsync(message);
+        Assert.Equal(NtStatus.InvalidParameter, (await client.ReceiveAsync())[0].Header.Status);
+    }
+
+    // The counts would send the caller past its data.
+    [SkippableFact]
+    public async Task CountsBeyondTheRequestAreRefused()
+    {
+        await using var server = await StartAsync();
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
+        var file = await tree.OpenAsync("count.txt", ReadWrite);
+        await file.WriteAsync(0, "data"u8.ToArray());
+        relay.OnResponse = Forger.AddOneByte;
+        await Assert.ThrowsAsync<SmbProtocolException>(() => file.WriteAsync(0, "data"u8.ToArray()));
+        await Assert.ThrowsAsync<SmbProtocolException>(() => file.ReadBlockAsync(0, 4));
+    }
+
+    // Nothing signs the guest flag of a SESSION_SETUP response: it is no reason to go on in clear.
+    [SkippableFact]
+    public async Task AForgedGuestSessionDoesNotTurnEncryptionOff()
+    {
+        await using var server = await StartAsync();
+        var client = await server.ConnectAsync(o => o with
+        {
+            Connector = new RelayConnector { OnResponse = Forger.MakeGuest },
+            Encryption = EncryptionMode.Required,
+        });
+        var error = await Assert.ThrowsAsync<SmbProtocolException>(
+            () => client.AuthenticateAsync(TestServer.Credential));
+        Assert.Contains("guest", error.Message, StringComparison.Ordinal);
+    }
+
+    // [MS-SMB2] 3.2.4.2.4, 3.3.5.7: the TREE_CONNECT of SMB 3.1.1 is signed even when nobody requires signing, and
+    // FSCTL_VALIDATE_NEGOTIATE_INFO always is.
+    [SkippableFact]
+    public async Task TreeConnectsAreSignedWhateverTheConfiguration()
+    {
+        await using var server = await StartAsync();
+        foreach (var dialect in new[] { Dialect.Smb302, Dialect.Smb311 })
+        {
+            var tree = await server.ConnectTreeAsync(
+                o => o.WithDialectRange(dialect, dialect) with { AlwaysSign = false });
+            await tree.WriteAllBytesAsync("unsigned.txt", "data"u8.ToArray());
+        }
+
+        using var client = await RawClient.AuthenticateAsync(server);
+        await client.SendAsync(
+            new TreeConnectRequest { Path = $@"\\localhost\{TestServer.Share}" }.EncodeRequest(client.NextHeader()));
+        await client.ExpectEndAsync();
+    }
+
+    // A READ may return less than it was asked for before the end of the file.
+    [SkippableFact]
+    public async Task ShortReadsAreContinued()
+    {
+        await using var server = await StartAsync();
+        var data = TestData.Pattern(300_000, 7);
+        await File.WriteAllBytesAsync(server.PathOf("short.bin"), data);
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
+        relay.OnResponse = Forger.HalveReads;
+        FileTests.Same(data, await tree.ReadAllBytesAsync("short.bin"));
+    }
+
+    // Data that would end beyond the largest offset does not go on at the start of the file.
+    [SkippableFact]
+    public async Task WritesDoNotWrapAround()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        await using var file = await tree.OpenAsync("wrap.bin", ReadWrite);
+        await file.WriteAsync(0, "start"u8.ToArray());
+        await Assert.ThrowsAnyAsync<ArgumentException>(
+            () => file.WriteAsync(ulong.MaxValue, new byte[tree.Session.Client.MaxWriteSize + 1]));
+        Assert.Equal("start"u8.ToArray(), await tree.ReadAllBytesAsync("wrap.bin"));
+
+        // One request with this offset appends ([MS-SMB2] 2.2.21).
+        await file.WriteAsync(ulong.MaxValue, " end"u8.ToArray());
+        Assert.Equal("start end"u8.ToArray(), await tree.ReadAllBytesAsync("wrap.bin"));
+    }
+
+    // [MS-SMB2] 3.3.5.14: a LOCK sent again with its LockSequence succeeds without being carried out twice.
+    [SkippableFact]
+    public async Task ARepeatedLockIsNotTakenTwice()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        var file = await tree.OpenAsync("locked.txt", ReadWrite);
+        async Task<NtStatus> LockAsync(uint sequence, LockFlags flags) => (await tree.Session.RequestRawAsync(
+            new LockRequest
+            {
+                LockSequence = sequence,
+                FileId = file.FileId,
+                Locks = [new LockElement(0, 10, flags)],
+            },
+            tree.TreeId)).Header.Status;
+
+        // Bucket 1, number 1; then the same again.
+        const LockFlags Exclusive = LockFlags.ExclusiveLock | LockFlags.FailImmediately;
+        Assert.Equal(NtStatus.Success, await LockAsync(0x11, Exclusive));
+        Assert.Equal(NtStatus.Success, await LockAsync(0x11, Exclusive));
+
+        // Another number is another request, and bucket 0 keeps none.
+        Assert.Equal(NtStatus.LockNotGranted, await LockAsync(0x12, Exclusive));
+        Assert.Equal(NtStatus.LockNotGranted, await LockAsync(0x01, Exclusive));
+        Assert.Equal(NtStatus.Success, await LockAsync(0x13, LockFlags.Unlock));
+        Assert.Equal(NtStatus.Success, await LockAsync(0x13, LockFlags.Unlock));
+        Assert.Equal(NtStatus.RangeNotLocked, await LockAsync(0x14, LockFlags.Unlock));
+    }
+
+    // [MS-SMB2] 3.3.5.15: IOCTLs that are not FSCTLs, and FSCTLs about no file that name one.
+    [SkippableFact]
+    public async Task MalformedIoctlsAreRefused()
+    {
+        await using var server = await StartAsync();
+        var session = await server.AuthenticateAsync();
+        var ipc = await session.ConnectTreeAsync("IPC$");
+        async Task<NtStatus> ControlAsync(IoctlFlags flags, FileId file) => (await session.RequestRawAsync(
+            new IoctlRequest
+            {
+                ControlCode = ControlCode.QueryNetworkInterfaceInfo,
+                FileId = file,
+                MaxOutputResponse = 65536,
+                Flags = flags,
+            },
+            ipc.TreeId)).Header.Status;
+        Assert.Equal(NtStatus.NotSupported, await ControlAsync(IoctlFlags.None, FileId.Related));
+        Assert.Equal(NtStatus.InvalidParameter, await ControlAsync(IoctlFlags.IsFsctl, new FileId(1, 1)));
+    }
+
+    // [MS-SMB2] 3.2.5.14.12: a negotiation that cannot be validated ends the connection.
+    [SkippableFact]
+    public async Task ADoubtfulNegotiationEndsTheConnection()
+    {
+        await using var server = await StartAsync();
+        var relay = new RelayConnector();
+        var client = await server.ConnectAsync(
+            o => o.WithDialectRange(Dialect.Smb30, Dialect.Smb302) with { Connector = relay });
+        var session = await client.AuthenticateAsync(TestServer.Credential);
+        await client.EchoAsync();
+        relay.OnResponse = Forger.UnsignIoctls;
+        await Assert.ThrowsAsync<SmbProtocolException>(() => session.ConnectTreeAsync(TestServer.Share));
+        await Assert.ThrowsAsync<SmbConnectionClosedException>(() => client.EchoAsync());
+    }
+
+    // [MS-SMB2] 3.3.5.15.12: a client without room for the answer is not one to talk to.
+    [SkippableFact]
+    public async Task AValidationWithoutRoomForItsAnswerEndsTheConnection()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync(o => o.WithDialectRange(Dialect.Smb30, Dialect.Smb302));
+        var info = tree.Session.Client.ConnectionInfo;
+        await Assert.ThrowsAsync<SmbConnectionClosedException>(() => tree.Session.RequestRawAsync(
+            new IoctlRequest
+            {
+                ControlCode = ControlCode.ValidateNegotiateInfo,
+                FileId = FileId.Related,
+                Input = new ValidateNegotiateInfoRequest
+                {
+                    Capabilities = info.ClientCapabilities,
+                    Guid = info.ClientGuid,
+                    SecurityMode = info.ClientSecurityMode,
+                    Dialects = info.OfferedDialects,
+                }.Encode(),
+                MaxOutputResponse = 23,
+                Flags = IoctlFlags.IsFsctl,
+            },
+            tree.TreeId));
+    }
+
+    private static byte[] Encode(ulong messageId, ushort charge, RequestBody body) => body.EncodeRequest(
+        new Header { MessageId = messageId, CreditCharge = charge, Credits = 1 });
+
+    private static NegotiateRequest Negotiate() => new()
+    {
+        SecurityMode = SecurityMode.SigningEnabled,
+        Capabilities = Capabilities.LargeMtu,
+        ClientGuid = Guid.NewGuid(),
+        Dialects = [Dialect.Smb302],
+    };
+
+    /// <summary>A connection that negotiated SMB 3.0.2, with one credit.</summary>
+    private static async Task<RawClient> NegotiatedAsync(TestServer server)
+    {
+        var client = await RawClient.OpenAsync(server);
+        await client.SendAsync(Encode(0, 1, Negotiate()));
+        Assert.Equal(NtStatus.Success, (await client.ReceiveAsync())[0].Header.Status);
+        return client;
+    }
+}
