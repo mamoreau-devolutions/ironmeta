@@ -15,11 +15,14 @@ namespace Devolutions.IronLdap.Tests.Client;
 /// </summary>
 public partial class LiveTests
 {
-    private static readonly string? Server = Variable("IRONLDAP_TEST_SERVER");
-    private static readonly string User = Variable("IRONLDAP_TEST_USER") ?? "";
-    private static readonly string Password = Variable("IRONLDAP_TEST_PASSWORD") ?? "";
+    /// <summary>Each skips the test when it is not set, whichever a test reads first.</summary>
+    private static string Server => Required("IRONLDAP_TEST_SERVER");
 
-    private static string Host => Server!.Split(':')[0];
+    private static string User => Required("IRONLDAP_TEST_USER");
+
+    private static string Password => Required("IRONLDAP_TEST_PASSWORD");
+
+    private static string Host => Server.Split(':')[0];
 
     private static string Domain => User.Split('\\')[0];
 
@@ -29,7 +32,7 @@ public partial class LiveTests
     {
         get
         {
-            Skip.If(Server is null || User.Length == 0 || Password.Length == 0, "no domain controller to test with");
+            _ = (User, Password);
             return new LdapClientOptions
             {
                 ServerName = Host,
@@ -317,6 +320,13 @@ public partial class LiveTests
         {
             await client.DeleteAsync(dn);
         }
+    }
+
+    private static string Required(string name)
+    {
+        var value = Variable(name);
+        Skip.If(value is null, $"{name} is not set");
+        return value!;
     }
 
     private static string? Variable(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
