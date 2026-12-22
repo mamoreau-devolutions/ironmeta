@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>SSH key exchange, host and user keys, certificates, and packet protection, on the .NET cryptography classes.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Pdu\Devolutions.IronSsh.Pdu.csproj" />
+  </ItemGroup>
+
+</Project>
