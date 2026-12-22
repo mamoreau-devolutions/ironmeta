@@ -260,6 +260,18 @@ public sealed class ToolTests : IDisposable
         Assert.DoesNotContain("hunter2", run.Errors);
     }
 
+    /// <summary>The certificates for a KDC proxy: a file without one is an error, and not the system's trust alone.</summary>
+    [Fact]
+    public async Task TheAuthoritiesOfTheKdcProxy()
+    {
+        var file = Path.Combine(_directory.FullName, "ca.pem");
+        await File.WriteAllTextAsync(file, "nothing");
+        var run = new Run();
+        await run.StartAsync(["exec", "--fingerprint", _fingerprint, "--kerberos", "--kdc-ca", file, Host, "echo", "x"])
+            .WaitAsync(ClientFixture.Limit);
+        Assert.Contains("no certificate", run.Errors, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task KeysAndConfiguration()
     {

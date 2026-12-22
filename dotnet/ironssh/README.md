@@ -61,7 +61,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
 | `IRONSSH_TEST_KEYS` | with it: files of private keys that the server accepts, separated as in `PATH` |
 | `IRONSSH_TEST_KEY_PASSPHRASE` | with it: their passphrase |
-| `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY` |
+| `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY`, whose authority may be in the file `IRONSSH_TEST_KDC_PROXY_CA` |
 | `IRONSSH_TEST_SERVICE`, `IRONSSH_TEST_SERVICE_USER`, `IRONSSH_TEST_SERVICE_PASSWORD` | with `IRONSSH_TEST_KDC` and the realm: Kerberos logins to this server and proxy; the principal name of their service (`host/NAME`) and its account, which must allow AES |
 | `IRONSSH_TEST_CURRENT_USER` | with those: the tests run in a session of `runas /netonly` with the account; an elevated process needs no such session |
 | `IRONSSH_TEST_OLD_SERVER` | with a server: it has only `ssh-rsa`, `aes128-cbc`, `hmac-sha1` and the key exchanges with SHA-1, for `LegacyAlgorithms` alone |
@@ -119,7 +119,8 @@ The account may come with the connection instead (`ConnectedStream.Credential`),
 replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
 
 `gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
-(`--current-user` with the tool).
+(`--current-user` with the tool). A KDC proxy whose certificate comes from a private authority needs that one in
+`KdcCertificateAuthorities` (`--kdc-ca`).
 
 ## Limits against hostile clients
 

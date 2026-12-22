@@ -553,7 +553,12 @@ public class ClientTests
     public async Task TheKerberosAccountOfTheConnection()
     {
         var factory = new RecordingFactory();
-        var kerberos = new SshKerberosOptions(null, "server.example.com") { UseCurrentUser = true, ContextFactory = factory };
+        var kerberos = new SshKerberosOptions(null, "server.example.com")
+        {
+            UseCurrentUser = true,
+            ContextFactory = factory,
+            KdcCertificateAuthorities = [],
+        };
         var options = ClientFixture.Options() with { Kerberos = kerberos };
         options = options with { Config = options.Config with { AuthMethods = [AuthMethodKind.GssapiWithMic] } };
         var account = new NetworkCredential("user", "secret", "EXAMPLE");
@@ -573,6 +578,7 @@ public class ClientTests
             Assert.Same(connection.Credential, used.Credential);
             Assert.Equal(connection.Credential is null, used.UseCurrentUser);
             Assert.Equal(connection.KdcUrl, used.KdcUrl);
+            Assert.Same(kerberos.KdcCertificateAuthorities, used.KdcCertificateAuthorities);
         }
 
         Assert.DoesNotContain("a-token", (kerberos with { KdcUrl = url }).ToString());

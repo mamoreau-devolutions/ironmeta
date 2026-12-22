@@ -1,6 +1,7 @@
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -115,7 +116,12 @@ public class LiveClientTests
         return new SshKerberosOptions(
             new NetworkCredential($"{account}@{realm}", Live.Require("RDP_PASSWORD")),
             Live.Require("IRONSSH_TEST_KERBEROS_HOST"))
-        { KdcUrl = new Uri(kdc) };
+        {
+            KdcUrl = new Uri(kdc),
+            KdcCertificateAuthorities = Environment.GetEnvironmentVariable("IRONSSH_TEST_KDC_PROXY_CA") is { Length: > 0 } file
+                ? [X509CertificateLoader.LoadCertificateFromFile(file)]
+                : null,
+        };
     }
 
     [SkippableTheory]
@@ -206,7 +212,10 @@ public class LiveClientTests
             connection with { Credential = account.Credential, KdcUrl = account.KdcUrl },
             new SshClientOptions(config)
             {
-                Kerberos = new SshKerberosOptions(new NetworkCredential("nobody", "nothing"), account.ServiceHost),
+                Kerberos = new SshKerberosOptions(new NetworkCredential("nobody", "nothing"), account.ServiceHost)
+                {
+                    KdcCertificateAuthorities = account.KdcCertificateAuthorities,
+                },
             });
         await CheckAsync(client);
     }

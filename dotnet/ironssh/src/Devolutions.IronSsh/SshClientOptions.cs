@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -132,6 +133,12 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
+    /// <summary>
+    /// The root certificates to trust besides those of the system for a KDC proxy, also for one that the connection brings: see
+    /// <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
+
     /// <summary>What implements Kerberos: sspi-rs by default.</summary>
     public ISecurityContextFactory ContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
 
@@ -145,6 +152,7 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
         UseCurrentUser = UseCurrentUser,
         TargetName = $"host/{ServiceHost}",
         KdcUrl = KdcUrl,
+        KdcCertificateAuthorities = KdcCertificateAuthorities,
         Encrypt = false,
     });
 

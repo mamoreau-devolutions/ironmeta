@@ -1,4 +1,7 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
@@ -74,6 +77,7 @@ internal sealed partial class Tool
                 {
                     UseCurrentUser = args.UsesCurrentUser,
                     KdcUrl = args.Kdc,
+                    KdcCertificateAuthorities = args.KdcAuthorities is { } file ? LoadCertificates(file) : null,
                 }
                 : null,
             HostKeyCallback = config.HostKeyPolicy is HostKeyPolicy.Ask
@@ -228,6 +232,30 @@ internal sealed partial class Tool
     }
 
     private static string Describe(HostKey key) => $"{key.KeyType} {key.Fingerprint}";
+
+    /// <summary>The certificates of a file: PEM, or one in DER.</summary>
+    private static X509Certificate2Collection LoadCertificates(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var certificates = new X509Certificate2Collection();
+        try
+        {
+            if (bytes.AsSpan().StartsWith("0"u8))
+            {
+                certificates.Add(X509CertificateLoader.LoadCertificate(bytes));
+            }
+            else
+            {
+                certificates.ImportFromPem(Encoding.UTF8.GetString(bytes));
+            }
+        }
+        catch (CryptographicException e)
+        {
+            throw new ToolException($"{path}: {e.Message}", e);
+        }
+
+        return certificates.Count != 0 ? certificates : throw new ToolException($"{path}: no certificate");
+    }
 
     /// <summary>Connects as far as the host key, and refuses it.</summary>
     private async Task<int> PrintHostKeyAsync(Arguments args, CancellationToken cancellationToken)
