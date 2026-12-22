@@ -562,7 +562,7 @@ public class ConnectorTests
         [
             .. Tower.OverTcp(Epm.Interface).Floors.Take(3),
             new Floor(TowerProtocol.Tcp, 0xC2, 0x03),
-            new Floor(TowerProtocol.Ip, 10, 10, 0, 3),
+            new Floor(TowerProtocol.Ip, 192, 0, 2, 10),
         ]);
         var handle = new ContextHandle(0, new Guid("00000009-0008-0007-0606-060606060606"));
         var encoder = new NdrEncoder(syntax);
@@ -576,7 +576,7 @@ public class ConnectorTests
         Assert.Equal((handle, 0u), (response.EntryHandle, response.Status));
         var decoded = Assert.Single(response.Towers);
         Assert.Equal((ushort)49_667, decoded.TcpPort);
-        Assert.Equal(IPAddress.Parse("10.10.0.3"), decoded.IPv4);
+        Assert.Equal(IPAddress.Parse("192.0.2.10"), decoded.IPv4);
     }
 
     internal static AuthVerifier Auth(AuthType type, string token) => new()
