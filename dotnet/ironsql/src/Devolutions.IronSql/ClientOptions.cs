@@ -35,6 +35,12 @@ public sealed record ClientOptions
     public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
 
     /// <summary>
+    /// The key stores of Always Encrypted, for connections with <c>Column Encryption Setting=Enabled</c>. Without them: the
+    /// certificate store of Windows.
+    /// </summary>
+    public ColumnEncryption? ColumnEncryption { get; init; }
+
+    /// <summary>
     /// How long the server has to acknowledge that a command was cancelled, or timed out, before the connection closes.
     /// </summary>
     public TimeSpan CancelTimeout { get; init; } = TimeSpan.FromSeconds(5);

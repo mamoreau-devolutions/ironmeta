@@ -48,7 +48,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
 
     private Client(SqlConfig config, ClientOptions options, Established established, SharedState shared)
     {
-        _config = config;
+        _config = config.ColumnEncryption is not null && options.ColumnEncryption is { } keyStores
+            ? config with { ColumnEncryption = keyStores }
+            : config;
         _options = options;
         _shared = shared;
         _watch = new Watch(this);

@@ -29,6 +29,10 @@ Those that set this implementation against the Rust one run when variables name 
 | `IRONSQL_TEST_RUST_SERVER` | `cargo build -p ironsql-proxy --example tds_test_server`: a server, and a proxy in front of it |
 | `IRONSQL_TEST_RUST_CLI` | `cargo build -p ironsql-cli` |
 
+`IRONSQL_LAB_KDC_PROXY` is the address of an HTTPS KDC proxy for the live tests, and
+`IRONSQL_LAB_EXTENDED_PROTECTION=required` says that the SQL Server requires Extended Protection. The test of Always
+Encrypted makes a database and removes it.
+
 ## Connecting
 
 `SqlConnection` and the classes around it have the names, the behavior, the error numbers and the sentences of
@@ -110,9 +114,11 @@ log in to the proxy with NTLM only.
 - Messages are records, but values in arrays are compared by reference.
 - The bytes a code page does not define become what Windows makes of them, as in SQL Server's drivers.
 - Connection strings follow SqlClient more closely: an unknown keyword is an error, `Encrypt=Strict` ignores
-  `TrustServerCertificate`, keywords that have no effect here (`Enlist`, `Type System Version`...) are accepted, and
-  `np:`, `lpc:` and `\\host\pipe\name` name a pipe.
-- On Windows, Always Encrypted finds master keys in the certificate store by itself (`MSSQL_CERTIFICATE_STORE`).
+  `TrustServerCertificate`, and keywords that have no effect here (`Enlist`, `Type System Version`...) are accepted.
+- A named pipe that does not exist is waited for until the connect timeout, as .NET's pipes do. Rust fails at once.
+- On Windows, Always Encrypted finds master keys in the certificate store by itself (`MSSQL_CERTIFICATE_STORE`). Others come
+  from `ClientOptions.ColumnEncryption`.
+- The certificate of an HTTPS KDC proxy must be one the system trusts: `KDC Proxy Certificate` is refused.
 
 ### Differences from Microsoft.Data.SqlClient
 

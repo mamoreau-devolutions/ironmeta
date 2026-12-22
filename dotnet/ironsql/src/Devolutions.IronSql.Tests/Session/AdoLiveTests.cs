@@ -1,4 +1,5 @@
 using System.Data;
+using System.Security.Cryptography;
 using Devolutions.IronSql.Connector;
 using Xunit;
 
@@ -7,7 +8,7 @@ namespace Devolutions.IronSql.Tests.Session;
 /// <summary>The ADO.NET classes against a real SQL Server, set up as for <see cref="LiveTests"/>.</summary>
 public sealed class AdoLiveTests
 {
-    private static SqlConnection Open(string settings = "")
+    private static SqlConnection Open(string settings = "", ClientOptions? options = null)
     {
         var login = ((SqlCredentials.Integrated)LiveTests.Lab().Credentials).Options;
         var builder = new SqlConnectionStringBuilder($"Encrypt=True;TrustServerCertificate=True;Integrated Security=True;{settings}")
@@ -16,7 +17,7 @@ public sealed class AdoLiveTests
             UserID = login.UserName,
             Password = login.Password,
         };
-        var connection = new SqlConnection(builder.ConnectionString);
+        var connection = new SqlConnection(builder.ConnectionString) { Options = options ?? new() };
         connection.Open();
         return connection;
     }
@@ -169,5 +170,111 @@ public sealed class AdoLiveTests
         }
 
         Assert.Equal(1, Command(connection, "SELECT 1").ExecuteScalar());
+    }
+
+    /// <summary>Always Encrypted, in a database of its own: made, then removed.</summary>
+    [SkippableFact]
+    public void Encrypts_columns()
+    {
+        const string Database = "ironsql_ae_cs_test";
+        const string Store = "MSSQL_CERTIFICATE_STORE";
+        const string Path = "CurrentUser/My/0123456789ABCDEF0123456789ABCDEF01234567";
+        using var master = RSA.Create(2048);
+        var key = new byte[32];
+        Array.Fill(key, (byte)0x42);
+        var encryptedKey = Convert.ToHexString(RsaColumnMasterKey.Encrypt(Path, key, master));
+
+        using var admin = Open("Pooling=False");
+        const string Drop =
+            $"USE master; IF DB_ID('{Database}') IS NOT NULL BEGIN ALTER DATABASE {Database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; "
+            + $"DROP DATABASE {Database}; END";
+        Command(admin, Drop).ExecuteNonQuery();
+        Command(admin, $"CREATE DATABASE {Database}").ExecuteNonQuery();
+        try
+        {
+            admin.ChangeDatabase(Database);
+            static string Encrypted(string type) =>
+                $"ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = k, ENCRYPTION_TYPE = {type}, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256')";
+            foreach (var statement in new[]
+            {
+                $"CREATE COLUMN MASTER KEY m WITH (KEY_STORE_PROVIDER_NAME = '{Store}', KEY_PATH = '{Path}')",
+                $"CREATE COLUMN ENCRYPTION KEY k WITH VALUES (COLUMN_MASTER_KEY = m, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x{encryptedKey})",
+                $"""
+                CREATE TABLE dbo.People (id int NOT NULL,
+                    ssn nvarchar(11) COLLATE Latin1_General_BIN2 {Encrypted("DETERMINISTIC")},
+                    salary money {Encrypted("RANDOMIZED")},
+                    score decimal(10, 2) {Encrypted("RANDOMIZED")},
+                    born date {Encrypted("RANDOMIZED")},
+                    active bit {Encrypted("RANDOMIZED")},
+                    note nvarchar(max) {Encrypted("RANDOMIZED")})
+                """,
+                "CREATE PROCEDURE dbo.FindSsn @id int, @ssn nvarchar(11) OUTPUT AS SELECT @ssn = ssn FROM dbo.People WHERE id = @id",
+            })
+            {
+                Command(admin, statement).ExecuteNonQuery();
+            }
+
+            var options = new ClientOptions
+            {
+                ColumnEncryption = new ColumnEncryption(
+                    new RsaKeyStoreProvider(Store).Add(Path, master)),
+            };
+            using var connection = Open($"Column Encryption Setting=Enabled;Pooling=False;Database={Database}", options);
+            using var insert = Command(
+                connection, "INSERT INTO dbo.People VALUES (@id, @ssn, @salary, @score, @born, @active, @note)");
+            insert.Parameters.Add("@id", SqlDbType.Int);
+            insert.Parameters.Add("@ssn", SqlDbType.NVarChar, 11);
+            insert.Parameters.Add("@salary", SqlDbType.Money);
+            insert.Parameters.Add(new SqlParameter("@score", SqlDbType.Decimal) { Precision = 10, Scale = 2 });
+            insert.Parameters.Add("@born", SqlDbType.Date);
+            insert.Parameters.Add("@active", SqlDbType.Bit);
+            insert.Parameters.Add("@note", SqlDbType.NVarChar, -1);
+            object[][] people =
+            [
+                [1, "123-45-6789", 12.34m, 1234.56m, new DateTime(1990, 5, 17), true, new string('n', 10_000)],
+                [2, "987-65-4321", -0.01m, -99.99m, new DateTime(2001, 12, 31), false, ""],
+                [3, "000-00-0000", DBNull.Value, DBNull.Value, DBNull.Value, DBNull.Value, DBNull.Value],
+            ];
+            foreach (var person in people)
+            {
+                for (var i = 0; i < person.Length; i++)
+                {
+                    insert.Parameters[i].Value = person[i];
+                }
+
+                Assert.Equal(1, insert.ExecuteNonQuery());
+            }
+
+            using (var reader = Command(connection, "SELECT * FROM dbo.People ORDER BY id").ExecuteReader())
+            {
+                foreach (var person in people)
+                {
+                    Assert.True(reader.Read());
+                    var values = new object[reader.FieldCount];
+                    reader.GetValues(values);
+                    Assert.Equal(person, values);
+                }
+            }
+
+            // The server compares what is encrypted.
+            using var find = Command(connection, "SELECT id FROM dbo.People WHERE ssn = @ssn");
+            find.Parameters.Add("@ssn", SqlDbType.NVarChar, 11).Value = "987-65-4321";
+            Assert.Equal(2, find.ExecuteScalar());
+
+            using var procedure = Command(connection, "dbo.FindSsn", ("@id", 1));
+            procedure.CommandType = CommandType.StoredProcedure;
+            var ssn = procedure.Parameters.Add("@ssn", SqlDbType.NVarChar, 11);
+            ssn.Direction = ParameterDirection.Output;
+            procedure.ExecuteNonQuery();
+            Assert.Equal("123-45-6789", ssn.Value);
+
+            // It is encrypted for a connection that does not ask.
+            var stored = Assert.IsType<byte[]>(Command(admin, "SELECT ssn FROM dbo.People WHERE id = 1").ExecuteScalar());
+            Assert.True(stored.Length >= 65);
+        }
+        finally
+        {
+            Command(admin, Drop).ExecuteNonQuery();
+        }
     }
 }

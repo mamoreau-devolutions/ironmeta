@@ -103,6 +103,69 @@ public sealed class LiveTests
         Assert.Equal(package == SspiPackage.Ntlm ? "NTLM" : "KERBEROS", scheme);
     }
 
+    /// <summary>Kerberos through an HTTPS KDC proxy, whose certificate the system trusts: <c>IRONSQL_LAB_KDC_PROXY</c>.</summary>
+    [SkippableTheory]
+    [InlineData(SspiPackage.Kerberos)]
+    [InlineData(SspiPackage.Negotiate)]
+    public async Task Logs_in_through_a_kdc_proxy(SspiPackage package)
+    {
+        var proxy = Environment.GetEnvironmentVariable("IRONSQL_LAB_KDC_PROXY");
+        Skip.If(string.IsNullOrEmpty(proxy), "IRONSQL_LAB_KDC_PROXY is not set");
+        var config = Lab(package: package);
+        var login = ((SqlCredentials.Integrated)config.Credentials).Options;
+        config = config with { Credentials = new SqlCredentials.Integrated(login with { KdcUrl = proxy }) };
+        await using (var client = await Client.ConnectAsync(config))
+        {
+            var response = await client.QueryAsync("SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID");
+            Assert.Equal("KERBEROS", (await response.ToListAsync())[0][0].Get<string>(0));
+        }
+
+        // It goes through the proxy: without one there, Kerberos has no ticket.
+        if (package == SspiPackage.Kerberos)
+        {
+            config = config with
+            {
+                Credentials = new SqlCredentials.Integrated(login with { KdcUrl = "https://127.0.0.1:1/KdcProxy" }),
+            };
+            await Assert.ThrowsAnyAsync<Exception>(() => Client.ConnectAsync(config));
+        }
+    }
+
+    /// <summary>
+    /// A server that requires Extended Protection takes logins over TDS 8.0, bound to its certificate or not. Older
+    /// connections bind to the TLS session, which .NET does not tell.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SspiPackage.Ntlm, SspiBackend.Portable)]
+    [InlineData(SspiPackage.Kerberos, SspiBackend.Portable)]
+    [InlineData(SspiPackage.Ntlm, SspiBackend.System)]
+    [InlineData(SspiPackage.Negotiate, SspiBackend.System)]
+    public async Task Binds_the_login_to_the_certificate(SspiPackage package, SspiBackend backend)
+    {
+        Skip.If(
+            Environment.GetEnvironmentVariable("IRONSQL_LAB_EXTENDED_PROTECTION") != "required",
+            "IRONSQL_LAB_EXTENDED_PROTECTION is not \"required\"");
+        Skip.If(backend == SspiBackend.System && !OperatingSystem.IsWindows(), "Windows only");
+        foreach (var (strict, binds) in new[] { (true, true), (true, false), (false, true), (false, false) })
+        {
+            var config = Lab(strict ? "Encrypt=Strict" : "Encrypt=Mandatory", package);
+            var login = ((SqlCredentials.Integrated)config.Credentials).Options;
+            config = config with
+            {
+                Credentials = new SqlCredentials.Integrated(login with { Backend = backend, ChannelBinding = binds }),
+            };
+            var connecting = Client.ConnectAsync(config, new() { CertificateValidation = (_, _, _, _) => true });
+            if (strict)
+            {
+                await (await connecting).CloseAsync();
+            }
+            else
+            {
+                Assert.Equal(18452, (await Assert.ThrowsAsync<SqlException>(() => connecting)).Number);
+            }
+        }
+    }
+
     [SkippableTheory]
     [InlineData(true)]
     [InlineData(false)]
