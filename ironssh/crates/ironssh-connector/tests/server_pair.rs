@@ -1729,3 +1729,258 @@ fn a_client_identifies_itself_first() {
         .receive(b"GET / HTTP/1.1\r\n")
         .expect_err("not an identification");
 }
+
+/// The payload of a `keepalive@openssh.com` global request, which every peer answers.
+fn keepalive_request() -> ironssh_pdu::Message {
+    ironssh_pdu::Message::GlobalRequest(ironssh_pdu::GlobalRequest {
+        want_reply: true,
+        request: ironssh_pdu::GlobalRequestKind::Other {
+            name: "keepalive@openssh.com".to_owned(),
+            data: Vec::new(),
+        },
+    })
+}
+
+/// A disconnect during a key exchange waited for the end of it, which nobody waits for: the client never heard why
+/// (RFC 4253 section 7.1 allows the message then).
+#[test]
+fn a_disconnect_does_not_wait_for_the_key_exchange() {
+    use ironssh_connector::ConnectorError;
+    use ironssh_pdu::DisconnectReason;
+
+    let expect_reason = |result: Result<(), ConnectorError>, expected: &str| match result {
+        Err(ConnectorError::Disconnected { description, .. }) => assert_eq!(description, expected),
+        other => panic!("{other:?}"),
+    };
+
+    // Before the first one.
+    let config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    let mut client = ClientConnector::new(config).unwrap();
+    let mut server = ServerConnector::new(ServerConfig::new(ed25519())).unwrap();
+    server.disconnect(DisconnectReason::BY_APPLICATION, "too late").unwrap();
+    expect_reason(client.receive(&server.take_output()), "too late");
+
+    // In a later one.
+    let (mut client, mut server) = logged_in(|_| {});
+    server.rekey().unwrap();
+    server
+        .disconnect(DisconnectReason::BY_APPLICATION, "going down")
+        .unwrap();
+    expect_reason(client.receive(&server.take_output()), "going down");
+}
+
+/// The client's answers to the server's channel requests ended the connection.
+#[test]
+fn the_client_answers_the_servers_requests() {
+    use ironssh_pdu::ChannelRequestKind;
+
+    let (mut client, mut server) = logged_in(|_| {});
+    client.open_session().unwrap();
+    server.receive(&client.take_output()).unwrap();
+    let channel = ChannelId(0);
+    let request = ChannelRequestKind::Other {
+        name: "keepalive@openssh.com".to_owned(),
+        data: Vec::new(),
+    };
+    server.send_channel_request(channel, request, true).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    server.receive(&client.take_output()).unwrap();
+    let answers: Vec<ServerEvent> = core::iter::from_fn(|| server.poll_event()).collect();
+    assert_eq!(
+        answers,
+        [ServerEvent::ChannelRequestResult {
+            channel,
+            success: false
+        }]
+    );
+
+    // One answer per request.
+    send(
+        &mut client,
+        &ironssh_pdu::Message::ChannelSuccess(ironssh_pdu::ChannelSuccess {
+            recipient_channel: channel.0,
+        }),
+    );
+    assert!(server.receive(&client.take_output()).is_err());
+}
+
+/// The answers to requests that come during a key exchange wait for its end: a peer that starts one, or never answers
+/// ours, and goes on asking, made them pile up without bound.
+#[test]
+fn answers_held_by_a_key_exchange_are_bounded() {
+    const REQUESTS: usize = 100_000;
+
+    let (mut client, mut server) = logged_in(|_| {});
+    server.rekey().unwrap();
+    // The client does not see it, and goes on.
+    let mut held = Ok(());
+    for _ in 0..REQUESTS / 100 {
+        for _ in 0..100 {
+            send(&mut client, &keepalive_request());
+        }
+        held = server.receive(&client.take_output());
+        if held.is_err() {
+            break;
+        }
+    }
+    assert!(held.is_err(), "{REQUESTS} answers are held");
+
+    let (mut client, mut server) = logged_in(|_| {});
+    client.rekey().unwrap();
+    let request = ironssh_pdu::encode_vec(&keepalive_request()).unwrap();
+    let mut held = Ok(());
+    for _ in 0..REQUESTS / 100 {
+        for _ in 0..100 {
+            server.send_payload(&request).unwrap();
+        }
+        held = client.receive(&server.take_output());
+        if held.is_err() {
+            break;
+        }
+    }
+    assert!(held.is_err(), "{REQUESTS} answers are held");
+}
+
+/// OpenSSH says whether it supports the strict key exchange in the first one only: it stays in force, but was reported
+/// as off after the next.
+#[test]
+fn a_strict_key_exchange_stays_strict() {
+    let (mut client, mut server) = logged_in(|_| {});
+    assert!(client.negotiated().unwrap().strict_kex);
+    client.rekey().unwrap();
+    pump(&mut client, &mut server);
+    assert!(client.negotiated().unwrap().strict_kex);
+}
+
+/// Some servers answer a request that they do not know with `SSH_MSG_UNIMPLEMENTED`: it is an answer, or those that
+/// follow go to the wrong requests.
+#[test]
+fn an_unimplemented_request_is_refused() {
+    let (mut client, mut server) = logged_in(|config| config.delegate = true);
+    let results = |client: &mut ClientConnector| -> Vec<Event> {
+        core::iter::from_fn(|| client.poll_event())
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::GlobalRequestResult { .. } | Event::ChannelRequestResult { .. }
+                )
+            })
+            .collect()
+    };
+    // A strict key exchange starts the numbers again at 0: the service request, the `none` request, the login.
+    client.keepalive().unwrap();
+    client.tcpip_forward("localhost", 0).unwrap();
+    server.receive(&client.take_output()).unwrap();
+    let unimplemented = |sequence_number| {
+        ironssh_pdu::encode_vec(&ironssh_pdu::Message::Unimplemented(ironssh_pdu::Unimplemented {
+            sequence_number,
+        }))
+        .unwrap()
+    };
+    // About something else: no answer.
+    server.send_payload(&unimplemented(77)).unwrap();
+    server.send_payload(&unimplemented(3)).unwrap();
+    server.global_reply(Some(40_022u32.to_be_bytes().to_vec())).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    assert_eq!(
+        results(&mut client),
+        [
+            Event::GlobalRequestResult {
+                success: false,
+                data: Vec::new()
+            },
+            Event::GlobalRequestResult {
+                success: true,
+                data: 40_022u32.to_be_bytes().to_vec()
+            }
+        ]
+    );
+}
+
+/// Many channels that echo, while both sides start key exchanges all the time and the bytes arrive in slices of any size.
+#[test]
+fn many_channels_through_constant_rekeys() {
+    const CHANNELS: u32 = 40;
+    const LENGTH: usize = 300_000;
+
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.rekey_after_bytes = Some(200_000);
+    let mut server = ServerConnector::new(server_config).unwrap();
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config.rekey_after_bytes = Some(150_000);
+    let mut client = ClientConnector::new(config).unwrap();
+
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
+    };
+    let byte = |channel: u32, at: usize| u8::try_from((at * 7 + usize::try_from(channel).unwrap() * 13) % 251).unwrap();
+    let (mut to_server, mut to_client) = (Vec::new(), Vec::new());
+    let mut received = std::collections::BTreeMap::<u32, usize>::new();
+    let mut sent = std::collections::BTreeMap::<u32, usize>::new();
+    let (mut closed, mut rekeys, mut steps) = (0, 0, 0u32);
+    while closed < CHANNELS {
+        steps += 1;
+        assert!(steps < 2_000_000, "stuck: {closed} closed, {received:?}");
+        to_server.extend(client.take_output());
+        to_client.extend(server.take_output());
+        let count = random(60_000).min(to_server.len());
+        server.receive(&to_server[..count]).expect("server");
+        to_server.drain(..count);
+        while let Some(event) = server.poll_event() {
+            match event {
+                ServerEvent::Data { channel, data } => server.send_data(channel, &data).unwrap(),
+                ServerEvent::Eof(channel) => server.close(channel).unwrap(),
+                ServerEvent::KeyExchangeDone => rekeys += 1,
+                _ => {}
+            }
+        }
+        let count = random(60_000).min(to_client.len());
+        client.receive(&to_client[..count]).expect("client");
+        to_client.drain(..count);
+        while let Some(event) = client.poll_event() {
+            match event {
+                Event::Authenticated => {
+                    for _ in 0..CHANNELS {
+                        client.open_session().unwrap();
+                    }
+                }
+                Event::ChannelOpened(ChannelId(id)) => {
+                    sent.insert(id, 0);
+                }
+                Event::ChannelData {
+                    channel: ChannelId(id),
+                    data,
+                } => {
+                    let at = received.entry(id).or_default();
+                    for (i, value) in data.iter().enumerate() {
+                        assert_eq!(*value, byte(id, *at + i), "channel {id}");
+                    }
+                    *at += data.len();
+                }
+                Event::ChannelClosed(ChannelId(id)) => {
+                    assert_eq!(received.get(&id), Some(&LENGTH), "channel {id}");
+                    closed += 1;
+                }
+                _ => {}
+            }
+        }
+        for (&id, at) in &mut sent {
+            if *at < LENGTH && random(4) == 0 {
+                let count = (1 + random(20_000)).min(LENGTH - *at);
+                let data: Vec<u8> = (*at..*at + count).map(|at| byte(id, at)).collect();
+                client.send_data(ChannelId(id), &data).unwrap();
+                *at += count;
+                if *at == LENGTH {
+                    client.send_eof(ChannelId(id)).unwrap();
+                }
+            }
+        }
+    }
+    assert!(rekeys > 20, "{rekeys} key exchanges");
+}

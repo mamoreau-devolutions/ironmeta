@@ -31,7 +31,7 @@ use ironssh_pdu::{
 
 use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
-use crate::packet::{PacketLayer, take_front};
+use crate::packet::{Deferred, PacketLayer, take_front};
 use crate::{
     AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, Algorithms, ChannelId, ConnectorError, ConnectorResult, KerberosAcceptor,
     KerberosAcceptorSettings,
@@ -346,6 +346,11 @@ pub enum ServerEvent {
     ChannelConfirmed(ChannelId),
     /// ... or refused.
     ChannelRefused(ChannelId),
+    /// The client's answer to a [`ServerConnector::send_channel_request`] with `want_reply`, in their order.
+    ChannelRequestResult {
+        channel: ChannelId,
+        success: bool,
+    },
     /// A `direct-tcpip` channel to one of [`ServerConfig::direct_tcpip_targets`] (already accepted).
     DirectTcpip {
         channel: ChannelId,
@@ -406,6 +411,8 @@ struct Channel {
     eof_sent: bool,
     close_requested: bool,
     close_sent: bool,
+    /// Our requests that the client has yet to answer.
+    outstanding_requests: u32,
 }
 
 /// The server side of one connection.
@@ -429,7 +436,7 @@ pub struct ServerConnector {
     initial_kex_done: bool,
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
-    deferred: Vec<Vec<u8>>,
+    deferred: Deferred,
     /// Payload bytes either way since the last key exchange started, its own messages apart.
     bytes_since_kex: u64,
     /// The number of deferred payloads up to `SSH_MSG_USERAUTH_SUCCESS`, when it was sent during a key
@@ -501,7 +508,7 @@ impl ServerConnector {
             rsa_proof_algorithm: "rsa-sha2-512",
             initial_kex_done: false,
             session_id: None,
-            deferred: Vec::new(),
+            deferred: Deferred::default(),
             bytes_since_kex: 0,
             authenticated_after_deferred: None,
             authenticated: false,
@@ -537,11 +544,13 @@ impl ServerConnector {
 
     /// Sends `SSH_MSG_DISCONNECT` with `reason_code`; close the connection once the output is written.
     pub fn disconnect(&mut self, reason_code: DisconnectReason, description: &str) -> ConnectorResult<()> {
-        self.send(&Message::Disconnect(Disconnect {
+        // At once, also during a key exchange (RFC 4253 section 7.1): nobody waits for its end.
+        let payload = encode_vec(&Message::Disconnect(Disconnect {
             reason_code,
             description: description.to_owned(),
             language_tag: String::new(),
-        }))
+        }))?;
+        self.packets.send(&payload, &mut self.output)
     }
 
     /// Bytes to send to the client.
@@ -608,8 +617,7 @@ impl ServerConnector {
     /// every other message). Nothing checks it: it may break the connection on purpose.
     pub fn send_payload(&mut self, payload: &[u8]) -> ConnectorResult<()> {
         if self.kex_in_progress() {
-            self.deferred.push(payload.to_vec());
-            Ok(())
+            self.deferred.push(payload.to_vec())
         } else {
             self.packets.send(payload, &mut self.output)
         }
@@ -770,6 +778,7 @@ impl ServerConnector {
                 eof_sent: false,
                 close_requested: false,
                 close_sent: false,
+                outstanding_requests: 0,
             },
         );
         self.send(&Message::ChannelOpen(ChannelOpen {
@@ -964,8 +973,7 @@ impl ServerConnector {
     fn send(&mut self, message: &Message) -> ConnectorResult<()> {
         let payload = encode_vec(message)?;
         if self.kex_in_progress() {
-            self.deferred.push(payload);
-            Ok(())
+            self.deferred.push(payload)
         } else {
             self.count_bytes(payload.len());
             self.packets.send(&payload, &mut self.output)?;
@@ -1205,6 +1213,7 @@ impl ServerConnector {
                         eof_sent: false,
                         close_requested: false,
                         close_sent: false,
+                        outstanding_requests: 0,
                     },
                 );
                 match open.channel_type {
@@ -1372,11 +1381,26 @@ impl ServerConnector {
                 self.events.push_back(ServerEvent::Closed(ChannelId(id)));
                 Ok(())
             }
+            Message::ChannelSuccess(m) => self.handle_request_result(m.recipient_channel, true),
+            Message::ChannelFailure(m) => self.handle_request_result(m.recipient_channel, false),
             other => Err(ConnectorError::protocol(format!(
                 "unexpected message {} from the client",
                 other.number()
             ))),
         }
+    }
+
+    fn handle_request_result(&mut self, id: u32, success: bool) -> ConnectorResult<()> {
+        let channel = self.confirmed_channel(id)?;
+        if channel.outstanding_requests == 0 {
+            return Err(ConnectorError::protocol("channel request answer without a request"));
+        }
+        channel.outstanding_requests -= 1;
+        self.events.push_back(ServerEvent::ChannelRequestResult {
+            channel: ChannelId(id),
+            success,
+        });
+        Ok(())
     }
 
     fn handle_kex(&mut self, message: Message, payload: &[u8]) -> ConnectorResult<()> {
@@ -1476,7 +1500,7 @@ impl ServerConnector {
                 self.packets.set_opener(opener, compression, self.strict_kex);
                 self.initial_kex_done = true;
                 let authenticated_after = self.authenticated_after_deferred.take();
-                for (index, payload) in core::mem::take(&mut self.deferred).into_iter().enumerate() {
+                for (index, payload) in self.deferred.take().into_iter().enumerate() {
                     self.count_bytes(payload.len());
                     self.packets.send(&payload, &mut self.output)?;
                     if authenticated_after == Some(index + 1) {
@@ -1821,12 +1845,9 @@ impl ServerConnector {
         if core::mem::take(&mut self.auth_failure_counts) {
             self.auth_failures += 1;
             if self.auth_failures >= self.config.max_auth_tries {
-                self.send(&Message::Disconnect(Disconnect {
-                    reason_code: DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
-                    description: "too many authentication failures".to_owned(),
-                    language_tag: String::new(),
-                }))?;
-                return Err(ConnectorError::protocol("too many authentication failures"));
+                let reason = "too many authentication failures";
+                self.disconnect(DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE, reason)?;
+                return Err(ConnectorError::protocol(reason));
             }
         }
         let methods: NameList = self.offered_methods().into_iter().collect();
@@ -1864,7 +1885,7 @@ impl ServerConnector {
         self.queued_auth.clear();
         let payload = encode_vec(&Message::UserauthSuccess)?;
         if self.kex_in_progress() {
-            self.deferred.push(payload);
+            self.deferred.push(payload)?;
             self.authenticated_after_deferred = Some(self.deferred.len());
             return Ok(());
         }
@@ -1927,6 +1948,7 @@ impl ServerConnector {
                 eof_sent: false,
                 close_requested: false,
                 close_sent: false,
+                outstanding_requests: 0,
             },
         );
         self.send(&Message::ChannelOpenConfirmation(ChannelOpenConfirmation {
@@ -2000,7 +2022,8 @@ impl ServerConnector {
         self.socket_forwards.retain(|path| path != socket_path);
     }
 
-    /// Sends a channel request (such as `exit-signal`, or one relayed from elsewhere).
+    /// Sends a channel request (such as `exit-signal`, or one relayed from elsewhere). With `want_reply`,
+    /// [`ServerEvent::ChannelRequestResult`] follows, unless the client closes the channel first.
     pub fn send_channel_request(
         &mut self,
         channel: ChannelId,
@@ -2008,6 +2031,9 @@ impl ServerConnector {
         want_reply: bool,
     ) -> ConnectorResult<()> {
         let recipient_channel = self.peer_channel(channel)?;
+        if want_reply && let Some(channel) = self.channels.get_mut(&channel.0) {
+            channel.outstanding_requests += 1;
+        }
         self.send(&Message::ChannelRequest(ChannelRequest {
             recipient_channel,
             want_reply,

@@ -93,6 +93,10 @@ struct PendingForward {
     reply: Reply<u32>,
 }
 
+/// Answers and the like waiting for the server to read them above which nothing more is read from it: it asks without
+/// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
+const MAX_UNREAD_ANSWERS: usize = 4 << 20;
+
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
@@ -128,6 +132,8 @@ struct Driver<S> {
     /// Connector output not written yet: written a piece at a time while reading goes on, so a server that
     /// stops reading until it can send cannot deadlock the connection.
     out: Vec<u8>,
+    /// How much was added to `out` besides channel data since it was last empty.
+    control: usize,
     /// A flush is due once `out` is written.
     flush_due: bool,
     connector: ClientConnector,
@@ -157,7 +163,11 @@ enum Step {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn collect_output(&mut self) {
+        if self.out.is_empty() {
+            self.control = 0;
+        }
         if self.connector.has_output() {
+            self.control += self.connector.control_output_len();
             self.out.extend_from_slice(&self.connector.take_output());
         }
     }
@@ -542,7 +552,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         if let Poll::Ready(command) = commands.poll_next_unpin(cx) {
             return Poll::Ready(Ok(Step::Command(command)));
         }
-        if let Poll::Ready(read) = Pin::new(&mut self.stream).poll_read(cx, buf) {
+        if self.control < MAX_UNREAD_ANSWERS
+            && let Poll::Ready(read) = Pin::new(&mut self.stream).poll_read(cx, buf)
+        {
             return Poll::Ready(read.map(Step::Read).map_err(Into::into));
         }
         if !self.out.is_empty() {
@@ -632,6 +644,7 @@ where
         host_keys: std::sync::Arc::clone(&host_keys),
         stream,
         out: Vec::new(),
+        control: 0,
         flush_due: false,
         connector,
         opening: HashMap::new(),

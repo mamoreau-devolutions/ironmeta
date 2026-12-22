@@ -88,6 +88,8 @@ struct Driver<S> {
     /// Connector output not written to the stream yet. The session loop writes it a piece at a time while
     /// it keeps reading, so a server that stops reading until we read cannot deadlock the connection.
     out: Vec<u8>,
+    /// How much was added to `out` besides channel data since it was last empty.
+    control: usize,
     connector: ClientConnector,
     /// Channels being opened, with the sender their events will go to.
     opening: HashMap<ChannelId, (OpenReply, PendingChannel)>,
@@ -151,6 +153,10 @@ const MAX_REST: usize = 16 << 20;
 
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
+
+/// Answers and the like waiting for the server to read them above which nothing more is read from it: it asks without
+/// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
+const MAX_UNREAD_ANSWERS: usize = 4 << 20;
 
 /// Commands handled in one turn of the loop, besides the first.
 const COMMANDS_AT_ONCE: usize = 64;
@@ -227,7 +233,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 
     fn collect_output(&mut self) {
+        if self.out.is_empty() {
+            self.control = 0;
+        }
         if self.connector.has_output() {
+            self.control += self.connector.control_output_len();
             self.out.extend_from_slice(&self.connector.take_output());
         }
     }
@@ -711,6 +721,7 @@ pub(crate) async fn run<S>(
         reader,
         writer,
         out: Vec::new(),
+        control: 0,
         connector,
         opening: HashMap::new(),
         channels: HashMap::new(),
@@ -839,7 +850,7 @@ pub(crate) async fn run<S>(
                     break "disconnected by the client".to_owned();
                 }
             }
-            result = driver.reader.read(&mut buf) => {
+            result = driver.reader.read(&mut buf), if driver.control < MAX_UNREAD_ANSWERS => {
                 if let Err(e) = result.map_err(TokioError::from).and_then(|n| driver.received(&buf[..n])) {
                     break e.to_string();
                 }

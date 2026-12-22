@@ -63,7 +63,8 @@ pub use policy::{Allow, PolicyFilter, ProxyPolicy, SftpPolicy};
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
 /// Output waiting for one side to read it above which nothing more is read from that side: far more than the
-/// channel windows let through, so only a side that asks without reading the answers gets there.
+/// channel windows let through, so only a side that asks without reading the answers gets there. Nor from the client
+/// when it is the server's: what the client asks for waits there, and needs no window.
 const MAX_UNREAD: usize = 16 << 20;
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
@@ -454,15 +455,16 @@ impl<F: ProxyFilter> Relay<F> {
                 }
                 _ => None,
             };
+            let mut down_readable = down_out.len() < MAX_UNREAD;
             let (up_reader, up_writer) = match &mut self.up {
                 Some(up) => {
                     up.out.extend(up.connector.take_output());
+                    down_readable &= up.out.len() < MAX_UNREAD;
                     let reader = (up.out.len() < MAX_UNREAD).then_some(&mut up.reader);
                     (reader, Some((&mut up.writer, &mut up.out, &mut up.flush_due)))
                 }
                 None => (None, None),
             };
-            let down_readable = down_out.len() < MAX_UNREAD;
             tokio::select! {
                 () = sleep_until_optional(keepalive_at) => {
                     let Some((interval, count_max)) = keepalive else {

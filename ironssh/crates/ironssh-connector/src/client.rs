@@ -17,7 +17,7 @@ use ironssh_pdu::{
 
 use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
-use crate::packet::{PacketLayer, take_front};
+use crate::packet::{Deferred, PacketLayer, take_front};
 use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy};
 
 /// The window this client grants each channel, and the size it tops it back up to.
@@ -245,6 +245,8 @@ pub struct ClientConnector {
     preamble_len: usize,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// The bytes of `output` that carry no channel data.
+    control_len: usize,
     packets: PacketLayer,
     kex: KexState,
     /// Whether the first key exchange finished.
@@ -257,7 +259,7 @@ pub struct ClientConnector {
     negotiated: Option<NegotiatedAlgorithms>,
     server_sig_algs: Option<NameList>,
     /// Messages held back while a key exchange runs.
-    deferred: Vec<Vec<u8>>,
+    deferred: Deferred,
     auth: AuthState,
     tried_methods: Vec<AuthMethodKind>,
     /// The next private key `publickey` tries.
@@ -270,6 +272,8 @@ pub struct ClientConnector {
     /// Global requests sent with `want_reply` and not answered yet, with the `tcpip-forward` port each asked
     /// for (`Some` only for those).
     pending_global: VecDeque<PendingGlobal>,
+    /// The sequence numbers of those that went out, in the same order: the others wait for a key exchange.
+    global_request_seqs: VecDeque<u32>,
     /// Whether the server's `hostkeys-00@openssh.com` was handled (only the first one is).
     host_keys_seen: bool,
     /// Ports the server listens on for us: `forwarded-tcpip` channels to other ports are refused.
@@ -303,6 +307,15 @@ fn is_kex_message(number: u8) -> bool {
     matches!(number, 1..=4 | 20..=49)
 }
 
+/// Whether `payload` is a `SSH_MSG_GLOBAL_REQUEST` with `want_reply`.
+fn is_global_request_to_answer(payload: &[u8]) -> bool {
+    let Some((&msg::GLOBAL_REQUEST, rest)) = payload.split_first() else {
+        return false;
+    };
+    let mut rest = ironssh_pdu::ReadCursor::new(rest);
+    rest.read_string().is_ok() && rest.read_bool().unwrap_or(false)
+}
+
 impl ClientConnector {
     /// Starts a connection: the identification line and the first `KEXINIT` are ready to send right away.
     pub fn new(config: Config) -> ConnectorResult<Self> {
@@ -314,6 +327,7 @@ impl ClientConnector {
             preamble_len: 0,
             input: Vec::new(),
             output: Vec::new(),
+            control_len: 0,
             packets: PacketLayer::new(),
             kex: KexState::Idle,
             initial_kex_done: false,
@@ -323,7 +337,7 @@ impl ClientConnector {
             host_key: None,
             negotiated: None,
             server_sig_algs: None,
-            deferred: Vec::new(),
+            deferred: Deferred::default(),
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
             next_key: 0,
@@ -331,6 +345,7 @@ impl ClientConnector {
             gssapi: None,
             bytes_since_kex: 0,
             pending_global: VecDeque::new(),
+            global_request_seqs: VecDeque::new(),
             host_keys_seen: false,
             remote_forwards: Vec::new(),
             remote_socket_forwards: Vec::new(),
@@ -355,7 +370,15 @@ impl ClientConnector {
 
     /// Bytes to write to the server.
     pub fn take_output(&mut self) -> Vec<u8> {
+        self.control_len = 0;
         core::mem::take(&mut self.output)
+    }
+
+    /// The bytes that [`take_output`](Self::take_output) would return besides channel data, most of them answers. Data
+    /// waits for the server's window, but nothing holds the answers to a server that asks and does not read them: stop
+    /// reading from it while too many are not written yet.
+    pub fn control_output_len(&self) -> usize {
+        self.control_len
     }
 
     pub fn has_output(&self) -> bool {
@@ -525,14 +548,26 @@ impl ClientConnector {
     fn send_payload(&mut self, payload: Vec<u8>) -> ConnectorResult<()> {
         let number = payload.first().copied().unwrap_or_default();
         if !matches!(self.kex, KexState::Idle) && !is_kex_message(number) {
-            self.deferred.push(payload);
-            return Ok(());
+            return self.deferred.push(payload);
         }
-        if !is_kex_message(number) {
+        self.transmit(&payload)?;
+        self.rekey_if_due()
+    }
+
+    /// Sends a message, whatever the state.
+    fn transmit(&mut self, payload: &[u8]) -> ConnectorResult<()> {
+        if !is_kex_message(payload.first().copied().unwrap_or_default()) {
             self.count_bytes(payload.len());
         }
-        self.packets.send(&payload, &mut self.output)?;
-        self.rekey_if_due()
+        if is_global_request_to_answer(payload) {
+            self.global_request_seqs.push_back(self.packets.next_send_seq());
+        }
+        let before = self.output.len();
+        self.packets.send(payload, &mut self.output)?;
+        if !matches!(payload.first(), Some(&(msg::CHANNEL_DATA | msg::CHANNEL_EXTENDED_DATA))) {
+            self.control_len += self.output.len() - before;
+        }
+        Ok(())
     }
 
     /// The configured host key algorithms; with a `known_hosts` policy, those whose key type is listed for the
@@ -626,6 +661,12 @@ impl ClientConnector {
                     return Err(ConnectorError::protocol(
                         "unexpected message during a strict key exchange",
                     ));
+                }
+                // Some servers answer the global requests they do not know with this. They answer in order.
+                if let Message::Unimplemented(m) = &message
+                    && self.global_request_seqs.front() == Some(&m.sequence_number)
+                {
+                    return self.handle_global_result(false, Vec::new());
                 }
                 return Ok(());
             }
@@ -763,7 +804,7 @@ impl ClientConnector {
                 let Message::KexInit(client) = client else {
                     unreachable!("our own KEXINIT");
                 };
-                let negotiated = negotiate(&client, &server)?;
+                let mut negotiated = negotiate(&client, &server)?;
                 if !self.initial_kex_done {
                     self.strict_kex = negotiated.strict_kex && client.kex_algorithms.contains(KEX_STRICT_C);
                     // Strict key exchange: the server's KEXINIT must be its very first packet.
@@ -772,6 +813,11 @@ impl ClientConnector {
                             "strict key exchange: KEXINIT was not the first packet",
                         ));
                     }
+                }
+                // Announced in the first key exchange only, for all of them.
+                negotiated.strict_kex = self.strict_kex;
+                if let Some(earlier) = &self.negotiated {
+                    negotiated.server_ext_info = earlier.server_ext_info;
                 }
                 // Every implemented method has the ECDH message shape.
                 let exchange = EcdhExchange::generate(negotiated.kex)?;
@@ -854,11 +900,8 @@ impl ClientConnector {
                 self.negotiated = Some(negotiated);
                 let first = !self.initial_kex_done;
                 self.initial_kex_done = true;
-                for payload in core::mem::take(&mut self.deferred) {
-                    if !is_kex_message(payload.first().copied().unwrap_or_default()) {
-                        self.count_bytes(payload.len());
-                    }
-                    self.packets.send(&payload, &mut self.output)?;
+                for payload in self.deferred.take() {
+                    self.transmit(&payload)?;
                 }
                 self.flush_channels()?;
                 self.events.push_back(Event::KeyExchangeDone);
@@ -1559,6 +1602,7 @@ impl ClientConnector {
     }
 
     fn handle_global_result(&mut self, success: bool, data: Vec<u8>) -> ConnectorResult<()> {
+        self.global_request_seqs.pop_front();
         let forward = match self.pending_global.pop_front() {
             Some(PendingGlobal::Application(forward)) => forward,
             Some(PendingGlobal::HostKeysProve { known, to_prove }) => {

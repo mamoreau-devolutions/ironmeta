@@ -25,6 +25,40 @@ pub(crate) struct PacketLayer {
 /// [RFC 4344]: https://www.rfc-editor.org/rfc/rfc4344#section-3.1
 const MAX_PACKETS_PER_KEY: u64 = 1 << 31;
 
+/// The most the messages held by a key exchange may take, each with an allowance for its own overhead. A peer that keeps
+/// to the protocol gets nowhere near: the data of the channels waits elsewhere.
+const MAX_DEFERRED: usize = 1 << 20;
+const DEFERRED_OVERHEAD: usize = 64;
+
+/// The messages that wait for the end of a key exchange.
+#[derive(Default)]
+pub(crate) struct Deferred {
+    payloads: Vec<Vec<u8>>,
+    size: usize,
+}
+
+impl Deferred {
+    /// Fails when there are too many: a peer that goes on asking and never ends the key exchange would fill the memory
+    /// with the answers.
+    pub(crate) fn push(&mut self, payload: Vec<u8>) -> ConnectorResult<()> {
+        self.size += payload.len() + DEFERRED_OVERHEAD;
+        if self.size > MAX_DEFERRED {
+            return Err(ConnectorError::protocol("too many messages wait for the key exchange"));
+        }
+        self.payloads.push(payload);
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.payloads.len()
+    }
+
+    pub(crate) fn take(&mut self) -> Vec<Vec<u8>> {
+        self.size = 0;
+        core::mem::take(&mut self.payloads)
+    }
+}
+
 impl PacketLayer {
     pub(crate) fn new() -> Self {
         Self {
@@ -60,6 +94,11 @@ impl PacketLayer {
         self.sent += 1;
         output.extend_from_slice(&packet);
         Ok(())
+    }
+
+    /// The sequence number of the next packet to go out.
+    pub(crate) fn next_send_seq(&self) -> u32 {
+        self.send_seq
     }
 
     /// Takes one whole packet from the front of `input`, which then starts after it, returning its sequence number and

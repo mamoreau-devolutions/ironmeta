@@ -812,3 +812,86 @@ async fn keepalive_intervals_that_mean_never() {
             .expect("the connection is still there");
     }
 }
+
+/// Writes to `stream` whatever `next` gives, reading nothing, until the peer takes no more for a second, or `most` bytes.
+async fn flood(stream: &mut DuplexStream, most: usize, mut next: impl FnMut() -> Vec<u8>) -> usize {
+    let mut taken = 0;
+    while taken < most {
+        let output = next();
+        match tokio::time::timeout(Duration::from_secs(1), stream.write_all(&output)).await {
+            Ok(written) => written.unwrap(),
+            Err(_) => break,
+        }
+        taken += output.len();
+    }
+    taken
+}
+
+/// What a client asks for reaches a server that reads nothing (or is slower) only in the memory of the proxy, which had no
+/// bound: channel data waits for the server's window, and requests for nothing.
+#[tokio::test]
+async fn requests_for_a_stalled_server_hold_the_client_back() {
+    const MOST: usize = 48 << 20;
+
+    let (stream, _) = proxied(|_, event| match event {
+        ServerEvent::DirectTcpip { .. } => Duration::from_secs(3600),
+        _ => Duration::ZERO,
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    client
+        .connector
+        .open_direct_tcpip("echo", 7, "198.51.100.7", 5555)
+        .unwrap();
+    client.send().await;
+    let SlowClient { connector, mut stream } = client;
+    let mut connector = connector;
+    let taken = flood(&mut stream, MOST, || {
+        let request = GlobalRequestKind::Other {
+            name: "flood@example.com".to_owned(),
+            data: vec![0; 128 * 1024],
+        };
+        connector.global_request(request, false).unwrap();
+        connector.take_output()
+    })
+    .await;
+    assert!(taken < MOST, "the proxy took {taken} bytes");
+}
+
+/// The answers to a server that asks and reads nothing filled the memory of the client.
+#[tokio::test]
+async fn answers_a_server_does_not_read_are_bounded() {
+    const MOST: usize = 24 << 20;
+
+    let mut server_config = server_config();
+    server_config.rekey_after_bytes = None;
+    let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
+    let server = tokio::spawn(async move {
+        let mut server = ServerConnector::new(server_config).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        while !server.is_authenticated() {
+            let n = stream.read(&mut buf).await.unwrap();
+            server.receive(&buf[..n]).unwrap();
+            stream.write_all(&server.take_output()).await.unwrap();
+        }
+        let request = ironssh_pdu::encode_vec(&ironssh_pdu::Message::GlobalRequest(ironssh_pdu::GlobalRequest {
+            want_reply: true,
+            request: GlobalRequestKind::Other {
+                name: "x".to_owned(),
+                data: Vec::new(),
+            },
+        }))
+        .unwrap();
+        flood(&mut stream, MOST, || {
+            for _ in 0..1000 {
+                server.send_payload(&request).unwrap();
+            }
+            server.take_output()
+        })
+        .await
+    });
+    let mut config = common::injected_config();
+    config.rekey_after_bytes = None;
+    let _client = Client::connect_stream(client_end, config).await.expect("login");
+    let taken = server.await.unwrap();
+    assert!(taken < MOST, "the client took {taken} bytes");
+}
