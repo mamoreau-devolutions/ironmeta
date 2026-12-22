@@ -8,6 +8,9 @@
 //!
 //! [MS-CSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cssp/
 //! [MS-WSMV]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/
+//!
+//! TLS 1.2 only: Windows' CredSSP does not negotiate TLS 1.3, and the WinRM framing of sealed messages counts the
+//! 16-octet tag of a TLS 1.2 record as their signature. So CredSSP has no post-quantum key exchange; HTTPS does.
 
 use std::io::{self, Read as _, Write as _};
 use std::sync::Arc;

@@ -234,3 +234,61 @@ async fn a_silent_client_is_dropped_before_the_handshake() {
         .expect("the server closes the connection");
     assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
 }
+
+/// The server's HTTPS (also the proxy's client leg, `WinRmProxy::bind_tls`) negotiates TLS 1.3 with the hybrid
+/// post-quantum X25519MLKEM768 key exchange when the client offers it, and falls back to a classical group with a
+/// client that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn post_quantum_key_exchange_by_default() {
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+    let (ca, chain, key) = certificates(HashAlgorithm::SHA2_256);
+    let mut repository = Repository::new();
+    repository.add(
+        "root\\cimv2",
+        Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("ironwmi TLS OS".into())),
+    );
+    let server = WinRmServer::start_tls(ServerConfig::with_user("alice", "s3cret!"), repository, chain, key)
+        .await
+        .unwrap();
+    let address = server.address();
+    let handshake = |config: Arc<rustls::ClientConfig>| async move {
+        let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = tokio_rustls::TlsConnector::from(config)
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        let (_, connection) = tls.get_ref();
+        (
+            connection.protocol_version(),
+            connection.negotiated_key_exchange_group().map(|g| g.name()),
+        )
+    };
+    assert_eq!(
+        handshake(client_config(&ca)).await,
+        (Some(rustls::ProtocolVersion::TLSv1_3), Some(NamedGroup::X25519MLKEM768))
+    );
+
+    // A classical-only client gets X25519, and WinRM works over it.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(ca.clone())).unwrap();
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519];
+    let classical = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    assert_eq!(handshake(Arc::clone(&classical)).await.1, Some(NamedGroup::X25519));
+    let host = format!("localhost:{}", server.address().port());
+    let credentials = Credentials::new("alice".to_owned(), "s3cret!".to_owned());
+    let mut client = WinRmClient::connect_https(&host, credentials, "root\\cimv2", classical)
+        .await
+        .unwrap();
+    let os = client.query("SELECT * FROM Win32_OperatingSystem").await.unwrap();
+    assert_eq!(os[0].text("Caption"), Some("ironwmi TLS OS"));
+}

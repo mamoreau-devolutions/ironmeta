@@ -4,6 +4,9 @@
 //!
 //! The server certificate is not checked against a CA: CredSSP binds the TLS session to the authenticated
 //! server through the public key echoed in `pubKeyAuth`, as for RDP.
+//!
+//! TLS 1.2 only: Windows' CredSSP does not negotiate TLS 1.3, and the WinRM framing of sealed messages counts the
+//! 16-octet tag of a TLS 1.2 record as their signature. So CredSSP has no post-quantum key exchange; HTTPS does.
 
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;

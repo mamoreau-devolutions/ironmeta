@@ -151,6 +151,14 @@ most 16 KiB, `multipart/x-multi-encrypted` when there are several). The certific
 the `pubKeyAuth` binding authenticates it, as for RDP. Its key is 1024-bit RSA, which only PKCS #1 v1.5
 verifies, so the client offers PKCS #1 and ECDSA signature schemes only.
 
+CredSSP stays on TLS 1.2, so it has no post-quantum key exchange (TLS 1.2 has no ML-KEM groups). Windows'
+CredSSP answers TLS 1.2 even to a client offering TLS 1.3 (seen on a Windows 11 host whose HTTPS listener
+does negotiate TLS 1.3), and the `HTTP-CredSSP-session-encrypted` framing takes the 16-octet AEAD tag of a
+TLS 1.2 record as the message's signature: a TLS 1.3 record's trailer is 17 octets (the inner content type),
+which no Windows peer would agree on. HTTPS (`connect_https`, and the server's and proxy's `start_tls` /
+`bind_tls`) uses rustls' aws-lc-rs defaults: TLS 1.3 with the hybrid X25519MLKEM768 group first, falling back
+to classical groups and to TLS 1.2 with peers that lack them.
+
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [MS-WMIO]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmio/
 [MS-WMI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmi/
