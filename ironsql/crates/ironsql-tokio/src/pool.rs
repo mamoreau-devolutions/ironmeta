@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::client::Timeouts;
 use crate::{Client, Config, Error, Result};
 
 type ConnectFuture = Pin<Box<dyn Future<Output = Result<Client>> + Send>>;
@@ -89,6 +90,8 @@ pub struct PoolStatus {
 
 struct Idle {
     client: Client,
+    /// The timeouts the connection was opened with.
+    timeouts: Timeouts,
     created: Instant,
     since: Instant,
 }
@@ -132,7 +135,8 @@ impl Inner {
 /// The pool keeps idle connections and hands them out with [`Pool::get`]. A connection goes back to the pool
 /// when its [`PooledClient`] is dropped, and its session state is reset (`RESETCONNECTION`) before its next
 /// request: temporary tables, `SET` options, open transactions and prepared statements of the previous user are
-/// gone. Broken connections are dropped instead of being returned.
+/// gone. So are the timeouts and the notification subscription the previous user set on the client. Broken connections
+/// are dropped instead of being returned.
 ///
 /// ```no_run
 /// use ironsql_tokio::Pool;
@@ -251,6 +255,7 @@ impl Pool {
             };
             let Some(Idle {
                 mut client,
+                timeouts,
                 created,
                 since,
             }) = idle
@@ -261,14 +266,21 @@ impl Pool {
             let mut reservation = Reservation { inner, kept: false };
             if self.revive(&mut client, created, since).await {
                 reservation.kept = true;
-                return Ok(PooledClient::new(client, created, Arc::clone(inner), permit));
+                return Ok(PooledClient::new(client, timeouts, created, Arc::clone(inner), permit));
             }
         }
 
         let mut reservation = Reservation { inner, kept: false };
         let client = (inner.connect)().await?;
         reservation.kept = true;
-        Ok(PooledClient::new(client, Instant::now(), Arc::clone(inner), permit))
+        let timeouts = client.timeouts();
+        Ok(PooledClient::new(
+            client,
+            timeouts,
+            Instant::now(),
+            Arc::clone(inner),
+            permit,
+        ))
     }
 
     /// Makes an idle connection ready for a new user; `false` when it must be closed instead.
@@ -305,6 +317,7 @@ impl Drop for Reservation<'_> {
 /// A connection taken from a [`Pool`]. It dereferences to [`Client`], and goes back to the pool when dropped.
 pub struct PooledClient {
     client: Option<Client>,
+    timeouts: Timeouts,
     created: Instant,
     pool: Arc<Inner>,
     _permit: OwnedSemaphorePermit,
@@ -320,9 +333,16 @@ impl fmt::Debug for PooledClient {
 }
 
 impl PooledClient {
-    fn new(client: Client, created: Instant, pool: Arc<Inner>, permit: OwnedSemaphorePermit) -> Self {
+    fn new(
+        client: Client,
+        timeouts: Timeouts,
+        created: Instant,
+        pool: Arc<Inner>,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
         Self {
             client: Some(client),
+            timeouts,
             created,
             pool,
             _permit: permit,
@@ -366,9 +386,10 @@ impl Drop for PooledClient {
             self.pool.closed_one();
             return;
         }
-        client.reset_connection();
+        client.recycle(self.timeouts);
         self.pool.state().idle.push(Idle {
             client,
+            timeouts: self.timeouts,
             created: self.created,
             since: Instant::now(),
         });

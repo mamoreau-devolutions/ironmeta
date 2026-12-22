@@ -47,7 +47,7 @@ impl EncryptionType {
 }
 
 /// A column encryption key, encrypted with one column master key (`EncryptionKeyValue`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EncryptionKeyValue {
     pub encrypted_key: Vec<u8>,
     /// The key store provider: `MSSQL_CERTIFICATE_STORE`, `AZURE_KEY_VAULT`, ...

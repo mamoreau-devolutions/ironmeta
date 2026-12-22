@@ -9,6 +9,27 @@ const TVP_ROW_TOKEN: u8 = 0x01;
 const TVP_END_TOKEN: u8 = 0x00;
 const TVP_ORDER_UNIQUE_TOKEN: u8 = 0x10;
 const NAME: &str = "TVP";
+/// Most columns of a table ([MS-TDS] 2.2.5.5.5.1).
+const MAX_COLUMNS: u16 = 1024;
+
+/// How many more values that take no bytes (those of columns sent as their default) a request may hold. A row is one
+/// byte then, whatever its number of columns: without a limit, a small message decodes to gigabytes.
+pub(crate) struct EmptyCells(usize);
+
+impl EmptyCells {
+    /// For a request with `len` bytes left.
+    pub(crate) fn for_request(len: usize) -> Self {
+        Self(len.saturating_add(4 << 20))
+    }
+
+    fn take(&mut self) -> DecodeResult<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or_else(|| DecodeError::invalid_field(NAME, "TVP_ROW", "too many values of default columns"))?;
+        Ok(())
+    }
+}
 
 /// A column of a table-valued parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +76,11 @@ impl TableValuedParameter {
 
     /// Decodes a TVP_TYPE_INFO and its rows. Values of default columns are `Null`.
     pub fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        let mut empty = EmptyCells::for_request(src.remaining().len());
+        Self::decode_within(src, &mut empty)
+    }
+
+    pub(crate) fn decode_within(src: &mut ReadCursor<'_>, empty: &mut EmptyCells) -> DecodeResult<Self> {
         let ty = src.read_u8()?;
         if ty != DataType::Tvp as u8 {
             return Err(DecodeError::invalid_field(
@@ -70,6 +96,9 @@ impl TableValuedParameter {
         let count = src.read_u16()?;
         let mut columns = Vec::new();
         if count != 0xFFFF {
+            if count > MAX_COLUMNS {
+                return Err(DecodeError::invalid_field(NAME, "Count", format!("{count} columns")));
+            }
             for _ in 0..count {
                 let _user_type = src.read_u32()?;
                 let flags = src.read_u16()?;
@@ -121,11 +150,15 @@ impl TableValuedParameter {
                 TVP_ROW_TOKEN => {
                     let mut row = Vec::with_capacity(columns.len());
                     for column in &columns {
+                        let before = src.remaining().len();
                         row.push(if column.default {
                             SqlValue::Null
                         } else {
                             decode_value_no_textptr(src, &column.type_info)?
                         });
+                        if src.remaining().len() == before {
+                            empty.take()?;
+                        }
                     }
                     rows.push(row);
                 }

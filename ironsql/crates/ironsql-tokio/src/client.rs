@@ -54,6 +54,13 @@ impl ResponseReader {
 /// How long the server has to acknowledge an attention by default, as in SqlClient ([MS-TDS] 3.2.2, note 74).
 const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The timeouts of a connection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timeouts {
+    command: Option<Duration>,
+    cancel: Option<Duration>,
+}
+
 /// A connection to SQL Server.
 #[derive(Debug)]
 pub struct Client {
@@ -399,6 +406,10 @@ impl Client {
         self.cancel_timeout = timeout;
     }
 
+    pub fn cancel_timeout(&self) -> Option<Duration> {
+        self.cancel_timeout
+    }
+
     /// Resets the session state (like `sp_reset_connection`) with the next request, as connection pools do.
     /// Statements prepared on the connection are released by the reset and prepared again when they next run.
     pub fn reset_connection(&mut self) {
@@ -406,6 +417,23 @@ impl Client {
         self.prepared.clear();
         // The reset ends any transaction, so the next request must not name it.
         self.transaction.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn timeouts(&self) -> Timeouts {
+        Timeouts {
+            command: self.command_timeout,
+            cancel: self.cancel_timeout,
+        }
+    }
+
+    /// Clears what a pooled connection's user set on it, so that the next one does not get it: the session is reset,
+    /// the timeouts are those the connection was opened with, and nothing is left for "the next request".
+    pub(crate) fn recycle(&mut self, timeouts: Timeouts) {
+        self.reset_connection();
+        self.command_timeout = timeouts.command;
+        self.cancel_timeout = timeouts.cancel;
+        self.notification = None;
+        self.parameter_encryption = None;
     }
 
     /// `true` while a response has not been read to its end (a dropped `QueryStream`, or a cancellation not
@@ -875,8 +903,14 @@ impl Client {
                 | EnvChange::TransactionEnded(_)
                 | EnvChange::DefectTransaction(_) => self.transaction.store(0, Ordering::Relaxed),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
-                // A reset returns the session to the login's state, without a database change of its own.
-                EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
+                // A reset returns the session to the first login's state (`info` is a recovery login's after a
+                // recovery), without a database change of its own.
+                EnvChange::ResetConnectionAck => {
+                    self.database = match &self.recovery {
+                        Some(recovery) => recovery.initial_database().map(str::to_owned),
+                        None => self.info.database.clone(),
+                    }
+                }
                 EnvChange::PacketSize { new, .. } => match self.info.effective_packet_size(*new) {
                     Some(size) => self.io.packet_size = size,
                     // Packets out of bounds could not be framed: the current size stays.

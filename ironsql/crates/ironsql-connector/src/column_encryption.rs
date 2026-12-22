@@ -311,14 +311,14 @@ impl KeyStoreProvider for RsaKeyStoreProvider {
     }
 }
 
-type KeyId = (u32, u32, u32, u64);
-
 /// The key store providers of a connection and the column encryption keys they decrypted: decrypts result
 /// values and encrypts parameters.
 #[derive(Clone, Default)]
 pub struct ColumnEncryption {
     providers: Vec<Arc<dyn KeyStoreProvider>>,
-    keys: Arc<Mutex<HashMap<KeyId, Arc<CellKey>>>>,
+    /// The decrypted keys, by what they were decrypted from: the ids are a server's own, and connections to several
+    /// servers may share the cache.
+    keys: Arc<Mutex<HashMap<EncryptionKeyValue, Arc<CellKey>>>>,
 }
 
 impl fmt::Debug for ColumnEncryption {
@@ -357,9 +357,11 @@ impl ColumnEncryption {
 
     /// The cell key of a column encryption key, decrypted by the first provider that knows one of its master keys.
     pub fn cell_key(&self, info: &EncryptionKeyInfo) -> Result<Arc<CellKey>> {
-        let id = (info.database_id, info.cek_id, info.cek_version, info.cek_md_version);
-        if let Some(key) = self.keys.lock().expect("not poisoned").get(&id) {
-            return Ok(Arc::clone(key));
+        {
+            let keys = self.keys.lock().expect("not poisoned");
+            if let Some(key) = info.values.iter().find_map(|value| keys.get(value)) {
+                return Ok(Arc::clone(key));
+            }
         }
         let mut errors = Vec::new();
         for value in &info.values {
@@ -377,7 +379,10 @@ impl ColumnEncryption {
             {
                 Ok(key) => {
                     let key = Arc::new(key);
-                    self.keys.lock().expect("not poisoned").insert(id, Arc::clone(&key));
+                    self.keys
+                        .lock()
+                        .expect("not poisoned")
+                        .insert(value.clone(), Arc::clone(&key));
                     return Ok(key);
                 }
                 Err(error) => errors.push(format!("{} {}: {}", value.key_store_name, value.key_path, error.0)),
@@ -775,6 +780,35 @@ mod tests {
             .decrypt_value(&crypto, None, &SqlValue::Binary(vec![1; 65]))
             .unwrap_err();
         assert!(error.0.contains("no provider"), "{error}");
+    }
+
+    /// Two servers number their keys alike: the one a connection decrypted is not used for the other.
+    #[test]
+    fn keys_of_two_servers_with_the_same_ids() {
+        let master = master_key();
+        let key = |cek: &[u8]| EncryptionKeyInfo {
+            database_id: 5,
+            cek_id: 1,
+            cek_version: 1,
+            cek_md_version: 42,
+            values: vec![EncryptionKeyValue {
+                encrypted_key: encrypt_column_encryption_key(PATH, cek, &master).unwrap(),
+                key_store_name: String::from(CERTIFICATE_STORE),
+                key_path: String::from(PATH),
+                algorithm: String::from(RSA_OAEP),
+            }],
+        };
+        let (first, second) = (key(&[3; 32]), key(&[4; 32]));
+        let encryption = ColumnEncryption::new().with_provider(Arc::new(
+            RsaKeyStoreProvider::new(CERTIFICATE_STORE).with_key(PATH, master),
+        ));
+        let one = encryption.cell_key(&first).unwrap();
+        // Connections to both share the cache when their configurations are clones.
+        let other = encryption.cell_key(&second).unwrap();
+        let cell = other.encrypt(b"hello", EncryptionType::Randomized).unwrap();
+        assert!(one.decrypt(&cell).is_err());
+        assert_eq!(CellKey::new(&[4; 32]).unwrap().decrypt(&cell).unwrap(), b"hello");
+        assert!(Arc::ptr_eq(&one, &encryption.cell_key(&first).unwrap()), "cached");
     }
 
     /// Values SQL Server's .NET driver (System.Data.SqlClient) encrypted deterministically with the column

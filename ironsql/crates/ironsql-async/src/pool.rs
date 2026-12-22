@@ -245,7 +245,7 @@ impl Drop for Slot {
 ///
 /// A connection goes back to the pool when its [`PooledClient`] is dropped, and its session state is reset
 /// (`RESETCONNECTION`) before its next request: temporary tables, `SET` options, open transactions and prepared
-/// statements of the previous user are gone. Broken connections are dropped instead of being returned. A
+/// statements of the previous user are gone, and so is a notification subscription no request took. Broken connections are dropped instead of being returned. A
 /// response the previous user did not read to its end is cancelled before the connection is handed out again.
 #[derive(Clone)]
 pub struct Pool {
@@ -463,7 +463,7 @@ impl Drop for PooledClient {
             inner.closed_one();
             return;
         }
-        client.reset_connection();
+        client.recycle();
         let since = inner.now();
         inner.state.borrow_mut().idle.push(Idle {
             client,

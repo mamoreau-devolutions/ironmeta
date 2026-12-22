@@ -94,6 +94,8 @@ pub struct Session {
     prepared: HashMap<i32, Prepared>,
     next_handle: i32,
     language: String,
+    /// Language after login, and after a reset.
+    initial_language: String,
     /// Database after login, and after a reset.
     initial_database: String,
     /// Session state, reported with SESSIONSTATE when session recovery was negotiated.
@@ -122,6 +124,12 @@ impl Session {
                 .map(|entry| (entry.id, entry.value.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
+        // The recovery login names the language only when it differs from the initial one.
+        let initial_language = info
+            .recovered
+            .as_ref()
+            .and_then(|recovered| recovered.initial.language.clone())
+            .unwrap_or_else(|| info.language.clone());
         let (initial_states, states, initial_database) = match &info.recovered {
             Some(recovered) => {
                 let initial = to_map(&recovered.initial.states);
@@ -144,6 +152,7 @@ impl Session {
             id,
             database: info.database.clone(),
             language: info.language.clone(),
+            initial_language,
             initial_database,
             info,
             transaction: Arc::new(std::sync::Mutex::new(Transaction {
@@ -173,6 +182,7 @@ impl Session {
             prepared: self.prepared.clone(),
             next_handle: self.next_handle,
             language: self.language.clone(),
+            initial_language: self.initial_language.clone(),
             initial_database: self.initial_database.clone(),
             initial_states: self.initial_states.clone(),
             states: self.states.clone(),
@@ -309,6 +319,7 @@ impl Session {
     fn reset(&mut self) {
         self.set_transaction(0);
         self.database.clone_from(&self.initial_database);
+        self.language.clone_from(&self.initial_language);
         self.prepared.clear();
         self.resets += 1;
         // Both sides go back to the initial session state ([MS-TDS] 2.2.6.4).

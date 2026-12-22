@@ -606,10 +606,9 @@ impl SqlStream {
             .await;
             return Ok(());
         }
-        let Some(state) = self.state.borrow_mut().take() else {
+        let Some((state, mut lease)) = self.take()? else {
             return Ok(());
         };
-        let mut lease = self.shared.lease()?;
         state
             .attach(lease.client())
             .map_err(js_error)?
@@ -634,6 +633,16 @@ impl Drop for ReadGuard<'_> {
 }
 
 impl SqlStream {
+    /// The stream's state and the session's client, for a call; `None` once the stream ended. A busy session is an
+    /// error that leaves the stream as it was: it did not end.
+    fn take(&self) -> Result<Option<(DetachedStream, Lease<'_>)>, JsValue> {
+        if self.state.borrow().is_none() {
+            return Ok(None);
+        }
+        let lease = self.shared.lease()?;
+        Ok(self.state.borrow_mut().take().map(|state| (state, lease)))
+    }
+
     /// The next item (row), with the stream attached to the session's client for the call. The stream ends with
     /// the response, with an error, or with a cancel, which this read then sends.
     async fn advance(&self, rows_only: bool) -> Result<Option<QueryItem>, JsValue> {
@@ -642,10 +651,9 @@ impl SqlStream {
                 "the stream is busy: wait for its pending next() before the next one",
             ));
         }
-        let Some(state) = self.state.borrow_mut().take() else {
+        let Some((state, mut lease)) = self.take()? else {
             return Ok(None);
         };
-        let mut lease = self.shared.lease()?;
         self.read.pending.set(true);
         let _guard = ReadGuard(&self.read);
         let mut stream = state.attach(lease.client()).map_err(js_error)?;

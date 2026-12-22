@@ -37,6 +37,11 @@ impl Decimal {
         }
     }
 
+    /// `true` when the value, at its scale, has at most `precision` digits (38 at most for any type).
+    pub(crate) fn fits(self, precision: u8) -> bool {
+        self.value.unsigned_abs() < 10u128.pow(u32::from(precision.min(Self::MAX_PRECISION)))
+    }
+
     /// Converts to `f64` (lossy).
     #[expect(
         clippy::cast_precision_loss,
@@ -121,7 +126,7 @@ impl FromStr for Decimal {
             value = -value;
         }
         let decimal = Self::new(value, scale);
-        if decimal.precision > Self::MAX_PRECISION {
+        if !decimal.fits(Self::MAX_PRECISION) {
             return Err(ParseValueError("precision greater than 38"));
         }
         Ok(decimal)
@@ -381,6 +386,10 @@ mod tests {
         assert_eq!(d.precision, 7);
         assert_eq!(d.to_string(), "-123.4500");
         assert_eq!("0.001".parse::<Decimal>().unwrap().to_string(), "0.001");
+        // 38 digits, not 39, though 39 may fit in the i128.
+        assert!("9".repeat(38).parse::<Decimal>().is_ok());
+        assert!(format!("-1{}", "0".repeat(38)).parse::<Decimal>().is_err());
+        assert!(format!("1.{}", "0".repeat(38)).parse::<Decimal>().is_err());
     }
 
     #[test]

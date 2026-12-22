@@ -2,9 +2,9 @@
 //!
 //! Once the login completes, the transport moves under a [`Mux`]. Nothing runs in the background: whichever
 //! session is polled moves the bytes. It writes what the sessions queued, reads the packets that arrived and
-//! queues each for its session, then wakes the sessions that can make progress. A session that finishes wakes
-//! the others, so that one of them takes over watching the transport. Each session is an [`SmpStream`], a byte
-//! stream carrying the TDS packets of one [`Client`](crate::Client).
+//! queues each for its session, then wakes the sessions that can make progress. The transport wakes every waiting
+//! session ([`Wakers`]), not only the one that polled it last, whose future may be gone. Each session is an
+//! [`SmpStream`], a byte stream carrying the TDS packets of one [`Client`](crate::Client).
 //!
 //! [MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/
 
@@ -13,7 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
 use ironsql_connector::mars::{SmpEvent, SmpSession, SmpState};
@@ -33,13 +34,57 @@ struct Endpoint {
     queue: VecDeque<Vec<u8>>,
     /// Bytes of the front payload already read.
     offset: usize,
-    waker: Option<Waker>,
+}
+
+/// The wakers of the sessions that wait, by session id. It is the waker the transport is polled with. The task that
+/// polled last may have dropped its future since, or wait for something else: whatever wakes the transport wakes
+/// every waiting session, and those still polled go on moving the bytes.
+#[derive(Default)]
+struct Wakers(Mutex<HashMap<u16, Waker>>);
+
+impl Wakers {
+    fn register(&self, id: u16, waker: &Waker) {
+        self.lock().insert(id, waker.clone());
+    }
+
+    fn remove(&self, id: u16) -> Option<Waker> {
+        self.lock().remove(&id)
+    }
+
+    fn wake_one(&self, id: u16) {
+        if let Some(waker) = self.remove(id) {
+            waker.wake();
+        }
+    }
+
+    fn wake_all(&self) {
+        // Out of the lock: a waker may run anything.
+        let wakers = core::mem::take(&mut *self.lock());
+        for waker in wakers.into_values() {
+            waker.wake();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u16, Waker>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Wake for Wakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all();
+    }
 }
 
 struct State {
     transport: Transport,
     encrypted: bool,
     endpoints: HashMap<u16, Endpoint>,
+    wakers: Arc<Wakers>,
     next_id: u16,
     /// The packet being received: its header, then its data.
     incoming: Vec<u8>,
@@ -65,21 +110,18 @@ impl State {
         if self.error.is_none() {
             self.error = Some((error.kind(), error.to_string()));
         }
-        self.wake_all();
-    }
-
-    fn wake_all(&mut self) {
-        for endpoint in self.endpoints.values_mut() {
-            if let Some(waker) = endpoint.waker.take() {
-                waker.wake();
-            }
-        }
+        self.wakers.wake_all();
     }
 
     fn queue(&mut self, header: &SmpHeader, data: &[u8]) {
         let mut buf = WriteBuf::with_capacity(HEADER_SIZE + data.len());
         header.encode_with_data(&mut buf, data);
         self.outgoing.push_back(buf.into_inner());
+    }
+
+    /// `true` while packets are queued or not flushed.
+    fn is_sending(&self) -> bool {
+        self.unflushed || !self.outgoing.is_empty()
     }
 
     /// Bytes queued and not written yet.
@@ -170,12 +212,10 @@ impl State {
             endpoint.queue.push_back(packet[HEADER_SIZE..].to_vec());
         }
         // New data, a wider window or the end of the session.
-        if let Some(waker) = endpoint.waker.take() {
-            waker.wake();
-        }
         if endpoint.session.state() == SmpState::Closed {
             self.endpoints.remove(&header.session);
         }
+        self.wakers.wake_one(header.session);
         Ok(())
     }
 
@@ -215,6 +255,7 @@ impl Mux {
             encrypted: transport.is_tls(),
             transport,
             endpoints: HashMap::new(),
+            wakers: Arc::default(),
             next_id: 0,
             incoming: Vec::with_capacity(HEADER_SIZE),
             outgoing: VecDeque::new(),
@@ -250,7 +291,6 @@ impl Mux {
                 session,
                 queue: VecDeque::new(),
                 offset: 0,
-                waker: None,
             },
         );
         Ok(SmpStream { mux: self.clone(), id })
@@ -285,152 +325,146 @@ impl SmpStream {
         }
     }
 
-    /// Lets the other sessions take over watching the transport, whose wake-up this poll may have taken.
-    fn hand_over(state: &mut State, id: u16) {
-        for (other, endpoint) in &mut state.endpoints {
-            if *other != id
-                && let Some(waker) = endpoint.waker.take()
-            {
-                waker.wake();
-            }
+    /// Runs one operation of the session, with the transport watched on behalf of every waiting session.
+    fn poll<T>(
+        &self,
+        cx: &mut Context<'_>,
+        operation: impl FnOnce(&mut State, &mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        let mut state = self.mux.state.borrow_mut();
+        let wakers = Arc::clone(&state.wakers);
+        // Registered first: the transport may wake from another thread before the operation returns.
+        wakers.register(self.id, cx.waker());
+        let shared = Waker::from(Arc::clone(&wakers));
+        let sending = state.is_sending();
+        let result = operation(&mut state, &mut Context::from_waker(&shared));
+        if sending && !state.is_sending() {
+            // Sessions may wait for the packets this poll sent, and the transport owes no wake-up for them any more.
+            wakers.wake_all();
         }
+        if result.is_ready() {
+            wakers.remove(self.id);
+        } else {
+            // Its own packets, dispatched by this very poll, may have taken it out.
+            wakers.register(self.id, cx.waker());
+        }
+        result
     }
 }
 
 impl Drop for SmpStream {
     fn drop(&mut self) {
         self.close();
-        let mut state = self.mux.state.borrow_mut();
-        let id = self.id;
-        Self::hand_over(&mut state, id);
+        // Another session sends the FIN.
+        let wakers = Arc::clone(&self.mux.state.borrow().wakers);
+        wakers.remove(self.id);
+        wakers.wake_all();
     }
 }
 
 impl AsyncRead for SmpStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let mut guard = this.mux.state.borrow_mut();
-        let state = &mut *guard;
-        let error = state.pump(cx);
-        let Some(endpoint) = state.endpoints.get_mut(&this.id) else {
-            // Closed: end of stream.
-            return Poll::Ready(error.map_or(Ok(0), Err));
-        };
-        if let Some(front) = endpoint.queue.front() {
-            let available = &front[endpoint.offset..];
-            let n = available.len().min(buf.len());
-            buf[..n].copy_from_slice(&available[..n]);
-            endpoint.offset += n;
-            if endpoint.offset == front.len() {
-                endpoint.queue.pop_front();
-                endpoint.offset = 0;
-                if let Some(ack) = endpoint.session.consumed() {
-                    state.queue(&ack, &[]);
-                    // A failure shows up on the next operation.
-                    let _ = state.poll_send(cx);
+        let id = self.id;
+        self.poll(cx, |state, cx| {
+            let error = state.pump(cx);
+            let Some(endpoint) = state.endpoints.get_mut(&id) else {
+                // Closed: end of stream.
+                return Poll::Ready(error.map_or(Ok(0), Err));
+            };
+            if let Some(front) = endpoint.queue.front() {
+                let available = &front[endpoint.offset..];
+                let n = available.len().min(buf.len());
+                buf[..n].copy_from_slice(&available[..n]);
+                endpoint.offset += n;
+                if endpoint.offset == front.len() {
+                    endpoint.queue.pop_front();
+                    endpoint.offset = 0;
+                    if let Some(ack) = endpoint.session.consumed() {
+                        state.queue(&ack, &[]);
+                        // A failure shows up on the next operation.
+                        let _ = state.poll_send(cx);
+                    }
                 }
+                return Poll::Ready(Ok(n));
             }
-            Self::hand_over(state, this.id);
-            return Poll::Ready(Ok(n));
-        }
-        if let Some(error) = error {
-            return Poll::Ready(Err(error));
-        }
-        if matches!(endpoint.session.state(), SmpState::FinReceived | SmpState::Closed) {
-            Self::hand_over(state, this.id);
-            return Poll::Ready(Ok(0));
-        }
-        endpoint.waker = Some(cx.waker().clone());
-        Poll::Pending
+            if let Some(error) = error {
+                return Poll::Ready(Err(error));
+            }
+            if matches!(endpoint.session.state(), SmpState::FinReceived | SmpState::Closed) {
+                return Poll::Ready(Ok(0));
+            }
+            Poll::Pending
+        })
     }
 }
 
 impl AsyncWrite for SmpStream {
     /// Sends `buf` as one DATA packet, once the peer's window allows it.
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let mut guard = this.mux.state.borrow_mut();
-        let state = &mut *guard;
-        if let Some(error) = state.pump(cx) {
-            return Poll::Ready(Err(error));
-        }
-        let queued = state.queued();
-        let Some(endpoint) = state.endpoints.get_mut(&this.id) else {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "MARS session closed")));
-        };
-        if endpoint.session.state() != SmpState::Established {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "MARS session closed")));
-        }
-        if !endpoint.session.can_send() || queued > MAX_QUEUED {
-            endpoint.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let header = endpoint
-            .session
-            .data(buf.len())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        state.queue(&header, buf);
-        if let Poll::Ready(Err(error)) = state.poll_send(cx) {
-            state.fail(&error);
-            return Poll::Ready(Err(error));
-        }
-        Poll::Ready(Ok(buf.len()))
+        let id = self.id;
+        self.poll(cx, |state, cx| {
+            if let Some(error) = state.pump(cx) {
+                return Poll::Ready(Err(error));
+            }
+            let queued = state.queued();
+            let Some(endpoint) = state.endpoints.get_mut(&id) else {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::NotConnected, "MARS session closed")));
+            };
+            if endpoint.session.state() != SmpState::Established {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "MARS session closed")));
+            }
+            if !endpoint.session.can_send() || queued > MAX_QUEUED {
+                return Poll::Pending;
+            }
+            let header = endpoint
+                .session
+                .data(buf.len())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            state.queue(&header, buf);
+            if let Poll::Ready(Err(error)) = state.poll_send(cx) {
+                state.fail(&error);
+                return Poll::Ready(Err(error));
+            }
+            Poll::Ready(Ok(buf.len()))
+        })
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let mut guard = this.mux.state.borrow_mut();
-        let state = &mut *guard;
-        if let Some(error) = state.pump(cx) {
-            return Poll::Ready(Err(error));
-        }
-        match state.poll_send(cx) {
-            Poll::Ready(Ok(())) => {
-                Self::hand_over(state, this.id);
-                Poll::Ready(Ok(()))
+        self.poll(cx, |state, cx| {
+            if let Some(error) = state.pump(cx) {
+                return Poll::Ready(Err(error));
             }
-            Poll::Ready(Err(error)) => {
-                state.fail(&error);
-                Poll::Ready(Err(error))
+            let sent = state.poll_send(cx);
+            if let Poll::Ready(Err(error)) = &sent {
+                state.fail(error);
             }
-            Poll::Pending => {
-                if let Some(endpoint) = state.endpoints.get_mut(&this.id) {
-                    endpoint.waker = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        }
+            sent
+        })
     }
 
     /// Closes the session; closing the last one closes the connection.
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        this.close();
-        let mut guard = this.mux.state.borrow_mut();
-        let state = &mut *guard;
-        Self::hand_over(state, this.id);
-        if state.error.is_some() || state.shut {
-            return Poll::Ready(Ok(()));
-        }
-        match state.poll_send(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        // The server answers a FIN with its own: the last session waits for nothing, and closes the transport.
-        let others_open = state
-            .endpoints
-            .iter()
-            .any(|(id, endpoint)| *id != this.id && endpoint.session.state() == SmpState::Established);
-        if others_open {
-            return Poll::Ready(Ok(()));
-        }
-        match Pin::new(&mut state.transport).poll_close(cx) {
-            Poll::Ready(result) => {
-                state.shut = true;
-                Poll::Ready(result)
+        self.close();
+        let id = self.id;
+        self.poll(cx, |state, cx| {
+            if state.error.is_some() || state.shut {
+                return Poll::Ready(Ok(()));
             }
-            Poll::Pending => Poll::Pending,
-        }
+            match state.poll_send(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+            // The server answers a FIN with its own: the last session waits for nothing, and closes the transport.
+            let others_open = state
+                .endpoints
+                .iter()
+                .any(|(other, endpoint)| *other != id && endpoint.session.state() == SmpState::Established);
+            if others_open {
+                return Poll::Ready(Ok(()));
+            }
+            let closed = Pin::new(&mut state.transport).poll_close(cx);
+            state.shut = closed.is_ready();
+            closed
+        })
     }
 }

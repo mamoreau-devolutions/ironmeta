@@ -41,6 +41,10 @@ impl Handler for Echo {
             "PRINT" => vec![Reply::info(0, "hello"), Reply::scalar("n", 1i32)],
             "FAIL" => vec![Reply::error(50000, "it failed")],
             "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            "SUBSCRIBED" => vec![Reply::scalar(
+                "subscribed",
+                i64::from(session.query_notification().is_some()),
+            )],
             "RESETS" => vec![Reply::scalar("resets", i64::from(session.resets()))],
             "CLOSE" => vec![Reply::Close],
             "SELECT TOP 0 * FROM people" => {
@@ -78,6 +82,11 @@ impl Handler for Echo {
                 Reply::scalar("first", 1i32),
                 Reply::Delay(std::time::Duration::from_secs(60)),
                 Reply::scalar("late", 2i32),
+            ],
+            // Rows after half a second.
+            "LATE" => vec![
+                Reply::Delay(std::time::Duration::from_millis(500)),
+                Reply::scalar("late", 7i32),
             ],
             // A transaction begins after a large result: a dropped stream still sees it.
             "BIG THEN BEGIN" => vec![
@@ -1054,6 +1063,51 @@ async fn mars_sessions() {
     assert!(matches!(plain.new_session(), Err(Error::Usage(_))));
 }
 
+/// Two tasks each drive a MARS session. The one that polled last gives up on its request and goes on to something
+/// else, with its session open: the other still gets its response.
+#[tokio::test]
+async fn mars_session_outlives_an_abandoned_poll() {
+    use std::time::Duration;
+
+    let server_config = ServerConfig {
+        acceptor: AcceptorConfig {
+            encryption: ServerEncryption::NotSupported,
+            mars: true,
+            ..AcceptorConfig::default()
+        },
+        tls: None,
+    };
+    let handle = Server::bind("127.0.0.1:0", server_config, Echo)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let mut config = config_for(&handle);
+    config.mars = true;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(Box::pin(async {
+            let mut first = connect(&handle, config, None).await.unwrap();
+            let mut second = first.new_session().unwrap();
+            let late = tokio::task::spawn_local(async move {
+                let row = second.simple_query("LATE").await.unwrap().into_row().unwrap();
+                row.get::<i32>(0).unwrap()
+            });
+            tokio::task::spawn_local(async move {
+                let mut slow = first.query_stream("SLOW", &[]).await.unwrap();
+                assert!(slow.next_row().await.unwrap().is_some());
+                let next = tokio::time::timeout(Duration::from_millis(100), slow.next_row()).await;
+                assert!(next.is_err(), "{next:?}");
+                // The session stays open, and nothing polls it.
+                core::future::pending::<()>().await;
+                drop(first);
+            });
+            let late = tokio::time::timeout(Duration::from_secs(10), late).await;
+            assert_eq!(late.expect("the second session was never woken").unwrap(), 7);
+        }))
+        .await;
+}
+
 /// A server that answers PRELOGIN without encryption, then answers LOGIN7 with a response that never ends: packets
 /// without END_OF_MESSAGE, 16 MiB of them, then nothing. Returns its address.
 async fn endless_login_response() -> std::net::SocketAddr {
@@ -1207,6 +1261,18 @@ async fn pool() {
     assert_eq!(row.get::<i64>(0).unwrap(), 1);
     assert_eq!(connects.get(), 2);
 
+    // A subscription no request took is not the next user's.
+    third.subscribe_next(ironsql_async::pdu::headers::QueryNotification {
+        notify_id: String::from("mine"),
+        ssb_deployment: String::from("service=Changes"),
+        timeout: None,
+    });
+    drop(third);
+    let mut third = pool.get().await.unwrap();
+    let row = third.simple_query("SUBSCRIBED").await.unwrap().into_row().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 0);
+    assert_eq!(connects.get(), 2);
+
     // A response left unread is cancelled before the connection is handed out again.
     let mut stream = third.simple_query_stream("BIG").await.unwrap();
     assert!(stream.next_row().await.unwrap().is_some());
@@ -1339,6 +1405,11 @@ async fn recovers_the_session() {
     let row = client.query("SELECT @P1", &[&1i32]).await.unwrap().into_row().unwrap();
     assert_eq!(row.get::<i32>(0).unwrap(), 1);
 
+    // A reset on the recovered connection goes back to the first login's session, not to what was recovered.
+    client.reset_connection();
+    assert_eq!(state(&mut client).await, (String::from("master"), -1, true));
+    assert_eq!(client.database(), Some("master"));
+
     // A reset not sent yet when the connection dies: the recovered session is the initial one.
     client.reset_connection();
     outage(&server).await;
@@ -1429,22 +1500,33 @@ async fn reconnects_before_a_request() {
     assert_eq!(state(&mut client).await, (String::from("inventory"), 5, true));
     assert_eq!((client.reconnections(), attempts.get()), (1, 1));
 
+    // A statement prepared on the lost connection has nothing to release on the new one.
+    let statement = client.prepare("SELECT @P1");
+    client.query_prepared(&statement, &[&1i32]).await.unwrap();
+    outage(&server).await;
+    client.unprepare(&statement).await.unwrap();
+    assert!(!client.is_prepared(&statement));
+    let (reconnections, before) = (client.reconnections(), attempts.get());
+
     // One failed attempt, then a second that works; prepared statements and transactions go through too.
     outage(&server).await;
     failures.set(1);
     let row = client.query("SELECT @P1", &[&7i32]).await.unwrap().into_row().unwrap();
     assert_eq!(row.get::<i32>(0).unwrap(), 7);
-    assert_eq!((client.reconnections(), attempts.get()), (2, 3));
+    assert_eq!(
+        (client.reconnections(), attempts.get()),
+        (reconnections + 1, before + 2)
+    );
     outage(&server).await;
     client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
     client.rollback().await.unwrap();
-    assert_eq!(client.reconnections(), 3);
+    assert_eq!(client.reconnections(), reconnections + 2);
 
     // Every attempt fails: the request gets the last error, and the connection stays closed.
     outage(&server).await;
     failures.set(2);
     assert!(matches!(client.simple_query("STATE").await, Err(Error::Io(_))));
-    assert_eq!(client.reconnections(), 3);
+    assert_eq!(client.reconnections(), reconnections + 2);
 }
 
 /// `Authentication=ActiveDirectory...` with a token source (a page's MSAL.js in a browser): it gets the

@@ -157,13 +157,17 @@ impl AuthenticationParameters {
             .unwrap_or("common")
     }
 
-    fn cache_key(&self) -> (EntraMethod, String, String, Option<String>) {
-        (
-            self.method,
-            self.authority.clone(),
-            self.resource.clone(),
-            self.user_id.clone(),
-        )
+    fn cache_key(&self) -> CacheKey {
+        CacheKey {
+            method: self.method,
+            authority: self.authority.clone(),
+            resource: self.resource.clone(),
+            user_id: self.user_id.clone(),
+            secret: self
+                .password
+                .as_ref()
+                .map(|password| crate::certificate::sha256(password.as_bytes())),
+        }
     }
 }
 
@@ -183,11 +187,35 @@ impl fmt::Debug for AccessToken {
     }
 }
 
-/// Tokens by authority, resource, method and user, reused until they come within `refresh_margin` of expiry:
+/// What a cached token was acquired for. The secret is part of it: a token obtained with the right password is not for
+/// whoever gives the same user and another one.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    method: EntraMethod,
+    authority: String,
+    resource: String,
+    user_id: Option<String>,
+    /// SHA-256 of the password or client secret.
+    secret: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for CacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheKey")
+            .field("method", &self.method)
+            .field("authority", &self.authority)
+            .field("resource", &self.resource)
+            .field("user_id", &self.user_id)
+            .field("secret", &self.secret.map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Tokens by authority, resource, method, user and secret, reused until they come within `refresh_margin` of expiry:
 /// then a new one is acquired, for logins and for session recovery alike. Sans I/O: the caller acquires.
 #[derive(Debug, Clone)]
 pub struct TokenCache {
-    tokens: HashMap<(EntraMethod, String, String, Option<String>), AccessToken>,
+    tokens: HashMap<CacheKey, AccessToken>,
     refresh_margin: Duration,
 }
 
@@ -283,8 +311,14 @@ mod tests {
         assert!(cache.get(&parameters, now + Duration::from_secs(3000 + 1)).is_none());
         let other_user = AuthenticationParameters {
             user_id: Some(String::from("other")),
-            ..parameters
+            ..parameters.clone()
         };
         assert!(cache.get(&other_user, now).is_none());
+        // Another secret does not get the token the right one obtained: the identity platform decides on it.
+        let other_secret = AuthenticationParameters {
+            password: Some(String::from("wrong")),
+            ..parameters
+        };
+        assert!(cache.get(&other_secret, now).is_none());
     }
 }

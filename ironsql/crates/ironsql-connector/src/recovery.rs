@@ -130,6 +130,12 @@ impl SessionRecovery {
         self.current.database.as_deref()
     }
 
+    /// The database of the initial session, which a reset returns to. On a recovered connection it is the first login's,
+    /// not the recovery login's.
+    pub fn initial_database(&self) -> Option<&str> {
+        self.initial.database.as_deref()
+    }
+
     /// The SESSIONRECOVERY feature data of a recovery login: the initial session, then what changed.
     pub fn feature_data(&self) -> EncodeResult<Vec<u8>> {
         let entries = |states: &mut dyn Iterator<Item = (u8, &Vec<u8>)>| {

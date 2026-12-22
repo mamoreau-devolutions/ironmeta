@@ -161,6 +161,15 @@ async fn stream(session: &mut SqlSession) {
     let inserted = session.bulk_insert("people".to_owned(), rows, None).await.unwrap();
     assert_eq!(inserted, 1_000.0);
 
+    // Read while another call holds the session: refused, and the response that call read to its end is not one
+    // that ended normally.
+    let stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
+    let (results, item) = futures_util::future::join(session.query("busy".to_owned(), None), stream.next()).await;
+    assert_eq!(scalar(&results.unwrap()).as_string().as_deref(), Some("busy"));
+    assert!(item.is_err());
+    assert!(stream.next().await.is_err(), "a cut response looks complete");
+    assert!(stream.next().await.unwrap().is_null());
+
     // Cancelled before the server's one-minute wait ends.
     let started = js_sys::Date::now();
     let stream = session.query_stream("SLOW".to_owned(), None).await.unwrap();

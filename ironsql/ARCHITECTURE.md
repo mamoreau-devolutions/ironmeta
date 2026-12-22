@@ -112,7 +112,7 @@ the encryption, MAC and IV keys from a column encryption key and encrypts cells 
 IV || AES-256-CBC` (the IV derived from the plaintext for deterministic encryption); the tag is checked before
 anything is decrypted. Column encryption keys come encrypted with a column master key (RSA-OAEP, signed with
 RSA PKCS#1 v1.5 SHA-256 over the key path and ciphertext); `ColumnEncryption` asks its `KeyStoreProvider`s to
-decrypt them and caches the result by key id and version. Keys and signatures go through picky, the ciphers it
+decrypt them and caches the result by encrypted key (servers number their keys alike). Keys and signatures go through picky, the ciphers it
 does not expose through RustCrypto at picky's versions (`rsa` for OAEP, `aes`, `cbc`, `hmac`, `sha1`, `sha2`).
 Clients turn encrypted columns into their plaintext type (`plaintext_columns`), decrypt rows (`decrypt_row`), and
 before an `sp_executesql`, `sp_prepexec` or `sp_execute` call read `sp_describe_parameter_encryption` (`ParameterEncryption`) to encrypt the

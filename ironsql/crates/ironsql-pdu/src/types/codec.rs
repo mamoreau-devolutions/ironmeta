@@ -507,7 +507,8 @@ fn encode_decimal(
     let decimal = decimal.rescale(scale).ok_or_else(|| mismatch(info, value))?;
     let size = Decimal::magnitude_size(precision);
     let abs = decimal.value.unsigned_abs();
-    if size < 16 && abs >> (size * 8) != 0 {
+    // By digits, not by the size of the magnitude: nobody checks an encrypted value after this.
+    if !decimal.fits(precision) {
         return Err(EncodeError::invalid_field(
             CTX,
             "value",
@@ -967,6 +968,27 @@ mod tests {
         assert_eq!(bytes, [4, 0, b'c', b'a', b'f', 0xE9]);
         let decoded = decode_value(&mut ReadCursor::new(&bytes), &info).unwrap();
         assert_eq!(decoded, SqlValue::String("café".to_owned()));
+    }
+
+    #[test]
+    fn decimal_beyond_the_precision_is_rejected() {
+        for (declaration, value, fits) in [
+            ("decimal(4,2)", "99.99", true),
+            ("decimal(4,2)", "-99.99", true),
+            // The magnitude fits in the 4 bytes of the type, not in its 4 digits.
+            ("decimal(4,2)", "100", false),
+            ("decimal(4,2)", "-123.45", false),
+            ("decimal(19,0)", "9999999999999999999", true),
+            ("decimal(19,0)", "10000000000000000000", false),
+        ] {
+            let info = TypeInfo::from_sql_type(declaration).unwrap();
+            let value = SqlValue::Decimal(value.parse().unwrap());
+            let encoded = encode_value(&mut WriteBuf::new(), &info, &value, false);
+            assert_eq!(encoded.is_ok(), fits, "{value} as {declaration}");
+        }
+        // 39 digits, which an i128 holds and no SQL Server type does.
+        let value = SqlValue::Decimal(Decimal::new(10i128.pow(38), 0));
+        assert!(encode_value(&mut WriteBuf::new(), &param_type_info(&value), &value, false).is_err());
     }
 
     #[test]

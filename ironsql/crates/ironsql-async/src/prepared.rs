@@ -118,7 +118,8 @@ impl Client {
 
     /// Releases the statement's plan on this connection, if it was prepared here.
     pub async fn unprepare(&mut self, statement: &Statement) -> Result<()> {
-        self.finish_response().await?;
+        // Before looking for the handle: a new connection, or a reset, leaves nothing to release.
+        self.prepare_request().await?;
         let Some((handle, _)) = self.prepared.remove(&statement.id) else {
             return Ok(());
         };

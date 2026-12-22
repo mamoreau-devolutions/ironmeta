@@ -1071,6 +1071,43 @@ async fn pool_resets_and_drops_broken_connections() {
     assert_ne!(scalar_i32(&mut client, "SPID").await, spid);
 }
 
+/// The timeouts and the notification subscription one user of a pooled connection set are not the next one's; the
+/// timeouts the pool's own connect function set are.
+#[tokio::test]
+async fn pool_does_not_hand_over_client_settings() {
+    let server = start(Mock::new(|session, _| {
+        let subscribed = session.query_notification().is_some();
+        vec![Reply::scalar("subscribed", i32::from(subscribed))]
+    }))
+    .await;
+    let config = config(&server, EncryptionMode::On);
+    let command_timeout = Some(Duration::from_secs(77));
+    let pool = Pool::with_connect(PoolOptions::default(), move || {
+        let config = config.clone();
+        async move {
+            let mut client = Client::connect(config).await?;
+            client.set_command_timeout(command_timeout);
+            Ok(client)
+        }
+    });
+
+    let mut client = pool.get().await.unwrap();
+    client.set_command_timeout(Some(Duration::from_millis(1)));
+    client.set_cancel_timeout(None);
+    client.subscribe_next(QueryNotification {
+        notify_id: String::from("mine"),
+        ssb_deployment: String::from("service=Changes"),
+        timeout: None,
+    });
+    drop(client);
+
+    let mut client = pool.get().await.unwrap();
+    assert_eq!(client.command_timeout(), command_timeout);
+    assert_eq!(client.cancel_timeout(), Some(Duration::from_secs(5)));
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 0, "not subscribed");
+    assert_eq!(pool.status().open, 1, "the same connection");
+}
+
 #[tokio::test]
 async fn routing() {
     let target = start(numbers()).await;
@@ -1495,6 +1532,13 @@ async fn reconnects_and_restores_the_session() {
     assert_eq!(client.reconnections(), 1);
     assert_eq!(client.database(), Some("inventory"));
 
+    // A reset on the recovered connection goes back to the first login's session, not to what was recovered.
+    client.reset_connection();
+    let (database, x, _, _) = state(&mut client).await;
+    assert_eq!((database.as_str(), x), ("master", -1));
+    assert_eq!(client.database(), Some("master"));
+    client.execute("USE inventory", &[]).await.unwrap();
+
     // Prepared statements are prepared again on the new connection.
     outage(&server).await;
     let row = client
@@ -1533,6 +1577,32 @@ async fn reset_returns_to_the_initial_session() {
     outage(&server).await;
     let (database, x, _, recovered) = state(&mut client).await;
     assert_eq!((database.as_str(), x, recovered), ("master", -1, true));
+}
+
+/// A reset brings back the login's language on the test server too, as `sp_reset_connection` does.
+#[tokio::test]
+async fn reset_returns_to_the_initial_language() {
+    let server = start(Mock::new(|session, query| match query.sql.as_str() {
+        "FRENCH" => vec![
+            Reply::EnvChange(EnvChange::Language {
+                old: session.language().to_owned(),
+                new: String::from("Français"),
+            }),
+            Reply::Done,
+        ],
+        _ => vec![Reply::scalar("language", session.language().to_owned())],
+    }))
+    .await;
+    let mut client = connect(&server).await;
+    let language = async |client: &mut Client| -> String {
+        let row = client.query("LANGUAGE", &[]).await.unwrap().into_row().await;
+        row.unwrap().unwrap().get(0).unwrap()
+    };
+    let initial = language(&mut client).await;
+    client.execute("FRENCH", &[]).await.unwrap();
+    assert_eq!(language(&mut client).await, "Français");
+    client.reset_connection();
+    assert_eq!(language(&mut client).await, initial);
 }
 
 #[tokio::test]

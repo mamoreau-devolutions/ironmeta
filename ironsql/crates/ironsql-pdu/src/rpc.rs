@@ -8,7 +8,7 @@ use ironsql_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, Read
 use crate::encryption::{ParamCipherInfo, ciphertext_type};
 use crate::headers::AllHeaders;
 use crate::string::{read_b_varchar, read_utf16, write_b_varchar, write_us_varchar};
-use crate::tvp::TableValuedParameter;
+use crate::tvp::{EmptyCells, TableValuedParameter};
 use crate::types::{DataType, SqlValue, TypeInfo, decode_value_no_textptr, encode_value, param_type_info};
 
 /// Well-known system stored procedures that can be called by identifier.
@@ -254,6 +254,7 @@ impl Encode for RpcRequest<'_> {
 impl<'de> Decode<'de> for RpcRequest<'static> {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         let headers = AllHeaders::decode(src)?;
+        let mut empty_cells = EmptyCells::for_request(src.remaining().len());
         let mut calls = Vec::new();
         loop {
             let name_len = src.read_u16()?;
@@ -289,7 +290,7 @@ impl<'de> Decode<'de> for RpcRequest<'static> {
                         cipher: ParamCipherInfo::decode(src)?,
                     }
                 } else if src.peek_u8()? == DataType::Tvp as u8 {
-                    ParamValue::Table(TableValuedParameter::decode(src)?)
+                    ParamValue::Table(TableValuedParameter::decode_within(src, &mut empty_cells)?)
                 } else {
                     let type_info = TypeInfo::decode(src)?;
                     let value = decode_value_no_textptr(src, &type_info)?;
@@ -377,5 +378,39 @@ mod tests {
         assert_eq!(decoded.calls[1].proc, RpcProc::Name(Cow::Borrowed("dbo.proc")));
         assert_eq!(decoded.calls[1].options, RpcOptions::WITH_RECOMPILE);
         assert_eq!(decoded.calls[1].params[1].value, ParamValue::Table(tvp));
+    }
+
+    /// Columns sent as their default take no bytes in the rows: a small message must not decode to a huge table.
+    #[test]
+    fn default_columns_do_not_multiply_memory() {
+        let request = |tables: usize, columns: usize, rows: usize| {
+            let column = crate::tvp::TvpColumn {
+                type_info: param_type_info(&SqlValue::Int(0)),
+                nullable: true,
+                default: true,
+            };
+            let mut tvp = TableValuedParameter::new("dbo.T", vec![column; columns]);
+            tvp.rows = vec![vec![SqlValue::Null; columns]; rows];
+            let mut call = RpcCall::new(RpcProc::Name(Cow::Borrowed("p")));
+            for _ in 0..tables {
+                call.params.push(RpcParam {
+                    name: String::new(),
+                    status: ParamStatus::empty(),
+                    value: ParamValue::Table(tvp.clone()),
+                });
+            }
+            encode_vec(&RpcRequest {
+                headers: AllHeaders::default(),
+                calls: vec![call],
+            })
+            .unwrap()
+        };
+        // An identity column of many rows, as clients send it.
+        assert!(decode_exact::<RpcRequest<'static>>(&request(1, 1, 100_000)).is_ok());
+        // In one table, or spread over several.
+        assert!(decode_exact::<RpcRequest<'static>>(&request(1, 1024, 5_000)).is_err());
+        assert!(decode_exact::<RpcRequest<'static>>(&request(10, 1024, 500)).is_err());
+        // [MS-TDS] 2.2.5.5.5.1: 1024 columns at most.
+        assert!(decode_exact::<RpcRequest<'static>>(&request(1, 1025, 1)).is_err());
     }
 }

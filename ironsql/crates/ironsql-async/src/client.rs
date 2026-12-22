@@ -592,6 +592,14 @@ impl Client {
         self.transaction.set(0);
     }
 
+    /// Clears what a pooled connection's user set on it, so that the next one does not get it: the session is reset,
+    /// and nothing is left for "the next request".
+    pub(crate) fn recycle(&mut self) {
+        self.reset_connection();
+        self.notification = None;
+        self.parameter_encryption = None;
+    }
+
     /// `true` once the connection can no longer be used: an I/O, framing or decoding error happened, or a request
     /// was abandoned while it was being written. Such a connection must be dropped.
     pub fn is_broken(&self) -> bool {
@@ -928,8 +936,14 @@ impl Client {
                 | EnvChange::TransactionEnded(_)
                 | EnvChange::DefectTransaction(_) => self.transaction.set(0),
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
-                // A reset returns the session to the login's state, without a database change of its own.
-                EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
+                // A reset returns the session to the first login's state (`info` is a recovery login's after a
+                // recovery), without a database change of its own.
+                EnvChange::ResetConnectionAck => {
+                    self.database = match &self.recovery {
+                        Some(recovery) => recovery.initial_database().map(str::to_owned),
+                        None => self.info.database.clone(),
+                    }
+                }
                 EnvChange::PacketSize { new, .. } => match self.info.effective_packet_size(*new) {
                     Some(size) => self.io.packet_size = size,
                     // Packets out of bounds could not be framed: the current size stays.
