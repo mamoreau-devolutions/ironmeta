@@ -30,14 +30,31 @@ public interface ILoginAuthenticator : IDisposable
     ValueTask<LoginDecision> AuthenticateAsync(LoginRequest request, CancellationToken cancellationToken = default);
 }
 
-/// <summary>Whom a server accepts, as SQL Server does: its own logins, and Windows users over NTLM or SPNEGO.</summary>
+/// <summary>Which Kerberos clients a server accepts.</summary>
+/// <param name="Service">
+/// The name that clients ask for to reach this server, or this proxy rather than what is behind it, and its account. For
+/// SQL Server, it is <c>MSSQLSvc/server.example.com:1433</c>. Clients that ask for another name, such as the one without the port,
+/// are refused. Give the same instance to every connection.
+/// </param>
+/// <param name="Accepts">
+/// Whether a client may log in. Anyone in the domain can get a ticket, and in those it trusts: who the client is has been
+/// verified, and nothing else. <see cref="ClientIdentity.Domain"/> is the realm, such as <c>EXAMPLE.COM</c>.
+/// </param>
+public sealed record KerberosLogins(KerberosServiceKey Service, Func<ClientIdentity, bool> Accepts);
+
+/// <summary>
+/// Whom a server accepts, as SQL Server does: its own logins, and Windows users over NTLM, Kerberos or SPNEGO.
+/// </summary>
 public sealed class LoginAccounts
 {
     /// <summary>SQL Server logins, whose names ignore the case.</summary>
     public IReadOnlyList<NetworkCredential> SqlLogins { get; init; } = [];
 
-    /// <summary>Windows users. One without a domain is accepted with any.</summary>
+    /// <summary>Windows users that log in with NTLM. One without a domain is accepted with any.</summary>
     public IReadOnlyList<NetworkCredential> WindowsUsers { get; init; } = [];
+
+    /// <summary>Windows users that log in with Kerberos; null for none.</summary>
+    public KerberosLogins? Kerberos { get; init; }
 
     /// <summary>
     /// The certificate of the server (DER), for Extended Protection: a client that binds its login to a TLS channel
@@ -53,9 +70,9 @@ public sealed class LoginAccounts
     public bool RequireChannelBinding { get; init; }
 
     /// <summary>
-    /// Makes the server side of the SSPI exchanges. <see cref="WindowsUsers"/> need one, such as
-    /// <c>SspiSecurityContextFactory.Instance</c> of the package <c>Devolutions.IronMeta.Security</c>, which accepts NTLM,
-    /// alone or in SPNEGO, but not Kerberos. Without one, Windows logins are refused.
+    /// Makes the server side of the SSPI exchanges. <see cref="WindowsUsers"/> and <see cref="Kerberos"/> need one, such as
+    /// <c>SspiSecurityContextFactory.Instance</c> of the package <c>Devolutions.IronMeta.Security</c>. Without one, Windows
+    /// logins are refused.
     /// </summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 }
@@ -63,6 +80,10 @@ public sealed class LoginAccounts
 /// <summary>Checks the logins of one connection against <see cref="LoginAccounts"/>.</summary>
 public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthenticator
 {
+    /// <summary>The object identifier of Kerberos, as GSS-API tokens start with (RFC 2743 3.1).</summary>
+    private static ReadOnlySpan<byte> KerberosMechanism =>
+        [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+
     private ISecurityContext? _context;
 
     public ClientIdentity? Identity { get; private set; }
@@ -115,6 +136,10 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
         {
             _context ??= factory.CreateServer(new ServerSecurityOptions
             {
+                Package = accounts.Kerberos is not null && IsKerberos(token)
+                    ? SecurityPackage.Kerberos
+                    : SecurityPackage.Negotiate,
+                KerberosKey = accounts.Kerberos?.Service,
                 Accounts = accounts.WindowsUsers,
                 ChannelBinding = accounts.ChannelCertificate is { } certificate
                     ? Certificates.ChannelBinding(certificate)
@@ -127,8 +152,14 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
                 return new LoginDecision.ContinueSspi(step.Token);
             }
 
-            Identity = IdentityOf(_context);
+            var identity = IdentityOf(_context);
             Dispose();
+            if (identity.Method == LoginMethod.Kerberos && accounts.Kerberos?.Accepts(identity) != true)
+            {
+                return new LoginDecision.Reject(18456, $"Login failed for user '{identity.Name}'.");
+            }
+
+            Identity = identity;
             return new LoginDecision.Accept(step.Token);
         }
         catch (SecurityContextException)
@@ -137,6 +168,19 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
             Dispose();
             return Untrusted();
         }
+    }
+
+    /// <summary>Whether a first token is of Kerberos alone. The rest is NTLM or SPNEGO, which tell themselves apart.</summary>
+    private static bool IsKerberos(ReadOnlySpan<byte> token)
+    {
+        if (token.Length < 2 || token[0] != 0x60)
+        {
+            return false;
+        }
+
+        // The long form of a length is followed by that many bytes of it.
+        var header = 2 + (token[1] > 0x80 ? token[1] & 0x7F : 0);
+        return token.Length > header && token[header..].StartsWith(KerberosMechanism);
     }
 
     private static LoginDecision.Reject Untrusted() => new(

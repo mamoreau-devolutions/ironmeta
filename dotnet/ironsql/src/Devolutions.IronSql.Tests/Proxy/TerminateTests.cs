@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
@@ -256,6 +258,113 @@ public class TerminateTests
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Kerberos, alone or in SPNEGO: a ticket tells who the client is, and the application whether that is enough. The
+    /// identity chooses the credentials for the server.
+    /// </summary>
+    [Theory]
+    [InlineData(SspiPackage.Kerberos, EncryptionMode.On)]
+    [InlineData(SspiPackage.Kerberos, EncryptionMode.Strict)]
+    [InlineData(SspiPackage.Negotiate, EncryptionMode.On)]
+    [InlineData(SspiPackage.Negotiate, EncryptionMode.Strict)]
+    public async Task Accepts_kerberos(SspiPackage package, EncryptionMode mode)
+    {
+        const string Service = "MSSQLSvc/proxy.example.com:1433";
+        await using var kdc = new TestKdc
+        {
+            Service = new KerberosServiceKey
+            {
+                ServicePrincipalName = Service,
+                Realm = TestKdc.Realm,
+                Account = new NetworkCredential("svc-proxy", "Pr0xy-Passw0rd"),
+            },
+        };
+        await using var server = new EchoServer();
+        var identities = new ConcurrentQueue<ClientIdentity>();
+        var options = new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address),
+            CredentialsFor = (identity, _, _) =>
+            {
+                identities.Enqueue(identity);
+                return new(new SqlCredentials.Login(EchoServer.UserName, EchoServer.Password));
+            },
+        };
+        var config = Windows(IPEndPoint.Parse("127.0.0.1:1433"), mode, package, "alice", TestKdc.Client.Password);
+        var credentials = ((SqlCredentials.Integrated)config.Credentials).Options with
+        {
+            Domain = TestKdc.Realm,
+            Spn = Service,
+            KdcUrl = kdc.Url.OriginalString,
+        };
+
+        await using (var proxy = Terminate(options, accounts: Accounts(_ => true, TestTdsClient.Certificate)))
+        {
+            await using var client = await ConnectAsync(To(proxy));
+            Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+            Assert.Equal(new ClientIdentity(LoginMethod.Kerberos, "alice", TestKdc.Realm), Assert.Single(identities));
+            Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
+        }
+
+        // Another user of the domain, and a login bound to another channel.
+        await using (var proxy = Terminate(options, accounts: Accounts(who => who.Name == "bob", TestTdsClient.Certificate)))
+        {
+            Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(To(proxy))));
+        }
+
+        using var other = TestTdsClient.CreateCertificate();
+        await using (var proxy = Terminate(options, accounts: Accounts(_ => true, other)))
+        {
+            Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(To(proxy))));
+        }
+
+        // Without a key for the service, a ticket is worth nothing.
+        await using (var proxy = Terminate(options, accounts: Accounts(null, TestTdsClient.Certificate)))
+        {
+            Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(To(proxy))));
+        }
+
+        Assert.Single(identities);
+
+        SqlConfig To(Listener proxy) =>
+            ClientConfig(proxy.Address, mode) with { Credentials = new SqlCredentials.Integrated(credentials) };
+
+        LoginAccounts Accounts(Func<ClientIdentity, bool>? accepts, X509Certificate2 certificate) => new()
+        {
+            Kerberos = accepts is null ? null : new KerberosLogins(kdc.Service, accepts),
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            ChannelCertificate = certificate.RawData,
+            RequireChannelBinding = true,
+        };
+    }
+
+    /// <summary>With a service key, the users of NTLM still log in, alone or in SPNEGO.</summary>
+    [Theory]
+    [InlineData(SspiPackage.Ntlm)]
+    [InlineData(SspiPackage.Negotiate)]
+    public async Task Accepts_ntlm_beside_kerberos(SspiPackage package)
+    {
+        await using var server = new EchoServer();
+        await using var proxy = Terminate(
+            new SqlProxyOptions { Upstream = UpstreamConfig(server.Address) },
+            accounts: new LoginAccounts
+            {
+                WindowsUsers = [new NetworkCredential("alice", "Alice-Passw0rd", "EXAMPLE")],
+                Kerberos = new KerberosLogins(
+                    new KerberosServiceKey
+                    {
+                        ServicePrincipalName = "MSSQLSvc/proxy.example.com:1433",
+                        Realm = "EXAMPLE.COM",
+                        Account = new NetworkCredential("svc-proxy", "Pr0xy-Passw0rd"),
+                    },
+                    _ => false),
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            });
+        await using var client = await ConnectAsync(
+            Windows(proxy.Address, EncryptionMode.On, package, "alice", "Alice-Passw0rd"));
+        Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
     }
 
     /// <summary>Something else, such as a gateway, already runs TLS with the client: TDS 8.0 without TLS of the proxy.</summary>

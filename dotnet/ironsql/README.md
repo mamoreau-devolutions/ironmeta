@@ -116,8 +116,11 @@ await proxy.TerminateAsync(accepted, authenticator, new StatementFilter(statemen
 
 `SqlProxyOptions.CredentialsFor` chooses the credentials from who the client proved to be. `LoginTimeout` bounds what the
 client does until it is logged in, and `Upstream.ConnectTimeout` the login to the server. A client that fails to log in, or
-whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details. Windows clients
-log in to the proxy with NTLM only.
+whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details.
+
+Windows clients log in to the proxy with NTLM, or with Kerberos when `LoginAccounts.Kerberos` has the account of the
+service principal name they ask for: that of the proxy, not of the server. Any user of the domain can get a ticket, so it also
+takes a function that decides who may log in. `ClientIdentity.Domain` is then the realm.
 
 ## Differences from Rust
 
@@ -154,6 +157,6 @@ log in to the proxy with NTLM only.
 
 ### The test server
 
-- It has no Kerberos: NTLM does every Windows login. It checks the channel binding of TDS 8.0 clients only.
+- It takes one service principal name for Kerberos. It checks the channel binding of TDS 8.0 clients only.
 - `RESETCONNECTIONSKIPTRAN` keeps the transaction, as SQL Server does.
 - An exception of a handler closes the connection and goes to `SqlServerOptions.OnConnectionError`.
