@@ -13,6 +13,9 @@ namespace Devolutions.IronMeta.Common.Tests;
 /// Just enough of a KDC (RFC 4120) on this machine, for one account and one service, with their passwords. It checks what the
 /// password protects, and nothing else.
 /// </summary>
+/// <remarks>
+/// The tests of other projects also compile this file, with those of <c>Devolutions.IronMeta.Security</c> that it needs.
+/// </remarks>
 internal sealed class TestKdc : IAsyncDisposable
 {
     internal const string Realm = "EXAMPLE.COM";

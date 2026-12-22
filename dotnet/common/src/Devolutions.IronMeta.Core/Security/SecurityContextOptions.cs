@@ -185,7 +185,8 @@ public sealed class ServerSecurityOptions
     /// </summary>
     /// <remarks>
     /// Any client with a ticket for the service is authenticated, whether or not <see cref="Accounts"/> has it: decide what
-    /// it may do from its <see cref="ISecurityContext.ClientName"/>, a <c>user@REALM</c>.
+    /// it may do from its <see cref="ISecurityContext.ClientName"/>, a <c>user@REALM</c>. Compare the realm too: the same user
+    /// name in another realm that this one trusts is someone else.
     /// </remarks>
     public KerberosServiceKey? KerberosKey { get; init; }
 
