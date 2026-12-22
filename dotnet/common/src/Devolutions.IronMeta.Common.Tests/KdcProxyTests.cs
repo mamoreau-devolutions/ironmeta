@@ -1,0 +1,304 @@
+using System.Buffers.Binary;
+using System.Formats.Asn1;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Xunit;
+
+namespace Devolutions.IronMeta.Common.Tests;
+
+/// <summary>A KDC proxy (MS-KKDCP) on this machine, with a certificate of an authority that only the options know.</summary>
+public sealed class KdcProxyTests
+{
+    private const string Token = "token-that-must-not-show";
+    private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(60);
+
+    [Fact]
+    public async Task TrustsTheAuthoritiesOfTheOptions()
+    {
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost"));
+        var error = await FailAsync(proxy, authority.Certificates);
+
+        // It got as far as the proxy, which has no KDC behind it.
+        Assert.Equal(1, proxy.Requests);
+        Assert.Contains("503", error.InnerException!.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RefusesOtherCertificates()
+    {
+        using var authority = new Authority();
+        using var other = new Authority();
+        await using (var proxy = new Proxy(other.Issue("localhost")))
+        {
+            Assert.IsType<AuthenticationException>(
+                (await FailAsync(proxy, authority.Certificates)).GetBaseException());
+            _ = await FailAsync(proxy, null);
+            _ = await FailAsync(proxy, []);
+            Assert.Equal(0, proxy.Requests);
+        }
+
+        await using (var proxy = new Proxy(authority.Issue("elsewhere.example.com")))
+        {
+            Assert.IsType<AuthenticationException>(
+                (await FailAsync(proxy, authority.Certificates)).GetBaseException());
+            Assert.Equal(0, proxy.Requests);
+        }
+
+        await using (var proxy = new Proxy(authority.Issue("localhost", serverAuthentication: false)))
+        {
+            _ = await FailAsync(proxy, authority.Certificates);
+            Assert.Equal(0, proxy.Requests);
+        }
+    }
+
+    /// <summary>While one context uses its authorities, another without them does not get them.</summary>
+    [Fact]
+    public async Task KeepsContextsApart()
+    {
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Delay = TimeSpan.FromSeconds(3) };
+        var trusting = FailAsync(proxy, authority.Certificates);
+        await proxy.Requested.WaitAsync(s_patience);
+        _ = await FailAsync(proxy, null);
+        Assert.False(trusting.IsCompleted);
+        _ = await trusting;
+        Assert.Equal(1, proxy.Requests);
+    }
+
+    [Fact]
+    public async Task CancelsAndCopiesTheOptions()
+    {
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Delay = Timeout.InfiniteTimeSpan };
+        var options = Options(proxy, authority.Certificates).For(new ConnectedStream(Stream.Null));
+        Assert.Same(authority.Certificates, options.KdcCertificateAuthorities);
+        using var source = new CancellationTokenSource();
+        var context = SecurityContext.CreateClient(options);
+        var step = context.StepAsync(default, source.Token).AsTask();
+        await proxy.Requested.WaitAsync(s_patience);
+        await source.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.WaitAsync(s_patience));
+        context.Dispose();
+    }
+
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task ReachesTheKdc(SecurityPackage package)
+    {
+        var server = LiveServer.Get();
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Kdc = server.Host };
+        using var context = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = server.Credential,
+            TargetName = $"ldap/{server.Host}",
+            KdcUrl = proxy.Url,
+            KdcCertificateAuthorities = authority.Certificates,
+        });
+        using var ldap = await LiveLdap.ConnectAsync(server.Host);
+        if (package == SecurityPackage.Kerberos)
+        {
+            await ldap.BindGssApiAsync(context);
+        }
+        else
+        {
+            Assert.Equal(0, await ldap.BindAsync(context));
+        }
+
+        Assert.Equal("Kerberos", context.PackageName);
+        Assert.True(proxy.Requests >= 2);
+        Assert.EndsWith(
+            $@"\{server.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static ClientSecurityOptions Options(Proxy proxy, X509Certificate2Collection? authorities) => new()
+    {
+        Package = SecurityPackage.Kerberos,
+        Credential = new NetworkCredential("alice", "a password", "EXAMPLE.COM"),
+        TargetName = "ldap/dc.example.com",
+        KdcUrl = proxy.Url,
+        KdcCertificateAuthorities = authorities,
+    };
+
+    private static async Task<SecurityContextException> FailAsync(Proxy proxy, X509Certificate2Collection? authorities)
+    {
+        using var context = SecurityContext.CreateClient(Options(proxy, authorities));
+        var error = await Assert.ThrowsAsync<SecurityContextException>(
+            () => context.StepAsync(default).AsTask().WaitAsync(s_patience));
+        Assert.Equal(SecurityError.NoAuthority, error.Error);
+        Assert.DoesNotContain(Token, error.ToString(), StringComparison.Ordinal);
+        return error;
+    }
+
+    private sealed class Authority : IDisposable
+    {
+        private readonly ECDsa _key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        private readonly X509Certificate2 _certificate;
+
+        internal Authority()
+        {
+            var request = new CertificateRequest("CN=Test authority", _key, HashAlgorithmName.SHA256);
+            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+            _certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-2), DateTimeOffset.UtcNow.AddDays(2));
+            Certificates = [X509CertificateLoader.LoadCertificate(_certificate.RawData)];
+        }
+
+        internal X509Certificate2Collection Certificates { get; }
+
+        internal X509Certificate2 Issue(string name, bool serverAuthentication = true)
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);
+            var names = new SubjectAlternativeNameBuilder();
+            names.AddDnsName(name);
+            request.CertificateExtensions.Add(names.Build());
+            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                [new Oid(serverAuthentication ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2")], false));
+            using var certificate = request.Create(
+                _certificate, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1), [1, 2, 3]);
+            using var withKey = certificate.CopyWithPrivateKey(key);
+
+            // Windows only serves TLS with a key from a file.
+            return X509CertificateLoader.LoadPkcs12(withKey.Export(X509ContentType.Pkcs12), null);
+        }
+
+        public void Dispose()
+        {
+            _certificate.Dispose();
+            Certificates[0].Dispose();
+            _key.Dispose();
+        }
+    }
+
+    /// <summary>One request per connection, over TLS.</summary>
+    private sealed class Proxy : IAsyncDisposable
+    {
+        private readonly X509Certificate2 _certificate;
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stopping = new();
+        private readonly TaskCompletionSource _requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Task _running;
+        private int _requests;
+
+        internal Proxy(X509Certificate2 certificate)
+        {
+            _certificate = certificate;
+            _listener.Start();
+            _running = RunAsync();
+        }
+
+        /// <summary>The KDC behind it; none answers with an error.</summary>
+        internal string? Kdc { get; init; }
+
+        internal TimeSpan Delay { get; init; }
+
+        internal int Requests => _requests;
+
+        internal Task Requested => _requested.Task;
+
+        internal Uri Url => new($"https://localhost:{((IPEndPoint)_listener.LocalEndpoint).Port}/KdcProxy/{Token}");
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stopping.CancelAsync();
+            _listener.Stop();
+            await _running;
+            _stopping.Dispose();
+            _certificate.Dispose();
+        }
+
+        private async Task RunAsync()
+        {
+            var serving = new List<Task>();
+            try
+            {
+                while (true)
+                {
+                    serving.Add(ServeAsync(await _listener.AcceptTcpClientAsync(_stopping.Token)));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await Task.WhenAll(serving);
+            }
+        }
+
+        private async Task ServeAsync(TcpClient connection)
+        {
+            using (connection)
+            {
+                try
+                {
+                    await using var stream = new SslStream(connection.GetStream());
+                    await stream.AuthenticateAsServerAsync(
+                        new SslServerAuthenticationOptions { ServerCertificate = _certificate }, _stopping.Token);
+                    var header = new StringBuilder();
+                    var one = new byte[1];
+                    while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                    {
+                        await stream.ReadExactlyAsync(one, _stopping.Token);
+                        header.Append((char)one[0]);
+                    }
+
+                    const string name = "Content-Length: ";
+                    var length = header.ToString().Split("\r\n").Single(
+                        line => line.StartsWith(name, StringComparison.OrdinalIgnoreCase))[name.Length..];
+                    var body = new byte[int.Parse(length, null)];
+                    await stream.ReadExactlyAsync(body, _stopping.Token);
+                    Interlocked.Increment(ref _requests);
+                    _requested.TrySetResult();
+                    await Task.Delay(Delay, _stopping.Token);
+
+                    var reply = Kdc is null ? [] : await ForwardAsync(body);
+                    await stream.WriteAsync(
+                        Encoding.ASCII.GetBytes(
+                            $"HTTP/1.1 {(Kdc is null ? "503 Service Unavailable" : "200 OK")}\r\nConnection: close\r\n"
+                            + $"Content-Length: {reply.Length}\r\n\r\n"),
+                        _stopping.Token);
+                    await stream.WriteAsync(reply, _stopping.Token);
+                    await stream.ShutdownAsync();
+                }
+                catch (Exception exception) when (exception is IOException or OperationCanceledException
+                    or AuthenticationException)
+                {
+                    // The client refused the certificate or left, or the test is over.
+                }
+            }
+        }
+
+        /// <summary>KDC-PROXY-MESSAGE (MS-KKDCP 2.2.2): the message is as on TCP, with its length.</summary>
+        private async Task<byte[]> ForwardAsync(byte[] request)
+        {
+            var context = new Asn1Tag(TagClass.ContextSpecific, 0, true);
+            var message = new AsnReader(request, AsnEncodingRules.DER).ReadSequence().ReadSequence(context).ReadOctetString();
+            using var kdc = new TcpClient();
+            await kdc.ConnectAsync(Kdc!, 88, _stopping.Token);
+            var stream = kdc.GetStream();
+            await stream.WriteAsync(message, _stopping.Token);
+            var length = new byte[4];
+            await stream.ReadExactlyAsync(length, _stopping.Token);
+            var reply = new byte[BinaryPrimitives.ReadInt32BigEndian(length)];
+            await stream.ReadExactlyAsync(reply, _stopping.Token);
+
+            var writer = new AsnWriter(AsnEncodingRules.DER);
+            using (writer.PushSequence())
+            using (writer.PushSequence(context))
+            {
+                writer.WriteOctetString([.. length, .. reply]);
+            }
+
+            return writer.Encode();
+        }
+    }
+}

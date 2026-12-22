@@ -42,6 +42,19 @@ public interface ISecurityContext : IDisposable
     /// </summary>
     bool? IsChannelBound { get; }
 
+    /// <summary>
+    /// On the server side, whether the client asked for signing: LDAP protects the messages after a GSS-SPNEGO bind only if
+    /// it asked for this or for <see cref="IsEncryptionRequested"/>. Null when that is not known.
+    /// </summary>
+    /// <remarks>
+    /// A client may leave its NTLM messages open to changes on the way, so this is no proof of what it wanted. A server that
+    /// requires protection refuses a client that did not ask for it.
+    /// </remarks>
+    bool? IsSigningRequested => null;
+
+    /// <summary>The same as <see cref="IsSigningRequested"/>, for encryption.</summary>
+    bool? IsEncryptionRequested => null;
+
     /// <summary>The session key, from which SMB derives its own keys.</summary>
     byte[] GetSessionKey();
 

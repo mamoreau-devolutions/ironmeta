@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronMeta.Security;
@@ -38,10 +39,21 @@ public sealed class ClientSecurityOptions
     public required string TargetName { get; init; }
 
     /// <summary>
-    /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system must
-    /// trust. Null to find the KDC through DNS. Not for <see cref="UseCurrentUser"/>.
+    /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system or
+    /// <see cref="KdcCertificateAuthorities"/> must trust. Null to find the KDC through DNS. Not for
+    /// <see cref="UseCurrentUser"/>.
     /// </summary>
     public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// The root certificates to trust besides those of the system for an <c>https://</c> <see cref="KdcUrl"/>, which has no
+    /// other use for them. The name in the certificate is still checked, and nothing is installed. Null for the system's only.
+    /// </summary>
+    /// <remarks>
+    /// While a step runs with this, it takes the place of a callback that the application gave to
+    /// <c>RustSspiSetHttpCallback</c>, and removes it: do not use both.
+    /// </remarks>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
     /// <summary>
     /// The application data of the channel bindings, with its prefix (<c>tls-server-end-point:</c> or
@@ -70,6 +82,7 @@ public sealed class ClientSecurityOptions
         UseCurrentUser = UseCurrentUser && connection.Credential is null,
         TargetName = TargetName,
         KdcUrl = connection.KdcUrl ?? KdcUrl,
+        KdcCertificateAuthorities = KdcCertificateAuthorities,
         ChannelBinding = ChannelBinding,
         Sign = Sign,
         Encrypt = Encrypt,

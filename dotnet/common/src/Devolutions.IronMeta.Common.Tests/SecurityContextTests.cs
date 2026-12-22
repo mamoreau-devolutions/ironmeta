@@ -32,6 +32,10 @@ public sealed class SecurityContextTests
         Assert.Equal(@"EXAMPLE\alice", server.ClientName);
         Assert.Null(client.ClientName);
         Assert.False(server.IsChannelBound);
+        Assert.True(server.IsSigningRequested);
+        Assert.True(server.IsEncryptionRequested);
+        Assert.Null(client.IsSigningRequested);
+        Assert.Null(client.IsEncryptionRequested);
         Assert.Equal(16, client.GetSessionKey().Length);
         Assert.Equal(client.GetSessionKey(), server.GetSessionKey());
         Assert.Equal(new SecuritySizes(16, 16, 0), client.Sizes);
@@ -358,6 +362,8 @@ public sealed class SecurityContextTests
         });
         using var server = Server(SecurityPackage.Ntlm);
         await AuthenticateAsync(client, server);
+        Assert.True(server.IsSigningRequested);
+        Assert.False(server.IsEncryptionRequested);
         server.VerifySignature("one"u8, client.Sign("one"u8));
         Assert.Throws<InvalidOperationException>(() => client.Seal(default, new byte[1], default));
         Assert.Throws<InvalidOperationException>(() => server.Wrap([1]));
@@ -366,6 +372,26 @@ public sealed class SecurityContextTests
         byte[] wrapped = [.. client.Sign("two"u8), .. "two"u8];
         Assert.Equal("two"u8.ToArray(), server.Unwrap(wrapped, out var encrypted));
         Assert.False(encrypted);
+    }
+
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task TellsWhenTheClientAskedForNoProtection(SecurityPackage package)
+    {
+        using var client = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
+            TargetName = "host/192.0.2.1",
+            Sign = false,
+            Encrypt = false,
+        });
+        using var server = Server(package);
+        Assert.Throws<InvalidOperationException>(() => server.IsSigningRequested);
+        await AuthenticateAsync(client, server);
+        Assert.False(server.IsSigningRequested);
+        Assert.False(server.IsEncryptionRequested);
     }
 
     [Fact]

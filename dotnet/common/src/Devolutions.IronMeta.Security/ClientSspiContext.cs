@@ -11,6 +11,7 @@ internal sealed class ClientSspiContext : SspiContext
     private readonly string _targetName;
     private readonly byte[]? _channelBindings;
     private readonly uint _requirements;
+    private readonly KdcProxyClient? _kdcProxy;
     private bool _started;
     private bool _isNtlmPreferred;
     private bool _hasAnswered;
@@ -46,6 +47,11 @@ internal sealed class ClientSspiContext : SspiContext
             SecurityPackage.Negotiate => Acquire(NegotiatePackage, "kerberos,ntlm", options.KdcUrl),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
+        if (options is { KdcUrl.Scheme: "https", KdcCertificateAuthorities: { Count: > 0 } authorities }
+            && options.Package != SecurityPackage.Ntlm)
+        {
+            _kdcProxy = new KdcProxyClient(authorities);
+        }
 
         SafeCredentialsHandle Acquire(string package, string? packageList, Uri? kdcUrl) =>
             SspiCalls.AcquireCredentials(
@@ -126,8 +132,9 @@ internal sealed class ClientSspiContext : SspiContext
     /// <summary>One step of the library's, successful.</summary>
     private uint Initialize(byte[] input, out byte[] output)
     {
-        var status = SspiCalls.Initialize(
-            _credentials, Context, _targetName, _requirements, input, _channelBindings, out output, out _);
+        byte[] result = [];
+        var status = _kdcProxy is null ? Call() : _kdcProxy.Run(Call);
+        output = result;
         if (status is SspiStatus.CompleteNeeded or SspiStatus.CompleteAndContinue)
         {
             var completion = SspiCalls.CompleteAuthToken(Context);
@@ -135,7 +142,18 @@ internal sealed class ClientSspiContext : SspiContext
                 : status == SspiStatus.CompleteNeeded ? SspiStatus.Ok : SspiStatus.ContinueNeeded;
         }
 
-        return status is SspiStatus.Ok or SspiStatus.ContinueNeeded ? status : throw SspiStatus.StepFailed(status);
+        if (status is SspiStatus.Ok or SspiStatus.ContinueNeeded)
+        {
+            return status;
+        }
+
+        var failure = SspiStatus.StepFailed(status);
+        throw _kdcProxy?.Failure is { } cause
+            ? new SecurityContextException(failure.Error, failure.Message, failure.Status, cause)
+            : failure;
+
+        uint Call() => SspiCalls.Initialize(
+            _credentials, Context, _targetName, _requirements, input, _channelBindings, out result, out _);
     }
 
     private void CorrectMic(Span<byte> authenticate, ReadOnlySpan<byte> challenge, ReadOnlySpan<byte> givenChallenge)
@@ -178,5 +196,9 @@ internal sealed class ClientSspiContext : SspiContext
         _ => SspiCalls.QueryNegotiatedPackage(Context),
     };
 
-    protected override void DisposeCredentials() => _credentials.Dispose();
+    protected override void DisposeCredentials()
+    {
+        _credentials.Dispose();
+        _kdcProxy?.Dispose();
+    }
 }

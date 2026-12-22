@@ -60,6 +60,24 @@ internal abstract class SspiContext : ISecurityContext
         }
     }
 
+    public bool? IsSigningRequested
+    {
+        get
+        {
+            ThrowIfUnusable();
+            return SigningRequested;
+        }
+    }
+
+    public bool? IsEncryptionRequested
+    {
+        get
+        {
+            ThrowIfUnusable();
+            return EncryptionRequested;
+        }
+    }
+
     public SecuritySizes Sizes
     {
         get
@@ -72,6 +90,10 @@ internal abstract class SspiContext : ISecurityContext
     protected virtual string? AuthenticatedClient => null;
 
     protected virtual bool? ChannelBound => null;
+
+    protected virtual bool? SigningRequested => null;
+
+    protected virtual bool? EncryptionRequested => null;
 
     /// <summary>Whether <see cref="Seal"/> and <see cref="Wrap"/> are allowed, and what the peer's NTLM messages are.</summary>
     protected abstract bool IsConfidential { get; }

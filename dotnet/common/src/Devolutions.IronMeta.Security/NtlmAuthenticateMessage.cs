@@ -9,8 +9,10 @@ namespace Devolutions.IronMeta.Security;
 /// package has verified the message.
 /// </summary>
 /// <param name="HasChannelBinding">Whether its AV pairs hold a non-zero <c>MsvAvChannelBindings</c>.</param>
+/// <param name="CanSign">Whether the client negotiated <c>NTLMSSP_NEGOTIATE_SIGN</c>.</param>
 /// <param name="CanSeal">Whether the client negotiated <c>NTLMSSP_NEGOTIATE_SEAL</c>.</param>
-internal readonly record struct NtlmAuthenticateMessage(string User, string Domain, bool HasChannelBinding, bool CanSeal)
+internal readonly record struct NtlmAuthenticateMessage(
+    string User, string Domain, bool HasChannelBinding, bool CanSign, bool CanSeal)
 {
     private const int NtResponseField = 20;
     private const int DomainField = 28;
@@ -18,6 +20,7 @@ internal readonly record struct NtlmAuthenticateMessage(string User, string Doma
     private const int FlagsField = 60;
     private const int HeaderLength = 64;
     private const uint NegotiateUnicode = 0x00000001;
+    private const uint NegotiateSign = 0x00000010;
     private const uint NegotiateSeal = 0x00000020;
 
     /// <summary>The proof (16 bytes), then the fixed part of NTLMv2_CLIENT_CHALLENGE (28), before the AV pairs.</summary>
@@ -47,6 +50,7 @@ internal readonly record struct NtlmAuthenticateMessage(string User, string Doma
             Text(Field(message, UserField)),
             Text(Field(message, DomainField)),
             FindChannelBinding(Field(message, NtResponseField)),
+            (flags & NegotiateSign) != 0,
             (flags & NegotiateSeal) != 0);
     }
 

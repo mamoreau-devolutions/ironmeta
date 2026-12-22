@@ -71,6 +71,10 @@ internal sealed class ServerSspiContext : SspiContext
     protected override bool? ChannelBound =>
         !_authenticate.HasChannelBinding ? false : _channelBindings is null ? null : true;
 
+    protected override bool? SigningRequested => _authenticate.CanSign;
+
+    protected override bool? EncryptionRequested => _authenticate.CanSeal;
+
     protected override bool IsConfidential => _authenticate.CanSeal;
 
     protected override bool MayBlock => false;
