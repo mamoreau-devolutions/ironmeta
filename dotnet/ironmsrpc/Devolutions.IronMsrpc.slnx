@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="src/Devolutions.IronMsrpc.Interfaces/Devolutions.IronMsrpc.Interfaces.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Dcom/Devolutions.IronMsrpc.Dcom.csproj" />
   <Project Path="src/Devolutions.IronMsrpc/Devolutions.IronMsrpc.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Connector/Devolutions.IronMsrpc.Connector.csproj" />

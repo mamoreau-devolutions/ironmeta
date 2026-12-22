@@ -268,6 +268,22 @@ public sealed class RpcClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Calls <paramref name="operation"/>; returns its response as it is, whose status the caller checks.
+    /// </summary>
+    public async Task<TResponse> CallAsync<TRequest, TResponse>(
+        RpcOperation<TRequest, TResponse> operation, TRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        return await CallAsync(
+            operation.Interface,
+            operation.Opnum,
+            encoder => operation.Request.Encode(encoder, request),
+            operation.Response.Decode,
+            null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Starts a call whose request and response stream, for <c>[in]</c> and <c>[out]</c> pipes.
     /// </summary>
     /// <remarks>

@@ -11,9 +11,10 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution. Next: RPC over HTTP, named pipes |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`) |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the interfaces, the test server, the proxy.
+Not started: the other interfaces, the test server, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
@@ -80,6 +81,17 @@ public sealed class ShareInfo1
 A static field is initialized in the order of the source: describe a type after those it uses within one class, and use
 `Recursive` for cycles.
 
+An operation is described once, with its parameters in both directions, for the client, the server and the proxy:
+
+```csharp
+public static readonly RpcOperation<ContextHandle, (int State, uint Status)> GetState =
+    new(SessionInterface, 7, "RpcGetState", Parameters(ContextHandle.Ndr), Parameters(I32, U32));
+
+var (state, status) = await rpc.CallAsync(GetState, session, cancellationToken);
+```
+
+`Parameters` takes up to eight types and gives a tuple; `ParametersOf<T>().With(...)` gives a class, for longer lists.
+
 ## Differences from Rust
 
 - Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
@@ -93,3 +105,6 @@ A static field is initialized in the order of the source: describe a type after 
 - Disposing a `ComObject` releases its references on the server; dropping one in Rust only stops its pings.
 - `DcomClient` takes the same `RpcConnectionOptions` as any connection. An unauthenticated client is one without a
   credential.
+- `TerminalServices` also logs off and disconnects sessions, shows messages, and gives their client, its address, the last
+  input time, the processes and the shutdown of the server, which the Rust crate does not. These calls are served on named
+  pipes only, so they are not tested against Windows yet.

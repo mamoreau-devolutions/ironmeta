@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Interfaces\Devolutions.IronMsrpc.Interfaces.csproj" />
   </ItemGroup>
 
 </Project>

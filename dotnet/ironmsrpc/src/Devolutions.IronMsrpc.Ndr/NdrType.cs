@@ -16,7 +16,7 @@ namespace Devolutions.IronMsrpc.Ndr;
 /// }
 /// </code>
 /// </summary>
-public static class NdrType
+public static partial class NdrType
 {
     public static NdrType<byte> U8 { get; } =
         new Primitive<byte>(1, (e, v) => e.WriteByte(v), d => d.ReadByte(), v => v);
