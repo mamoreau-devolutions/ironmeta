@@ -29,6 +29,14 @@ using var channel = await client.StartAsync("tar x"); // StandardInput, Standard
 await using var sftp = await client.OpenSftpAsync();
 ```
 
+PowerShell can load it by path, from a folder that `dotnet publish -r <rid>` filled for `Devolutions.IronSsh` and
+`Devolutions.IronSsh.Native`. It sees only the types of the assemblies that `Add-Type` names:
+
+```powershell
+Add-Type -Path "$folder\Devolutions.IronSsh.Connector.dll", "$folder\Devolutions.IronSsh.dll", "$folder\Devolutions.IronSsh.Native.dll"
+$client = [Devolutions.IronSsh.SshClient]::ConnectAsync($name, 22, $options, $none).GetAwaiter().GetResult()
+```
+
 ```sh
 dotnet test ironssh/Devolutions.IronSsh.slnx --artifacts-path ../target/dotnet/ironssh
 ```
