@@ -1,0 +1,59 @@
+# ironmsrpc for .NET
+
+The C# implementation of [ironmsrpc](../../ironmsrpc/README.md): MS-RPC over TCP and HTTP, DCOM and the interfaces of
+Windows services. It follows the Rust crates layer by layer; see [the porting rules](../PORTING.md) and the Rust
+[architecture](../../ironmsrpc/ARCHITECTURE.md), which describes both.
+
+| Project | Rust | State |
+| --- | --- | --- |
+| `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
+| `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
+| `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
+
+Not started: the connector, the client, DCOM, the interfaces, the test server, the proxy.
+
+```sh
+dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
+```
+
+## Describing an interface
+
+Where Rust has the `ndr_struct!` and `ndr_union!` macros, a C# type has a static `Ndr` field that lists its members, with
+the building blocks of `NdrType`. There is no reflection and no generated code, and one description serves both transfer
+syntaxes and both directions:
+
+```csharp
+using static Devolutions.IronMsrpc.Ndr.NdrType;
+
+public sealed class ShareInfo1
+{
+    public string? NetName { get; set; }
+    public uint Type { get; set; }
+    public string? Remark { get; set; }
+
+    public static readonly NdrType<ShareInfo1> Ndr = Struct<ShareInfo1>()
+        .Field(Unique(WideString), s => s.NetName, (s, v) => s.NetName = v)
+        .Field(U32, s => s.Type, (s, v) => s.Type = v)
+        .Field(Unique(WideString), s => s.Remark, (s, v) => s.Remark = v);
+}
+```
+
+| IDL | `NdrType` |
+| --- | --- |
+| `[unique] T*`, `[ptr] T*`, embedded `[ref] T*` | `Unique`, `Full`, `Ref` (`UniqueValue` and `FullValue` for value types) |
+| `[size_is(n)] T x[]`, `T x[N]` | `Conformant`, `Fixed` (`ConformantBytes`, `FixedBytes` for bytes) |
+| `[size_is(m), length_is(n)] T x[]`, `[length_is(n)] T x[N]` | `ConformantVarying`, `Varying` |
+| `[string] wchar_t*`, `[string] char*`, `RPC_UNICODE_STRING` | `WideString`, `AnsiString`, `UnicodeString` |
+| `enum`, `[v1_enum] enum` | `Enum16`, `U32` |
+| `[switch_is(...)] union` | `Union`, over an abstract record with a derived record for each arm |
+| `[range(a, b)] T`, `pipe T` | `Ranged`, `Pipe` |
+| a type that contains a pointer to itself | `Recursive` |
+
+A static field is initialized in the order of the source: describe a type after those it uses within one class, and use
+`Recursive` for cycles.
+
+## Differences from Rust
+
+- Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
+- A value that does not fit its IDL type (a string too long for an `RPC_UNICODE_STRING`, a value outside its `[range]`)
+  fails to encode with an `ArgumentException`: it is the caller's mistake.

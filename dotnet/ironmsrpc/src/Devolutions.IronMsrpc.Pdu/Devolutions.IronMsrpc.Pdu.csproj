@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>MS-RPC connection-oriented PDUs, bind time feature negotiation, verification trailers and RPC over HTTP RTS PDUs.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Ndr\Devolutions.IronMsrpc.Ndr.csproj" />
+  </ItemGroup>
+
+</Project>
