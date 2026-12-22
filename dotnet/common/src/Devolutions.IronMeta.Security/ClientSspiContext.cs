@@ -19,6 +19,8 @@ internal sealed class ClientSspiContext : SspiContext
     private readonly byte[]? _channelBindings;
     private readonly uint _requirements;
     private bool _started;
+    private bool _isNtlmPreferred;
+    private bool _hasAnswered;
 
     internal ClientSspiContext(ClientSecurityOptions options)
     {
@@ -26,6 +28,12 @@ internal sealed class ClientSspiContext : SspiContext
         if (name.User.Length == 0)
         {
             throw new ArgumentException("the credential has no user name", nameof(options));
+        }
+
+        // The library also takes udp://, but sends from the loopback interface, which only reaches a KDC on this machine.
+        if (options.KdcUrl is { } kdc && !(kdc.IsAbsoluteUri && kdc.Scheme is ("tcp" or "https" or "http")))
+        {
+            throw new NotSupportedException("the URL of the KDC must be tcp://, or https:// for a KDC proxy");
         }
 
         _package = options.Package;
@@ -76,7 +84,14 @@ internal sealed class ClientSspiContext : SspiContext
         }
 
         _started = true;
-        var input = _package == SecurityPackage.Negotiate && !token.IsEmpty ? ReadServerToken(token) : token;
+        NegotiationResponse? response =
+            _package == SecurityPackage.Negotiate && !token.IsEmpty ? NegotiationResponse.Parse(token) : null;
+        if (response?.State == NegotiationState.Reject)
+        {
+            throw new SecurityContextException(SecurityError.LogonDenied, "the server refused the authentication");
+        }
+
+        var input = response is null ? token : response.Value.Encode();
         var status = SspiCalls.Initialize(
             _credentials, Context, _targetName, _requirements, input.Span, _channelBindings, out var output);
         if (status is SspiStatus.CompleteNeeded or SspiStatus.CompleteAndContinue)
@@ -86,17 +101,48 @@ internal sealed class ClientSspiContext : SspiContext
                 : status == SspiStatus.CompleteNeeded ? SspiStatus.Ok : SspiStatus.ContinueNeeded;
         }
 
-        return status is SspiStatus.Ok or SspiStatus.ContinueNeeded
-            ? new SecurityStep(output, status == SspiStatus.Ok)
-            : throw SspiStatus.StepFailed(status);
+        if (status is not (SspiStatus.Ok or SspiStatus.ContinueNeeded))
+        {
+            throw SspiStatus.StepFailed(status);
+        }
+
+        var isComplete = status == SspiStatus.Ok;
+        if (_package == SecurityPackage.Negotiate && !isComplete)
+        {
+            if (response is null)
+            {
+                _isNtlmPreferred = NegotiationToken.ParseInit(output).Mechanisms[0] == NegotiationToken.NtlmOid;
+            }
+            else if (output.Length == 0 && response is { State: NegotiationState.AcceptCompleted, MechListMic: null })
+            {
+                CheckUnprotectedNegotiation();
+                isComplete = true;
+            }
+
+            _hasAnswered = response?.ResponseToken is not null && output.Length != 0;
+        }
+
+        return new SecurityStep(output, isComplete);
     }
 
-    private static byte[] ReadServerToken(ReadOnlyMemory<byte> token)
+    /// <summary>
+    /// The server may end the exchange without the signature of the list of mechanisms, for which the library would wait
+    /// forever, if it chose the first one (RFC 4178 5): then nobody can have taken a better one off the list. Windows does,
+    /// when the context is to protect no messages.
+    /// </summary>
+    private void CheckUnprotectedNegotiation()
     {
-        var response = NegotiationResponse.Parse(token);
-        return response.State == NegotiationState.Reject
-            ? throw new SecurityContextException(SecurityError.LogonDenied, "the server refused the authentication")
-            : response.Encode();
+        if (!_hasAnswered)
+        {
+            throw new SecurityContextException(
+                SecurityError.InvalidToken, "the server ended the authentication before it was complete");
+        }
+
+        if (_isNtlmPreferred != (GetMechanism() == NtlmPackage))
+        {
+            throw new SecurityContextException(
+                SecurityError.InvalidToken, "the server changed the mechanism without protecting the negotiation");
+        }
     }
 
     protected override string GetMechanism() => _package switch

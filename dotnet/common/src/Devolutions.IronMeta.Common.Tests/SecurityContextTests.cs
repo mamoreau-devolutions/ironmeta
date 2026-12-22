@@ -276,6 +276,31 @@ public sealed class SecurityContextTests
         Assert.True(server.IsComplete);
     }
 
+    /// <summary>
+    /// A server may leave its mechListMIC out when it kept the client's first mechanism (RFC 4178 5), but not end the
+    /// exchange before it was authenticated.
+    /// </summary>
+    [Fact]
+    public async Task ANegotiateClientTakesAnEndWithoutMechListMicOnlyAtTheEnd()
+    {
+        byte[] completed = [0xA1, 0x07, 0x30, 0x05, 0xA0, 0x03, 0x0A, 0x01, 0x00];
+        using (var client = Client(SecurityPackage.Negotiate))
+        using (var server = Server(SecurityPackage.Negotiate))
+        {
+            var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+            Assert.False((await client.StepAsync(challenge.Token)).IsComplete);
+            Assert.True((await client.StepAsync(completed)).IsComplete);
+            Assert.Equal("NTLM", client.PackageName);
+        }
+
+        using (var client = Client(SecurityPackage.Negotiate))
+        {
+            _ = await client.StepAsync(default);
+            await Assert.ThrowsAsync<SecurityContextException>(async () => await client.StepAsync(completed));
+            Assert.False(client.IsComplete);
+        }
+    }
+
     [Fact]
     public async Task ReportsMisuse()
     {
@@ -286,6 +311,12 @@ public sealed class SecurityContextTests
 
         Assert.Throws<ArgumentException>(() => Client(SecurityPackage.Ntlm, new NetworkCredential(string.Empty, "x")));
         Assert.Throws<ArgumentException>(() => Server(SecurityPackage.Ntlm, requireBinding: true));
+        Assert.Throws<NotSupportedException>(() => SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Credential = new NetworkCredential("alice", "x"),
+            TargetName = "host/server.example.com",
+            KdcUrl = new Uri("udp://kdc.example.com:88"),
+        }));
         Assert.Throws<NotSupportedException>(() => Server(SecurityPackage.Kerberos));
 
         client.Dispose();

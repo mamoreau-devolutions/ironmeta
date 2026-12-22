@@ -13,7 +13,6 @@ internal static class SspiStatus
     internal const uint InvalidToken = 0x80090308;
     private const uint OperationNotSupported = 0x8009030A;
     private const uint LogonDenied = 0x8009030C;
-    /// <summary>What Kerberos makes of KDC_ERR_S_PRINCIPAL_UNKNOWN.</summary>
     private const uint UnknownCredentials = 0x8009030D;
     private const uint NoCredentials = 0x8009030E;
     private const uint MessageAltered = 0x8009030F;
@@ -24,6 +23,7 @@ internal static class SspiStatus
     private const uint CertificateUnknown = 0x80090327;
     private const uint DecryptFailure = 0x80090330;
     private const uint NoIpAddress = 0x80090335;
+    private const uint KdcInvalidRequest = 0x80090340;
     private const uint BadBindings = 0x80090346;
     private const uint MutualAuthFailed = 0x80090363;
 
@@ -39,8 +39,16 @@ internal static class SspiStatus
         BadBindings => Failure(SecurityError.BadChannelBinding, "the client is bound to another channel", status),
         NoAuthenticatingAuthority or NoIpAddress or CertificateUnknown =>
             Failure(SecurityError.NoAuthority, "the KDC could not be reached, or refused the request", status),
-        TargetUnknown or WrongPrincipal or UnknownCredentials =>
+        TargetUnknown or WrongPrincipal =>
             Failure(SecurityError.UnknownTarget, "the KDC does not know the service principal name", status),
+
+        // The library does not tell KDC_ERR_C_PRINCIPAL_UNKNOWN from KDC_ERR_S_PRINCIPAL_UNKNOWN.
+        UnknownCredentials => Failure(
+            SecurityError.UnknownTarget, "the KDC does not know the service principal name, or the account", status),
+
+        // KDC_ERR_PREAUTH_FAILED, along with rarer refusals.
+        KdcInvalidRequest => Failure(
+            SecurityError.LogonDenied, "the KDC refused the request, most likely for a wrong password", status),
         TimeSkew => Failure(SecurityError.TimeSkew, "the clocks of the two sides are too far apart", status),
         MutualAuthFailed => Failure(SecurityError.Other, "the server failed to authenticate itself", status),
         _ => Failure(SecurityError.Other, "authentication failed", status),

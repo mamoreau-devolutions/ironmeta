@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Security.Native;
 
@@ -16,10 +17,14 @@ internal abstract class SspiContext : ISecurityContext
     /// <summary>An NTLM signature has only one size.</summary>
     private const int NtlmTokenLength = 16;
 
+    /// <summary>The length of the header of a Kerberos token (RFC 4121 4.2.6).</summary>
+    private const int KerberosHeaderLength = 16;
+
     private bool _failed;
     private bool _busy;
     private bool _disposed;
     private SecuritySizes _sizes;
+    private ulong? _receivedSequence;
     private string? _packageName;
 
     protected SafeContextHandle Context { get; } = new();
@@ -106,6 +111,12 @@ internal abstract class SspiContext : ISecurityContext
         {
             _packageName = GetMechanism();
             _sizes = SspiCalls.QuerySizes(Context);
+            if (!IsNtlm)
+            {
+                // The package gives the size of another token.
+                _sizes = _sizes with { MaxSignature = KerberosSignature.TokenLength };
+            }
+
             IsComplete = true;
         }
 
@@ -176,6 +187,7 @@ internal abstract class SspiContext : ISecurityContext
                 throw Altered("the message does not have the expected length");
             }
 
+            CheckSequence(token);
             clear.CopyTo(data);
             succeeded = true;
         }
@@ -193,7 +205,20 @@ internal abstract class SspiContext : ISecurityContext
     public byte[] Sign(ReadOnlySpan<byte> data)
     {
         ThrowIfUnusable();
-        ThrowIfKerberosSignature();
+        if (!IsNtlm)
+        {
+            var sequenceNumber = TakeKerberosSequenceNumber();
+            var key = SspiCalls.QuerySessionKey(Context);
+            try
+            {
+                return KerberosSignature.Sign(key, sequenceNumber, data);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+        }
+
         var storage = new byte[checked(data.Length + NtlmTokenLength)];
         data.CopyTo(storage);
 
@@ -207,7 +232,26 @@ internal abstract class SspiContext : ISecurityContext
     public void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token)
     {
         ThrowIfUnusable();
-        ThrowIfKerberosSignature();
+        if (!IsNtlm)
+        {
+            var key = SspiCalls.QuerySessionKey(Context);
+            try
+            {
+                if (!KerberosSignature.Verify(key, data, token))
+                {
+                    _failed = true;
+                    throw Altered("the peer's message was altered");
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key);
+            }
+
+            CheckSequence(token);
+            return;
+        }
+
         CheckTokenLength(token);
         _ = Unprotect(
             Join(token, data),
@@ -232,8 +276,10 @@ internal abstract class SspiContext : ISecurityContext
             {
                 // The token tells its own layout, in the clear and authenticated.
                 encrypted = IsSealedKerberosToken(token);
-                return Unprotect(
-                    storage, [new(SspiCalls.StreamBuffer, storage.Length), new(SspiCalls.DataBuffer, 0)]).ToArray();
+                var data = Unprotect(
+                    storage, [new(SspiCalls.StreamBuffer, storage.Length), new(SspiCalls.DataBuffer, 0)]);
+                CheckSequence(token);
+                return data.ToArray();
             }
 
             // An NTLM signature does not tell whether the data after it is encrypted: that was negotiated.
@@ -304,9 +350,42 @@ internal abstract class SspiContext : ISecurityContext
         }
     }
 
+    /// <summary>
+    /// Refuses a Kerberos message that was authentic but was replayed, dropped or moved, which the package lets through.
+    /// It does not tell the peer's first number either, so that is taken from the first message.
+    /// </summary>
+    private void CheckSequence(ReadOnlySpan<byte> token)
+    {
+        if (IsNtlm)
+        {
+            return;
+        }
+
+        // At the same place in both kinds of tokens, and authenticated by both.
+        var sequenceNumber = BinaryPrimitives.ReadUInt64BigEndian(token[8..]);
+        if (_receivedSequence is { } previous && sequenceNumber != unchecked(previous + 1))
+        {
+            _failed = true;
+            throw Altered("the peer's message is out of order");
+        }
+
+        _receivedSequence = sequenceNumber;
+    }
+
+    /// <summary>
+    /// The number of the next message, from the package's own counter, which <see cref="Seal"/> shares. The only way to
+    /// read it is to encrypt something.
+    /// </summary>
+    private ulong TakeKerberosSequenceNumber()
+    {
+        var storage = new byte[_sizes.SecurityTrailer];
+        var length = Protect(storage, [new(SspiCalls.DataBuffer, 0), new(SspiCalls.TokenBuffer, storage.Length)]);
+        return BinaryPrimitives.ReadUInt64BigEndian(storage.AsSpan(0, length)[8..]);
+    }
+
     /// <summary>Whether a Kerberos token is an RFC 4121 Wrap token (4.2.6.2) with its <c>Sealed</c> flag.</summary>
     private static bool IsSealedKerberosToken(ReadOnlySpan<byte> token) =>
-        token.Length > 2 && token[0] == 5 && token[1] == 4 && (token[2] & 2) != 0;
+        token.Length >= KerberosHeaderLength && token[0] == 5 && token[1] == 4 && (token[2] & 2) != 0;
 
     private void ThrowIfUnusable()
     {
@@ -324,14 +403,6 @@ internal abstract class SspiContext : ISecurityContext
         if (!IsConfidential)
         {
             throw new InvalidOperationException("encryption was not asked for when the security context was created");
-        }
-    }
-
-    private void ThrowIfKerberosSignature()
-    {
-        if (!IsNtlm)
-        {
-            throw new NotSupportedException("Kerberos signatures without encryption are not supported yet");
         }
     }
 

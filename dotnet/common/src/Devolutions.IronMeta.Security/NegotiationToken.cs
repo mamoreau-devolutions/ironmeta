@@ -9,6 +9,8 @@ namespace Devolutions.IronMeta.Security;
 /// </summary>
 internal static class NegotiationToken
 {
+    internal const string NtlmOid = "1.3.6.1.4.1.311.2.2.10";
+
     private const string SpnegoOid = "1.3.6.1.5.5.2";
     private const int MaxMechanisms = 32;
 
@@ -18,7 +20,34 @@ internal static class NegotiationToken
     /// The client's first token, with its list of mechanisms and its first mechanism token, and without what the library does
     /// not use.
     /// </summary>
-    internal static byte[] ReencodeInit(ReadOnlyMemory<byte> token) => Guard(() =>
+    internal static byte[] ReencodeInit(ReadOnlyMemory<byte> token)
+    {
+        var (mechanisms, mechToken) = ParseInit(token);
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence(s_application))
+        {
+            writer.WriteObjectIdentifier(SpnegoOid);
+            using (writer.PushSequence(Tag(0)))
+            using (writer.PushSequence())
+            {
+                using (writer.PushSequence(Tag(0)))
+                using (writer.PushSequence())
+                {
+                    foreach (var mechanism in mechanisms)
+                    {
+                        writer.WriteObjectIdentifier(mechanism);
+                    }
+                }
+
+                WriteOctets(writer, 2, mechToken);
+            }
+        }
+
+        return writer.Encode();
+    }
+
+    /// <summary>The mechanisms of a first token, by preference, and the token of the first one.</summary>
+    internal static (List<string> Mechanisms, byte[]? Token) ParseInit(ReadOnlyMemory<byte> token) => Guard(() =>
     {
         var outer = new AsnReader(token, AsnEncodingRules.BER);
         var application = outer.ReadSequence(s_application);
@@ -48,30 +77,9 @@ internal static class NegotiationToken
 
         // reqFlags, which is integrity protected by nothing and to be ignored.
         _ = Enter(fields, 1);
-        var mechToken = ReadOctets(fields, 2);
 
         // What follows is a mechListMIC, which means nothing yet, or the hints of MS-SPNG 2.2.1.
-        var writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence(s_application))
-        {
-            writer.WriteObjectIdentifier(SpnegoOid);
-            using (writer.PushSequence(Tag(0)))
-            using (writer.PushSequence())
-            {
-                using (writer.PushSequence(Tag(0)))
-                using (writer.PushSequence())
-                {
-                    foreach (var mechanism in mechanisms)
-                    {
-                        writer.WriteObjectIdentifier(mechanism);
-                    }
-                }
-
-                WriteOctets(writer, 2, mechToken);
-            }
-        }
-
-        return writer.Encode();
+        return (mechanisms, ReadOctets(fields, 2));
     });
 
     internal static T Guard<T>(Func<T> read)

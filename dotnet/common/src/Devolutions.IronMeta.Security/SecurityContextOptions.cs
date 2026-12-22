@@ -23,8 +23,8 @@ public sealed class ClientSecurityOptions
     public required string TargetName { get; init; }
 
     /// <summary>
-    /// The KDC or KDC proxy: <c>tcp://</c>, <c>udp://</c> or an <c>https://</c> MS-KKDCP URL. Null to find the KDC
-    /// through DNS.
+    /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system must
+    /// trust. Null to find the KDC through DNS.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
@@ -42,7 +42,6 @@ public sealed class ClientSecurityOptions
 
     /// <summary>Asks for the three-leg form that MS-RPC uses (<c>ISC_REQ_USE_DCE_STYLE</c>).</summary>
     public bool DceStyle { get; init; }
-
 }
 
 /// <summary>Whom a server accepts. Meant for test servers and for proxies that inject credentials.</summary>
