@@ -361,6 +361,8 @@ pub struct Shell {
     reader: Mutex<Channel>,
     writer: ChannelWriter,
     exit_status: Cell<Option<u32>>,
+    /// Whether `read` has seen the channel's close.
+    ended: Cell<bool>,
     /// For a connection from a [`RemoteListener`]: the peer that connected to the server.
     peer: (String, u32),
 }
@@ -371,6 +373,7 @@ impl Shell {
             writer: channel.writer(),
             reader: Mutex::new(channel),
             exit_status: Cell::new(None),
+            ended: Cell::new(false),
             peer: (String::new(), 0),
         }
     }
@@ -378,15 +381,23 @@ impl Shell {
 
 #[wasm_bindgen]
 impl Shell {
-    /// The next output (standard output and error, in order), or `undefined` once the channel is closed.
-    pub async fn read(&self) -> Option<Vec<u8>> {
+    /// The next output (standard output and error, in order), or `undefined` once the channel is closed. Fails
+    /// if the connection is lost before that: the output read so far may not be all of it.
+    pub async fn read(&self) -> Result<Option<Vec<u8>>, JsValue> {
         let mut channel = self.reader.lock().await;
+        if self.ended.get() {
+            return Ok(None);
+        }
         loop {
-            match channel.next_event().await? {
-                ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. } => return Some(data),
-                ChannelEvent::ExitStatus(status) => self.exit_status.set(Some(status)),
-                ChannelEvent::Closed => return None,
-                _ => {}
+            match channel.next_event().await {
+                Some(ChannelEvent::Data(data) | ChannelEvent::ExtendedData { data, .. }) => return Ok(Some(data)),
+                Some(ChannelEvent::ExitStatus(status)) => self.exit_status.set(Some(status)),
+                Some(ChannelEvent::Closed) => {
+                    self.ended.set(true);
+                    return Ok(None);
+                }
+                Some(_) => {}
+                None => return Err(js_error("the connection ended before the channel was closed")),
             }
         }
     }

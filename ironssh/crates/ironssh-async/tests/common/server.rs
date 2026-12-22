@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub(crate) const USER: &str = "user";
 pub(crate) const PASSWORD: &str = "secret";
 
-fn config() -> ServerConfig {
+pub(crate) fn config() -> ServerConfig {
     let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     let mut config = ServerConfig::new(UserKey::from_picky(key).expect("key"));
     config.passwords.push((USER.to_owned(), PASSWORD.to_owned()));

@@ -71,8 +71,12 @@ struct Session {
     next_id: u32,
     /// Replies read while waiting for another.
     replies: HashMap<u32, Response>,
-    /// Requests whose reply nobody waits for (closes from `Drop`).
+    /// Requests sent by the call under way whose reply did not come yet.
+    outstanding: HashSet<u32>,
+    /// Requests whose reply nobody waits for (closes from `Drop`, and those of calls given up).
     ignored: HashSet<u32>,
+    /// Handles that came for an `open` given up: closed before the next call.
+    stray: Vec<Vec<u8>>,
 }
 
 impl Session {
@@ -80,8 +84,20 @@ impl Session {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let packet = request.encode_packet(id).map_err(|e| protocol_error(e.to_string()))?;
+        // Before the wait: a call given up there has sent its request all the same.
+        self.outstanding.insert(id);
         self.channel.write(&packet).await?;
         Ok(id)
+    }
+
+    /// Takes over what a call given up half-way left: its replies are dropped, now or when they come.
+    fn settle(&mut self) {
+        self.ignored.extend(self.outstanding.drain());
+        for (_, response) in self.replies.drain() {
+            if let Response::Handle(handle) = response {
+                self.stray.push(handle);
+            }
+        }
     }
 
     /// Reads the channel until the reply to `id` is in.
@@ -93,8 +109,12 @@ impl Session {
             if let Some(packet) = self.reader.next_packet().map_err(|e| protocol_error(e.to_string()))? {
                 let (reply_id, response) =
                     Response::decode_packet(&packet).map_err(|e| protocol_error(e.to_string()))?;
-                if !self.ignored.remove(&reply_id) {
+                if self.outstanding.remove(&reply_id) {
                     self.replies.insert(reply_id, response);
+                } else if !self.ignored.remove(&reply_id) {
+                    return Err(protocol_error(format!("a reply to unknown request {reply_id}")));
+                } else if let Response::Handle(handle) = response {
+                    self.stray.push(handle);
                 }
                 continue;
             }
@@ -110,7 +130,7 @@ impl Session {
 
     /// Drops the reply to `id`, whether it came already or comes later.
     fn forget(&mut self, id: u32) {
-        if self.replies.remove(&id).is_none() {
+        if self.replies.remove(&id).is_none() && self.outstanding.remove(&id) {
             self.ignored.insert(id);
         }
     }
@@ -176,7 +196,9 @@ impl SftpClient {
                     reader,
                     next_id: 0,
                     replies: HashMap::new(),
+                    outstanding: HashSet::new(),
                     ignored: HashSet::new(),
+                    stray: Vec::new(),
                 }),
                 to_close: SyncMutex::new(Vec::new()),
             }),
@@ -198,7 +220,9 @@ impl SftpClient {
     /// Takes the session, after sending the closes of dropped files.
     async fn session(&self) -> Result<futures_util::lock::MutexGuard<'_, Session>> {
         let mut session = self.shared.session.lock().await;
-        let handles = core::mem::take(&mut *self.shared.to_close.lock().unwrap_or_else(PoisonError::into_inner));
+        session.settle();
+        let mut handles = core::mem::take(&mut *self.shared.to_close.lock().unwrap_or_else(PoisonError::into_inner));
+        handles.append(&mut session.stray);
         for handle in handles {
             let id = session.send(&Request::Close { handle }).await?;
             session.forget(id);
@@ -262,13 +286,21 @@ impl SftpClient {
     /// The entries of a directory, without `.` and `..`.
     pub async fn read_dir(&self, path: &str) -> Result<Vec<NameEntry>> {
         let mut session = self.session().await?;
-        let handle = match session.call(&Request::Opendir { path: path.to_owned() }).await? {
-            Response::Handle(handle) => handle,
+        // As a file, so that the handle is closed if this call is dropped half-way.
+        let mut directory = match session.call(&Request::Opendir { path: path.to_owned() }).await? {
+            Response::Handle(handle) => SftpFile {
+                client: self.clone(),
+                handle,
+                closed: false,
+            },
             other => return Err(unexpected(other)),
         };
         let mut entries = Vec::new();
         let result = loop {
-            match session.call(&Request::Readdir { handle: handle.clone() }).await {
+            let request = Request::Readdir {
+                handle: directory.handle.clone(),
+            };
+            match session.call(&request).await {
                 Ok(Response::Name(names)) => match listed(names) {
                     Ok(names) => entries.extend(names),
                     Err(e) => break Err(e),
@@ -280,6 +312,8 @@ impl SftpClient {
                 Err(e) => break Err(e),
             }
         };
+        directory.closed = true;
+        let handle = core::mem::take(&mut directory.handle);
         let closed = match session.call(&Request::Close { handle }).await {
             Ok(response) => expect_ok(response),
             Err(e) => Err(e),
@@ -415,7 +449,16 @@ impl SftpFile {
                     break;
                 }
             };
-            let got = u32::try_from(chunk.len()).unwrap_or(u32::MAX).min(len);
+            let got = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            if got > len {
+                result = Err(protocol_error("a read returned more than asked"));
+                break;
+            }
+            // Asking again at the same offset would loop forever.
+            if got == 0 {
+                result = Err(protocol_error("a read returned no data and no EOF"));
+                break;
+            }
             data.extend_from_slice(&chunk);
             if got < len {
                 // A short read: the rest of this range comes next.

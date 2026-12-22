@@ -814,8 +814,8 @@ fn direct_tcpip_channels() {
             },
         ]
     );
-    // The channel number of the refused open is free again.
-    assert_eq!(client.open_session().unwrap(), refused);
+    // Numbers are not reused: a late call on the refused channel must not reach a newer one.
+    assert_ne!(client.open_session().unwrap(), refused);
 }
 
 #[test]

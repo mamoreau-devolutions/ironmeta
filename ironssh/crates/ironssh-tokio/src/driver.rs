@@ -288,8 +288,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     });
                     if delivered {
                         self.channels.insert(channel, sender);
-                    } else if let Err(e) = self.connector.close_channel(channel) {
-                        self.failure = Some(e.into());
+                    } else {
+                        self.abandon(channel);
                     }
                     continue;
                 }
@@ -311,8 +311,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     });
                     if delivered {
                         self.channels.insert(channel, sender);
-                    } else if let Err(e) = self.connector.close_channel(channel) {
-                        self.failure = Some(e.into());
+                    } else {
+                        self.abandon(channel);
                     }
                     continue;
                 }
@@ -337,8 +337,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     });
                     if delivered {
                         self.channels.insert(channel, sender);
-                    } else if let Err(e) = self.connector.close_channel(channel) {
-                        self.failure = Some(e.into());
+                    } else {
+                        self.abandon(channel);
                     }
                     continue;
                 }
@@ -356,8 +356,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     });
                     if delivered {
                         self.channels.insert(channel, sender);
-                    } else if let Err(e) = self.connector.close_channel(channel) {
-                        self.failure = Some(e.into());
+                    } else {
+                        self.abandon(channel);
                     }
                     continue;
                 }
@@ -523,6 +523,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         true
     }
+}
+
+/// Writes some of `out`, or flushes once it is all written: on a buffered stream (a WebSocket, TLS) unflushed
+/// bytes would wait forever for the peer's answer to them. One step at a time, as the caller's `select!` may
+/// drop this future: `flush_due` stays set until a flush ends.
+pub(crate) async fn write_some<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    out: &mut Vec<u8>,
+    flush_due: &mut bool,
+) -> std::io::Result<()> {
+    // Reading goes on during either: a flush too may wait for a peer that waits to be read.
+    if out.is_empty() {
+        writer.flush().await?;
+        *flush_due = false;
+        return Ok(());
+    }
+    let written = writer.write(out).await?;
+    if written == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "the connection closed while writing",
+        ));
+    }
+    out.drain(..written);
+    *flush_due = true;
+    Ok(())
 }
 
 /// Answers a `gssapi-with-mic` step: runs the Kerberos context (which talks to the KDC) on a blocking thread,
@@ -708,10 +734,13 @@ pub(crate) async fn run<S>(
     let far_future = tokio::time::Instant::now() + std::time::Duration::from_secs(365 * 24 * 3600);
     let next_keepalive = |now: tokio::time::Instant| keepalive_interval.map_or(far_future, |interval| now + interval);
     let mut keepalive_at = next_keepalive(tokio::time::Instant::now());
+    // A flush is due once `out` is written.
+    let mut flush_due = false;
     let reason = loop {
-        driver.collect_output();
         driver.dispatch(&mut ignored_banners);
         driver.release_writes();
+        // After the events: handling them may send something, such as the close of an abandoned channel.
+        driver.collect_output();
         if let Some(e) = driver.failure.take() {
             break e.to_string();
         }
@@ -748,16 +777,11 @@ pub(crate) async fn run<S>(
                 driver.keepalives_unanswered += 1;
                 keepalive_at = next_keepalive(tokio::time::Instant::now());
             }
-            result = driver.writer.write(&driver.out), if !driver.out.is_empty() => {
-                match result {
-                    Ok(0) => break "the connection closed while writing".to_owned(),
-                    Ok(n) => {
-                        driver.out.drain(..n);
-                        if driver.out.is_empty() && let Err(e) = driver.writer.flush().await {
-                            break e.to_string();
-                        }
-                    }
-                    Err(e) => break e.to_string(),
+            result = write_some(&mut driver.writer, &mut driver.out, &mut flush_due),
+                if !driver.out.is_empty() || flush_due =>
+            {
+                if let Err(e) = result {
+                    break e.to_string();
                 }
             }
         }

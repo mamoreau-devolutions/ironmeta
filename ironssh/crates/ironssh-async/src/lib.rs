@@ -495,7 +495,11 @@ impl RemoteListener {
     /// to the server (empty and 0 for a socket); `None` once the connection to the server is gone.
     pub async fn accept(&mut self) -> Option<(Channel, (String, u32))> {
         let incoming = self.incoming.next().await?;
-        Some((
+        Some(self.channel(incoming))
+    }
+
+    fn channel(&self, incoming: driver::Incoming) -> (Channel, (String, u32)) {
+        (
             Channel {
                 id: incoming.id,
                 commands: self.commands.clone(),
@@ -505,13 +509,18 @@ impl RemoteListener {
                 unanswered: 0,
             },
             incoming.originator,
-        ))
+        )
     }
 }
 
 impl Drop for RemoteListener {
     fn drop(&mut self) {
         self.canceller.cancel();
+        // The connections nobody accepted: dropping their channel closes it.
+        self.incoming.close();
+        while let Ok(incoming) = self.incoming.try_recv() {
+            drop(self.channel(incoming));
+        }
     }
 }
 

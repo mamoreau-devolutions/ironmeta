@@ -1,0 +1,427 @@
+//! The client and the proxy against servers that answer at awkward moments.
+
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+mod common;
+
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::time::Duration;
+
+use ironssh_connector::{ChannelId, ClientConnector, Event, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_pdu::ChannelRequestKind;
+use ironssh_sftp::{Hello, PacketReader, Request, Response, StatusCode, packet_type};
+use ironssh_tokio::proxy::{Upstream, relay};
+use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, SftpClient};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
+use tokio::sync::mpsc;
+
+fn server_config() -> ServerConfig {
+    let mut config = common::server_config(&[]);
+    config.allow_tcpip_forward = true;
+    config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+    config
+}
+
+async fn connect<H>(handler: H) -> Client
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
+    Client::connect_stream(scripted(server_config(), handler), common::injected_config())
+        .await
+        .expect("login")
+}
+
+/// A server that logs `user` / `secret` in and gives every event to `handler`. What the handler queued goes
+/// out after the pause it returns, and nothing is read meanwhile.
+fn scripted<H>(config: ServerConfig, mut handler: H) -> DuplexStream
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
+    let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        let mut server = ServerConnector::new(config).expect("server");
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            while let Some(event) = server.poll_event() {
+                let pause = handler(&mut server, event);
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            if stream.write_all(&server.take_output()).await.is_err() {
+                return;
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => server.receive(&buf[..n]).expect("the client keeps to the protocol"),
+            }
+        }
+    });
+    client_end
+}
+
+/// A handler that reports the channels the client closes.
+fn report_closed() -> (
+    impl FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+    mpsc::UnboundedReceiver<ChannelId>,
+) {
+    let (closed, closed_channels) = mpsc::unbounded_channel();
+    let handler = move |server: &mut ServerConnector, event: ServerEvent| {
+        match event {
+            // The confirmation of the channel waits.
+            ServerEvent::DirectTcpip { .. } => return Duration::from_millis(200),
+            ServerEvent::TcpipForward { address, port } => {
+                server
+                    .open_forwarded(&address, port, "198.51.100.7", 5555)
+                    .expect("open");
+            }
+            ServerEvent::Closed(channel) => {
+                let _ = closed.send(channel);
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    };
+    (handler, closed_channels)
+}
+
+/// Round 7 bug: the close of a channel whose `open` was given up was queued, but only written with the next
+/// thing to send.
+#[tokio::test]
+async fn an_open_given_up_is_closed_at_once() {
+    let (handler, mut closed) = report_closed();
+    let client = connect(handler).await;
+    let open = client.open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into());
+    assert!(tokio::time::timeout(Duration::from_millis(50), open).await.is_err());
+    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+        .await
+        .expect("the channel stays open")
+        .expect("server");
+}
+
+/// Round 7 bug: connections a dropped listener had not accepted stayed open for good.
+#[tokio::test]
+async fn unaccepted_connections_of_a_dropped_listener_are_closed() {
+    let (handler, mut closed) = report_closed();
+    let client = connect(handler).await;
+    let listener = client.forward_remote("127.0.0.1", 0).await.expect("forward");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+        .await
+        .expect("the connection stays open")
+        .expect("server");
+}
+
+fn alice() -> Config {
+    let mut config = Config::new(Credentials::password("alice", "proxy-pass"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+/// A connector driven by hand: it answers only when the test lets it.
+struct SlowClient {
+    connector: ClientConnector,
+    stream: DuplexStream,
+}
+
+impl SlowClient {
+    /// Logs in to `proxy`.
+    async fn login(stream: DuplexStream, config: Config) -> Self {
+        let mut client = Self {
+            connector: ClientConnector::new(config).unwrap(),
+            stream,
+        };
+        client.wait(|event| matches!(event, Event::Authenticated)).await;
+        client
+    }
+
+    async fn send(&mut self) {
+        let output = self.connector.take_output();
+        self.stream.write_all(&output).await.unwrap();
+    }
+
+    /// Exchanges bytes until an event fits.
+    async fn wait(&mut self, fits: impl Fn(&Event) -> bool) -> Event {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            while let Some(event) = self.connector.poll_event() {
+                if fits(&event) {
+                    return event;
+                }
+            }
+            self.send().await;
+            let n = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buf))
+                .await
+                .expect("an answer")
+                .unwrap();
+            assert_ne!(n, 0, "the proxy ended the session");
+            self.connector.receive(&buf[..n]).unwrap();
+        }
+    }
+
+    async fn open_session(&mut self) -> ChannelId {
+        let id = self.connector.open_session().unwrap();
+        self.wait(|event| *event == Event::ChannelOpened(id)).await;
+        id
+    }
+}
+
+/// A proxy in front of a scripted server.
+fn proxied<H>(handler: H) -> (DuplexStream, std::sync::Arc<std::sync::Mutex<common::ProxyLog>>)
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
+    let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
+    let handler = std::sync::Mutex::new(Some(handler));
+    let filter = common::TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key: None,
+        upstream: Box::new(move || {
+            let handler = handler.lock().unwrap().take()?;
+            Some(Upstream::new(
+                Box::new(scripted(server_config(), handler)),
+                common::injected_config(),
+            ))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+    (client_end, log)
+}
+
+/// Round 7 bug: output from the server for a channel the client had just closed ended the whole session (or
+/// went to a newer channel, which had got the number of the closed one).
+#[tokio::test]
+async fn late_output_of_a_closed_channel() {
+    let (stream, _log) = proxied(|server, event| {
+        let ServerEvent::Exec { channel, .. } = event else {
+            return Duration::ZERO;
+        };
+        server.send_data(channel, b"late").unwrap();
+        server.exit_status(channel, 0).unwrap();
+        Duration::from_millis(300)
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let first = client.open_session().await;
+    client.connector.exec(first, "slow").unwrap();
+    client.send().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.connector.close_channel(first).unwrap();
+    let second = client.connector.open_session().unwrap();
+    let event = client
+        .wait(|event| matches!(event, Event::ChannelData { .. }) || *event == Event::ChannelOpened(second))
+        .await;
+    assert_eq!(event, Event::ChannelOpened(second));
+    client.send().await;
+    let late = client.wait(|event| !matches!(event, Event::ChannelClosed(_)));
+    let late = tokio::time::timeout(Duration::from_millis(500), late).await;
+    assert!(late.is_err(), "{late:?}");
+}
+
+/// Round 7 bug: a request of the client's crossing the server's close of that channel ended the session.
+#[tokio::test]
+async fn a_request_crossing_the_servers_close() {
+    let (stream, _log) = proxied(|server, event| {
+        if let ServerEvent::Exec { channel, .. } = event {
+            server.close(channel).unwrap();
+        }
+        Duration::ZERO
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let channel = client.open_session().await;
+    client.connector.exec(channel, "brief").unwrap();
+    client.send().await;
+    // The close is on its way here, unread.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+        .connector
+        .channel_request(
+            channel,
+            ChannelRequestKind::WindowChange {
+                width_chars: 100,
+                height_rows: 40,
+                width_pixels: 0,
+                height_pixels: 0,
+            },
+            false,
+        )
+        .unwrap();
+    client.open_session().await;
+}
+
+/// Round 7 bug: a channel from the server that the server closed before the client refused it was never
+/// reported closed to the filter while the session lasted.
+#[tokio::test]
+async fn a_refused_channel_the_server_closed_already() {
+    let (stream, log) = proxied(|server, event| {
+        if let ServerEvent::TcpipForward { address, port } = event {
+            let channel = server.open_forwarded(&address, port, "198.51.100.7", 5555).unwrap();
+            server.close(channel).unwrap();
+        }
+        Duration::ZERO
+    });
+    let mut config = alice();
+    // Every channel from the server is refused.
+    config.max_channels = 0;
+    let mut client = SlowClient::login(stream, config).await;
+    client.connector.tcpip_forward("127.0.0.1", 0).unwrap();
+    client.send().await;
+    // The proxy sees the server's close before the client's refusal.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+        .wait(|event| matches!(event, Event::GlobalRequestResult { .. }))
+        .await;
+    client.send().await;
+    for _ in 0..100 {
+        if log.lock().unwrap().closed == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the filter never hears of the close");
+}
+
+/// Round 7 bug: what `sftp-server` writes to its standard error was read as part of its responses, which
+/// hid every response from the filter (or held the proxy's own refusals back for good).
+#[tokio::test]
+async fn standard_error_is_not_sftp() {
+    let mut reader = PacketReader::new();
+    let mut started = false;
+    let (stream, log) = proxied(move |server, event| {
+        match event {
+            ServerEvent::Subsystem { channel, .. } => server.send_stderr(channel, b"debug1: start\n").unwrap(),
+            ServerEvent::Data { channel, data } => {
+                reader.push(&data);
+                while let Some(packet) = reader.next_packet().unwrap() {
+                    let reply = if started {
+                        let (id, _) = Request::decode_packet(&packet).unwrap();
+                        Response::Status {
+                            code: StatusCode::NO_SUCH_FILE,
+                            message: String::new(),
+                            language_tag: String::new(),
+                        }
+                        .encode_packet(id)
+                    } else {
+                        started = true;
+                        Hello::init().encode_packet(packet_type::VERSION)
+                    };
+                    server.send_data(channel, &reply.unwrap()).unwrap();
+                }
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    });
+    let client = Client::connect_stream(stream, alice()).await.unwrap();
+    let sftp: SftpClient = client.sftp().await.unwrap();
+    sftp.stat("/x").await.expect_err("no such file");
+    assert_eq!(log.lock().unwrap().sftp_responses, 1);
+}
+
+/// Holds what is written until a flush ends, which takes a while.
+struct SlowFlush {
+    stream: DuplexStream,
+    held: Vec<u8>,
+    flushing: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl AsyncRead for SlowFlush {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SlowFlush {
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.held.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.held.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        let timer = this
+            .flushing
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(30))));
+        core::task::ready!(timer.as_mut().poll(cx));
+        while !this.held.is_empty() {
+            let n = core::task::ready!(Pin::new(&mut this.stream).poll_write(cx, &this.held))?;
+            this.held.drain(..n);
+        }
+        this.flushing = None;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Round 7 bug: a flush of the relay's cut short by anything else happening was never taken up again, so on a
+/// TLS or WebSocket stream the last bytes could stay behind.
+#[tokio::test]
+async fn an_interrupted_flush_is_taken_up_again() {
+    let filter = common::TestFilter {
+        log: std::sync::Arc::default(),
+        alice_key: None,
+        upstream: Box::new(|| {
+            Some(Upstream::new(
+                Box::new(common::spawn_server(server_config())),
+                common::injected_config(),
+            ))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    let proxy_end = SlowFlush {
+        stream: proxy_end,
+        held: Vec::new(),
+        flushing: None,
+    };
+    tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+    let client = Client::connect_stream(client_end, alice()).await.unwrap();
+    let mut busy = client.open_session().await.unwrap();
+    // Requests without an answer keep the relay reading.
+    let noise = tokio::spawn(async move {
+        loop {
+            busy.window_change(80, 24).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    });
+    let output = tokio::time::timeout(Duration::from_secs(10), client.exec("echo flushed"))
+        .await
+        .expect("the output stays in the buffer")
+        .unwrap();
+    assert_eq!(output.stdout, b"flushed\n");
+    noise.abort();
+}
+
+/// Round 7 bug: the client stopped reading while it flushed, so on a buffered stream a server that writes
+/// before it reads on and the client waited for each other.
+#[tokio::test]
+async fn a_flush_does_not_stop_the_reading() {
+    let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(common::serve(server_end, server_config()));
+    let stream = tokio::io::BufStream::with_capacity(1024, 1 << 20, client_end);
+    let client = Client::connect_stream(stream, common::injected_config()).await.unwrap();
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("cat").await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+    let input = vec![b'x'; 1_500_000];
+    let expected = input.len();
+    let writing = tokio::spawn(async move {
+        writer.write_all(&input).await.unwrap();
+        writer
+    });
+    let mut echoed = vec![0u8; expected];
+    tokio::time::timeout(Duration::from_secs(20), reader.read_exact(&mut echoed))
+        .await
+        .expect("both sides wait")
+        .unwrap();
+    writing.await.unwrap();
+}

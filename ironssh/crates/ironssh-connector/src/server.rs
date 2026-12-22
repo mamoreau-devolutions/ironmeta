@@ -431,6 +431,7 @@ pub struct ServerConnector {
     /// Sessions that asked for X11 forwarding.
     x11_sessions: BTreeSet<u32>,
     next_forward_port: u32,
+    next_channel: u32,
     events: VecDeque<ServerEvent>,
 }
 
@@ -487,6 +488,7 @@ impl ServerConnector {
             auth_failures: 0,
             auth_failure_counts: false,
             next_forward_port: 40000,
+            next_channel: 0,
             events: VecDeque::new(),
         };
         server.start_kex()?;
@@ -559,7 +561,7 @@ impl ServerConnector {
 
     /// Queues data on a channel; it goes out as the client's window allows.
     pub fn send_data(&mut self, channel: ChannelId, data: &[u8]) -> ConnectorResult<()> {
-        let open = self.channel_mut(channel.0)?;
+        let open = self.user_channel(channel)?;
         if open.eof_requested {
             return Err(ConnectorError::InvalidState {
                 reason: "EOF already sent on the channel",
@@ -581,13 +583,13 @@ impl ServerConnector {
 
     /// Sends EOF once the queued data is out.
     pub fn send_eof(&mut self, channel: ChannelId) -> ConnectorResult<()> {
-        self.channel_mut(channel.0)?.eof_requested = true;
+        self.user_channel(channel)?.eof_requested = true;
         self.flush_channel(channel.0)
     }
 
     /// Closes the channel once the queued data is out (EOF first).
     pub fn close(&mut self, channel: ChannelId) -> ConnectorResult<()> {
-        let open = self.channel_mut(channel.0)?;
+        let open = self.user_channel(channel)?;
         open.eof_requested = true;
         open.close_requested = true;
         self.flush_channel(channel.0)
@@ -683,7 +685,7 @@ impl ServerConnector {
     }
 
     fn open_channel(&mut self, channel_type: ChannelType) -> ConnectorResult<ChannelId> {
-        let id = self.free_channel_id()?;
+        let id = self.new_channel_id()?;
         self.channels.insert(
             id,
             Channel {
@@ -710,10 +712,22 @@ impl ServerConnector {
         Ok(ChannelId(id))
     }
 
-    fn free_channel_id(&self) -> ConnectorResult<u32> {
-        (0..=u32::MAX)
-            .find(|id| !self.channels.contains_key(id))
-            .ok_or_else(|| ConnectorError::protocol("no channel number left"))
+    /// A free channel number, one reserved for a pending open excluded. Numbers go up and are not reused: a
+    /// late answer for a closed channel must not reach a newer one.
+    fn new_channel_id(&mut self) -> ConnectorResult<u32> {
+        let id = (0..=u32::MAX)
+            .map(|offset| self.next_channel.wrapping_add(offset))
+            .find(|id| !self.channels.contains_key(id) && !self.pending_opens.contains_key(id))
+            .ok_or_else(|| ConnectorError::protocol("no channel number left"))?;
+        self.next_channel = id.wrapping_add(1);
+        Ok(id)
+    }
+
+    /// The channel of an application's call, which may come after the client closed it.
+    fn user_channel(&mut self, channel: ChannelId) -> ConnectorResult<&mut Channel> {
+        self.channels.get_mut(&channel.0).ok_or(ConnectorError::InvalidState {
+            reason: "the channel is closed",
+        })
     }
 
     /// The client's number for `channel`, to send a message on it: only once the client confirmed it (before
@@ -724,7 +738,9 @@ impl ServerConnector {
             Some(_) => Err(ConnectorError::InvalidState {
                 reason: "the channel is not confirmed, or already closed",
             }),
-            None => Err(ConnectorError::protocol(format!("unknown channel {}", channel.0))),
+            None => Err(ConnectorError::InvalidState {
+                reason: "the channel is closed",
+            }),
         }
     }
 
@@ -1050,9 +1066,7 @@ impl ServerConnector {
             }
             Message::ChannelOpen(open) if self.config.delegate => {
                 // The number is reserved now, so the application can name the channel in its answer.
-                let id = (0..=u32::MAX)
-                    .find(|id| !self.channels.contains_key(id) && !self.pending_opens.contains_key(id))
-                    .ok_or_else(|| ConnectorError::protocol("no channel number left"))?;
+                let id = self.new_channel_id()?;
                 self.events.push_back(ServerEvent::ChannelOpenRequest {
                     channel: ChannelId(id),
                     channel_type: open.channel_type.clone(),
@@ -1092,7 +1106,7 @@ impl ServerConnector {
                         language_tag: String::new(),
                     }));
                 }
-                let id = self.free_channel_id()?;
+                let id = self.new_channel_id()?;
                 self.channels.insert(
                     id,
                     Channel {
@@ -1261,7 +1275,6 @@ impl ServerConnector {
                 let id = close.recipient_channel;
                 self.close_now(id)?;
                 self.channels.remove(&id);
-                // The number is reused: the next session must not inherit what this one asked for.
                 self.agent_sessions.remove(&id);
                 self.x11_sessions.remove(&id);
                 self.events.push_back(ServerEvent::Closed(ChannelId(id)));
@@ -1922,7 +1935,8 @@ impl ServerConnector {
             .saturating_sub(channel.local_window)
             .saturating_sub(channel.consumed);
         channel.consumed += u32::try_from(len).unwrap_or(u32::MAX).min(outstanding);
-        if channel.consumed >= LOCAL_WINDOW / 2 {
+        // Nothing more goes out on a channel once our CLOSE did (RFC 4254 section 5.3).
+        if channel.consumed >= LOCAL_WINDOW / 2 && !channel.close_sent {
             let bytes_to_add = core::mem::take(&mut channel.consumed);
             channel.local_window += bytes_to_add;
             let remote_id = channel.remote_id;
@@ -1944,7 +1958,7 @@ impl ServerConnector {
 
     /// Queues standard error data (`SSH_EXTENDED_DATA_STDERR`), sent after the queued standard output.
     pub fn send_stderr(&mut self, channel: ChannelId, data: &[u8]) -> ConnectorResult<()> {
-        let open = self.channel_mut(channel.0)?;
+        let open = self.user_channel(channel)?;
         if open.eof_requested {
             return Err(ConnectorError::InvalidState {
                 reason: "EOF already sent on the channel",

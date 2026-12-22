@@ -281,6 +281,7 @@ pub struct ClientConnector {
     /// The methods the server last said can continue.
     can_continue: NameList,
     channels: BTreeMap<u32, Channel>,
+    next_channel: u32,
     events: VecDeque<Event>,
 }
 
@@ -335,6 +336,7 @@ impl ClientConnector {
             x11_forwarding: false,
             can_continue: NameList::new(),
             channels: BTreeMap::new(),
+            next_channel: 0,
             events: VecDeque::new(),
         };
         let line = encode_vec(&connector.identification)?;
@@ -1237,6 +1239,16 @@ impl ClientConnector {
 
     // ---- Channels ----
 
+    /// A free channel number. Numbers go up and are not reused: a handle on a closed channel (a late write or
+    /// close) must not reach a newer one.
+    fn new_channel_id(&mut self) -> Option<u32> {
+        let id = (0..=u32::MAX)
+            .map(|offset| self.next_channel.wrapping_add(offset))
+            .find(|id| !self.channels.contains_key(id))?;
+        self.next_channel = id.wrapping_add(1);
+        Some(id)
+    }
+
     fn channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
         self.channels
             .get_mut(&id)
@@ -1655,7 +1667,7 @@ impl ClientConnector {
                 ));
             }
         };
-        let Some(id) = (0..=u32::MAX).find(|id| !self.channels.contains_key(id)) else {
+        let Some(id) = self.new_channel_id() else {
             return self.send(&refuse(
                 ChannelOpenFailureReason::RESOURCE_SHORTAGE,
                 "no channel number left",
@@ -1696,11 +1708,9 @@ impl ClientConnector {
                 reason: "not authenticated",
             });
         }
-        let id = (0..=u32::MAX)
-            .find(|id| !self.channels.contains_key(id))
-            .ok_or(ConnectorError::InvalidState {
-                reason: "no channel number left",
-            })?;
+        let id = self.new_channel_id().ok_or(ConnectorError::InvalidState {
+            reason: "no channel number left",
+        })?;
         self.channels.insert(
             id,
             Channel {

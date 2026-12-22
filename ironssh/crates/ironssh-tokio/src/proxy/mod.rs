@@ -257,6 +257,8 @@ struct Upside {
     connector: ClientConnector,
     /// Output not written yet.
     out: Vec<u8>,
+    /// Whether what was written waits for a flush.
+    flush_due: bool,
     reader: tokio::io::ReadHalf<Box<dyn ProxyStream>>,
     writer: tokio::io::WriteHalf<Box<dyn ProxyStream>>,
     agent: Option<Agent>,
@@ -346,20 +348,6 @@ where
     result
 }
 
-/// Writes some of `out`, flushing once it is all written: on a buffered stream (a WebSocket, TLS) unflushed
-/// bytes would wait forever for the peer's answer to them.
-async fn write_some<W: AsyncWrite + Unpin>(writer: &mut W, out: &mut Vec<u8>) -> std::io::Result<()> {
-    let written = writer.write(out).await?;
-    if written == 0 {
-        return Err(std::io::ErrorKind::WriteZero.into());
-    }
-    out.drain(..written);
-    if out.is_empty() {
-        writer.flush().await?;
-    }
-    Ok(())
-}
-
 /// Sleeps until `deadline`, or forever without one.
 async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
     match deadline {
@@ -377,9 +365,11 @@ async fn read_optional<R: AsyncRead + Unpin>(reader: Option<&mut R>, buf: &mut [
 }
 
 /// [`write_some`] to the upstream side, or waits forever when there is nothing to write.
-async fn write_optional<W: AsyncWrite + Unpin>(up: Option<(&mut W, &mut Vec<u8>)>) -> std::io::Result<()> {
+async fn write_optional<W: AsyncWrite + Unpin>(up: Option<(&mut W, &mut Vec<u8>, &mut bool)>) -> std::io::Result<()> {
     match up {
-        Some((writer, out)) if !out.is_empty() => write_some(writer, out).await,
+        Some((writer, out, flush_due)) if !out.is_empty() || *flush_due => {
+            crate::driver::write_some(writer, out, flush_due).await
+        }
         _ => core::future::pending().await,
     }
 }
@@ -407,6 +397,7 @@ impl<F: ProxyFilter> Relay<F> {
         W: AsyncWrite + Unpin,
     {
         let mut keepalive_at: Option<tokio::time::Instant> = None;
+        let mut down_flush_due = false;
         let mut down_buf = vec![0u8; 64 * 1024];
         let mut up_buf = vec![0u8; 64 * 1024];
         loop {
@@ -428,7 +419,7 @@ impl<F: ProxyFilter> Relay<F> {
                 Some(up) => {
                     up.out.extend(up.connector.take_output());
                     let reader = (up.out.len() < MAX_UNREAD).then_some(&mut up.reader);
-                    (reader, Some((&mut up.writer, &mut up.out)))
+                    (reader, Some((&mut up.writer, &mut up.out, &mut up.flush_due)))
                 }
                 None => (None, None),
             };
@@ -457,7 +448,7 @@ impl<F: ProxyFilter> Relay<F> {
                         reason: Some("the client did not log in within the login grace time".to_owned()),
                     });
                 }
-                written = write_some(down_writer, down_out), if !down_out.is_empty() => written?,
+                written = crate::driver::write_some(down_writer, down_out, &mut down_flush_due), if !down_out.is_empty() || down_flush_due => written?,
                 written = write_optional(up_writer) => {
                     self.upstream_failure(written.map_err(TokioError::from))?;
                 }
@@ -524,6 +515,7 @@ impl<F: ProxyFilter> Relay<F> {
         Ok(Upside {
             connector,
             out: Vec::new(),
+            flush_due: false,
             reader,
             writer,
             agent,
@@ -659,13 +651,14 @@ impl<F: ProxyFilter> Relay<F> {
                         if want_reply && let Some(link) = self.link_by_down(channel) {
                             link.requests.push_back(true);
                         }
-                        self.up()?.channel_request(up, request, want_reply)?;
+                        // The server may have closed the channel while the request was on its way.
+                        lenient(self.up()?.channel_request(up, request, want_reply))?;
                     }
                     _ if want_reply => {
                         // After the answers to forwarded requests still pending on the channel.
                         match self.link_by_down(channel) {
                             Some(link) if link.requests.contains(&true) => link.requests.push_back(false),
-                            _ => self.server.request_reply(channel, false)?,
+                            _ => lenient(self.server.request_reply(channel, false))?,
                         }
                     }
                     _ => {}
@@ -733,6 +726,7 @@ impl<F: ProxyFilter> Relay<F> {
                     link.down_closed = true;
                     let up = link.up;
                     lenient(self.up()?.close_channel(up))?;
+                    self.forget_closed();
                 }
             }
             ServerEvent::ChannelConfirmed(channel) => {
@@ -1032,10 +1026,11 @@ impl<F: ProxyFilter> Relay<F> {
         let down = link.down;
         let stream = if stderr { DataStream::Stderr } else { DataStream::Data };
         self.filter.data(down, Direction::ToClient, stream, data);
-        self.inspect_sftp_responses(down, data);
         if stderr {
+            // Not part of the SFTP stream: `sftp-server` writes its diagnostics there.
             lenient(self.server.send_stderr(down, data))
         } else {
+            self.inspect_sftp_responses(down, data);
             lenient(self.server.send_data(down, data))?;
             self.release_sftp_refusals(down)
         }

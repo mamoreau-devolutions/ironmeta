@@ -1168,3 +1168,92 @@ fn try_pump_both(
     server.receive(&client.take_output())?;
     try_pump(client, server)
 }
+
+/// Round 7 bug: the number of a closed channel went to the next one, so a late write or close on the old
+/// channel reached the new one; and on the server a late call was a protocol error instead of a closed
+/// channel's.
+#[test]
+fn channel_numbers_are_not_reused() {
+    let (mut client, mut server, _) = pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    let first = client.open_session().unwrap();
+    pump(&mut client, &mut server);
+    client.close_channel(first).unwrap();
+    pump(&mut client, &mut server);
+    let second = client.open_session().unwrap();
+    pump(&mut client, &mut server);
+    assert_ne!(first, second);
+    client.send_data(first, b"late").expect_err("a closed channel");
+    client.close_channel(first).expect_err("a closed channel");
+    // The server gave the first channel the number 0.
+    for result in [
+        server.send_data(ChannelId(0), b"late"),
+        server.send_stderr(ChannelId(0), b"late"),
+        server.exit_status(ChannelId(0), 0),
+        server.send_eof(ChannelId(0)),
+        server.close(ChannelId(0)),
+    ] {
+        assert!(
+            matches!(result, Err(ironssh_connector::ConnectorError::InvalidState { .. })),
+            "{result:?}"
+        );
+    }
+}
+
+/// Round 7 bug: a channel the server opened took the number reserved for one of the client's still waiting
+/// for the application's answer, and one replaced the other.
+#[test]
+fn a_channel_of_the_servers_beside_a_pending_open() {
+    let mut config = ServerConfig::new(ed25519());
+    config.delegate = true;
+    let mut server = ServerConnector::new(config).unwrap();
+    let mut client = ClientConnector::new(Config::new(
+        Credentials::password("user", "secret"),
+        HostKeyPolicy::AcceptAny,
+    ))
+    .unwrap();
+    let mut pending = None;
+    let mut session = None;
+    loop {
+        let (to_server, to_client) = (client.take_output(), server.take_output());
+        if to_server.is_empty() && to_client.is_empty() {
+            break;
+        }
+        server.receive(&to_server).unwrap();
+        client.receive(&to_client).unwrap();
+        while let Some(event) = server.poll_event() {
+            match event {
+                ServerEvent::AuthRequest { .. } => server.accept_auth().unwrap(),
+                ServerEvent::ChannelOpenRequest { channel, .. } => pending = Some(channel),
+                _ => {}
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if event == Event::Authenticated {
+                session = Some(client.open_session().unwrap());
+            }
+        }
+    }
+    let (pending, session) = (pending.unwrap(), session.unwrap());
+    server.add_forward("127.0.0.1", 80);
+    let forwarded = server.open_forwarded("127.0.0.1", 80, "198.51.100.7", 5555).unwrap();
+    assert_ne!(pending, forwarded);
+    server.accept_channel(pending).unwrap();
+    client.receive(&server.take_output()).unwrap();
+    assert!(core::iter::from_fn(|| client.poll_event()).any(|event| event == Event::ChannelOpened(session)));
+}
+
+/// Round 7 bug: the server granted window on a channel after its own close, by when the client may have
+/// forgotten the channel.
+#[test]
+fn no_window_after_the_servers_close() {
+    let (mut client, mut server, _) = pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    let channel = client.open_session().unwrap();
+    pump(&mut client, &mut server);
+    server.close(ChannelId(0)).unwrap();
+    // On its way when the server closes.
+    client.send_data(channel, &vec![0; 1_500_000]).unwrap();
+    server.receive(&client.take_output()).unwrap();
+    client
+        .receive(&server.take_output())
+        .expect("nothing for a closed channel");
+}

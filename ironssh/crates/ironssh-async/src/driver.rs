@@ -300,9 +300,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 }
                 // No agent or X11 forwarding was asked for: refuse what the server opens anyway.
                 Event::AgentChannelOpened(channel) | Event::X11ChannelOpened { channel, .. } => {
-                    if let Err(e) = self.connector.close_channel(channel) {
-                        self.failure = Some(e.into());
-                    }
+                    self.abandon(channel);
                     continue;
                 }
                 Event::ChannelData { channel, data } => (channel, ChannelEvent::Data(data)),
@@ -373,8 +371,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         });
         if delivered {
             self.channels.insert(channel, sender);
-        } else if let Err(e) = self.connector.close_channel(channel) {
-            self.failure = Some(e.into());
+        } else {
+            self.abandon(channel);
         }
     }
 
@@ -697,9 +695,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         let mut buf = vec![0u8; 64 * 1024];
         let mut ignored_banners = Vec::new();
         let result = loop {
-            driver.collect_output();
             driver.dispatch(&mut ignored_banners);
             driver.release_writes();
+            // After the events: handling them may send something, such as the close of an abandoned channel.
+            driver.collect_output();
             if let Some(e) = driver.failure.take() {
                 break Err(e);
             }

@@ -1,0 +1,238 @@
+//! The client against servers that answer at awkward moments, or wrongly.
+
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+mod common;
+
+use std::time::Duration;
+
+use common::Compat;
+use common::server::{PASSWORD, USER, config as server_config};
+use ironssh_async::{
+    Client, Config, Credentials, FileAttributes, HostKeyPolicy, NoNetwork, OpenFlags, SftpClient, StatusCode,
+};
+use ironssh_connector::{ChannelId, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_sftp::{Hello, PacketReader, Request, Response, packet_type};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::mpsc;
+
+async fn connect<H>(handler: H) -> Client
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
+    let config = Config::new(Credentials::password(USER, PASSWORD), HostKeyPolicy::AcceptAny);
+    let stream = Compat(scripted(server_config(), handler));
+    let (client, connection) = ironssh_async::connect(stream, config, &NoNetwork).await.unwrap();
+    tokio::spawn(connection.run());
+    client
+}
+
+/// A server that logs `user` / `secret` in and gives every event to `handler`. What the handler queued goes
+/// out after the pause it returns, and nothing is read meanwhile.
+fn scripted<H>(config: ServerConfig, mut handler: H) -> DuplexStream
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
+    let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        let mut server = ServerConnector::new(config).expect("server");
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            while let Some(event) = server.poll_event() {
+                let pause = handler(&mut server, event);
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            if stream.write_all(&server.take_output()).await.is_err() {
+                return;
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => server.receive(&buf[..n]).expect("the client keeps to the protocol"),
+            }
+        }
+    });
+    client_end
+}
+
+/// A handler that reports the channels the client closes.
+fn report_closed() -> (
+    impl FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+    mpsc::UnboundedReceiver<ChannelId>,
+) {
+    let (closed, closed_channels) = mpsc::unbounded_channel();
+    let handler = move |server: &mut ServerConnector, event: ServerEvent| {
+        match event {
+            // The confirmation of the channel waits.
+            ServerEvent::DirectTcpip { .. } => return Duration::from_millis(200),
+            ServerEvent::TcpipForward { address, port } => {
+                server
+                    .open_forwarded(&address, port, "198.51.100.7", 5555)
+                    .expect("open");
+            }
+            ServerEvent::Closed(channel) => {
+                let _ = closed.send(channel);
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    };
+    (handler, closed_channels)
+}
+
+/// Round 7 bug: the close of a channel whose `open` was given up was queued, but only written with the next
+/// thing to send.
+#[tokio::test]
+async fn an_open_given_up_is_closed_at_once() {
+    let (handler, mut closed) = report_closed();
+    let client = connect(handler).await;
+    let open = client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1));
+    assert!(tokio::time::timeout(Duration::from_millis(50), open).await.is_err());
+    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+        .await
+        .expect("the channel stays open")
+        .expect("server");
+}
+
+/// Round 7 bug: connections a dropped listener had not accepted stayed open for good.
+#[tokio::test]
+async fn unaccepted_connections_of_a_dropped_listener_are_closed() {
+    let (handler, mut closed) = report_closed();
+    let client = connect(handler).await;
+    let listener = client.forward_remote("127.0.0.1", 0).await.expect("forward");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(5), closed.recv())
+        .await
+        .expect("the connection stays open")
+        .expect("server");
+}
+
+fn status(code: StatusCode) -> Response {
+    Response::Status {
+        code,
+        message: String::new(),
+        language_tag: String::new(),
+    }
+}
+
+/// An SFTP session whose requests get the reply, request number offset and pause `answer` gives.
+async fn sftp<A>(mut answer: A) -> (SftpClient, mpsc::UnboundedReceiver<Request>)
+where
+    A: FnMut(&Request) -> (Response, u32, Duration) + Send + 'static,
+{
+    let (seen, requests) = mpsc::unbounded_channel();
+    let mut reader = PacketReader::new();
+    let mut started = false;
+    let client = connect(move |server, event| {
+        let ServerEvent::Data { channel, data } = event else {
+            return Duration::ZERO;
+        };
+        reader.push(&data);
+        let mut pause = Duration::ZERO;
+        while let Some(packet) = reader.next_packet().unwrap() {
+            let reply = if started {
+                let (id, request) = Request::decode_packet(&packet).unwrap();
+                let (response, offset, wait) = answer(&request);
+                pause += wait;
+                let _ = seen.send(request);
+                response.encode_packet(id + offset)
+            } else {
+                started = true;
+                Hello::init().encode_packet(packet_type::VERSION)
+            };
+            // The client may have closed the channel.
+            let _ = server.send_data(channel, &reply.unwrap());
+        }
+        pause
+    })
+    .await;
+    (client.sftp().await.unwrap(), requests)
+}
+
+/// The next request, which must come soon.
+async fn next(requests: &mut mpsc::UnboundedReceiver<Request>) -> Request {
+    tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .expect("no request")
+        .unwrap()
+}
+
+const SHORT: Duration = Duration::from_millis(50);
+const LONG: Duration = Duration::from_millis(200);
+
+/// Round 7 bug: a read reply with more than was asked for corrupted the file's data.
+#[tokio::test]
+async fn a_read_reply_that_is_too_long_is_an_error() {
+    let (sftp, _requests) = sftp(|request| {
+        let response = match request {
+            Request::Open { .. } => Response::Handle(b"h".to_vec()),
+            Request::Read { offset: 0, len, .. } => Response::Data(vec![0; *len as usize + 1]),
+            Request::Read { .. } => status(StatusCode::EOF),
+            _ => status(StatusCode::OK),
+        };
+        (response, 0, Duration::ZERO)
+    })
+    .await;
+    sftp.read_file("/f").await.expect_err("too much data");
+}
+
+/// Round 7 bug: a read reply without data was asked for again, forever.
+#[tokio::test]
+async fn an_empty_read_reply_is_an_error() {
+    let (sftp, _requests) = sftp(|request| {
+        let response = match request {
+            Request::Open { .. } => Response::Handle(b"h".to_vec()),
+            Request::Read { .. } => Response::Data(Vec::new()),
+            _ => status(StatusCode::OK),
+        };
+        (response, 0, Duration::ZERO)
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), sftp.read_file("/f"))
+        .await
+        .expect("the client asks forever")
+        .expect_err("no data");
+}
+
+/// Round 7 bug: a reply to no request was kept for good, and the call waited on.
+#[tokio::test]
+async fn a_reply_to_an_unknown_request_is_an_error() {
+    let (sftp, _requests) = sftp(|_| (status(StatusCode::OK), 7, Duration::ZERO)).await;
+    tokio::time::timeout(Duration::from_secs(5), sftp.mkdir("/d"))
+        .await
+        .expect("the client waits on")
+        .expect_err("a reply to an unknown request");
+}
+
+/// Round 7 bug: the handle of an `open` or a listing given up (a timeout) stayed open on the server.
+#[tokio::test]
+async fn handles_of_calls_given_up_are_closed() {
+    let (sftp, mut requests) = sftp(|request| match request {
+        Request::Open { .. } => (Response::Handle(b"file".to_vec()), 0, LONG),
+        Request::Opendir { .. } => (Response::Handle(b"directory".to_vec()), 0, Duration::ZERO),
+        Request::Readdir { .. } => (status(StatusCode::EOF), 0, LONG),
+        Request::Stat { .. } => (Response::Attrs(FileAttributes::default()), 0, Duration::ZERO),
+        _ => (status(StatusCode::OK), 0, Duration::ZERO),
+    })
+    .await;
+    let open = tokio::time::timeout(SHORT, sftp.open("/f", OpenFlags::READ)).await;
+    assert!(open.is_err());
+    // This call reads the late reply, and the next one closes its handle.
+    sftp.stat("/").await.unwrap();
+    sftp.stat("/").await.unwrap();
+    assert!(matches!(next(&mut requests).await, Request::Open { .. }));
+    assert!(matches!(next(&mut requests).await, Request::Stat { .. }));
+    let handle = b"file".to_vec();
+    assert_eq!(next(&mut requests).await, Request::Close { handle });
+    assert!(matches!(next(&mut requests).await, Request::Stat { .. }));
+
+    let list = tokio::time::timeout(SHORT, sftp.read_dir("/")).await;
+    assert!(list.is_err());
+    sftp.stat("/").await.unwrap();
+    assert!(matches!(next(&mut requests).await, Request::Opendir { .. }));
+    assert!(matches!(next(&mut requests).await, Request::Readdir { .. }));
+    let handle = b"directory".to_vec();
+    assert_eq!(next(&mut requests).await, Request::Close { handle });
+}

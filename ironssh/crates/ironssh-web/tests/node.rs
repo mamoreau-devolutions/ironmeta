@@ -53,7 +53,7 @@ async fn exec_and_shell() {
     shell.resize(100, 30).await.unwrap();
     shell.write(b"echo typed\nexit 5\n".to_vec()).await.unwrap();
     let mut output = Vec::new();
-    while let Some(data) = shell.read().await {
+    while let Some(data) = shell.read().await.expect("read") {
         output.extend(data);
     }
     assert_eq!(String::from_utf8(output).unwrap(), "$ typed\n$ ");
@@ -64,7 +64,7 @@ async fn exec_and_shell() {
     let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let reader = async {
         let mut echoed = Vec::new();
-        while let Some(chunk) = cat.read().await {
+        while let Some(chunk) = cat.read().await.expect("read") {
             echoed.extend(chunk);
         }
         echoed
@@ -96,7 +96,7 @@ async fn forwarded_connections() {
         channel.eof().await.unwrap();
         let mut echoed = Vec::new();
         while echoed.len() < 18 {
-            echoed.extend(channel.read().await.expect("data"));
+            echoed.extend(channel.read().await.expect("read").expect("data"));
         }
         assert_eq!(echoed, b"through the server");
         channel.close().await.unwrap();
@@ -127,7 +127,7 @@ async fn remote_forwarding() {
     channel.write(b"answer".to_vec()).await.unwrap();
     channel.eof().await.unwrap();
     let mut received = Vec::new();
-    while let Some(data) = channel.read().await {
+    while let Some(data) = channel.read().await.expect("read") {
         received.extend(data);
     }
     assert_eq!(received, format!("hello from 127.0.0.1:{port}\nanswer").into_bytes());
@@ -140,7 +140,7 @@ async fn remote_forwarding() {
     assert_eq!(channel.peer_address(), "");
     channel.eof().await.unwrap();
     let mut received = Vec::new();
-    while let Some(data) = channel.read().await {
+    while let Some(data) = channel.read().await.expect("read") {
         received.extend(data);
     }
     assert_eq!(received, b"hello from /tmp/app.sock\n");
