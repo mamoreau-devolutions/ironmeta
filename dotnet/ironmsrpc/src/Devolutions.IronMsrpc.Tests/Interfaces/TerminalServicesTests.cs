@@ -41,7 +41,11 @@ public class TerminalServicesTests
     {
         var information = new SessionInformation
         {
-            UserName = "alice", Domain = "CONTOSO", TerminalName = "RDP-Tcp#0", LogonTime = Time, IsDesktopLocked = true,
+            UserName = "alice",
+            Domain = "CONTOSO",
+            TerminalName = "RDP-Tcp#0",
+            LogonTime = Time,
+            IsDesktopLocked = true,
         };
         var parameters = LocalSessionManager.GetSessionInformation.Response;
         Assert.Equal((information, 0u), parameters.Decode(syntax, parameters.Encode(syntax, (information, 0))));
