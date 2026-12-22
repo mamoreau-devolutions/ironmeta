@@ -544,4 +544,37 @@ mod tests {
                 .contains("runtime")
         );
     }
+
+    /// Post-quantum with a proxy that can, classical with one that cannot (P-384 takes a HelloRetryRequest).
+    #[cfg(all(feature = "quic", not(target_family = "wasm")))]
+    #[tokio::test]
+    async fn negotiates_a_post_quantum_group_with_a_fallback() {
+        use rustls::NamedGroup;
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+        use crate::test_tls;
+
+        for (provider, expected) in [
+            (default_provider(), NamedGroup::X25519MLKEM768),
+            (test_tls::only(kx_group::X25519), NamedGroup::X25519),
+            (test_tls::only(kx_group::SECP384R1), NamedGroup::secp384r1),
+        ] {
+            let (config, certificate) = test_tls::server(provider);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                acceptor.accept(tcp).await.unwrap()
+            });
+            let options = KdcProxyOptions::default()
+                .with_ca_certificate(certificate)
+                .with_exclude_system_roots(true);
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let stream = tls::connect(tcp, "localhost", &options).await.unwrap();
+            let negotiated = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
+            assert_eq!(negotiated.name(), expected);
+            server.await.unwrap();
+        }
+    }
 }

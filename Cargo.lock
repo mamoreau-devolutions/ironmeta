@@ -1784,6 +1784,8 @@ dependencies = [
  "ironsmb-core",
  "ironsmb-crypto",
  "ironsmb-pdu",
+ "ironsmb-server",
+ "picky",
  "quinn",
  "rustls",
  "rustls-native-certs",

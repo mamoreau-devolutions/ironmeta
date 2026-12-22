@@ -185,6 +185,16 @@ and the terminating proxy.
 announced and never sent). [`fuzz/`](fuzz/README.md) holds cargo-fuzz targets (nightly) for every decoder of peer
 data, decompression and the relay proxy.
 
+## Post-quantum key exchange
+
+SMB over QUIC (client and test server) and the TLS of the KDC proxy client negotiate the hybrid X25519MLKEM768 by
+default, and fall back to X25519, P-256 or P-384 with a peer that does not have it. The tests check the group that was
+negotiated. The proxy does no TLS or QUIC of its own: it runs on the streams it is given.
+
+Over TCP there is nothing to add: SMB negotiates hashes, ciphers and signing and compression algorithms, but no public
+key exchange ([MS-SMB2] 2.2.3.1). Its signing and encryption keys come from the session key of the authentication
+(Kerberos or NTLM), and AES-256 ciphers can be negotiated.
+
 ## Known limitations
 
 - SMB Direct (RDMA) is not implemented. Over QUIC, client certificates were tested against the test server only;

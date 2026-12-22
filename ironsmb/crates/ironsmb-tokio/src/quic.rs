@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
@@ -129,7 +130,16 @@ impl AsyncWrite for QuicStream {
 
 /// Connects to `addr`, authenticates it as `server_name` and opens the stream SMB runs on.
 pub(crate) async fn connect(addr: SocketAddr, server_name: &str, options: &QuicOptions) -> io::Result<QuicStream> {
-    let mut tls = client_config(options)?;
+    connect_with(aws_lc_rs::default_provider(), addr, server_name, options).await
+}
+
+async fn connect_with(
+    provider: CryptoProvider,
+    addr: SocketAddr,
+    server_name: &str,
+    options: &QuicOptions,
+) -> io::Result<QuicStream> {
+    let mut tls = client_config(provider, options)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -162,11 +172,10 @@ pub(crate) async fn connect(addr: SocketAddr, server_name: &str, options: &QuicO
     })
 }
 
-fn client_config(options: &QuicOptions) -> io::Result<ClientConfig> {
+fn client_config(provider: CryptoProvider, options: &QuicOptions) -> io::Result<ClientConfig> {
     let ca = options.ca_certificate.as_deref();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     // QUIC needs TLS 1.3.
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?;
     let mut roots = RootCertStore::empty();
@@ -202,5 +211,111 @@ fn client_config(options: &QuicOptions) -> io::Result<ClientConfig> {
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "kdc-proxy")]
+mod tests {
+    use ironsmb_server::{Server, ServerConfig, ServerHandle};
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use tokio::net::UdpSocket;
+
+    use super::*;
+    use crate::test_tls;
+
+    fn trusting(certificate: Vec<u8>) -> QuicOptions {
+        QuicOptions::default()
+            .with_ca_certificate(certificate)
+            .with_exclude_system_roots(true)
+    }
+
+    /// The test server, as anybody gets it.
+    async fn smb_server() -> (ServerHandle, SocketAddr, QuicOptions) {
+        let (certificate, key) = test_tls::certificate();
+        let server = Server::bind("127.0.0.1:0", ServerConfig::default())
+            .await
+            .unwrap()
+            .with_quic("127.0.0.1:0".parse().unwrap(), vec![certificate.clone()], key)
+            .unwrap();
+        let addr = server.quic_addr().unwrap();
+        (server.spawn(), addr, trusting(certificate))
+    }
+
+    /// The client as anybody uses it, with a server that has every group, then servers without ML-KEM: X25519 comes
+    /// with the first flight, P-384 takes a HelloRetryRequest.
+    #[tokio::test]
+    async fn the_client_negotiates_a_post_quantum_group_with_a_fallback() {
+        for (provider, expected) in [
+            (aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768),
+            (test_tls::only(kx_group::X25519), NamedGroup::X25519),
+            (test_tls::only(kx_group::SECP384R1), NamedGroup::secp384r1),
+        ] {
+            let (provider, negotiated) = test_tls::recording(provider);
+            let (mut tls, certificate) = test_tls::server(provider);
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+            let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+            let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                connection.closed().await;
+            });
+            let stream = connect(addr, "localhost", &trusting(certificate)).await.unwrap();
+            assert_eq!(negotiated.take(), [expected]);
+            stream._connection.close(0u32.into(), b"");
+            server.await.unwrap();
+        }
+    }
+
+    /// The server as anybody uses it, with the client's defaults, then clients without ML-KEM.
+    #[tokio::test]
+    async fn the_server_negotiates_a_post_quantum_group_with_a_fallback() {
+        let (server, addr, options) = smb_server().await;
+        for (provider, expected) in [
+            (aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768),
+            (test_tls::only(kx_group::X25519), NamedGroup::X25519),
+            (test_tls::only(kx_group::SECP384R1), NamedGroup::secp384r1),
+        ] {
+            let (provider, negotiated) = test_tls::recording(provider);
+            let _stream = connect_with(provider, addr, "localhost", &options).await.unwrap();
+            assert_eq!(negotiated.take(), [expected]);
+        }
+        server.shutdown().await;
+    }
+
+    /// The ML-KEM key share makes the ClientHello span two Initial packets; they may arrive in any order.
+    #[tokio::test]
+    async fn a_client_hello_in_two_packets_may_arrive_reordered() {
+        let (server, addr, options) = smb_server().await;
+        let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(addr).await.unwrap();
+        let relay = front.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut first, mut second) = ([0u8; 2048], [0u8; 2048]);
+            let (first_len, client) = front.recv_from(&mut first).await.unwrap();
+            // Well before the client sends its first packet again (after a second).
+            let (second_len, _) = tokio::time::timeout(Duration::from_millis(500), front.recv_from(&mut second))
+                .await
+                .expect("a second packet before any answer")
+                .unwrap();
+            back.send(&second[..second_len]).await.unwrap();
+            back.send(&first[..first_len]).await.unwrap();
+            loop {
+                tokio::select! {
+                    Ok((n, _)) = front.recv_from(&mut first) => drop(back.send(&first[..n]).await),
+                    Ok(n) = back.recv(&mut second) => drop(front.send_to(&second[..n], client).await),
+                }
+            }
+        });
+        let (provider, negotiated) = test_tls::recording(aws_lc_rs::default_provider());
+        let stream = connect_with(provider, relay, "localhost", &options).await.unwrap();
+        assert_eq!(negotiated.take(), [NamedGroup::X25519MLKEM768]);
+        drop(stream);
+        task.abort();
+        server.shutdown().await;
     }
 }

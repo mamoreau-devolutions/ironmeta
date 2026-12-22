@@ -11,6 +11,9 @@ mod oplock;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod quic;
 mod rpc;
+#[cfg(test)]
+#[cfg(all(feature = "quic", feature = "kdc-proxy", not(target_family = "wasm")))]
+mod test_tls;
 mod transport;
 mod tree;
 
