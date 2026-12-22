@@ -350,6 +350,7 @@ async fn refreshed_referrals_keep_their_hint_or_fail_back() {
     let fixture = Fixture::with_config(move |config| {
         config.with_share(
             Share::new("dfs", root_path)
+                .with_dfs_target_sets("once", [["\\\\far\\data"]], 0, false)
                 .with_dfs_target_sets("sticky", [["\\\\near\\data"], ["\\\\far\\data"]], 1, false)
                 .with_dfs_target_sets("failback", [["\\\\near\\data"], ["\\\\far\\data"]], 1, true),
         )
@@ -377,6 +378,8 @@ async fn refreshed_referrals_keep_their_hint_or_fail_back() {
                 .unc
         }
     };
+    // A referral that may not be kept is still followed.
+    assert_eq!(resolve("once").await, "\\\\far\\data\\file.bin");
     // The first set is down: both go to the second.
     assert_eq!(resolve("sticky").await, "\\\\far\\data\\file.bin");
     assert_eq!(resolve("failback").await, "\\\\far\\data\\file.bin");

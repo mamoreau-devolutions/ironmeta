@@ -49,6 +49,24 @@ struct CachedReferral {
     expires: Instant,
 }
 
+impl CachedReferral {
+    /// The targets, hint first, each with what `request` has after `key`, the prefix of this referral.
+    fn candidates(&self, key: &str, request: &str) -> Result<Vec<Candidate>> {
+        let remaining = request.get(key.len()..).unwrap_or_default();
+        let count = self.targets.len();
+        let mut candidates = Vec::with_capacity(count);
+        for offset in 0..count {
+            let index = (self.hint + offset) % count;
+            let unc = format!("\\\\{}{remaining}", self.targets[index]).parse()?;
+            candidates.push(Candidate {
+                unc,
+                from: Some((key.to_owned(), index)),
+            });
+        }
+        Ok(candidates)
+    }
+}
+
 /// The targets of a referral response, for the ReferralCache.
 struct Referred {
     targets: Vec<String>,
@@ -254,10 +272,9 @@ impl DfsResolver {
             };
             let remaining = referral.remaining_path(&request);
             let prefix = request.get(..request.len() - remaining.len()).unwrap_or(&request);
-            let key = self.remember(prefix, referred);
-            let next = self.cached(&request)?.unwrap_or_default();
-            tracing::debug!(from = %request, prefix = %key, targets = next.len(), "DFS referral");
-            if next.is_empty() || next.iter().any(|c| same_path(&c.unc, &current)) {
+            let next = self.remember(prefix, referred, &request)?;
+            tracing::debug!(from = %request, %prefix, targets = next.len(), "DFS referral");
+            if next.iter().any(|c| same_path(&c.unc, &current)) {
                 // A root referral to the share itself: the root holds the path.
                 return Ok(resolved(tree, current));
             }
@@ -307,11 +324,11 @@ impl DfsResolver {
         Err(last_error.unwrap_or_else(|| Error::protocol("a DFS referral without targets")))
     }
 
-    /// Caches the targets of `prefix` for their time to live; returns its key. An entry that is there already
-    /// (expired) is refreshed ([MS-DFSC] 3.1.5.4.3): its targets and hint stay when the referral has the same
-    /// target sets, the hint follows its target otherwise, and with `TargetFailback` it goes back to the first
-    /// target set.
-    fn remember(&self, prefix: &str, referred: Referred) -> String {
+    /// Caches the targets of `prefix` for their time to live, and returns those of `request`, a path under it
+    /// (even when they may not be kept: a time to live of 0). An entry that is there already (expired) is
+    /// refreshed ([MS-DFSC] 3.1.5.4.3): its targets and hint stay when the referral has the same target sets, the
+    /// hint follows its target otherwise, and with `TargetFailback` it goes back to the first target set.
+    fn remember(&self, prefix: &str, referred: Referred, request: &str) -> Result<Vec<Candidate>> {
         let key = prefix.trim_end_matches('\\').to_ascii_lowercase();
         let expires = Instant::now() + Duration::from_secs(u64::from(referred.ttl));
         let mut referrals = self.referrals.lock().unwrap_or_else(PoisonError::into_inner);
@@ -342,8 +359,9 @@ impl DfsResolver {
                 expires,
             },
         };
-        referrals.insert(key.clone(), entry);
-        key
+        let candidates = entry.candidates(&key, request);
+        referrals.insert(key, entry);
+        candidates
     }
 
     fn set_hint(&self, key: &str, index: usize) {
@@ -375,18 +393,7 @@ impl DfsResolver {
         else {
             return Ok(None);
         };
-        let remaining = request.get(key.len()..).unwrap_or_default();
-        let count = entry.targets.len();
-        let mut candidates = Vec::with_capacity(count);
-        for offset in 0..count {
-            let index = (entry.hint + offset) % count;
-            let unc = format!("\\\\{}{remaining}", entry.targets[index]).parse()?;
-            candidates.push(Candidate {
-                unc,
-                from: Some((key.clone(), index)),
-            });
-        }
-        Ok(Some(candidates))
+        entry.candidates(key, request).map(Some)
     }
 }
 
@@ -467,8 +474,7 @@ impl DfsResolver {
                         return Err(Error::protocol("a domain root referral without targets"));
                     };
                     tracing::debug!(root = %root, dc = %dc, targets = ?referred.targets, "domain root referral");
-                    self.remember(&root, referred);
-                    return self.cached(&request_path(unc));
+                    return self.remember(&root, referred, &request_path(unc)).map(Some);
                 }
                 Err(error) => {
                     tracing::debug!(%error, dc = %dc, "domain root referral failed");
