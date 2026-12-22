@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>MS-RPC client state machines without I/O: bind, authentication, calls and packet protection, and the endpoint mapper.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Pdu\Devolutions.IronMsrpc.Pdu.csproj" />
+  </ItemGroup>
+
+</Project>

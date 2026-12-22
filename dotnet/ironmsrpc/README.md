@@ -8,9 +8,10 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | --- | --- | --- |
 | `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
 | `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
+| `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the connector, the client, DCOM, the interfaces, the test server, the proxy.
+Not started: the client, DCOM, the interfaces, the test server, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
@@ -57,3 +58,6 @@ A static field is initialized in the order of the source: describe a type after 
 - Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
 - A value that does not fit its IDL type (a string too long for an `RPC_UNICODE_STRING`, a value outside its `[range]`)
   fails to encode with an `ArgumentException`: it is the caller's mistake.
+- The security provider is `ISecurityContext`, shared by every project, so the connector has no KDC client of its own.
+- After a fault whose signature is wrong, Rust goes on; here the security context is of no more use, and the next protected
+  message ends the connection.
