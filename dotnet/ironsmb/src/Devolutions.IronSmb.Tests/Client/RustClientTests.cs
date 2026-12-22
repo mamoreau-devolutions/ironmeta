@@ -21,7 +21,10 @@ public class RustClientTests
     public async Task UsesFiles(string dialect)
     {
         await using var server = LocalServer.Start();
-        string[] options = ["--min", dialect, "--max", dialect];
+        string[] options =
+        [
+            "--min", dialect, "--max", dialect, "--host", "127.0.0.1", "--spn", "cifs/files.example.com",
+        ];
         Assert.Contains(dialect, await RunAsync(server, "info", "", options), StringComparison.Ordinal);
         var content = string.Concat(Enumerable.Range(0, 300_000).Select(index => (char)('a' + (index % 23))));
         var local = server.PathOf("local.txt");

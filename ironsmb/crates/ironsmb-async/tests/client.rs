@@ -434,6 +434,23 @@ async fn a_doubtful_negotiation_ends_the_connection() {
     fixture.shutdown().await;
 }
 
+/// A server that does not finish the authentication has not proven who it is.
+#[tokio::test]
+async fn an_unfinished_authentication_is_refused() {
+    let fixture = Fixture::start().await;
+    let (relay, forging) = forger::altering_relay(fixture.addr(), forger::without_last_token).await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    forging.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = client.authenticate(&credentials(), &NoNetwork).await.unwrap_err();
+    assert!(error.to_string().contains("before the authentication"), "{error}");
+    fixture.shutdown().await;
+}
+
 /// A write given up halfway does not count for the next one.
 #[tokio::test]
 async fn an_abandoned_pipe_write_is_not_the_next_one() {

@@ -203,6 +203,20 @@ internal static class Forger
         return frame;
     }
 
+    /// <summary>Ends SESSION_SETUP without the server's last token, and the signature that would show it.</summary>
+    public static byte[] DropLastToken(byte[] frame)
+    {
+        if (!IsSuccess(frame, Command.SessionSetup))
+        {
+            return frame;
+        }
+
+        // SecurityBufferLength, and the buffer.
+        Unsign(frame);
+        frame.AsSpan(Header.Size + 6, 2).Clear();
+        return frame[..(Header.Size + 8)];
+    }
+
     /// <summary>Makes the session of the final SESSION_SETUP response one of a guest, which nothing signs.</summary>
     public static byte[] MakeGuest(byte[] frame)
     {

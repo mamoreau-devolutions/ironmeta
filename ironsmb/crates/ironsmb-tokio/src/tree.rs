@@ -1,7 +1,9 @@
 //! Tree connects (shares) and path-based operations.
 
 use std::collections::HashMap;
+use std::future::{Future as _, poll_fn, ready};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 pub use ironsmb_connector::OpenOptions;
@@ -438,15 +440,19 @@ impl Tree {
         Ok(tree)
     }
 
-    /// Watches a directory for changes (see [`File::change_notify`]).
+    /// Watches a directory for changes (see [`File::change_notify`]), those from now on: its first request goes before
+    /// any other the caller makes next on the connection.
     pub async fn watch(&self, path: &str, filter: CompletionFilter, recursive: bool) -> Result<Watcher> {
         let directory = self.open(path, &OpenOptions::new().read(true).directory(true)).await?;
-        Ok(Watcher {
+        let mut watcher = Watcher {
             directory: Arc::new(directory),
             filter,
             recursive,
             pending: tokio::sync::Mutex::new(None),
-        })
+        };
+        let task = watcher.request().await;
+        *watcher.pending.get_mut() = Some(task);
+        Ok(watcher)
     }
 
     /// Creates a directory.
@@ -595,14 +601,26 @@ impl Watcher {
     /// Waits for the next changes.
     pub async fn next(&self) -> Result<DirectoryChanges> {
         let mut pending = self.pending.lock().await;
-        let task = pending.get_or_insert_with(|| {
-            let directory = Arc::clone(&self.directory);
-            let (filter, recursive) = (self.filter, self.recursive);
-            tokio::spawn(async move { directory.change_notify(filter, recursive).await })
-        });
+        if pending.is_none() {
+            *pending = Some(self.request().await);
+        }
+        let Some(task) = pending.as_mut() else {
+            return Err(Error::protocol("no change notify request"));
+        };
         let joined = task.await;
         *pending = None;
         joined.map_err(|e| Error::protocol(format!("change notify task failed: {e}")))?
+    }
+
+    /// Asks for changes in a task. The request is made (or waits its turn) when this returns.
+    async fn request(&self) -> tokio::task::JoinHandle<Result<DirectoryChanges>> {
+        let directory = Arc::clone(&self.directory);
+        let (filter, recursive) = (self.filter, self.recursive);
+        let mut request = Box::pin(async move { directory.change_notify(filter, recursive).await });
+        match poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await {
+            Poll::Ready(changes) => tokio::spawn(ready(changes)),
+            Poll::Pending => tokio::spawn(request),
+        }
     }
 
     /// The open directory.

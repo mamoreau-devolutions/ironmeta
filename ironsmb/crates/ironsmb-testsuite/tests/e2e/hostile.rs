@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
-use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more, unsigned_ioctls};
+use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more, unsigned_ioctls, without_last_token};
 use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
@@ -548,6 +548,18 @@ async fn a_downgrade_to_smb2_is_noticed() {
         session.tree_connect(SHARE).await.expect_err("not validated");
         client.echo().await.expect_err("the connection ended");
     }
+}
+
+/// A server that does not finish the authentication has not proven who it is.
+#[tokio::test]
+async fn an_unfinished_authentication_is_refused() {
+    let fixture = Fixture::start().await;
+    let (relay, forging) = altering_relay(fixture.addr(), without_last_token).await;
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    forging.store(true, Ordering::SeqCst);
+    let error = client.authenticate(&credentials()).await.expect_err("unfinished");
+    assert!(error.to_string().contains("before the authentication"), "{error}");
 }
 
 /// [MS-SMB2] 3.3.5.15.12: a client without room for the answer is not one to talk to.

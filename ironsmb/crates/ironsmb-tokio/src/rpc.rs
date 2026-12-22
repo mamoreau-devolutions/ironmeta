@@ -10,6 +10,9 @@ use crate::file::File;
 use crate::tree::OpenOptions;
 use crate::{Error, Result};
 
+/// The longest reply accepted, over all its fragments: far more than any list of shares.
+const MAX_REPLY: usize = 64 * 1024 * 1024;
+
 /// A bound RPC interface on an open named pipe.
 struct PipeRpc<'a> {
     pipe: &'a File,
@@ -114,6 +117,7 @@ impl<'a> PipeRpc<'a> {
     async fn exchange_untimed(&self, pdu: &Pdu) -> Result<Vec<Pdu>> {
         let mut buffer = self.pipe.transceive(pdu.encode()?, u32::from(self.max_recv)).await?;
         let mut replies = Vec::new();
+        let mut total = 0;
         loop {
             while let Some(len) = Pdu::frame_len(&buffer)
                 && buffer.len() >= len
@@ -130,6 +134,10 @@ impl<'a> PipeRpc<'a> {
                 replies.push(reply);
                 if last {
                     return Ok(replies);
+                }
+                total += len;
+                if total > MAX_REPLY {
+                    return Err(Error::protocol("the RPC reply is too large"));
                 }
             }
             let more = self.pipe.read_at(0, u32::from(self.max_recv)).await?;

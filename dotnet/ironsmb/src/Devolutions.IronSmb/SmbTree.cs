@@ -189,8 +189,8 @@ public sealed class SmbTree : IAsyncDisposable
     }
 
     /// <summary>
-    /// Watches a directory for changes. The server collects those between two calls of
-    /// <see cref="DirectoryWatcher.ReadAsync"/>.
+    /// Watches a directory for changes, those from now on: its first request goes before any other the caller makes
+    /// next on the connection. The server collects those between two calls of <see cref="DirectoryWatcher.ReadAsync"/>.
     /// </summary>
     public async Task<DirectoryWatcher> WatchAsync(
         string path, CompletionFilter filter, bool recursive, CancellationToken cancellationToken = default)

@@ -33,11 +33,13 @@ Options:
   -p, --password <pass>     password (default: $IRONSMB_PASSWORD)
       --anonymous           log in as nobody, instead of --user
       --package <name>      negotiate (default), ntlm or kerberos
+      --spn <name>          service principal name (default: cifs/<server>)
       --sspi <library>      auto (default), sspi-rs or system
       --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
                             https://gateway.example.com/KdcProxy
       --kdc-ca <file>       extra trusted CA certificate (PEM or DER) for a KDC proxy
       --kdc-ca-only         trust only --kdc-ca for the KDC proxy, not the system's roots
+      --host <host>         connect to this host or address instead of the server's name
       --min <dialect>       lowest dialect to offer (2.0.2)
       --max <dialect>       highest dialect to offer (3.1.1)
       --encrypt <mode>      auto (default), required or disabled
@@ -51,6 +53,7 @@ struct Args {
     command: String,
     target: String,
     extra: Option<String>,
+    host: Option<String>,
     credentials: Credentials,
     config: ClientConfig,
     kdc_proxy: KdcProxyOptions,
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
     let mut max = Dialect::SMB_3_1_1;
     let mut password = None;
     let mut anonymous = false;
+    let mut host = None;
     let mut verbose = false;
     let mut kdc_proxy = KdcProxyOptions::default();
     let mut args = std::env::args().skip(1);
@@ -75,6 +79,8 @@ fn parse_args() -> Result<Args, String> {
             "-p" | "--password" => password = Some(value(&arg)?),
             "--anonymous" => anonymous = true,
             "--package" => credentials.package = value(&arg)?.parse::<SspiPackage>().map_err(|e| e.to_string())?,
+            "--spn" => credentials.spn = Some(value(&arg)?),
+            "--host" => host = Some(value(&arg)?),
             "--sspi" => credentials.backend = value(&arg)?.parse::<SspiBackend>().map_err(|e| e.to_string())?,
             "--kdc" => credentials.kdc_url = Some(value(&arg)?),
             "--kdc-ca" => {
@@ -112,6 +118,7 @@ fn parse_args() -> Result<Args, String> {
         command,
         target,
         extra: positional.next(),
+        host,
         credentials,
         config,
         kdc_proxy,
@@ -152,6 +159,9 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let path: UncPath = args.target.parse()?;
     if args.command == "resolve" {
+        if args.host.is_some() {
+            return Err("--host does not go with resolve: DFS links name other servers".into());
+        }
         let port = path.port;
         let resolver = DfsResolver::new(args.credentials, args.config)
             .with_kdc_proxy(args.kdc_proxy)
@@ -163,7 +173,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", resolved.unc);
         return Ok(());
     }
-    let client = Client::connect(path.address(), &path.server, args.config)
+    let address = match args.host {
+        Some(host) => UncPath {
+            server: host,
+            ..path.clone()
+        }
+        .address(),
+        None => path.address(),
+    };
+    let client = Client::connect(address, &path.server, args.config)
         .await?
         .with_kdc_proxy(args.kdc_proxy);
     let session = client.authenticate(&args.credentials).await?;

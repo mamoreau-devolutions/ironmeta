@@ -378,6 +378,11 @@ public abstract class SessionTests
         await tree.CreateDirectoriesAsync("watched/deep");
         await using var watcher = await tree.WatchAsync("watched", Names | CompletionFilter.Size, recursive: true);
 
+        // What happens before the first read is not missed.
+        await tree.CreateDirectoryAsync("watched/early");
+        var early = Assert.Single((await watcher.ReadAsync()).Changes);
+        Assert.Equal((FileAction.Added, "early"), (early.Action, early.FileName));
+
         // Nothing yet; the request stays on the server.
         using (var limit = new CancellationTokenSource(Moment))
         {

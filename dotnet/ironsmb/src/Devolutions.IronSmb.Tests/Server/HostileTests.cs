@@ -309,6 +309,18 @@ public abstract class HostileTests
         Assert.False(session.Client.IsConnected);
     }
 
+    // A server that does not finish the authentication has not proven who it is.
+    [SkippableFact]
+    public async Task AnUnfinishedAuthenticationIsRefused()
+    {
+        await using var server = await StartAsync();
+        var client = await server.ConnectAsync(o => o.WithDialectRange(Dialect.Smb30, Dialect.Smb302) with
+        {
+            Connector = new RelayConnector { OnResponse = Forger.DropLastToken },
+        });
+        await Assert.ThrowsAsync<SmbProtocolException>(() => client.AuthenticateAsync(TestServer.Credential));
+    }
+
     // A READ may return less than it was asked for before the end of the file.
     [SkippableFact]
     public async Task ShortReadsAreContinued()

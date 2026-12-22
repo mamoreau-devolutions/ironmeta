@@ -22,6 +22,7 @@ public sealed class DirectoryWatcher : IAsyncDisposable
         Directory = directory;
         _filter = filter;
         _recursive = recursive;
+        _pending = directory.WaitForChangesAsync(filter, recursive, _stop.Token);
     }
 
     /// <summary>The open directory.</summary>

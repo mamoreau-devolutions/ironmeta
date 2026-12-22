@@ -83,6 +83,18 @@ pub(crate) async fn altering_relay(server: SocketAddr, alter: fn(&mut Vec<u8>)) 
     (addr, forging)
 }
 
+/// Ends SESSION_SETUP without the server's last token, and without the signature that would show it.
+pub(crate) fn without_last_token(frame: &mut Vec<u8>) {
+    let command = u16::from_le_bytes([frame[12], frame[13]]);
+    if command == 1 && frame[8..12] == [0; 4] {
+        frame[16] &= !0x08;
+        frame[48..HEADER_SIZE].fill(0);
+        // SecurityBufferLength, and the buffer.
+        frame[HEADER_SIZE + 6..HEADER_SIZE + 8].fill(0);
+        frame.truncate(HEADER_SIZE + 8);
+    }
+}
+
 /// Takes the signature off IOCTL responses.
 #[expect(clippy::ptr_arg, reason = "what `altering_relay` takes")]
 pub(crate) fn unsigned_ioctls(frame: &mut Vec<u8>) {

@@ -156,6 +156,22 @@ async fn filter_selects_changes() {
     assert_eq!(collect(&watcher, 1).await, [change(FileAction::MODIFIED, "sized.txt")]);
 }
 
+/// The watch begins when `watch` returns, not at the first `next`.
+#[tokio::test]
+async fn changes_before_the_first_wait_are_not_missed() {
+    bounded(async {
+        let fixture = Fixture::start().await;
+        let tree = fixture.tree(ClientConfig::default()).await;
+        for i in 0..50 {
+            let name = format!("early{i}");
+            let watcher = tree.watch("", NAMES, false).await.expect("watch");
+            tree.create_directory(&name).await.expect("mkdir");
+            assert_eq!(collect(&watcher, 1).await, [change(FileAction::ADDED, &name)]);
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn cancelled_request_keeps_the_watch() {
     bounded(cancelled_request()).await;

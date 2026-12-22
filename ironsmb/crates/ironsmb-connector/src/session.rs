@@ -323,6 +323,12 @@ impl SessionSetup {
         let keys = if unauthenticated {
             None
         } else {
+            // The server did not prove who it is.
+            if !self.sspi.is_complete() {
+                return Err(ConnectorError::protocol(
+                    "the server ended the session setup before the authentication was complete",
+                ));
+            }
             let gss_key = self.sspi.session_key()?;
             if gss_key.is_empty() {
                 return Err(ConnectorError::protocol("the security context has no session key"));
