@@ -220,6 +220,8 @@ pub struct LdapSession {
     tls: bool,
     /// The `tls-server-end-point` channel bindings of a StartTLS connection.
     certificate_hash: Option<Vec<u8>>,
+    /// The key exchange group of a StartTLS connection.
+    key_exchange: Option<String>,
 }
 
 #[wasm_bindgen]
@@ -235,7 +237,7 @@ impl LdapSession {
                 .server_name
                 .clone()
                 .ok_or_else(|| js_error("StartTLS needs the server's name (serverName)"))?;
-            let mut tls = TlsOptions::new(Arc::new(rustls_rustcrypto::provider()));
+            let mut tls = TlsOptions::new(Arc::new(crate::tls_provider()));
             for certificate in &options.ca_certificates {
                 tls = tls.with_roots(certificate).map_err(js_error)?;
             }
@@ -265,6 +267,14 @@ impl LdapSession {
             Transport::Plain(_) if gateway_tls => options.end_point_hash.clone(),
             Transport::Plain(_) => None,
         };
+        let key_exchange = match &*client.get_ref() {
+            Transport::Tls(stream) => stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| format!("{:?}", group.name())),
+            Transport::Plain(_) => None,
+        };
         let tls = gateway_tls || options.start_tls;
         let bound = match options.bind(tls, hash.as_deref()) {
             Ok(bind) => client.bind(bind, &FetchNetworkClient).await.map_err(js_error),
@@ -283,6 +293,7 @@ impl LdapSession {
             closing,
             tls,
             certificate_hash: hash,
+            key_exchange,
         })
     }
 
@@ -305,6 +316,13 @@ impl LdapSession {
             client: own.client.new_handle(),
             closing: Rc::clone(&self.closing),
         })
+    }
+
+    /// The key exchange group of the page's own TLS session (StartTLS): `X25519MLKEM768`, post-quantum, with a server
+    /// that has it. `undefined` without StartTLS: the gateway's TLS with the server is not known here.
+    #[wasm_bindgen(getter, js_name = keyExchange)]
+    pub fn key_exchange(&self) -> Option<String> {
+        self.key_exchange.clone()
     }
 
     /// Whether every message is signed and sealed by the bind's SASL security layer.

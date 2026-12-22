@@ -174,6 +174,12 @@ sspi-rs calls its network client synchronously from that step: the client's netw
 `https://`, MS-KKDCP) as a task on the runtime, which the blocking thread waits for, so the proxy's TLS uses the
 client's rustls settings (`ClientConfig::kdc_proxy`), not the connector's `kdc-proxy` feature.
 
+TLS key exchange is post-quantum by default: rustls with aws-lc-rs offers `X25519MLKEM768` first (clients, test
+server, both sides of the proxy). `rustls-rustcrypto`, the browser's provider, does not have it, so `ironldap-web`
+adds it (`key_exchange.rs`, on the `ml-kem` crate) in `tls_provider`. All of them also send the X25519 share alone, so a
+classical server needs no second round trip. `ironldap-server/tests/key_exchange.rs` reads the group from the
+ServerHello on the wire.
+
 Once bound, one task owns the transport and the SASL layer, which signs and encrypts in both directions with
 one SSPI context, so it cannot be split between a reader and a writer. The task waits on the command channel
 and on the socket: a command (send, abandon, unbind) is encoded, wrapped and written; bytes read are unwrapped

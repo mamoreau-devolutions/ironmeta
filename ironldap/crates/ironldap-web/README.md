@@ -64,6 +64,9 @@ bindings, over a WebSocket to [Devolutions Gateway]. It is meant to replace the 
   Entries come back as `{ dn, attributes: { name: [value, ...] } }`, each value a string, or a `Uint8Array` when it
   is not UTF-8. `rootDse()` and `hasSecurityLayer()` complete it.
 
+  The page's own TLS (StartTLS) prefers the post-quantum key exchange `X25519MLKEM768`, and falls back to X25519 in
+  the same round trip with a server that does not have it. `session.keyExchange` tells which one was negotiated.
+
 Build: `cargo build -p ironldap-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
 getrandom WebAssembly backends sspi and picky need are enabled here, not in the libraries. The native test of the
 same client through a `/jet/fwd/tcp` stand-in is in `ironldap-async/tests/gateway.rs`.
@@ -82,7 +85,7 @@ through ironldap-async's stand-in for `/jet/fwd/tcp`:
 - through the stand-in's `/jet/fwd/tls` (TLS to the test server's LDAPS port): NTLM with no security layer and a
   simple bind, each with a paged search;
 - StartTLS through `/jet/fwd/tcp` against the stand-in's test CA (`IRONLDAP_WEB_TEST_CA`): NTLM with channel
-  bindings and a simple bind; a CA that issued nothing here fails the handshake;
+  bindings and a simple bind, on the `X25519MLKEM768` key exchange; a CA that issued nothing here fails the handshake;
 - against a domain controller: `GSS-SPNEGO` and `GSSAPI` with Kerberos through a KDC proxy (`fetch`), sealed, and
   a paged search of the users, a virtual list view, an extended DN with the domain SID, a security descriptor
   with `sdFlags`, a DirSync and the members of `Administrators` through ranged retrieval, calls at once, a change notification

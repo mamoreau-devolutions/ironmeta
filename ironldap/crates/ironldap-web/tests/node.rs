@@ -191,6 +191,7 @@ async fn start_tls_through_jet_fwd_tcp() {
         let session = LdapSession::connect(url.clone(), options)
             .await
             .expect("StartTLS and bind");
+        assert_eq!(session.key_exchange().as_deref(), Some("X25519MLKEM768"));
         assert!(!session.has_security_layer());
         assert_eq!(session.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
         let users = session

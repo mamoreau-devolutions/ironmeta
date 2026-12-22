@@ -2270,7 +2270,8 @@ async fn accept(listener: &TcpListener) -> io::Result<(tokio::net::TcpStream, st
 }
 
 /// The hash of a certificate for `tls-server-end-point` ([RFC 5929] 4.1): with the hash of its signature
-/// algorithm, and SHA-256 when that is MD5 or SHA-1 or cannot be determined.
+/// algorithm, and SHA-256 when that is MD5 or SHA-1, or when the algorithm names no
+/// hash (ML-DSA, for which the RFC defines none) or cannot be determined.
 ///
 /// [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
 fn certificate_hash(der: &[u8]) -> Vec<u8> {
