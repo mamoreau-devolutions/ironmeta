@@ -18,7 +18,7 @@ tasks, accounts, account rights and shares, are `svcctl` (`ironmsrpc-scmr`), `sa
 (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`),
 Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`), the task scheduler (`ironmsrpc-tsch`), `drsuapi`
 without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal session enumeration
-(`ironmsrpc-tsts`) and printers (`ironmsrpc-rprn`).
+(`ironmsrpc-tsts`), printers (`ironmsrpc-rprn`) and remote shutdown (`ironmsrpc-rsp`).
 
 ## Planned scope
 
@@ -34,7 +34,7 @@ without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal s
 ## Testing
 
 ```sh
-cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn
+cargo test -p ironmsrpc-core -p ironmsrpc-ndr -p ironmsrpc-pdu -p ironmsrpc-connector -p ironmsrpc-dcom -p ironmsrpc-tokio -p ironmsrpc-scmr -p ironmsrpc-samr -p ironmsrpc-lsa -p ironmsrpc-srvs -p ironmsrpc-wkst -p ironmsrpc-rrp -p ironmsrpc-nrpc -p ironmsrpc-even -p ironmsrpc-tsch -p ironmsrpc-drsr -p ironmsrpc-dssp -p ironmsrpc-tsts -p ironmsrpc-rprn -p ironmsrpc-rsp
 ```
 
 The tests check round trips and known byte layouts: the examples of [MS-RPCE] section 4 (`RPC_UNICODE_STRING`,
@@ -157,6 +157,7 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | [MS-TSTS] the sessions of a server, their states, types, users and clients, desktop lock, idle time, log-off, disconnection and messages; its processes and shutdown |
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, list, start and abort jobs |
+| `ironmsrpc-rsp` | [MS-RSP] remote shutdown: shut a computer down, restart it, abort it, over TCP or a named pipe |
 | `ironmsrpc` | meta crate |
 
 ## License
@@ -182,6 +183,7 @@ option.
 [MS-EVEN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-even/
 [MS-TSCH]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsch/
 [MS-DRSR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-drsr/
+[MS-RSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rsp/
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/

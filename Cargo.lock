@@ -1506,6 +1506,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-rsp"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-samr"
 version = "0.1.0"
 dependencies = [

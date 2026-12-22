@@ -3,6 +3,7 @@
 pub use ironmsrpc_connector::epm::{EPM, EPM_PORT};
 use ironmsrpc_connector::epm::{EPT_S_NOT_REGISTERED, EptMapRequest, EptMapResponse, OPNUM_EPT_MAP};
 use ironmsrpc_connector::{BindConfig, Binder};
+use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::SyntaxId;
 
 use crate::client::RpcClient;
@@ -11,15 +12,33 @@ use crate::{Error, Result};
 
 /// The TCP port of `interface` on `host`, from an unauthenticated `ept_map`.
 pub async fn map_tcp(host: &str, interface: SyntaxId) -> Result<u16> {
+    map_tcp_object(host, interface, None).await
+}
+
+/// [`map_tcp`] for a server that registers its endpoints under an object UUID.
+pub async fn map_tcp_object(host: &str, interface: SyntaxId, object: Option<Uuid>) -> Result<u16> {
     let binder = Binder::new(BindConfig::new(vec![EPM]))?;
     let client = RpcClient::connect_tcp(host, EPM_PORT, binder).await?;
-    map_tcp_with(&client, interface).await
+    map_tcp_object_with(&client, interface, object).await
 }
 
 /// The TCP port of `interface`, through an endpoint mapper association.
 pub async fn map_tcp_with<T: crate::Transport>(client: &RpcClient<T>, interface: SyntaxId) -> Result<u16> {
+    map_tcp_object_with(client, interface, None).await
+}
+
+/// [`map_tcp_with`] for a server that registers its endpoints under an object UUID.
+pub async fn map_tcp_object_with<T: crate::Transport>(
+    client: &RpcClient<T>,
+    interface: SyntaxId,
+    object: Option<Uuid>,
+) -> Result<u16> {
     let syntax = client.context(&EPM)?.syntax;
-    let stub = EptMapRequest::tcp(interface).to_stub(syntax)?;
+    let request = EptMapRequest {
+        object,
+        ..EptMapRequest::tcp(interface)
+    };
+    let stub = request.to_stub(syntax)?;
     let response = client.call(&EPM, OPNUM_EPT_MAP, None, &stub).await?;
     let response = EptMapResponse::from_stub(syntax, &response)?;
     match response.status {
