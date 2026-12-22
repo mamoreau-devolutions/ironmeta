@@ -26,6 +26,9 @@ where
 ///
 /// The relay terminates nothing: what the filter sees depends on the encryption the two ends negotiate (see
 /// [`Relay`]). Once the traffic is opaque, the bytes are copied as they are.
+///
+/// Neither stream may be a TLS stream the caller runs: writes do not follow packet boundaries, and SQL Server reads
+/// one TDS packet per TLS record. [`terminate_streams`](crate::terminate_streams) is for that.
 pub async fn relay_streams<C, U, F>(mut client: C, mut upstream: U, options: RelayOptions, filter: F) -> Result<F>
 where
     C: AsyncRead + AsyncWrite + Unpin,

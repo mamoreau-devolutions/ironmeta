@@ -195,6 +195,7 @@ mod tests {
             server_version: PreloginVersion::default(),
             encryption: NegotiatedEncryption::None,
             packet_size: 4096,
+            max_packet_size: 32_767,
             database: Some(String::from("master")),
             language: Some(String::from("us_english")),
             collation: Some(Collation::default()),

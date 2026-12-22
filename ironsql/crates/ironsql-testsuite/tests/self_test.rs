@@ -447,11 +447,16 @@ async fn large_results_and_small_packets() {
     }))
     .await;
 
-    for packet_size in [512, 4096, 32_767] {
-        let mut config = config(&server, EncryptionMode::On);
+    for (encryption, packet_size, granted) in [
+        (EncryptionMode::On, 512, 512),
+        (EncryptionMode::On, 4096, 4096),
+        (EncryptionMode::On, 32_767, 16_383),
+        (EncryptionMode::NotSupported, 32_767, 32_767),
+    ] {
+        let mut config = config(&server, encryption);
         config.packet_size = packet_size;
         let mut client = Client::connect(config).await.unwrap();
-        assert_eq!(client.connection_info().packet_size, packet_size);
+        assert_eq!(client.connection_info().packet_size, granted);
 
         let rows = client
             .query("ROWS", &[])
@@ -3083,4 +3088,106 @@ async fn entra_builtin_flows() {
 fn decode_x5t(header: &str, decode: &dyn Fn(&str) -> Vec<u8>) -> Vec<u8> {
     let (_, rest) = header.split_once(r#""x5t":""#).unwrap();
     decode(rest.split_once('"').unwrap().0)
+}
+
+/// Answers any batch or query with the length of its text and parameters, and takes bulk loads.
+fn lengths() -> Mock {
+    let mut handler = Mock::new(|_, query| match query.sql.as_str() {
+        "WAIT" => vec![Reply::Delay(Duration::from_secs(30)), Reply::Done],
+        "GRANT 32767" => vec![
+            Reply::EnvChange(EnvChange::PacketSize { old: 4096, new: 32_767 }),
+            Reply::Done,
+        ],
+        sql if sql.starts_with("SELECT TOP 0 * FROM") => vec![Reply::typed_rows(
+            vec![("text", param_type_info(&SqlValue::String("x".repeat(3000))))],
+            Vec::new(),
+        )],
+        sql if sql.starts_with("INSERT BULK") => vec![Reply::Done],
+        sql => {
+            let param = match query.param("P1") {
+                Some(SqlValue::String(text)) => text.len(),
+                _ => 0,
+            };
+            vec![Reply::scalar("length", i32::try_from(sql.len() + param).unwrap())]
+        }
+    });
+    handler.bulk = Some(Arc::default());
+    handler
+}
+
+/// The server refuses a TLS record that does not hold exactly one packet, as SQL Server does: no request is split,
+/// whatever its size, the packet size asked for, the encryption and MARS.
+#[tokio::test]
+async fn requests_fit_in_tls_records() {
+    let server = start_with(lengths(), |config| config.acceptor.mars = true).await;
+    for (encryption, mars, limit) in [
+        (EncryptionMode::On, false, 16_383),
+        (EncryptionMode::On, true, 16_368),
+        (EncryptionMode::Strict, false, 16_383),
+        (EncryptionMode::Strict, true, 16_368),
+        (EncryptionMode::Off, false, 32_767),
+        (EncryptionMode::Off, true, 32_767),
+    ] {
+        for requested in [4_096, 16_383, 16_384, 32_767] {
+            let case = format!("{encryption:?} mars={mars} {requested}");
+            let mut config = config(&server, encryption);
+            config.mars = mars;
+            config.packet_size = requested;
+            let mut client = Client::connect(config).await.unwrap();
+            let size = client.connection_info().packet_size;
+            assert_eq!(size, requested.min(limit), "{case}");
+            send_requests(&mut client, usize::try_from(size).unwrap(), &case).await;
+            if mars {
+                let mut session = client.new_session().unwrap();
+                send_requests(&mut session, usize::try_from(size).unwrap(), &case).await;
+            }
+        }
+    }
+}
+
+/// A server that grants more than fits in a TLS record: packets stay small enough.
+#[tokio::test]
+async fn packet_size_set_later_fits_in_tls_records() {
+    let server = start(lengths()).await;
+    for encryption in [EncryptionMode::On, EncryptionMode::Strict] {
+        let mut client = Client::connect(config(&server, encryption)).await.unwrap();
+        client.execute("GRANT 32767", &[]).await.unwrap();
+        send_requests(&mut client, 16_383, "granted later").await;
+    }
+}
+
+/// Every kind of request, with messages around 2048 bytes, `packet_size` and the size of a TLS record.
+async fn send_requests(client: &mut Client, packet_size: usize, case: &str) {
+    for around in [2_048, packet_size, 16_384, 2 * packet_size] {
+        for offset in 0..6 {
+            // UTF-16 after 22 bytes of headers: the packets end just before and after the limit, header included or
+            // not.
+            let text = "x".repeat((around - 30) / 2 + offset);
+            let length = i32::try_from(text.len()).unwrap();
+            let row = client.simple_query(&text).await.unwrap().into_row().await;
+            assert_eq!(row.unwrap().unwrap().get::<i32>(0).unwrap(), length, "batch, {case}");
+            let row = client.query("SELECT @P1", &[&text]).await.unwrap().into_row().await;
+            assert_eq!(
+                row.unwrap().unwrap().get::<i32>(0).unwrap(),
+                length + 10,
+                "call, {case}"
+            );
+        }
+    }
+
+    let mut bulk = client.bulk_insert("#t").await.unwrap();
+    for _ in 0..40 {
+        bulk.send(&[SqlValue::String("x".repeat(2_500))]).await.unwrap();
+    }
+    assert_eq!(bulk.finalize().await.unwrap(), 40, "bulk load, {case}");
+
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.commit().await.unwrap();
+
+    let stream = client.query("WAIT", &[]).await.unwrap();
+    stream.cancel().await.unwrap();
+    assert!(
+        client.simple_query("after").await.unwrap().into_row().await.is_ok(),
+        "attention, {case}"
+    );
 }

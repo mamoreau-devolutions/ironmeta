@@ -37,6 +37,11 @@ pub trait TlsStream: Stream {
 
 /// Runs TLS handshakes. [`RustlsConnector`] (feature `rustls`) uses rustls on a crypto provider of the caller's
 /// choice, which may be pure Rust for WebAssembly.
+///
+/// SQL Server reads one TDS packet per TLS record and drops a connection that splits one. The client writes one
+/// packet at a time, of 16,384 bytes at most, and flushes it: the stream returned must send each write as one
+/// record. A backend that cuts smaller ones (rustls with `max_fragment_size` set, or .NET's `SslStream` on Android) does
+/// not work, and the client cannot detect it.
 pub trait TlsConnector {
     /// Runs the handshake over `stream`, which frames it in PRELOGIN packets when `options.prelogin_wrapped`. The
     /// connector must stop the framing once the handshake is over ([`PreloginFramed::stop_wrapping`]).
@@ -136,6 +141,8 @@ mod rustls_backend {
             if options.alpn_tds8 {
                 config.alpn_protocols = vec![ironsql_pdu::TDS8_ALPN.to_vec()];
             }
+            // A smaller size would split TDS packets over several TLS records.
+            config.max_fragment_size = None;
             config.resumption = rustls::client::Resumption::disabled();
             Ok(config)
         }

@@ -42,7 +42,9 @@ pub struct ConnectOptions<'a> {
     /// connector's blocking client is used, which a browser does not have.
     pub network: Option<&'a dyn AsyncNetworkClient>,
     /// The stream already is TLS to the server, such as a Devolutions Gateway `/jet/fwd/tls` WebSocket: with
-    /// strict encryption (TDS 8.0, TLS before PRELOGIN), the client sends TDS on it directly.
+    /// strict encryption (TDS 8.0, TLS before PRELOGIN), the client sends TDS on it directly. Whatever runs that TLS
+    /// must put each write of the client in a TLS record of its own: SQL Server reads one TDS packet per record. The
+    /// client writes one packet at a time, and keeps them small enough.
     pub transport_is_tls: bool,
     /// A trusted certificate (PEM or DER) for the server: its CA, or its own certificate.
     pub ca_certificate: Option<&'a [u8]>,
@@ -249,7 +251,8 @@ async fn handshake(
             alpn_tds8: config.encryption == EncryptionMode::Strict,
             prelogin_wrapped: false,
         };
-        let mut connector = ClientConnector::new(config.clone(), config.host.clone(), port);
+        let mut connector = ClientConnector::new(config.clone(), config.host.clone(), port)
+            .with_tls_transport(options.transport_is_tls);
         if let Some(data) = recovery {
             connector = connector.with_session_recovery(data.to_vec());
         }
@@ -922,7 +925,7 @@ impl Client {
                 EnvChange::Database { new, .. } => self.database = Some(new.clone()),
                 // A reset returns the session to the login's state, without a database change of its own.
                 EnvChange::ResetConnectionAck => self.database = self.info.database.clone(),
-                EnvChange::PacketSize { new, .. } => match ironsql_pdu::packet::valid_packet_size(*new) {
+                EnvChange::PacketSize { new, .. } => match self.info.effective_packet_size(*new) {
                     Some(size) => self.io.packet_size = size,
                     // Packets out of bounds could not be framed: the current size stays.
                     None => tracing::debug!(size = new, "ignoring an invalid packet size"),

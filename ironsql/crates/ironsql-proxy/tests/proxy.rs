@@ -36,6 +36,7 @@ struct SeenLogin {
     username: String,
     app_name: String,
     database: String,
+    packet_size: u32,
 }
 
 /// Echoes the SQL text it receives, names the procedures it is called with, and records logins.
@@ -51,6 +52,7 @@ impl Handler for Echo {
                 username: format!("token:{token}"),
                 app_name: request.login.app_name.clone(),
                 database: request.login.database.clone(),
+                packet_size: request.login.packet_size,
             });
             return LoginDecision::Accept;
         }
@@ -61,6 +63,7 @@ impl Handler for Echo {
             username: username.clone(),
             app_name: request.login.app_name.clone(),
             database: request.login.database.clone(),
+            packet_size: request.login.packet_size,
         });
         if username == SERVER_USER && password == SERVER_PASSWORD {
             LoginDecision::Accept
@@ -1363,6 +1366,47 @@ async fn async_client_binds_to_the_tls_certificate() {
                 (false, Err(error)) => assert!(error.to_string().contains("18452"), "{mode:?}: {error}"),
                 (binds, Err(error)) => panic!("{mode:?} binds={binds}: {error}"),
                 (binds, Ok(_)) => panic!("{mode:?} binds={binds}: accepted without a binding"),
+            }
+        }
+    }
+}
+
+/// Each side has the packet size its own encryption allows, and messages of any size cross both ways: a side in clear
+/// text keeps large packets while the other one's fit in TLS records.
+#[tokio::test]
+async fn terminate_sizes_packets_for_each_side() {
+    use EncryptionMode::{NotSupported, On, Strict};
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    for (client_side, server_side, client_size, server_size) in [
+        (NotSupported, NotSupported, 32_767, 32_767),
+        (NotSupported, On, 32_767, 16_383),
+        (NotSupported, Strict, 32_767, 16_383),
+        (On, NotSupported, 16_383, 16_383),
+        (Strict, On, 16_383, 16_383),
+    ] {
+        for filter_responses in [false, true] {
+            let case = format!("{client_side:?} to {server_side:?}, filter_responses={filter_responses}");
+            let upstream = client_config(&server.server(), server_side, SERVER_USER, SERVER_PASSWORD);
+            let mut config = TerminateConfig::new(upstream).with_tls(tls());
+            config.filter_responses = filter_responses;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                let (client, _) = listener.accept().await.unwrap();
+                let _ = ironsql_proxy::terminate(client, &config, proxy_authenticator, ForwardAll).await;
+            });
+
+            let mut config = client_config(&proxy, client_side, PROXY_USER, PROXY_PASSWORD);
+            config.packet_size = 32_767;
+            let mut client = Client::connect(config).await.unwrap();
+            assert_eq!(client.connection_info().packet_size, client_size, "{case}");
+            let seen = echo.login.lock().unwrap().clone().unwrap();
+            assert_eq!(seen.packet_size, server_size, "{case}");
+            for length in [2_048, 8_180, 16_384, 50_000] {
+                let sql = "x".repeat(length);
+                assert_eq!(scalar(&mut client, &sql).await, sql, "{case}");
             }
         }
     }

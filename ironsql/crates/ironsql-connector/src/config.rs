@@ -279,7 +279,8 @@ pub struct Config {
     pub workstation_id: String,
     /// Initial language.
     pub language: Option<String>,
-    /// Requested TDS packet size, in bytes.
+    /// Requested TDS packet size, in bytes. An encrypted connection asks for 16,383 at most (16,368 with MARS), so
+    /// that each packet fits in a TLS record ([`ironsql_pdu::packet::max_packet_size`]).
     pub packet_size: u32,
     pub application_intent: ApplicationIntent,
     /// Maximum time to establish the connection.

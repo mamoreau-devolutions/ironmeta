@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ironsql_core::{ReadCursor, decode_exact, encode_vec};
 use ironsql_pdu::TdsVersion;
 use ironsql_pdu::login7::{FeatureExt, FedAuth, Login7, TypeFlags, feature_id};
-use ironsql_pdu::packet::PacketType;
+use ironsql_pdu::packet::{DEFAULT_PACKET_SIZE, PacketType};
 use ironsql_pdu::prelogin::{Encryption, PreLogin, PreloginVersion};
 use ironsql_pdu::string::utf16_bytes;
 use ironsql_pdu::token::{
@@ -60,14 +60,24 @@ pub enum NegotiatedEncryption {
     None,
 }
 
+impl NegotiatedEncryption {
+    /// `true` when requests and responses are encrypted, not just LOGIN7.
+    pub fn covers_session(self) -> bool {
+        matches!(self, Self::Strict | Self::Full)
+    }
+}
+
 /// Login outcome.
 #[derive(Debug, Clone)]
 pub struct ConnectionResult {
     pub login_ack: LoginAck,
     pub server_version: PreloginVersion,
     pub encryption: NegotiatedEncryption,
-    /// Negotiated packet size.
+    /// Negotiated packet size, within `max_packet_size`.
     pub packet_size: u32,
+    /// The largest packet the connection may send, whatever size the server sets: what fits in a TLS record on an
+    /// encrypted connection ([`ironsql_pdu::packet::max_packet_size`]).
+    pub max_packet_size: u32,
     pub database: Option<String>,
     pub language: Option<String>,
     pub collation: Option<Collation>,
@@ -113,10 +123,31 @@ impl ConnectionResult {
             .unwrap_or(0)
     }
 
+    /// The packet size to use once the server set it to `size` (ENVCHANGE): no larger than
+    /// [`max_packet_size`](Self::max_packet_size), and `None` when `size` is not valid.
+    pub fn effective_packet_size(&self, size: u32) -> Option<usize> {
+        effective_packet_size(size, self.max_packet_size)
+    }
+
     /// Effective TDS version for the session.
     pub fn tds_version(&self) -> TdsVersion {
         self.login_ack.tds_version
     }
+}
+
+/// Applies the limit of the connection to the packet size the server set.
+///
+/// [MS-TDS] 2.2.3 wants every packet of a request but the last to be exactly as large as the size the server set, so
+/// smaller packets break that rule. But the login never asks for more than the limit, so only a server that ignores
+/// the request gets there, and packets of the size it set would each span two TLS records: SQL Server resets the
+/// connection or misreads the request. Requests of one packet stay correct either way.
+fn effective_packet_size(size: u32, max: u32) -> Option<usize> {
+    let valid = ironsql_pdu::packet::valid_packet_size(size)?;
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    if valid > max {
+        tracing::warn!(size, max, "the server set a packet size larger than a TLS record holds");
+    }
+    Some(valid.min(max))
 }
 
 #[derive(Debug)]
@@ -147,6 +178,8 @@ pub struct ClientConnector {
     sspi: Option<SspiSession>,
     server_prelogin: Option<PreLogin>,
     encryption: NegotiatedEncryption,
+    /// The caller's transport is TLS itself.
+    transport_is_tls: bool,
     channel_binding: Option<Vec<u8>>,
     decoder: TokenDecoder,
     accumulated: Accumulated,
@@ -196,6 +229,7 @@ impl ClientConnector {
             sspi: None,
             server_prelogin: None,
             encryption: NegotiatedEncryption::None,
+            transport_is_tls: false,
             channel_binding: None,
             decoder: TokenDecoder::new(TdsVersion::V7_4),
             accumulated: Accumulated::default(),
@@ -219,6 +253,26 @@ impl ClientConnector {
     pub fn with_canonical_host(mut self, canonical_host: impl Into<String>) -> Self {
         self.canonical_host = Some(canonical_host.into());
         self
+    }
+
+    /// Tells that the transport is already TLS, run by the caller: packets are kept within a TLS record even if the
+    /// connection negotiates no encryption of its own.
+    #[must_use]
+    pub fn with_tls_transport(mut self, transport_is_tls: bool) -> Self {
+        self.transport_is_tls = transport_is_tls;
+        self
+    }
+
+    /// MARS was requested and the server accepted it.
+    fn mars(&self) -> bool {
+        self.config.mars && self.server_prelogin.as_ref().is_some_and(|p| p.mars)
+    }
+
+    /// The largest packet size to ask for and to use, once PRELOGIN settled encryption and MARS.
+    fn max_packet_size(&self) -> u32 {
+        let encrypted = self.transport_is_tls || self.encryption.covers_session();
+        // INVARIANT: at most MAX_PACKET_SIZE (32,767).
+        u32::try_from(ironsql_pdu::packet::max_packet_size(encrypted, self.mars())).unwrap_or(u32::MAX)
     }
 
     /// `true` when the connection needs an SPN derived from the host name (SSPI without an explicit SPN).
@@ -437,7 +491,7 @@ impl ClientConnector {
             } else {
                 TdsVersion::V7_4
             },
-            packet_size: config.packet_size,
+            packet_size: config.packet_size.min(self.max_packet_size()),
             client_pid: process_id(),
             hostname: config.workstation_id.clone(),
             app_name: config.application_name.clone(),
@@ -659,6 +713,11 @@ impl ClientConnector {
     }
 
     fn take_result(&mut self) -> ConnectorResult<ConnectionResult> {
+        let mars = self.mars();
+        let max_packet_size = self.max_packet_size();
+        let requested = self.config.packet_size.min(max_packet_size);
+        let packet_size = effective_packet_size(self.accumulated.packet_size.unwrap_or(requested), max_packet_size)
+            .unwrap_or(DEFAULT_PACKET_SIZE);
         let acc = core::mem::take(&mut self.accumulated);
         let login_ack = acc
             .login_ack
@@ -671,7 +730,8 @@ impl ClientConnector {
             login_ack,
             server_version: self.server_prelogin.as_ref().map(|p| p.version).unwrap_or_default(),
             encryption: self.encryption,
-            packet_size: acc.packet_size.unwrap_or(self.config.packet_size),
+            packet_size: u32::try_from(packet_size).unwrap_or(max_packet_size),
+            max_packet_size,
             database: acc.database,
             language: acc.language,
             collation: acc.collation,
@@ -682,7 +742,7 @@ impl ClientConnector {
                 .routing
                 .filter(|routing| routing.database.is_none() || enhanced_routing),
             session_state: acc.session_state,
-            mars: self.config.mars && self.server_prelogin.as_ref().is_some_and(|p| p.mars),
+            mars,
             server_certificate: None,
         })
     }
@@ -842,7 +902,76 @@ mod tests {
         connector.step(Some(response))
     }
 
-    fn login_response(packet_size: u32) -> Vec<u8> {
+    /// The packet size asked for in LOGIN7, and used once the server grants `granted` (or says nothing).
+    #[test]
+    fn packet_size_fits_the_encryption() {
+        use EncryptionMode::{NotSupported, Off, On, Strict};
+
+        for (mode, mars, over_tls, requested, granted, asked, used) in [
+            (NotSupported, false, false, 32_767, None, 32_767, 32_767),
+            (NotSupported, true, false, 32_767, Some(32_767), 32_767, 32_767),
+            (NotSupported, false, true, 32_767, Some(32_767), 16_383, 16_383),
+            (Off, false, false, 32_767, Some(32_576), 32_767, 32_576),
+            (On, false, false, 32_767, None, 16_383, 16_383),
+            (On, false, false, 16_384, Some(16_384), 16_383, 16_383),
+            (On, false, false, 16_383, Some(16_192), 16_383, 16_192),
+            (On, true, false, 32_767, Some(32_767), 16_368, 16_368),
+            (On, true, false, 8_000, Some(8_000), 8_000, 8_000),
+            (Strict, false, false, 32_767, Some(16_384), 16_383, 16_383),
+            (Strict, true, false, 16_383, None, 16_368, 16_368),
+            // Not a packet size: the server's default.
+            (On, false, false, 0, None, 0, 4_096),
+        ] {
+            let case = format!("{mode:?} mars={mars} over_tls={over_tls} {requested} {granted:?}");
+            let config = Config {
+                encryption: mode,
+                mars,
+                packet_size: requested,
+                ..Config::default()
+            };
+            let mut connector = ClientConnector::new(config, "localhost", 1433).with_tls_transport(over_tls);
+            if mode == Strict {
+                assert!(matches!(connector.step(None), Ok(Step::TlsHandshake { .. })));
+                connector.tls_established(None).unwrap();
+            }
+            assert!(matches!(connector.step(None), Ok(Step::Send(_))));
+            let prelogin = encode_vec(&PreLogin {
+                encryption: match mode {
+                    NotSupported => Encryption::NotSupported,
+                    Off => Encryption::Off,
+                    On | Strict => Encryption::On,
+                },
+                mars,
+                ..PreLogin::default()
+            })
+            .unwrap();
+            let mut step = connector.step(Some(&prelogin)).unwrap();
+            if matches!(step, Step::TlsHandshake { .. }) {
+                connector.tls_established(None).unwrap();
+                step = connector.step(None).unwrap();
+            }
+            let Step::Send(message) = step else {
+                panic!("expected LOGIN7: {case}");
+            };
+            let login: Login7 = decode_exact(&message.payload).unwrap();
+            assert_eq!(login.packet_size, asked, "{case}");
+
+            let Ok(Step::Connected(result)) = connector.step(Some(&login_response(granted))) else {
+                panic!("the login is accepted: {case}");
+            };
+            assert_eq!(result.packet_size, used, "{case}");
+            // A later change is limited the same way.
+            assert_eq!(
+                result.effective_packet_size(32_767),
+                usize::try_from(result.max_packet_size).ok(),
+                "{case}"
+            );
+            assert_eq!(result.effective_packet_size(4_096), Some(4_096), "{case}");
+            assert_eq!(result.effective_packet_size(0), None, "{case}");
+        }
+    }
+
+    fn login_response(packet_size: impl Into<Option<u32>>) -> Vec<u8> {
         let mut dst = ironsql_core::WriteBuf::new();
         LoginAck {
             interface: 1,
@@ -854,12 +983,9 @@ mod tests {
         }
         .encode(&mut dst)
         .unwrap();
-        EnvChange::PacketSize {
-            old: 4096,
-            new: packet_size,
+        if let Some(new) = packet_size.into() {
+            EnvChange::PacketSize { old: 4096, new }.encode(&mut dst).unwrap();
         }
-        .encode(&mut dst)
-        .unwrap();
         ironsql_pdu::token::Done::default().encode(&mut dst);
         dst.into_inner()
     }

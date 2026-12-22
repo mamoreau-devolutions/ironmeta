@@ -48,6 +48,8 @@ impl ServerTlsConfig {
             if alpn {
                 config.alpn_protocols = vec![TDS8_ALPN.to_vec()];
             }
+            // A smaller size would split TDS packets over several TLS records.
+            config.max_fragment_size = None;
             // No session tickets: with TLS 1.3 they would follow the handshake.
             config.send_tls13_tickets = 0;
             Ok(Arc::new(config))

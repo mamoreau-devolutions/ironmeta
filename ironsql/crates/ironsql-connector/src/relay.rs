@@ -32,7 +32,10 @@
 
 use ironsql_core::{Decode, Encode, ReadCursor, WriteBuf, encode_vec};
 use ironsql_pdu::login7::Login7;
-use ironsql_pdu::packet::{DEFAULT_PACKET_SIZE, HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
+use ironsql_pdu::packet::{
+    DEFAULT_PACKET_SIZE, HEADER_SIZE, MAX_PACKET_SIZE, MIN_PACKET_SIZE, PacketHeader, PacketStatus, PacketType,
+    write_message,
+};
 use ironsql_pdu::prelogin::{Encryption, PreLogin};
 use ironsql_pdu::rpc::RpcRequest;
 use ironsql_pdu::sql_batch::SqlBatch;
@@ -359,6 +362,8 @@ pub struct Relay<F> {
     phase: Phase,
     client_encryption: Option<Encryption>,
     encryption: Option<NegotiatedEncryption>,
+    /// The size the server granted. No TLS limit applies: the relay only sees, and splits, messages that travel in
+    /// clear text.
     packet_size: usize,
     version: TdsVersion,
     /// The client's PRELOGIN went through; the next one from either side is TLS.
@@ -719,7 +724,7 @@ impl<F: MessageFilter> Relay<F> {
                             }
                             Token::EnvChange(EnvChange::PacketSize { new, .. }) => {
                                 if let Ok(size) = usize::try_from(new) {
-                                    self.packet_size = size.clamp(HEADER_SIZE + 1, usize::from(u16::MAX));
+                                    self.packet_size = size.clamp(MIN_PACKET_SIZE, MAX_PACKET_SIZE);
                                 }
                             }
                             _ => {}

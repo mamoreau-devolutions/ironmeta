@@ -165,7 +165,10 @@ fn rustls() -> RustlsConnector {
 }
 
 async fn connect(handle: &ServerHandle, config: Config, tls: Option<&RustlsConnector>) -> Result<Client, Error> {
-    let stream = TcpStream::connect(handle.local_addr()).await.unwrap().compat();
+    let stream = TcpStream::connect(handle.local_addr()).await.unwrap();
+    // Each packet is a write of its own: with Nagle's algorithm they wait for delayed acknowledgements.
+    stream.set_nodelay(true).unwrap();
+    let stream = stream.compat();
     let options = ConnectOptions {
         tls: tls.map(|tls| tls as &dyn ironsql_async::TlsConnector),
         ..ConnectOptions::default()
@@ -358,12 +361,15 @@ async fn strict_over_a_transport_that_already_is_tls() {
         let stream = TcpStream::connect(gateway_address).await.unwrap().compat();
         let mut config = config(&format!("localhost,{}", server_address.port()), EncryptionMode::Strict);
         config.trust_server_certificate = false;
+        config.packet_size = 32_767;
         let options = ConnectOptions {
             transport_is_tls: true,
             ..ConnectOptions::default()
         };
         let mut client = Client::connect(stream, config, options).await.unwrap();
         assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
+        // The transport's TLS records limit the packets.
+        assert_eq!(client.connection_info().packet_size, 16_383);
         exercise(&mut client).await;
         client.close().await.unwrap();
     };
@@ -1481,4 +1487,111 @@ async fn entra_login_with_a_token_source() {
     assert_eq!(seen[0].authority, "https://login.example.com/tenant");
     assert_eq!(seen[0].scope(), "https://database.example.com/.default");
     assert_eq!(seen[0].user_id.as_deref(), Some("user@contoso.com"));
+}
+
+/// Takes every request `requests_fit_in_tls_records` sends; the query answers with the length of its text.
+struct Lengths;
+
+impl Handler for Lengths {
+    async fn query(&self, _session: &mut Session, query: Query) -> Vec<Reply> {
+        match query.sql.as_str() {
+            "WAIT" => vec![
+                Reply::scalar("first", 1i32),
+                Reply::Delay(std::time::Duration::from_secs(60)),
+            ],
+            "GRANT 32767" => vec![
+                Reply::EnvChange(ironsql_server::pdu::token::EnvChange::PacketSize { old: 4096, new: 32_767 }),
+                Reply::Done,
+            ],
+            "SELECT TOP 0 * FROM t" => vec![Reply::typed_rows(
+                vec![("text", param_type_info(&SqlValue::String("x".repeat(3000))))],
+                Vec::new(),
+            )],
+            sql if sql.starts_with("INSERT BULK") => vec![Reply::Done],
+            sql => {
+                let param = match query.param("P1") {
+                    Some(SqlValue::String(text)) => text.len(),
+                    _ => 0,
+                };
+                vec![Reply::scalar("length", i32::try_from(sql.len() + param).unwrap())]
+            }
+        }
+    }
+
+    async fn bulk_load(&self, _session: &mut Session, load: BulkLoad) -> Vec<Reply> {
+        vec![Reply::Count(load.rows.len() as u64)]
+    }
+}
+
+/// The server refuses a TLS record that does not hold exactly one packet, as SQL Server does: no request is split,
+/// whatever its size, the packet size asked for, the encryption and MARS, nor when the server grants more later.
+#[tokio::test]
+async fn requests_fit_in_tls_records() {
+    let server_config = ServerConfig {
+        acceptor: AcceptorConfig {
+            mars: true,
+            ..AcceptorConfig::default()
+        },
+        tls: Some(tls().1),
+    };
+    let handle = Server::bind("127.0.0.1:0", server_config, Lengths)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let rustls = rustls();
+    for (encryption, mars, limit) in [
+        (EncryptionMode::On, false, 16_383),
+        (EncryptionMode::On, true, 16_368),
+        (EncryptionMode::Strict, false, 16_383),
+        (EncryptionMode::Strict, true, 16_368),
+        (EncryptionMode::Off, false, 32_767),
+    ] {
+        for requested in [16_383, 16_384, 32_767] {
+            let case = format!("{encryption:?} mars={mars} {requested}");
+            let mut config = config(&address(&handle), encryption);
+            config.mars = mars;
+            config.packet_size = requested;
+            let mut client = connect(&handle, config, Some(&rustls)).await.unwrap();
+            let size = client.connection_info().packet_size;
+            assert_eq!(size, requested.min(limit), "{case}");
+            let size = usize::try_from(size).unwrap();
+            send_requests(&mut client, size, &case).await;
+            if mars {
+                send_requests(&mut client.new_session().unwrap(), size, &case).await;
+            }
+            client.simple_query("GRANT 32767").await.unwrap();
+            send_requests(&mut client, size, &case).await;
+        }
+    }
+}
+
+/// Every kind of request, with messages around 2048 bytes, `packet_size` and the size of a TLS record.
+async fn send_requests(client: &mut Client, packet_size: usize, case: &str) {
+    for around in [2_048, packet_size, 16_384, 2 * packet_size] {
+        for offset in 0..6 {
+            // UTF-16 after 22 bytes of headers: the packets end just before and after the limit, header included or
+            // not.
+            let text = "x".repeat((around - 30) / 2 + offset);
+            let length = i32::try_from(text.len()).unwrap();
+            let row = client.simple_query(&text).await.unwrap().into_row().unwrap();
+            assert_eq!(row.get::<i32>(0).unwrap(), length, "batch, {case}");
+            let row = client.query("SELECT @P1", &[&text]).await.unwrap().into_row().unwrap();
+            assert_eq!(row.get::<i32>(0).unwrap(), length + 10, "call, {case}");
+        }
+    }
+
+    let mut bulk = client.bulk_insert("t").await.unwrap();
+    for _ in 0..40 {
+        bulk.send(&[SqlValue::String("x".repeat(2_500))]).await.unwrap();
+    }
+    assert_eq!(bulk.finalize().await.unwrap(), 40, "bulk load, {case}");
+
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.commit().await.unwrap();
+
+    let mut stream = client.simple_query_stream("WAIT").await.unwrap();
+    assert!(stream.next_row().await.unwrap().is_some());
+    stream.cancel().await.unwrap();
+    assert!(client.simple_query("after").await.is_ok(), "attention, {case}");
 }

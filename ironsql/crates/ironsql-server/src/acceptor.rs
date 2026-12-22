@@ -41,6 +41,13 @@ pub enum NegotiatedEncryption {
     Strict,
 }
 
+impl NegotiatedEncryption {
+    /// `true` when requests and responses are encrypted, not just LOGIN7.
+    pub fn covers_session(self) -> bool {
+        matches!(self, Self::Strict | Self::Full)
+    }
+}
+
 /// Server identity and login settings.
 #[derive(Debug, Clone)]
 pub struct AcceptorConfig {
@@ -50,7 +57,8 @@ pub struct AcceptorConfig {
     /// Product name and version in PRELOGIN and LOGINACK.
     pub prog_name: String,
     pub version: PreloginVersion,
-    /// Largest packet size granted to clients.
+    /// Largest packet size granted to clients. An encrypted connection gets 16,383 at most (16,368 with MARS), so that
+    /// each packet fits in a TLS record ([`ironsql_pdu::packet::max_packet_size`]).
     pub max_packet_size: u32,
     /// Accept MARS when the client asks for it. Off by default. The Tokio [`Server`](crate::Server) then serves
     /// each [MC-SMP] session the client opens as a connection of its own, sharing the login, the session id and
@@ -513,10 +521,16 @@ impl ServerAcceptor {
     }
 
     fn login_info(&self, login: Box<Login7>, credentials: LoginCredentials) -> LoginInfo {
+        let limit = ironsql_pdu::packet::max_packet_size(self.encryption.covers_session(), self.mars);
+        // INVARIANT: `limit` is at most 32,767.
+        let limit = u32::try_from(limit).unwrap_or(u32::MAX);
         let packet_size = match login.packet_size {
             0 => 4096,
-            requested => requested.clamp(512, self.config.max_packet_size),
-        };
+            requested => requested,
+        }
+        .min(limit)
+        .min(self.config.max_packet_size)
+        .max(512);
         // Validated in `decide`.
         let recovery = self.recovery_request(&login).ok().flatten();
         let recovered = recovery.clone().flatten();
@@ -683,4 +697,65 @@ fn fed_auth_token(payload: &[u8]) -> Result<String> {
     let _data_len = cursor.read_u32()?;
     let len = usize::try_from(cursor.read_u32()?).unwrap_or(usize::MAX);
     Ok(decode_utf16(cursor.read_slice(len)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The packet size granted for what the client asked, by encryption and MARS state.
+    #[test]
+    fn packet_size_fits_the_encryption() {
+        for (client, strict, mars, max, requested, granted) in [
+            (Encryption::NotSupported, false, false, 32_767, 32_767, 32_767),
+            (Encryption::NotSupported, false, true, 32_767, 32_767, 32_767),
+            // Login-only encryption: requests are not encrypted.
+            (Encryption::Off, false, false, 32_767, 32_767, 32_767),
+            (Encryption::On, false, false, 32_767, 32_767, 16_383),
+            (Encryption::On, false, false, 32_767, 16_384, 16_383),
+            (Encryption::On, false, true, 32_767, 16_383, 16_368),
+            (Encryption::On, true, false, 32_767, 32_767, 16_383),
+            (Encryption::On, true, true, 32_767, 32_767, 16_368),
+            (Encryption::On, false, false, 8_000, 32_767, 8_000),
+            (Encryption::On, false, false, 32_767, 0, 4_096),
+            (Encryption::On, false, false, 32_767, 100, 512),
+            // A setting below the smallest packet size.
+            (Encryption::On, false, false, 100, 4_096, 512),
+        ] {
+            let case = format!("{client:?} strict={strict} mars={mars} {requested}");
+            let config = AcceptorConfig {
+                mars: true,
+                max_packet_size: max,
+                ..AcceptorConfig::default()
+            };
+            let mut acceptor = ServerAcceptor::new(config, strict);
+            let prelogin = PreLogin {
+                encryption: client,
+                mars,
+                ..PreLogin::default()
+            };
+            let mut input = Some(Message {
+                ty: PacketType::PreLogin,
+                payload: encode_vec(&prelogin).unwrap(),
+            });
+            let mut login = Some(Message {
+                ty: PacketType::Login7,
+                payload: encode_vec(&Login7 {
+                    packet_size: requested,
+                    ..Login7::default()
+                })
+                .unwrap(),
+            });
+            let info = loop {
+                match acceptor.step(input.take()).unwrap() {
+                    Step::Receive => input = login.take(),
+                    Step::Authenticate(_) => acceptor.decide(LoginDecision::Accept).unwrap(),
+                    Step::Accepted(info) => break info,
+                    Step::Close => panic!("closed: {case}"),
+                    Step::Send(_) | Step::TlsHandshake | Step::DisableTls => {}
+                }
+            };
+            assert_eq!(info.packet_size, granted, "{case}");
+        }
+    }
 }

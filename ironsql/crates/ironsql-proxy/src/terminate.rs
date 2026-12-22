@@ -390,6 +390,7 @@ fn upstream_config(base: &Config, request: &LoginRequest) -> Config {
     if let Ok(size) = u32::try_from(ironsql_pdu::packet::MIN_PACKET_SIZE)
         && login.packet_size >= size
     {
+        // The connector lowers it to what the encryption of the server side allows.
         config.packet_size = login.packet_size;
     }
     config.mars = false;
@@ -421,8 +422,9 @@ fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
     })
 }
 
-/// Gives the client the session the server opened: database, collation, features, and no larger packets than the
-/// server's.
+/// Gives the client the session the server opened: database, collation and features. The packet size is each side's
+/// own: messages are split again on their way through, and the two may differ in encryption, which limits it
+/// ([`ironsql_pdu::packet::max_packet_size`]).
 fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_recovery: bool) {
     let info = connection.connection_info();
     acceptor.feature_acks = Some(info.features.clone());
@@ -443,7 +445,6 @@ fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_reco
     if let Some(collation) = info.collation {
         acceptor.collation = collation;
     }
-    acceptor.max_packet_size = info.packet_size;
 }
 
 /// The error a client gets when the proxy cannot log in to the server.

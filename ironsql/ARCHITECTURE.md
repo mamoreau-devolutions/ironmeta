@@ -112,10 +112,44 @@ before an `sp_executesql`, `sp_prepexec` or `sp_execute` call read `sp_describe_
 parameters it names (`encrypt_parameters`). That answer stays with the request it describes: encrypted output
 parameters carry no key in their crypto metadata, and `decrypt_return_value` takes it from there. Known-answer vectors from SqlClient cover every type.
 
+## TDS packets and TLS records
+
+SQL Server reads one TDS packet (with MARS, one SMP packet) per TLS record. A record that holds part of a packet, or
+more than one, makes it reset the connection or misread the request; Android's `SslStream`, which cuts writes over
+2,048 bytes, ran into it ([dotnet/runtime#95295]). This is SQL Server's behavior: [MS-TDS] does not mention it. So:
+
+- Every writer (both clients, both MARS writers, the test server, the proxy) hands TLS one packet per write and flushes
+  it before the next. The login runs with 4,096-byte packets (LOGIN7, SSPI and FEDAUTH messages included), as
+  [MS-TDS] 2.2.3.1.3 requires until a size is negotiated.
+- The packet size is limited when the session is encrypted (TDS 7.x full encryption, TDS 8.0, a transport the caller
+  says is TLS). A record holds 16,384 bytes of plaintext; [Microsoft documents][packet size] 16,383 bytes as the largest
+  packet size on encrypted connections, and 16,368 with MARS, whose 16-byte SMP header shares the record.
+  `ironsql_pdu::packet::max_packet_size` gives the limit. Without encryption, or with login-only encryption (TLS is
+  dropped after LOGIN7), it stays 32,767.
+- The connector asks for no more than the limit in LOGIN7, once PRELOGIN settled encryption and MARS. It must not ask for
+  more and send less: since TDS 7.3 every packet of a request but the last must have exactly the negotiated size
+  ([MS-TDS] 2.2.3 and 2.2.3.1.3), and SQL Server does reset a connection that sends shorter ones. SQL Server 2022 grants
+  16,384 when asked for 32,767, even with MARS, where such packets make it reset the connection; asked for 16,383 or
+  16,368 it grants 16,192.
+- A server that grants more than it was asked anyway gets packets of the limit, with a warning in the log. Longer
+  requests may then fail, but whole packets of that size would be split across records, and requests of one packet are
+  correct either way.
+- TLS must not cut a write into smaller records. rustls does it with `max_fragment_size`, which the configurations built
+  here leave unset. native-tls has no such setting: SChannel and OpenSSL write a record per call, up to 16,384 bytes.
+  With TLS 1.0 and a CBC cipher, OpenSSL also sends an empty record before each one, so TLS 1.2 is the minimum. An
+  `ironsql-async` `TlsConnector` of the caller, or whatever runs TLS under `transport_is_tls`, has to keep to one record
+  per write itself: the client cannot tell.
+
+`ironsql-server` checks each record it receives (`check_record`), so tests that break the rule fail as they would against
+SQL Server.
+
+[dotnet/runtime#95295]: https://github.com/dotnet/runtime/issues/95295
+[packet size]: https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-network-packet-size-server-configuration-option
+
 ## ironsql-tokio
 
-- `PacketIo` frames messages. Each TDS packet is written separately: SQL Server decrypts TLS records packet by
-  packet, so a TLS record must never span two packets. Packet reads are resumable, which makes token reads
+- `PacketIo` frames messages. Each TDS packet is written separately, as one TLS record (see
+  [TDS packets and TLS records](#tds-packets-and-tls-records)). Packet reads are resumable, which makes token reads
   cancel safe (needed for command timeouts).
 - `Client` reads responses incrementally: tokens are decoded from a buffer that grows packet by packet (at
   least doubling before a retry), so large rows and result sets stream without quadratic re-decoding.
@@ -168,7 +202,8 @@ parameters carry no key in their crypto metadata, and `decrypt_return_value` tak
   login-only); at the login decision the proxy asks its `Authenticator`, logs in upstream with a `RawConnection`
   (the configured credentials, with the client's database, language, application name and packet size), gives the
   client that session's database and collation, then relays messages: requests through the filter, responses
-  packet by packet (or buffered for the filter).
+  packet by packet (or buffered for the filter). Each side has its own packet size, as its own encryption allows: the
+  client's request is passed upstream, and messages are split again on the way.
   The upstream login asks for the features the client asked for, and the client gets the server's acknowledgements.
 - A session reset (`RESETCONNECTION`) on a request the filter withholds goes with the next one sent (`PendingReset`).
 

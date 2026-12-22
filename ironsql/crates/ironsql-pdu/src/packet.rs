@@ -9,6 +9,14 @@ pub const HEADER_SIZE: usize = 8;
 pub const MIN_PACKET_SIZE: usize = 512;
 /// Largest negotiable packet size.
 pub const MAX_PACKET_SIZE: usize = 32_767;
+/// Largest packet size on an encrypted connection, as [SQL Server documents it]: SQL Server reads one TDS packet per
+/// TLS record, which holds 16,384 bytes of plaintext at most.
+///
+/// [SQL Server documents it]: https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-network-packet-size-server-configuration-option
+pub const MAX_ENCRYPTED_PACKET_SIZE: usize = 16_383;
+/// Largest packet size on an encrypted connection with MARS, from the same page: the 16-byte SMP header shares the
+/// TLS record.
+pub const MAX_ENCRYPTED_MARS_PACKET_SIZE: usize = 16_368;
 /// Packet size used until the server acknowledges a different one.
 pub const DEFAULT_PACKET_SIZE: usize = 4_096;
 
@@ -17,6 +25,16 @@ pub fn valid_packet_size(size: u32) -> Option<usize> {
     usize::try_from(size)
         .ok()
         .filter(|size| (MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(size))
+}
+
+/// The largest packet size to use on a connection: what fits in a TLS record when its session is `encrypted` (not
+/// just its LOGIN7), less with `mars`, and [`MAX_PACKET_SIZE`] otherwise.
+pub const fn max_packet_size(encrypted: bool, mars: bool) -> usize {
+    match (encrypted, mars) {
+        (false, _) => MAX_PACKET_SIZE,
+        (true, false) => MAX_ENCRYPTED_PACKET_SIZE,
+        (true, true) => MAX_ENCRYPTED_MARS_PACKET_SIZE,
+    }
 }
 
 /// Packet header `Type` field ([MS-TDS] 2.2.3.1.1).
@@ -210,6 +228,15 @@ mod tests {
         assert_eq!(h2.packet_id, 2);
         assert_eq!(h2.payload_len(), 496);
         assert_eq!(id, 3);
+    }
+
+    /// A packet, with its SMP header under MARS, fits in a TLS record (16,384 bytes).
+    #[test]
+    fn encrypted_packets_fit_in_a_tls_record() {
+        assert_eq!(max_packet_size(false, false), 32_767);
+        assert_eq!(max_packet_size(false, true), 32_767);
+        assert_eq!(max_packet_size(true, false), 16_383);
+        assert_eq!(max_packet_size(true, true) + crate::smp::HEADER_SIZE, 16_384);
     }
 
     #[test]

@@ -96,9 +96,7 @@ impl PacketWriter {
             PacketStatus::empty(),
             &mut self.packet_id,
         );
-        writer.write_all(buf.as_slice()).await?;
-        writer.flush().await?;
-        Ok(())
+        write_packets(writer, buf.as_slice()).await
     }
 
     /// Sends packets of a message that goes on. All but the last of `payload` are full packets.
@@ -119,10 +117,20 @@ impl PacketWriter {
             buf.write_slice(chunk);
             self.packet_id = self.packet_id.wrapping_add(1);
         }
-        writer.write_all(buf.as_slice()).await?;
-        writer.flush().await?;
-        Ok(())
+        write_packets(writer, buf.as_slice()).await
     }
+}
+
+/// Writes framed packets one at a time, each flushed before the next: one packet per TLS record, as the clients do.
+async fn write_packets<W: AsyncWrite + Unpin>(writer: &mut W, mut packets: &[u8]) -> Result<()> {
+    while packets.len() >= HEADER_SIZE {
+        let len = usize::from(u16::from_be_bytes([packets[2], packets[3]])).clamp(HEADER_SIZE, packets.len());
+        let (packet, rest) = packets.split_at(len);
+        writer.write_all(packet).await?;
+        writer.flush().await?;
+        packets = rest;
+    }
+    Ok(())
 }
 
 /// The connection's byte stream.

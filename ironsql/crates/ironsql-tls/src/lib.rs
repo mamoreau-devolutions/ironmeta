@@ -129,6 +129,8 @@ mod backend {
         if options.alpn_tds8 {
             config.alpn_protocols = vec![TDS8_ALPN.to_vec()];
         }
+        // A smaller size would split TDS packets, and SQL Server reads one packet per TLS record.
+        config.max_fragment_size = None;
         // SQL Server does not support session resumption across connections in a useful way.
         config.resumption = rustls::client::Resumption::disabled();
         Ok(config)
@@ -186,8 +188,10 @@ mod backend {
     }
 }
 
-#[cfg(all(feature = "native-tls", not(feature = "rustls")))]
-mod backend {
+// The rustls build only compiles it for the tests, which check both.
+#[cfg(all(feature = "native-tls", any(test, not(feature = "rustls"))))]
+#[cfg_attr(feature = "rustls", expect(unreachable_pub, reason = "only exported without rustls"))]
+mod native_backend {
     use std::io;
 
     use tokio::io::{AsyncRead, AsyncWrite};
@@ -202,6 +206,9 @@ mod backend {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut builder = native_tls::TlsConnector::builder();
+        // The default since native-tls 0.2.18, and a requirement here: with TLS 1.0 and a CBC cipher, OpenSSL sends an
+        // empty record before each one, and SQL Server reads one TDS packet per record.
+        builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
         if framed.is_wrapping() {
             // TLS 1.3 is only used with TDS 8.0 (see the rustls backend).
             builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
@@ -261,9 +268,15 @@ mod backend {
     }
 }
 
+#[cfg(all(feature = "native-tls", not(feature = "rustls")))]
+use native_backend as backend;
+
 pub use backend::TlsStream;
 
 /// Runs the TLS handshake over `stream`.
+///
+/// A write of up to 16,384 bytes on the returned stream, flushed before the next, is one TLS record with either
+/// backend: SQL Server reads one TDS packet per record.
 ///
 /// With `prelogin_wrapped` (TDS 7.x), the handshake is carried in PRELOGIN packets; afterwards TLS records flow
 /// directly on the transport. Without it (TDS 8.0 strict), TLS starts on the raw transport.
@@ -330,6 +343,60 @@ mod tests {
     use picky::x509::name::DirectoryName;
 
     use super::*;
+
+    /// Each write is one TLS record up to 16,384 bytes, with both backends and TLS versions, while the peer reads
+    /// slowly: `$backend` writes packets of every size around the limits.
+    #[cfg(feature = "server")]
+    macro_rules! one_record_per_write {
+        ($backend:ident, $name:ident) => {
+            #[tokio::test]
+            async fn $name() {
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+                let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+                let der = certificate(&key, SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256));
+                let config = server::ServerTlsConfig::new(vec![der], key.to_pkcs8().unwrap()).unwrap();
+                let options = TlsOptions {
+                    server_name: String::from("localhost"),
+                    trust_server_certificate: true,
+                    ..TlsOptions::default()
+                };
+                let sizes = [8, 2047, 2048, 2049, 4096, 16_192, 16_368, 16_383, 16_384];
+                for prelogin_wrapped in [true, false] {
+                    // Smaller than a record: every write waits for the reader.
+                    let (client, server) = tokio::io::duplex(1000);
+                    let write = async {
+                        let framed = PreloginFramed::new(client, prelogin_wrapped);
+                        let mut tls = $backend::connect(framed, &options).await.unwrap();
+                        $backend::framed_mut(&mut tls).stop_wrapping();
+                        for size in sizes {
+                            tls.write_all(&vec![0x5A; size]).await.unwrap();
+                            tls.flush().await.unwrap();
+                        }
+                        // One byte more does not fit.
+                        tls.write_all(&[0x5A; 16_385]).await.unwrap();
+                        tls.flush().await.unwrap();
+                        tls
+                    };
+                    let read = async {
+                        let mut tls = server::accept(server, &config, prelogin_wrapped).await.unwrap();
+                        for size in sizes.into_iter().chain([16_384, 1]) {
+                            // rustls gives one record at a time.
+                            let record = tls.fill_buf().await.unwrap().len();
+                            assert_eq!(record, size, "prelogin_wrapped={prelogin_wrapped}");
+                            tls.consume(record);
+                        }
+                        tls
+                    };
+                    tokio::join!(write, read);
+                }
+            }
+        };
+    }
+    #[cfg(feature = "server")]
+    one_record_per_write!(backend, rustls_writes_one_record_at_a_time);
+    #[cfg(all(feature = "server", feature = "native-tls"))]
+    one_record_per_write!(native_backend, native_tls_writes_one_record_at_a_time);
 
     /// Post-quantum key exchange comes first (rustls 0.23.48+ with aws-lc-rs), in both TDS 7.x and 8.0 handshakes.
     #[cfg(feature = "rustls")]

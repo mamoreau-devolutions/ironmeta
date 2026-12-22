@@ -102,7 +102,7 @@ impl RawConnection {
         &self.info
     }
 
-    /// The packet size messages are split into.
+    /// The packet size messages are split into, which fits in a TLS record on an encrypted connection.
     pub fn packet_size(&self) -> usize {
         self.io.packet_size
     }

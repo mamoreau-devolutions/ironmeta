@@ -605,3 +605,65 @@ async fn extended_protection_required() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// `Packet Size=32767` with every encryption, with and without MARS: a batch and a procedure call of over 32 KB, so
+/// several packets, go through. SQL Server 2022 grants 16,384 bytes to an encrypted connection that asks for more,
+/// and resets a MARS connection that uses them (16,400 bytes with the SMP header): the client must ask for less. It
+/// rounds what it grants down (16,192 for 16,383). Over TDS 8.0 only the batch runs: SQL Server 2022 RTM refuses
+/// every procedure call there.
+#[tokio::test]
+async fn large_packet_size() {
+    use ironsql_tokio::{EncryptionMode, NegotiatedEncryption};
+
+    let Some(lab) = Lab::get("large_packet_size") else {
+        return;
+    };
+    // Two bytes a character: 40,000 bytes.
+    let text = "x".repeat(20_000);
+    let mut failures = Vec::new();
+    for (encryption, mars) in [
+        (EncryptionMode::Off, false),
+        (EncryptionMode::Off, true),
+        (EncryptionMode::On, false),
+        (EncryptionMode::On, true),
+        (EncryptionMode::Strict, false),
+        (EncryptionMode::Strict, true),
+    ] {
+        let mut config = lab.config(lab.sspi(SspiPackage::Ntlm));
+        config.encryption = encryption;
+        config.mars = mars;
+        config.packet_size = 32_767;
+        let mut client = Client::connect(config).await.unwrap();
+        let info = client.connection_info();
+        let (size, negotiated) = (info.packet_size, info.encryption);
+        // Login-only encryption becomes full on a server that forces encryption.
+        let expected = match negotiated {
+            NegotiatedEncryption::Full | NegotiatedEncryption::Strict if mars => size <= 16_368,
+            NegotiatedEncryption::Full | NegotiatedEncryption::Strict => size <= 16_383,
+            _ => size > 16_383,
+        };
+        let batch = format!("SELECT CAST(DATALENGTH(N'{text}') AS int)");
+        let batch = async { first_i32(client.simple_query(&batch).await?).await }.await;
+        let mut passed = expected && matches!(batch, Ok(40_000));
+        let mut line = format!("{encryption:?} mars={mars}: {negotiated:?}, packet size {size}, batch: {batch:?}");
+        if encryption != EncryptionMode::Strict {
+            let call = async {
+                let sql = "SELECT CAST(DATALENGTH(@P1) AS int)";
+                first_i32(client.query(sql, &[&text]).await?).await
+            }
+            .await;
+            passed &= matches!(call, Ok(40_000));
+            line.push_str(&format!(", call: {call:?}"));
+        }
+        eprintln!("{line}");
+        if !passed {
+            failures.push(line);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+async fn first_i32(stream: ironsql_tokio::QueryStream<'_>) -> ironsql_tokio::Result<i32> {
+    let row = stream.into_row().await?.ok_or(ironsql_tokio::Error::Closed)?;
+    Ok(row.get(0)?)
+}

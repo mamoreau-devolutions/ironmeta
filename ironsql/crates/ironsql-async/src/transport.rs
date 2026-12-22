@@ -176,7 +176,9 @@ impl PacketIo {
     /// SQL Server reads one TDS packet per TLS record: a record that holds part of a packet, or two packets, ends
     /// the session (error 4014, input error 50). TLS cuts a record per write, but under backpressure it may take
     /// only part of a write, and the rest of the packet would go in the next record. Flushing after each packet
-    /// empties its buffer, so that the next packet (at most 16 KiB under TLS) is taken whole.
+    /// empties its buffer, so that the next packet is taken whole. It fits in a record because the packet size of an
+    /// encrypted connection is limited to that (`ironsql_pdu::packet::max_packet_size`), and is 4,096 bytes until the
+    /// login completes.
     async fn write_packets(&mut self, packets: &[u8]) -> Result<()> {
         self.writing = true;
         let written = self.write_each(packets).await;
