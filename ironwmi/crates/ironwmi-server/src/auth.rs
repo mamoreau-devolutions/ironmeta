@@ -347,9 +347,9 @@ pub(crate) fn server_config(service: &KerberosService, computer_name: &str) -> s
 /// Authorizes the Kerberos client `components@realm`: one of `users`, named `user`, `user@DOMAIN` or `DOMAIN\user`.
 /// Returns its name (the components joined by `/`).
 ///
-/// The domain of an account is the client's realm. For the clients of `service_realm`, it may also be left out, be
-/// `domain`, or be the first label of the realm. Those are not enough for a client of another realm, which a trust
-/// lets have a ticket: the user of the same name there is someone else.
+/// The domain of an account is the client's realm. For the clients of `service_realm`, it may also be left out, or be
+/// `domain`. Those are not enough for a client of another realm, which a trust lets have a ticket: the user of the
+/// same name there is someone else. The first label of a realm is not taken for its NetBIOS name, which can differ.
 pub(crate) fn authorize_principal(
     users: &[User],
     domain: &str,
@@ -358,7 +358,6 @@ pub(crate) fn authorize_principal(
     realm: &str,
 ) -> sspi::Result<String> {
     let name = components.join("/");
-    let label = realm.split('.').next().unwrap_or(realm);
     let is_own_realm = !realm.is_empty() && service_realm.is_some_and(|own| own.eq_ignore_ascii_case(realm));
     let known = !name.is_empty()
         && users.iter().any(|account| {
@@ -376,8 +375,7 @@ pub(crate) fn authorize_principal(
                     Some("") => false,
                     Some(given) => {
                         (!realm.is_empty() && given.eq_ignore_ascii_case(realm))
-                            || (is_own_realm
-                                && (given.eq_ignore_ascii_case(label) || given.eq_ignore_ascii_case(domain)))
+                            || (is_own_realm && given.eq_ignore_ascii_case(domain))
                     }
                 }
         });
@@ -621,7 +619,6 @@ mod principal_tests {
             "alice",
             "ALICE",
             "alice@example.com",
-            "EXAMPLE\\alice",
             "corp\\alice",
             "example.com\\alice",
         ] {
@@ -630,7 +627,15 @@ mod principal_tests {
                 "{account}"
             );
         }
-        for account in ["bob", "OTHER\\alice", "alice@other.com", "", "@", "\\alice"] {
+        for account in [
+            "bob",
+            "EXAMPLE\\alice",
+            "OTHER\\alice",
+            "alice@other.com",
+            "",
+            "@",
+            "\\alice",
+        ] {
             assert!(
                 !is_accepted(account, Some("EXAMPLE.COM"), &["alice"], "EXAMPLE.COM"),
                 "{account}"

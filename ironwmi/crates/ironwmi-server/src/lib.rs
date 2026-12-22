@@ -153,7 +153,7 @@ pub struct User {
 pub struct ServerConfig {
     /// The NetBIOS name the NTLM challenge carries.
     pub computer_name: String,
-    /// The domain users may give (they may also give none).
+    /// The NetBIOS domain users may give (they may also give none), and the one an account may have for Kerberos.
     pub domain: String,
     pub users: Vec<User>,
     /// Closes a connection that stays idle this long, or takes this long to send a request: by default
