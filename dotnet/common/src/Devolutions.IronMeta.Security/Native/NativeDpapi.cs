@@ -24,13 +24,17 @@ internal static unsafe class NativeDpapi
     {
         byte* output = null;
         uint length = 0;
+        var outputPointer = &output;
+        var lengthPointer = &length;
         s_current = parameters;
         try
         {
             fixed (byte* input = blob)
             {
-                var status = NativeSspi.DpapiUnprotectSecret(
-                    input,
+                // A lambda cannot capture the pointer of a fixed statement, but its address does not change here.
+                var pointer = input;
+                var status = parameters.Run(() => NativeSspi.DpapiUnprotectSecret(
+                    pointer,
                     (uint)blob.Length,
                     parameters.Server.Pointer,
                     parameters.UserName.Pointer,
@@ -39,8 +43,8 @@ internal static unsafe class NativeDpapi
                     parameters.ProxyUrl.Pointer,
                     parameters.HasProxy ? &GetToken : null,
                     parameters.KdcUrl.Pointer,
-                    &output,
-                    &length);
+                    outputPointer,
+                    lengthPointer));
                 return Take(status, output, length, parameters);
             }
         }
@@ -55,14 +59,17 @@ internal static unsafe class NativeDpapi
     {
         byte* output = null;
         uint length = 0;
+        var outputPointer = &output;
+        var lengthPointer = &length;
         using var nativeSid = new NativeString(sid);
         s_current = parameters;
         try
         {
             fixed (byte* input = secret)
             {
-                var status = NativeSspi.DpapiProtectSecret(
-                    input,
+                var pointer = input;
+                var status = parameters.Run(() => NativeSspi.DpapiProtectSecret(
+                    pointer,
                     (uint)secret.Length,
                     nativeSid.Pointer,
                     null,
@@ -73,8 +80,8 @@ internal static unsafe class NativeDpapi
                     parameters.ProxyUrl.Pointer,
                     parameters.HasProxy ? &GetToken : null,
                     parameters.KdcUrl.Pointer,
-                    &output,
-                    &length);
+                    outputPointer,
+                    lengthPointer));
                 return Take(status, output, length, parameters);
             }
         }
@@ -96,11 +103,20 @@ internal static unsafe class NativeDpapi
         throw parameters.TokenFailure is { } failure
             ? new DpapiNgException(
                 DpapiNgError.NoProxyToken, "the application gave no token for the proxy", status, failure)
-            : Failure(status);
+            : Failure(status, parameters.KdcFailure);
     }
 
-    internal static DpapiNgException Failure(uint status)
+    /// <param name="status">The library's status.</param>
+    /// <param name="kdcFailure">Why the KDC proxy could not be reached, when we know better than the library.</param>
+    internal static DpapiNgException Failure(uint status, Exception? kdcFailure = null)
     {
+        // NTLM takes over then, so the domain controller may still have refused the account.
+        if (kdcFailure is not null && status != AccessDenied)
+        {
+            return new DpapiNgException(
+                DpapiNgError.NoAuthority, $"the KDC proxy could not be reached (0x{status:X8})", status, kdcFailure);
+        }
+
         switch (status)
         {
             case AccessDenied:
@@ -166,6 +182,7 @@ internal static unsafe class NativeDpapi
     {
         private readonly DpapiNgProxy? _proxy;
         private readonly CancellationToken _cancellationToken;
+        private readonly KdcProxyClient? _kdcProxy;
         private Guid _tokenSession;
         private byte[]? _token;
 
@@ -180,6 +197,10 @@ internal static unsafe class NativeDpapi
             KdcUrl = new NativeString(options.KdcUrl?.AbsoluteUri);
             _proxy = options.Proxy;
             _cancellationToken = cancellationToken;
+            if (options is { KdcUrl.Scheme: "https", KdcCertificateAuthorities: { Count: > 0 } authorities })
+            {
+                _kdcProxy = new KdcProxyClient(authorities);
+            }
         }
 
         internal NativeString Server { get; }
@@ -195,6 +216,12 @@ internal static unsafe class NativeDpapi
         internal NativeString KdcUrl { get; }
 
         internal bool HasProxy => _proxy is not null;
+
+        /// <summary>Why the KDC proxy could not be reached, when it has authorities of its own.</summary>
+        internal Exception? KdcFailure => _kdcProxy?.Failure;
+
+        /// <summary>Makes the call, on this thread, with those authorities for the KDC proxy.</summary>
+        internal uint Run(Func<uint> call) => _kdcProxy is null ? call() : _kdcProxy.Run(call);
 
         /// <summary>What the application's callback threw.</summary>
         internal Exception? TokenFailure { get; set; }
@@ -226,6 +253,7 @@ internal static unsafe class NativeDpapi
         public void Dispose()
         {
             ForgetToken();
+            _kdcProxy?.Dispose();
             Server.Dispose();
             UserName.Dispose();
             Password.Dispose();

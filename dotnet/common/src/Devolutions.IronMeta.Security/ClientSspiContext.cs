@@ -47,6 +47,11 @@ internal sealed class ClientSspiContext : SspiContext
             SecurityPackage.Negotiate => Acquire(NegotiatePackage, "kerberos,ntlm", options.KdcUrl),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
+        if (options.Workstation is not null && options.Package != SecurityPackage.Kerberos)
+        {
+            SspiCalls.SetNtlmNames(_credentials, new NtlmNames(options.Workstation, null, null, null, null));
+        }
+
         if (options is { KdcUrl.Scheme: "https", KdcCertificateAuthorities: { Count: > 0 } authorities }
             && options.Package != SecurityPackage.Ntlm)
         {

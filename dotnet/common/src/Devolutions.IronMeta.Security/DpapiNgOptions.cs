@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Devolutions.IronMeta.Security;
 
@@ -16,10 +17,15 @@ public sealed class DpapiNgOptions
     public required NetworkCredential Credential { get; init; }
 
     /// <summary>
-    /// The KDC (<c>tcp://</c>), or the URL of a KDC proxy (MS-KKDCP), whose certificate the system must trust. Null to find
-    /// the KDC through DNS.
+    /// The KDC (<c>tcp://</c>), or the URL of a KDC proxy (MS-KKDCP). Null to find the KDC through DNS.
     /// </summary>
     public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// Authorities that may also have issued the certificate of the KDC proxy (<c>https://</c>), besides those the system
+    /// trusts. When the proxy cannot be used, the library tries NTLM. Null for the system's only. The caller keeps them, also while a cancelled call ends.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
     /// <summary>The name this machine gives for itself; null for its own.</summary>
     public string? ComputerName { get; init; }

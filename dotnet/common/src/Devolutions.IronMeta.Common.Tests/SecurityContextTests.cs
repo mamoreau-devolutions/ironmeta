@@ -326,6 +326,44 @@ public sealed class SecurityContextTests
         Assert.True(server.IsComplete);
     }
 
+    /// <summary>The names of the options are in the messages, in place of the library's own.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task NtlmMessagesHaveTheNamesOfTheOptions(SecurityPackage package)
+    {
+        using var client = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
+            TargetName = "host/192.0.2.1",
+            Workstation = "WORKPLACE",
+        });
+        using var server = SecurityContext.CreateServer(new ServerSecurityOptions
+        {
+            Package = package,
+            Accounts = [new NetworkCredential("alice", Password, "EXAMPLE")],
+            NetBiosDomainName = "SHORT",
+            NetBiosComputerName = "BOX",
+            DnsDomainName = "long.example.com",
+            DnsComputerName = "box.long.example.com",
+        });
+        var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+        foreach (var (id, name) in new (byte, string)[]
+        {
+            (1, "BOX"), (2, "SHORT"), (3, "box.long.example.com"), (4, "long.example.com"),
+        })
+        {
+            byte[] pair = [id, 0, (byte)(2 * name.Length), 0, .. Encoding.Unicode.GetBytes(name)];
+            Assert.True(challenge.Token.Span.IndexOf(pair) >= 0, name);
+        }
+
+        var answer = await client.StepAsync(challenge.Token);
+        Assert.True(answer.Token.Span.IndexOf(Encoding.Unicode.GetBytes("WORKPLACE")) >= 0);
+        _ = await server.StepAsync(answer.Token);
+        Assert.True(server.IsComplete);
+    }
+
     [Fact]
     public async Task ReportsMisuse()
     {
@@ -342,7 +380,6 @@ public sealed class SecurityContextTests
             TargetName = "host/server.example.com",
             KdcUrl = new Uri("udp://kdc.example.com:88"),
         }));
-        Assert.Throws<NotSupportedException>(() => Server(SecurityPackage.Kerberos));
 
         client.Dispose();
         client.Dispose();

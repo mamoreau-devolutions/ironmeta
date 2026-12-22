@@ -3,8 +3,11 @@ using Devolutions.IronMeta.Security.Native;
 
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>The server side: NTLM, alone or chosen by SPNEGO.</summary>
+/// <summary>The server side: NTLM or Kerberos, alone or chosen by SPNEGO.</summary>
 /// <remarks>
+/// <para>
+/// With the keys of its service, the native library is a Kerberos server of its own, SPNEGO included. The rest is about NTLM.
+/// </para>
 /// <para>
 /// <c>AcceptSecurityContext</c> takes one account, and only its password matters: the names of the client's message replace
 /// its own. So this class reads those names first, finds the account they mean, and hands over that one.
@@ -26,18 +29,23 @@ internal sealed class ServerSspiContext : SspiContext
     private readonly IReadOnlyList<NetworkCredential> _accounts;
     private readonly byte[]? _channelBindings;
     private readonly bool _requireChannelBinding;
+    private readonly bool _dceStyle;
+    private readonly NtlmNames _names;
+    private readonly KerberosServiceKey? _kerberosKey;
     private readonly uint _requirements;
     private SafeCredentialsHandle _credentials;
     private State _state;
     private NtlmAuthenticateMessage _authenticate;
+    private bool _isKerberos;
+    private KerberosRequest? _request;
+    private string? _principal;
 
     internal ServerSspiContext(ServerSecurityOptions options)
         : base(SspiLibrary.SspiRs)
     {
-        if (options.Package == SecurityPackage.Kerberos)
+        if (options.Package == SecurityPackage.Kerberos && options.KerberosKey is null)
         {
-            throw new NotSupportedException(
-                "the Devolutions.Sspi package cannot accept Kerberos: it has no call to give it the service's key");
+            throw new NotSupportedException("a server without the key of its service cannot accept Kerberos");
         }
 
         if (options.RequireChannelBinding && options.ChannelBinding is null)
@@ -49,9 +57,26 @@ internal sealed class ServerSspiContext : SspiContext
         _accounts = options.Accounts;
         _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
         _requireChannelBinding = options.RequireChannelBinding;
+        _names = new NtlmNames(
+            null,
+            options.NetBiosDomainName,
+            options.NetBiosComputerName,
+            options.DnsDomainName,
+            options.DnsComputerName);
+        _dceStyle = options.DceStyle;
         _requirements = AllocateMemory | (options.DceStyle ? UseDceStyle : 0);
 
-        _credentials = AcquirePlaceholder();
+        if (options.Package != SecurityPackage.Ntlm)
+        {
+            _kerberosKey = options.KerberosKey;
+            if (_kerberosKey is not null)
+            {
+                // Now rather than in the middle of an exchange.
+                _ = KerberosServiceKeys.Of(_kerberosKey);
+            }
+        }
+
+        _credentials = options.Package == SecurityPackage.Kerberos ? AcquireKerberos() : AcquirePlaceholder();
     }
 
     private enum State
@@ -62,33 +87,136 @@ internal sealed class ServerSspiContext : SspiContext
         /// <summary>Waiting for the client's AUTHENTICATE message, or in SPNEGO for its NEGOTIATE.</summary>
         Authenticate,
 
+        /// <summary>Waiting for the next token of a client that uses Kerberos.</summary>
+        Kerberos,
+
         /// <summary>The client is authenticated, but its <c>mechListMIC</c> is still to come.</summary>
         MechListMic,
     }
 
-    protected override string? AuthenticatedClient => new AccountName(_authenticate.User, _authenticate.Domain).ToString();
+    protected override string? AuthenticatedClient =>
+        _isKerberos ? _principal : new AccountName(_authenticate.User, _authenticate.Domain).ToString();
 
-    protected override bool? ChannelBound =>
-        !_authenticate.HasChannelBinding ? false : _channelBindings is null ? null : true;
+    protected override bool? ChannelBound => !HasChannelBinding ? false : _channelBindings is null ? null : true;
 
-    protected override bool? SigningRequested => _authenticate.CanSign;
+    protected override bool? SigningRequested => _isKerberos ? _request?.Integrity : _authenticate.CanSign;
 
-    protected override bool? EncryptionRequested => _authenticate.CanSeal;
+    protected override bool? EncryptionRequested => _isKerberos ? _request?.Confidentiality : _authenticate.CanSeal;
 
-    protected override bool IsConfidential => _authenticate.CanSeal;
+    protected override bool IsConfidential => EncryptionRequested == true;
+
+    protected override bool IsServer => true;
+
+    private bool HasChannelBinding =>
+        _isKerberos ? _request is { HasChannelBinding: true } : _authenticate.HasChannelBinding;
 
     protected override bool MayBlock => false;
 
     protected override SecurityStep Step(ReadOnlyMemory<byte> token) => _state switch
     {
+        State.Initial when ChoosesKerberos(token) => StartKerberos(token),
         State.Initial => Start(token),
+        State.Kerberos => ContinueKerberos(token),
         _ when _isNegotiate => Negotiate(NegotiationResponse.Parse(token)),
         _ => Authenticate(token),
     };
 
-    protected override string GetMechanism() => NtlmPackage;
+    protected override string GetMechanism() => _isKerberos ? KerberosPackage : NtlmPackage;
 
     protected override void DisposeCredentials() => _credentials.Dispose();
+
+    /// <summary>Whether Kerberos is the first mechanism of the client's that this server accepts.</summary>
+    private bool ChoosesKerberos(ReadOnlyMemory<byte> token)
+    {
+        if (_kerberosKey is null || !_isNegotiate)
+        {
+            return _kerberosKey is not null;
+        }
+
+        if (NtlmAuthenticateMessage.TypeOf(token.Span) == 1)
+        {
+            return false;
+        }
+
+        var chosen = NegotiationToken.ParseInit(token).Mechanisms.Find(
+            static mechanism => mechanism == NegotiationToken.NtlmOid || KerberosToken.IsMechanism(mechanism));
+        return KerberosToken.IsMechanism(chosen);
+    }
+
+    private SecurityStep StartKerberos(ReadOnlyMemory<byte> token)
+    {
+        _isKerberos = true;
+        _state = State.Kerberos;
+        if (!_isNegotiate)
+        {
+            KerberosToken.CheckRequest(token, _dceStyle);
+            return AcceptKerberos(token.Span);
+        }
+
+        var placeholder = _credentials;
+        _credentials = AcquireKerberos();
+        placeholder.Dispose();
+
+        // The library uses the token of the first mechanism only, and drops that of another one.
+        var (mechanisms, mechToken) = NegotiationToken.ParseInit(token);
+        if (mechToken is not null && KerberosToken.IsMechanism(mechanisms[0]))
+        {
+            KerberosToken.CheckRequest(mechToken, _dceStyle);
+        }
+
+        return AcceptKerberos(NegotiationToken.ReencodeInit(token));
+    }
+
+    private SecurityStep ContinueKerberos(ReadOnlyMemory<byte> token)
+    {
+        if (!_isNegotiate)
+        {
+            KerberosToken.CheckReply(token);
+            return AcceptKerberos(token.Span);
+        }
+
+        var response = NegotiationResponse.Parse(token);
+        if (response.ResponseToken is { Length: > 0 } inner)
+        {
+            // Either the second try of a client whose first choice was another mechanism, or the end of three legs.
+            if (_dceStyle && KerberosToken.IsReply(inner))
+            {
+                KerberosToken.CheckReply(inner);
+            }
+            else
+            {
+                KerberosToken.CheckRequest(inner, _dceStyle);
+            }
+        }
+
+        return AcceptKerberos(response.Encode());
+    }
+
+    private SecurityStep AcceptKerberos(ReadOnlySpan<byte> token)
+    {
+        var status = SspiCalls.Accept(_credentials, Context, _requirements, token, _channelBindings, out var output);
+        if (status == SspiStatus.ContinueNeeded)
+        {
+            return new SecurityStep(output, false);
+        }
+
+        if (status != SspiStatus.Ok)
+        {
+            throw SspiStatus.StepFailed(status);
+        }
+
+        _principal = SspiCalls.QueryClientPrincipal(Context);
+        _request = SspiCalls.QueryKerberosRequest(Context);
+        if (_requireChannelBinding && !HasChannelBinding)
+        {
+            throw NoChannelBinding();
+        }
+
+        return new SecurityStep(output, true);
+    }
+
+    private static SecurityContextException NoChannelBinding() =>
+        new(SecurityError.BadChannelBinding, "the client did not bind its authentication to the channel");
 
     private SecurityStep Start(ReadOnlyMemory<byte> token)
     {
@@ -170,8 +298,7 @@ internal sealed class ServerSspiContext : SspiContext
         _authenticate = NtlmAuthenticateMessage.Parse(token);
         if (_requireChannelBinding && !_authenticate.HasChannelBinding)
         {
-            throw new SecurityContextException(
-                SecurityError.BadChannelBinding, "the client did not bind its authentication to the channel");
+            throw NoChannelBinding();
         }
 
         var client = new AccountName(_authenticate.User, _authenticate.Domain);
@@ -193,14 +320,49 @@ internal sealed class ServerSspiContext : SspiContext
     /// <summary>The first steps take credentials, but do not use them: the client has not named its account yet.</summary>
     private SafeCredentialsHandle AcquirePlaceholder() => Acquire("none", string.Empty, string.Empty);
 
-    private SafeCredentialsHandle Acquire(string user, string domain, string password) =>
-        SspiCalls.AcquireCredentials(
+    private SafeCredentialsHandle Acquire(string user, string domain, string password)
+    {
+        var credentials = SspiCalls.AcquireCredentials(
             _isNegotiate ? NegotiatePackage : NtlmPackage,
             user,
             domain,
             password,
             _isNegotiate ? "ntlm" : null,
             null);
+        return Configure(credentials, () => SspiCalls.SetNtlmNames(credentials, _names));
+    }
+
+    private SafeCredentialsHandle AcquireKerberos()
+    {
+        var service = _kerberosKey!;
+        var keys = KerberosServiceKeys.Of(service);
+        var credentials = SspiCalls.AcquireCredentials(
+            _isNegotiate ? NegotiatePackage : KerberosPackage,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            _isNegotiate ? "kerberos" : null,
+            null);
+        return Configure(credentials, () =>
+        {
+            SspiCalls.AddKerberosServiceKey(credentials, service.ServicePrincipalName, keys.Aes256);
+            SspiCalls.AddKerberosServiceKey(credentials, service.ServicePrincipalName, keys.Aes128);
+        });
+    }
+
+    private static SafeCredentialsHandle Configure(SafeCredentialsHandle credentials, Action configure)
+    {
+        try
+        {
+            configure();
+            return credentials;
+        }
+        catch
+        {
+            credentials.Dispose();
+            throw;
+        }
+    }
 
     private byte[] Accept(ReadOnlySpan<byte> token, uint expected)
     {

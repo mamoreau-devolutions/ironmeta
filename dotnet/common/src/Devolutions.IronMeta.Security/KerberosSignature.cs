@@ -24,31 +24,55 @@ internal static class KerberosSignature
     private const int AcceptorSignUsage = 23;
     private const int InitiatorSignUsage = 25;
 
-    /// <summary>The token of the client, whose contexts always end with a subkey of the acceptor.</summary>
-    internal static byte[] Sign(ReadOnlySpan<byte> sessionKey, ulong sequenceNumber, ReadOnlySpan<byte> data)
+    /// <summary>
+    /// The token of one side. The key is the acceptor's subkey (<paramref name="hasAcceptorSubkey"/>), unless the client did not
+    /// ask for mutual authentication.
+    /// </summary>
+    internal static byte[] Sign(
+        ReadOnlySpan<byte> sessionKey,
+        ulong sequenceNumber,
+        ReadOnlySpan<byte> data,
+        bool isServer = false,
+        bool hasAcceptorSubkey = true)
     {
         var token = new byte[TokenLength];
-        ReadOnlySpan<byte> start = [4, 4, AcceptorSubkey, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        var flags = (byte)((isServer ? SentByAcceptor : 0) | (hasAcceptorSubkey ? AcceptorSubkey : 0));
+        ReadOnlySpan<byte> start = [4, 4, flags, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
         start.CopyTo(token);
         BinaryPrimitives.WriteUInt64BigEndian(token.AsSpan(8), sequenceNumber);
-        ComputeChecksum(sessionKey, InitiatorSignUsage, data, token.AsSpan(0, HeaderLength), token.AsSpan(HeaderLength));
+        ComputeChecksum(
+            sessionKey,
+            isServer ? AcceptorSignUsage : InitiatorSignUsage,
+            data,
+            token.AsSpan(0, HeaderLength),
+            token.AsSpan(HeaderLength));
         return token;
     }
 
-    /// <summary>Whether a token of the server's is right for the data. Its sequence number is for the caller to check.</summary>
-    internal static bool Verify(ReadOnlySpan<byte> sessionKey, ReadOnlySpan<byte> data, ReadOnlySpan<byte> token)
+    /// <summary>
+    /// Whether a token of the peer's, the server unless <paramref name="isServer"/>, is right for the data. Its sequence number
+    /// is for the caller to check. Our clients always ask for mutual authentication, so their server's key is its subkey. Other
+    /// clients may not: both flags are right for a server, which has only one key anyway.
+    /// </summary>
+    internal static bool Verify(
+        ReadOnlySpan<byte> sessionKey,
+        ReadOnlySpan<byte> data,
+        ReadOnlySpan<byte> token,
+        bool isServer = false)
     {
         if (token.Length != TokenLength
             || token[0] != 4
             || token[1] != 4
-            || (token[2] & (SentByAcceptor | Sealed | AcceptorSubkey)) != (SentByAcceptor | AcceptorSubkey)
+            || (token[2] & (SentByAcceptor | Sealed)) != (isServer ? 0 : SentByAcceptor)
+            || (!isServer && (token[2] & AcceptorSubkey) == 0)
             || token[3..8].ContainsAnyExcept((byte)0xFF))
         {
             return false;
         }
 
         Span<byte> expected = stackalloc byte[ChecksumLength];
-        ComputeChecksum(sessionKey, AcceptorSignUsage, data, token[..HeaderLength], expected);
+        ComputeChecksum(
+            sessionKey, isServer ? InitiatorSignUsage : AcceptorSignUsage, data, token[..HeaderLength], expected);
         return CryptographicOperations.FixedTimeEquals(expected, token[HeaderLength..]);
     }
 

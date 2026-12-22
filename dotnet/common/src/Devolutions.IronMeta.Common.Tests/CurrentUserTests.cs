@@ -262,6 +262,22 @@ public sealed class CurrentUserTests
         Assert.Equal(SecurityError.MessageAltered, error.Error);
     }
 
+    /// <summary>Windows' own Kerberos client against our server: see <see cref="LiveServer.GetService"/>.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task AuthenticatesToOurKerberosServer(SecurityPackage package, bool dceStyle)
+    {
+        var live = LiveServer.Get();
+        var service = LiveServer.GetService();
+        using var client = CreateAs(
+            Account(live),
+            Options(package, service.ServicePrincipalName, KerberosServerTests.s_binding, dceStyle: dceStyle));
+        await KerberosServerTests.AuthenticatesAsync(client, service, package, dceStyle, live.Credential.UserName);
+    }
+
     private static ClientSecurityOptions Options(
         SecurityPackage package,
         string target = "host/server.example.com",

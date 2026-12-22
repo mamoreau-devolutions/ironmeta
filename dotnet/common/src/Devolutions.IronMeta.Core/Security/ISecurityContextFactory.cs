@@ -12,7 +12,9 @@ public interface ISecurityContextFactory
     /// <exception cref="NotSupportedException">The implementation cannot do what the options ask for.</exception>
     ISecurityContext CreateClient(ClientSecurityOptions options);
 
-    /// <summary>Creates the server side of an exchange.</summary>
-    /// <exception cref="NotSupportedException">The implementation cannot do what the options ask for.</exception>
+    /// <summary>Creates the server side of an exchange. <see cref="ServerSecurityOptions"/> has an example.</summary>
+    /// <exception cref="NotSupportedException">
+    /// The implementation cannot do what the options ask for, such as Kerberos without a key.
+    /// </exception>
     ISecurityContext CreateServer(ServerSecurityOptions options);
 }

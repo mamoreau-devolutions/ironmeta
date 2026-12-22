@@ -34,9 +34,11 @@ public static class SecurityContext
     }
 
     /// <summary>
-    /// Creates the server side of an exchange: NTLM, or SPNEGO that chooses NTLM. Throws
-    /// <see cref="NotSupportedException"/> for Kerberos.
+    /// Creates the server side of an exchange. Kerberos, alone or chosen by SPNEGO, takes a
+    /// <see cref="ServerSecurityOptions.KerberosKey"/>: <see cref="ServerSecurityOptions"/> has an example.
     /// </summary>
+    /// <exception cref="NotSupportedException">The package is Kerberos, without a key.</exception>
+    /// <exception cref="ArgumentException">A key or a name cannot be used, or a required channel binding is missing.</exception>
     public static ISecurityContext CreateServer(ServerSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

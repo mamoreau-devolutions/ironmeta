@@ -19,6 +19,22 @@ internal sealed record LiveServer(string Host, NetworkCredential Credential)
 {
     internal Uri KdcUrl => new($"tcp://{Host}:88");
 
+    /// <summary>
+    /// The service of our own servers: <c>IRONMETA_TEST_SERVICE</c> is its principal name, and
+    /// <c>IRONMETA_TEST_SERVICE_USER</c> (<c>user@realm</c>, as in the directory) and <c>IRONMETA_TEST_SERVICE_PASSWORD</c>
+    /// its account, which must allow AES.
+    /// </summary>
+    internal static KerberosServiceKey GetService()
+    {
+        var user = Variable("IRONMETA_TEST_SERVICE_USER").Split('@');
+        return new KerberosServiceKey
+        {
+            ServicePrincipalName = Variable("IRONMETA_TEST_SERVICE"),
+            Realm = user[1],
+            Account = new NetworkCredential(user[0], Variable("IRONMETA_TEST_SERVICE_PASSWORD")),
+        };
+    }
+
     /// <summary>Skips the test when there is no server.</summary>
     internal static LiveServer Get()
     {

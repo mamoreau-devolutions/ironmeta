@@ -11,6 +11,19 @@ namespace Devolutions.IronMeta.Security.Native;
 /// <param name="Length">Its length, in the storage where it follows the previous one.</param>
 internal readonly record struct BufferPart(uint Type, int Length);
 
+/// <summary>The names for the NTLM messages, each null to leave it out.</summary>
+/// <param name="Workstation">That of the client. The others are those of the server.</param>
+internal readonly record struct NtlmNames(
+    string? Workstation,
+    string? NetBiosDomainName,
+    string? NetBiosComputerName,
+    string? DnsDomainName,
+    string? DnsComputerName);
+
+/// <summary>What the client of a Kerberos server asked for.</summary>
+/// <param name="HasChannelBinding">Whether it sent a channel binding, checked only if the server gave its own.</param>
+internal readonly record struct KerberosRequest(bool Integrity, bool Confidentiality, bool HasChannelBinding);
+
 /// <summary>The calls of a native library, without a policy of their own.</summary>
 internal static unsafe class SspiCalls
 {
@@ -33,9 +46,13 @@ internal static unsafe class SspiCalls
     private const uint AuthIdentityUnicode = 2;
     private const uint NativeDataRepresentation = 0x10;
     private const uint KdcUrlAttribute = 501;
+    private const uint KerberosServiceKeyAttribute = 502;
+    private const uint NtlmNamesAttribute = 503;
     private const uint SizesAttribute = 0;
     private const uint SessionKeyAttribute = 9;
     private const uint NegotiationInfoAttribute = 12;
+    private const uint ClientPrincipalAttribute = 501;
+    private const uint InitiatorRequestAttribute = 502;
     private const uint NegotiationPackageAttribute = 0x80000081;
     private const uint OutboundCredentials = 2;
 
@@ -97,6 +114,67 @@ internal static unsafe class SspiCalls
         finally
         {
             CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(secret.AsSpan()));
+        }
+    }
+
+    /// <summary>Adds a key of the service to the credentials of a Kerberos server. The library copies it.</summary>
+    internal static void AddKerberosServiceKey(
+        SafeCredentialsHandle credentials, string servicePrincipalName, ReadOnlySpan<byte> key)
+    {
+        using var lease = credentials.Use();
+        fixed (char* name = servicePrincipalName)
+        fixed (byte* keyPointer = key)
+        {
+            var attribute = new ServiceKey { Name = name, Key = keyPointer, KeyLength = (uint)key.Length };
+            Check(
+                "SetCredentialsAttributes",
+                credentials.Library.SetCredentialsAttributes(
+                    lease.Pointer, KerberosServiceKeyAttribute, &attribute, (uint)sizeof(ServiceKey)));
+        }
+    }
+
+    internal static void SetNtlmNames(SafeCredentialsHandle credentials, NtlmNames names)
+    {
+        if (names == default)
+        {
+            return;
+        }
+
+        ReadOnlySpan<string?> all =
+        [
+            names.Workstation,
+            names.NetBiosDomainName,
+            names.NetBiosComputerName,
+            names.DnsDomainName,
+            names.DnsComputerName,
+        ];
+        foreach (var name in all)
+        {
+            if (name is not null && name.Contains('\0', StringComparison.Ordinal))
+            {
+                throw new ArgumentException("a name has a null character", nameof(names));
+            }
+        }
+
+        using var lease = credentials.Use();
+        fixed (char* workstation = names.Workstation,
+            netBiosDomain = names.NetBiosDomainName,
+            netBiosComputer = names.NetBiosComputerName,
+            dnsDomain = names.DnsDomainName,
+            dnsComputer = names.DnsComputerName)
+        {
+            var attribute = new NativeNtlmNames
+            {
+                Workstation = workstation,
+                NetBiosDomainName = netBiosDomain,
+                NetBiosComputerName = netBiosComputer,
+                DnsDomainName = dnsDomain,
+                DnsComputerName = dnsComputer,
+            };
+            Check(
+                "SetCredentialsAttributes",
+                credentials.Library.SetCredentialsAttributes(
+                    lease.Pointer, NtlmNamesAttribute, &attribute, (uint)sizeof(NativeNtlmNames)));
         }
     }
 
@@ -320,6 +398,34 @@ internal static unsafe class SspiCalls
         return copy;
     }
 
+    /// <summary>The client of a Kerberos server, as its ticket names it.</summary>
+    internal static string QueryClientPrincipal(SafeContextHandle context)
+    {
+        using var lease = context.Use();
+        char* name = null;
+        Check(
+            "QueryContextAttributes",
+            context.Library.QueryContextAttributes(lease.Pointer, ClientPrincipalAttribute, &name));
+        var copy = new string(name);
+        _ = context.Library.FreeContextBuffer(name);
+        return copy;
+    }
+
+    /// <summary>What the client of a Kerberos server asked for; null when it did not tell.</summary>
+    internal static KerberosRequest? QueryKerberosRequest(SafeContextHandle context)
+    {
+        using var lease = context.Use();
+        InitiatorRequest request = default;
+        var status = context.Library.QueryContextAttributes(lease.Pointer, InitiatorRequestAttribute, &request);
+        if (status == SspiStatus.UnsupportedFunction)
+        {
+            return null;
+        }
+
+        Check("QueryContextAttributes", status);
+        return new KerberosRequest(request.Integrity != 0, request.Confidentiality != 0, request.ChannelBindings != 0);
+    }
+
     /// <summary>The name of the mechanism that SPNEGO chose.</summary>
     internal static string QueryNegotiatedPackage(SafeContextHandle context)
     {
@@ -469,6 +575,32 @@ internal static unsafe class SspiCalls
         internal uint Flags;
         internal char* PackageList;
         internal uint PackageListLength;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceKey
+    {
+        internal char* Name;
+        internal byte* Key;
+        internal uint KeyLength;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeNtlmNames
+    {
+        internal char* Workstation;
+        internal char* NetBiosDomainName;
+        internal char* NetBiosComputerName;
+        internal char* DnsDomainName;
+        internal char* DnsComputerName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InitiatorRequest
+    {
+        internal uint Integrity;
+        internal uint Confidentiality;
+        internal uint ChannelBindings;
     }
 
     [StructLayout(LayoutKind.Sequential)]

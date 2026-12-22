@@ -71,6 +71,12 @@ public sealed class ClientSecurityOptions
     /// </summary>
     public byte[]? ChannelBinding { get; init; }
 
+    /// <summary>
+    /// The name of this computer that an NTLM server gets (<c>Workstation</c>, which Windows puts in its logs); null to send
+    /// none. Not for <see cref="UseCurrentUser"/>, for which Windows sends its own.
+    /// </summary>
+    public string? Workstation { get; init; }
+
     /// <summary>Asks for signing (integrity).</summary>
     public bool Sign { get; init; } = true;
 
@@ -95,6 +101,7 @@ public sealed class ClientSecurityOptions
         KdcUrl = connection.KdcUrl ?? KdcUrl,
         KdcCertificateAuthorities = KdcCertificateAuthorities,
         ChannelBinding = ChannelBinding,
+        Workstation = Workstation,
         Sign = Sign,
         Encrypt = Encrypt,
         DceStyle = DceStyle,
@@ -102,15 +109,101 @@ public sealed class ClientSecurityOptions
 }
 
 /// <summary>Whom a server accepts. Meant for test servers and for proxies that inject credentials.</summary>
+/// <remarks>
+/// <para>
+/// NTLM takes <see cref="Accounts"/>, and Kerberos takes a <see cref="KerberosKey"/>. With both, and
+/// <see cref="SecurityPackage.Negotiate"/>, the client chooses. Create a context for each connection, from options that
+/// differ only in what belongs to the connection, such as its <see cref="ChannelBinding"/>.
+/// </para>
+/// <para>
+/// A server or a proxy needs no KDC: the ticket has all it takes. The client does, and asks it for the service principal
+/// name of the host that it connects to. So the account of a proxy has the name under which clients reach the proxy, not
+/// that of the target, to which the proxy authenticates on its own, with <see cref="ClientSecurityOptions"/>.
+/// </para>
+/// <para>
+/// Without a key, <see cref="SecurityPackage.Kerberos"/> makes <see cref="ISecurityContextFactory.CreateServer"/> throw
+/// <see cref="NotSupportedException"/>. <see cref="SecurityPackage.Negotiate"/> throws nothing: it accepts NTLM only, and
+/// a client that can use both does so. To accept Kerberos only, leave <see cref="Accounts"/> empty.
+/// </para>
+/// <para>
+/// A key that cannot be used (an empty realm or user name, a service principal name with a realm) is an
+/// <see cref="ArgumentException"/>, also from <see cref="ISecurityContextFactory.CreateServer"/>. One that is only wrong shows
+/// when a client comes, as a <see cref="SecurityContextException"/> from <see cref="ISecurityContext.StepAsync"/>:
+/// <see cref="SecurityError.Other"/> when the ticket cannot be decrypted (the password, the realm or the case of the account's
+/// name), and <see cref="SecurityError.InvalidToken"/> when it is for another service name, expired or not valid yet.
+/// </para>
+/// </remarks>
+/// <example>
+/// A server that accepts both. The names are those of the server's own domain and computer.
+/// <code>
+/// // Once for the server: its keys are derived only once then.
+/// var key = new KerberosServiceKey
+/// {
+///     ServicePrincipalName = "ldap/server.example.com",
+///     Realm = "EXAMPLE.COM",
+///     Account = new NetworkCredential("svc-server", servicePassword),
+/// };
+///
+/// // For each connection.
+/// using var context = factory.CreateServer(new ServerSecurityOptions
+/// {
+///     Accounts = [new NetworkCredential("alice", alicePassword, "EXAMPLE")],
+///     KerberosKey = key,
+///     NetBiosDomainName = "EXAMPLE",
+///     NetBiosComputerName = "SERVER",
+///     DnsDomainName = "example.com",
+///     DnsComputerName = "server.example.com",
+/// });
+/// SecurityStep step;
+/// do
+/// {
+///     step = await context.StepAsync(await ReceiveTokenAsync());
+///     if (!step.Token.IsEmpty)
+///     {
+///         await SendTokenAsync(step.Token);
+///     }
+/// }
+/// while (!step.IsComplete);
+///
+/// // "Kerberos" and "alice@EXAMPLE.COM", or "NTLM" and @"EXAMPLE\alice".
+/// Authorize(context.PackageName, context.ClientName);
+/// </code>
+/// </example>
 public sealed class ServerSecurityOptions
 {
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
     /// <summary>
-    /// The accounts clients may authenticate with, with their passwords. An account without a domain accepts the client's,
+    /// The accounts clients may authenticate with NTLM, with their passwords. An account without a domain accepts the client's,
     /// whatever it is.
     /// </summary>
     public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
+
+    /// <summary>
+    /// The service that Kerberos clients ask for, and its account; null to accept NTLM only. <see cref="SecurityPackage.Ntlm"/>
+    /// does not use it.
+    /// </summary>
+    /// <remarks>
+    /// Any client with a ticket for the service is authenticated, whether or not <see cref="Accounts"/> has it: decide what
+    /// it may do from its <see cref="ISecurityContext.ClientName"/>, a <c>user@REALM</c>.
+    /// </remarks>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>The names of this server that an NTLM client gets, each null to send an empty one.</summary>
+    /// <remarks>
+    /// They are sent before the client has authenticated, to anyone who asks, and Kerberos does not use them. A name with a null
+    /// character is an <see cref="ArgumentException"/>.
+    /// </remarks>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsComputerName { get; init; }
 
     /// <summary>
     /// The application data of this connection's channel bindings, as in <see cref="ClientSecurityOptions.ChannelBinding"/>.
@@ -123,4 +216,36 @@ public sealed class ServerSecurityOptions
 
     /// <summary>Uses the three-leg form of MS-RPC (<c>ASC_REQ_USE_DCE_STYLE</c>).</summary>
     public bool DceStyle { get; init; }
+}
+
+/// <summary>What a server decrypts the tickets of its Kerberos clients with.</summary>
+/// <remarks>
+/// The keys are derived from the password, for AES only: with an account of Active Directory, set its
+/// <c>msDS-SupportedEncryptionTypes</c> to AES, or it may give tickets that are encrypted with RC4. Use the same instance for
+/// all the connections of a server: deriving the keys takes a few milliseconds. There is one name to a key, and one key to a
+/// server.
+/// </remarks>
+public sealed class KerberosServiceKey
+{
+    /// <summary>
+    /// The name clients ask for, without a realm, such as <c>ldap/server.example.com</c>. Its case does not matter. It is
+    /// the <see cref="ClientSecurityOptions.TargetName"/> of the client, whose protocol decides on its first part and on
+    /// whether it has a port.
+    /// </summary>
+    public required string ServicePrincipalName { get; init; }
+
+    /// <summary>The realm of the account: the DNS name of its domain.</summary>
+    public required string Realm { get; init; }
+
+    /// <summary>
+    /// The account that has the service principal name, with its password. Give its name (<c>sAMAccountName</c>) exactly as the
+    /// directory has it, case included, since the keys depend on it.
+    /// </summary>
+    public required NetworkCredential Account { get; init; }
+
+    /// <summary>
+    /// The salt of the keys, for an account that was renamed or a KDC that is not Active Directory; null for that of
+    /// Active Directory.
+    /// </summary>
+    public string? Salt { get; init; }
 }

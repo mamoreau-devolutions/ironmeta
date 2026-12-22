@@ -98,6 +98,9 @@ internal abstract class SspiContext : ISecurityContext
     /// <summary>Whether <see cref="Seal"/> and <see cref="Wrap"/> are allowed, and what the peer's NTLM messages are.</summary>
     protected abstract bool IsConfidential { get; }
 
+    /// <summary>Whether this is the side of the server.</summary>
+    protected virtual bool IsServer => false;
+
     /// <summary>Whether a step may contact a KDC, which the native library does synchronously.</summary>
     protected abstract bool MayBlock { get; }
 
@@ -231,11 +234,11 @@ internal abstract class SspiContext : ISecurityContext
         ThrowIfUnusable();
         if (!IsNtlm)
         {
-            var sequenceNumber = TakeKerberosSequenceNumber();
+            var sequenceNumber = TakeKerberosSequenceNumber(out var hasAcceptorSubkey);
             var key = SspiCalls.QuerySessionKey(Context);
             try
             {
-                return KerberosSignature.Sign(key, sequenceNumber, data);
+                return KerberosSignature.Sign(key, sequenceNumber, data, IsServer, hasAcceptorSubkey);
             }
             finally
             {
@@ -261,7 +264,7 @@ internal abstract class SspiContext : ISecurityContext
             var key = SspiCalls.QuerySessionKey(Context);
             try
             {
-                if (!KerberosSignature.Verify(key, data, token))
+                if (!KerberosSignature.Verify(key, data, token, IsServer))
                 {
                     _failed = true;
                     throw Altered("the peer's message was altered");
@@ -430,12 +433,13 @@ internal abstract class SspiContext : ISecurityContext
 
     /// <summary>
     /// The number of the next message, from the package's own counter, which <see cref="Seal"/> shares. The only way to
-    /// read it is to encrypt something.
+    /// read it is to encrypt something, which also tells whose key it is.
     /// </summary>
-    private ulong TakeKerberosSequenceNumber()
+    private ulong TakeKerberosSequenceNumber(out bool hasAcceptorSubkey)
     {
         var storage = new byte[_sizes.SecurityTrailer];
         var length = Protect(storage, [new(SspiCalls.DataBuffer, 0), new(SspiCalls.TokenBuffer, storage.Length)]);
+        hasAcceptorSubkey = (storage[2] & 4) != 0;
         return BinaryPrimitives.ReadUInt64BigEndian(storage.AsSpan(0, length)[8..]);
     }
 

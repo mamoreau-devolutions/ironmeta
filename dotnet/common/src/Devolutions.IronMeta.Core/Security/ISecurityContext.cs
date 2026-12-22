@@ -33,7 +33,10 @@ public interface ISecurityContext : IDisposable
     /// <summary>The mechanism in use, "NTLM" or "Kerberos", also when it was negotiated.</summary>
     string PackageName { get; }
 
-    /// <summary>On the server side, the authenticated client as it named itself (<c>DOMAIN\user</c>, a UPN or <c>user</c>).</summary>
+    /// <summary>
+    /// On the server side, the authenticated client as it named itself to NTLM (<c>DOMAIN\user</c>, a UPN or <c>user</c>), or as
+    /// its Kerberos ticket names it (<c>user@REALM</c>).
+    /// </summary>
     string? ClientName { get; }
 
     /// <summary>
@@ -63,7 +66,8 @@ public interface ISecurityContext : IDisposable
 
     /// <summary>
     /// Encrypts <paramref name="data"/> in place and returns the token. <paramref name="signedPrefix"/> and
-    /// <paramref name="signedSuffix"/> are authenticated but left in clear (the headers of an RPC PDU).
+    /// <paramref name="signedSuffix"/> are authenticated but left in clear (the headers of an RPC PDU). With
+    /// Kerberos, Windows takes a suffix from this library only in the DCE style, after whole blocks of 16 bytes, as in RPC.
     /// </summary>
     byte[] Seal(ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix);
 

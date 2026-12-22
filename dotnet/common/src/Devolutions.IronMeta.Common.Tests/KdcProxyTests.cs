@@ -121,6 +121,42 @@ public sealed class KdcProxyTests
             $@"\{server.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
     }
 
+    [SkippableFact]
+    public async Task ReachesTheKdcForDpapiNg()
+    {
+        var server = LiveServer.Get();
+        var sid = LiveServer.Variable("IRONMETA_TEST_SID");
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Kdc = server.Host };
+        var blob = await DpapiNg.ProtectAsync("a secret"u8.ToArray(), sid, Options(authority.Certificates));
+        Assert.Equal("a secret"u8.ToArray(), await DpapiNg.UnprotectAsync(blob, Options(authority.Certificates)));
+        var requests = proxy.Requests;
+        Assert.True(requests >= 4);
+
+        // Without trust, nothing is sent to the proxy. Whether NTLM then does instead is up to the domain controller.
+        using var other = new Authority();
+        foreach (var authorities in new[] { other.Certificates, null })
+        {
+            try
+            {
+                _ = await DpapiNg.UnprotectAsync(blob, Options(authorities));
+            }
+            catch (DpapiNgException)
+            {
+            }
+        }
+
+        Assert.Equal(requests, proxy.Requests);
+
+        DpapiNgOptions Options(X509Certificate2Collection? authorities) => new()
+        {
+            Server = server.Host,
+            Credential = server.Credential,
+            KdcUrl = proxy.Url,
+            KdcCertificateAuthorities = authorities,
+        };
+    }
+
     private static ClientSecurityOptions Options(Proxy proxy, X509Certificate2Collection? authorities) => new()
     {
         Package = SecurityPackage.Kerberos,

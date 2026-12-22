@@ -8,7 +8,7 @@ internal static class SspiStatus
     internal const uint CompleteNeeded = 0x00090313;
     internal const uint CompleteAndContinue = 0x00090314;
 
-    private const uint UnsupportedFunction = 0x80090302;
+    internal const uint UnsupportedFunction = 0x80090302;
     private const uint TargetUnknown = 0x80090303;
     internal const uint InvalidToken = 0x80090308;
     private const uint OperationNotSupported = 0x8009030A;
