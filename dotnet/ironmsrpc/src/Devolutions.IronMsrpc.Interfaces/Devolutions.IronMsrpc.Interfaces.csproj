@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
-    <Description>Clients of Windows administration interfaces over MS-RPC: sessions, tasks, services, accounts, registry, shares, event logs, printers.</Description>
+    <Description>Clients of Windows administration interfaces over MS-RPC: sessions, tasks, services, accounts, registry, shares, event logs, printers, security policy, directory, domain controllers.</Description>
   </PropertyGroup>
 
   <ItemGroup>
