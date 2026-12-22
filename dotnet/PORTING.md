@@ -1,0 +1,61 @@
+# Porting rules
+
+The Rust and C# implementations are peers. A behavior change in one is made in the other, or listed under "Differences"
+in `dotnet/<project>/README.md`.
+
+## Projects
+
+Each Rust crate has a C# counterpart with the matching name, so reviewers can go from one to the other:
+
+| Rust | C# |
+| --- | --- |
+| `<project>-core`, `<project>-pdu` | `Devolutions.<Project>.Pdu` (with `Devolutions.IronMeta.Core` for the cursors) |
+| `<project>-crypto` | `Devolutions.<Project>.Crypto` |
+| `<project>-connector` | `Devolutions.<Project>.Connector` |
+| `<project>-tls`, `-async`, `-tokio` and the meta crate | `Devolutions.<Project>`, the client applications use |
+| `<project>-server` | `Devolutions.<Project>.Server` |
+| `<project>-proxy` | `Devolutions.<Project>.Proxy` |
+| `<project>-cli` | `Devolutions.<Project>.Cli` (`net10.0`, not packed) |
+| `<project>-testsuite`, `-fuzzing` and the tests of every crate | `Devolutions.<Project>.Tests` (xUnit) |
+| the MS-RPC interface crates | `Devolutions.IronMsrpc.Interfaces`, one folder and namespace each |
+| other library crates (`ironssh-sftp`, `ironwmi-wmio`, `ironwmi-wsman`, ...) | `Devolutions.<Project>.<Name>` |
+| `<project>-web` | none: the client accepts any `Stream`, so a WebSocket to Devolutions Gateway works the same way |
+
+`<Project>` is `IronSql`, `IronSmb`, `IronLdap`, `IronMsrpc`, `IronSsh` or `IronWmi`. A project may reference another one
+only as in Rust: `IronMsrpc` uses `IronSmb` for named pipes, and `IronWmi` uses `IronMsrpc`. Name each file and class after
+its Rust module (`login7.rs` becomes `Login7.cs`).
+
+## Design
+
+- **Layers as in Rust.** PDUs and connection sequences do no I/O; the client drives them over a `Stream`.
+- **`Devolutions.IronMeta.Core`** has the cursors (`WireReader`, `WireWriter`). Add there only what two projects need.
+- **`Devolutions.IronMeta.Security`** is the only place that calls `Devolutions.Sspi`. Protocol code depends on
+  `ISecurityContext`, never on the package.
+- **Hostile input never crashes.** Whatever a peer sends fails with `WireFormatException` (or a protocol exception derived
+  from it): no `IndexOutOfRangeException`, no unbounded allocation from a length field, no unbounded recursion. Every fix
+  of the Rust bug hunts applies here too: port its test.
+- **Async first.** Public I/O methods are `...Async` with a `CancellationToken`, use `ConfigureAwait(false)`, and are never
+  sync-over-async. Add synchronous methods only where a .NET contract needs them, such as `DbConnection`.
+- **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the
+  Rust structure inside.
+- **Trimming and AOT safe.** No reflection-based serialization, no `dynamic`, no `Reflection.Emit`.
+- **Secrets** (passwords, keys, tokens) are never logged, never in exception messages or `ToString()`, and cleared with
+  `CryptographicOperations.ZeroMemory` when their buffer is ours. Compare MACs with
+  `CryptographicOperations.FixedTimeEquals`.
+- **TLS** is `SslStream`. Certificates are checked by default; the options to accept others match Rust.
+
+## Dependencies
+
+The .NET base class library, `Devolutions.Sspi`, and the test packages of `common`. Anything else, above all a
+cryptography package, needs the user's approval first. Constructions the BCL lacks but that are only modes over its
+primitives (AES-CMAC, AES-CTR) may be written here, with the published test vectors. Do not implement a new primitive, such
+as an elliptic curve or a KEM.
+
+## Tests
+
+- Port the Rust tests with their vectors, including the malformed-input ones. A fixture shared by both stays in the Rust
+  tree and is linked from the C# project, not copied.
+- **Interoperability, both ways:** the C# client against the Rust server and the Rust client against the C# server. Tests
+  that need a Rust binary or a live server are `[SkippableFact]`, and skip unless their environment variable is set.
+- Encoders produce the same bytes as Rust wherever Rust is deterministic.
+- Live tests use the same environment variables as the Rust ones.

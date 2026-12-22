@@ -1,0 +1,25 @@
+<Project>
+  <PropertyGroup>
+    <Authors>Devolutions</Authors>
+    <Company>Devolutions Inc.</Company>
+    <Copyright>Copyright 2025-2026 Devolutions Inc.</Copyright>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <Version Condition="'$(Version)' == ''">0.1.0</Version>
+
+    <!-- Libraries. Test and command-line projects override this with TargetFramework net10.0. -->
+    <LibraryTargetFrameworks>net8.0;net10.0</LibraryTargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <IsPackable>false</IsPackable>
+
+    <!-- Build output stays under the repository's git-ignored target/. Sessions that build at the same time pass their own
+         directory with artifacts-path: see README.md. -->
+    <UseArtifactsOutput>true</UseArtifactsOutput>
+    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$(MSBuildThisFileDirectory)../target/dotnet/default</ArtifactsPath>
+  </PropertyGroup>
+</Project>

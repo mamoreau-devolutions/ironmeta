@@ -1,0 +1,34 @@
+# ironmeta for .NET
+
+C# implementations of the protocols in this repository, next to the Rust ones: both stay complete and behave the same.
+The code is managed C#; only Windows authentication is native, from [sspi-rs] through the [Devolutions.Sspi] NuGet package.
+
+```text
+dotnet/
+  Devolutions.IronMeta.slnx    every project
+  Directory.Build.props        target frameworks, warnings as errors, package metadata
+  global.json                  the .NET 10 SDK
+  common/src/                  shared: binary readers and writers, authentication
+  <project>/                   parallel to /<project>: ironsql, ironsmb, ironldap, ironmsrpc, ironssh, ironwmi
+    Devolutions.<Project>.slnx
+    README.md                  packages, state of the port, differences from Rust
+    src/Devolutions.<Project>.*
+```
+
+Libraries target `net8.0` and `net10.0` on Windows, Linux and macOS, and are trimming and NativeAOT safe. Tests run on
+`net10.0`.
+
+## Commands
+
+Run them from `dotnet/`, where `global.json` applies. Give each build that runs at the same time its own output directory:
+
+```sh
+dotnet build ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/ironsql
+dotnet test  ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/ironsql
+dotnet format ironsql/Devolutions.IronSql.slnx --verify-no-changes
+```
+
+[PORTING.md](PORTING.md) has the rules of the port.
+
+[sspi-rs]: https://github.com/Devolutions/sspi-rs
+[Devolutions.Sspi]: https://www.nuget.org/packages/Devolutions.Sspi

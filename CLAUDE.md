@@ -13,7 +13,7 @@ can affect another session's uncommitted work, so these rules are mandatory.
 
 ### Stay in your project
 
-- Edit only files under the project you were given (`<project>/`). If the task needs a change elsewhere
+- Edit only files under the project you were given: `<project>/`, and `dotnet/<project>/` for its C# port. If the task needs a change elsewhere
   (another project, a submodule, CI, the root README), stop and say so in your report instead of making it.
 - Root `Cargo.toml`: touch only your project's `# == <project> == #` section of `[workspace.dependencies]`
   (and its `members` / `exclude` entries when adding a project). Leave the lints, profiles and other
@@ -35,6 +35,18 @@ cargo fmt -p ironldap-core -p ironldap-pdu
 cargo clippy -p ironldap-core -p ironldap-pdu --all-targets -- -D warnings
 cargo test -p ironldap-core -p ironldap-pdu
 ```
+
+### C# (`dotnet/`)
+
+Every project is implemented twice, in Rust and in C# under `dotnet/<project>/`. Read `dotnet/README.md` and
+`dotnet/PORTING.md` before working on the C# side.
+
+- Run `dotnet` from `dotnet/` (its `global.json` pins the SDK), on your own solution, with your own output directory:
+  `dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap`. Sessions that share one
+  would overwrite each other's files. Format with `dotnet format <your solution>`.
+- `dotnet/common/`, `dotnet/*.props`, `dotnet/*.targets`, `dotnet/global.json` and `PORTING.md` are shared: change them
+  only when the task asks for it. In `dotnet/Devolutions.IronMeta.slnx`, touch only your project's folder.
+- No new package without the user's approval.
 
 ### Commit only your own paths
 

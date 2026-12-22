@@ -1,0 +1,45 @@
+# The C# implementations (dotnet/).
+name: dotnet
+
+on:
+  push:
+    branches: [master]
+    paths: ["dotnet/**", ".github/workflows/dotnet.yml"]
+  pull_request:
+    paths: ["dotnet/**", ".github/workflows/dotnet.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build-test:
+    name: Build and test [${{ matrix.os }}]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: dotnet
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: dotnet format Devolutions.IronMeta.slnx --verify-no-changes
+
+      - name: Build
+        run: dotnet build Devolutions.IronMeta.slnx -c Release
+
+      - name: Test
+        run: dotnet test Devolutions.IronMeta.slnx -c Release --no-build

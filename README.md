@@ -16,6 +16,7 @@ is updated once for all of them, and the same patterns apply everywhere.
 | [sspi-rs](sspi-rs) | Windows authentication: NTLM, Kerberos, Negotiate, smart cards, LAPS (git submodule, see below) |
 | [ironrdp](ironrdp) | [IronRDP], the Remote Desktop Protocol: client, server, codecs, web client (git submodule, see below) |
 | [picky-rs](picky-rs) | ASN.1 (DER), X.509, PKCS, keys, signatures and hashes, Kerberos messages (git submodule, see below) |
+| [dotnet](dotnet) | C# implementations of the ironmeta protocols (work in progress), see [its README](dotnet/README.md) |
 | [devolutions-gateway](devolutions-gateway) | [Devolutions Gateway], the relay and proxy these protocol crates are built to serve (git submodule, see below) |
 
 ## Layout
@@ -29,6 +30,8 @@ clippy.toml            clippy settings
 .github/workflows/
   ci.yml               format, clippy, tests and the no-ring check of the whole workspace
   <project>.yml        project-specific jobs (feature combinations, fuzzing, integration tests)
+  dotnet.yml           format, build and tests of the C# implementations
+dotnet/                C# implementations, laid out like the Rust projects
 ironposh/              git submodule (Devolutions/ironposh, branch ironmeta)
 sspi-rs/               git submodule (Devolutions/sspi-rs, branch ironmeta)
 ironrdp/               git submodule (Devolutions/IronRDP, branch ironmeta)
