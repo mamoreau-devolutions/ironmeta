@@ -36,26 +36,15 @@ public sealed record SmbCredential
     /// <summary>The service principal name; <c>cifs/&lt;server&gt;</c> when null.</summary>
     public string? ServicePrincipalName { get; init; }
 
-    /// <summary>
-    /// Makes the client side of an authentication to a service principal name, instead of
-    /// <see cref="SecurityContext.CreateClient"/>: called for every session, reauthentication and channel.
-    /// </summary>
-    public Func<string, ISecurityContext>? ContextFactory { get; init; }
-
     /// <summary>The security context of a new authentication to <paramref name="serverName"/>.</summary>
-    internal ISecurityContext CreateContext(string serverName)
-    {
-        var target = ServicePrincipalName ?? $"cifs/{serverName}";
-        return ContextFactory is { } factory
-            ? factory(target)
-            : SecurityContext.CreateClient(new ClientSecurityOptions
-            {
-                Package = Package,
-                Credential = Credential,
-                TargetName = target,
-                KdcUrl = KdcUrl,
-            });
-    }
+    internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory) =>
+        factory.CreateClient(new ClientSecurityOptions
+        {
+            Package = Package,
+            Credential = Credential,
+            TargetName = ServicePrincipalName ?? $"cifs/{serverName}",
+            KdcUrl = KdcUrl,
+        });
 
     /// <summary>Without the password.</summary>
     public override string ToString() => $"SmbCredential({Credential.UserName}, {Package})";

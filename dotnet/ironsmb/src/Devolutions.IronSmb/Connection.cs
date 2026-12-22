@@ -445,7 +445,7 @@ internal sealed class Connection
         {
             foreach (var frame in frames)
             {
-                await Transport.WriteFrameAsync(_stream, frame).ConfigureAwait(false);
+                await SmbTransport.WriteFrameAsync(_stream, frame).ConfigureAwait(false);
             }
         }
         catch (Exception e)
@@ -555,7 +555,7 @@ internal sealed class Connection
     {
         try
         {
-            while (await Transport.ReadFrameAsync(_stream).ConfigureAwait(false) is { } frame)
+            while (await SmbTransport.ReadFrameAsync(_stream).ConfigureAwait(false) is { } frame)
             {
                 Dispatch(frame);
             }

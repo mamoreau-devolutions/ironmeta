@@ -343,7 +343,7 @@ public class ConnectionTests
 
         public async Task<RequestMessage> ReceiveAsync()
         {
-            var frame = await Transport.ReadFrameAsync(Stream).AsTask().WaitAsync(TestServer.Patience);
+            var frame = await SmbTransport.ReadFrameAsync(Stream).AsTask().WaitAsync(TestServer.Patience);
             return RequestMessage.Decode(frame);
         }
 
@@ -373,7 +373,7 @@ public class ConnectionTests
                 header.AsyncId = id;
             }
 
-            await Transport.WriteFrameAsync(Stream, new ResponseMessage(header, body).Encode());
+            await SmbTransport.WriteFrameAsync(Stream, new ResponseMessage(header, body).Encode());
         }
 
         /// <summary>An exchange that leaves the client with this many credits; it takes message id 0.</summary>

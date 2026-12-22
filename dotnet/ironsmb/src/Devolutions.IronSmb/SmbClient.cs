@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 
@@ -42,6 +43,9 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     public SmbClientOptions Options { get; }
 
     public Dialect Dialect => ConnectionInfo.Dialect;
+
+    internal ISecurityContextFactory SecurityContextFactory =>
+        Options.SecurityContextFactory ?? SspiSecurityContextFactory.Instance;
 
     /// <summary>The name of the server, for its service principal name and the share paths.</summary>
     public string ServerName => ConnectionInfo.ServerName;
@@ -163,7 +167,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         SmbCredential credential, ulong previousSessionId = 0, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
-        using var setup = SessionSetup.Create(ConnectionInfo, credential, previousSessionId);
+        using var setup = SessionSetup.Create(ConnectionInfo, credential, SecurityContextFactory, previousSessionId);
         var step = await RunSessionSetupAsync(setup, null, false, cancellationToken).ConfigureAwait(false);
         return step is SessionStep.Established { Info: var info }
             ? new SmbSession(this, info, credential)

@@ -1,9 +1,13 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Crypto;
 using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Pdu.Compression;
+using Devolutions.IronSmb.Server;
 
 namespace Devolutions.IronSmb.Tests.Client;
 
@@ -61,14 +65,10 @@ internal sealed record ServerSetup
 }
 
 /// <summary>
-/// The Rust test server, on a free port, whose <c>data</c> share is a temporary directory. It is a program
-/// (<c>cargo build -p ironsmb-server --example test_server</c>) that <see cref="Variable"/> names; the tests are
-/// skipped without it.
+/// A test server, on a free port, whose <c>data</c> share is a temporary directory: this library's, or the Rust one.
 /// </summary>
-internal sealed class TestServer : IAsyncDisposable
+internal abstract class TestServer : IAsyncDisposable
 {
-    public const string Variable = "IRONSMB_TEST_RUST_SERVER";
-
     public const string User = "alice";
 
     public const string Password = "Wonderland-2026";
@@ -81,13 +81,11 @@ internal sealed class TestServer : IAsyncDisposable
     /// </summary>
     public static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
 
-    private readonly Process _process;
     private readonly DirectoryInfo _root;
     private readonly List<SmbClient> _clients = [];
 
-    private TestServer(Process process, DirectoryInfo root, IPEndPoint address)
+    protected TestServer(DirectoryInfo root, IPEndPoint address)
     {
-        _process = process;
         _root = root;
         Address = address;
     }
@@ -107,34 +105,11 @@ internal sealed class TestServer : IAsyncDisposable
     /// <summary>For Negotiate: the server takes NTLM inside SPNEGO only.</summary>
     public static SmbCredential CredentialOf(string user, string password) => new(user, password);
 
-    public static async Task<TestServer> StartAsync(ServerSetup? setup = null)
-    {
-        var program = Environment.GetEnvironmentVariable(Variable);
-        Skip.If(string.IsNullOrEmpty(program), $"{Variable} is not set");
-        setup ??= new ServerSetup();
-        var root = Directory.CreateTempSubdirectory("ironsmb");
-        var process = new Process
-        {
-            StartInfo = new ProcessStartInfo(program!, Arguments(setup, root.FullName))
-            {
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            },
-        };
-        process.Start();
-        var line = await process.StandardOutput.ReadLineAsync().WaitAsync(Patience);
-        const string Prefix = "listening on ";
-        Assert.StartsWith(Prefix, line, StringComparison.Ordinal);
-        return new TestServer(process, root, IPEndPoint.Parse(line![Prefix.Length..]));
-    }
-
     /// <summary>The path of a file on the disk of the server.</summary>
     public string PathOf(string relative) => Path.Combine(_root.FullName, relative);
 
     /// <summary>Expires every session of the server now.</summary>
-    public void ExpireSessions() => Command("expire");
+    public abstract void ExpireSessions();
 
     public async Task<SmbClient> ConnectAsync(Func<SmbClientOptions, SmbClientOptions>? customize = null)
     {
@@ -161,14 +136,152 @@ internal sealed class TestServer : IAsyncDisposable
             client.Dispose();
         }
 
-        _process.StandardInput.Close();
-        using var limit = new CancellationTokenSource(Patience);
-        await _process.WaitForExitAsync(limit.Token);
-        _process.Dispose();
+        await StopAsync().WaitAsync(Patience);
         _root.Delete(true);
     }
 
-    private static List<string> Arguments(ServerSetup setup, string root)
+    protected abstract Task StopAsync();
+
+    /// <summary>The directory of a share, made in that of the server.</summary>
+    protected static string DirectoryOf(ShareSetup share, DirectoryInfo root) =>
+        Directory.CreateDirectory(Path.Combine(root.FullName, share.Subdirectory)).FullName;
+}
+
+/// <summary>The server of this library, in the process of the tests.</summary>
+internal sealed class LocalServer : TestServer
+{
+    private readonly CancellationTokenSource _stop = new();
+    private readonly TcpListener _listener;
+    private readonly Task _serving;
+
+    private LocalServer(DirectoryInfo root, TcpListener listener, SmbServer server)
+        : base(root, (IPEndPoint)listener.LocalEndpoint)
+    {
+        _listener = listener;
+        Server = server;
+        _serving = server.ListenAsync(listener, _stop.Token);
+    }
+
+    public SmbServer Server { get; }
+
+    /// <param name="setup">The settings that the Rust server has too.</param>
+    /// <param name="customize">The others.</param>
+    public static LocalServer Start(
+        ServerSetup? setup = null, Func<SmbServerOptions, SmbServerOptions>? customize = null)
+    {
+        var root = Directory.CreateTempSubdirectory("ironsmb");
+        var options = OptionsOf(setup ?? new ServerSetup(), root);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return new LocalServer(root, listener, new SmbServer(customize?.Invoke(options) ?? options));
+    }
+
+    public override void ExpireSessions() => Server.ExpireSessions();
+
+    protected override async Task StopAsync()
+    {
+        await _stop.CancelAsync();
+        await _serving;
+        _listener.Dispose();
+        Server.Dispose();
+        _stop.Dispose();
+    }
+
+    private static SmbServerOptions OptionsOf(ServerSetup setup, DirectoryInfo root)
+    {
+        var options = new SmbServerOptions
+        {
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            Dialects = [.. Dialects.All.Where(dialect => dialect >= setup.Minimum && dialect <= setup.Maximum)],
+            RequireSigning = setup.RequireSigning,
+            EncryptSessions = setup.EncryptSessions,
+            LargeMtu = setup.LargeMtu,
+            Leasing = setup.Leasing,
+            Multichannel = setup.Multichannel,
+            Compression = setup.Compression ? CompressionContext.Supported : null,
+            SessionLifetime = setup.SessionLifetime,
+            Accounts = [.. setup.Users.Select(user => AccountOf(user.Name, user.Password))],
+            Shares =
+            [
+                .. setup.Shares.Select(share => new SmbShare(share.Name, DirectoryOf(share, root))
+                {
+                    Encrypt = share.Encrypt,
+                    ReadOnly = share.ReadOnly,
+                    CompressData = share.Compress,
+                    ContinuouslyAvailable = share.ContinuouslyAvailable,
+                    DfsRoot = share.DfsRoot,
+                    DfsLinks = [.. share.Links.Select(link => new DfsLink(link.Path, link.Targets))],
+                }),
+            ],
+            Pipes = new Dictionary<string, Func<IPipeHandler>> { ["echo"] = () => new EchoPipe() },
+        };
+        return options with
+        {
+            Ciphers = setup.Ciphers.Count == 0 ? options.Ciphers : setup.Ciphers,
+            SigningAlgorithms =
+                setup.SigningAlgorithms.Count == 0 ? options.SigningAlgorithms : setup.SigningAlgorithms,
+            OplockBreakTimeout = setup.BreakTimeout ?? options.OplockBreakTimeout,
+        };
+    }
+
+    private static NetworkCredential AccountOf(string name, string password) =>
+        name.Split('\\') is [var domain, var user]
+        ? new NetworkCredential(user, password, domain)
+        : new NetworkCredential(name, password);
+}
+
+/// <summary>
+/// The Rust test server. It is a program (<c>cargo build -p ironsmb-server --example test_server</c>) that
+/// <see cref="Variable"/> names; the tests are skipped without it.
+/// </summary>
+internal sealed class RustServer : TestServer
+{
+    public const string Variable = "IRONSMB_TEST_RUST_SERVER";
+
+    private readonly Process _process;
+
+    private RustServer(Process process, DirectoryInfo root, IPEndPoint address)
+        : base(root, address)
+    {
+        _process = process;
+    }
+
+    public static async Task<RustServer> StartAsync(ServerSetup? setup = null)
+    {
+        var program = Environment.GetEnvironmentVariable(Variable);
+        Skip.If(string.IsNullOrEmpty(program), $"{Variable} is not set");
+        var root = Directory.CreateTempSubdirectory("ironsmb");
+        var process = new Process
+        {
+            StartInfo = new ProcessStartInfo(program!, Arguments(setup ?? new ServerSetup(), root))
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            },
+        };
+        process.Start();
+        var line = await process.StandardOutput.ReadLineAsync().WaitAsync(Patience);
+        const string Prefix = "listening on ";
+        Assert.StartsWith(Prefix, line, StringComparison.Ordinal);
+        return new RustServer(process, root, IPEndPoint.Parse(line![Prefix.Length..]));
+    }
+
+    public override void ExpireSessions()
+    {
+        _process.StandardInput.WriteLine("expire");
+        _process.StandardInput.Flush();
+    }
+
+    protected override async Task StopAsync()
+    {
+        _process.StandardInput.Close();
+        await _process.WaitForExitAsync();
+        _process.Dispose();
+    }
+
+    private static List<string> Arguments(ServerSetup setup, DirectoryInfo root)
     {
         List<string> arguments = ["--dialects", $"{(ushort)setup.Minimum:X4}-{(ushort)setup.Maximum:X4}"];
         void Flag(string name, bool set)
@@ -213,8 +326,7 @@ internal sealed class TestServer : IAsyncDisposable
 
         foreach (var share in setup.Shares)
         {
-            var directory = Directory.CreateDirectory(Path.Combine(root, share.Subdirectory));
-            var value = $"{share.Name}={directory.FullName}"
+            var value = $"{share.Name}={DirectoryOf(share, root)}"
                 + (share.Encrypt ? ",encrypt" : "")
                 + (share.ReadOnly ? ",read-only" : "")
                 + (share.Compress ? ",compress" : "")
@@ -228,11 +340,5 @@ internal sealed class TestServer : IAsyncDisposable
         }
 
         return arguments;
-    }
-
-    private void Command(string command)
-    {
-        _process.StandardInput.WriteLine(command);
-        _process.StandardInput.Flush();
     }
 }

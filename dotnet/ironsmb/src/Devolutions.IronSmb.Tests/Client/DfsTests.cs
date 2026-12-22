@@ -8,8 +8,24 @@ using static Devolutions.IronSmb.Tests.Client.FileTests;
 namespace Devolutions.IronSmb.Tests.Client;
 
 /// <summary>DFS namespaces: referrals, <c>STATUS_PATH_NOT_COVERED</c> and resolution across servers.</summary>
-public class DfsTests
+public abstract class DfsTests
 {
+    /// <summary>Against the server of this library.</summary>
+    public class Local : DfsTests
+    {
+        private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            Task.FromResult<TestServer>(LocalServer.Start(setup));
+    }
+
+    /// <summary>Against the Rust server.</summary>
+    public class Rust : DfsTests
+    {
+        private protected override async Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            await RustServer.StartAsync(setup);
+    }
+
+    private protected abstract Task<TestServer> StartAsync(ServerSetup? setup = null);
+
     [SkippableFact]
     public async Task Referrals()
     {
@@ -44,7 +60,7 @@ public class DfsTests
     public async Task FollowsLinks()
     {
         await using var server = await NamespaceAsync();
-        await using var other = await TestServer.StartAsync();
+        await using var other = await StartAsync();
         await using var resolver = MakeResolver(host => host == "elsewhere" ? other.Address : server.Address);
         var link = await resolver.ResolveAsync(@"\\localhost\dfs\docs\sub\report.txt");
         Assert.Equal(@"\\localhost\data\docs\sub\report.txt", link.Unc);
@@ -72,7 +88,7 @@ public class DfsTests
     [SkippableFact]
     public async Task ReferralsAreCached()
     {
-        await using var other = await TestServer.StartAsync();
+        await using var other = await StartAsync();
         IPEndPoint? home;
         DfsResolver resolver;
         await using (var server = await NamespaceAsync())
@@ -116,8 +132,8 @@ public class DfsTests
     [SkippableFact]
     public async Task SessionsAreThoseOfTheirServers()
     {
-        await using var first = await TestServer.StartAsync();
-        await using var second = await TestServer.StartAsync();
+        await using var first = await StartAsync();
+        await using var second = await StartAsync();
         await File.WriteAllTextAsync(first.PathOf("who.txt"), "first");
         await File.WriteAllTextAsync(second.PathOf("who.txt"), "second");
         var network = new SeverableConnector();
@@ -177,8 +193,8 @@ public class DfsTests
     /// A server with the <c>data</c> share and a DFS root <c>dfs</c>, whose <c>docs</c> link points to
     /// <c>\\localhost\data\docs</c> and whose <c>away\deep</c> link points to <c>\\elsewhere\data</c>.
     /// </summary>
-    private static Task<TestServer> NamespaceAsync(params (string, string[])[] links) =>
-        TestServer.StartAsync(new()
+    private Task<TestServer> NamespaceAsync(params (string, string[])[] links) =>
+        StartAsync(new()
         {
             Shares =
             [

@@ -9,8 +9,24 @@ namespace Devolutions.IronSmb.Tests.Client;
 /// <summary>
 /// Named pipes, locks, leases, durable handles, change notifications, reauthentication and multichannel.
 /// </summary>
-public class SessionTests
+public abstract class SessionTests
 {
+    /// <summary>Against the server of this library.</summary>
+    public class Local : SessionTests
+    {
+        private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            Task.FromResult<TestServer>(LocalServer.Start(setup));
+    }
+
+    /// <summary>Against the Rust server.</summary>
+    public class Rust : SessionTests
+    {
+        private protected override async Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            await RustServer.StartAsync(setup);
+    }
+
+    private protected abstract Task<TestServer> StartAsync(ServerSetup? setup = null);
+
     private const CompletionFilter Names = CompletionFilter.FileName | CompletionFilter.DirName;
 
     /// <summary>
@@ -30,7 +46,7 @@ public class SessionTests
     public async Task ListsShares()
     {
         var many = Enumerable.Range(0, 300).Select(i => new ShareSetup($"share-with-a-long-name-{i:D3}"));
-        await using var server = await TestServer.StartAsync(new() { Shares = [new(TestServer.Share), .. many] });
+        await using var server = await StartAsync(new() { Shares = [new(TestServer.Share), .. many] });
         foreach (var dialect in Dialects.All)
         {
             var session = await server.AuthenticateAsync(o => o.WithDialectRange(dialect, dialect));
@@ -46,7 +62,7 @@ public class SessionTests
     [SkippableFact]
     public async Task UnknownPipe()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var ipc = await server.ConnectTreeAsync(share: "IPC$");
         Assert.Equal(ShareType.Pipe, ipc.ShareType);
         await FailsAsync(NtStatus.ObjectNameNotFound, () => ipc.OpenAsync("lsarpc", SmbOpenOptions.Pipe));
@@ -60,7 +76,7 @@ public class SessionTests
     [MemberData(nameof(Protections))]
     public async Task PipeReadWaitsForAMessage(EncryptionMode encryption)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var ipc = await server.ConnectTreeAsync(o => o with { Encryption = encryption }, "IPC$");
         await using var pipe = (await ipc.OpenAsync("echo", SmbOpenOptions.Pipe)).AsStream();
         Assert.False(pipe.CanSeek);
@@ -88,7 +104,7 @@ public class SessionTests
     [SkippableFact]
     public async Task LongPipeMessages()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var ipc = await server.ConnectTreeAsync(share: "IPC$");
         await using var pipe = await ipc.OpenAsync("echo", SmbOpenOptions.Pipe);
         var message = TestData.Pattern(20_000, 1);
@@ -106,7 +122,7 @@ public class SessionTests
     [MemberData(nameof(Protections))]
     public async Task Locks(EncryptionMode encryption)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var first = await server.ConnectTreeAsync(o => o with { Encryption = encryption });
         var second = await server.ConnectTreeAsync(o => o with { Encryption = encryption });
         await using var a = await first.OpenAsync("locked.bin", ReadWrite);
@@ -156,7 +172,7 @@ public class SessionTests
     [MemberData(nameof(LeaseDialects))]
     public async Task LeaseBreaks(Dialect dialect, EncryptionMode encryption)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         SmbClientOptions Customize(SmbClientOptions options) =>
             options.WithDialectRange(dialect, dialect) with { Encryption = encryption };
         var holder = await server.ConnectTreeAsync(Customize);
@@ -187,7 +203,7 @@ public class SessionTests
     [InlineData(Dialect.Smb311)]
     public async Task OplockBreaks(Dialect dialect)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var holder = await server.ConnectTreeAsync(o => o.WithDialectRange(dialect, dialect));
         var other = await server.ConnectTreeAsync(o => o.WithDialectRange(dialect, dialect));
         using var breaks = holder.Session.Client.SubscribeBreaks();
@@ -209,7 +225,7 @@ public class SessionTests
     [SkippableFact]
     public async Task DirectoryLeases()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         var other = await server.ConnectTreeAsync();
         await tree.CreateDirectoryAsync("dir");
@@ -235,7 +251,7 @@ public class SessionTests
     [InlineData(Dialect.Smb311, true)]
     public async Task DurableHandlesAreReclaimed(Dialect dialect, bool halfOpen)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var network = new SeverableConnector();
         var tree = await server.ConnectTreeAsync(
             o => o.WithDialectRange(dialect, dialect) with { Connector = network });
@@ -270,7 +286,7 @@ public class SessionTests
     [SkippableFact]
     public async Task DurableHandleOnAnotherConnection()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var network = new SeverableConnector();
 
         // The same ClientGuid, or the lease is another client's.
@@ -316,7 +332,7 @@ public class SessionTests
     [SkippableFact]
     public async Task PersistentHandles()
     {
-        await using var server = await TestServer.StartAsync(new()
+        await using var server = await StartAsync(new()
         {
             Shares = [new(TestServer.Share) { ContinuouslyAvailable = true }],
         });
@@ -333,7 +349,7 @@ public class SessionTests
     [SkippableFact]
     public async Task ChangeNotifications()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         var other = await server.ConnectTreeAsync();
         await tree.CreateDirectoriesAsync("watched/deep");
@@ -364,7 +380,7 @@ public class SessionTests
     [SkippableFact]
     public async Task AWaitGivenUpLosesNoChange()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         var other = await server.ConnectTreeAsync();
         await using var watcher = await tree.WatchAsync("", CompletionFilter.FileName, recursive: false);
@@ -397,7 +413,7 @@ public class SessionTests
     [SkippableFact]
     public async Task ExpiredSessionsReauthenticate()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         foreach (var dialect in Dialects.All)
         {
             var encryption = dialect.IsSmb3() ? EncryptionMode.Required : EncryptionMode.Disabled;
@@ -427,7 +443,7 @@ public class SessionTests
     [SkippableFact]
     public async Task ReauthenticationWithOtherCredentials()
     {
-        await using var server = await TestServer.StartAsync(new()
+        await using var server = await StartAsync(new()
         {
             Users = [(TestServer.User, TestServer.Password), ("bob", "Builder-2026")],
         });
@@ -458,7 +474,7 @@ public class SessionTests
     [MemberData(nameof(ChannelDialects))]
     public async Task ChannelsCarryTheRequestsOfASession(Dialect dialect, EncryptionMode encryption)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var network = new SeverableConnector();
         var tree = await server.ConnectTreeAsync(o => o.WithDialectRange(dialect, dialect) with
         {
@@ -516,13 +532,13 @@ public class SessionTests
     [SkippableFact]
     public async Task BindingRules()
     {
-        await using (var single = await TestServer.StartAsync(new() { Multichannel = false }))
+        await using (var single = await StartAsync(new() { Multichannel = false }))
         {
             var alone = await single.AuthenticateAsync();
             await Assert.ThrowsAsync<NotSupportedException>(() => alone.AddChannelAsync(single.Address));
         }
 
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var old = await server.AuthenticateAsync(o => o.WithDialectRange(Dialect.Smb21, Dialect.Smb21));
         await Assert.ThrowsAsync<NotSupportedException>(() => old.AddChannelAsync(server.Address));
 
@@ -548,7 +564,7 @@ public class SessionTests
     [SkippableFact]
     public async Task ServerSideCopy()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         await tree.WriteAllBytesAsync("from.bin", new byte[10]);
         try
@@ -567,7 +583,7 @@ public class SessionTests
     [MemberData(nameof(Protections))]
     public async Task CompressedShare(EncryptionMode encryption)
     {
-        await using var server = await TestServer.StartAsync(
+        await using var server = await StartAsync(
             new() { Shares = [new(TestServer.Share) { Compress = true }] });
         foreach (var algorithm in CompressionAlgorithms.Supported)
         {

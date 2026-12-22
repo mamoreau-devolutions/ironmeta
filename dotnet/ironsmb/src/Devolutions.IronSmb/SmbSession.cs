@@ -537,7 +537,8 @@ public sealed class SmbSession : IAsyncDisposable
         }
 
         credential ??= CurrentCredential();
-        using var setup = SessionSetup.Reauthenticate(Client.ConnectionInfo, credential, SessionId);
+        using var setup = SessionSetup.Reauthenticate(
+            Client.ConnectionInfo, credential, Client.SecurityContextFactory, SessionId);
         try
         {
             var step = await Client.RunSessionSetupAsync(
@@ -584,7 +585,8 @@ public sealed class SmbSession : IAsyncDisposable
         }
 
         using var gate = await _gate.EnterSharedAsync(cancellationToken).ConfigureAwait(false);
-        using var setup = SessionSetup.Bind(info, CurrentCredential(), SessionId, keys.Signer);
+        using var setup = SessionSetup.Bind(
+            info, CurrentCredential(), Client.SecurityContextFactory, SessionId, keys.Signer);
 
         // The session's key signs the binding requests, which are never encrypted ([MS-SMB2] 3.2.4.1.1).
         var binding = new SessionCrypto

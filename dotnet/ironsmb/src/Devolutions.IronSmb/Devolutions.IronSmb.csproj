@@ -5,6 +5,7 @@
     <Description>SMB2 and SMB3 client: files as streams, directory listings, named pipes, DFS, leases, durable handles and multichannel.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../../common/src/Devolutions.IronMeta.Security/Devolutions.IronMeta.Security.csproj" />
     <ProjectReference Include="../Devolutions.IronSmb.Connector/Devolutions.IronSmb.Connector.csproj" />
   </ItemGroup>
   <ItemGroup>

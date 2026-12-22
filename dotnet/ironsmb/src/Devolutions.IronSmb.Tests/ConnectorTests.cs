@@ -278,7 +278,7 @@ public class ConnectorTests
     public async Task SessionSetupFollowsItsOrder()
     {
         var info = Negotiate(Answer311());
-        using var setup = SessionSetup.Create(info, MakeCredential());
+        using var setup = MakeSetup(info);
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => setup.ResponseReceivedAsync(ReadOnlyMemory<byte>.Empty).AsTask());
         await setup.StartAsync();
@@ -291,14 +291,14 @@ public class ConnectorTests
         await Assert.ThrowsAsync<SmbProtocolException>(
             () => setup.ResponseReceivedAsync(MakeResponse(78, NtStatus.MoreProcessingRequired)).AsTask());
 
-        using var refused = SessionSetup.Create(info, MakeCredential());
+        using var refused = MakeSetup(info);
         await refused.StartAsync();
         refused.RequestSent([1]);
         var error = await Assert.ThrowsAsync<SmbStatusException>(
             () => refused.ResponseReceivedAsync(MakeResponse(77, NtStatus.LogonFailure)).AsTask());
         Assert.True(error.IsLogonFailure);
 
-        using var early = SessionSetup.Create(info, MakeCredential());
+        using var early = MakeSetup(info);
         await early.StartAsync();
         early.RequestSent([1]);
         await Assert.ThrowsAsync<SmbProtocolException>(
@@ -348,8 +348,8 @@ public class ConnectorTests
         return negotiator.ResponseReceived(new ResponseMessage(header, answer).Encode());
     }
 
-    private static SmbCredential MakeCredential() =>
-        new("alice", "x") { ContextFactory = _ => new ScriptedContext() };
+    private static SessionSetup MakeSetup(ConnectionInfo info) =>
+        SessionSetup.Create(info, new SmbCredential("alice", "x"), new ScriptedFactory());
 
     private static byte[] MakeResponse(
         ulong sessionId, NtStatus status, SessionFlags flags = SessionFlags.None, byte[]? token = null) =>
@@ -382,7 +382,7 @@ public class ConnectorTests
     {
         var info = Negotiate(answer, options);
         var hash = info.Preauth;
-        using var setup = SessionSetup.Create(info, MakeCredential());
+        using var setup = MakeSetup(info);
         byte[] Sent(SessionSetupRequest request)
         {
             var message = request.EncodeRequest(new Header(Command.SessionSetup) { SessionId = setup.SessionId });
@@ -412,6 +412,13 @@ public class ConnectorTests
         }
 
         return await setup.ResponseReceivedAsync(final);
+    }
+
+    private sealed class ScriptedFactory : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) => new ScriptedContext();
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
     }
 
     /// <summary>A mechanism of two client messages, whose session key is known.</summary>

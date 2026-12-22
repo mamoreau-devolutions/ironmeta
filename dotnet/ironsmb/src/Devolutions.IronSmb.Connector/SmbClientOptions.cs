@@ -1,4 +1,5 @@
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Crypto;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Pdu.Compression;
@@ -31,6 +32,11 @@ public sealed record SmbClientOptions
     /// add channels) only when this is set.
     /// </summary>
     public IStreamConnector? Connector { get; init; }
+
+    /// <summary>
+    /// Makes the security contexts of the authentications; sspi-rs (<c>SspiSecurityContextFactory</c>) when null.
+    /// </summary>
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>Where to connect, when it is not the server's name.</summary>
     public string? Host { get; init; }

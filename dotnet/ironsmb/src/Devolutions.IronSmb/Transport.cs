@@ -1,8 +1,5 @@
-using System.Buffers;
-using System.Buffers.Binary;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
-using Devolutions.IronSmb.Pdu;
 
 namespace Devolutions.IronSmb;
 
@@ -44,60 +41,5 @@ public sealed class SmbTcpConnector : IStreamConnector
         }
 
         return connected;
-    }
-}
-
-/// <summary>Direct TCP framing ([MS-SMB2] 2.1): a 4-byte header with a 24-bit big-endian length.</summary>
-internal static class Transport
-{
-    /// <summary>Frames up to this size are written with their header in one piece.</summary>
-    private const int CoalescedFrame = 16 * 1024;
-
-    /// <summary>Reads one frame and returns its payload; null at a clean end of the stream.</summary>
-    public static async ValueTask<byte[]?> ReadFrameAsync(
-        Stream stream, CancellationToken cancellationToken = default)
-    {
-        var header = new byte[Framing.TransportHeaderSize];
-        var read = await stream.ReadAtLeastAsync(header, header.Length, throwOnEndOfStream: false, cancellationToken)
-            .ConfigureAwait(false);
-        if (read < header.Length)
-        {
-            return null;
-        }
-
-        // At most 16 MiB.
-        var payload = new byte[Framing.TransportFrameLength(header)];
-        await stream.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
-        return payload;
-    }
-
-    /// <summary>Writes one frame.</summary>
-    public static async ValueTask WriteFrameAsync(
-        Stream stream, ReadOnlyMemory<byte> payload, CancellationToken cancellationToken = default)
-    {
-        var small = payload.Length <= CoalescedFrame;
-        var buffer = ArrayPool<byte>.Shared.Rent(Framing.TransportHeaderSize + (small ? payload.Length : 0));
-        try
-        {
-            BinaryPrimitives.WriteUInt32BigEndian(buffer, (uint)payload.Length);
-            var first = Framing.TransportHeaderSize;
-            if (small)
-            {
-                payload.CopyTo(buffer.AsMemory(first));
-                first += payload.Length;
-            }
-
-            await stream.WriteAsync(buffer.AsMemory(0, first), cancellationToken).ConfigureAwait(false);
-            if (!small)
-            {
-                await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-            }
-
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
     }
 }

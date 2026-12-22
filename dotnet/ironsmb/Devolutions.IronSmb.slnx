@@ -8,6 +8,7 @@
     <Project Path="src/Devolutions.IronSmb.Crypto/Devolutions.IronSmb.Crypto.csproj" />
     <Project Path="src/Devolutions.IronSmb.Connector/Devolutions.IronSmb.Connector.csproj" />
     <Project Path="src/Devolutions.IronSmb/Devolutions.IronSmb.csproj" />
+    <Project Path="src/Devolutions.IronSmb.Server/Devolutions.IronSmb.Server.csproj" />
     <Project Path="src/Devolutions.IronSmb.Tests/Devolutions.IronSmb.Tests.csproj" />
   </Folder>
 </Solution>

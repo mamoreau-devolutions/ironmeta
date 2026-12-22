@@ -6,15 +6,31 @@ using Devolutions.IronSmb.Pdu;
 namespace Devolutions.IronSmb.Tests.Client;
 
 /// <summary>The client against a test server: dialects, signing, encryption, files and directories.</summary>
-public class FileTests
+public abstract class FileTests
 {
+    /// <summary>Against the server of this library.</summary>
+    public class Local : FileTests
+    {
+        private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            Task.FromResult<TestServer>(LocalServer.Start(setup));
+    }
+
+    /// <summary>Against the Rust server.</summary>
+    public class Rust : FileTests
+    {
+        private protected override async Task<TestServer> StartAsync(ServerSetup? setup = null) =>
+            await RustServer.StartAsync(setup);
+    }
+
+    private protected abstract Task<TestServer> StartAsync(ServerSetup? setup = null);
+
     public static TheoryData<Dialect> AllDialects => [.. Dialects.All];
 
     [SkippableTheory]
     [MemberData(nameof(AllDialects))]
     public async Task EveryDialect(Dialect dialect)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync(o => o.WithDialectRange(dialect, dialect));
         Assert.Equal(dialect, tree.Session.Client.Dialect);
         await ExerciseAsync(server, tree);
@@ -25,7 +41,7 @@ public class FileTests
     [SkippableFact]
     public async Task HighestCommonDialectIsSelected()
     {
-        await using var server = await TestServer.StartAsync(
+        await using var server = await StartAsync(
             new() { Minimum = Dialect.Smb21, Maximum = Dialect.Smb302 });
         Assert.Equal(Dialect.Smb302, (await server.ConnectAsync()).Dialect);
     }
@@ -33,7 +49,7 @@ public class FileTests
     [SkippableFact]
     public async Task NoCommonDialect()
     {
-        await using var server = await TestServer.StartAsync(new() { Minimum = Dialect.Smb30 });
+        await using var server = await StartAsync(new() { Minimum = Dialect.Smb30 });
         await FailsAsync(
             NtStatus.NotSupported,
             () => server.ConnectAsync(o => o.WithDialectRange(Dialect.Smb202, Dialect.Smb21)));
@@ -45,7 +61,7 @@ public class FileTests
     [InlineData(SigningAlgorithm.HmacSha256)]
     public async Task EverySigningAlgorithm(SigningAlgorithm algorithm)
     {
-        await using var server = await TestServer.StartAsync(
+        await using var server = await StartAsync(
             new() { SigningAlgorithms = [algorithm], RequireSigning = true });
         var tree = await server.ConnectTreeAsync(o => o with { Encryption = EncryptionMode.Disabled });
         Assert.Equal(algorithm, tree.Session.Client.ConnectionInfo.SigningAlgorithm);
@@ -57,7 +73,7 @@ public class FileTests
     [MemberData(nameof(AllDialects))]
     public async Task SigningRequiredByTheServer(Dialect dialect)
     {
-        await using var server = await TestServer.StartAsync(new() { RequireSigning = true });
+        await using var server = await StartAsync(new() { RequireSigning = true });
         var tree = await server.ConnectTreeAsync(
             o => o.WithDialectRange(dialect, dialect) with { Encryption = EncryptionMode.Disabled });
         Assert.True(tree.Session.Info.SigningRequired);
@@ -69,7 +85,7 @@ public class FileTests
     [MemberData(nameof(AllDialects))]
     public async Task UnsignedRequests(Dialect dialect)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync(
             o => o.WithDialectRange(dialect, dialect) with { AlwaysSign = false });
         await ExerciseAsync(server, tree);
@@ -82,7 +98,7 @@ public class FileTests
     [InlineData(Cipher.Aes256Ccm)]
     public async Task EveryCipher(Cipher cipher)
     {
-        await using var server = await TestServer.StartAsync(new() { Ciphers = [cipher] });
+        await using var server = await StartAsync(new() { Ciphers = [cipher] });
         var tree = await server.ConnectTreeAsync(o => o with { Encryption = EncryptionMode.Required });
         Assert.Equal(cipher, tree.Session.Client.ConnectionInfo.Cipher);
         Assert.True(tree.Session.IsEncrypted);
@@ -94,7 +110,7 @@ public class FileTests
     [InlineData(Dialect.Smb302)]
     public async Task EncryptionBefore311(Dialect dialect)
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync(
             o => o.WithDialectRange(dialect, dialect) with { Encryption = EncryptionMode.Required });
         Assert.Equal(Cipher.Aes128Ccm, tree.Session.Client.ConnectionInfo.Cipher);
@@ -105,7 +121,7 @@ public class FileTests
     [SkippableFact]
     public async Task ServerEncryptsSessions()
     {
-        await using var server = await TestServer.StartAsync(new() { EncryptSessions = true });
+        await using var server = await StartAsync(new() { EncryptSessions = true });
         var tree = await server.ConnectTreeAsync();
         Assert.True(tree.Session.IsEncrypted);
         await ExerciseAsync(server, tree);
@@ -117,7 +133,7 @@ public class FileTests
     [SkippableFact]
     public async Task EncryptedShare()
     {
-        await using var server = await TestServer.StartAsync(new()
+        await using var server = await StartAsync(new()
         {
             Shares = [new(TestServer.Share), new("secret") { Encrypt = true }],
         });
@@ -139,7 +155,7 @@ public class FileTests
     [InlineData(false)]
     public async Task LargeFile(bool largeMtu)
     {
-        await using var server = await TestServer.StartAsync(new() { LargeMtu = largeMtu });
+        await using var server = await StartAsync(new() { LargeMtu = largeMtu });
         var tree = await server.ConnectTreeAsync();
         Assert.Equal(largeMtu, tree.Session.Client.ConnectionInfo.SupportsLargeMtu);
         var data = TestData.Pattern((largeMtu ? 24 : 2) * 1024 * 1024 + 12_345, 3);
@@ -166,7 +182,7 @@ public class FileTests
     public async Task LargeDirectoryListing()
     {
         const int Count = 1500;
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         Directory.CreateDirectory(server.PathOf("many"));
         for (var i = 0; i < Count; i++)
         {
@@ -193,7 +209,7 @@ public class FileTests
     [SkippableFact]
     public async Task FileOperations()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         await using (var file = await tree.OpenAsync(
             "rw.bin", SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite)))
@@ -244,7 +260,7 @@ public class FileTests
     [SkippableFact]
     public async Task TimesAndAttributes()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         await tree.WriteAllBytesAsync("dated.txt", "x"u8.ToArray());
         var written = new DateTimeOffset(2020, 2, 29, 12, 30, 0, TimeSpan.Zero);
@@ -261,7 +277,7 @@ public class FileTests
     [SkippableFact]
     public async Task Streams()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         var data = TestData.Pattern(300_000, 9);
         await using (var stream = await tree.OpenStreamAsync("s.bin", FileMode.CreateNew, FileAccess.ReadWrite))
@@ -302,7 +318,7 @@ public class FileTests
     [SkippableFact]
     public async Task ConcurrentRequests()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         await Task.WhenAll(Enumerable.Range(0, 16).Select(async i =>
         {
@@ -316,7 +332,7 @@ public class FileTests
     [SkippableFact]
     public async Task Logins()
     {
-        await using var server = await TestServer.StartAsync(new()
+        await using var server = await StartAsync(new()
         {
             Users = [(@"WORKGROUP\" + TestServer.User, TestServer.Password), ("bob", "builder-pass")],
         });
@@ -356,7 +372,7 @@ public class FileTests
     [SkippableFact]
     public async Task ReadOnlyShare()
     {
-        await using var server = await TestServer.StartAsync(
+        await using var server = await StartAsync(
             new() { Shares = [new(TestServer.Share) { ReadOnly = true }] });
         await File.WriteAllTextAsync(server.PathOf("ro.txt"), "read only");
         var tree = await server.ConnectTreeAsync();
@@ -369,7 +385,7 @@ public class FileTests
     [SkippableFact]
     public async Task RequestsThatCannotBeEncodedCostNoCredit()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         var name = new string('x', 40_000);
         for (var i = 0; i < 1000; i++)
@@ -383,7 +399,7 @@ public class FileTests
     [SkippableFact]
     public async Task PathsStayInTheShare()
     {
-        await using var server = await TestServer.StartAsync();
+        await using var server = await StartAsync();
         var tree = await server.ConnectTreeAsync();
         await Assert.ThrowsAnyAsync<Exception>(() => tree.ReadAllBytesAsync("../outside"));
         await Assert.ThrowsAnyAsync<Exception>(() => tree.ReadAllBytesAsync("a/../../outside"));

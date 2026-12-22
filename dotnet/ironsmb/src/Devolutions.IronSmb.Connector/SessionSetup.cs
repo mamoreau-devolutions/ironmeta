@@ -83,6 +83,7 @@ public sealed class SessionSetup : IDisposable
     private SessionSetup(
         ConnectionInfo info,
         SmbCredential credential,
+        ISecurityContextFactory factory,
         ulong sessionId = 0,
         ulong previousSessionId = 0,
         Signer? binding = null,
@@ -90,8 +91,9 @@ public sealed class SessionSetup : IDisposable
     {
         ArgumentNullException.ThrowIfNull(info);
         ArgumentNullException.ThrowIfNull(credential);
+        ArgumentNullException.ThrowIfNull(factory);
         _info = info;
-        _context = credential.CreateContext(info.ServerName);
+        _context = credential.CreateContext(info.ServerName, factory);
         _preauth = info.Preauth;
         _binding = binding;
         _previousSessionId = previousSessionId;
@@ -113,12 +115,14 @@ public sealed class SessionSetup : IDisposable
     /// <summary>Sets up a session.</summary>
     /// <param name="info">The connection.</param>
     /// <param name="credential">The user.</param>
+    /// <param name="factory">Makes the security context of the authentication.</param>
     /// <param name="previousSessionId">
     /// A session the client lost with its connection ([MS-SMB2] 3.2.4.2.3): the server ends it at once, and its durable
     /// opens wait to be reclaimed. 0 for none.
     /// </param>
-    public static SessionSetup Create(ConnectionInfo info, SmbCredential credential, ulong previousSessionId = 0) =>
-        new(info, credential, previousSessionId: previousSessionId);
+    public static SessionSetup Create(
+        ConnectionInfo info, SmbCredential credential, ISecurityContextFactory factory, ulong previousSessionId = 0) =>
+        new(info, credential, factory, previousSessionId: previousSessionId);
 
     /// <summary>
     /// Binds the established session <paramref name="sessionId"/> to a connection, a new channel ([MS-SMB2] 3.2.4.1.7,
@@ -127,12 +131,16 @@ public sealed class SessionSetup : IDisposable
     /// requests with it. The same user authenticates again; the exchange ends with <see cref="SessionStep.Bound"/>.
     /// </summary>
     public static SessionSetup Bind(
-        ConnectionInfo info, SmbCredential credential, ulong sessionId, Signer sessionSigner)
+        ConnectionInfo info,
+        SmbCredential credential,
+        ISecurityContextFactory factory,
+        ulong sessionId,
+        Signer sessionSigner)
     {
         ArgumentNullException.ThrowIfNull(info);
         ArgumentNullException.ThrowIfNull(sessionSigner);
         return info.SupportsMultichannel
-            ? new SessionSetup(info, credential, sessionId, binding: sessionSigner)
+            ? new SessionSetup(info, credential, factory, sessionId, binding: sessionSigner)
             : throw new SmbProtocolException("the connection does not support multichannel");
     }
 
@@ -142,8 +150,9 @@ public sealed class SessionSetup : IDisposable
     /// <c>STATUS_NETWORK_SESSION_EXPIRED</c> or the application asks for it. The session keeps its keys, so the driver
     /// signs (or encrypts) these requests with them and checks the responses as for any other request.
     /// </summary>
-    public static SessionSetup Reauthenticate(ConnectionInfo info, SmbCredential credential, ulong sessionId) =>
-        new(info, credential, sessionId, reauthentication: true);
+    public static SessionSetup Reauthenticate(
+        ConnectionInfo info, SmbCredential credential, ISecurityContextFactory factory, ulong sessionId) =>
+        new(info, credential, factory, sessionId, reauthentication: true);
 
     /// <summary>Produces the first request.</summary>
     public async ValueTask<SessionSetupRequest> StartAsync(CancellationToken cancellationToken = default)

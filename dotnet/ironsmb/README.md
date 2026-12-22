@@ -10,9 +10,10 @@ both.
 | `Devolutions.IronSmb.Crypto` | `ironsmb-crypto` | done: key derivation, signing, encryption |
 | `Devolutions.IronSmb.Connector` | `ironsmb-connector` | done: negotiation, session setup, message protection, options, paths |
 | `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | the client, with the DFS resolver; not QUIC |
+| `Devolutions.IronSmb.Server` | `ironsmb-server` | done: the test server |
 | `Devolutions.IronSmb.Tests` | the tests of every crate | follows |
 
-Not started: the test server, the proxy, the command-line tool, QUIC.
+Not started: the proxy, the command-line tool, QUIC.
 
 ```csharp
 await using var client = await SmbClient.ConnectAsync("fs1.example.com", new SmbClientOptions());
@@ -30,6 +31,24 @@ await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode
 `SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
 `SmbFile.AsStream` gives a stream.
 
+## Test server
+
+`SmbServer` shares local directories and named pipes, with signing, encryption, compression, leases, durable handles,
+multichannel and DFS. It is for tests: see its remarks.
+
+```csharp
+using var server = new SmbServer(new SmbServerOptions
+{
+    SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    Accounts = [new NetworkCredential("alice", password)],
+    Shares = [new SmbShare("data", directory)],
+});
+await server.ListenAsync(listener, cancellationToken);
+```
+
+`SmbServer.ServeAsync` serves one connection over any `Stream`. A named pipe is an `IPipeHandler`, which `AsyncPipe.Create`
+makes from an asynchronous method.
+
 ## Tests
 
 ```sh
@@ -40,6 +59,8 @@ Some tests need more, and are skipped without it:
 
 - Against the Rust server: build it with `cargo build -p ironsmb-server --example test_server` and set
   `IRONSMB_TEST_RUST_SERVER` to the program (`target/debug/examples/test_server`). The tests start and stop it.
+- The Rust client against the C# server: `cargo build -p ironsmb-cli`, and `IRONSMB_TEST_RUST_CLIENT` names the program
+  (`target/debug/ironsmb`).
 - Against a live server: `IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`, as for
   the Rust tests.
 
@@ -57,8 +78,10 @@ key derivation, which .NET does not have in this form, are written over its AES 
 - `SecurityPackage.Ntlm` sends NTLM without SPNEGO, which Windows and Samba accept and the Rust test server refuses. In Rust,
   NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
 - There is no login as the current Windows user, no workstation name, and no certificate authority for the KDC proxy among the
-  options. `SmbCredential.ContextFactory` takes any other `ISecurityContext`.
+  options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
 - A connection attempt times out after 30 seconds unless told otherwise.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.
 - `DfsResolver` reaches the servers that referrals name through `SmbClientOptions.Connector`, which takes the place of Rust's
   address resolver.
+- The test server handles one request at a time over all its connections, and has no log: `SmbServerOptions.OnConnectionFailed`
+  hears why a connection ended.
