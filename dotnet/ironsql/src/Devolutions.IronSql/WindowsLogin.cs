@@ -1,0 +1,136 @@
+using System.Net;
+using System.Net.Security;
+using System.Security.Authentication.ExtendedProtection;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronSql.Connector;
+
+namespace Devolutions.IronSql;
+
+/// <summary>
+/// The exchange of a Windows login: with sspi-rs for given credentials, and with the operating system, through .NET, for the
+/// current user.
+/// </summary>
+internal sealed class WindowsLogin : IDisposable
+{
+    private readonly ISecurityContext? _context;
+    private readonly NegotiateAuthentication? _system;
+
+    private WindowsLogin(ISecurityContext context) => _context = context;
+
+    private WindowsLogin(NegotiateAuthentication system) => _system = system;
+
+    /// <summary>
+    /// Starts the exchange, trying each service principal name in turn while the KDC does not know them.
+    /// </summary>
+    /// <param name="certificate">The certificate of the server (DER), to bind the login to, if any.</param>
+    /// <param name="binding">The same for the system's packages.</param>
+    public static async ValueTask<(WindowsLogin Login, byte[] Token)> Start(
+        bool async,
+        SspiCredentials credentials,
+        IReadOnlyList<string> servicePrincipalNames,
+        byte[]? certificate,
+        ChannelBinding? binding,
+        ClientOptions options,
+        CancellationToken cancellationToken)
+    {
+        for (var i = 0; ; i++)
+        {
+            var login = Create(credentials, servicePrincipalNames[i], certificate, binding, options);
+            try
+            {
+                return (login, await login.Step(async, [], cancellationToken).ConfigureAwait(false));
+            }
+            catch (SecurityContextException e) when (
+                e.Error == SecurityError.UnknownTarget && i + 1 < servicePrincipalNames.Count)
+            {
+                login.Dispose();
+            }
+            catch
+            {
+                login.Dispose();
+                throw;
+            }
+        }
+    }
+
+    public async ValueTask<byte[]> Step(bool async, byte[] token, CancellationToken cancellationToken)
+    {
+        if (_context is not null)
+        {
+            // A synchronous caller waits for the native library, which is synchronous too.
+            var step = _context.StepAsync(token, cancellationToken);
+            return (async ? await step.ConfigureAwait(false) : step.AsTask().GetAwaiter().GetResult()).Token.ToArray();
+        }
+
+        var answer = _system!.GetOutgoingBlob(token, out var status);
+        return status is NegotiateAuthenticationStatusCode.Completed or NegotiateAuthenticationStatusCode.ContinueNeeded
+            ? answer ?? []
+            : throw new SecurityContextException(
+                status == NegotiateAuthenticationStatusCode.TargetUnknown
+                    ? SecurityError.UnknownTarget
+                    : SecurityError.LogonDenied,
+                $"the system could not authenticate the current user: {status}");
+    }
+
+    public void Dispose()
+    {
+        _context?.Dispose();
+        _system?.Dispose();
+    }
+
+    private static WindowsLogin Create(
+        SspiCredentials credentials,
+        string servicePrincipalName,
+        byte[]? certificate,
+        ChannelBinding? binding,
+        ClientOptions options)
+    {
+        var hasUser = credentials.UserName.Length != 0;
+        var account = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain ?? "");
+        if (credentials.Backend == SspiBackend.System || (credentials.Backend == SspiBackend.Auto && !hasUser))
+        {
+            return new WindowsLogin(new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+            {
+                Package = credentials.Package switch
+                {
+                    SspiPackage.Kerberos => "Kerberos",
+                    SspiPackage.Ntlm => "NTLM",
+                    _ => "Negotiate",
+                },
+                Credential = hasUser ? account : CredentialCache.DefaultNetworkCredentials,
+                TargetName = servicePrincipalName,
+                Binding = binding,
+                RequiredProtectionLevel = ProtectionLevel.None,
+
+                // What SqlClient asks for: linked servers may need the user's identity.
+                AllowedImpersonationLevel = System.Security.Principal.TokenImpersonationLevel.Delegation,
+            }));
+        }
+
+        if (!hasUser)
+        {
+            throw new InvalidOperationException("a Windows login without the system's security packages needs a user name");
+        }
+
+        if (credentials.KdcProxyCertificate is not null || credentials.KdcProxyExcludeSystemRoots)
+        {
+            throw new NotSupportedException("the system must trust the certificate of the KDC proxy");
+        }
+
+        return new WindowsLogin(options.SecurityContextFactory.CreateClient(new ClientSecurityOptions
+        {
+            Package = credentials.Package switch
+            {
+                SspiPackage.Kerberos => SecurityPackage.Kerberos,
+                SspiPackage.Ntlm => SecurityPackage.Ntlm,
+                _ => SecurityPackage.Negotiate,
+            },
+            Credential = account,
+            TargetName = servicePrincipalName,
+            KdcUrl = credentials.KdcUrl is { } url ? new Uri(url) : null,
+            ChannelBinding = certificate is null ? null : Certificates.ChannelBinding(certificate),
+            Sign = false,
+            Encrypt = false,
+        }));
+    }
+}

@@ -1,0 +1,115 @@
+using System.IO.Pipes;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+
+namespace Devolutions.IronSql;
+
+/// <summary>
+/// The bytes under the TDS packets. Every operation takes <c>async</c>: without it, it is really synchronous, and its task
+/// is complete when it returns.
+/// </summary>
+internal abstract class Transport
+{
+    public abstract bool IsEncrypted { get; }
+
+    /// <summary>Reads some bytes; 0 at the end. One reader at a time.</summary>
+    public abstract ValueTask<int> Read(bool async, Memory<byte> buffer);
+
+    /// <summary>
+    /// Writes one packet, whole, and flushes it. SQL Server reads one packet per TLS record: a record that holds part of a
+    /// packet, or two packets, ends the session (error 4014). One writer at a time, along with a reader.
+    /// </summary>
+    public abstract ValueTask Write(bool async, ReadOnlyMemory<byte> packet);
+
+    /// <summary>
+    /// Whether an idle connection is still open, without waiting. No data is expected then, so data also means that it is
+    /// of no more use.
+    /// </summary>
+    public abstract bool IsAlive();
+
+    /// <summary>
+    /// Closes the connection from any thread: the operations in progress fail. That is how a timeout ends one that waits,
+    /// synchronous or not.
+    /// </summary>
+    public abstract void Abort();
+
+    /// <summary>Closes the connection, or this session of it.</summary>
+    public abstract ValueTask Close(bool async);
+}
+
+/// <summary>A connection of its own.</summary>
+/// <param name="stream">The stream to read and write: TLS, or the connection itself.</param>
+/// <param name="connection">The connection.</param>
+internal sealed partial class StreamTransport(Stream stream, Stream connection, bool encrypted) : Transport
+{
+    public override bool IsEncrypted => encrypted;
+
+    public override ValueTask<int> Read(bool async, Memory<byte> buffer) =>
+        async ? stream.ReadAsync(buffer) : new ValueTask<int>(stream.Read(buffer.Span));
+
+    public override async ValueTask Write(bool async, ReadOnlyMemory<byte> packet)
+    {
+        if (async)
+        {
+            await stream.WriteAsync(packet).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            stream.Write(packet.Span);
+            stream.Flush();
+        }
+    }
+
+    public override bool IsAlive()
+    {
+        try
+        {
+            return connection switch
+            {
+                NetworkStream network => !network.Socket.Poll(0, SelectMode.SelectRead),
+                NamedPipeClientStream pipe when OperatingSystem.IsWindows() =>
+                    PeekNamedPipe(pipe.SafePipeHandle, 0, 0, 0, out var available, 0) && available == 0,
+
+                // Nothing tells for the stream of an application, short of reading it.
+                _ => connection.CanRead,
+            };
+        }
+        catch (Exception e) when (e is SocketException or ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    public override void Abort() => connection.Dispose();
+
+    public override async ValueTask Close(bool async)
+    {
+        try
+        {
+            if (async)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            else
+            {
+                connection.Dispose();
+            }
+        }
+        catch (IOException)
+        {
+            // It was going away anyway.
+        }
+
+        if (!ReferenceEquals(stream, connection))
+        {
+            stream.Dispose(); // Only its keys are left.
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PeekNamedPipe(SafeHandle pipe, nint buffer, uint size, nint read, out uint available, nint left);
+}

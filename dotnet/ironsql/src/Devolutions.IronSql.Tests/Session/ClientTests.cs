@@ -1,0 +1,506 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSql.Connector;
+using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Server;
+using Xunit;
+
+namespace Devolutions.IronSql.Tests.Session;
+
+/// <summary>The client against the test server.</summary>
+public sealed class ClientTests
+{
+    private static readonly CancellationToken NoToken = CancellationToken.None;
+
+    /// <summary>Answers a batch with its length, a statement with that of its parameter plus 10.</summary>
+    internal static DelegateHandler Lengths() => new((_, query) => query.Sql switch
+    {
+        "SELECT @P1" => [Reply.Scalar("n", query.Parameter("@P1")!.Value.AsString().Length + 10)],
+        "WAIT" => [Reply.Scalar("n", 1), new Reply.Delay(TimeSpan.FromSeconds(60))],
+        "SELECT TOP 0 * FROM t" => [new Reply.Rows([new ColumnMetadata("v", TypeInfo.FromSqlType("nvarchar(max)")!)], [])],
+        _ => [Reply.Scalar("n", query.Sql.Length)],
+    })
+    {
+        OnBulkLoad = (_, load) => [new Reply.Count((ulong)load.Rows.Count)],
+    };
+
+    internal static SqlConfig Config(SqlServer server, string settings = "") => SqlConfig.FromConnectionString(
+        $"Server=tcp:{server.DataSource};User Id=sa;Password=secret;TrustServerCertificate=True;Encrypt=Optional;{settings}");
+
+    private static SqlServer Start(SqlHandler handler, SqlServerOptions? options = null) =>
+        SqlServer.Start(handler, (options ?? new()) with { Certificate = TestTdsClient.Certificate });
+
+    private static async Task<SqlValue> Scalar(bool async, Client client, ValueTask sent)
+    {
+        SqlValue? value = null;
+        Assert.True(async || sent.IsCompleted, "a synchronous call went on elsewhere");
+        await sent;
+        while (await client.Next(async, NoToken) is { } item)
+        {
+            value ??= (item as QueryItem.Row)?.Value[0];
+        }
+
+        return value!.Value;
+    }
+
+    /// <summary>
+    /// The server refuses a TLS record that does not hold exactly one packet, as SQL Server does: whatever the size of a
+    /// request, the packet size, the encryption and MARS, a packet is a record.
+    /// </summary>
+    [Theory]
+    [InlineData("Encrypt=Mandatory", 16_383)]
+    [InlineData("Encrypt=Mandatory;MultipleActiveResultSets=True", 16_368)]
+    [InlineData("Encrypt=Strict", 16_383)]
+    [InlineData("Encrypt=Strict;MultipleActiveResultSets=True", 16_368)]
+    [InlineData("Encrypt=Optional", 32_767)]
+    [InlineData("Encrypt=Optional;MultipleActiveResultSets=True", 32_767)]
+    public async Task A_packet_is_a_tls_record(string settings, int limit)
+    {
+        var records = new ConcurrentQueue<ClientRecord>();
+        await using var server = Start(Lengths(), new SqlServerOptions
+        {
+            Acceptor = new AcceptorOptions { Mars = true },
+            OnClientRecord = records.Enqueue,
+        });
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, _, _, _) => true,
+        };
+        foreach (var requested in new[] { 512, 4096, 16_383, 16_384, 32_767 })
+        {
+            foreach (var async in new[] { true, false })
+            {
+                await using var client = await Client.Connect(
+                    async, Config(server, $"{settings};Packet Size={requested}"), options, NoToken);
+                Assert.Equal(Math.Min(requested, limit), client.Info.PacketSize);
+                await SendRequests(async, client);
+                if (settings.Contains("Multiple", StringComparison.Ordinal))
+                {
+                    await using var session = await client.OpenSession(async);
+                    await SendRequests(async, session);
+                }
+            }
+        }
+
+        Assert.All(records, record => Assert.True(record.IsOnePacket));
+        Assert.NotEmpty(records);
+    }
+
+    /// <summary>Every kind of request, of sizes around those of a packet, a record and Android's 2,048 bytes.</summary>
+    private static async Task SendRequests(bool async, Client client)
+    {
+        var size = client.Info.PacketSize;
+        foreach (var around in new[] { 2048, size, 16_384, 2 * size })
+        {
+            for (var offset = 0; offset < 6; offset++)
+            {
+                // UTF-16 after 22 bytes of headers: packets end just before and after the limit.
+                var text = new string('x', Math.Max(1, ((around - 30) / 2) + offset));
+                Assert.Equal(text.Length, (await Scalar(async, client, client.SendBatch(async, text, NoToken))).AsInt());
+                var call = RpcCall.ExecuteSql("SELECT @P1", text);
+                Assert.Equal(
+                    text.Length + 10,
+                    (await Scalar(async, client, client.SendCall(async, call, "", NoToken))).AsInt());
+            }
+        }
+
+        var bulk = await BulkInsert.Start(async, client, "t", _ => new BulkOptions(), NoToken);
+        for (var i = 0; i < 40; i++)
+        {
+            await bulk.WriteRow(async, new SqlValue[] { new string('x', 2_500) }, NoToken);
+        }
+
+        Assert.Equal(40ul, await bulk.Complete(async, NoToken));
+        await client.Manage(async, new TmRequest.Begin(TdsIsolationLevel.ReadCommitted, ""), NoToken);
+        Assert.True(client.InTransaction);
+        await client.Manage(async, new TmRequest.Commit(""), NoToken);
+        Assert.False(client.InTransaction);
+
+        await client.SendBatch(async, "WAIT", NoToken);
+        Assert.IsType<QueryItem.ResultSet>(await client.Next(async, NoToken));
+        client.Cancel();
+        await Assert.ThrowsAsync<SqlException>(async () =>
+        {
+            while (await client.Next(async, NoToken) is not null)
+            {
+            }
+        });
+        Assert.Equal(5, (await Scalar(async, client, client.SendBatch(async, "after", NoToken))).AsInt());
+    }
+
+    [Theory]
+    [InlineData("Encrypt=Mandatory;TrustServerCertificate=False", false)]
+    [InlineData("Encrypt=Mandatory;TrustServerCertificate=True", true)]
+    [InlineData("Encrypt=Strict;TrustServerCertificate=True", false)]
+    [InlineData("Encrypt=Optional;TrustServerCertificate=False", true)]
+    public async Task Checks_the_certificate(string settings, bool isAccepted)
+    {
+        await using var server = Start(Lengths());
+        if (isAccepted)
+        {
+            await using var client = await Client.ConnectAsync(Config(server, settings));
+            return;
+        }
+
+        var error = await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(Config(server, settings)));
+        Assert.True(error.IsConnectionError);
+
+        // The application decides, and sees what is wrong.
+        var errors = SslPolicyErrors.None;
+        X509Certificate? seen = null;
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, certificate, _, policyErrors) =>
+            {
+                (seen, errors) = (certificate, policyErrors);
+                return true;
+            },
+        };
+        await using var accepted = await Client.ConnectAsync(Config(server, settings), options);
+        Assert.NotEqual(SslPolicyErrors.None, errors);
+        Assert.Equal(TestTdsClient.Certificate.GetCertHashString(), seen!.GetCertHashString());
+        Assert.Equal(TestTdsClient.Certificate.RawData, accepted.Certificate);
+    }
+
+    [Fact]
+    public async Task Compares_with_the_server_certificate_file()
+    {
+        await using var server = Start(Lengths());
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, TestTdsClient.Certificate.Export(X509ContentType.Cert));
+            var settings = $"Encrypt=Strict;TrustServerCertificate=False;ServerCertificate={path}";
+            await using var client = await Client.ConnectAsync(Config(server, settings));
+
+            using var other = TestTdsClient.CreateCertificate();
+            await File.WriteAllBytesAsync(path, other.Export(X509ContentType.Cert));
+            await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(Config(server, settings)));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>A stream that is TLS already gets no other TLS, and the login says so to nobody.</summary>
+    [Fact]
+    public async Task Goes_over_the_stream_of_the_application()
+    {
+        await using var server = Start(Lengths());
+        var connector = new Redirect(server.LocalEndPoint, isTlsTerminated: true)
+        {
+            Wrap = stream =>
+            {
+                var tls = new SslStream(stream);
+                tls.AuthenticateAsClient(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "gateway",
+                    ApplicationProtocols = [new SslApplicationProtocol("tds/8.0")],
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true,
+                });
+                return tls;
+            },
+        };
+        var config = SqlConfig.FromConnectionString("Server=sql.example,1444;User Id=sa;Password=secret;Encrypt=Strict;Packet Size=32767");
+        await using var client = await Client.ConnectAsync(config, new ClientOptions { StreamConnector = connector });
+        Assert.Equal(("sql.example", 1444), Assert.Single(connector.Asked));
+        Assert.Equal(16_383, client.Info.PacketSize);
+        await SendRequests(async: true, client);
+    }
+
+    [Fact]
+    public async Task Reports_failures_as_sql_client()
+    {
+        await using (var server = Start(new DelegateHandler((_, _) => [new Reply.Error(50_000, "no")])
+        {
+            Accounts = new LoginAccounts { SqlLogins = [new NetworkCredential("sa", "other")] },
+        }))
+        {
+            var refused = await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(Config(server)));
+            Assert.Equal(18_456, refused.Number);
+            Assert.Equal(14, refused.Class);
+            Assert.Equal(unchecked((int)0x80131904), refused.ErrorCode);
+        }
+
+        // Nobody listens at the port of a socket that is only bound.
+        using var closed = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        closed.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)closed.LocalEndPoint!).Port;
+        var error = await Assert.ThrowsAsync<SqlException>(() =>
+            Client.ConnectAsync(SqlConfig.FromConnectionString($"Server=tcp:127.0.0.1,{port};User Id=a;Password=b")));
+        Assert.True(error.IsConnectionError);
+        Assert.Equal(20, error.Class);
+    }
+
+    /// <summary>A server that says nothing: connecting ends at its timeout, and so does a cancellation.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Gives_up_on_a_mute_server(bool async)
+    {
+        using var mute = new TcpListener(IPAddress.Loopback, 0);
+        mute.Start();
+        var port = ((IPEndPoint)mute.LocalEndpoint).Port;
+        var config = SqlConfig.FromConnectionString(
+            $"Server=tcp:127.0.0.1,{port};User Id=a;Password=b;Connect Timeout=1;ConnectRetryCount=0");
+        var elapsed = Stopwatch.StartNew();
+        var error = await Assert.ThrowsAsync<SqlException>(async () => await Client.Connect(async, config, new(), NoToken));
+        Assert.Equal(-2, error.Number);
+        Assert.InRange(elapsed.Elapsed.TotalSeconds, 0.9, 5);
+
+        using var source = new CancellationTokenSource(200);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await Client.Connect(async, config with { ConnectTimeout = TimeSpan.Zero }, new(), source.Token));
+
+        // The attention gets no answer either.
+        await using var server = SqlServer.Start(Lengths());
+        var relay = new Redirect(server.LocalEndPoint) { Wrap = stream => new MuteStream(stream) };
+        await using var client = await Client.Connect(
+            async,
+            Config(server),
+            new ClientOptions { StreamConnector = relay, CancelTimeout = TimeSpan.FromSeconds(1) },
+            NoToken);
+        client.CommandTimeout = TimeSpan.FromSeconds(1);
+        MuteStream.IsMute = true;
+        try
+        {
+            elapsed.Restart();
+            await client.SendBatch(async, "WAIT", NoToken);
+            error = await Assert.ThrowsAsync<SqlException>(async () => await client.Next(async, NoToken));
+            Assert.Equal(-2, error.Number);
+            Assert.InRange(elapsed.Elapsed.TotalSeconds, 1.8, 6);
+            Assert.True(client.IsBroken);
+        }
+        finally
+        {
+            MuteStream.IsMute = false;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Follows_the_route(bool async)
+    {
+        await using var target = SqlServer.Start(Lengths());
+        var routed = 0;
+        await using var gateway = SqlServer.Start(new DelegateHandler((_, _) => [])
+        {
+            OnLogin = _ =>
+            {
+                Interlocked.Increment(ref routed);
+                return new LoginDecision.Route(new EnvChangeToken.Routing("127.0.0.1", (ushort)target.LocalEndPoint.Port));
+            },
+        });
+        await using var client = await Client.Connect(async, Config(gateway), new(), NoToken);
+        Assert.Equal(1, routed);
+        Assert.Equal(1, (await Scalar(async, client, client.SendBatch(async, "x", NoToken))).AsInt());
+
+        // A server that routes to itself is not followed for ever.
+        SqlServer? self = null;
+        await using var loop = self = SqlServer.Start(new DelegateHandler((_, _) => [])
+        {
+            OnLogin = _ => new LoginDecision.Route(
+                new EnvChangeToken.Routing("127.0.0.1", (ushort)self!.LocalEndPoint.Port)),
+        });
+        await Assert.ThrowsAsync<SqlException>(async () => await Client.Connect(async, Config(loop), new(), NoToken));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Recovers_an_idle_session(bool async)
+    {
+        await using var server = SqlServer.Start(new DelegateHandler((session, query) => query.Sql switch
+        {
+            "UNSAFE" => Unsafe(session),
+            "SET X" => SetState(session),
+            "STATE" => [Reply.Scalar("s", $"{session.Database} {session.GetState(7)?[0]} {session.Recovered is not null}")],
+            _ when query.Sql.StartsWith("USE ", StringComparison.Ordinal) =>
+                [new Reply.EnvChange(new EnvChangeToken.Text(EnvChangeToken.TextKind.Database, query.Sql[4..], session.Database)), new Reply.Done()],
+            _ => [new Reply.Done()],
+        }));
+        await using var client = await Client.Connect(async, Config(server), new(), NoToken);
+        await Run("USE inventory");
+        await Run("SET X");
+        Assert.Equal("inventory 5 False", await State());
+
+        server.DropConnections();
+        await Task.Delay(100);
+        Assert.Equal("inventory 5 True", await State());
+        Assert.Equal("inventory", client.Database);
+        Assert.Equal(1, client.Reconnections);
+
+        // What the server cannot restore is lost with the connection.
+        await Run("UNSAFE");
+        server.DropConnections();
+        await Task.Delay(100);
+        var error = await Assert.ThrowsAsync<SqlException>(State);
+        Assert.True(error.IsConnectionError);
+        Assert.True(client.IsBroken);
+
+        async Task<string> State() => (await Scalar(async, client, client.SendBatch(async, "STATE", NoToken))).AsString();
+
+        async Task Run(string sql)
+        {
+            await client.SendBatch(async, sql, NoToken);
+            await client.Complete(async, NoToken);
+        }
+
+        static Reply[] SetState(ServerSession session)
+        {
+            session.SetState(7, [5]);
+            return [new Reply.Done()];
+        }
+
+        static Reply[] Unsafe(ServerSession session)
+        {
+            session.SetRecoverable(false);
+            return [new Reply.Done()];
+        }
+    }
+
+    /// <summary>One token request at a time for an identity, and a token that serves until it expires.</summary>
+    [Fact]
+    public async Task Asks_the_application_for_entra_tokens()
+    {
+        var tokens = new ConcurrentQueue<string>();
+        await using var server = Start(
+            new DelegateHandler((_, _) => [Reply.Scalar("n", 1)])
+            {
+                OnLogin = request =>
+                {
+                    tokens.Enqueue(((LoginCredentials.AccessToken)request.Credentials).Token);
+                    return new LoginDecision.Accept();
+                },
+            },
+            new SqlServerOptions { Acceptor = new AcceptorOptions { FedAuthRequired = true } });
+        var requests = 0;
+        var options = new ClientOptions
+        {
+            CertificateValidation = (_, _, _, _) => true,
+            TokenProvider = async (request, token) =>
+            {
+                Interlocked.Increment(ref requests);
+                await Task.Delay(100, token);
+                return new EntraToken("opened sesame", DateTimeOffset.UtcNow.AddHours(1));
+            },
+        };
+        var config = SqlConfig.FromConnectionString(
+            $"Server=tcp:{server.DataSource};Authentication=Active Directory Interactive;User Id=a@b.example;Encrypt=True");
+        var clients = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => Client.ConnectAsync(config, options)));
+        foreach (var client in clients)
+        {
+            await client.DisposeAsync();
+        }
+
+        Assert.Equal(1, requests);
+        Assert.Equal(5, tokens.Count);
+        Assert.All(tokens, token => Assert.Equal("opened sesame", token));
+    }
+
+    /// <summary>Sessions of one connection, used from many threads at once.</summary>
+    [Theory]
+    [InlineData("Encrypt=Mandatory")]
+    [InlineData("Encrypt=Optional")]
+    public async Task Runs_many_mars_sessions(string settings)
+    {
+        await using var server = Start(
+            new DelegateHandler((_, query) =>
+            [
+                Reply.Table(["n"], [.. Enumerable.Range(0, 5000).Select(i => new SqlValue[] { i + query.Sql.Length })]),
+            ]),
+            new SqlServerOptions { Acceptor = new AcceptorOptions { Mars = true } });
+        await using var client = await Client.ConnectAsync(Config(server, $"{settings};MultipleActiveResultSets=True"));
+        await Task.WhenAll(Enumerable.Range(1, 12).Select(n => Task.Run(async () =>
+        {
+            var async = n % 2 == 0;
+            await using var session = await client.OpenSession(async);
+            for (var i = 0; i < 5; i++)
+            {
+                await session.SendBatch(async, new string('x', n * 3000), NoToken);
+                var expected = n * 3000;
+                while (await session.Next(async, NoToken) is { } item)
+                {
+                    if (item is QueryItem.Row row)
+                    {
+                        Assert.Equal(expected++, row.Value.Get<int>(0));
+                    }
+                }
+
+                Assert.Equal((n * 3000) + 5000, expected);
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+    }
+
+    /// <summary>Connects elsewhere than asked.</summary>
+    private sealed class Redirect(IPEndPoint target, bool isTlsTerminated = false) : IStreamConnector
+    {
+        public ConcurrentQueue<(string Host, int Port)> Asked { get; } = new();
+
+        public Func<Stream, Stream> Wrap { get; init; } = stream => stream;
+
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        {
+            Asked.Enqueue((host, port));
+            var connected = await TcpStreamConnector.Instance.ConnectAsync(
+                target.Address.ToString(), target.Port, cancellationToken);
+            return new ConnectedStream(Wrap(connected.Stream), isTlsTerminated);
+        }
+    }
+
+    /// <summary>Loses what is written, for as long as it is mute.</summary>
+    private sealed class MuteStream(Stream inner) : Stream
+    {
+        public static volatile bool IsMute;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            inner.ReadAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (!IsMute)
+            {
+                inner.Write(buffer, offset, count);
+            }
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            IsMute ? ValueTask.CompletedTask : inner.WriteAsync(buffer, cancellationToken);
+
+        protected override void Dispose(bool disposing)
+        {
+            inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+}

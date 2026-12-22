@@ -58,6 +58,11 @@ public enum SspiBackend
 /// <summary>How to reach the server.</summary>
 public enum SqlTransport
 {
+    /// <summary>
+    /// TCP. For an instance of this computer given without a port, its named pipe first: SQL Server Express has nothing
+    /// else by default.
+    /// </summary>
+    Auto,
     Tcp,
     NamedPipe,
 }
@@ -285,6 +290,10 @@ public sealed record SqlConfig
     /// <summary>Whether <c>ConnectionString</c> still shows the password once the connection is open.</summary>
     public bool PersistSecurityInfo { get; init; }
 
+    /// <summary>The pipe to connect to: the given one, or that of the instance.</summary>
+    public string EffectivePipeName =>
+        PipeName ?? (Instance is null ? @"sql\query" : $@"MSSQL${Instance.ToUpperInvariant()}\sql\query");
+
     /// <summary>The name to check the server's certificate against.</summary>
     public string TlsServerName => HostNameInCertificate ?? Host;
 
@@ -324,6 +333,7 @@ public sealed record SqlConfig
         string user = "", password = "";
         string? domain = null, authentication = null, accessToken = null;
         var integrated = false;
+        var transport = SqlTransport.Auto;
         bool? channelBinding = null;
         var sspi = new SspiCredentials();
 
@@ -409,6 +419,14 @@ public sealed record SqlConfig
                 case Keywords.PacketSize:
                     config = config with { PacketSize = Int(keyword, value, Packet.MinSize, 32_768) };
                     break;
+                case Keywords.NetworkLibrary:
+                    transport = value.ToLowerInvariant() switch
+                    {
+                        "dbmssocn" => SqlTransport.Tcp,
+                        "dbnmpntw" or "dbmslpcn" => SqlTransport.NamedPipe,
+                        _ => throw Invalid(keyword),
+                    };
+                    break;
                 case Keywords.ApplicationIntent:
                     config = config with
                     {
@@ -481,6 +499,12 @@ public sealed record SqlConfig
             throw new ArgumentException($"{Keywords.MinPoolSize} is larger than {Keywords.MaxPoolSize}");
         }
 
+        if (config.Transport == SqlTransport.Auto)
+        {
+            // What the server's name says wins.
+            config = config with { Transport = transport };
+        }
+
         return config with
         {
             Credentials = Combine(user, password, authentication, accessToken, integrated, sspi with
@@ -498,7 +522,7 @@ public sealed record SqlConfig
     public SqlConfig WithServer(string dataSource)
     {
         var value = dataSource.Trim();
-        var transport = SqlTransport.Tcp;
+        var transport = SqlTransport.Auto;
         var colon = value.IndexOf(':');
         if (colon > 0 && !value.StartsWith('[') && value.IndexOf(':', colon + 1) < 0)
         {
@@ -515,6 +539,7 @@ public sealed record SqlConfig
         else if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase))
         {
             value = value[4..].Trim(); // An IPv6 address.
+            transport = SqlTransport.Tcp;
         }
 
         if (value.StartsWith(@"\\", StringComparison.Ordinal))
@@ -595,15 +620,25 @@ public sealed record SqlConfig
         SspiPackage? package = null;
         if (authentication is not null && method is null)
         {
-            package = string.Concat(authentication.Where(c => !char.IsWhiteSpace(c))).ToLowerInvariant() switch
+            package = authentication.Replace(" ", "").ToLowerInvariant() switch
             {
                 "ntlm" => SspiPackage.Ntlm,
                 "kerberos" => SspiPackage.Kerberos,
                 "negotiate" or "windows" => SspiPackage.Negotiate,
-                "sqlpassword" => null,
-                "notspecified" => null,
+                "sqlpassword" or "notspecified" => null,
                 _ => throw Invalid(Keywords.Authentication),
             };
+        }
+
+        if (integrated && (method is not null || (authentication is not null && IsSqlPassword(authentication))))
+        {
+            throw new ArgumentException($"Cannot use '{Keywords.Authentication}' with '{Keywords.IntegratedSecurity}'.");
+        }
+
+        if (method == EntraMethod.Integrated && password.Length != 0)
+        {
+            throw new ArgumentException(
+                $"Cannot use '{Keywords.Authentication}=Active Directory Integrated' with '{Keywords.Password}'.");
         }
 
         if (accessToken is not null)
@@ -627,6 +662,9 @@ public sealed record SqlConfig
             })
             : new SqlCredentials.Login(user, password);
     }
+
+    private static bool IsSqlPassword(string authentication) =>
+        authentication.Replace(" ", "").Equals("SqlPassword", StringComparison.OrdinalIgnoreCase);
 
     private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
 

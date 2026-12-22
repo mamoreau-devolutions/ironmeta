@@ -1,0 +1,41 @@
+using System.Net.Security;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronSql.Connector;
+
+namespace Devolutions.IronSql;
+
+/// <summary>Gets a token for a Microsoft Entra ID login.</summary>
+public delegate ValueTask<EntraToken> EntraTokenProvider(EntraTokenRequest request, CancellationToken cancellationToken);
+
+/// <summary>What an application supplies to connections, besides their settings.</summary>
+public sealed record ClientOptions
+{
+    /// <summary>
+    /// Opens the connections, to go through a tunnel or Devolutions Gateway. Without one: TCP, and named pipes. It gets the
+    /// host and the port to reach; the certificate and the service principal name are still checked against the server's
+    /// name.
+    /// </summary>
+    public IStreamConnector? StreamConnector { get; init; }
+
+    /// <summary>
+    /// Decides on the certificate of the server, with what was found wrong with it. It is not asked about certificates that
+    /// need no decision: valid, pinned, or trusted by the settings. It may take its time, for instance to ask the user: the
+    /// connect timeout stops meanwhile.
+    /// </summary>
+    public RemoteCertificateValidationCallback? CertificateValidation { get; init; }
+
+    /// <summary>
+    /// Gets tokens for logins with Microsoft Entra ID. One request at a time is made for an identity, so that a pool that
+    /// fills up prompts once. The connect timeout stops meanwhile.
+    /// </summary>
+    public EntraTokenProvider? TokenProvider { get; init; }
+
+    /// <summary>Creates the security contexts of Windows logins with given credentials.</summary>
+    public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+
+    /// <summary>
+    /// How long the server has to acknowledge that a command was cancelled, or timed out, before the connection closes.
+    /// </summary>
+    public TimeSpan CancelTimeout { get; init; } = TimeSpan.FromSeconds(5);
+}

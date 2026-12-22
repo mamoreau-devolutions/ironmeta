@@ -1,0 +1,351 @@
+using System.Data;
+using System.Data.Common;
+using System.Data.SqlTypes;
+using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Server;
+using Xunit;
+
+namespace Devolutions.IronSql.Tests.Session;
+
+/// <summary>The ADO.NET classes against the test server.</summary>
+public sealed class AdoTests
+{
+    private static readonly SqlServer Shared = SqlServer.Start(
+        new DelegateHandler((_, query) => query.Sql switch
+        {
+            "rows" => Numbers(3),
+            "two" => [.. Numbers(2), Reply.Table(["s"], ["x"])],
+            "none" => Numbers(0),
+            "fail" => [new Reply.Error(50_000, "bad")],
+            "row, fail" => [Reply.Scalar("n", 1), new Reply.Error(50_000, "bad"), new Reply.Error(50_001, "worse")],
+            "wait" => [new Reply.Delay(TimeSpan.FromSeconds(60))],
+            "endless" => [new Reply.Rows([Int("n")], Endless(TimeSpan.Zero))],
+            "slow" => [new Reply.Rows([Int("n")], Endless(TimeSpan.FromSeconds(2)))],
+            "info" => [new Reply.Info(5, "hello"), new Reply.Count(4), new Reply.Count(3)],
+            "close" => [new Reply.Close()],
+            _ when query.Parameter("@p") is { } value => [Reply.Scalar("p", value)],
+            _ => [Reply.Scalar("sql", query.Sql)],
+        }),
+        new SqlServerOptions
+        {
+            Certificate = TestTdsClient.Certificate,
+            Acceptor = new() { Mars = true },
+        });
+
+    private static int _pools;
+
+    private static string Settings(string more = "") =>
+        $"Server=tcp:{Shared.DataSource};User Id=sa;Password=secret;TrustServerCertificate=True;"
+        + $"Application Name=test{Interlocked.Increment(ref _pools)};{more}";
+
+    private static ColumnMetadata Int(string name) => new(name, TypeInfo.FromSqlType("int")!);
+
+    private static Reply[] Numbers(int count) =>
+        [new Reply.Rows([Int("n"), Int("N")], Enumerable.Range(1, count).Select(i => new SqlValue[] { i, i * 10 }))];
+
+    /// <summary>Rows, with a pause after each few packets.</summary>
+    private static IEnumerable<SqlValue[]> Endless(TimeSpan pause)
+    {
+        for (var i = 0; ; i++)
+        {
+            if (i % 10_000 == 9_999)
+            {
+                Thread.Sleep(pause);
+            }
+
+            yield return [i];
+        }
+    }
+
+    private static SqlConnection Open(string more = "")
+    {
+        var connection = new SqlConnection(Settings(more));
+        connection.Open();
+        return connection;
+    }
+
+    private static SqlCommand Command(SqlConnection connection, string sql, object? value = null)
+    {
+        var command = new SqlCommand(sql, connection);
+        if (value is not null)
+        {
+            command.Parameters.AddWithValue("@p", value);
+        }
+
+        return command;
+    }
+
+    [Fact]
+    public void Reads_rows_and_results()
+    {
+        using var connection = Open();
+        using var reader = Command(connection, "two").ExecuteReader();
+        Assert.True(reader.HasRows);
+        Assert.Equal(2, reader.FieldCount);
+        Assert.Equal(typeof(int), reader.GetFieldType(0));
+        Assert.Equal((0, 1), (reader.GetOrdinal("n"), reader.GetOrdinal("N")));
+        Assert.Throws<InvalidOperationException>(() => reader.GetInt32(0));
+        Assert.True(reader.Read());
+        Assert.Equal((1, 10), (reader.GetInt32(0), reader["N"]));
+        Assert.Throws<InvalidCastException>(() => reader.GetString(0));
+        Assert.True(reader.Read());
+        Assert.False(reader.Read());
+        Assert.True(reader.NextResult());
+        Assert.True(reader.Read());
+        Assert.Equal("x", reader.GetString(0));
+        Assert.False(reader.NextResult());
+    }
+
+    [Fact]
+    public void Fills_tables()
+    {
+        using var connection = Open();
+        var set = new DataSet();
+        Assert.Equal(2, new SqlDataAdapter(Command(connection, "two")).Fill(set));
+        Assert.Equal(2, set.Tables.Count);
+        Assert.Equal([1, 2], set.Tables[0].AsEnumerable().Select(row => row.Field<int>("n")));
+
+        // The adapter opens a closed connection, and closes it again.
+        connection.Close();
+        var table = new DataTable();
+        Assert.Equal(3, new SqlDataAdapter(Command(connection, "rows")).Fill(table));
+        Assert.Equal(ConnectionState.Closed, connection.State);
+    }
+
+    [Theory]
+    [InlineData(CommandBehavior.SingleRow)]
+    [InlineData(CommandBehavior.SingleResult)]
+    public void Limits_what_a_reader_shows(CommandBehavior behavior)
+    {
+        using var connection = Open();
+        using var reader = Command(connection, "two").ExecuteReader(behavior | CommandBehavior.CloseConnection);
+        Assert.True(reader.Read());
+        Assert.Equal(behavior == CommandBehavior.SingleResult, reader.Read());
+        Assert.False(reader.NextResult());
+        reader.Close();
+        Assert.Equal(ConnectionState.Closed, connection.State);
+    }
+
+    [Theory]
+    [InlineData(DayOfWeek.Friday, 5)]
+    [InlineData((byte)3, (byte)3)]
+    [InlineData(1.5f, 1.5f)]
+    [InlineData("é😀", "é😀")]
+    [InlineData('x', "x")]
+    [InlineData(true, true)]
+    public void Sends_parameters(object value, object expected)
+    {
+        using var connection = Open();
+        Assert.Equal(expected, Command(connection, "@p", value).ExecuteScalar());
+    }
+
+    [Fact]
+    public void Sends_null_and_sql_types()
+    {
+        using var connection = Open();
+        Assert.Equal(DBNull.Value, Command(connection, "@p", DBNull.Value).ExecuteScalar());
+        Assert.Equal(1.50m, Command(connection, "@p", new SqlDecimal(1.50m)).ExecuteScalar());
+        Assert.Equal(Guid.Empty, Command(connection, "@p", Guid.Empty).ExecuteScalar());
+        var date = new DateTime(2024, 2, 29, 23, 59, 59, 997);
+        Assert.Equal(date, Command(connection, "@p", date).ExecuteScalar());
+        Assert.Throws<SqlTypeException>(() => Command(connection, "@p", DateTime.MinValue).ExecuteScalar());
+    }
+
+    [Fact]
+    public void Counts_rows_and_raises_messages()
+    {
+        using var connection = Open();
+        var messages = new List<string>();
+        connection.InfoMessage += (_, e) => messages.Add(e.Message);
+        Assert.Equal(7, Command(connection, "info").ExecuteNonQuery());
+        Assert.Equal(["hello"], messages);
+        Assert.Equal(-1, Command(connection, "rows").ExecuteNonQuery());
+        Assert.Null(Command(connection, "none").ExecuteScalar());
+    }
+
+    [Fact]
+    public async Task Tells_errors_of_the_server()
+    {
+        using var connection = Open();
+        var error = await Assert.ThrowsAsync<SqlException>(() => Command(connection, "fail").ExecuteNonQueryAsync());
+        Assert.Equal((50_000, "bad"), (error.Number, error.Message));
+        Assert.Equal(unchecked((int)0x80131904), error.ErrorCode);
+
+        // The row comes first, and the errors are not lost.
+        using (var reader = Command(connection, "row, fail").ExecuteReader())
+        {
+            Assert.True(reader.Read());
+            error = Assert.Throws<SqlException>(() =>
+            {
+                while (reader.Read() || reader.NextResult())
+                {
+                }
+            });
+        }
+
+        Assert.Equal(50_000, error.Number);
+        Assert.Equal(ConnectionState.Open, connection.State);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    /// <summary>What a reader has read must not pass for everything when the command is interrupted.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_interrupted_reader_fails(bool cancel)
+    {
+        using var connection = Open();
+        using var command = Command(connection, cancel ? "endless" : "slow");
+        command.CommandTimeout = cancel ? 0 : 1;
+        var error = Assert.Throws<SqlException>(() =>
+        {
+            using var reader = command.ExecuteReader();
+            for (var i = 0; reader.Read(); i++)
+            {
+                if (cancel && i == 100)
+                {
+                    command.Cancel();
+                }
+            }
+        });
+        Assert.Equal(cancel ? 0 : -2, error.Number);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Interrupts_commands(bool async)
+    {
+        using var connection = Open();
+        using var command = Command(connection, "wait");
+        command.CommandTimeout = 1;
+        var error = async
+            ? await Assert.ThrowsAsync<SqlException>(() => command.ExecuteScalarAsync())
+            : Assert.Throws<SqlException>(() => command.ExecuteScalar());
+        Assert.Equal(-2, error.Number);
+
+        command.CommandTimeout = 0;
+        using var timer = new Timer(_ => command.Cancel(), null, 200, Timeout.Infinite);
+        error = async
+            ? await Assert.ThrowsAsync<SqlException>(() => command.ExecuteScalarAsync())
+            : Assert.Throws<SqlException>(() => command.ExecuteScalar());
+        Assert.Equal(0, error.Number);
+
+        using var source = new CancellationTokenSource(200);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => command.ExecuteScalarAsync(source.Token));
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public void Refuses_misuse()
+    {
+        var connection = new SqlConnection(Settings());
+        Assert.Throws<InvalidOperationException>(() => Command(connection, "x").ExecuteScalar());
+        connection.Open();
+        Assert.Throws<InvalidOperationException>(connection.Open);
+        Assert.Throws<InvalidOperationException>(() => connection.ConnectionString = "Server=b");
+        Assert.DoesNotContain("secret", connection.ConnectionString, StringComparison.Ordinal);
+        using (Command(connection, "rows").ExecuteReader())
+        {
+            Assert.Throws<InvalidOperationException>(() => Command(connection, "x").ExecuteScalar());
+        }
+
+        var command = Command(connection, "x", 1);
+        Assert.Throws<ArgumentException>(() => new SqlCommand().Parameters.Add(command.Parameters[0]));
+        Assert.Throws<IndexOutOfRangeException>(() => command.Parameters["@other"]);
+        connection.Dispose();
+        Assert.Throws<InvalidOperationException>(connection.Open);
+    }
+
+    [Fact]
+    public void Commands_must_name_the_transaction()
+    {
+        using var connection = Open();
+        using (var transaction = connection.BeginTransaction())
+        {
+            Assert.Throws<InvalidOperationException>(() => Command(connection, "x").ExecuteScalar());
+            var command = Command(connection, "x");
+            command.Transaction = transaction;
+            Assert.Equal("x", command.ExecuteScalar());
+            transaction.Commit();
+            Assert.Null(transaction.Connection);
+            Assert.Throws<InvalidOperationException>(transaction.Rollback);
+        }
+
+        Assert.Equal("x", Command(connection, "x").ExecuteScalar());
+    }
+
+    [Fact]
+    public void Mars_reads_several_results_at_once()
+    {
+        using var connection = Open("MultipleActiveResultSets=True");
+        using var first = Command(connection, "rows").ExecuteReader();
+        using var second = Command(connection, "rows").ExecuteReader();
+        while (first.Read())
+        {
+            Assert.True(second.Read());
+            Assert.Equal(first.GetInt32(0), second.GetInt32(0));
+            Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+        }
+    }
+
+    [Fact]
+    public void Pools_connections()
+    {
+        var settings = Settings("Max Pool Size=1;Connect Timeout=1;Connect Retry Count=0");
+        using var first = new SqlConnection(settings);
+        using var second = new SqlConnection(settings);
+        first.Open();
+        Assert.Throws<InvalidOperationException>(second.Open);
+        first.Close();
+        second.Open();
+        Assert.Throws<SqlException>(() => Command(second, "close").ExecuteScalar());
+        Assert.Equal(ConnectionState.Closed, second.State);
+
+        // A dead connection does not come back to the next user, nor keep its place.
+        second.Close();
+        first.Open();
+        Assert.Equal("ok", Command(first, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public void A_clone_keeps_the_password()
+    {
+        using var connection = Open();
+        using var clone = (SqlConnection)((ICloneable)connection).Clone();
+        clone.Open();
+        Assert.Equal("ok", Command(clone, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public void The_factory_makes_every_class()
+    {
+        DbProviderFactory factory = SqlClientFactory.Instance;
+        Assert.IsType<SqlConnection>(factory.CreateConnection());
+        Assert.IsType<SqlCommand>(factory.CreateCommand());
+        Assert.IsType<SqlParameter>(factory.CreateParameter());
+        Assert.IsType<SqlDataAdapter>(factory.CreateDataAdapter());
+        Assert.IsType<SqlConnectionStringBuilder>(factory.CreateConnectionStringBuilder());
+    }
+
+    [Fact]
+    public void Builds_connection_strings()
+    {
+        var builder = new SqlConnectionStringBuilder("server=a;Trust Server Certificate=yes;connect retry count=3")
+        {
+            Password = "x;'y",
+            Encrypt = SqlConnectionEncryptOption.Strict,
+            Authentication = SqlAuthenticationMethod.ActiveDirectoryInteractive,
+        };
+        Assert.Equal(
+            "Data Source=a;TrustServerCertificate=True;ConnectRetryCount=3;Password=\"x;'y\";Encrypt=Strict;"
+            + "Authentication=ActiveDirectoryInteractive",
+            builder.ConnectionString);
+        Assert.Equal(3, builder.ConnectRetryCount);
+        Assert.Throws<ArgumentException>(() => builder["Bogus"] = 1);
+        Assert.Throws<ArgumentException>(() => builder.PacketSize = 100);
+        Assert.Throws<ArgumentException>(() => builder.ConnectTimeout = -1);
+    }
+}

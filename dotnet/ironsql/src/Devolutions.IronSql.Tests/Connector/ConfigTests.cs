@@ -65,12 +65,12 @@ public class ConfigTests
             .ChannelBinding);
 
     [Theory]
-    [InlineData("db", "db", null, null, SqlTransport.Tcp, null)]
-    [InlineData("(local)", "localhost", null, null, SqlTransport.Tcp, null)]
+    [InlineData("db", "db", null, null, SqlTransport.Auto, null)]
+    [InlineData("(local)", "localhost", null, null, SqlTransport.Auto, null)]
     [InlineData("tcp:db , 1500", "db", null, 1500, SqlTransport.Tcp, null)]
-    [InlineData(@"db\SALES,1500", "db", "SALES", 1500, SqlTransport.Tcp, null)]
-    [InlineData(@"db\MSSQLSERVER", "db", null, null, SqlTransport.Tcp, null)]
-    [InlineData("::1", "::1", null, null, SqlTransport.Tcp, null)]
+    [InlineData(@"db\SALES,1500", "db", "SALES", 1500, SqlTransport.Auto, null)]
+    [InlineData(@"db\MSSQLSERVER", "db", null, null, SqlTransport.Auto, null)]
+    [InlineData("::1", "::1", null, null, SqlTransport.Auto, null)]
     [InlineData("tcp:[fe80::1],1500", "fe80::1", null, 1500, SqlTransport.Tcp, null)]
     [InlineData(@"np:\\.\pipe\MSSQL$SALES\sql\query", "localhost", null, null, SqlTransport.NamedPipe, @"MSSQL$SALES\sql\query")]
     [InlineData(@"\\db\pipe\sql\query", "db", null, null, SqlTransport.NamedPipe, @"sql\query")]

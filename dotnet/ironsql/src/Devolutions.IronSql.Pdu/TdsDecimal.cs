@@ -168,7 +168,12 @@ public readonly record struct TdsMoney(long Value)
 {
     public TdsDecimal ToTdsDecimal() => new(Value, 19, 4);
 
-    public decimal ToDecimal() => new decimal(Value) / 10_000m;
+    /// <summary>With the four decimals of the type.</summary>
+    public decimal ToDecimal()
+    {
+        var magnitude = Value < 0 ? 0UL - (ulong)Value : (ulong)Value;
+        return new decimal((int)magnitude, (int)(magnitude >> 32), 0, Value < 0, 4);
+    }
 
     public override string ToString() => ToTdsDecimal().ToString();
 }

@@ -31,6 +31,7 @@ public static class Keywords
     public const string MinPoolSize = "Min Pool Size";
     public const string MultipleActiveResultSets = "Multiple Active Result Sets";
     public const string MultiSubnetFailover = "Multi Subnet Failover";
+    public const string NetworkLibrary = "Network Library";
     public const string PacketSize = "Packet Size";
     public const string Password = "Password";
     public const string PersistSecurityInfo = "Persist Security Info";
@@ -49,7 +50,7 @@ public static class Keywords
     private static readonly string[] Ignored =
     [
         "Enlist", "Replication", "Transaction Binding", "Type System Version", "User Instance", "Pool Blocking Period",
-        "IP Address Preference", "Context Connection", "Network Library",
+        "IP Address Preference", "Context Connection",
     ];
 
     /// <summary>SqlClient keywords that change what the connection is, so that ignoring them would mislead.</summary>
@@ -81,7 +82,7 @@ public static class Keywords
             CommandTimeout, ConnectRetryCount, ConnectRetryInterval, ConnectTimeout, CurrentLanguage, DataSource, Domain,
             Encrypt, FailoverPartner, HostNameInCertificate, InitialCatalog, IntegratedSecurity, KdcProxy,
             KdcProxyCertificate, KdcProxyExcludeSystemRoots, LoadBalanceTimeout, MaxPoolSize, MinPoolSize,
-            MultipleActiveResultSets, MultiSubnetFailover, PacketSize, Password, PersistSecurityInfo, Pooling,
+            MultipleActiveResultSets, MultiSubnetFailover, NetworkLibrary, PacketSize, Password, PersistSecurityInfo, Pooling,
             ServerCertificate, ServerCertificateSha256, ServerSpn, SspiLibrary, TrustServerCertificate, UserId,
             WorkstationId, .. Ignored, .. Unsupported,
         ];
@@ -100,7 +101,7 @@ public static class Keywords
             ("marsconnection", MultipleActiveResultSets), ("servercertificatethumbprint", ServerCertificateSha256),
             ("wsid", WorkstationId), ("language", CurrentLanguage), ("connectiontimeout", ConnectTimeout),
             ("timeout", ConnectTimeout), ("connectionlifetime", LoadBalanceTimeout),
-            ("persistsecurityinfo", PersistSecurityInfo), ("net", "Network Library"), ("network", "Network Library"),
+            ("persistsecurityinfo", PersistSecurityInfo), ("net", NetworkLibrary), ("network", NetworkLibrary),
             ("extendedproperties", "Attach DB Filename"), ("initialfilename", "Attach DB Filename"),
         ];
         foreach (var (name, keyword) in synonyms)

@@ -123,8 +123,8 @@ public sealed record ConnectionResult
 /// calls <see cref="Step()"/> and does what each <see cref="ConnectorStep"/> says.
 /// </summary>
 /// <param name="host">Who the server is, for its SPN and LOGIN7: not necessarily where the driver connects.</param>
-/// <param name="port">Its port, already resolved.</param>
-public sealed class ClientConnector(SqlConfig config, string host, int port)
+/// <param name="port">Its port, already resolved; null for a named pipe.</param>
+public sealed class ClientConnector(SqlConfig config, string host, int? port)
 {
     /// <summary>
     /// The largest message to accept during the login. Its messages are a few kilobytes: a server must not make the
@@ -203,9 +203,13 @@ public sealed class ClientConnector(SqlConfig config, string host, int port)
             }
 
             var name = CanonicalHost ?? host;
-            return Config.Instance is { } instance
-                ? [$"MSSQLSvc/{name}:{port}", $"MSSQLSvc/{name}:{instance}"]
-                : [$"MSSQLSvc/{name}:{port}"];
+            return (port, Config.Instance) switch
+            {
+                (null, null) => [$"MSSQLSvc/{name}"],
+                (null, { } instance) => [$"MSSQLSvc/{name}:{instance}"],
+                (_, null) => [$"MSSQLSvc/{name}:{port}"],
+                (_, { } instance) => [$"MSSQLSvc/{name}:{port}", $"MSSQLSvc/{name}:{instance}"],
+            };
         }
     }
 

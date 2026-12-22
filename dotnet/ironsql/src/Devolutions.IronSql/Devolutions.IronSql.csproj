@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Description>A managed client for SQL Server and Azure SQL (TDS 7.x and 8.0), with an ADO.NET provider that follows SqlClient.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSql.Connector\Devolutions.IronSql.Connector.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSql.Pdu\Devolutions.IronSql.Pdu.csproj" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSql.Proxy" />
+    <InternalsVisibleTo Include="Devolutions.IronSql.Tests" />
+  </ItemGroup>
+
+</Project>

@@ -13,8 +13,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSql\Devolutions.IronSql.csproj" />
     <ProjectReference Include="..\Devolutions.IronSql.Connector\Devolutions.IronSql.Connector.csproj" />
     <ProjectReference Include="..\Devolutions.IronSql.Pdu\Devolutions.IronSql.Pdu.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSql.Server\Devolutions.IronSql.Server.csproj" />
   </ItemGroup>
 
   <ItemGroup>

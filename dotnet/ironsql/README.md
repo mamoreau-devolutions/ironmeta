@@ -8,15 +8,45 @@ The C# implementation of [ironsql](../../ironsql/README.md): TDS 7.x and 8.0, th
 | --- | --- | --- |
 | `Devolutions.IronSql.Pdu` | `ironsql-core`, `ironsql-pdu` | done: packets, SMP, logins, requests, tokens, values, Always Encrypted metadata |
 | `Devolutions.IronSql.Connector` | `ironsql-connector` | done: configuration, login, MARS sessions, session recovery, bulk plans, Always Encrypted, relaying and statement policy; no I/O |
+| `Devolutions.IronSql` | `ironsql-tls`, `ironsql-async`, `ironsql-tokio`, `ironsql` | done: the client, its pool, and SqlClient's ADO.NET classes |
+| `Devolutions.IronSql.Server` | `ironsql-server` | done: a server for tests, with TLS, MARS, NTLM and bulk inserts |
 | `Devolutions.IronSql.Tests` | the tests of every crate | follows |
 
-Not started: the client and its ADO.NET classes, the test server, the proxy, the command-line tool.
+Not started: the proxy and the command-line tool.
 
 ```sh
 dotnet test ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/ironsql
 ```
 
-The tests read the streams the Rust test suite recorded from SQL Server (`ironsql/fuzz/corpus`).
+The tests read the streams the Rust test suite recorded from SQL Server (`ironsql/fuzz/corpus`). Those against a real server
+run when `IRONSQL_LAB_SERVER` (its full name), `RDP_USERNAME` (`DOMAIN\user`) and `RDP_PASSWORD` are set. They only make
+temporary tables.
+
+## Connecting
+
+`SqlConnection` and the classes around it have the names, the behavior, the error numbers and the sentences of
+Microsoft.Data.SqlClient, so that an application changes its `using`:
+
+```csharp
+using var connection = new SqlConnection("Server=db.example.com;Database=app;Integrated Security=True;Encrypt=Strict");
+connection.Options = new ClientOptions { CertificateValidation = AskTheUser };
+connection.Open();
+using var command = new SqlCommand("SELECT name FROM users WHERE id = @id", connection);
+command.Parameters.AddWithValue("@id", 42);
+var name = (string?)command.ExecuteScalar();
+```
+
+Under it, `Client` is the asynchronous client of the Rust crates: `Client.ConnectAsync`, and `QueryAsync` with the items of
+its response. `ClientOptions` says how to reach the server (`IStreamConnector`), check its certificate and get Entra ID
+tokens.
+
+Synchronous methods are really synchronous: they block their thread in the socket, and need no other. A timeout or a
+cancellation sends an ATTENTION and waits for the server to acknowledge it, up to `ClientOptions.CancelTimeout`; then the
+connection is closed.
+
+SQL Server ends a session when a TLS record does not hold exactly one TDS packet (dotnet/runtime#95295). Each packet is written
+at once and is never larger than a record: 16,383 bytes, or 16,368 with MARS, whatever `Packet Size` asks for. On Android,
+`SslStream` cuts writes at 2,048 bytes, so packets are no larger there. The test server refuses anything else.
 
 ## Reading a stream of tokens
 
@@ -42,3 +72,25 @@ which walks the lengths of a row without decoding it and says how much data to w
   `TrustServerCertificate`, keywords that have no effect here (`Enlist`, `Type System Version`...) are accepted, and
   `np:`, `lpc:` and `\\host\pipe\name` name a pipe.
 - On Windows, Always Encrypted finds master keys in the certificate store by itself (`MSSQL_CERTIFICATE_STORE`).
+
+### Differences from Microsoft.Data.SqlClient
+
+- `Encrypt=Optional` does not check the certificate, as SqlClient; the Rust client does.
+- A cancelled `CancellationToken` gives an `OperationCanceledException`; `Cancel()` gives SqlClient's `SqlException`.
+- `InfoMessage` is raised once for each message.
+- `TransactionScope` is not supported: `Open` throws inside one, unless `Enlist=False`.
+- `Min Pool Size` keeps connections, but does not open them ahead. The first login is not retried.
+- `CommandBehavior.SequentialAccess` changes nothing: a row is in memory as a whole.
+- `GetSchema` has `MetaDataCollections`, `Databases`, `Tables` and `Columns`.
+- CLR types (`geometry`, `hierarchyid`...) are read as `byte[]`, and XML as the text the server sent.
+- Parameters take a few more types (`sbyte`, `ushort`, `uint`, `ulong`), and an output parameter needs no `Size`.
+- Conversion errors of `SqlBulkCopy` do not show the value.
+- Connection strings also take ironsql's keywords (`KDC Proxy`, `Server Certificate SHA256`...) and `Network Library`, and
+  `SqlConnectionStringBuilder` writes `TrustServerCertificate` and a few more without spaces, for older versions.
+- No LocalDB, `AttachDbFilename`, notifications, or secure enclaves.
+
+### The test server
+
+- It has no Kerberos: NTLM does every Windows login. It checks the channel binding of TDS 8.0 clients only.
+- `RESETCONNECTIONSKIPTRAN` keeps the transaction, as SQL Server does.
+- An exception of a handler closes the connection and goes to `SqlServerOptions.OnConnectionError`.
