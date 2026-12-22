@@ -62,6 +62,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | `IRONSSH_TEST_KEYS` | with it: files of private keys that the server accepts, separated as in `PATH` |
 | `IRONSSH_TEST_KEY_PASSPHRASE` | with it: their passphrase |
 | `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY` |
+| `IRONSSH_TEST_SERVICE`, `IRONSSH_TEST_SERVICE_USER`, `IRONSSH_TEST_SERVICE_PASSWORD` | with `IRONSSH_TEST_KDC` and the realm: Kerberos logins to this server and proxy; the principal name of their service (`host/NAME`) and its account, which must allow AES |
 | `IRONSSH_TEST_CURRENT_USER` | with those: the tests run in a session of `runas /netonly` with the account; an elevated process needs no such session |
 | `IRONSSH_TEST_OLD_SERVER` | with a server: it has only `ssh-rsa`, `aes128-cbc`, `hmac-sha1` and the key exchanges with SHA-1, for `LegacyAlgorithms` alone |
 
@@ -127,8 +128,25 @@ credentials to use there, which the client never learns; it then sees each chann
 and may refuse. `PolicyFilter` puts a `ProxyPolicy` in front of a filter: commands, subsystems, forwardings, SFTP paths.
 `AsciicastRecorder` records sessions.
 
-A server or proxy accepts Kerberos logins with the `ISecurityContext` that its `KerberosAcceptor` creates.
-`Devolutions.IronMeta.Security` has none for that side yet, only for the client's.
+A server or proxy accepts Kerberos logins with the `ISecurityContext` that its `KerberosAcceptor` creates, from
+`Devolutions.IronMeta.Security` and one key for all the connections:
+
+```csharp
+var key = new KerberosServiceKey
+{
+    ServicePrincipalName = "host/proxy.example.com", // the name that clients connect to, not that of the target
+    Realm = "EXAMPLE.COM",
+    Account = new NetworkCredential("svc-ssh", password),
+};
+var proxy = new SshProxy(config with { AcceptGssapi = true })
+{
+    KerberosAcceptor = () => SecurityContext.CreateServer(
+        new ServerSecurityOptions { Package = SecurityPackage.Kerberos, Accounts = [], KerberosKey = key }),
+};
+```
+
+Any valid ticket for the service passes that step. Who may log in is for `ServerConfig.KerberosPrincipals` to say, or for the
+filter of the proxy, which gets the principal (`user@REALM`).
 
 ## Command-line tool
 
