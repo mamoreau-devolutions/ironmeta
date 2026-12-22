@@ -987,7 +987,8 @@ async fn terminate_accepts_kerberos_clients() {
         Some(salt) => KerberosService::with_salt(&spn, &salt, &password),
         None => KerberosService::with_password(&spn, &realm, &account, &password),
     }
-    .unwrap();
+    .unwrap()
+    .with_realm(&realm);
 
     let echo = Echo::default();
     let server = server(echo.clone()).await;
@@ -1003,7 +1004,9 @@ async fn terminate_accepts_kerberos_clients() {
                 password: SERVER_PASSWORD.to_owned(),
             })
         });
-    let authenticator = LoginAuthenticator::new("PROXY").with_kerberos(service.clone());
+    let authenticator = LoginAuthenticator::new("PROXY")
+        .with_windows_user("", &account, "not used")
+        .with_kerberos(service.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move {
@@ -1054,6 +1057,7 @@ async fn terminate_accepts_kerberos_clients() {
         upstream_config.connect_retry_count = 0;
         let config = TerminateConfig::new(upstream_config).with_tls(tls.clone());
         let authenticator = LoginAuthenticator::new("PROXY")
+            .with_windows_user("", &account, "not used")
             .with_kerberos(service.clone())
             .with_channel_binding(bound_to, false);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

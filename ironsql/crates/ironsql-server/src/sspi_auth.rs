@@ -23,12 +23,19 @@ use crate::acceptor::{AuthMethod, Authenticator, ClientIdentity, LoginCredential
 const MAX_TIME_SKEW: Duration = Duration::from_secs(300);
 
 /// A Kerberos service principal and its long-term key, as a keytab entry holds them: `MSSQLSvc/host:port` (or
-/// `MSSQLSvc/host`) for SQL Server. Any client with a valid ticket for it is accepted.
+/// `MSSQLSvc/host`) for SQL Server.
+///
+/// Any user of the realm can get a ticket for it, and so can those of the realms that it trusts: see
+/// [`LoginAuthenticator::with_kerberos`] for who is accepted.
 #[derive(Clone)]
 pub struct KerberosService {
     /// The name components, `["MSSQLSvc", "sql.example.com:1433"]`.
     components: Vec<String>,
     key: Arc<Vec<u8>>,
+    /// The service's own realm, that of the accounts without a domain.
+    realm: Option<String>,
+    /// The short name of that realm's domain.
+    netbios_domain: Option<String>,
     /// The replay cache, shared by every connection.
     cache: Arc<Mutex<AuthenticatorsCache>>,
 }
@@ -42,11 +49,14 @@ impl fmt::Debug for KerberosService {
 }
 
 impl KerberosService {
-    /// `spn` (`service/host`, without the realm) and the key its tickets are encrypted with.
+    /// `spn` (`service/host`, without the realm) and the key its tickets are encrypted with. Name the service's realm
+    /// with [`KerberosService::with_realm`].
     pub fn with_key(spn: &str, key: Vec<u8>) -> Self {
         Self {
             components: spn.split('/').map(str::to_owned).collect(),
             key: Arc::new(key),
+            realm: None,
+            netbios_domain: None,
             cache: Arc::default(),
         }
     }
@@ -54,12 +64,46 @@ impl KerberosService {
     /// `spn` registered on the account `account` of `realm`, with its AES256-CTS-HMAC-SHA1-96 key derived from
     /// `password` (salt: the realm in upper case, then the account name). The account must allow AES256 tickets.
     pub fn with_password(spn: &str, realm: &str, account: &str, password: &str) -> Result<Self, String> {
-        Self::with_salt(spn, &format!("{}{account}", realm.to_ascii_uppercase()), password)
+        let service = Self::with_salt(spn, &format!("{}{account}", realm.to_ascii_uppercase()), password)?;
+        Ok(service.with_realm(realm))
+    }
+
+    /// The service's own realm. A Windows user without a domain is a Kerberos client of this realm only, and of none when
+    /// it is not given.
+    #[must_use]
+    pub fn with_realm(mut self, realm: impl Into<String>) -> Self {
+        self.realm = Some(realm.into());
+        self
+    }
+
+    /// The NetBIOS name of the service's own domain, which Windows users may have in place of the realm.
+    #[must_use]
+    pub fn with_netbios_domain(mut self, name: impl Into<String>) -> Self {
+        self.netbios_domain = Some(name.into());
+        self
+    }
+
+    /// Whether the client `name` of `realm` is `user`: the realm always counts, since the same name in another one is
+    /// someone else.
+    fn is_client(&self, user: &User, name: &str, realm: &str) -> bool {
+        let (user_name, domain) = if !user.domain.is_empty() {
+            (user.name.as_str(), user.domain.as_str())
+        } else if let Some((domain, user_name)) = user.name.split_once('\\') {
+            (user_name, domain)
+        } else {
+            user.name.rsplit_once('@').unwrap_or((user.name.as_str(), ""))
+        };
+        if name.is_empty() || realm.is_empty() || !user_name.eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let is = |other: &Option<String>, name: &str| other.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(name));
+        domain.eq_ignore_ascii_case(realm)
+            || (is(&self.realm, realm) && (domain.is_empty() || is(&self.netbios_domain, domain)))
     }
 
     /// As [`KerberosService::with_password`], with the salt the KDC names in its ETYPE-INFO2 for AES256, for an
     /// account whose salt is not the usual one (the built-in administrator of a server promoted to domain
-    /// controller keeps `COMPUTERNAMEaccount`).
+    /// controller keeps `COMPUTERNAMEaccount`). Name the service's realm with [`KerberosService::with_realm`].
     pub fn with_salt(spn: &str, salt: &str, password: &str) -> Result<Self, String> {
         use picky_krb::crypto::aes::{AesSize, derive_key_from_password};
         let key = derive_key_from_password(password, salt, &AesSize::Aes256)
@@ -91,6 +135,9 @@ struct User {
     password: String,
 }
 
+/// Whether a Kerberos client may log in.
+type KerberosPolicy = Arc<dyn Fn(&ClientIdentity) -> bool + Send + Sync>;
+
 /// What every connection of a [`LoginAuthenticator`] shares.
 #[derive(Default, Clone)]
 struct Accounts {
@@ -98,6 +145,8 @@ struct Accounts {
     sql_logins: Vec<User>,
     windows_users: Vec<User>,
     kerberos: Option<KerberosService>,
+    /// Takes Kerberos clients that are none of `windows_users`.
+    kerberos_policy: Option<KerberosPolicy>,
     /// `SEC_CHANNEL_BINDINGS` with the `tls-server-end-point` of the server certificate.
     channel_bindings: Option<Vec<u8>>,
     require_channel_binding: bool,
@@ -105,7 +154,7 @@ struct Accounts {
 
 /// Decides on client logins like SQL Server: SQL Server authentication against [`with_sql_login`] entries, NTLM
 /// (raw, or inside SPNEGO) against [`with_windows_user`] entries, Kerberos (raw, or inside SPNEGO when the client
-/// prefers it) with [`with_kerberos`]. [`Authenticator::identity`] then names the client.
+/// prefers it) against the same entries with [`with_kerberos`]. [`Authenticator::identity`] then names the client.
 ///
 /// One per connection: a clone starts a new exchange with the same accounts.
 ///
@@ -167,7 +216,11 @@ impl LoginAuthenticator {
         self
     }
 
-    /// Accepts the Windows user `domain\name` with `password` over NTLM; an empty `domain` matches any.
+    /// Accepts the Windows user `domain\name`, over NTLM with `password`, and over Kerberos when [`with_kerberos`] is
+    /// set, whatever the password here. An empty `domain` matches any over NTLM, and only the service's own realm over
+    /// Kerberos.
+    ///
+    /// [`with_kerberos`]: LoginAuthenticator::with_kerberos
     #[must_use]
     pub fn with_windows_user(
         mut self,
@@ -183,11 +236,46 @@ impl LoginAuthenticator {
         self
     }
 
-    /// Accepts Kerberos tickets for `service`.
+    /// Accepts Kerberos tickets for `service`, from the clients that are a [`with_windows_user`] entry, realm included.
+    ///
+    /// [`with_windows_user`]: LoginAuthenticator::with_windows_user
     #[must_use]
     pub fn with_kerberos(mut self, service: KerberosService) -> Self {
         self.accounts().kerberos = Some(service);
         self
+    }
+
+    /// Also accepts the Kerberos clients that `accepts` takes, besides the [`with_windows_user`] entries. Compare
+    /// [`ClientIdentity::domain`] too, the realm: the user of the same name in another realm is someone else.
+    ///
+    /// [`with_windows_user`]: LoginAuthenticator::with_windows_user
+    #[must_use]
+    pub fn with_kerberos_policy(mut self, accepts: impl Fn(&ClientIdentity) -> bool + Send + Sync + 'static) -> Self {
+        self.accounts().kerberos_policy = Some(Arc::new(accepts));
+        self
+    }
+
+    /// Lets the client that proved to be `identity` in, if it may.
+    fn admit(&mut self, identity: ClientIdentity, token: Vec<u8>) -> LoginDecision {
+        // An NTLM client knew the password of the account. A ticket only tells who the client is.
+        if identity.method == AuthMethod::Kerberos {
+            let accounts = &self.accounts;
+            let realm = identity.domain.as_deref().unwrap_or_default();
+            let known = accounts.kerberos.as_ref().is_some_and(|service| {
+                accounts
+                    .windows_users
+                    .iter()
+                    .any(|user| service.is_client(user, &identity.name, realm))
+            }) || accounts
+                .kerberos_policy
+                .as_ref()
+                .is_some_and(|accepts| accepts(&identity));
+            if !known {
+                return LoginDecision::Reject(failure(18456, format!("Login failed for user '{}'.", identity.name)));
+            }
+        }
+        self.identity = Some(identity);
+        LoginDecision::AcceptWithToken(token)
     }
 
     /// Checks Windows logins against the TLS channel (Extended Protection): a client that binds its login to a
@@ -234,8 +322,8 @@ impl LoginAuthenticator {
             ))
         });
         match step {
-            Ok((false, token)) => LoginDecision::SspiContinue(token),
-            Ok((true, token)) => LoginDecision::AcceptWithToken(token),
+            Ok((None, token)) => LoginDecision::SspiContinue(token),
+            Ok((Some(identity), token)) => self.admit(identity, token),
             Err(error) => {
                 tracing::debug!(%error, "Windows authentication failed");
                 self.context = None;
@@ -250,8 +338,8 @@ impl LoginAuthenticator {
         }
     }
 
-    /// One round of the exchange: whether it is complete, and the token for the client.
-    fn step(&mut self, token: &[u8]) -> sspi::Result<(bool, Vec<u8>)> {
+    /// One round of the exchange: who the client is once it is complete, and the token for the client.
+    fn step(&mut self, token: &[u8]) -> sspi::Result<(Option<ClientIdentity>, Vec<u8>)> {
         let accounts = Arc::clone(&self.accounts);
         let context = match self.context.take() {
             Some(context) => context,
@@ -295,11 +383,11 @@ impl LoginAuthenticator {
         };
         let [output] = output;
         match status {
-            SecurityStatus::ContinueNeeded => Ok((false, output.buffer)),
+            SecurityStatus::ContinueNeeded => Ok((None, output.buffer)),
             SecurityStatus::Ok => {
-                self.identity = Some(context.identity()?);
+                let identity = context.identity()?;
                 self.context = None;
-                Ok((true, output.buffer))
+                Ok((Some(identity), output.buffer))
             }
             other => Err(sspi::Error::new(
                 sspi::ErrorKind::InternalError,
@@ -391,7 +479,7 @@ impl Context {
         if prefers_kerberos(token)
             && let Some(service) = &accounts.kerberos
         {
-            // SPNEGO with Kerberos only: any principal with a ticket for the service is accepted.
+            // SPNEGO with Kerberos only: `admit` decides on the client.
             let config = NegotiateConfig::new(
                 Box::new(service.server_config(&computer_name)?),
                 Some(String::from("kerberos,!ntlm")),
@@ -566,4 +654,104 @@ fn ntlm_authenticate_names(token: &[u8]) -> Option<(String, String)> {
         String::from_utf16(&units).ok()
     };
     Some((field(36)?, field(28)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What becomes of a client with a valid ticket, when `user` of `domain` is the only account.
+    fn admits(service: &KerberosService, (domain, user): (&str, &str), name: &str, realm: &str) -> bool {
+        let mut authenticator = LoginAuthenticator::new("PROXY")
+            .with_windows_user(domain, user, "not used")
+            .with_kerberos(service.clone());
+        admitted(&mut authenticator, name, realm)
+    }
+
+    fn admitted(authenticator: &mut LoginAuthenticator, name: &str, realm: &str) -> bool {
+        let client = ClientIdentity {
+            method: AuthMethod::Kerberos,
+            name: name.to_owned(),
+            domain: Some(realm.to_owned()),
+        };
+        match authenticator.admit(client.clone(), Vec::new()) {
+            LoginDecision::AcceptWithToken(_) => {
+                assert_eq!(authenticator.identity(), Some(client));
+                true
+            }
+            LoginDecision::Reject(message) => {
+                assert_eq!(message.number, 18456);
+                assert_eq!(authenticator.identity(), None);
+                false
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn service() -> KerberosService {
+        KerberosService::with_key("MSSQLSvc/sql.example.com", vec![0; 32])
+            .with_realm("example.com")
+            .with_netbios_domain("CORP")
+    }
+
+    #[test]
+    fn kerberos_clients_of_the_own_realm() {
+        let service = service();
+        for account in [
+            ("", "alice"),
+            ("", "ALICE"),
+            ("", "alice@example.com"),
+            ("", "corp\\alice"),
+            ("", "\\alice"),
+            ("corp", "alice"),
+            ("Example.com", "alice"),
+        ] {
+            assert!(admits(&service, account, "alice", "EXAMPLE.COM"), "{account:?}");
+        }
+        for account in [
+            ("", "bob"),
+            ("", ""),
+            ("EXAMPLE", "alice"),
+            ("OTHER.COM", "alice"),
+            ("", "alice@other.com"),
+        ] {
+            assert!(!admits(&service, account, "alice", "EXAMPLE.COM"), "{account:?}");
+        }
+        assert!(!admits(&service, ("", ""), "", "EXAMPLE.COM"));
+        assert!(!admits(&service, ("", "alice"), "alice", ""));
+    }
+
+    /// The user of the same name in a trusted realm is someone else.
+    #[test]
+    fn kerberos_clients_of_another_realm() {
+        let without_realm =
+            KerberosService::with_key("MSSQLSvc/sql.example.com", vec![0; 32]).with_netbios_domain("CORP");
+        for service in [service(), without_realm] {
+            for account in [
+                ("", "alice"),
+                ("CORP", "alice"),
+                ("EXAMPLE.COM", "alice"),
+                ("", "alice@example.com"),
+            ] {
+                assert!(!admits(&service, account, "alice", "OTHER.COM"), "{account:?}");
+                // Names that look like the account with its realm.
+                assert!(
+                    !admits(&service, account, "alice@EXAMPLE.COM", "OTHER.COM"),
+                    "{account:?}"
+                );
+                assert!(!admits(&service, account, "CORP\\alice", "OTHER.COM"), "{account:?}");
+            }
+            assert!(admits(&service, ("other.com", "alice"), "alice", "OTHER.COM"));
+        }
+    }
+
+    #[test]
+    fn a_policy_takes_other_kerberos_clients() {
+        let mut authenticator = LoginAuthenticator::new("PROXY")
+            .with_kerberos(service())
+            .with_kerberos_policy(|client| client.domain.as_deref() == Some("OTHER.COM"));
+        assert!(admitted(&mut authenticator, "bob", "OTHER.COM"));
+        let mut authenticator = authenticator.clone();
+        assert!(!admitted(&mut authenticator, "bob", "EXAMPLE.COM"));
+    }
 }

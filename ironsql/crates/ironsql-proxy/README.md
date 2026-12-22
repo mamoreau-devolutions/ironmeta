@@ -28,10 +28,14 @@ Nagle's algorithm would hold them back.
 - Kerberos, raw or inside SPNEGO when the client prefers it, for a service principal whose key the proxy holds:
   `with_kerberos(KerberosService::with_password(spn, realm, account, password))` (or `with_key`, or
   `with_salt` for an account whose AES salt is not the realm and account name). Clients ask for a ticket for
-  that SPN (`MSSQLSvc/host:port`).
+  that SPN (`MSSQLSvc/host:port`). Any user of the realm can get one, and of the realms it trusts, so the client must
+  also be a `with_windows_user` entry (its password is not used). One without a domain is of the service's own realm only:
+  `KerberosService::with_realm`, which `with_password` sets; `with_netbios_domain` adds its short name.
+  `with_kerberos_policy(|identity| ...)` can take others.
 
 Once the client is in, `Authenticator::identity` names it: a `ClientIdentity` with the method (`SqlServer`, `Ntlm`,
-`Kerberos`), the name and the domain (NTLM) or realm (Kerberos). `TerminateConfig::with_credentials_for(|identity,
+`Kerberos`), the name and the domain (NTLM) or realm (Kerberos). Compare both: the same name in another realm is
+someone else. `TerminateConfig::with_credentials_for(|identity,
 login| ...)` maps it to the `Credentials` the proxy logs in to the server with; `None` turns the client away
 (18456), as do a wrong password and an unknown user (18456 for SQL Server logins, 18452 for Windows logins), all
 before anything reaches the server. A clone of the authenticator serves one connection.

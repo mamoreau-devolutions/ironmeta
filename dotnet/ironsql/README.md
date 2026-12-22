@@ -119,8 +119,10 @@ client does until it is logged in, and `Upstream.ConnectTimeout` the login to th
 whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details.
 
 Windows clients log in to the proxy with NTLM, or with Kerberos when `LoginAccounts.Kerberos` has the account of the
-service principal name they ask for: that of the proxy, not of the server. Any user of the domain can get a ticket, so it also
-takes a function that decides who may log in. `ClientIdentity.Domain` is then the realm.
+service principal name they ask for: that of the proxy, not of the server. Any user of the domain can get a ticket, and of those
+it trusts, so a Kerberos client must also be one of `WindowsUsers`, whose password is then not used. One without a domain is of
+the service's own realm only. `KerberosLogins.Accepts` can take others. There and in `CredentialsFor`, compare
+`ClientIdentity.Domain`, the realm, as well as the name: the same name in another realm is someone else.
 
 ## Differences from Rust
 

@@ -261,8 +261,8 @@ public class TerminateTests
     }
 
     /// <summary>
-    /// Kerberos, alone or in SPNEGO: a ticket tells who the client is, and the application whether that is enough. The
-    /// identity chooses the credentials for the server.
+    /// Kerberos, alone or in SPNEGO: a ticket tells who the client is, and the accounts whether that is enough. The identity
+    /// chooses the credentials for the server.
     /// </summary>
     [Theory]
     [InlineData(SspiPackage.Kerberos, EncryptionMode.On)]
@@ -300,7 +300,7 @@ public class TerminateTests
             KdcUrl = kdc.Url.OriginalString,
         };
 
-        await using (var proxy = Terminate(options, accounts: Accounts(_ => true, TestTdsClient.Certificate)))
+        await using (var proxy = Terminate(options, accounts: Accounts("alice", TestTdsClient.Certificate)))
         {
             await using var client = await ConnectAsync(To(proxy));
             Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
@@ -309,13 +309,13 @@ public class TerminateTests
         }
 
         // Another user of the domain, and a login bound to another channel.
-        await using (var proxy = Terminate(options, accounts: Accounts(who => who.Name == "bob", TestTdsClient.Certificate)))
+        await using (var proxy = Terminate(options, accounts: Accounts("bob", TestTdsClient.Certificate)))
         {
             Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(To(proxy))));
         }
 
         using var other = TestTdsClient.CreateCertificate();
-        await using (var proxy = Terminate(options, accounts: Accounts(_ => true, other)))
+        await using (var proxy = Terminate(options, accounts: Accounts("alice", other)))
         {
             Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(To(proxy))));
         }
@@ -331,13 +331,88 @@ public class TerminateTests
         SqlConfig To(Listener proxy) =>
             ClientConfig(proxy.Address, mode) with { Credentials = new SqlCredentials.Integrated(credentials) };
 
-        LoginAccounts Accounts(Func<ClientIdentity, bool>? accepts, X509Certificate2 certificate) => new()
+        LoginAccounts Accounts(string? user, X509Certificate2 certificate) => new()
         {
-            Kerberos = accepts is null ? null : new KerberosLogins(kdc.Service, accepts),
+            WindowsUsers = user is null ? [] : [new NetworkCredential(user, "not used")],
+            Kerberos = user is null ? null : new KerberosLogins(kdc.Service),
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
             ChannelCertificate = certificate.RawData,
             RequireChannelBinding = true,
         };
+    }
+
+    /// <summary>
+    /// The user of the same name in a realm that the service's own trusts is someone else, and gets nothing: neither the login
+    /// nor the credentials for the server.
+    /// </summary>
+    [Theory]
+    [InlineData("alice", "", TestKdc.Realm, true)]
+    [InlineData("alice", "example.com", TestKdc.Realm, true)]
+    [InlineData("alice", "CORP", TestKdc.Realm, true)]
+    [InlineData("alice", "OTHER", TestKdc.Realm, false)]
+    [InlineData("alice", "", "CORP.TEST", false)]
+    [InlineData("alice", "CORP", "CORP.TEST", false)]
+    [InlineData("alice", "CORP.TEST", "CORP.TEST", false)]
+    [InlineData("alice", TestKdc.Realm, "CORP.TEST", true)]
+    public async Task Compares_the_realm_of_kerberos_clients(string user, string domain, string serviceRealm, bool isAccepted)
+    {
+        await using var kdc = new TestKdc();
+        await using var server = new EchoServer();
+        var asked = new ConcurrentQueue<ClientIdentity>();
+        var chosen = 0;
+        var accounts = new LoginAccounts
+        {
+            WindowsUsers = [new NetworkCredential(user, "not used", domain)],
+            NetBiosDomainName = "CORP",
+            Kerberos = new KerberosLogins(new KerberosServiceKey
+            {
+                ServicePrincipalName = kdc.Service.ServicePrincipalName,
+                Realm = serviceRealm,
+                Account = kdc.Service.Account,
+                Salt = TestKdc.Realm + kdc.Service.Account.UserName,
+            })
+            {
+                Accepts = who =>
+                {
+                    asked.Enqueue(who);
+                    return false;
+                },
+            },
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        };
+        var options = new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address),
+            CredentialsFor = (_, _, _) =>
+            {
+                Interlocked.Increment(ref chosen);
+                return new(new SqlCredentials.Login(EchoServer.UserName, EchoServer.Password));
+            },
+        };
+        await using var proxy = Terminate(options, accounts: accounts);
+        var config = Windows(proxy.Address, EncryptionMode.On, SspiPackage.Negotiate, "alice", TestKdc.Client.Password);
+        config = config with
+        {
+            Credentials = new SqlCredentials.Integrated(((SqlCredentials.Integrated)config.Credentials).Options with
+            {
+                Domain = TestKdc.Realm,
+                Spn = kdc.Service.ServicePrincipalName,
+                KdcUrl = kdc.Url.OriginalString,
+            }),
+        };
+        if (isAccepted)
+        {
+            await using var client = await ConnectAsync(config);
+            Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
+            Assert.Empty(asked);
+        }
+        else
+        {
+            Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(config)));
+            Assert.Equal(new ClientIdentity(LoginMethod.Kerberos, "alice", TestKdc.Realm), Assert.Single(asked));
+        }
+
+        Assert.Equal(isAccepted ? 1 : 0, chosen);
     }
 
     /// <summary>With a service key, the users of NTLM still log in, alone or in SPNEGO.</summary>
@@ -358,8 +433,7 @@ public class TerminateTests
                         ServicePrincipalName = "MSSQLSvc/proxy.example.com:1433",
                         Realm = "EXAMPLE.COM",
                         Account = new NetworkCredential("svc-proxy", "Pr0xy-Passw0rd"),
-                    },
-                    _ => false),
+                    }),
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
             });
         await using var client = await ConnectAsync(

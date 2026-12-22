@@ -16,7 +16,10 @@ public enum LoginMethod
 
 /// <summary>A client whose identity was verified.</summary>
 /// <param name="Name">The login (SQL Server authentication) or the account (Windows authentication).</param>
-/// <param name="Domain">The domain as the client named it, if it did.</param>
+/// <param name="Domain">
+/// The domain as the NTLM client named it, if it did, or the realm of the Kerberos client. A name alone does not tell who a
+/// Windows client is.
+/// </param>
 public sealed record ClientIdentity(LoginMethod Method, string Name, string? Domain = null);
 
 /// <summary>
@@ -36,11 +39,19 @@ public interface ILoginAuthenticator : IDisposable
 /// SQL Server, it is <c>MSSQLSvc/server.example.com:1433</c>. Clients that ask for another name, such as the one without the port,
 /// are refused. Give the same instance to every connection.
 /// </param>
-/// <param name="Accepts">
-/// Whether a client may log in. Anyone in the domain can get a ticket, and in those it trusts: who the client is has been
-/// verified, and nothing else. <see cref="ClientIdentity.Domain"/> is the realm, such as <c>EXAMPLE.COM</c>.
-/// </param>
-public sealed record KerberosLogins(KerberosServiceKey Service, Func<ClientIdentity, bool> Accepts);
+/// <remarks>
+/// Anyone in the domain can get a ticket, and in those it trusts. A client must also be one of
+/// <see cref="LoginAccounts.WindowsUsers"/>, realm included, or one that <see cref="Accepts"/> takes.
+/// </remarks>
+public sealed record KerberosLogins(KerberosServiceKey Service)
+{
+    /// <summary>
+    /// Whether a client that is none of <see cref="LoginAccounts.WindowsUsers"/> may log in all the same; null for no. Compare
+    /// <see cref="ClientIdentity.Domain"/> too, the realm such as <c>EXAMPLE.COM</c>: the user of that name in another realm is
+    /// someone else.
+    /// </summary>
+    public Func<ClientIdentity, bool>? Accepts { get; init; }
+}
 
 /// <summary>
 /// Whom a server accepts, as SQL Server does: its own logins, and Windows users over NTLM, Kerberos or SPNEGO.
@@ -50,11 +61,20 @@ public sealed class LoginAccounts
     /// <summary>SQL Server logins, whose names ignore the case.</summary>
     public IReadOnlyList<NetworkCredential> SqlLogins { get; init; } = [];
 
-    /// <summary>Windows users that log in with NTLM. One without a domain is accepted with any.</summary>
+    /// <summary>
+    /// Windows users. With NTLM, one without a domain is accepted with any. With <see cref="Kerberos"/>, it is of the service's
+    /// own realm, and a domain is a realm or <see cref="NetBiosDomainName"/>.
+    /// </summary>
     public IReadOnlyList<NetworkCredential> WindowsUsers { get; init; } = [];
 
     /// <summary>Windows users that log in with Kerberos; null for none.</summary>
     public KerberosLogins? Kerberos { get; init; }
+
+    /// <summary>
+    /// The short name of the server's own domain, which NTLM clients are told, and which <see cref="WindowsUsers"/> may have in
+    /// place of the realm.
+    /// </summary>
+    public string? NetBiosDomainName { get; init; }
 
     /// <summary>
     /// The certificate of the server (DER), for Extended Protection: a client that binds its login to a TLS channel
@@ -85,6 +105,7 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
         [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
 
     private ISecurityContext? _context;
+    private ServerSecurityOptions? _options;
 
     public ClientIdentity? Identity { get; private set; }
 
@@ -105,6 +126,7 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
     {
         _context?.Dispose();
         _context = null;
+        _options = null;
     }
 
     private static bool IsPassword(string expected, string actual) => CryptographicOperations.FixedTimeEquals(
@@ -134,7 +156,7 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
 
         try
         {
-            _context ??= factory.CreateServer(new ServerSecurityOptions
+            _options ??= new ServerSecurityOptions
             {
                 Package = accounts.Kerberos is not null && IsKerberos(token)
                     ? SecurityPackage.Kerberos
@@ -145,7 +167,9 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
                     ? Certificates.ChannelBinding(certificate)
                     : null,
                 RequireChannelBinding = accounts.RequireChannelBinding,
-            });
+                NetBiosDomainName = accounts.NetBiosDomainName,
+            };
+            _context ??= factory.CreateServer(_options);
             var step = await _context.StepAsync(token, cancellationToken).ConfigureAwait(false);
             if (!step.IsComplete)
             {
@@ -153,8 +177,11 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
             }
 
             var identity = IdentityOf(_context);
+            var isKnown = identity.Method != LoginMethod.Kerberos
+                || ClientAccounts.Find(_context, _options) is not null
+                || accounts.Kerberos?.Accepts?.Invoke(identity) == true;
             Dispose();
-            if (identity.Method == LoginMethod.Kerberos && accounts.Kerberos?.Accepts(identity) != true)
+            if (!isKnown)
             {
                 return new LoginDecision.Reject(18456, $"Login failed for user '{identity.Name}'.");
             }
@@ -187,12 +214,13 @@ public sealed class LoginAuthenticator(LoginAccounts accounts) : ILoginAuthentic
         18452,
         "Login failed. The login is from an untrusted domain and cannot be used with Integrated authentication.");
 
-    // `DOMAIN\user`, `user@suffix` or `user`, as the client gave it.
+    // Of NTLM: `DOMAIN\user`, `user@suffix` or `user`, as the client gave it. Of Kerberos: `user@REALM`, whatever the user's
+    // name has in it.
     private static ClientIdentity IdentityOf(ISecurityContext context)
     {
         var method = context.PackageName == "Kerberos" ? LoginMethod.Kerberos : LoginMethod.Ntlm;
         var name = context.ClientName ?? "";
-        var separator = name.IndexOf('\\');
+        var separator = method == LoginMethod.Kerberos ? -1 : name.IndexOf('\\');
         if (separator >= 0)
         {
             return new ClientIdentity(method, name[(separator + 1)..], separator > 0 ? name[..separator] : null);
