@@ -21,9 +21,10 @@ Each Rust crate has a C# counterpart with the matching name, so reviewers can go
 | other library crates (`ironssh-sftp`, `ironwmi-wmio`, `ironwmi-wsman`, ...) | `Devolutions.<Project>.<Name>` |
 | `<project>-web` | none: the client accepts any `Stream`, so a WebSocket to Devolutions Gateway works the same way |
 
-`<Project>` is `IronSql`, `IronSmb`, `IronLdap`, `IronMsrpc`, `IronSsh` or `IronWmi`. A project may reference another one
-only as in Rust: `IronMsrpc` uses `IronSmb` for named pipes, and `IronWmi` uses `IronMsrpc`. Name each file and class after
-its Rust module (`login7.rs` becomes `Login7.cs`).
+`<Project>` is `IronSql`, `IronSmb`, `IronLdap`, `IronMsrpc`, `IronSsh`, `IronWmi` or `IronPosh`. A project may reference
+another one only as in Rust: `IronMsrpc` uses `IronSmb` for named pipes, and `IronWmi` uses `IronMsrpc`. There is one
+exception: `IronPosh` uses `Devolutions.IronWmi.WsMan` and `Devolutions.IronWmi.WinRm`, so that WinRM is written once; these
+two packages stay free of WMI types. Name each file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
 
 ## Design
 
