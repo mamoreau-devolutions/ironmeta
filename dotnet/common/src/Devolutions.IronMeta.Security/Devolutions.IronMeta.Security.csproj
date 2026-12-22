@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Windows authentication (NTLM, Kerberos, Negotiate) for the ironmeta protocol libraries, on top of sspi-rs.</Description>
   </PropertyGroup>
 
