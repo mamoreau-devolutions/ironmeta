@@ -46,8 +46,11 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
 
 ## Dependencies
 
-The .NET base class library, `Devolutions.Sspi`, and the test packages of `common`. Anything else, above all a
-cryptography package, needs the user's approval first. Constructions the BCL lacks but that are only modes over its
+The .NET base class library, `Devolutions.Sspi`, and the test packages of `common`. For cryptography that .NET lacks, use
+`Devolutions.Crypto.Core` ([devolutions-crypto](https://github.com/Devolutions/devolutions-crypto)) first, then
+`Devolutions.Picky` for keys and certificates. Both have native code: keep them, like `Devolutions.Sspi`, out of the
+protocol and proxy projects, behind an interface. Anything else needs the user's approval first (BouncyCastle was refused).
+Constructions the BCL lacks but that are only modes over its
 primitives (AES-CMAC, AES-CTR) may be written here, with the published test vectors. Do not implement a new primitive, such
 as an elliptic curve or a KEM.
 
