@@ -309,10 +309,14 @@ impl ClientConnector {
         &self.config
     }
 
-    /// `true` when the next steps may block on network I/O to a KDC (SSPI authentication).
+    /// `true` when the next steps may block on network I/O to a KDC (SSPI authentication). The answer to PRELOGIN is one: when
+    /// no TLS handshake follows it, the login does.
     pub fn may_block(&self) -> bool {
         matches!(self.config.credentials, Credentials::Sspi(_))
-            && matches!(self.state, State::SendLogin | State::WaitLoginResponse)
+            && matches!(
+                self.state,
+                State::WaitPreLogin | State::SendLogin | State::WaitLoginResponse
+            )
     }
 
     pub fn is_connected(&self) -> bool {
@@ -931,6 +935,63 @@ mod tests {
             panic!("expected PRELOGIN");
         };
         assert_eq!(message.ty, PacketType::PreLogin);
+    }
+
+    /// Tells when it is asked for something.
+    #[derive(Debug, Default)]
+    struct Kdc(core::sync::atomic::AtomicBool);
+
+    impl NetworkClient for Kdc {
+        fn send(&self, _request: &sspi::NetworkRequest) -> sspi::Result<Vec<u8>> {
+            self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+            Err(sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "no KDC"))
+        }
+    }
+
+    /// Whatever the encryption, the step that talks to the KDC says so: a driver runs it where it holds nothing up.
+    #[test]
+    fn says_that_kerberos_may_block() {
+        for encryption in [EncryptionMode::NotSupported, EncryptionMode::On, EncryptionMode::Strict] {
+            let config = Config {
+                encryption,
+                credentials: Credentials::Sspi(crate::SspiCredentials {
+                    package: crate::SspiPackage::Kerberos,
+                    backend: crate::SspiBackend::Portable,
+                    username: String::from("alice@EXAMPLE.COM"),
+                    password: String::from("Alice-Passw0rd"),
+                    kdc_url: Some(String::from("tcp://kdc.example.com")),
+                    ..crate::SspiCredentials::default()
+                }),
+                ..Config::default()
+            };
+            let kdc = Arc::new(Kdc::default());
+            let network = Arc::clone(&kdc);
+            let mut connector = ClientConnector::new(config, "db.example.com", 1433).with_network_client(network);
+            let prelogin = encode_vec(&PreLogin {
+                encryption: match encryption {
+                    EncryptionMode::NotSupported => Encryption::NotSupported,
+                    _ => Encryption::On,
+                },
+                ..PreLogin::default()
+            })
+            .unwrap();
+            let mut input = None;
+            loop {
+                let may_block = connector.may_block();
+                let step = connector.step(input.take());
+                if kdc.0.load(core::sync::atomic::Ordering::Relaxed) {
+                    assert!(step.is_err());
+                    assert!(may_block, "{encryption:?}");
+                    break;
+                }
+                match step.unwrap() {
+                    Step::TlsHandshake { .. } => connector.tls_established(None).unwrap(),
+                    Step::Receive => input = Some(prelogin.as_slice()),
+                    Step::Send(_) => {}
+                    other => panic!("{encryption:?}: {other:?}"),
+                }
+            }
+        }
     }
 
     /// Runs a SQL Server login without encryption up to the login response, and returns the connector's answer to
