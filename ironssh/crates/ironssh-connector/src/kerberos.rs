@@ -12,7 +12,7 @@
 
 use std::future::Future;
 use std::io::{Read as _, Write as _};
-use std::net::{TcpStream, ToSocketAddrs as _, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -78,13 +78,26 @@ pub struct KerberosSettings {
     pub kdc_proxy_exclude_system_roots: bool,
 }
 
+/// The scheme, host and port of `url`, to show in errors and logs: the path of a Devolutions Gateway KDC proxy
+/// (`https://gateway/jet/KdcProxy/{token}`) holds a token, and a URL may hold a password.
+pub fn url_origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if scheme.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{scheme}://{host}")
+    }
+}
+
 impl core::fmt::Debug for KerberosSettings {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KerberosSettings")
             .field("principal", &self.principal)
             .field("password", &"<redacted>")
             .field("service_host", &self.service_host)
-            .field("kdc_url", &self.kdc_url)
+            .field("kdc_url", &self.kdc_url.as_deref().map(url_origin))
             .field("client_computer_name", &self.client_computer_name)
             .field(
                 "kdc_proxy_ca_certificate",
@@ -471,14 +484,24 @@ impl KdcClient {
         Ok(format!("{host}:{}", request.url.port().unwrap_or(DEFAULT_KDC_PORT)))
     }
 
+    /// Tries the addresses of the KDC's host in order: a name may have an IPv6 address the KDC does not answer
+    /// on (or this network does not route) before its IPv4 one.
+    fn first_that_works<T>(
+        request: &NetworkRequest,
+        mut attempt: impl FnMut(SocketAddr) -> std::io::Result<T>,
+    ) -> sspi::Result<T> {
+        let mut last = kdc_error("host did not resolve");
+        for addr in Self::address(request)?.to_socket_addrs().map_err(kdc_error)? {
+            match attempt(addr) {
+                Ok(value) => return Ok(value),
+                Err(e) => last = kdc_error(e),
+            }
+        }
+        Err(last)
+    }
+
     fn send_tcp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        let addr = Self::address(request)?;
-        let addr = addr
-            .to_socket_addrs()
-            .map_err(kdc_error)?
-            .next()
-            .ok_or_else(|| kdc_error("host did not resolve"))?;
-        let mut stream = TcpStream::connect_timeout(&addr, KDC_TIMEOUT).map_err(kdc_error)?;
+        let mut stream = Self::first_that_works(request, |addr| TcpStream::connect_timeout(&addr, KDC_TIMEOUT))?;
         stream.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
         stream.set_write_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
         // The request already starts with its 4-byte length, and sspi-rs expects the reply with its own.
@@ -496,14 +519,20 @@ impl KdcClient {
     }
 
     fn send_udp(request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
-        let addr = Self::address(request)?;
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .or_else(|_| UdpSocket::bind("[::]:0"))
-            .map_err(kdc_error)?;
-        socket.set_read_timeout(Some(KDC_TIMEOUT)).map_err(kdc_error)?;
-        socket.send_to(&request.data, addr).map_err(kdc_error)?;
         let mut buf = vec![0u8; 0xffff];
-        let n = socket.recv(&mut buf).map_err(kdc_error)?;
+        let n = Self::first_that_works(request, |addr| {
+            let any: IpAddr = if addr.is_ipv4() {
+                Ipv4Addr::UNSPECIFIED.into()
+            } else {
+                Ipv6Addr::UNSPECIFIED.into()
+            };
+            let socket = UdpSocket::bind((any, 0))?;
+            // Connected: only the KDC's datagrams are received.
+            socket.connect(addr)?;
+            socket.set_read_timeout(Some(KDC_TIMEOUT))?;
+            socket.send(&request.data)?;
+            socket.recv(&mut buf)
+        })?;
         let mut reply = Vec::with_capacity(n + 4);
         reply.extend_from_slice(&u32::try_from(n).map_err(kdc_error)?.to_be_bytes());
         reply.extend_from_slice(&buf[..n]);
@@ -558,5 +587,68 @@ mod tests {
             [4, 4, 4, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 1, 2, 3, 4]
         );
         assert_eq!(encoded.len(), 28);
+    }
+
+    /// Round 6 bug: the token in the path of a gateway's KDC proxy URL was in the settings' `Debug`.
+    #[test]
+    fn debug_hides_the_kdc_proxy_token() {
+        let settings = KerberosSettings {
+            principal: "alice@EXAMPLE.TEST".to_owned(),
+            password: Zeroizing::new("password".to_owned()),
+            service_host: "ssh.example.test".to_owned(),
+            kdc_url: Some("https://gateway.test:7171/jet/KdcProxy/s3cr3t-token".to_owned()),
+            client_computer_name: "client".to_owned(),
+            kdc_proxy_ca_certificate: None,
+            kdc_proxy_exclude_system_roots: false,
+        };
+        let shown = format!("{settings:?}");
+        assert!(!shown.contains("s3cr3t"), "{shown}");
+        assert!(shown.contains("https://gateway.test:7171"), "{shown}");
+    }
+
+    fn kdc_request(url: &str, protocol: NetworkProtocol) -> NetworkRequest {
+        NetworkRequest {
+            protocol,
+            url: url.parse().unwrap(),
+            data: vec![0, 0, 0, 2, 1, 2],
+        }
+    }
+
+    /// Round 6 bug: UDP to an IPv6 KDC was sent from an IPv4 socket, which cannot.
+    #[test]
+    fn udp_to_an_ipv6_kdc() {
+        let Ok(kdc) = UdpSocket::bind("[::1]:0") else {
+            return; // No IPv6 here.
+        };
+        let port = kdc.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            kdc.set_read_timeout(Some(KDC_TIMEOUT)).unwrap();
+            let mut buf = [0u8; 16];
+            let (_, client) = kdc.recv_from(&mut buf).unwrap();
+            kdc.send_to(b"ok", client).unwrap();
+        });
+        let reply = KdcClient.send(&kdc_request(&format!("udp://[::1]:{port}"), NetworkProtocol::Udp));
+        assert_eq!(reply.unwrap(), [0, 0, 0, 2, b'o', b'k']);
+        server.join().unwrap();
+    }
+
+    /// Round 6 bug: only the first address of the KDC's name was tried.
+    #[test]
+    fn every_address_of_the_kdc_is_tried() {
+        // `localhost` is usually ::1 then 127.0.0.1, or the other way round: listen on the last one only.
+        let addresses: Vec<_> = ("localhost", 0).to_socket_addrs().unwrap().collect();
+        let last = addresses.last().unwrap();
+        let Ok(kdc) = std::net::TcpListener::bind((last.ip(), 0)) else {
+            return;
+        };
+        let port = kdc.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = kdc.accept().unwrap();
+            stream.read_exact(&mut [0u8; 6]).unwrap();
+            stream.write_all(&[0, 0, 0, 1, 9]).unwrap();
+        });
+        let reply = KdcClient.send(&kdc_request(&format!("tcp://localhost:{port}"), NetworkProtocol::Tcp));
+        assert_eq!(reply.unwrap(), [0, 0, 0, 1, 9]);
+        server.join().unwrap();
     }
 }

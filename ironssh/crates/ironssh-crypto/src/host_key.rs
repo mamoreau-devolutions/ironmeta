@@ -439,6 +439,16 @@ impl HostKey {
                 )));
             }
         };
+        // Some signers drop the leading zero bytes of an RSA signature; OpenSSH puts them back.
+        let mut padded = Vec::new();
+        let signature = match self.rsa_bits().map(|bits| bits.div_ceil(8)) {
+            Some(len) if signature.len() < len => {
+                padded.resize(len - signature.len(), 0);
+                padded.extend_from_slice(signature);
+                padded.as_slice()
+            }
+            _ => signature,
+        };
         scheme.verify(public_key, data, signature).map_err(|e| match e {
             SignatureError::BadSignature => CryptoError::BadSignature,
             other => CryptoError::invalid_signature(other.to_string()),
@@ -711,5 +721,31 @@ mod tests {
         let at = tampered.windows(14).position(|w| w == b"server.example").unwrap();
         tampered[at] = b'S';
         assert!(HostKey::parse(&tampered).is_err());
+    }
+
+    /// Round 6 bug: an RSA signature whose leading zero byte the signer dropped (one in 256) was refused.
+    #[test]
+    fn a_short_rsa_signature() {
+        // A throwaway 1024-bit key and its signature of `message 35`, made with OpenSSL.
+        let n = concat!(
+            "ba05a92331b5297f4bfde9c680f97e7920250fcca65843f529bfcc2fd6adb53a9f1b65b27f2d7d44f40a56d24d141d91",
+            "1f11302d4fc7bec91e8cbc95502efc602a09111ac7dcd64b4e27d10140fa733cd928408266d5f11fab9ee2c61522d32d",
+            "a197d9a9deefa30b2843e19637dbb7f98f8632c970692fe488ece002ada8e961",
+        );
+        let signature = hex(concat!(
+            "00b0bb0082cc51a0d0806cba12d753e74e4afba45c6a13f34ad3d79d4c895d9babcee41acff988de63e27ecdc9846f95",
+            "ff8fdc109144da6e942a10509c61edd279af6b44f2638f8d399e4d8164b54ac00b63d674c1dbdaae2b138206801267c6",
+            "96f42bc53c3a07d3a79dbb9ec76bdd0a4144d5470dbab87ce848a87901766988",
+        ));
+        let key = HostKey::parse(&rsa_blob(&[1, 0, 1], &hex(n))).unwrap();
+        assert_eq!((signature.len(), signature[0]), (128, 0));
+        for signature in [&signature[..], &signature[1..]] {
+            let blob = encode_signature(RSA_SHA2_256, signature).unwrap();
+            key.verify(RSA_SHA2_256, b"message 35", &blob).unwrap();
+            assert_eq!(
+                key.verify(RSA_SHA2_256, b"message 36", &blob),
+                Err(CryptoError::BadSignature)
+            );
+        }
     }
 }

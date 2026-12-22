@@ -1032,3 +1032,55 @@ fn an_expired_password_leaves_only_the_listed_methods() {
     assert!(matches!(error, ConnectorError::AuthenticationFailed { .. }), "{error}");
     assert_eq!(server.tried, ["none", "password"]);
 }
+
+/// Round 6 bug: a banner, a debug message or an open failure with text that is not UTF-8 (a Latin-1
+/// `/etc/issue.net`) ended the connection.
+#[test]
+fn text_that_is_not_utf8_does_not_end_the_connection() {
+    let raw = |number: u8, parts: &[&[u8]]| {
+        Message::Unknown(ironssh_pdu::RawMessage {
+            number,
+            data: parts.concat(),
+        })
+    };
+    let mut server = MockServer::new();
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    pump(&mut client, &mut server).unwrap();
+    server.send(&raw(4, &[&[1], b"\0\0\0\x04caf\xe9", b"\0\0\0\0"]));
+    server.send(&raw(53, &[b"\0\0\0\x04caf\xe9", b"\0\0\0\0"]));
+    let events = pump(&mut client, &mut server).unwrap();
+    assert_eq!(events, [Event::Banner("caf\u{fffd}".to_owned())]);
+    server.send(&raw(1, &[&[0, 0, 0, 11], b"\0\0\0\x04caf\xe9", b"\0\0\0\0"]));
+    let error = pump(&mut client, &mut server).unwrap_err();
+    assert!(
+        matches!(&error, ConnectorError::Disconnected { description, .. } if description == "caf\u{fffd}"),
+        "{error:?}"
+    );
+}
+
+/// Round 6 bug: the certificate of a security key was taken for one of `sk-ssh-ed25519`, a type that does not
+/// exist, so the agent's signature with `sk-ssh-ed25519@openssh.com` was refused.
+#[test]
+fn a_security_key_certificate() {
+    let mut blob = WriteBuf::new();
+    blob.write_utf8("sk-ssh-ed25519-cert-v01@openssh.com").unwrap();
+    blob.write_string(b"the rest does not matter here").unwrap();
+    let mut server = MockServer::new();
+    let mut config = config(vec![AuthMethodKind::PublicKey], PASSWORD);
+    config.credentials.password = None;
+    config.credentials.external_keys = vec![blob.into_inner()];
+    let mut client = ClientConnector::new(config).unwrap();
+    let events = pump(&mut client, &mut server).unwrap();
+    let Some(Event::SignRequest { algorithm, data, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(algorithm, "sk-ssh-ed25519@openssh.com");
+    let mut request = ironssh_pdu::ReadCursor::new(data);
+    request.read_string().unwrap(); // The session identifier.
+    request.read_u8().unwrap();
+    for _ in 0..3 {
+        request.read_string().unwrap(); // User, service and method.
+    }
+    assert!(request.read_bool().unwrap());
+    assert_eq!(request.read_utf8().unwrap(), "sk-ssh-ed25519-cert-v01@openssh.com");
+}

@@ -100,14 +100,20 @@ pub(crate) fn expect_number(src: &mut ReadCursor<'_>, context: &'static str, exp
     }
 }
 
+/// Reads a `string` meant for people (a banner, an error description), replacing what is not UTF-8: servers
+/// send Latin-1 banners, and text must not end the connection.
+pub(crate) fn read_text(src: &mut ReadCursor<'_>) -> DecodeResult<String> {
+    Ok(String::from_utf8_lossy(src.read_string()?).into_owned())
+}
+
 /// Declares a message made of a message number followed by [`WireField`]s, with its `Encode` and `Decode`
-/// implementations.
+/// implementations. `=> function` after a field reads it with that function instead.
 macro_rules! ssh_message {
     (
         $(#[$meta:meta])*
         pub struct $name:ident = $number:expr;
         {
-            $( $(#[$fmeta:meta])* pub $field:ident : $ty:ty ),* $(,)?
+            $( $(#[$fmeta:meta])* pub $field:ident : $ty:ty $(=> $read:path)? ),* $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -137,10 +143,19 @@ macro_rules! ssh_message {
             fn decode(src: &mut ironssh_core::ReadCursor<'_>) -> ironssh_core::DecodeResult<Self> {
                 $crate::wire::expect_number(src, Self::NAME, Self::NUMBER)?;
                 Ok(Self {
-                    $( $field: $crate::wire::WireField::read(src)?, )*
+                    $( $field: $crate::wire::read_field!(src $(, $read)?), )*
                 })
             }
         }
+    };
+}
+
+macro_rules! read_field {
+    ($src:ident) => {
+        $crate::wire::WireField::read($src)?
+    };
+    ($src:ident, $read:path) => {
+        $read($src)?
     };
 }
 
@@ -190,7 +205,7 @@ macro_rules! wire_code {
     };
 }
 
-pub(crate) use {ssh_message, wire_code};
+pub(crate) use {read_field, ssh_message, wire_code};
 
 #[cfg(test)]
 pub(crate) mod test_util {

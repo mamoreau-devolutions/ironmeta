@@ -18,7 +18,8 @@ pub struct X11Display {
 
 impl X11Display {
     /// Parses a `DISPLAY` value: `[host]:display[.screen]`. A display without host (`:0`) is local: the
-    /// Unix socket on Unix, TCP to 127.0.0.1 elsewhere (as X servers for Windows listen).
+    /// Unix socket on Unix, TCP to 127.0.0.1 elsewhere (as X servers for Windows listen). An IPv6 host may be
+    /// in brackets. A display starting with `/` is the path of the socket itself (macOS with XQuartz).
     pub fn parse(display: &str) -> Option<Self> {
         let (host, rest) = display.rsplit_once(':')?;
         let (number, screen) = match rest.split_once('.') {
@@ -29,6 +30,11 @@ impl X11Display {
         let port = 6000u16.checked_add(number)?;
         let (address, unix_socket) = if host.is_empty() || host == "unix" {
             (format!("127.0.0.1:{port}"), Some(format!("/tmp/.X11-unix/X{number}")))
+        } else if host.starts_with('/') {
+            let path = display.strip_suffix(&format!(".{screen}")).unwrap_or(display);
+            (format!("127.0.0.1:{port}"), Some(path.to_owned()))
+        } else if host.starts_with('[') && host.ends_with(']') {
+            (format!("{host}:{port}"), None)
         } else if host.contains(':') {
             (format!("[{host}]:{port}"), None)
         } else {
@@ -104,5 +110,17 @@ mod tests {
         assert_eq!(X11Display::parse("::1:2").expect("display").address, "[::1]:6002");
         assert!(X11Display::parse("nodisplay").is_none());
         assert!(X11Display::parse(":x").is_none());
+    }
+
+    /// Round 6 bug: an IPv6 host in brackets got a second pair, and macOS's socket path was taken for a host.
+    #[test]
+    fn bracketed_and_socket_path_displays() {
+        let display = X11Display::parse("[::1]:2.1").expect("display");
+        assert_eq!((display.address.as_str(), display.screen), ("[::1]:6002", 1));
+        for (text, screen) in [("/tmp/launch-x/org.xquartz:0", 0), ("/tmp/launch-x/org.xquartz:0.1", 1)] {
+            let display = X11Display::parse(text).expect("display");
+            assert_eq!(display.unix_socket.as_deref(), Some("/tmp/launch-x/org.xquartz:0"));
+            assert_eq!(display.screen, screen);
+        }
     }
 }

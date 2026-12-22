@@ -623,7 +623,8 @@ impl<F: ProxyFilter> Relay<F> {
                 None => self.server.reject_auth()?,
             },
             ServerEvent::ChannelOpenRequest { channel, channel_type } => {
-                if !self.filter.channel_open(&channel_type) {
+                // Malformed fields of a known type would look like an unknown type to the filter.
+                if channel_type.is_malformed() || !self.filter.channel_open(&channel_type) {
                     self.server.reject_channel(
                         channel,
                         ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
@@ -671,7 +672,7 @@ impl<F: ProxyFilter> Relay<F> {
                 }
             }
             ServerEvent::GlobalRequest { request, want_reply } => {
-                if self.filter.global_request(&request) {
+                if !request.is_malformed() && self.filter.global_request(&request) {
                     if want_reply {
                         let forward = matches!(
                             request,

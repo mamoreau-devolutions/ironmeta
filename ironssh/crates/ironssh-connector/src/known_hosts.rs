@@ -124,7 +124,23 @@ impl KnownHosts {
     }
 
     /// Like [`check`](Self::check), at `now` (seconds since the Unix epoch).
+    ///
+    /// A host on another port than 22 that is not listed with its port is looked up without it, as OpenSSH
+    /// does: the same key (or a certificate of a CA trusted for the host) is accepted, another one leaves the
+    /// host [`Unknown`](KnownHostStatus::Unknown).
     pub fn check_at(&self, name: &str, key: &HostKey, now: u64) -> KnownHostStatus {
+        let status = self.check_name_at(name, key, now);
+        let host = bare_host(name);
+        if status != KnownHostStatus::Unknown || host == name {
+            return status;
+        }
+        match self.check_name_at(host, key, now) {
+            KnownHostStatus::Changed => KnownHostStatus::Unknown,
+            status => status,
+        }
+    }
+
+    fn check_name_at(&self, name: &str, key: &HostKey, now: u64) -> KnownHostStatus {
         if let Some(certificate) = key.certificate() {
             let revoked_ca = self
                 .entries
@@ -137,12 +153,12 @@ impl KnownHosts {
                 entry.marker == Marker::CertAuthority && entry.blob == certificate.ca_key() && entry.hosts.matches(name)
             });
             if trusted_ca {
-                // Principals name the host without the port.
+                // Principals name the host without the port; those of host certificates may be patterns.
                 let host = bare_host(name);
                 let named = certificate
                     .principals()
                     .iter()
-                    .any(|principal| principal.eq_ignore_ascii_case(host));
+                    .any(|principal| wildcard_match(&principal.to_ascii_lowercase(), &host.to_ascii_lowercase()));
                 if certificate.is_host() && named && certificate.is_valid_at(now) {
                     return self.check_plain(name, key).max_trusted();
                 }
@@ -184,8 +200,18 @@ impl KnownHosts {
         }
     }
 
-    /// The key types listed for `name`, so the client can prefer the matching host key algorithms.
+    /// The key types listed for `name` (or, if none, for the host without its port), so the client can prefer
+    /// the matching host key algorithms.
     pub fn key_types(&self, name: &str) -> Vec<String> {
+        let types = self.key_types_of(name);
+        if types.is_empty() {
+            self.key_types_of(bare_host(name))
+        } else {
+            types
+        }
+    }
+
+    fn key_types_of(&self, name: &str) -> Vec<String> {
         let mut types = Vec::new();
         for entry in &self.entries {
             if entry.marker == Marker::None && entry.hosts.matches(name) && !types.contains(&entry.key_type) {
@@ -195,11 +221,12 @@ impl KnownHosts {
         types
     }
 
-    /// Whether a `@cert-authority` line covers `name`, so that host certificates can be checked.
+    /// Whether a `@cert-authority` line covers `name` (with or without its port), so that host certificates
+    /// can be checked.
     pub fn has_cert_authority(&self, name: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.marker == Marker::CertAuthority && entry.hosts.matches(name))
+        self.entries.iter().any(|entry| {
+            entry.marker == Marker::CertAuthority && (entry.hosts.matches(name) || entry.hosts.matches(bare_host(name)))
+        })
     }
 
     /// A line to append to a `known_hosts` file for `key` on `name` (unhashed); for a certificate, its key.
@@ -488,5 +515,34 @@ mod tests {
         );
         assert_eq!(bare_host("[h]:22"), "h");
         assert_eq!(bare_host("h"), "h");
+    }
+
+    /// Round 6 bug: a host on another port was only looked up as `[host]:port`, so a host known on port 22, or
+    /// covered by a `@cert-authority` pattern, was unknown there.
+    #[test]
+    fn another_port_falls_back_to_the_host() {
+        let key_1 = ed25519(1);
+        let key_2 = ed25519(2);
+        let revoked = ed25519(3);
+        let (known, _) = KnownHosts::parse(&format!(
+            "{}\n@revoked {}\n",
+            KnownHosts::line("server", &key_1),
+            KnownHosts::line("server", &revoked)
+        ));
+        let name = host_name("server", 2222);
+        assert_eq!(known.check(&name, &key_1), KnownHostStatus::Trusted);
+        assert_eq!(known.check(&name, &revoked), KnownHostStatus::Revoked);
+        // The server on port 22 does not say which key the one on 2222 has.
+        assert_eq!(known.check(&name, &key_2), KnownHostStatus::Unknown);
+        assert_eq!(known.key_types(&name), ["ssh-ed25519"]);
+        assert_eq!(known.check(&host_name("other", 2222), &key_1), KnownHostStatus::Unknown);
+
+        let (known, _) = KnownHosts::parse(&format!("@cert-authority *.example ssh-ed25519 {CA}\n"));
+        let name = host_name("server.example", 2222);
+        assert!(known.has_cert_authority(&name));
+        assert_eq!(
+            known.check_at(&name, &key(HOST_CERT_CA), IN_2023),
+            KnownHostStatus::Trusted
+        );
     }
 }

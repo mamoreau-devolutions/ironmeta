@@ -3,7 +3,7 @@
 //! [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-10
 
 use crate::msg;
-use crate::wire::{ssh_message, wire_code};
+use crate::wire::{read_text, ssh_message, wire_code};
 
 wire_code! {
     /// Reason code of `SSH_MSG_DISCONNECT` ([RFC 4250] section 4.2.2).
@@ -33,7 +33,7 @@ ssh_message! {
     pub struct Disconnect = msg::DISCONNECT;
     {
         pub reason_code: DisconnectReason,
-        pub description: String,
+        pub description: String => read_text,
         pub language_tag: String,
     }
 }
@@ -60,7 +60,7 @@ ssh_message! {
     pub struct DebugMessage = msg::DEBUG;
     {
         pub always_display: bool,
-        pub message: String,
+        pub message: String => read_text,
         pub language_tag: String,
     }
 }

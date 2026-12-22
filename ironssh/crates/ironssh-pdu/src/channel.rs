@@ -2,10 +2,10 @@
 //!
 //! [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-5
 
-use ironssh_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
+use ironssh_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::msg;
-use crate::wire::{expect_number, ssh_message, wire_code};
+use crate::wire::{expect_number, read_text, ssh_message, wire_code};
 
 pub const CHANNEL_SESSION: &str = "session";
 pub const CHANNEL_X11: &str = "x11";
@@ -133,13 +133,16 @@ impl Encode for ChannelOpen {
     }
 }
 
-impl Decode<'_> for ChannelOpen {
-    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        expect_number(src, Self::NAME, Self::NUMBER)?;
-        let name = src.read_utf8()?;
-        let sender_channel = src.read_u32()?;
-        let initial_window_size = src.read_u32()?;
-        let maximum_packet_size = src.read_u32()?;
+impl ChannelType {
+    /// Whether this is a known type whose fields did not decode. It must be refused, and never passed on: a
+    /// check on the known types would not see it.
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, Self::Other { name, data } if !matches!(Self::decode_known(name, data), Ok(None)))
+    }
+
+    /// The fields of a known type; `None` for an unknown one.
+    fn decode_known(name: &str, data: &[u8]) -> DecodeResult<Option<Self>> {
+        let src = &mut ReadCursor::new(data);
         let channel_type = match name {
             CHANNEL_SESSION => ChannelType::Session,
             CHANNEL_X11 => ChannelType::X11 {
@@ -168,9 +171,35 @@ impl Decode<'_> for ChannelOpen {
                     ChannelType::ForwardedStreamlocal { socket_path }
                 }
             }
-            other => ChannelType::Other {
-                name: other.to_owned(),
-                data: src.read_remaining().to_vec(),
+            _ => return Ok(None),
+        };
+        if !src.is_empty() {
+            return Err(DecodeError::invalid_field(
+                ChannelOpen::NAME,
+                "channel type",
+                "trailing bytes",
+            ));
+        }
+        Ok(Some(channel_type))
+    }
+}
+
+impl Decode<'_> for ChannelOpen {
+    /// A known channel type whose fields do not decode (such as a socket path that is not UTF-8) becomes a
+    /// [`ChannelType::Other`] with that name, which [`ChannelType::is_malformed`] tells: it concerns one
+    /// channel, to refuse, not the connection.
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        expect_number(src, Self::NAME, Self::NUMBER)?;
+        let name = src.read_utf8()?;
+        let sender_channel = src.read_u32()?;
+        let initial_window_size = src.read_u32()?;
+        let maximum_packet_size = src.read_u32()?;
+        let data = src.read_remaining();
+        let channel_type = match ChannelType::decode_known(name, data) {
+            Ok(Some(channel_type)) => channel_type,
+            Ok(None) | Err(_) => ChannelType::Other {
+                name: name.to_owned(),
+                data: data.to_vec(),
             },
         };
         Ok(Self {
@@ -245,7 +274,7 @@ ssh_message! {
     {
         pub recipient_channel: u32,
         pub reason_code: ChannelOpenFailureReason,
-        pub description: String,
+        pub description: String => read_text,
         pub language_tag: String,
     }
 }

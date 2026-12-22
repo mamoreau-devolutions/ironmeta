@@ -83,7 +83,13 @@ impl NetworkClient for KdcNetworkClient {
         });
         rx.recv()
             .map_err(|_| error("the KDC proxy request was dropped".to_owned()))?
-            .map_err(|e| error(format!("KDC proxy {url}: {e}")))
+            // Without the path: Devolutions Gateway's holds a token.
+            .map_err(|e| {
+                error(format!(
+                    "KDC proxy {}: {e}",
+                    ironssh_connector::url_origin(url.as_str())
+                ))
+            })
     }
 }
 
@@ -158,9 +164,9 @@ fn client_config(ca_certificate: Option<&[u8]>, exclude_system_roots: bool) -> i
         .with_no_client_auth())
 }
 
-/// DER, or PEM with one or more certificates.
+/// DER, or PEM with one or more certificates (text around them, as `openssl x509 -text` writes, is skipped).
 fn parse_certificates(data: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
-    if data.starts_with(b"-----") {
+    if data.windows(11).any(|w| w == b"-----BEGIN ") {
         let certificates = CertificateDer::pem_slice_iter(data)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -286,6 +292,9 @@ fn decode_chunked(mut data: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let size_text = core::str::from_utf8(size_text).map_err(|_| invalid("bad chunk size"))?;
         let size_text = size_text.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16).map_err(|_| invalid("bad chunk size"))?;
+        if size > MAX_RESPONSE {
+            return Err(invalid("response too large"));
+        }
         let chunk_start = line_end + 2;
         if size == 0 {
             return Ok(Some(body));
@@ -387,5 +396,45 @@ mod tests {
                     -----BEGIN CERTIFICATE-----\nMAMBAgM=\n-----END CERTIFICATE-----\n";
         assert_eq!(parse_certificates(pem).unwrap().len(), 2);
         assert!(parse_certificates(b"-----BEGIN PRIVATE KEY-----\nMAMBAgM=\n-----END PRIVATE KEY-----\n").is_err());
+    }
+
+    /// Round 6 bug: a chunk size close to `usize::MAX` overflowed (a panic with overflow checks, a wait for
+    /// the timeout without).
+    #[test]
+    fn a_huge_chunk_size_is_refused() {
+        for size in ["ffffffffffffffff", "fffffffffffffff0", "7fffffff"] {
+            assert!(decode_chunked(format!("{size}\r\nabc").as_bytes()).is_err(), "{size}");
+        }
+    }
+
+    /// Round 6 bug: a PEM file with text before its certificate was taken for DER.
+    #[test]
+    fn pem_after_text() {
+        let pem = b"Certificate:\n    Data:\n-----BEGIN CERTIFICATE-----\nMAMBAgM=\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            parse_certificates(pem).unwrap(),
+            [CertificateDer::from(vec![0x30, 0x03, 1, 2, 3])]
+        );
+    }
+
+    /// Round 6 bug: errors showed the whole KDC proxy URL, whose path holds the gateway's token.
+    #[tokio::test]
+    async fn errors_hide_the_token() {
+        let client = KdcNetworkClient::new(None, false);
+        let (port, _server) = serve_once(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+        let request = NetworkRequest {
+            protocol: NetworkProtocol::Http,
+            url: format!("http://127.0.0.1:{port}/jet/KdcProxy/s3cr3t-token")
+                .parse()
+                .unwrap(),
+            data: b"hello".to_vec(),
+        };
+        let error = tokio::task::spawn_blocking(move || client.send(&request))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("s3cr3t"), "{error}");
+        assert!(error.contains("127.0.0.1") && error.contains("403"), "{error}");
     }
 }

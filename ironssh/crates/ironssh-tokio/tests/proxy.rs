@@ -822,3 +822,71 @@ async fn x11_forwarding_through_the_proxy() {
             .any(|r| r == "policy: request x11-req")
     );
 }
+
+/// Round 6 bug: a channel open or global request of a known type with malformed fields ended the session. It is
+/// refused, and not passed on as an unknown one, whatever the policy says of those.
+#[tokio::test]
+async fn malformed_opens_and_global_requests_are_refused() {
+    use ironssh_connector::{ClientConnector, Event};
+    use ironssh_pdu::{ChannelType, GlobalRequestKind};
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
+    let filter = common::TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key: None,
+        upstream: Box::new(|| {
+            Some(Upstream::new(
+                Box::new(common::spawn_server(common::server_config(&[]))),
+                common::injected_config(),
+            ))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (mut stream, downstream) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(ironssh_tokio::proxy::relay(downstream, common::proxy_config(), filter));
+    let mut client = ClientConnector::new(alice("proxy-pass")).expect("client");
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut events = Vec::new();
+    while events.len() < 2 {
+        stream.write_all(&client.take_output()).await.expect("write");
+        let n = tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buf))
+            .await
+            .expect("an answer")
+            .expect("read");
+        assert_ne!(n, 0, "the proxy ended the session");
+        client.receive(&buf[..n]).expect("client");
+        while let Some(event) = client.poll_event() {
+            match event {
+                Event::Authenticated => {
+                    let path = b"\0\0\0\x05/caf\xe9";
+                    client
+                        .open_channel(ChannelType::Other {
+                            name: "direct-streamlocal@openssh.com".to_owned(),
+                            data: [&path[..], &[0; 8]].concat(),
+                        })
+                        .expect("open");
+                    client
+                        .global_request(
+                            GlobalRequestKind::Other {
+                                name: "streamlocal-forward@openssh.com".to_owned(),
+                                data: path.to_vec(),
+                            },
+                            true,
+                        )
+                        .expect("request");
+                }
+                Event::ChannelOpenFailed { description, .. } => {
+                    // The proxy's own refusal, not the server's.
+                    assert_eq!(description, "refused by the proxy");
+                    events.push("open");
+                }
+                Event::GlobalRequestResult { success, .. } => {
+                    assert!(!success);
+                    events.push("request");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(events, ["open", "request"]);
+}

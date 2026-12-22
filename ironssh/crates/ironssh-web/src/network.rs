@@ -28,6 +28,8 @@ impl AsyncNetworkClient for FetchNetworkClient {
                     )));
                 }
             }
+            // Without the path, which holds the gateway's token.
+            let origin = ironssh_connector::url_origin(request.url.as_str());
             let body = js_sys::Uint8Array::from(request.data.as_slice());
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
@@ -35,11 +37,10 @@ impl AsyncNetworkClient for FetchNetworkClient {
                 .map_err(|e| error(format!("KDC proxy request: {e}")))?
                 .send()
                 .await
-                .map_err(|e| error(format!("KDC proxy {}: {e}", request.url)))?;
+                .map_err(|e| error(format!("KDC proxy {origin}: {e}")))?;
             if !response.ok() {
                 return Err(error(format!(
-                    "KDC proxy {} answered {} {}",
-                    request.url,
+                    "KDC proxy {origin} answered {} {}",
                     response.status(),
                     response.status_text()
                 )));

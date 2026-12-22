@@ -2,7 +2,7 @@
 //!
 //! [RFC 4254]: https://www.rfc-editor.org/rfc/rfc4254#section-4
 
-use ironssh_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
+use ironssh_core::{Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::msg;
 use crate::wire::expect_number;
@@ -86,11 +86,16 @@ impl Encode for GlobalRequest {
     }
 }
 
-impl Decode<'_> for GlobalRequest {
-    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        expect_number(src, Self::NAME, Self::NUMBER)?;
-        let name = src.read_utf8()?;
-        let want_reply = src.read_bool()?;
+impl GlobalRequestKind {
+    /// Whether this is a request of a known type whose fields did not decode. It must be refused, and never
+    /// passed on: a check on the known types would not see it.
+    pub fn is_malformed(&self) -> bool {
+        matches!(self, Self::Other { name, data } if !matches!(Self::decode_known(name, data), Ok(None)))
+    }
+
+    /// The fields of a request of a known type; `None` for an unknown one.
+    fn decode_known(name: &str, data: &[u8]) -> DecodeResult<Option<Self>> {
+        let src = &mut ReadCursor::new(data);
         let request = match name {
             TCPIP_FORWARD => GlobalRequestKind::TcpipForward {
                 address_to_bind: src.read_utf8()?.to_owned(),
@@ -106,9 +111,33 @@ impl Decode<'_> for GlobalRequest {
             CANCEL_STREAMLOCAL_FORWARD => GlobalRequestKind::CancelStreamlocalForward {
                 socket_path: src.read_utf8()?.to_owned(),
             },
-            other => GlobalRequestKind::Other {
-                name: other.to_owned(),
-                data: src.read_remaining().to_vec(),
+            _ => return Ok(None),
+        };
+        if !src.is_empty() {
+            return Err(DecodeError::invalid_field(
+                GlobalRequest::NAME,
+                "request",
+                "trailing bytes",
+            ));
+        }
+        Ok(Some(request))
+    }
+}
+
+impl Decode<'_> for GlobalRequest {
+    /// A request of a known type whose fields do not decode (such as a socket path that is not UTF-8) becomes
+    /// a [`GlobalRequestKind::Other`] with that name, which [`GlobalRequestKind::is_malformed`] tells: it is to
+    /// be refused, not to end the connection.
+    fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        expect_number(src, Self::NAME, Self::NUMBER)?;
+        let name = src.read_utf8()?;
+        let want_reply = src.read_bool()?;
+        let data = src.read_remaining();
+        let request = match GlobalRequestKind::decode_known(name, data) {
+            Ok(Some(request)) => request,
+            Ok(None) | Err(_) => GlobalRequestKind::Other {
+                name: name.to_owned(),
+                data: data.to_vec(),
             },
         };
         Ok(Self { want_reply, request })

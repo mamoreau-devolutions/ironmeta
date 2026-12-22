@@ -12,7 +12,7 @@ use core::fmt;
 use ironssh_core::{Decode, DecodeResult, Encode, EncodeError, EncodeResult, NameList, ReadCursor, WriteBuf};
 
 use crate::msg;
-use crate::wire::{expect_number, ssh_message};
+use crate::wire::{expect_number, read_text, ssh_message};
 
 pub const METHOD_NONE: &str = "none";
 pub const METHOD_PASSWORD: &str = "password";
@@ -293,7 +293,7 @@ ssh_message! {
     /// `SSH_MSG_USERAUTH_BANNER`: text to show to the user before authentication.
     pub struct UserauthBanner = msg::USERAUTH_BANNER;
     {
-        pub message: String,
+        pub message: String => read_text,
         pub language_tag: String,
     }
 }
@@ -330,7 +330,7 @@ ssh_message! {
     {
         pub major_status: u32,
         pub minor_status: u32,
-        pub message: String,
+        pub message: String => read_text,
         pub language_tag: String,
     }
 }
@@ -368,7 +368,7 @@ ssh_message! {
     /// `SSH_MSG_USERAUTH_PASSWD_CHANGEREQ` (`password` method): the password has expired.
     pub struct UserauthPasswdChangereq = msg::USERAUTH_PASSWD_CHANGEREQ;
     {
-        pub prompt: String,
+        pub prompt: String => read_text,
         pub language_tag: String,
     }
 }
@@ -418,14 +418,14 @@ impl Encode for UserauthInfoRequest {
 impl Decode<'_> for UserauthInfoRequest {
     fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         expect_number(src, Self::NAME, Self::NUMBER)?;
-        let name = src.read_utf8()?.to_owned();
-        let instruction = src.read_utf8()?.to_owned();
+        let name = read_text(src)?;
+        let instruction = read_text(src)?;
         let language_tag = src.read_utf8()?.to_owned();
         let count = src.read_u32()? as usize;
         let mut prompts = Vec::with_capacity(count.min(src.len() / 5));
         for _ in 0..count {
             prompts.push(Prompt {
-                prompt: src.read_utf8()?.to_owned(),
+                prompt: read_text(src)?,
                 echo: src.read_bool()?,
             });
         }

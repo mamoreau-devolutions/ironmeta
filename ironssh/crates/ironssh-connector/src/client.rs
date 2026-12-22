@@ -1009,6 +1009,8 @@ impl ClientConnector {
                 .to_owned();
             let suffix = ironssh_crypto::host_key::CERT_SUFFIX;
             let (plain_type, certificate) = match key_type.strip_suffix(suffix) {
+                // Security keys: `sk-ssh-ed25519-cert-v01@openssh.com` certifies `sk-ssh-ed25519@openssh.com`.
+                Some(plain) if plain.starts_with("sk-") => (format!("{plain}@openssh.com"), true),
                 Some(plain) => (plain.to_owned(), true),
                 None => (key_type, false),
             };
@@ -1025,7 +1027,7 @@ impl ClientConnector {
                 service_name: ironssh_pdu::transport::SERVICE_CONNECTION.to_owned(),
                 method: AuthMethod::PublicKey {
                     algorithm: if certificate {
-                        format!("{algorithm}{suffix}")
+                        format!("{}{suffix}", algorithm.trim_end_matches("@openssh.com"))
                     } else {
                         algorithm.clone()
                     },

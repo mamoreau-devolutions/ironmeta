@@ -1104,3 +1104,67 @@ fn x11_permission_ends_with_its_session() {
     pump(&mut client, &mut server);
     assert!(server.open_x11(ChannelId(0), "127.0.0.1", 6000).is_err());
 }
+
+/// Round 6 bug: the principals of a host certificate were compared as names, not as the patterns OpenSSH takes
+/// them for (`*.example.com`).
+#[test]
+fn a_host_certificate_for_a_pattern() {
+    use ironssh_connector::{HostKey, KnownHostStatus, KnownHosts};
+
+    let ca = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let host = SshPrivateKey::generate_ed25519(None, None).expect("key");
+    let certificate = HostKey::parse(&host_certificate(&host, &ca, "*.Example.test")).expect("certificate");
+    let ca = HostKey::parse(UserKey::from_picky(ca).expect("key").public_key_blob()).expect("key");
+    let (known, _) = KnownHosts::parse(&KnownHosts::cert_authority_line("*", &ca));
+    assert_eq!(known.check("a.example.test", &certificate), KnownHostStatus::Trusted);
+    assert_eq!(
+        known.check("a.example.org", &certificate),
+        KnownHostStatus::InvalidCertificate
+    );
+}
+
+/// Round 6 bug: a channel open or global request with a path that is not UTF-8 ended the connection instead of
+/// being refused.
+#[test]
+fn malformed_opens_and_global_requests_are_refused() {
+    use ironssh_pdu::{ChannelType, GlobalRequestKind};
+
+    let (mut client, mut server, events) =
+        pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    assert!(events.contains(&Event::Authenticated));
+    let path = b"\0\0\0\x05/caf\xe9";
+    let channel = client
+        .open_channel(ChannelType::Other {
+            name: "direct-streamlocal@openssh.com".to_owned(),
+            data: [&path[..], &[0; 8]].concat(),
+        })
+        .expect("open");
+    client
+        .global_request(
+            GlobalRequestKind::Other {
+                name: "streamlocal-forward@openssh.com".to_owned(),
+                data: path.to_vec(),
+            },
+            true,
+        )
+        .expect("request");
+    let events = try_pump_both(&mut client, &mut server).expect("the connection goes on");
+    assert!(
+        matches!(&events[..], [
+            Event::ChannelOpenFailed { channel: failed, .. },
+            Event::GlobalRequestResult { success: false, .. },
+        ] if *failed == channel),
+        "{events:?}"
+    );
+    client.open_session().expect("open");
+    assert!(matches!(pump(&mut client, &mut server)[..], [Event::ChannelOpened(_)]));
+}
+
+/// [`try_pump`], returning the server's error too.
+fn try_pump_both(
+    client: &mut ClientConnector,
+    server: &mut ServerConnector,
+) -> Result<Vec<Event>, ironssh_connector::ConnectorError> {
+    server.receive(&client.take_output())?;
+    try_pump(client, server)
+}
