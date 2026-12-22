@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Devolutions.IronMeta.Core/Devolutions.IronMeta.Core.csproj" />
+    <Project Path="src/Devolutions.IronMeta.Security/Devolutions.IronMeta.Security.csproj" />
+    <Project Path="src/Devolutions.IronMeta.Common.Tests/Devolutions.IronMeta.Common.Tests.csproj" />
+  </Folder>
+</Solution>

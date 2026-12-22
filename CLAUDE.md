@@ -45,7 +45,7 @@ Every project is implemented twice, in Rust and in C# under `dotnet/<project>/`.
   `dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap`. Sessions that share one
   would overwrite each other's files. Format with `dotnet format <your solution>`.
 - `dotnet/common/`, `dotnet/*.props`, `dotnet/*.targets`, `dotnet/global.json` and `PORTING.md` are shared: change them
-  only when the task asks for it. In `dotnet/Devolutions.IronMeta.slnx`, touch only your project's folder.
+  only when the task asks for it. Commit your solution file together with the projects it lists.
 - No new package without the user's approval.
 
 ### Commit only your own paths

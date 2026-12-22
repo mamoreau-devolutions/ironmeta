@@ -36,10 +36,16 @@ jobs:
 
       - name: Format
         if: matrix.os == 'ubuntu-latest'
-        run: dotnet format Devolutions.IronMeta.slnx --verify-no-changes
+        shell: bash
+        run: for solution in */*.slnx; do dotnet format "$solution" --verify-no-changes; done
 
       - name: Build
-        run: dotnet build Devolutions.IronMeta.slnx -c Release
+        shell: bash
+        run: for solution in */*.slnx; do dotnet build "$solution" -c Release; done
 
       - name: Test
-        run: dotnet test Devolutions.IronMeta.slnx -c Release --no-build
+        shell: bash
+        run: |
+          status=0
+          for solution in */*.slnx; do dotnet test "$solution" -c Release --no-build || status=1; done
+          exit $status

@@ -5,10 +5,9 @@ The code is managed C#; only Windows authentication is native, from [sspi-rs] th
 
 ```text
 dotnet/
-  Devolutions.IronMeta.slnx    every project
   Directory.Build.props        target frameworks, warnings as errors, package metadata
   global.json                  the .NET 10 SDK
-  common/src/                  shared: binary readers and writers, authentication
+  common/                      shared: binary readers and writers, connections, authentication
   <project>/                   parallel to /<project>: ironsql, ironsmb, ironldap, ironmsrpc, ironssh, ironwmi
     Devolutions.<Project>.slnx
     README.md                  packages, state of the port, differences from Rust
@@ -27,6 +26,9 @@ dotnet build ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/
 dotnet test  ironsql/Devolutions.IronSql.slnx --artifacts-path ../target/dotnet/ironsql
 dotnet format ironsql/Devolutions.IronSql.slnx --verify-no-changes
 ```
+
+There is no solution of everything, because several sessions work here at once: CI builds and tests each
+`*/*.slnx` in turn.
 
 [PORTING.md](PORTING.md) has the rules of the port.
 
