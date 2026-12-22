@@ -3,6 +3,7 @@ using System.Formats.Asn1;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -42,6 +43,22 @@ internal sealed record LiveServer(string Host, NetworkCredential Credential)
         return new LiveServer(
             Variable("IRONMETA_TEST_SERVER"),
             new NetworkCredential(user[^1], Variable("IRONMETA_TEST_PASSWORD"), user.Length > 1 ? user[0] : ""));
+    }
+
+    /// <summary>
+    /// The certificate in the file <c>IRONMETA_TEST_KDC_PROXY_CA</c>, for a KDC proxy that the machine does not trust; null
+    /// when it does.
+    /// </summary>
+    internal static X509Certificate2Collection? KdcProxyAuthorities()
+    {
+        if (Environment.GetEnvironmentVariable("IRONMETA_TEST_KDC_PROXY_CA") is not { Length: > 0 } path)
+        {
+            return null;
+        }
+
+        var authorities = new X509Certificate2Collection();
+        authorities.ImportFromPemFile(path);
+        return authorities;
     }
 
     internal static string Variable(string name)

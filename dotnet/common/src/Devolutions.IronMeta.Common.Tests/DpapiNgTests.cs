@@ -150,11 +150,14 @@ public sealed class DpapiNgTests
     }
 
     /// <summary>For the test account itself (<c>IRONMETA_TEST_SID</c>), then for somebody else.</summary>
-    [SkippableFact]
-    public async Task ProtectsWithTheKeysOfADomain()
+    /// <param name="proxy">Whether to reach the KDC through <c>IRONMETA_TEST_KDC_PROXY</c>.</param>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProtectsWithTheKeysOfADomain(bool proxy)
     {
         var live = LiveServer.Get();
-        var options = Live(live, live.Credential.Password);
+        var options = Live(live, live.Credential.Password, proxy);
         var secret = "a secret of the domain"u8.ToArray();
         var blob = await DpapiNg.ProtectAsync(secret, LiveServer.Variable("IRONMETA_TEST_SID"), options);
         Assert.Equal(secret, await DpapiNg.UnprotectAsync(blob, options));
@@ -187,11 +190,12 @@ public sealed class DpapiNgTests
             "ironmeta"u8.ToArray(), await DpapiNg.UnprotectAsync(blob, Live(live, live.Credential.Password)));
     }
 
-    private static DpapiNgOptions Live(LiveServer live, string password) => new()
+    private static DpapiNgOptions Live(LiveServer live, string password, bool proxy = false) => new()
     {
         Server = live.Host,
         Credential = new NetworkCredential(live.Credential.UserName, password, live.Credential.Domain),
-        KdcUrl = live.KdcUrl,
+        KdcUrl = proxy ? new Uri(LiveServer.Variable("IRONMETA_TEST_KDC_PROXY")) : live.KdcUrl,
+        KdcCertificateAuthorities = proxy ? LiveServer.KdcProxyAuthorities() : null,
     };
 
     private static DpapiNgOptions Options(

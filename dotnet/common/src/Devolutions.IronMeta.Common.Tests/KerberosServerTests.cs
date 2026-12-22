@@ -180,8 +180,7 @@ public sealed class KerberosServerTests
             await RefusesAsync(shifted, shifted.Service, SecurityError.InvalidToken);
         }
 
-        using var client = Client(kdc, package);
-        var token = (await client.StepAsync(default)).Token;
+        var token = await TicketAsync(kdc, package);
         using (var server = Server(kdc, package))
         {
             Assert.True((await server.StepAsync(token)).IsComplete);
@@ -201,10 +200,9 @@ public sealed class KerberosServerTests
 
         async Task RefusesAsync(TestKdc issuer, KerberosServiceKey key, SecurityError expected)
         {
-            using var client = Client(issuer, package);
             using var server = SecurityContext.CreateServer(
                 new ServerSecurityOptions { Package = package, Accounts = [], KerberosKey = key });
-            var token = (await client.StepAsync(default)).Token;
+            var token = await TicketAsync(issuer, package);
             var error = await Assert.ThrowsAsync<SecurityContextException>(async () => await server.StepAsync(token));
             Assert.Equal(expected, error.Error);
             Assert.False(server.IsComplete);
@@ -363,6 +361,25 @@ public sealed class KerberosServerTests
             Realm = "example.com",
             Account = new NetworkCredential(user, "x"),
         }));
+
+    /// <summary>
+    /// The first token of a client, with a ticket. When the KDC takes too long, as on a busy machine, Negotiate offers NTLM
+    /// instead: that is another client, and no failure.
+    /// </summary>
+    private static async Task<ReadOnlyMemory<byte>> TicketAsync(TestKdc kdc, SecurityPackage package)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            using var client = Client(kdc, package);
+            var token = (await client.StepAsync(default)).Token;
+            if (token.Span.IndexOf("NTLMSSP"u8) < 0)
+            {
+                return token;
+            }
+        }
+
+        throw new TimeoutException("the test KDC did not answer in time");
+    }
 
     private static ISecurityContext Client(
         TestKdc kdc,

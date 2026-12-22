@@ -30,7 +30,8 @@ public sealed class ClientSecurityOptions
     /// an empty user name is an error, so that a blank form never signs in as the service's own account.
     /// </summary>
     /// <remarks>
-    /// Windows does it with its own security packages, and finds the KDC itself. Elsewhere, creating the context throws
+    /// Windows does it with its own security packages, and finds the KDC itself: it takes a KDC proxy for this user from the
+    /// policy of the machine only, so <see cref="KdcUrl"/> must be null. Elsewhere, creating the context throws
     /// <see cref="PlatformNotSupportedException"/>.
     /// </remarks>
     public bool UseCurrentUser { get; init; }

@@ -290,11 +290,11 @@ public sealed class WebSocketTests
         var errors = SslPolicyErrors.None;
         var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
         {
-            ConnectTimeout = TimeSpan.FromSeconds(3),
+            ConnectTimeout = TimeSpan.FromSeconds(8),
             CertificateValidationCallback = (_, _, _, found) =>
             {
                 errors = found;
-                Thread.Sleep(TimeSpan.FromSeconds(4));
+                Thread.Sleep(TimeSpan.FromSeconds(9));
                 return true;
             },
         });

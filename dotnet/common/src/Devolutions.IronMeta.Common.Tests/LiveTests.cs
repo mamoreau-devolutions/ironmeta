@@ -35,6 +35,42 @@ public sealed class LiveTests
     }
 
     /// <summary>
+    /// The forms of a user name that people type, with the realm of the account from <c>IRONMETA_TEST_REALM</c>. Without a
+    /// domain at all, NTLM leaves it to the server, and Kerberos has no realm.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, "{0}@{1}", "")]
+    [InlineData(SecurityPackage.Ntlm, @"{1}\{0}", "")]
+    [InlineData(SecurityPackage.Ntlm, "{0}", "{1}")]
+    [InlineData(SecurityPackage.Ntlm, "{0}", "")]
+    [InlineData(SecurityPackage.Kerberos, "{0}@{1}", "")]
+    [InlineData(SecurityPackage.Kerberos, @"{1}\{0}", "")]
+    [InlineData(SecurityPackage.Kerberos, "{0}", "{1}")]
+    [InlineData(SecurityPackage.Negotiate, "{0}@{1}", "")]
+    [InlineData(SecurityPackage.Negotiate, @"{1}\{0}", "")]
+    [InlineData(SecurityPackage.Negotiate, "{0}", "{1}")]
+    [InlineData(SecurityPackage.Negotiate, "{0}", "")]
+    public async Task TakesTheFormsOfAUserName(SecurityPackage package, string user, string domain)
+    {
+        var server = LiveServer.Get();
+        var realm = LiveServer.Variable("IRONMETA_TEST_REALM");
+        using var context = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = new NetworkCredential(
+                string.Format(null, user, server.Credential.UserName, realm),
+                server.Credential.Password,
+                string.Format(null, domain, server.Credential.UserName, realm)),
+            TargetName = $"ldap/{server.Host}",
+            KdcUrl = server.KdcUrl,
+        });
+        using var ldap = await LiveLdap.ConnectAsync(server.Host);
+        Assert.Equal(0, await ldap.BindAsync(context));
+        Assert.EndsWith(
+            $@"\{server.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// TLS protects the messages, so the context is only for authentication: Windows then ends SPNEGO with NTLM without its
     /// signature. The server refuses a wrong binding unless its policy is to ignore them.
     /// </summary>
@@ -87,7 +123,7 @@ public sealed class LiveTests
     }
 
     /// <summary>
-    /// Through the MS-KKDCP proxy at <c>IRONMETA_TEST_KDC_PROXY</c>, whose certificate the machine must trust, then
+    /// Through the MS-KKDCP proxy at <c>IRONMETA_TEST_KDC_PROXY</c> (see <see cref="LiveServer.KdcProxyAuthorities"/>), then
     /// at the address that DNS gives for the realm, when <c>IRONMETA_TEST_REALM</c> tells which.
     /// </summary>
     [SkippableTheory]
@@ -105,6 +141,7 @@ public sealed class LiveTests
                 : new NetworkCredential(account.UserName, account.Password, LiveServer.Variable("IRONMETA_TEST_REALM")),
             TargetName = $"ldap/{server.Host}",
             KdcUrl = proxy ? new Uri(LiveServer.Variable("IRONMETA_TEST_KDC_PROXY")) : null,
+            KdcCertificateAuthorities = LiveServer.KdcProxyAuthorities(),
         });
         using var ldap = await LiveLdap.ConnectAsync(server.Host);
         await ldap.BindGssApiAsync(context);
