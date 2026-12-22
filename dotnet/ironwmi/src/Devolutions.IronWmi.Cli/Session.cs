@@ -14,8 +14,6 @@ internal abstract class Session : IAsyncDisposable
         args.Transport switch
         {
             Transport.Dcom => await DcomSession.ConnectAsync(tool, args, cancellationToken),
-            Transport.CredSsp => throw new ToolException(
-                "CredSSP is not supported: use -t winrm or -t https, which do not delegate the credentials"),
             _ => await WinRmSession.ConnectAsync(tool, args, cancellationToken),
         };
 

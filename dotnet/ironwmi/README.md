@@ -7,11 +7,11 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | --- | --- | --- |
 | `ironwmi-wmio` | `Devolutions.IronWmi.Wmio` | done |
 | `ironwmi-wsman` | `Devolutions.IronWmi.WsMan` (any resource), `.WsCim` (WMI) | done |
-| `ironwmi-winrm`, `ironwmi-tokio` (WinRM) | `Devolutions.IronWmi.WinRm` (the transport), `Devolutions.IronWmi` | done, except CredSSP |
+| `ironwmi-winrm`, `ironwmi-tokio` (WinRM) | `Devolutions.IronWmi.WinRm` (the transport), `Devolutions.IronWmi` | done |
 | `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
 | `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | done, except CredSSP and calls to sinks |
 | `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | done |
-| `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done, except CredSSP |
+| `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 
 ## Design
@@ -99,7 +99,7 @@ Some tests need more, and are skipped without it:
   `IRONWMI_TEST_RUST_SERVER` set to the program, `target/debug/examples/wmi_test_server`; `cargo build -p ironwmi-cli`,
   and `IRONWMI_TEST_RUST_CLI` set to `target/debug/ironwmi`.
 - Live: `IRONWMI_TEST_SERVER` (the full name of a Windows host, for DCOM), `IRONWMI_WINRM_SERVER`,
-  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
+  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
   (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of
   Windows PowerShell against the C# server and proxy.
 
@@ -126,6 +126,7 @@ WinRM:
   `&mut self`.
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
 - Basic authentication, which only the Rust server has. It needs HTTPS, or `AllowCleartextPassword`.
+- CredSSP refuses servers older than version 5 of the protocol, whose proof is open to CVE-2018-0886. It also works over HTTPS.
 - An HTTP error without an envelope is a `WinRmException`; Rust tries to read its body as one.
 
 DCOM:

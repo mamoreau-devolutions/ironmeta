@@ -7,11 +7,11 @@
 use std::io::Write as _;
 
 use ironwmi_server::wsman::{Instance, Value};
-use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
+use ironwmi_server::{CredSspService, Repository, ServerConfig, WinRmServer, WmiDcomServer};
 
 const USAGE: &str = "options:
   --password PASSWORD    that of the account `alice`
-  --cert FILE --key FILE the certificate and its key (DER, PKCS#8), for HTTPS";
+  --cert FILE --key FILE the certificate and its key (DER, PKCS#8), for HTTPS and CredSSP";
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -116,7 +116,12 @@ async fn main() -> Result<(), Error> {
     }
 
     let config = ServerConfig::with_user("alice", password.ok_or(USAGE)?);
-    let winrm = WinRmServer::start(config.clone(), repository()?).await?;
+    let mut winrm_config = config.clone();
+    if let (Some(certificate), Some(key)) = (&certificate, &key) {
+        let service = CredSspService::new(vec![certificate.clone()], key.clone())?;
+        winrm_config = winrm_config.with_credssp(service);
+    }
+    let winrm = WinRmServer::start(winrm_config, repository()?).await?;
     let mut output = format!("WinRM {}\n", winrm.address());
     let mut https = None;
     if let (Some(certificate), Some(key)) = (certificate, key) {

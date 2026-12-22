@@ -45,6 +45,22 @@ public class WinRmLiveTests
     public async Task Http(WinRmAuthentication authentication) =>
         await CheckAsync(Options() with { Authentication = authentication });
 
+    /// <summary>
+    /// With <c>IRONWMI_WINRM_CREDSSP</c>, the full name of a server that allows it
+    /// (<c>WSMan:\localhost\Service\Auth\CredSSP</c>).
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CredSsp(bool isKerberos, bool isTls) => await CheckAsync(Options("IRONWMI_WINRM_CREDSSP") with
+    {
+        Authentication = WinRmAuthentication.CredSsp,
+        KdcUrl = isKerberos ? new Uri(Variable("IRONWMI_TEST_KDC")) : null,
+        UseTls = isTls,
+        TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
+    });
+
     [SkippableTheory]
     [InlineData(WinRmAuthentication.Kerberos)]
     [InlineData(WinRmAuthentication.Negotiate)]

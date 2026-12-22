@@ -24,6 +24,16 @@ public enum WinRmAuthentication
     /// <see cref="WinRmOptions.AllowCleartextPassword"/> is set.
     /// </summary>
     Basic,
+
+    /// <summary>
+    /// Kerberos or NTLM, then the server gets the password, to log in elsewhere as the user: only for servers that are trusted
+    /// with it. The server must allow it, and <see cref="WinRmOptions.UseCurrentUser"/> cannot be used.
+    /// </summary>
+    /// <remarks>
+    /// The server gets the password only once it proved that it is the one of the encrypted session. With NTLM, any server
+    /// that can check the user's password can do that; Kerberos also proves its name.
+    /// </remarks>
+    CredSsp,
 }
 
 /// <summary>TLS settings. By default, the system must trust the server's certificate.</summary>

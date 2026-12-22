@@ -26,6 +26,7 @@ public sealed class InteropTests : IDisposable
     [InlineData("winrm", "negotiate")]
     [InlineData("https", "ntlm")]
     [InlineData("https", "negotiate")]
+    [InlineData("credssp", "negotiate")]
     public async Task RustServerProgram(string transport, string authentication)
     {
         var program = RustTool();
@@ -42,8 +43,8 @@ public sealed class InteropTests : IDisposable
             var port = transport switch
             {
                 "dcom" => server.DcomPort,
-                "winrm" => server.WinRmPort,
-                _ => server.HttpsPort,
+                "https" => server.HttpsPort,
+                _ => server.WinRmPort,
             };
             return await new Transcript(
                 tool,

@@ -45,8 +45,8 @@ internal sealed class Arguments
           -u, --user <user>          DOMAIN\user, user@REALM or user
           -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
           -n, --namespace <ns>       WMI namespace (default: root\cimv2)
-          -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption) or https (port 5986);
-                                     credssp is not supported
+          -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
+                                     or credssp (HTTP with CredSSP, which gives the password to the server)
               --auth <package>       negotiate (default), ntlm or kerberos
               --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
                                      such as https://gateway.example.com/KdcProxy

@@ -79,6 +79,7 @@ internal static class Connections
                 : new KdcAuthorities(kdcAuthorities),
             Authentication = args.Package switch
             {
+                _ when args.Transport == Transport.CredSsp => WinRmAuthentication.CredSsp,
                 SecurityPackage.Ntlm => WinRmAuthentication.Ntlm,
                 SecurityPackage.Kerberos => WinRmAuthentication.Kerberos,
                 _ => WinRmAuthentication.Negotiate,

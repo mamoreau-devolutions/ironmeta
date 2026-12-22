@@ -81,7 +81,6 @@ public class ArgumentsTests
     /// <summary>What fails before the tool connects.</summary>
     [Theory]
     [InlineData("unknown command frobnicate", "frobnicate")]
-    [InlineData("CredSSP is not supported", "class", "-t", "credssp")]
     [InlineData("https needs --ca <file> or --insecure", "class", "-t", "https")]
     [InlineData("https needs --ca <file> or --insecure", "identify", "-t", "https")]
     [InlineData("the value of --kdc is not a URL", "class", "--kdc", "token-of-a-gateway")]

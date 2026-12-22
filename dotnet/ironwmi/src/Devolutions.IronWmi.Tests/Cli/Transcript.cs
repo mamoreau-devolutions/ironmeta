@@ -10,6 +10,9 @@ namespace Devolutions.IronWmi.Tests.Cli;
 /// <param name="password">The password.</param>
 internal sealed class Transcript(string? program, string host, string[] options, string password)
 {
+    private const string SharedServices =
+        "SELECT Name, StartMode, PathName FROM Win32_Service WHERE ServiceType = 'Share Process'";
+
     private readonly StringBuilder _text = new();
 
     /// <summary>Uses the data of a test server in every way there is.</summary>
@@ -68,7 +71,7 @@ internal sealed class Transcript(string? program, string host, string[] options,
             "query",
             "SELECT Caption, Version, InstallDate, MUILanguages, OSProductSuite, PortableOperatingSystem, Organization, "
             + "OSArchitecture FROM Win32_OperatingSystem");
-        await RunAsync("query", "SELECT Name, StartMode, PathName FROM Win32_Service WHERE ServiceType = 'Share Process'");
+        await RunAsync("query", SharedServices);
         await RunAsync("query", "SELECT * FROM Win32_Bios");
         await RunAsync("query", "SELECT * FROM Win32_MissingClass");
         await RunAsync("get", Service);
@@ -99,12 +102,33 @@ internal sealed class Transcript(string? program, string host, string[] options,
         var outcome = program is null
             ? await Commands.RunAsync(line, password)
             : await Commands.RunProgramAsync(program, line, password);
-        _text.Append(CultureInfo.InvariantCulture, $"$ {command} {string.Join(' ', args)}\n{outcome.Output}");
+        var output = args is [SharedServices, ..] ? SortObjects(outcome.Output) : outcome.Output;
+        _text.Append(CultureInfo.InvariantCulture, $"$ {command} {string.Join(' ', args)}\n{output}");
         _text.Append(CultureInfo.InvariantCulture, $"exit code {outcome.Code}\n");
         if (outcome.Error.Length > 0 && !IsWordedDifferently(args))
         {
             _text.Append(outcome.Error.Split('\n')[0]).Append('\n');
         }
+    }
+
+    /// <summary>Windows gives the services in another order now and then, when several clients ask for them at once.</summary>
+    private static string SortObjects(string output)
+    {
+        var objects = new List<string>();
+        foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith(' ') && objects.Count > 0)
+            {
+                objects[^1] += line + "\n";
+            }
+            else
+            {
+                objects.Add(line + "\n");
+            }
+        }
+
+        objects.Sort(StringComparer.Ordinal);
+        return string.Concat(objects);
     }
 
     /// <summary>The options at the end, which win over those of every command.</summary>

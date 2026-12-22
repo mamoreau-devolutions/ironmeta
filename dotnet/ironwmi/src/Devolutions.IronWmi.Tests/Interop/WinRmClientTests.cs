@@ -62,6 +62,32 @@ public class WinRmClientTests
     }
 
     [SkippableFact]
+    public async Task CredSsp()
+    {
+        using var server = await RustServer.StartAsync();
+        var options = Http(server) with { Authentication = WinRmAuthentication.CredSsp };
+        await using (var client = new WinRmClient(options))
+        {
+            Assert.Equal(250, (await client.QueryAsync("SELECT * FROM Win32_Process").ToListAsync()).Count);
+
+            // Sealed in several parts.
+            var name = new string('n', 40_000);
+            var reference = await client.CreateAsync(
+                "Win32_Environment",
+                [("Name", Value.Text(name)), ("UserName", Value.Text("u")), ("VariableValue", Value.Text("1"))]);
+            Assert.Equal(name, (await client.GetAsync("Win32_Environment", reference.Selectors)).Text("Name"));
+        }
+
+        await using var refused = new WinRmClient(options with { Credential = new NetworkCredential("alice", "wrong", "TEST") });
+        var error = await Assert.ThrowsAsync<WinRmException>(() => refused.ConnectAsync());
+        Assert.Equal(WinRmError.AuthenticationFailed, error.Error);
+
+        await using var notOffered = new WinRmClient(Https(server) with { Authentication = WinRmAuthentication.CredSsp });
+        error = await Assert.ThrowsAsync<WinRmException>(() => notOffered.ConnectAsync());
+        Assert.Equal(WinRmError.AuthenticationNotOffered, error.Error);
+    }
+
+    [SkippableFact]
     public async Task CreatePutDelete()
     {
         using var server = await RustServer.StartAsync();

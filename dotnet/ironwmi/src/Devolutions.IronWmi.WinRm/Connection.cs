@@ -23,6 +23,9 @@ internal sealed class Connection : IAsyncDisposable
     private readonly ReadAhead _input;
     private ISecurityContext? _security;
 
+    /// <summary>What encrypts the messages with CredSSP.</summary>
+    private CredSspSession? _credSsp;
+
     /// <summary>The protocol of the message encryption; null when TLS protects the messages.</summary>
     private Encryption.Protocol? _encryption;
     private string? _basic;
@@ -131,6 +134,18 @@ internal sealed class Connection : IAsyncDisposable
             _ => SecurityPackage.Negotiate,
         };
 
+        var credential = connected.Credential ?? _options.Credential;
+        if (_options.Authentication == WinRmAuthentication.CredSsp)
+        {
+            if (credential is null || string.IsNullOrEmpty(credential.UserName))
+            {
+                throw new InvalidOperationException("CredSSP needs a credential with a user name");
+            }
+
+            // The proof of the public key takes its place.
+            binding = null;
+        }
+
         // Bare Kerberos tokens have a scheme of their own; bare NTLM ones go under Negotiate too.
         var (scheme, protocol) = package == SecurityPackage.Kerberos
             ? ("Kerberos", Encryption.Protocol.Kerberos)
@@ -145,6 +160,13 @@ internal sealed class Connection : IAsyncDisposable
             ChannelBinding = binding,
         };
         _security = _options.SecurityContextFactory!.CreateClient(security.For(connected));
+        if (_options.Authentication == WinRmAuthentication.CredSsp)
+        {
+            await AuthenticateCredSspAsync(_security, credential!, cancellationToken).ConfigureAwait(false);
+            _encryption = isTls ? null : Encryption.Protocol.CredSsp;
+            return;
+        }
+
         ReadOnlyMemory<byte> token = default;
         for (var i = 0; i < MaxAuthenticationSteps; i++)
         {
@@ -197,6 +219,37 @@ internal sealed class Connection : IAsyncDisposable
         _encryption = isTls ? null : protocol;
     }
 
+    private async ValueTask AuthenticateCredSspAsync(
+        ISecurityContext security, NetworkCredential credential, CancellationToken cancellationToken)
+    {
+        const string Scheme = "CredSSP";
+        _credSsp = new CredSspSession();
+        await _credSsp.AuthenticateAsync(_options.ServerName, security, credential, ExchangeAsync, cancellationToken)
+            .ConfigureAwait(false);
+
+        async ValueTask<byte[]?> ExchangeAsync(byte[] records, bool isLast, CancellationToken cancellation)
+        {
+            var reply = await this.ExchangeAsync(
+                [("Authorization", $"{Scheme} {Convert.ToBase64String(records)}")],
+                ReadOnlyMemory<byte>.Empty,
+                cancellation).ConfigureAwait(false);
+            var token = reply.AuthenticationToken(Scheme);
+            if (reply.Status == 401 && !reply.Offers(Scheme))
+            {
+                throw new WinRmException(WinRmError.AuthenticationNotOffered, "the server does not offer CredSSP", 401);
+            }
+
+            if (reply.Status == 401 && (token is null || isLast))
+            {
+                throw new WinRmException(
+                    WinRmError.AuthenticationFailed, "the server refused the credentials (401)", 401);
+            }
+
+            return reply.Status is 401 or (>= 200 and < 300) ? token : throw new WinRmException(
+                WinRmError.HttpStatus, $"HTTP {reply.Status} during the authentication", reply.Status);
+        }
+    }
+
     private static string BasicCredential(NetworkCredential? credential)
     {
         if (credential is null || string.IsNullOrEmpty(credential.UserName))
@@ -237,10 +290,18 @@ internal sealed class Connection : IAsyncDisposable
         }
 
         byte[] body;
+        var contentType = Encryption.ContentType(protocol);
         try
         {
-            var signature = _security!.Seal(default, plain, default);
-            body = Encryption.Encode(protocol, plain.Length, signature, plain);
+            if (_credSsp is not null)
+            {
+                (contentType, body) = _credSsp.Encrypt(plain);
+            }
+            else
+            {
+                var signature = _security!.Seal(default, plain, default);
+                body = Encryption.Encode(protocol, plain.Length, signature, plain);
+            }
         }
         catch
         {
@@ -248,7 +309,7 @@ internal sealed class Connection : IAsyncDisposable
             throw;
         }
 
-        var reply = await ExchangeAsync([("Content-Type", Encryption.ContentType(protocol))], body, cancellationToken)
+        var reply = await ExchangeAsync([("Content-Type", contentType)], body, cancellationToken)
             .ConfigureAwait(false);
         try
         {
@@ -293,6 +354,11 @@ internal sealed class Connection : IAsyncDisposable
             throw IsSoap(reply)
                 ? new WinRmException(WinRmError.NotEncrypted, $"unencrypted HTTP {reply.Status} response", reply.Status)
                 : NoMessage(reply);
+        }
+
+        if (_credSsp is not null)
+        {
+            return Text(_credSsp.Decrypt(reply.Body));
         }
 
         var part = Encryption.Decode(reply.Body);
@@ -398,6 +464,7 @@ internal sealed class Connection : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         IsUsable = false;
+        _credSsp?.Dispose();
         _security?.Dispose();
         await _stream.DisposeAsync().ConfigureAwait(false);
     }
