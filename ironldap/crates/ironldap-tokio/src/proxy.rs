@@ -30,10 +30,12 @@
 //! whatever protection that bind brings. The two sides' security layers and TLS are independent. The client never
 //! learns those credentials, and the filter sees every message, because the proxy is an end of both connections.
 
+use core::pin::Pin;
+use core::task::{Context, Poll};
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-
-use std::collections::{HashMap, VecDeque};
 
 use ironldap_connector::acceptor::{
     Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
@@ -47,7 +49,7 @@ use ironldap_pdu::{
     Authentication, BindRequest, BindResponse, ExtendedResponse, LdapMessage, LdapResult, ProtocolOp, ResultCode,
     SearchScope, decode_exact, encode_sicily_response, encode_vec, message_len,
 };
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
@@ -214,7 +216,6 @@ where
     run_with(Box::new(client), Box::new(upstream), config, filter).await
 }
 
-/// The TLS handshake of an LDAPS client, within `config.init_recv_timeout`.
 /// The mechanism name of a Sicily NTLM exchange in progress (not a SASL mechanism, so no SASL bind continues it).
 const SICILY: &str = "(Sicily)";
 
@@ -224,6 +225,7 @@ fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<
     connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
 }
 
+/// The TLS handshake of a client, within `config.init_recv_timeout`.
 async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &Arc<rustls::ServerConfig>,
     client: S,
@@ -262,12 +264,7 @@ async fn run<F: MessageFilter>(client: Boxed, config: &ProxyConfig, filter: F) -
     run_with(client, server, config, filter).await
 }
 
-async fn run_with<F: MessageFilter>(
-    mut client: Boxed,
-    mut server: Boxed,
-    config: &ProxyConfig,
-    filter: F,
-) -> Result<()> {
+async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &ProxyConfig, filter: F) -> Result<()> {
     let start_tls = match (&config.tls, config.upstream.tls) {
         (None, _) => StartTlsMode::Deny,
         (Some(_), TlsMode::None) => StartTlsMode::Forward,
@@ -281,54 +278,131 @@ async fn run_with<F: MessageFilter>(
             max_message_len: config.max_message_len,
         },
     );
-    let mut from_client = vec![0u8; 16 * 1024];
-    let mut from_server = vec![0u8; 16 * 1024];
+    let (mut client, mut server) = (Side::new(client), Side::new(server));
+    let mut server_first = false;
     loop {
-        let outputs = tokio::select! {
-            read = client.read(&mut from_client) => {
-                let n = read?;
-                if n == 0 {
-                    let _ = server.shutdown().await;
-                    return Ok(());
+        // Each side is read while the other is written to: with both waiting for their data to be read, nothing would
+        // move again. A side whose data the other does not take is not read further.
+        let read = core::future::poll_fn(|cx| {
+            let _ = client.poll_send(cx)?;
+            let _ = server.poll_send(cx)?;
+            for from_server in [server_first, !server_first] {
+                let (from, to) = if from_server {
+                    (&mut server, &client)
+                } else {
+                    (&mut client, &server)
+                };
+                if to.outgoing.len() < MAX_UNSENT
+                    && let Poll::Ready(read) = from.poll_read(cx)
+                {
+                    return Poll::Ready(read.map(|len| (from_server, len)));
                 }
-                relay.from_client(&from_client[..n])?
             }
-            read = server.read(&mut from_server) => {
-                let n = read?;
-                if n == 0 {
-                    let _ = client.shutdown().await;
-                    return Ok(());
-                }
-                relay.from_server(&from_server[..n])?
-            }
+            Poll::Pending
+        });
+        let (from_server, len) = read.await?;
+        // The other side goes first next, so that neither keeps it waiting.
+        server_first = !from_server;
+        if len == 0 {
+            let to = if from_server { &mut client } else { &mut server };
+            to.send_all().await?;
+            let _ = to.stream.shutdown().await;
+            return Ok(());
+        }
+        let outputs = if from_server {
+            relay.from_server(&server.incoming[..len])?
+        } else {
+            relay.from_client(&client.incoming[..len])?
         };
         for output in outputs {
             match output {
-                Output::ToServer(bytes) => server.write_all(&bytes).await?,
-                Output::ToClient(bytes) => client.write_all(&bytes).await?,
+                Output::ToServer(bytes) => server.outgoing.extend(bytes),
+                Output::ToClient(bytes) => client.outgoing.extend(bytes),
                 Output::SaslLayer => tracing::debug!("a SASL security layer hides the messages from here on"),
                 Output::Close => {
-                    let _ = client.shutdown().await;
-                    let _ = server.shutdown().await;
-                    return Ok(());
+                    let sent = tokio::try_join!(client.send_all(), server.send_all());
+                    let _ = client.stream.shutdown().await;
+                    let _ = server.stream.shutdown().await;
+                    return sent.map(|_| ()).map_err(Error::from);
                 }
                 Output::StartTls { upstream } => {
-                    client.flush().await?;
+                    client.send_all().await?;
+                    server.send_all().await?;
                     if upstream {
-                        server.flush().await?;
                         let host = config.upstream.host.as_str();
-                        server = Box::new(tls::connect(server, host, &config.upstream.tls_options).await?);
+                        let tls = tls::connect(server.stream, host, &config.upstream.tls_options).await?;
+                        server = Side::new(Box::new(tls));
                     }
                     let Some(tls) = &config.tls else {
                         return Err(Error::Config(String::from("StartTLS needs ProxyConfig::tls")));
                     };
-                    client = Box::new(accept_tls(tls, client, config).await?);
+                    client = Side::new(Box::new(accept_tls(tls, client.stream, config).await?));
                     relay.tls_started()?;
                 }
             }
         }
-        client.flush().await?;
-        server.flush().await?;
+    }
+}
+
+/// How much data for one side of a relay may wait before the other is not read any more.
+const MAX_UNSENT: usize = 64 * 1024;
+
+/// One side of a relay, which is read and written to at the same time.
+struct Side {
+    stream: Boxed,
+    incoming: Vec<u8>,
+    outgoing: VecDeque<u8>,
+    is_flushed: bool,
+}
+
+impl Side {
+    fn new(stream: Boxed) -> Self {
+        Self {
+            stream,
+            incoming: vec![0; 16 * 1024],
+            outgoing: VecDeque::new(),
+            is_flushed: true,
+        }
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut buffer = ReadBuf::new(&mut self.incoming);
+        Pin::new(&mut self.stream)
+            .poll_read(cx, &mut buffer)
+            .map_ok(|()| buffer.filled().len())
+    }
+
+    /// Writes what it can; the task wakes up when it can write more. `Ready` once everything is sent.
+    fn poll_send(&mut self, cx: &mut Context<'_>) -> io::Result<Poll<()>> {
+        while !self.outgoing.is_empty() {
+            let (bytes, _) = self.outgoing.as_slices();
+            let Poll::Ready(written) = Pin::new(&mut self.stream).poll_write(cx, bytes) else {
+                return Ok(Poll::Pending);
+            };
+            let written = written?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.outgoing.drain(..written);
+            self.is_flushed = false;
+        }
+        if !self.is_flushed {
+            let Poll::Ready(flushed) = Pin::new(&mut self.stream).poll_flush(cx) else {
+                return Ok(Poll::Pending);
+            };
+            flushed?;
+            self.is_flushed = true;
+        }
+        Ok(Poll::Ready(()))
+    }
+
+    async fn send_all(&mut self) -> io::Result<()> {
+        core::future::poll_fn(|cx| match self.poll_send(cx) {
+            Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        })
+        .await
     }
 }
 

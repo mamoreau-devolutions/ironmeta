@@ -6,6 +6,7 @@
 
 use core::fmt;
 
+use crate::common::parse_decimal;
 use crate::{PartialAttribute, SearchResultEntry};
 
 /// A range of values: `low` to `high`, both included; `high` is `None` for `*`, the end of the values.
@@ -64,10 +65,10 @@ impl ValueRange {
 
     fn parse(value: &str) -> Option<Self> {
         let (low, high) = value.split_once('-')?;
-        let low = low.parse().ok()?;
+        let low = parse_decimal(low)?;
         let high = match high {
             "*" => None,
-            high => Some(high.parse().ok()?),
+            high => Some(parse_decimal(high)?),
         };
         Some(Self { low, high })
     }
@@ -120,7 +121,14 @@ mod tests {
             Some((String::from("member;binary"), ValueRange { low: 3, high: Some(4) }))
         );
         assert_eq!(ValueRange::parse_description("member"), None);
-        assert_eq!(ValueRange::parse_description("member;range=x-1"), None);
+        for bad in [
+            "member;range=x-1",
+            "member;range=+0-1",
+            "member;range=0-+1",
+            "member;range=-1",
+        ] {
+            assert_eq!(ValueRange::parse_description(bad), None, "{bad}");
+        }
         assert_eq!(ValueRange::sized(2, 2).describe("member"), "member;range=2-3");
         assert_eq!(ValueRange::from(4).describe("member"), "member;range=4-*");
     }

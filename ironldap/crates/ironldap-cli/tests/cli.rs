@@ -30,6 +30,16 @@ async fn start() -> u16 {
                 ("member", members.iter().map(|m| m.as_bytes().to_vec()).collect()),
             ],
         );
+    directory = directory.with_entry(
+        format!("CN=Broken,{BASE}"),
+        [
+            ("objectClass", vec![String::from("group")]),
+            (
+                "member",
+                vec![members[0].clone(), String::from("CN=Elsewhere,DC=example,DC=org")],
+            ),
+        ],
+    );
     for member in &members {
         directory = directory.with_entry(member.as_str(), [("objectClass", vec!["user"])]);
     }
@@ -150,8 +160,25 @@ async fn commands() {
     ]))
     .await;
     assert!(!output.status.success());
-    let output = run(args(&["frobnicate"])).await;
-    assert_eq!(output.status.code(), Some(2));
+    // A wrong command line, even one that shows after the connection.
+    let root = url("");
+    for wrong in [
+        &["frobnicate"][..],
+        &["frobnicate", &root],
+        &["values", &root],
+        &["search", &root, "--vlv", "1"],
+        &["search", &root, "--notify", "--page", "5"],
+    ] {
+        let output = run(args(wrong)).await;
+        assert_eq!(output.status.code(), Some(2), "{wrong:?}");
+    }
+
+    // An attribute scoped query that names an entry the server does not hold, with pages and without.
+    let group = url(&format!("CN=Broken,{BASE}"));
+    for page in [&[][..], &["--page", "2"]] {
+        let out = stdout(&run(args(&[&["search", &group, "--asq", "member"], page].concat())).await);
+        assert_eq!(out.lines().last(), Some("# asq: affectsMultipleDSAs (71)"), "{out}");
+    }
 }
 
 async fn run_with_input(args: Vec<String>, input: String) -> Output {

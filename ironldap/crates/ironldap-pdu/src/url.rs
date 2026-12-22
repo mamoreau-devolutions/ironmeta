@@ -6,6 +6,7 @@
 use core::fmt;
 use core::str::FromStr;
 
+use crate::common::parse_decimal;
 use crate::{Filter, SearchRequest, SearchScope};
 
 /// An LDAP URL: `ldap://host:port/dn?attributes?scope?filter?extensions`.
@@ -182,7 +183,7 @@ fn parse_authority(authority: &str) -> Result<(Option<String>, Option<u16>), Url
     };
     let port = port
         .filter(|p| !p.is_empty())
-        .map(|p| p.parse::<u16>().map_err(|_| error(format!("port {p:?}"))))
+        .map(|p| parse_decimal::<u16>(p).ok_or_else(|| error(format!("port {p:?}"))))
         .transpose()?;
     Ok(((!host.is_empty()).then_some(host), port))
 }
@@ -266,6 +267,16 @@ mod tests {
         assert_eq!(next.base_object, "OU=A B,DC=example,DC=com");
         assert_eq!(next.scope, SearchScope::SingleLevel);
         assert_eq!(next.filter, Filter::parse("(cn=J*)").unwrap());
+    }
+
+    #[test]
+    fn port_has_digits_only() {
+        for port in ["+389", "-1", "65536", "0x10"] {
+            assert!(
+                LdapUrl::parse(&format!("ldap://dc.example.com:{port}/")).is_err(),
+                "{port}"
+            );
+        }
     }
 
     #[test]

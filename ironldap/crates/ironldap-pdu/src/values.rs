@@ -3,6 +3,8 @@
 use core::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::common::parse_decimal;
+
 bitflags::bitflags! {
     /// The bits of `userAccountControl` ([MS-ADTS] 2.2.16) and of its computed companion.
     ///
@@ -45,8 +47,7 @@ const MAX_FILE_TIME: i64 = 2_650_467_743_999_999_999;
 /// `msLAPS-PasswordExpirationTime`. `None` for the values that stand for no date, 0 and the largest, and for text
 /// that is no such integer.
 pub fn parse_file_time(value: &str) -> Option<SystemTime> {
-    let is_number = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    file_time(value.parse().ok().filter(|_| is_number)?)
+    file_time(parse_decimal(value)?)
 }
 
 /// The value of a large integer attribute for a date; "0" for one before 1601, which it cannot hold.

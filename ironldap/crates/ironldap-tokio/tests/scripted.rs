@@ -3,6 +3,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+use ironldap_connector::{Credentials, Direction, SspiPackage, Verdict};
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{
@@ -10,6 +11,7 @@ use ironldap_pdu::{
     ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, find_control,
     message_len,
 };
+use ironldap_tokio::proxy::{ProxyConfig, relay_streams};
 use ironldap_tokio::{Auth, Client, ClientConfig, Error, SearchItem};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
@@ -634,4 +636,62 @@ async fn ranges_that_do_not_follow() {
         let (values, ()) = tokio::join!(client.read_all_values("CN=g,DC=example,DC=com", "member", None), serve);
         assert!(matches!(values, Err(Error::Protocol(_))), "{values:?}");
     }
+}
+
+/// A bind that the server accepts and the client does not: the server did not prove who it is, and nobody knows which
+/// identity the connection has.
+#[tokio::test]
+async fn rebind_refused_by_the_client() {
+    let (client, mut server) = connect().await;
+    let auth = Auth::Sasl(
+        Credentials::new("EXAMPLE\\admin", "secret")
+            .with_package(SspiPackage::Ntlm)
+            .with_spn("ldap/dc.example.com"),
+    );
+    let (result, ()) = tokio::join!(client.rebind(auth), server.accept_bind());
+    assert!(result.is_err());
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), client.who_am_i()).await;
+    assert!(matches!(next, Ok(Err(Error::Closed(_)))), "{next:?}");
+}
+
+/// The relay reads the responses of a server that does not read further requests until they are taken.
+#[tokio::test]
+async fn relay_reads_while_it_writes() {
+    let (client_side, proxy_client) = tokio::io::duplex(1024);
+    let (proxy_server, server_side) = tokio::io::duplex(1024);
+    let config = ProxyConfig::new(ClientConfig::new("dc.example.com"));
+    tokio::spawn(async move {
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        relay_streams(proxy_client, proxy_server, &config, forward).await
+    });
+    let mut server = Server {
+        stream: server_side,
+        buf: Vec::new(),
+    };
+    tokio::spawn(async move {
+        loop {
+            let id = server.recv().await.message_id;
+            server.send(id, entry(&"x".repeat(20_000)), Vec::new()).await;
+            server.send(id, done(), Vec::new()).await;
+        }
+    });
+    let config = ClientConfig::new("dc.example.com");
+    let client = Client::connect_with_stream(client_side, &config).await.unwrap();
+    let searches: Vec<_> = (0..20)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let request = SearchRequest::new("x".repeat(20_000), SearchScope::BaseObject, Filter::present("cn"));
+                client.search(request, Vec::new()).await?.collect().await
+            })
+        })
+        .collect();
+    let all = async {
+        for search in searches {
+            assert_eq!(search.await.unwrap().unwrap().0.len(), 1);
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), all)
+        .await
+        .unwrap();
 }

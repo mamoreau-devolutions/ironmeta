@@ -80,3 +80,11 @@ pub(crate) fn complete<'a, T>(
     let mut contents = contents;
     f(&mut contents).map_err(DecodeError::into_truncated)
 }
+
+/// Parses a decimal number of digits only: `str::parse` also takes a `+` before them.
+pub(crate) fn parse_decimal<T: core::str::FromStr>(text: &str) -> Option<T> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}

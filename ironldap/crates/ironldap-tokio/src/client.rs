@@ -199,6 +199,7 @@ impl Client {
             armed: true,
             waiting: false,
             server_ended: false,
+            accepted: false,
         };
         let (mut bind, request) = blocking(bind, Bind::start).await?;
         let mut request = request?;
@@ -207,6 +208,7 @@ impl Client {
             let response = self.bind_step(request).await?;
             guard.waiting = false;
             guard.server_ended = bind.is_final_response(&response);
+            guard.accepted = guard.server_ended && response.result.result_code == ResultCode::SUCCESS;
             let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
             bind = returned;
             match step? {
@@ -589,6 +591,7 @@ impl Client {
             cookie: Vec::new(),
             pages: 0,
             finished: false,
+            last_page: None,
         }
     }
 
@@ -619,6 +622,9 @@ struct EndBindGuard<'a> {
     /// A bind request was sent and not answered.
     waiting: bool,
     server_ended: bool,
+    /// The server ended the bind with success. What it then takes the client for is not what the client asked, when
+    /// the client refuses the bind: the server failed to authenticate itself.
+    accepted: bool,
 }
 
 impl Drop for EndBindGuard<'_> {
@@ -629,6 +635,12 @@ impl Drop for EndBindGuard<'_> {
         if self.waiting {
             let _ = self.client.command(Command::Close {
                 reason: "a bind was given up before the server answered it",
+            });
+            return;
+        }
+        if self.accepted {
+            let _ = self.client.command(Command::Close {
+                reason: "the server accepted a bind that the client refused",
             });
             return;
         }
@@ -823,6 +835,7 @@ pub struct PagedSearch {
     cookie: Vec<u8>,
     pages: usize,
     finished: bool,
+    last_page: Option<Response>,
 }
 
 impl PagedSearch {
@@ -851,10 +864,11 @@ impl PagedSearch {
             if let Some(item) = search.next().await? {
                 return Ok(Some(item));
             }
-            let done = search.done().cloned();
+            self.last_page = search.done().cloned();
+            let done = &self.last_page;
             self.current = None;
             self.pages += 1;
-            let response: Option<PagedResults> = match &done {
+            let response: Option<PagedResults> = match done {
                 Some(done) => find_control(&done.controls)?,
                 None => None,
             };
@@ -868,6 +882,11 @@ impl PagedSearch {
     /// The number of pages received so far.
     pub fn pages(&self) -> usize {
         self.pages
+    }
+
+    /// The end of the last page received, whose controls may say more about it; `None` before the first page ends.
+    pub fn last_page(&self) -> Option<&Response> {
+        self.last_page.as_ref()
     }
 
     /// Reads every remaining page and returns the entries.

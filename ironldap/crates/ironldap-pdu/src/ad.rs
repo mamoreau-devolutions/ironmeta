@@ -9,7 +9,7 @@ use bitflags::bitflags;
 use ironldap_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, Tag, TagClass, WriteBuf};
 
 use crate::ResultCode;
-use crate::common::{read_bytes, read_string};
+use crate::common::{parse_decimal, read_bytes, read_string};
 use crate::controls::{ControlValue, marker_control, required, sequence_of_value, sequence_value};
 
 pub use crate::controls::{
@@ -1145,16 +1145,17 @@ pub fn sid_string(sid: &[u8]) -> Option<String> {
 /// [MS-DTYP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dtyp/
 pub fn sid_from_string(text: &str) -> Option<Vec<u8>> {
     let mut parts = text.strip_prefix("S-").or_else(|| text.strip_prefix("s-"))?.split('-');
-    let revision: u8 = parts.next()?.parse().ok()?;
+    let revision: u8 = parse_decimal(parts.next()?)?;
     let authority = parts.next()?;
     let authority = match authority.strip_prefix("0x").or_else(|| authority.strip_prefix("0X")) {
+        Some(hex) if hex.starts_with('+') => return None,
         Some(hex) => u64::from_str_radix(hex, 16).ok()?,
-        None => authority.parse().ok()?,
+        None => parse_decimal(authority)?,
     };
     if authority >= 1 << 48 {
         return None;
     }
-    let sub_authorities = parts.map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>()?;
+    let sub_authorities = parts.map(parse_decimal::<u32>).collect::<Option<Vec<_>>>()?;
     let count = u8::try_from(sub_authorities.len())
         .ok()
         .filter(|c| (1..=15).contains(c))?;

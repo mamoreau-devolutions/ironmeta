@@ -117,6 +117,8 @@ pub fn security_descriptor(descriptor: &[u8]) -> Option<String> {
     const SE_DACL_PRESENT: u16 = 0x0004;
     const SE_SACL_PRESENT: u16 = 0x0010;
     const SE_SELF_RELATIVE: u16 = 0x8000;
+    const HEADER_LEN: usize = 20;
+    descriptor.get(..HEADER_LEN)?;
     let u32_at = |at: usize| -> Option<usize> {
         let bytes: [u8; 4] = descriptor.get(at..at + 4)?.try_into().ok()?;
         usize::try_from(u32::from_le_bytes(bytes)).ok()
@@ -168,9 +170,9 @@ fn sid_length(bytes: &[u8], at: usize) -> Option<usize> {
 fn acl(acl: &[u8]) -> Option<String> {
     let size = usize::from(u16::from_le_bytes(acl.get(2..4)?.try_into().ok()?));
     let count = u16::from_le_bytes(acl.get(4..6)?.try_into().ok()?);
-    let acl = acl.get(..size)?;
-    let mut text = String::new();
     let mut at = 8;
+    let acl = acl.get(..size).filter(|acl| acl.len() >= at)?;
+    let mut text = String::new();
     for _ in 0..count {
         let header = acl.get(at..at + 4)?;
         let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
@@ -321,6 +323,9 @@ mod tests {
         let domain = "S-1-5-21-1004336348-1177238915-682003330-512";
         assert_eq!(sid(&sid_bytes(domain)).unwrap(), domain);
         assert_eq!(sid(&unhex("0102")), None);
+        for bad in ["S-1-5-+18", "S-+1-5-18", "S-1-+5-18", "S-1-0x+5-18", "S-1-5-"] {
+            assert_eq!(crate::ad::sid_from_string(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -366,6 +371,16 @@ mod tests {
         let sacl = acl(&[ace(0x11, 0x00, 0x1, &[], "S-1-16-12288")]);
         let sd = descriptor(0x8010, "S-1-5-32-544", "S-1-5-18", Some(sacl), None);
         assert_eq!(security_descriptor(&sd).unwrap(), "O:BAG:SYS:(ML;;NW;;;HI)");
+
+        // Shorter than its header; and an ACL that is.
+        let sd = descriptor(0x8000, "S-1-5-32-544", "S-1-5-18", None, None);
+        let bare = [&sd[..4], &[0; 16]].concat();
+        assert_eq!(security_descriptor(&bare).as_deref(), Some(""));
+        assert_eq!(security_descriptor(&bare[..19]), None);
+        let mut short = acl(&[]);
+        short[2] = 7;
+        let sd = descriptor(0x8004, "S-1-5-32-544", "S-1-5-18", None, Some(short));
+        assert_eq!(security_descriptor(&sd), None);
 
         // Malformed: absolute, truncated, an unknown ACE type.
         assert_eq!(

@@ -20,8 +20,8 @@ use ironldap_pdu::extended::{
     START_TLS_OID, WHO_AM_I_OID, decode_batch_request, decode_ttl_refresh_request,
 };
 use ironldap_pdu::{
-    Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, PartialAttribute, ProtocolOp,
-    ResultCode, SearchResultReference, SearchScope, ValueRange, find_control,
+    Control, DecodeResult, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl,
+    PartialAttribute, ProtocolOp, ResultCode, SearchResultReference, SearchScope, ValueRange,
 };
 
 use crate::relay::{Direction, MessageFilter, Verdict, result_mut};
@@ -304,17 +304,12 @@ impl Policy {
             return refused("the proxy cannot check the entry that a control of this request returns");
         }
         // Controls that name attributes: a sort (with a virtual list view, a sort on a hidden attribute finds its
-        // values) and an attribute scoped query (which reads the entries a hidden DN-valued attribute names).
-        let sort = find_control::<SortRequest>(&message.controls);
-        let asq = find_control::<Asq>(&message.controls);
-        let (Ok(sort), Ok(asq)) = (sort, asq) else {
+        // values) and an attribute scoped query (which reads the entries a hidden DN-valued attribute names). Every
+        // one: which of two the server takes is its business.
+        let Ok(in_controls) = control_attributes(&message.controls) else {
             return refused("the proxy cannot read a control of this request");
         };
-        attributes.extend(
-            sort.iter()
-                .flat_map(|sort| sort.keys.iter().map(|k| k.attribute_type.as_str())),
-        );
-        attributes.extend(asq.as_ref().map(|asq| asq.source_attribute.as_str()));
+        attributes.extend(in_controls.iter().map(String::as_str));
         if attributes.iter().any(|attribute| self.conceals(attribute)) {
             return refused("the proxy hides an attribute this request names");
         }
@@ -337,9 +332,8 @@ impl Policy {
     fn response(&self, message: &LdapMessage) -> Verdict {
         let entry = match &message.protocol_op {
             ProtocolOp::SearchResultEntry(entry) => entry,
-            ProtocolOp::ExtendedResponse(response)
-                if response.response_name.as_deref() == Some(LDAP_SERVER_BATCH_REQUEST_OID) =>
-            {
+            // The name is optional (RFC 4511 section 4.12): only its value tells a batch response then.
+            ProtocolOp::ExtendedResponse(response) if is_batch(response) => {
                 return self.batch_response(message, response);
             }
             ProtocolOp::SearchResultReference(reference) => return self.references(message, &reference.uris),
@@ -475,7 +469,7 @@ impl Policy {
     /// replaced by an error, so that nothing passes unfiltered.
     fn batch_response(&self, message: &LdapMessage, response: &ExtendedResponse) -> Verdict {
         if response.response_value.is_none() {
-            return Verdict::Forward;
+            return self.scrub_result(message);
         }
         let unreadable = || {
             Verdict::Deny(LdapResult::new(
@@ -502,8 +496,9 @@ impl Policy {
                 Verdict::Drop | Verdict::Deny(_) | Verdict::Disconnect => changed = true,
             }
         }
+        // The result of the batch itself may name a DN too.
         if !changed {
-            return Verdict::Forward;
+            return self.scrub_result(message);
         }
         let Ok(value) = (BatchResponse { messages }).encode_value() else {
             return unreadable();
@@ -512,7 +507,10 @@ impl Policy {
         if let ProtocolOp::ExtendedResponse(response) = &mut rewritten.protocol_op {
             response.response_value = Some(value);
         }
-        Verdict::Rewrite(rewritten)
+        match self.scrub_result(&rewritten) {
+            Verdict::Forward => Verdict::Rewrite(rewritten),
+            scrubbed => scrubbed,
+        }
     }
 
     /// `true` when a request may not name `attribute`: a hidden attribute or, while attributes are hidden, one
@@ -570,6 +568,34 @@ impl Policy {
     }
 }
 
+/// The attributes that the sorts and the attribute scoped queries among `controls` name.
+fn control_attributes(controls: &[Control]) -> DecodeResult<Vec<String>> {
+    let mut attributes = Vec::new();
+    for control in controls {
+        if control.is::<SortRequest>()
+            && let Some(sort) = control.value_as::<SortRequest>()?
+        {
+            attributes.extend(sort.keys.into_iter().map(|key| key.attribute_type));
+        }
+        if control.is::<Asq>()
+            && let Some(asq) = control.value_as::<Asq>()?
+        {
+            attributes.push(asq.source_attribute);
+        }
+    }
+    Ok(attributes)
+}
+
+fn is_batch(response: &ExtendedResponse) -> bool {
+    match &response.response_name {
+        Some(name) => name == LDAP_SERVER_BATCH_REQUEST_OID,
+        None => {
+            response.response_value.is_some()
+                && BatchResponse::decode(response).is_ok_and(|batch| !batch.messages.is_empty())
+        }
+    }
+}
+
 fn is_link_metadata(attribute: &str) -> bool {
     let name = attribute.split(';').next().unwrap_or_default();
     LINK_METADATA.iter().any(|a| a.eq_ignore_ascii_case(name))
@@ -597,7 +623,17 @@ fn dn_in_value(value: &str) -> &str {
             .strip_prefix("B:")
             .or_else(|| value.strip_prefix("S:"))?
             .split_once(':')?;
-        rest.get(len.parse::<usize>().ok()?..)?.strip_prefix(':')
+        let len = len
+            .parse::<usize>()
+            .ok()
+            .filter(|_| len.bytes().all(|b| b.is_ascii_digit()))?;
+        // The length is a number of characters. Servers may not agree on what those are outside ASCII: UTF-16 code
+        // units, code points or bytes all do, since missing the DN would let it through.
+        rest.match_indices(':').find_map(|(at, _)| {
+            let (text, dn) = rest.split_at_checked(at)?;
+            let is_end = at == len || text.chars().count() == len || text.encode_utf16().count() == len;
+            dn.strip_prefix(':').filter(|_| is_end)
+        })
     };
     let dn = without_ttl().or_else(without_prefix).unwrap_or(value);
     dn.rsplit_once(">;").map_or(dn, |(_, dn)| dn)
@@ -1126,6 +1162,21 @@ mod tests {
             policy.check(Direction::ServerToClient, &response(vec![done])),
             Verdict::Forward
         );
+        // The name of a response is optional: without it, the entries are filtered all the same. The result of the batch
+        // may name a DN too.
+        let mut unnamed = answer;
+        if let ProtocolOp::ExtendedResponse(response) = &mut unnamed.protocol_op {
+            response.response_name = None;
+            response.result.matched_dn = String::from("CN=Admin,DC=example,DC=com");
+        }
+        let Verdict::Rewrite(filtered) = policy.check(Direction::ServerToClient, &unnamed) else {
+            panic!()
+        };
+        let ProtocolOp::ExtendedResponse(filtered) = filtered.protocol_op else {
+            panic!()
+        };
+        assert_eq!(BatchResponse::decode(&filtered).unwrap().messages.len(), 2);
+        assert_eq!(filtered.result.matched_dn, "");
         let mut unreadable = response(Vec::new());
         if let ProtocolOp::ExtendedResponse(response) = &mut unreadable.protocol_op {
             response.response_value = Some(vec![0x04, 0x01]);
@@ -1134,6 +1185,48 @@ mod tests {
             code(&policy.check(Direction::ServerToClient, &unreadable)),
             Some(ResultCode::OPERATIONS_ERROR)
         );
+    }
+
+    /// The server chooses which of two sort controls it takes: both are checked.
+    #[test]
+    fn every_sort_is_checked() {
+        use ironldap_pdu::controls::SortKey;
+
+        let policy = Policy {
+            hidden_attributes: vec![String::from("telephoneNumber")],
+            ..Policy::default()
+        };
+        let control = |attribute: &str| {
+            let sort = SortRequest {
+                keys: vec![SortKey::new(attribute)],
+            };
+            Control::from_value(&sort, false).unwrap()
+        };
+        let base = "DC=example,DC=com";
+        for (second, expected) in [("sn", None), ("telephoneNumber", DENIED)] {
+            let message = search(base, Filter::default()).with_controls([control("cn"), control(second)]);
+            assert_eq!(
+                code(&policy.check(Direction::ClientToServer, &message)),
+                expected,
+                "{second}"
+            );
+        }
+    }
+
+    /// The length before a DN with a string counts characters, of a kind that servers may not agree on.
+    #[test]
+    fn lengths_of_strings_before_a_dn() {
+        for value in [
+            "S:3:a:b:CN=x",
+            "S:4:é😀:CN=x",
+            "S:2:é😀:CN=x",
+            "S:3:é😀:CN=x",
+            "S:6:é😀:CN=x",
+            "B:4:0AFF:CN=x",
+        ] {
+            assert_eq!(dn_in_value(value) == "CN=x", value != "S:4:é😀:CN=x", "{value}");
+        }
+        assert_eq!(dn_in_value("S:+3:abc:CN=x"), "S:+3:abc:CN=x");
     }
 
     /// Entries name no DN outside the subtrees in their values: those values go, and an attribute left without

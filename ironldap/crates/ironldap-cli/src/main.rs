@@ -423,14 +423,45 @@ async fn main() -> ExitCode {
     }
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            eprintln!("error: {}", failure.message);
+            if failure.is_usage {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
-async fn run(args: Args) -> Result<(), String> {
+/// Why a command failed.
+struct Failure {
+    message: String,
+    /// The command line is wrong.
+    is_usage: bool,
+}
+
+/// What went wrong while the command ran.
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            is_usage: false,
+        }
+    }
+}
+
+/// A fixed text says what the command line lacks.
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            is_usage: true,
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Failure> {
     if args.command == "check" {
         return check(&args).await;
     }
@@ -445,7 +476,7 @@ async fn run(args: Args) -> Result<(), String> {
 
 /// `check`: whether the user's password is right, through Active Directory's fast concurrent bind, which checks
 /// the credentials without logging the connection in.
-async fn check(args: &Args) -> Result<(), String> {
+async fn check(args: &Args) -> Result<(), Failure> {
     let name = args.user.clone().ok_or("check needs --user")?;
     let mut config = args.config.clone();
     config.auth = Auth::None;
@@ -467,9 +498,9 @@ async fn check(args: &Args) -> Result<(), String> {
             }
             Err(error) if error.result_code() == Some(ResultCode::INVALID_CREDENTIALS) => {
                 report!("invalid");
-                Err(String::from("invalid credentials"))
+                Err(Failure::from(String::from("invalid credentials")))
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(Failure::from(error.to_string())),
         }
     }
     .await;
@@ -478,7 +509,7 @@ async fn check(args: &Args) -> Result<(), String> {
 }
 
 /// `proxy`: an LDAP proxy in front of the URL's server, until interrupted.
-async fn proxy(args: &Args) -> Result<(), String> {
+async fn proxy(args: &Args) -> Result<(), Failure> {
     use std::sync::Arc;
 
     use ironldap::connector::{Direction, Verdict};
@@ -493,15 +524,15 @@ async fn proxy(args: &Args) -> Result<(), String> {
             config = config.with_tls(tls);
         }
         (None, None) => {}
-        _ => return Err(String::from("--proxy-cert and --proxy-key go together")),
+        _ => return Err(Failure::from("--proxy-cert and --proxy-key go together")),
     }
     let token = if args.inject {
         if matches!(args.config.auth, Auth::Anonymous) {
-            return Err(String::from("--inject needs the proxy's own credentials (-u)"));
+            return Err(Failure::from("--inject needs the proxy's own credentials (-u)"));
         }
         let token = std::env::var("IRONLDAP_PROXY_TOKEN").map_err(|_| "--inject needs $IRONLDAP_PROXY_TOKEN")?;
         if token.is_empty() {
-            return Err(String::from("$IRONLDAP_PROXY_TOKEN is empty"));
+            return Err(Failure::from("$IRONLDAP_PROXY_TOKEN is empty"));
         }
         Some(token)
     } else {
@@ -536,7 +567,7 @@ async fn proxy(args: &Args) -> Result<(), String> {
                 tokio::time::sleep(core::time::Duration::from_millis(100)).await;
                 continue;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(Failure::from(error.to_string())),
         };
         let config = Arc::clone(&config);
         let token = token.clone();
@@ -582,7 +613,7 @@ async fn proxy(args: &Args) -> Result<(), String> {
     }
 }
 
-async fn command(client: &Client, args: &Args) -> Result<(), String> {
+async fn command(client: &Client, args: &Args) -> Result<(), Failure> {
     let error = |e: ironldap::Error| e.to_string();
     match args.command.as_str() {
         "rootdse" => {
@@ -627,7 +658,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             };
             if let Some(vlv) = &args.vlv {
                 if args.sort.is_empty() || args.page.is_some() {
-                    return Err(String::from("--vlv needs --sort, and does not go with --page"));
+                    return Err(Failure::from("--vlv needs --sort, and does not go with --page"));
                 }
                 controls.push(Control::from_value(vlv, true).map_err(|e| format!("--vlv: {e}"))?);
             }
@@ -658,7 +689,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             }
             if args.stats {
                 if args.page.is_some() || args.follow || args.dirsync.is_some() || args.notify {
-                    return Err(String::from(
+                    return Err(Failure::from(
                         "--stats does not go with --page, --follow, --dirsync or --notify",
                     ));
                 }
@@ -671,7 +702,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             }
             if args.notify {
                 if !controls.is_empty() || args.page.is_some() || args.follow || args.dirsync.is_some() {
-                    return Err(String::from("--notify goes alone"));
+                    return Err(Failure::from("--notify goes alone"));
                 }
                 // Change notifications never end on their own: each changed entry is printed as it comes.
                 let control = Control::from_value(&Notification, true).map_err(|e| format!("--notify: {e}"))?;
@@ -683,7 +714,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             }
             if args.follow {
                 if args.page.is_some() || args.vlv.is_some() || args.dirsync.is_some() {
-                    return Err(String::from("--follow does not go with --page, --vlv or --dirsync"));
+                    return Err(Failure::from("--follow does not go with --page, --vlv or --dirsync"));
                 }
                 let follower = ReferralFollower::new(args.config.clone());
                 let followed = follower.search(client, request, controls).await.map_err(error)?;
@@ -701,12 +732,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             }
             if let Some(path) = &args.dirsync {
                 if !controls.is_empty() || args.page.is_some() {
-                    return Err(String::from("--dirsync goes alone, without --sort, --vlv or --page"));
+                    return Err(Failure::from("--dirsync goes alone, without --sort, --vlv or --page"));
                 }
                 let cookie = match std::fs::read(path) {
                     Ok(cookie) => cookie,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(format!("{path}: {e}")),
+                    Err(e) => return Err(Failure::from(format!("{path}: {e}"))),
                 };
                 // The cookie is saved only when every round went well.
                 let (entries, cookie) = client
@@ -724,8 +755,25 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             match args.page {
                 Some(page) => {
                     let mut search = client.search_paged(request, page, controls);
-                    while let Some(item) = search.next().await.map_err(error)? {
+                    // As without pages: an attribute scoped query that could not see every entry says so.
+                    let mut partial = None;
+                    loop {
+                        let item = search.next().await.map_err(error)?;
+                        let end = search
+                            .last_page()
+                            .map(|done| find_control::<AsqResponse>(&done.controls));
+                        if let Some(Ok(Some(asq))) = end
+                            && asq.result != ResultCode::SUCCESS
+                        {
+                            partial = Some(asq.result);
+                        }
+                        let Some(item) = item else {
+                            break;
+                        };
                         handle_item(item, &mut count, &mut references);
+                    }
+                    if let Some(result) = partial {
+                        out!("# asq: {result}");
                     }
                 }
                 None => {
@@ -777,7 +825,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 .ok_or("refresh needs a time to live in seconds")?;
             let dn = args.url.dn.as_str();
             if dn.is_empty() {
-                return Err(String::from("refresh needs the DN of the dynamic object in the URL"));
+                return Err(Failure::from("refresh needs the DN of the dynamic object in the URL"));
             }
             let granted = client.ttl_refresh(dn, ttl).await.map_err(error)?;
             report!("{granted}");
@@ -787,12 +835,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 .map_err(|_| "passwd takes the new password from $IRONLDAP_NEW_PASSWORD")?;
             let dn = args.url.dn.as_str();
             if dn.is_empty() {
-                return Err(String::from("passwd needs the DN of the account in the URL"));
+                return Err(Failure::from("passwd needs the DN of the account in the URL"));
             }
             if !client.is_tls() && !client.has_sasl_layer() {
-                return Err(String::from(
+                return Err(Failure::from(String::from(
                     "passwd would send the new password in clear: use ldaps://, --starttls or a sealed bind",
-                ));
+                )));
             }
             if args.reset {
                 let request = ModifyRequest::reset_password(dn, &new_password);
@@ -841,7 +889,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                         ldif::Record::Delete(entry) => (ProtocolOp::DelRequest(DelRequest { entry }), tree.clone()),
                         ldif::Record::Modify(request) => (ProtocolOp::ModifyRequest(request), permissive.clone()),
                         ldif::Record::ModifyDn(request) => {
-                            return Err(format!("{}: --atomic cannot rename", request.entry));
+                            return Err(Failure::from(format!("{}: --atomic cannot rename", request.entry)));
                         }
                     });
                 }
@@ -856,7 +904,10 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     } else {
                         format!(" ({})", result.diagnostic_message)
                     };
-                    return Err(format!("{dn}: {}{message}; nothing was changed", result.result_code));
+                    return Err(Failure::from(format!(
+                        "{dn}: {}{message}; nothing was changed",
+                        result.result_code
+                    )));
                 }
                 for message in &response.messages {
                     let done = match message.protocol_op {
@@ -887,7 +938,12 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 report!("{done} {dn}");
             }
         }
-        other => return Err(format!("unknown command {other}")),
+        other => {
+            return Err(Failure {
+                message: format!("unknown command {other}"),
+                is_usage: true,
+            });
+        }
     }
     Ok(())
 }
