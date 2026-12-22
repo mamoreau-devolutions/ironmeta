@@ -128,9 +128,13 @@ async fn server(handler: Echo) -> ServerHandle {
 }
 
 async fn server_with_tls(handler: Echo, tls: ServerTlsConfig) -> ServerHandle {
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         tls: Some(tls),
         ..ServerConfig::default()
+    };
+    config.acceptor.fed_auth_info = ironsql_tokio::FedAuthInfo {
+        sts_url: Some(String::from("https://login.example.com/tenant")),
+        spn: Some(String::from("https://database.example.com/")),
     };
     Server::bind("127.0.0.1:0", config, handler)
         .await
@@ -536,6 +540,114 @@ async fn terminate_resets_the_session_after_a_denied_request() {
     assert_eq!(error.code(), Some(50001), "{error}");
     assert_eq!(scalar(&mut client, "RESETS").await, "1");
     assert_eq!(scalar(&mut client, "RESETS").await, "1");
+}
+
+/// A connection to a proxy on `port` whose messages the test writes itself, without encryption.
+struct RawClient(TcpStream);
+
+impl RawClient {
+    async fn connect(proxy: &str) -> Self {
+        use ironsql_proxy::pdu::packet::PacketType;
+        use ironsql_proxy::pdu::prelogin::{Encryption, PreLogin};
+
+        let port = proxy.rsplit(',').next().unwrap().parse::<u16>().unwrap();
+        let mut client = Self(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let prelogin = PreLogin {
+            encryption: Encryption::NotSupported,
+            ..PreLogin::default()
+        };
+        client
+            .exchange(
+                PacketType::PreLogin,
+                0,
+                &ironsql_proxy::pdu::encode_vec(&prelogin).unwrap(),
+            )
+            .await;
+        client
+    }
+
+    /// Sends a message of one packet, and gives the tokens of the answer as text.
+    async fn exchange(&mut self, ty: ironsql_proxy::pdu::packet::PacketType, status: u8, payload: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let length = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        let mut packet = vec![ty as u8, status | 1, length[0], length[1], 0, 0, 1, 0];
+        packet.extend_from_slice(payload);
+        self.0.write_all(&packet).await.unwrap();
+        let mut answer = Vec::new();
+        loop {
+            let mut header = [0u8; 8];
+            self.0.read_exact(&mut header).await.unwrap();
+            let mut data = vec![0u8; usize::from(u16::from_be_bytes([header[2], header[3]])) - 8];
+            self.0.read_exact(&mut data).await.unwrap();
+            answer.extend(data);
+            if header[1] & 1 != 0 {
+                break;
+            }
+        }
+        match ironsql_proxy::decode_tokens(&answer, ironsql_proxy::pdu::TdsVersion::V7_4) {
+            Ok(tokens) => format!("{tokens:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    async fn login(&mut self, change: impl FnOnce(&mut ironsql_proxy::pdu::login7::Login7)) -> String {
+        let mut login = ironsql_proxy::pdu::login7::Login7 {
+            username: String::from(PROXY_USER),
+            password: String::from(PROXY_PASSWORD),
+            ..Default::default()
+        };
+        change(&mut login);
+        let login = ironsql_proxy::pdu::encode_vec(&login).unwrap();
+        self.exchange(ironsql_proxy::pdu::packet::PacketType::Login7, 0, &login)
+            .await
+    }
+}
+
+/// The reset asked for by a request the client abandons is still to be done.
+#[tokio::test]
+async fn terminate_resets_the_session_after_an_abandoned_request() {
+    use ironsql_proxy::pdu::packet::PacketType;
+    use ironsql_proxy::pdu::sql_batch::SqlBatch;
+
+    let server = server(Echo::default()).await;
+    let (proxy, _) = terminating_proxy(&server, false, true).await;
+    let mut client = RawClient::connect(&proxy).await;
+    let answer = client.login(|_| {}).await;
+    assert!(answer.contains("LoginAck"), "{answer}");
+    let batch = |sql: &'static str| {
+        ironsql_proxy::pdu::encode_vec(&SqlBatch {
+            headers: Default::default(),
+            sql: sql.into(),
+        })
+        .unwrap()
+    };
+    // RESETCONNECTION and IGNORE.
+    client
+        .exchange(PacketType::SqlBatch, 0x08 | 0x02, &batch("SELECT 1"))
+        .await;
+    let answer = client.exchange(PacketType::SqlBatch, 0, &batch("RESETS")).await;
+    assert!(answer.contains("String(\"1\")"), "{answer}");
+}
+
+/// What the server would not do must not look done.
+#[tokio::test]
+async fn terminate_refuses_logins_it_cannot_pass_on() {
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let (proxy, _) = terminating_proxy(&server, false, true).await;
+    for (what, reason) in [("version", "TDS 7.3"), ("password", "passwords"), ("file", "databases")] {
+        let answer = RawClient::connect(&proxy)
+            .await
+            .login(|login| match what {
+                "version" => login.tds_version = ironsql_proxy::pdu::TdsVersion::V7_1,
+                "password" => login.change_password = String::from("new"),
+                _ => login.attach_db_file = String::from("c:\\data.mdf"),
+            })
+            .await;
+        assert!(answer.contains(reason), "{answer}");
+    }
+    assert!(echo.login.lock().unwrap().is_none());
 }
 
 /// The client gets the features the server acknowledged, not those the proxy's own acceptor knows: with column

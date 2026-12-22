@@ -84,7 +84,8 @@ which both sides talk in clear text; any other packet of LOGIN7 reaches the filt
 PRELOGIN only with full encryption (the TLS handshake travels in PRELOGIN packets,
 then TLS records flow end to end); nothing with TDS 8.0 (the first byte is a ClientHello). It clears the MARS flag
 of the server's PRELOGIN response unless MARS is allowed. Forwarded messages keep their packets; rewritten ones are
-split at the packet size of the login response.
+split at the packet size of the login response. Batches and calls are only decoded once the login response told that the
+client has TDS 7.2 or later: before, the start of a text could pass for `ALL_HEADERS`, and hide the rest from the filter.
 
 ## ironsql-tls
 

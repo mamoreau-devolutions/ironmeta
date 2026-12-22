@@ -66,7 +66,8 @@ pub struct AcceptorConfig {
     pub mars: bool,
     /// `FEDAUTHREQUIRED` answered in PRELOGIN.
     pub fed_auth_required: bool,
-    /// Federated authentication settings sent in FEDAUTHINFO, for clients that ask the server for them.
+    /// Federated authentication settings sent in FEDAUTHINFO, for clients that ask the server for them. Without an
+    /// `sts_url`, the default, their logins are refused.
     pub fed_auth_info: FedAuthInfo,
     pub collation: Collation,
     /// Database used when the login names none.
@@ -98,10 +99,7 @@ impl Default for AcceptorConfig {
             max_packet_size: 32_767,
             mars: false,
             fed_auth_required: false,
-            fed_auth_info: FedAuthInfo {
-                sts_url: Some(String::from("https://login.example.com/tenant")),
-                spn: Some(String::from("https://database.example.com/")),
-            },
+            fed_auth_info: FedAuthInfo::default(),
             collation: Collation::default(),
             default_database: String::from("master"),
             default_language: String::from("us_english"),
@@ -354,17 +352,7 @@ impl ServerAcceptor {
                 self.send(PacketType::TabularResult, payload);
                 self.pending.push_back(Step::Close);
             }
-            LoginDecision::Reject(message) => {
-                let mut dst = WriteBuf::new();
-                message.encode(&mut dst, false)?;
-                Done {
-                    status: DoneStatus::ERROR,
-                    ..Done::default()
-                }
-                .encode(&mut dst);
-                self.send(PacketType::TabularResult, dst.into_inner());
-                self.pending.push_back(Step::Close);
-            }
+            LoginDecision::Reject(message) => self.reject(&message)?,
             LoginDecision::SspiContinue(token) => {
                 let mut dst = WriteBuf::new();
                 encode_sspi(&mut dst, &token)?;
@@ -372,6 +360,19 @@ impl ServerAcceptor {
                 self.state = State::WaitSspi(login);
             }
         }
+        Ok(())
+    }
+
+    fn reject(&mut self, message: &ServerMessage) -> Result<()> {
+        let mut dst = WriteBuf::new();
+        message.encode(&mut dst, false)?;
+        Done {
+            status: DoneStatus::ERROR,
+            ..Done::default()
+        }
+        .encode(&mut dst);
+        self.send(PacketType::TabularResult, dst.into_inner());
+        self.pending.push_back(Step::Close);
         Ok(())
     }
 
@@ -474,6 +475,18 @@ impl ServerAcceptor {
                     self.authenticate(login, LoginCredentials::AccessToken(token));
                 }
                 // ADAL/MSAL: the client asks for the STS URL and SPN.
+                Some(0x02) if self.config.fed_auth_info.sts_url.is_none() => {
+                    let message = String::from("Login failed: Microsoft Entra ID authentication is not available.");
+                    return self.reject(&ServerMessage {
+                        number: 18456,
+                        state: 1,
+                        class: 14,
+                        message,
+                        server: self.config.server_name.clone(),
+                        procedure: String::new(),
+                        line: 1,
+                    });
+                }
                 Some(0x02) => {
                     let mut dst = WriteBuf::new();
                     self.config.fed_auth_info.encode(&mut dst)?;
@@ -773,5 +786,47 @@ mod tests {
             };
             assert_eq!(info.packet_size, granted, "{case}");
         }
+    }
+
+    /// A client asks for a token where the server says: nowhere by default.
+    #[test]
+    fn entra_logins_need_an_authority() {
+        let mut acceptor = ServerAcceptor::new(AcceptorConfig::default(), false);
+        let mut messages = [
+            (
+                PacketType::PreLogin,
+                encode_vec(&PreLogin {
+                    encryption: Encryption::NotSupported,
+                    ..PreLogin::default()
+                }),
+            ),
+            (
+                PacketType::Login7,
+                encode_vec(&Login7 {
+                    features: vec![FeatureExt::Unknown {
+                        id: feature_id::FED_AUTH,
+                        data: vec![0x02 << 1, 0x01],
+                    }],
+                    ..Login7::default()
+                }),
+            ),
+        ]
+        .into_iter()
+        .map(|(ty, payload)| Message {
+            ty,
+            payload: payload.unwrap(),
+        });
+        let mut input = None;
+        let mut sent = Vec::new();
+        loop {
+            match acceptor.step(input.take()).unwrap() {
+                Step::Receive => input = Some(messages.next().unwrap()),
+                Step::Send(message) => sent = message.payload,
+                Step::Close => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        // ERROR, not FEDAUTHINFO.
+        assert_eq!(sent.first(), Some(&0xAA));
     }
 }

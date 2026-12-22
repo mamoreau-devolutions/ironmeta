@@ -45,7 +45,9 @@ pub enum Statement<'a> {
     /// options, releasing a handle (`sp_cursorfetch`, `sp_unprepare`, ...).
     Housekeeping(ProcId),
     /// A request whose statement text could not be found (a missing or non-text parameter, a procedure name that the
-    /// server's collation may take for a system procedure's, or a request that did not decode). A policy should deny it: [`StatementFilter`] passes it on for the policy to judge.
+    /// server's collation may take for a system procedure's, a request that did not decode), or that has only pieces of
+    /// one (`sp_cursor`, which changes rows). A policy should deny it: [`StatementFilter`] passes it on for the policy to
+    /// judge.
     Unreadable { via: Option<Via> },
 }
 
@@ -190,9 +192,14 @@ fn call_statement<'a>(call: &'a RpcCall<'_>) -> Statement<'a> {
             }),
             via,
         },
-        ProcId::SpPrepExecRpc => text(1).map_or(unreadable, |name| Statement::Procedure { name }),
-        ProcId::SpCursor
-        | ProcId::SpCursorUnprepare
+        // The text for a system procedure would be in the parameters of that one.
+        ProcId::SpPrepExecRpc => match text(1) {
+            Some(name) if matches!(system_procedure(name), Name::Other) => Statement::Procedure { name },
+            _ => unreadable,
+        },
+        // It changes rows, with pieces of statements.
+        ProcId::SpCursor => unreadable,
+        ProcId::SpCursorUnprepare
         | ProcId::SpCursorFetch
         | ProcId::SpCursorOption
         | ProcId::SpCursorClose
@@ -446,6 +453,42 @@ mod tests {
                 Statement::Unreadable {
                     via: Some(via(ProcId::SpExecuteSql))
                 },
+            ]
+        );
+    }
+
+    /// What may change data says so, or says that it cannot be read.
+    #[test]
+    fn nothing_runs_as_housekeeping() {
+        let prepexecrpc = |name: &'static str| {
+            call(
+                RpcProc::Id(ProcId::SpPrepExecRpc),
+                vec![positional(SqlValue::Null), positional(name), positional("DROP TABLE t")],
+            )
+        };
+        let request = rpc(vec![
+            call(
+                RpcProc::Id(ProcId::SpCursor),
+                vec![
+                    positional(1i32),
+                    positional(1i32),
+                    positional(1i32),
+                    positional("t"),
+                    positional("SET c = 1"),
+                ],
+            ),
+            prepexecrpc("sp_executesql"),
+            prepexecrpc("sys.sp_execute\u{200D}sql"),
+        ]);
+        let unreadable = |id| Statement::Unreadable {
+            via: Some(Via::Procedure(id)),
+        };
+        assert_eq!(
+            statements(&request),
+            [
+                unreadable(ProcId::SpCursor),
+                unreadable(ProcId::SpPrepExecRpc),
+                unreadable(ProcId::SpPrepExecRpc),
             ]
         );
     }

@@ -217,7 +217,7 @@ pub struct ParamCipherInfo {
 
 impl ParamCipherInfo {
     pub fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
-        let base_type = TypeInfo::decode(src)?;
+        let base_type = TypeInfo::decode_parameter(src)?;
         let algorithm = src.read_u8()?;
         let algorithm_name = if algorithm == 0 {
             Some(read_b_varchar(src)?)

@@ -61,14 +61,23 @@ impl AllHeaders {
             outstanding_request_count: 0,
             ..Self::default()
         };
-        let mut has_transaction = false;
+        let mut seen = Vec::new();
         while !body.is_empty() {
             let len = usize::try_from(body.read_u32()?).unwrap_or(usize::MAX);
             let mut header = body.split(
                 len.checked_sub(4)
                     .ok_or_else(|| DecodeError::invalid_field(NAME, "HeaderLength", "shorter than itself"))?,
             )?;
-            match header.read_u16()? {
+            let ty = header.read_u16()?;
+            if seen.contains(&ty) {
+                return Err(DecodeError::invalid_field(
+                    NAME,
+                    "HeaderType",
+                    format!("two headers of type {ty}"),
+                ));
+            }
+            seen.push(ty);
+            match ty {
                 QUERY_NOTIFICATIONS => {
                     let id_len = usize::from(header.read_u16()?);
                     let notify_id = decode_utf16(header.read_slice(id_len)?)?;
@@ -88,7 +97,6 @@ impl AllHeaders {
                 TRANSACTION_DESCRIPTOR => {
                     headers.transaction_descriptor = header.read_u64()?;
                     headers.outstanding_request_count = header.read_u32()?;
-                    has_transaction = true;
                 }
                 TRACE_ACTIVITY => {
                     headers.trace_activity = Some((header.read_array()?, header.read_u32()?));
@@ -101,8 +109,16 @@ impl AllHeaders {
                     ));
                 }
             }
+            // What a filter does not see must not pass.
+            if !header.is_empty() {
+                return Err(DecodeError::invalid_field(
+                    NAME,
+                    "HeaderLength",
+                    "longer than the header",
+                ));
+            }
         }
-        if !has_transaction {
+        if !seen.contains(&TRANSACTION_DESCRIPTOR) {
             // The transaction descriptor header is mandatory ([MS-TDS] 2.2.5.3).
             return Err(DecodeError::invalid_field(
                 NAME,

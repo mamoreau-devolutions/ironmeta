@@ -162,6 +162,10 @@ async fn start_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) ->
         tls: Some(pki().tls),
         ..ServerConfig::default()
     };
+    config.acceptor.fed_auth_info = ironsql_tokio::FedAuthInfo {
+        sts_url: Some(String::from("https://login.example.com/tenant")),
+        spn: Some(String::from("https://database.example.com/")),
+    };
     configure(&mut config);
     Server::bind("127.0.0.1:0", config, handler)
         .await

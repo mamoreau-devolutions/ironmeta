@@ -182,6 +182,13 @@ impl DataType {
     }
 }
 
+/// Where a TYPE_INFO is: that of a UDT depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Request,
+    Response,
+}
+
 /// `UDT_INFO` ([MS-TDS] 2.2.5.5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UdtInfo {
@@ -264,8 +271,18 @@ impl TypeInfo {
         matches!(self.length, TypeLength::Plp)
     }
 
-    /// Decodes a TYPE_INFO, as found in COLMETADATA (`in_colmetadata`) or RETURNVALUE.
+    /// Decodes a TYPE_INFO, as found in COLMETADATA or RETURNVALUE.
     pub fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_within(src, Within::Response)
+    }
+
+    /// Decodes the TYPE_INFO of an RPC parameter, or of a column of a table in one: that of a UDT has names only
+    /// ([MS-TDS] 2.2.5.5.2).
+    pub fn decode_parameter(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_within(src, Within::Request)
+    }
+
+    fn decode_within(src: &mut ReadCursor<'_>, within: Within) -> DecodeResult<Self> {
         let raw = src.read_u8()?;
         let ty = DataType::from_u8(raw)
             .ok_or_else(|| DecodeError::unsupported(Self::NAME, format!("unknown data type {raw:#04x}")))?;
@@ -331,12 +348,17 @@ impl TypeInfo {
             DataType::Json => info.length = TypeLength::Plp,
             DataType::Udt => {
                 info.length = TypeLength::Plp;
+                let in_request = within == Within::Request;
                 info.udt = Some(UdtInfo {
-                    max_byte_size: src.read_u16()?,
+                    max_byte_size: if in_request { 0 } else { src.read_u16()? },
                     db_name: read_b_varchar(src)?,
                     schema_name: read_b_varchar(src)?,
                     type_name: read_b_varchar(src)?,
-                    assembly_qualified_name: read_us_varchar(src)?,
+                    assembly_qualified_name: if in_request {
+                        String::new()
+                    } else {
+                        read_us_varchar(src)?
+                    },
                 });
             }
             _ => {
@@ -350,8 +372,17 @@ impl TypeInfo {
         Ok(info)
     }
 
-    /// Encodes the TYPE_INFO as sent by a client (RPC parameters, bulk load metadata).
+    /// Encodes the TYPE_INFO of a column or of a returned value.
     pub fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        self.encode_within(dst, Within::Response)
+    }
+
+    /// Encodes the TYPE_INFO of an RPC parameter, or of a column of a table in one.
+    pub fn encode_parameter(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
+        self.encode_within(dst, Within::Request)
+    }
+
+    fn encode_within(&self, dst: &mut WriteBuf, within: Within) -> EncodeResult<()> {
         dst.write_u8(self.ty as u8);
         match self.length {
             TypeLength::Fixed(_) => {}
@@ -396,9 +427,15 @@ impl TypeInfo {
                         .udt
                         .as_ref()
                         .ok_or_else(|| EncodeError::invalid_field(Self::NAME, "UDT_INFO", "missing"))?;
+                    if within == Within::Response {
+                        dst.write_u16(udt.max_byte_size);
+                    }
                     write_b_varchar(dst, &udt.db_name, Self::NAME)?;
                     write_b_varchar(dst, &udt.schema_name, Self::NAME)?;
                     write_b_varchar(dst, &udt.type_name, Self::NAME)?;
+                    if within == Within::Response {
+                        crate::string::write_us_varchar(dst, &udt.assembly_qualified_name, Self::NAME)?;
+                    }
                 }
                 DataType::Json => {}
                 _ => {
@@ -607,6 +644,15 @@ mod tests {
     fn type_info_roundtrips() {
         roundtrip(&TypeInfo::new(DataType::Int4, TypeLength::Fixed(4)));
         roundtrip(&TypeInfo::new(DataType::IntN, TypeLength::Byte(8)));
+        let mut udt = TypeInfo::new(DataType::Udt, TypeLength::Plp);
+        udt.udt = Some(UdtInfo {
+            max_byte_size: 892,
+            db_name: String::from("db"),
+            schema_name: String::from("sys"),
+            type_name: String::from("hierarchyid"),
+            assembly_qualified_name: String::from("Types, Version=1"),
+        });
+        roundtrip(&udt);
         let mut decimal = TypeInfo::new(DataType::DecimalN, TypeLength::Byte(17));
         decimal.precision = 38;
         decimal.scale = 4;

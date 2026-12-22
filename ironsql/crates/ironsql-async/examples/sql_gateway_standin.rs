@@ -138,6 +138,10 @@ async fn main() {
         acceptor: AcceptorConfig {
             encryption: ServerEncryption::Off,
             mars: true,
+            fed_auth_info: ironsql_pdu::token::FedAuthInfo {
+                sts_url: Some(String::from("https://login.example.com/tenant")),
+                spn: Some(String::from("https://database.example.com/")),
+            },
             ..AcceptorConfig::default()
         },
         tls: Some(tls()),

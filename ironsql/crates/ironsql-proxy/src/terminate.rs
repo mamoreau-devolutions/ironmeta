@@ -11,6 +11,7 @@ use ironsql_connector::relay::{
 };
 use ironsql_connector::{ApplicationIntent, Config, Credentials};
 use ironsql_core::ReadCursor;
+use ironsql_pdu::TdsVersion;
 use ironsql_pdu::login7::{FeatureExt, Login7, TypeFlags, feature_id};
 use ironsql_pdu::packet::PacketStatus;
 use ironsql_pdu::token::{ServerMessage, decode_state_set};
@@ -290,8 +291,11 @@ where
             }
             Step::DisableTls => conn.disable_tls()?,
             Step::Authenticate(request) => {
-                let decision = match authenticator.authenticate(&request) {
-                    accepted @ (LoginDecision::Accept | LoginDecision::AcceptWithToken(_)) => {
+                let decision = match (authenticator.authenticate(&request), why_unsupported(&request.login)) {
+                    (LoginDecision::Accept | LoginDecision::AcceptWithToken(_), Some(reason)) => {
+                        LoginDecision::Reject(login_failed(&config.acceptor, &reason))
+                    }
+                    (accepted @ (LoginDecision::Accept | LoginDecision::AcceptWithToken(_)), None) => {
                         let mut upstream_config = upstream_config(&config.upstream, &request);
                         let mapped = match &config.credentials_for {
                             None => true,
@@ -323,15 +327,10 @@ where
                             None
                         };
                         match connected {
-                            None => LoginDecision::Reject(ServerMessage {
-                                number: 18456,
-                                state: 1,
-                                class: 14,
-                                message: String::from("Login failed: no server credentials for this client."),
-                                server: config.acceptor.server_name.clone(),
-                                procedure: String::new(),
-                                line: 1,
-                            }),
+                            None => LoginDecision::Reject(login_failed(
+                                &config.acceptor,
+                                "no server credentials for this client",
+                            )),
                             Some(Ok(connection)) => {
                                 adopt(acceptor.config_mut(), &connection, session_recovery);
                                 upstream = Some(connection);
@@ -343,12 +342,12 @@ where
                             }
                         }
                     }
-                    LoginDecision::Route(_) => {
+                    (LoginDecision::Route(_), _) => {
                         return Err(Error::Config(String::from(
                             "a terminating proxy does not route clients",
                         )));
                     }
-                    other => other,
+                    (other, _) => other,
                 };
                 acceptor.decide(decision)?;
             }
@@ -376,6 +375,11 @@ where
                 if message.status.contains(PacketStatus::IGNORE) {
                     // Abandoned by the client: the server discards it and answers with a DONE_ERROR ([MS-TDS] 2.2.1.6).
                     // Passed on as such (IGNORE on its only packet), whatever it held: it must not run.
+                    pending_reset.withheld(&Message {
+                        ty: message.ty,
+                        status: message.status,
+                        payload: Vec::new(),
+                    });
                     upstream.send(message.ty, PacketStatus::IGNORE, &[]).await?;
                     continue;
                 }
@@ -441,6 +445,35 @@ where
     let _ = conn.shutdown().await;
     let _ = upstream.shutdown().await;
     Ok(filter)
+}
+
+/// What the login asks for that the server would not get, and the client would not know.
+fn why_unsupported(login: &Login7) -> Option<String> {
+    // The server speaks TDS 7.4, whose responses pass as they are. Clients before 7.3 revision B misread them.
+    if login.tds_version != TdsVersion::V8_0 && login.tds_version < TdsVersion::V7_3B {
+        Some(format!(
+            "the proxy needs TDS 7.3 or later, and the client has {}",
+            login.tds_version
+        ))
+    } else if !login.change_password.is_empty() {
+        Some(String::from("the proxy does not change passwords"))
+    } else if !login.attach_db_file.is_empty() {
+        Some(String::from("the proxy does not attach databases"))
+    } else {
+        None
+    }
+}
+
+fn login_failed(acceptor: &AcceptorConfig, reason: &str) -> ServerMessage {
+    ServerMessage {
+        number: 18456,
+        state: 1,
+        class: 14,
+        message: format!("Login failed: {reason}."),
+        server: acceptor.server_name.clone(),
+        procedure: String::new(),
+        line: 1,
+    }
 }
 
 /// The upstream login: the proxy's server and credentials, with the client's session choices.

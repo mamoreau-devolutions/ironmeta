@@ -182,6 +182,8 @@ pub struct RpcCall<'a> {
     pub proc: RpcProc<'a>,
     pub options: RpcOptions,
     pub params: Vec<RpcParam>,
+    /// Followed by `NoExecFlag`: the server answers the call with an error instead of running it.
+    pub skipped: bool,
 }
 
 impl<'a> RpcCall<'a> {
@@ -190,6 +192,7 @@ impl<'a> RpcCall<'a> {
             proc,
             options: RpcOptions::empty(),
             params: Vec::new(),
+            skipped: false,
         }
     }
 }
@@ -203,14 +206,14 @@ pub struct RpcRequest<'a> {
 
 const NAME: &str = "RPCRequest";
 const BATCH_FLAG: u8 = 0xFF;
+const NO_EXEC_FLAG: u8 = 0xFE;
+/// The most parameters SQL Server takes in a call.
+const MAX_PARAMS: usize = 2100;
 
 impl Encode for RpcRequest<'_> {
     fn encode(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
         self.headers.encode(dst)?;
         for (i, call) in self.calls.iter().enumerate() {
-            if i > 0 {
-                dst.write_u8(BATCH_FLAG);
-            }
             match &call.proc {
                 RpcProc::Id(id) => {
                     dst.write_u16(0xFFFF);
@@ -229,7 +232,7 @@ impl Encode for RpcRequest<'_> {
                         encode_value(dst, &info, value, false)?;
                     }
                     ParamValue::Typed { type_info, value } => {
-                        type_info.encode(dst)?;
+                        type_info.encode_parameter(dst)?;
                         encode_value(dst, type_info, value, false)?;
                     }
                     ParamValue::Table(tvp) => tvp.encode(dst)?,
@@ -241,6 +244,11 @@ impl Encode for RpcRequest<'_> {
                         cipher.encode(dst)?;
                     }
                 }
+            }
+            if call.skipped {
+                dst.write_u8(NO_EXEC_FLAG);
+            } else if i + 1 < self.calls.len() {
+                dst.write_u8(BATCH_FLAG);
             }
         }
         Ok(())
@@ -269,11 +277,14 @@ impl<'de> Decode<'de> for RpcRequest<'static> {
                 };
             let options = RpcOptions::from_bits_retain(src.read_u16()?);
             let mut params = Vec::new();
-            while !src.is_empty() && src.peek_u8()? != BATCH_FLAG {
+            while !src.is_empty() && !matches!(src.peek_u8()?, BATCH_FLAG | NO_EXEC_FLAG) {
+                if params.len() == MAX_PARAMS {
+                    return Err(DecodeError::invalid_field(NAME, "ParameterData", "too many parameters"));
+                }
                 let name = read_b_varchar(src)?;
                 let status = ParamStatus::from_bits_retain(src.read_u8()?);
                 let value = if status.contains(ParamStatus::ENCRYPTED) {
-                    let type_info = TypeInfo::decode(src)?;
+                    let type_info = TypeInfo::decode_parameter(src)?;
                     let ciphertext = match decode_value_no_textptr(src, &type_info)? {
                         SqlValue::Binary(bytes) => Some(bytes),
                         SqlValue::Null => None,
@@ -292,17 +303,23 @@ impl<'de> Decode<'de> for RpcRequest<'static> {
                 } else if src.peek_u8()? == DataType::Tvp as u8 {
                     ParamValue::Table(TableValuedParameter::decode_within(src, &mut empty_cells)?)
                 } else {
-                    let type_info = TypeInfo::decode(src)?;
+                    let type_info = TypeInfo::decode_parameter(src)?;
                     let value = decode_value_no_textptr(src, &type_info)?;
                     ParamValue::Typed { type_info, value }
                 };
                 params.push(RpcParam { name, status, value });
             }
-            calls.push(RpcCall { proc, options, params });
+            let skipped = !src.is_empty() && src.read_u8()? == NO_EXEC_FLAG;
+            calls.push(RpcCall {
+                proc,
+                options,
+                params,
+                skipped,
+            });
+            // The server ignores a separator after the last call.
             if src.is_empty() {
                 break;
             }
-            src.advance(1)?; // BatchFlag
         }
         Ok(Self { headers, calls })
     }
@@ -313,6 +330,66 @@ mod tests {
     use ironsql_core::{decode_exact, encode_vec};
 
     use super::*;
+
+    fn request(calls: Vec<RpcCall<'static>>) -> RpcRequest<'static> {
+        RpcRequest {
+            headers: AllHeaders::default(),
+            calls,
+        }
+    }
+
+    fn call(name: &'static str) -> RpcCall<'static> {
+        RpcCall::new(RpcProc::Name(name.into()))
+    }
+
+    /// A call that is not to run is still one, and does not hide the next.
+    #[test]
+    fn skipped_calls_separate_too() {
+        let mut first = call("a");
+        first.params.push(RpcParam::new("", 1i32));
+        first.skipped = true;
+        let mut bytes = encode_vec(&request(vec![first, call("b"), call("c")])).unwrap();
+        let decoded: RpcRequest<'static> = decode_exact(&bytes).unwrap();
+        let skipped: Vec<bool> = decoded.calls.iter().map(|call| call.skipped).collect();
+        assert_eq!(skipped, [true, false, false]);
+        assert_eq!(decoded.calls[1], call("b"));
+        assert_eq!(encode_vec(&decoded).unwrap(), bytes);
+
+        // A separator that nothing follows means nothing.
+        bytes.push(BATCH_FLAG);
+        assert_eq!(decode_exact::<RpcRequest<'static>>(&bytes).unwrap(), decoded);
+    }
+
+    /// A UDT has names only in a request. Read as that of a column, it would swallow what follows.
+    #[test]
+    fn user_defined_types_roundtrip() {
+        let mut type_info = TypeInfo::new(DataType::Udt, crate::types::TypeLength::Plp);
+        type_info.udt = Some(crate::types::UdtInfo {
+            type_name: String::from("hierarchyid"),
+            ..Default::default()
+        });
+        let mut first = call("p");
+        first.params.push(RpcParam::with_value(
+            "@a",
+            ParamValue::Typed {
+                type_info,
+                value: SqlValue::Null,
+            },
+        ));
+        let request = request(vec![first, call("q")]);
+        let decoded: RpcRequest<'static> = decode_exact(&encode_vec(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn too_many_parameters_are_refused() {
+        for (count, fits) in [(MAX_PARAMS, true), (MAX_PARAMS + 1, false)] {
+            let mut call = call("p");
+            call.params = vec![RpcParam::new("", 1i32); count];
+            let bytes = encode_vec(&request(vec![call])).unwrap();
+            assert_eq!(decode_exact::<RpcRequest<'static>>(&bytes).is_ok(), fits);
+        }
+    }
 
     #[test]
     fn sp_executesql() {

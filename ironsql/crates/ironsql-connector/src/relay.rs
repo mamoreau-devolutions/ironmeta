@@ -673,6 +673,13 @@ impl<F: MessageFilter> Relay<F> {
                 decode::<PreLogin>(payload).map(Content::PreLogin)
             }
             (Direction::ServerToClient, _) => Some(Content::Response),
+            // Before TDS 7.2, requests have no ALL_HEADERS: the start of their text could pass for them, and hide the
+            // rest. The version is only certain once the server confirmed it.
+            (Direction::ClientToServer, PacketType::SqlBatch | PacketType::Rpc | PacketType::TransactionManager)
+                if self.phase != Phase::LoggedIn || !self.version.is_7_2_or_later() =>
+            {
+                None
+            }
             (Direction::ClientToServer, _) => Some(decode_request(message)),
         };
         decoded.unwrap_or(Content::Other)
@@ -718,8 +725,11 @@ impl<F: MessageFilter> Relay<F> {
                 Ok(replacement)
             }
             (Phase::Login, Direction::ServerToClient) => {
-                // Errors are ignored: a login response the relay cannot decode is still passed on.
-                if let Ok(tokens) = decode_tokens(&message.payload, self.version) {
+                // A LOGIN7 inside TLS does not tell its version, and tokens changed with TDS 7.2. Errors are ignored: a
+                // login response the relay cannot decode is still passed on.
+                let tokens = decode_tokens(&message.payload, self.version)
+                    .or_else(|_| decode_tokens(&message.payload, TdsVersion::V7_1));
+                if let Ok(tokens) = tokens {
                     for token in tokens {
                         match token {
                             Token::LoginAck(ack) => {
@@ -795,6 +805,71 @@ mod tests {
             .collect()
     }
 
+    /// A login response with an INFO, whose line number is shorter before TDS 7.2.
+    fn login_ack(version: TdsVersion) -> Vec<u8> {
+        let line: &[u8] = if version.is_7_2_or_later() {
+            &[1, 0, 0, 0]
+        } else {
+            &[1, 0]
+        };
+        let mut info = vec![0, 0, 0, 0, 1, 0, 1, 0, b'x', 0, 0, 0];
+        info.extend_from_slice(line);
+        let mut buf = WriteBuf::new();
+        buf.write_u8(0xAB);
+        buf.write_u16(u16::try_from(info.len()).unwrap());
+        buf.write_slice(&info);
+        ironsql_pdu::token::LoginAck {
+            interface: 1,
+            tds_version: version,
+            prog_name: String::from("SQL"),
+            major: 16,
+            minor: 0,
+            build: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        Message::new(PacketType::TabularResult, buf.into_inner()).to_packets(4096)
+    }
+
+    /// Before TDS 7.2, what looks like ALL_HEADERS is text that runs. A filter must not be told that it is anything else,
+    /// nor before the server tells the version, which a LOGIN7 inside TLS does not.
+    #[test]
+    fn text_is_not_taken_for_headers() {
+        for (encryption, version, readable) in [
+            (Encryption::NotSupported, None, false),
+            (Encryption::NotSupported, Some(TdsVersion::V7_1), false),
+            (Encryption::NotSupported, Some(TdsVersion::V7_2), true),
+            (Encryption::Off, Some(TdsVersion::V7_1), false),
+            (Encryption::Off, Some(TdsVersion::V7_4), true),
+        ] {
+            let mut seen = None;
+            let mut relay = Relay::new(
+                |_: Direction, message: &Message, content: &Content| {
+                    if message.ty == PacketType::SqlBatch {
+                        seen = Some(matches!(content, Content::SqlBatch(_)));
+                    }
+                    Verdict::Forward
+                },
+                RelayOptions::default(),
+            );
+            let hello = |ty| Message::new(ty, prelogin(encryption, false)).to_packets(4096);
+            relay.from_client(&hello(PacketType::PreLogin)).unwrap();
+            relay.from_server(&hello(PacketType::TabularResult)).unwrap();
+            if encryption == Encryption::Off {
+                relay.from_client(&[0x17, 3, 3, 0, 2, 0xAA, 0xBB]).unwrap();
+            }
+            if let Some(version) = version {
+                relay.from_server(&login_ack(version)).unwrap();
+                assert!(relay.is_logged_in(), "{version}");
+            }
+            relay
+                .from_client(&batch("SELECT 1", PacketStatus::empty()).to_packets(4096))
+                .unwrap();
+            drop(relay);
+            assert_eq!(seen, Some(readable), "{encryption:?} {version:?}");
+        }
+    }
+
     #[test]
     fn negotiation_table() {
         use Encryption::{NotSupported, Off, On, Required};
@@ -836,6 +911,7 @@ mod tests {
         );
         relay.from_client(&request).unwrap();
         relay.from_server(&response.to_packets(4096)).unwrap();
+        relay.from_server(&login_ack(TdsVersion::V7_4)).unwrap();
         let batch = Message::new(
             PacketType::SqlBatch,
             encode_vec(&SqlBatch {
@@ -850,7 +926,7 @@ mod tests {
         let outputs = relay.from_client(&two).unwrap();
         assert_eq!(concat(&outputs, true), two);
         drop(relay);
-        assert_eq!(seen, [false, false, true, true]);
+        assert_eq!(seen, [false, false, false, true, true]);
     }
 
     /// A message the client abandons (IGNORE on its last packet) stays abandoned, even with a filter that rewrites
@@ -874,6 +950,7 @@ mod tests {
                 &Message::new(PacketType::TabularResult, prelogin(Encryption::NotSupported, false)).to_packets(4096),
             )
             .unwrap();
+        relay.from_server(&login_ack(TdsVersion::V7_4)).unwrap();
 
         // A batch in two packets, the second one abandoning it.
         let batch = encode_vec(&SqlBatch {
@@ -922,6 +999,7 @@ mod tests {
         let hello = |ty| Message::new(ty, prelogin(Encryption::NotSupported, false)).to_packets(4096);
         relay.from_client(&hello(PacketType::PreLogin)).unwrap();
         relay.from_server(&hello(PacketType::TabularResult)).unwrap();
+        relay.from_server(&login_ack(TdsVersion::V7_4)).unwrap();
         relay
     }
 
@@ -1077,6 +1155,7 @@ mod tests {
                 &Message::new(PacketType::TabularResult, prelogin(Encryption::NotSupported, false)).to_packets(4096),
             )
             .unwrap();
+        relay.from_server(&login_ack(TdsVersion::V7_4)).unwrap();
         let batch = Message::new(
             PacketType::SqlBatch,
             encode_vec(&SqlBatch {

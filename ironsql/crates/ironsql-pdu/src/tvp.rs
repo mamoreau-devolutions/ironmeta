@@ -102,7 +102,7 @@ impl TableValuedParameter {
             for _ in 0..count {
                 let _user_type = src.read_u32()?;
                 let flags = src.read_u16()?;
-                let type_info = TypeInfo::decode(src)?;
+                let type_info = TypeInfo::decode_parameter(src)?;
                 let _name = read_b_varchar(src)?;
                 columns.push(TvpColumn {
                     type_info,
@@ -208,7 +208,7 @@ impl TableValuedParameter {
                     flags |= 0x0200;
                 }
                 dst.write_u16(flags);
-                column.type_info.encode(dst)?;
+                column.type_info.encode_parameter(dst)?;
                 // Column names must be empty in TVP metadata.
                 dst.write_u8(0);
             }

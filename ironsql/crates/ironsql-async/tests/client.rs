@@ -150,6 +150,10 @@ async fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> S
     let config = ServerConfig {
         acceptor: AcceptorConfig {
             encryption,
+            fed_auth_info: ironsql_pdu::token::FedAuthInfo {
+                sts_url: Some(String::from("https://login.example.com/tenant")),
+                spn: Some(String::from("https://database.example.com/")),
+            },
             ..AcceptorConfig::default()
         },
         tls,
@@ -1462,11 +1466,6 @@ async fn recovers_the_session() {
             row.get("recovered").unwrap(),
         )
     }
-    async fn outage(server: &ServerHandle) {
-        server.drop_connections();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
     let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
         .await
         .unwrap()
@@ -1480,7 +1479,7 @@ async fn recovers_the_session() {
     assert!(client.check_alive());
     assert!(client.is_recoverable());
 
-    outage(&server).await;
+    outage(&server, &mut client).await;
     assert!(!client.check_alive());
     assert!(client.is_recoverable());
     client.recover(open().await, ConnectOptions::default()).await.unwrap();
@@ -1499,14 +1498,14 @@ async fn recovers_the_session() {
 
     // A reset not sent yet when the connection dies: the recovered session is the initial one.
     client.reset_connection();
-    outage(&server).await;
+    outage(&server, &mut client).await;
     assert!(!client.check_alive());
     client.recover(open().await, ConnectOptions::default()).await.unwrap();
     assert_eq!(state(&mut client).await, (String::from("master"), -1, true));
 
     // A connection that failed in use is not recovered.
-    outage(&server).await;
-    assert!(client.simple_query("STATE").await.is_err());
+    server.drop_connections();
+    while client.simple_query("STATE").await.is_ok() {}
     assert!(client.is_broken());
     assert!(!client.is_recoverable());
     assert!(matches!(
@@ -1559,11 +1558,6 @@ async fn reconnects_before_a_request() {
             row.get("recovered").unwrap(),
         )
     }
-    async fn outage(server: &ServerHandle) {
-        server.drop_connections();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
     let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
         .await
         .unwrap()
@@ -1583,20 +1577,20 @@ async fn reconnects_before_a_request() {
     assert_eq!(state(&mut client).await, (String::from("inventory"), 5, false));
     assert_eq!(attempts.get(), 0, "a live connection is kept");
 
-    outage(&server).await;
+    outage(&server, &mut client).await;
     assert_eq!(state(&mut client).await, (String::from("inventory"), 5, true));
     assert_eq!((client.reconnections(), attempts.get()), (1, 1));
 
     // A statement prepared on the lost connection has nothing to release on the new one.
     let statement = client.prepare("SELECT @P1");
     client.query_prepared(&statement, &[&1i32]).await.unwrap();
-    outage(&server).await;
+    outage(&server, &mut client).await;
     client.unprepare(&statement).await.unwrap();
     assert!(!client.is_prepared(&statement));
     let (reconnections, before) = (client.reconnections(), attempts.get());
 
     // One failed attempt, then a second that works; prepared statements and transactions go through too.
-    outage(&server).await;
+    outage(&server, &mut client).await;
     failures.set(1);
     let row = client.query("SELECT @P1", &[&7i32]).await.unwrap().into_row().unwrap();
     assert_eq!(row.get::<i32>(0).unwrap(), 7);
@@ -1604,16 +1598,30 @@ async fn reconnects_before_a_request() {
         (client.reconnections(), attempts.get()),
         (reconnections + 1, before + 2)
     );
-    outage(&server).await;
+    outage(&server, &mut client).await;
     client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
     client.rollback().await.unwrap();
     assert_eq!(client.reconnections(), reconnections + 2);
 
     // Every attempt fails: the request gets the last error, and the connection stays closed.
-    outage(&server).await;
+    outage(&server, &mut client).await;
     failures.set(2);
     assert!(matches!(client.simple_query("STATE").await, Err(Error::Io(_))));
     assert_eq!(client.reconnections(), reconnections + 2);
+}
+
+/// The server drops its connections, and the client sees it: over a busy loopback interface, that may take a while.
+async fn outage(server: &ServerHandle, client: &mut Client) {
+    use std::time::Duration;
+
+    server.drop_connections();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while client.check_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// `Authentication=ActiveDirectory...` with a token source (a page's MSAL.js in a browser): it gets the

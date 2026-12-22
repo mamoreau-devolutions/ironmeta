@@ -80,8 +80,10 @@ would run. [`statements`] lists them for a decoded request: the text of SQL batc
 stored procedures called by name (directly or through `sp_prepexecrpc`); and the cursor and handle housekeeping
 procedures. System procedures are recognized by id and by name, qualified, bracketed or in any case
 (`[master].[sys].[SP_EXECUTESQL]`), so calling one by name does not hide its text; [`procedure_name`] normalizes a
-procedure name the same way. A request is denied at its first denied statement, and a batch or RPC request that does
-not decode reaches the policy as `Statement::Unreadable`, for it to deny. Denying the text given to `sp_prepare`
+procedure name the same way. `sp_cursor`, which changes rows with pieces of statements, and `sp_prepexecrpc` naming a
+system procedure are `Statement::Unreadable`. A request is denied at its first denied statement, and a batch or RPC request that does
+not decode reaches the policy as `Statement::Unreadable` too, for it to deny: so do, through the relay, all those of
+clients older than TDS 7.2, and those sent before the server accepted the login. Denying the text given to `sp_prepare`
 keeps its handle from existing, so `sp_execute` only runs text the policy allowed. What the text itself does
 (`EXEC`, dynamic SQL) is the policy's to judge.
 
@@ -106,7 +108,8 @@ routes clients (Azure SQL gateways, read-only routing) sends them to another add
 
 The terminating proxy sees everything: TLS ends at the proxy on both sides. It breaks what binds the client to the
 server's TLS session (Windows authentication with channel binding, which the injected credentials replace), and
-the client must trust the proxy's certificate.
+the client must trust the proxy's certificate. It refuses logins it could not pass on: from clients older than TDS 7.3B,
+with a new password, or with a database file to attach.
 
 ## Tests
 

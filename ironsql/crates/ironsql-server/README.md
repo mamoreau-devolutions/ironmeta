@@ -5,7 +5,7 @@ it, without a SQL Server.
 
 - `ServerAcceptor`: the server side of the connection sequence, sans I/O. PRELOGIN and the encryption table,
   TLS (wrapped in PRELOGIN for TDS 7.x, or first for TDS 8.0 strict), login-only encryption, LOGIN7 with SQL
-  Server logins, access tokens, federated authentication (FEDAUTHINFO, then FEDAUTH_TOKEN) and SSPI rounds, routing.
+  Server logins, access tokens, federated authentication (FEDAUTHINFO, once `fed_auth_info` names an authority, then FEDAUTH_TOKEN) and SSPI rounds, routing.
   `Handler::authenticator` gives each connection an `Authenticator` that keeps state between SSPI rounds. With
   the `sspi` feature, `LoginAuthenticator` is one: SQL Server logins from a list, NTLM and Kerberos (raw or in
   SPNEGO) with sspi-rs, and the verified `ClientIdentity` afterwards. Without it, the server stays free of a
