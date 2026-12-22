@@ -175,7 +175,7 @@ public sealed record ParamCipherInfo(
     public static readonly TypeInfo CiphertextType = new(DataType.BigVarBinary, TypeLength.Plp);
 
     public static ParamCipherInfo Decode(ref TdsReader reader) => new(
-        TypeInfo.Decode(ref reader),
+        TypeInfo.DecodeParameter(ref reader),
         CipherAlgorithm.Decode(ref reader),
         reader.ReadUInt32(),
         reader.ReadUInt32(),

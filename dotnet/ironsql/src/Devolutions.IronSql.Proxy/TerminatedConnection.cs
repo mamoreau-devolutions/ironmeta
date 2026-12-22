@@ -154,6 +154,11 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             return decision;
         }
 
+        if (WhyUnsupported(request.Login) is { } reason)
+        {
+            return Refuse($"Login failed: {reason}.");
+        }
+
         var config = ConfigFor(_options.Upstream, request.Login);
         if (_options.CredentialsFor is { } credentialsFor)
         {
@@ -226,6 +231,18 @@ internal sealed class TerminatedConnection : IAsyncDisposable
 
     private LoginDecision.Reject Refuse(string message) =>
         new(new ServerMessage(LoginFailed, 1, 14, message, _options.Acceptor.ServerName, Line: 1));
+
+    /// <summary>
+    /// What the login asks for that the server would not get, and the client would not know; null when there is no such thing.
+    /// </summary>
+    private static string? WhyUnsupported(Login7 login) =>
+
+        // The server speaks TDS 7.4, whose responses pass as they are. Clients before 7.3 revision B misread them.
+        login.TdsVersion != TdsVersion.V8_0 && login.TdsVersion.Value < TdsVersion.V7_3B.Value
+            ? $"the proxy needs TDS 7.3 or later, and the client has {login.TdsVersion}"
+        : login.ChangePassword.Length != 0 ? "the proxy does not change passwords"
+        : login.AttachDbFile.Length != 0 ? "the proxy does not attach databases"
+        : null;
 
     /// <summary>The login to the server: with what the client chose for its session.</summary>
     private static SqlConfig ConfigFor(SqlConfig config, Login7 login)
@@ -340,6 +357,8 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         {
             if (incoming.IsIgnored)
             {
+                pendingReset.Withheld(new TdsMessage(incoming.Type, [], incoming.Status));
+
                 // The client abandoned it ([MS-TDS] 2.2.1.6): so does the proxy, whatever it held, for it must not run.
                 await server.Send(async: true, incoming.Type, default, PacketStatus.Ignore).ConfigureAwait(false);
                 continue;

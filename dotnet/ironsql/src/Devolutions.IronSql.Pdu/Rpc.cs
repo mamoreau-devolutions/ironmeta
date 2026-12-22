@@ -105,6 +105,9 @@ public sealed record RpcCall
 
     public RpcOptions Options { get; init; }
 
+    /// <summary>Followed by <c>NoExecFlag</c>: the server answers the call with an error instead of running it.</summary>
+    public bool IsSkipped { get; set; }
+
     public List<RpcParam> Parameters { get; }
 
     /// <summary>
@@ -145,6 +148,10 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
     private const string Name = "RPCRequest";
     private const ushort ByNumber = 0xFFFF;
     private const byte BatchFlag = 0xFF;
+    private const byte NoExecFlag = 0xFE;
+
+    /// <summary>The most parameters that SQL Server takes in a call.</summary>
+    private const int MaxParameters = 2100;
 
     public static RpcRequest Decode(ReadOnlySpan<byte> message)
     {
@@ -154,8 +161,13 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
         var calls = new List<RpcCall> { DecodeCall(ref reader, ref emptyCells) };
         while (!reader.IsEmpty)
         {
-            reader.Skip(1); // BatchFlag
-            calls.Add(DecodeCall(ref reader, ref emptyCells));
+            calls[^1].IsSkipped = reader.ReadByte() == NoExecFlag;
+
+            // The server ignores a separator after the last call.
+            if (!reader.IsEmpty)
+            {
+                calls.Add(DecodeCall(ref reader, ref emptyCells));
+            }
         }
 
         return new RpcRequest(headers, calls);
@@ -167,12 +179,15 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
         Headers.Encode(writer);
         for (var i = 0; i < Calls.Count; i++)
         {
-            if (i > 0)
+            EncodeCall(writer, Calls[i]);
+            if (Calls[i].IsSkipped)
+            {
+                writer.WriteByte(NoExecFlag);
+            }
+            else if (i < Calls.Count - 1)
             {
                 writer.WriteByte(BatchFlag);
             }
-
-            EncodeCall(writer, Calls[i]);
         }
 
         return writer.ToArray();
@@ -200,8 +215,13 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
         var call = nameLength == ByNumber
             ? new RpcCall(id) { Options = options }
             : new RpcCall(name) { Options = options };
-        while (!reader.IsEmpty && reader.PeekByte() != BatchFlag)
+        while (!reader.IsEmpty && reader.PeekByte() is not (BatchFlag or NoExecFlag))
         {
+            if (call.Parameters.Count == MaxParameters)
+            {
+                throw new WireFormatException($"{Name}: more than {MaxParameters} parameters");
+            }
+
             call.Parameters.Add(DecodeParameter(ref reader, ref emptyCells));
         }
 
@@ -218,7 +238,7 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
             return new RpcParam(name, new ParamValue.Table(table), status);
         }
 
-        var type = TypeInfo.Decode(ref reader);
+        var type = TypeInfo.DecodeParameter(ref reader);
         var value = ValueDecoder.Decode(ref reader, type, textPointer: false);
         if ((status & ParamStatus.Encrypted) == 0)
         {
@@ -257,7 +277,7 @@ public sealed record RpcRequest(AllHeaders Headers, IReadOnlyList<RpcCall> Calls
             switch (parameter.Value)
             {
                 case ParamValue.Scalar scalar:
-                    scalar.Type.Encode(writer);
+                    scalar.Type.EncodeParameter(writer);
                     ValueEncoder.Encode(writer, scalar.Type, scalar.Value, inRow: false);
                     break;
                 case ParamValue.Table table:

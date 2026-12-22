@@ -594,8 +594,16 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
                 : new MessageContent.Other();
         }
 
-        return direction == Direction.ServerToClient
-            ? new MessageContent.Response()
+        if (direction == Direction.ServerToClient)
+        {
+            return new MessageContent.Response();
+        }
+
+        // Before TDS 7.2, requests have no ALL_HEADERS: the start of their text could pass for them, and hide the rest.
+        // The version is only certain once the server confirmed it.
+        return message.Type is PacketType.SqlBatch or PacketType.Rpc or PacketType.TransactionManager
+            && !(_phase == Phase.LoggedIn && _version.Is72OrLater)
+            ? new MessageContent.Other()
             : MessageContent.OfRequest(message);
     }
 
@@ -657,17 +665,10 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
 
     private void OnLoginResponse(TdsMessage message)
     {
-        List<Token> tokens;
-        try
-        {
-            tokens = MessageContent.DecodeTokens(message.Payload, _version);
-        }
-        catch (WireFormatException)
-        {
-            return; // It is still passed on.
-        }
-
-        foreach (var token in tokens)
+        // A LOGIN7 inside TLS does not tell its version, and tokens changed with TDS 7.2. A response that cannot be read is
+        // still passed on.
+        var tokens = TryDecodeTokens(message.Payload, _version) ?? TryDecodeTokens(message.Payload, TdsVersion.V7_1);
+        foreach (var token in tokens ?? [])
         {
             if (token is LoginAckToken ack)
             {
@@ -678,6 +679,18 @@ public sealed class Relay(IMessageFilter filter, RelayOptions? options = null)
             {
                 PacketSize = (int)Math.Clamp(size.New, Packet.MinSize, Packet.MaxSize);
             }
+        }
+    }
+
+    private static List<Token>? TryDecodeTokens(byte[] payload, TdsVersion version)
+    {
+        try
+        {
+            return MessageContent.DecodeTokens(payload, version);
+        }
+        catch (WireFormatException)
+        {
+            return null;
         }
     }
 

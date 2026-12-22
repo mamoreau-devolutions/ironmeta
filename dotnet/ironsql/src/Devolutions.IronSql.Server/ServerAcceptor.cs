@@ -268,8 +268,20 @@ public sealed class ServerAcceptor(AcceptorOptions options, bool strict = false)
                 break;
             case 0x02:
                 // It asks where to get one.
+                if (Options.FedAuthInfo is not { } info)
+                {
+                    Reject(new ServerMessage(
+                        18456,
+                        1,
+                        14,
+                        "Login failed: Microsoft Entra ID authentication is not available.",
+                        Options.ServerName,
+                        Line: 1));
+                    return;
+                }
+
                 var writer = new WireWriter();
-                Options.FedAuthInfo.Encode(writer);
+                info.Encode(writer);
                 Send(writer);
                 _login = login;
                 _state = State.FedAuthToken;

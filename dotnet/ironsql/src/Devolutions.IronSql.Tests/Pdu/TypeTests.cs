@@ -20,6 +20,7 @@ public class TypeTests
             new(DataType.DateN, TypeLength.Scaled),
             new(DataType.Xml, TypeLength.Plp) { XmlSchema = new XmlSchema("db", "dbo", "schemas") },
             new(DataType.Xml, TypeLength.Plp),
+            new(DataType.Udt, TypeLength.Plp) { Udt = new UdtInfo("db", "sys", "hierarchyid", 892, "Types, Version=1") },
             new(DataType.Vector, TypeLength.UShort(20)) { Scale = 0 },
         ];
         foreach (var type in types)

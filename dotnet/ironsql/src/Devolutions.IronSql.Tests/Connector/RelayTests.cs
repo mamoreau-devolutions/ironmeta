@@ -34,9 +34,7 @@ public class RelayTests
         Assert.Equal(request, ByteByByte(relay.FromClient, request, RelayAction.ToServer));
         var response = Hello(PacketType.TabularResult, PreLoginEncryption.NotSupported);
         Assert.Equal(response, ByteByByte(relay.FromServer, response, RelayAction.ToClient));
-        var batch = Batch(new string('x', 1000)).ToPackets(512);
-        Assert.Equal(batch, ByteByByte(relay.FromClient, batch, RelayAction.ToServer));
-        Assert.Equal(["ClientToServer PreLogin", "ServerToClient PreLogin", "ClientToServer Batch"], seen);
+        Assert.Equal(["ClientToServer PreLogin", "ServerToClient PreLogin"], seen);
 
         // The login is accepted: from there, responses go through packet by packet.
         var login = new TdsMessage(
@@ -51,7 +49,9 @@ public class RelayTests
         var rows = new TdsMessage(PacketType.TabularResult, new byte[1000]).ToPackets(512);
         Assert.Equal(rows[..512], Concat(relay.FromServer(rows.AsSpan(0, 600)), RelayAction.ToClient));
         Assert.Equal(rows[512..], Concat(relay.FromServer(rows.AsSpan(600)), RelayAction.ToClient));
-        Assert.Equal(5, seen.Count + 1);
+        var batch = Batch(new string('x', 1000)).ToPackets(512);
+        Assert.Equal(batch, ByteByByte(relay.FromClient, batch, RelayAction.ToServer));
+        Assert.Equal(["ServerToClient Response", "ClientToServer Batch"], seen.Skip(2));
 
         static byte[] ByteByByte(ReceiveBytes receive, byte[] bytes, RelayAction action)
         {
@@ -71,7 +71,7 @@ public class RelayTests
     [Fact]
     public void AbandonedMessagesStayAbandoned()
     {
-        var relay = PastPreLogin(new DelegateFilter((_, message, content) => content is MessageContent.Batch
+        var relay = LoggedIn(new DelegateFilter((_, message, content) => content is MessageContent.Batch
             ? new Verdict.Rewrite(message)
             : new Verdict.Forward()));
         var packets = Batch(new string('x', 400)).ToPackets(512);
@@ -113,6 +113,31 @@ public class RelayTests
         static byte[] Select(PacketStatus status) => Batch("SELECT 1", status).ToPackets(4096);
     }
 
+    /// <summary>
+    /// Before TDS 7.2, what looks like ALL_HEADERS is text that runs. A filter must not be told that it is anything else, nor
+    /// before the server tells the version.
+    /// </summary>
+    [Fact]
+    public void TextIsNotTakenForHeaders()
+    {
+        var contents = new List<MessageContent>();
+        var filter = new DelegateFilter((_, message, content) =>
+        {
+            if (message.Type == PacketType.SqlBatch)
+            {
+                contents.Add(content);
+            }
+
+            return new Verdict.Forward();
+        });
+        var batch = Batch("SELECT 1").ToPackets(4096);
+        LoggedIn(filter, TdsVersion.V7_1).FromClient(batch);
+        PastPreLogin(filter).FromClient(batch);
+        Assert.All(contents, content => Assert.IsType<MessageContent.Other>(content));
+        LoggedIn(filter, TdsVersion.V7_2).FromClient(batch);
+        Assert.IsType<MessageContent.Batch>(contents[^1]);
+    }
+
     [Fact]
     public void ClearsMarsAndFollowsTls()
     {
@@ -152,6 +177,14 @@ public class RelayTests
             PacketType.TabularResult,
             ClientConnectorTests.Encode(new LoginAckToken(TdsVersion.V7_4, "SQL", 16, 0, 0))).ToPackets(4096));
         Assert.True(relay.IsLoggedIn);
+
+        // The version of the client is not known, and an old one gets other tokens.
+        var old = new Relay(Drops());
+        old.FromClient(Hello(PacketType.PreLogin, PreLoginEncryption.Off));
+        old.FromServer(Hello(PacketType.TabularResult, PreLoginEncryption.Off));
+        old.FromClient(record);
+        old.FromServer(LoginAck(TdsVersion.V7_1));
+        Assert.True(old.IsLoggedIn);
         Assert.Empty(Concat(relay.FromClient(Batch("DROP TABLE t").ToPackets(4096)), RelayAction.ToServer));
     }
 
@@ -245,7 +278,7 @@ public class RelayTests
     private static DelegateFilter Drops() => new((_, _, content) =>
         content is MessageContent.Batch batch && batch.Value.Sql.Contains("DROP") ? new Verdict.Deny(No) : new Verdict.Forward());
 
-    private static Relay DenyingDrops() => PastPreLogin(Drops());
+    private static Relay DenyingDrops() => LoggedIn(Drops());
 
     private static Relay PastPreLogin(IMessageFilter filter, RelayOptions? options = null)
     {
@@ -253,5 +286,24 @@ public class RelayTests
         relay.FromClient(Hello(PacketType.PreLogin, PreLoginEncryption.NotSupported));
         relay.FromServer(Hello(PacketType.TabularResult, PreLoginEncryption.NotSupported));
         return relay;
+    }
+
+    private static Relay LoggedIn(IMessageFilter filter, TdsVersion? version = null)
+    {
+        var relay = PastPreLogin(filter);
+        relay.FromServer(LoginAck(version ?? TdsVersion.V7_4));
+        Assert.True(relay.IsLoggedIn);
+        return relay;
+    }
+
+    /// <summary>With an INFO, whose line number is shorter before TDS 7.2.</summary>
+    private static byte[] LoginAck(TdsVersion version)
+    {
+        byte[] line = version.Is72OrLater ? [1, 0, 0, 0] : [1, 0];
+        byte[] info = [0, 0, 0, 0, 1, 0, 1, 0, (byte)'x', 0, 0, 0, .. line];
+        return new TdsMessage(
+            PacketType.TabularResult,
+            [0xAB, (byte)info.Length, 0, .. info, .. ClientConnectorTests.Encode(new LoginAckToken(version, "SQL", 16, 0, 0))])
+            .ToPackets(4096);
     }
 }

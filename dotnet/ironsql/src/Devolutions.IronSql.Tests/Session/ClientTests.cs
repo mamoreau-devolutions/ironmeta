@@ -426,7 +426,15 @@ public sealed class ClientTests
                     return new LoginDecision.Accept();
                 },
             },
-            new SqlServerOptions { Acceptor = new AcceptorOptions { FedAuthRequired = true } });
+            new SqlServerOptions
+            {
+                Acceptor = new AcceptorOptions
+                {
+                    FedAuthRequired = true,
+                    FedAuthInfo = new FedAuthInfoToken(
+                        "https://login.example.com/tenant", "https://database.example.com/"),
+                },
+            });
         await using var memory = new MemoryListener(server.ServeAsync);
         var requests = 0;
         var options = new ClientOptions

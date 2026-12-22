@@ -144,6 +144,17 @@ public class ServerAcceptorTests
         Assert.Throws<InvalidOperationException>(() => acceptor.Step());
     }
 
+    /// <summary>A client asks for a token where the server says: nowhere by default.</summary>
+    [Fact]
+    public void EntraLoginsNeedAnAuthority()
+    {
+        var acceptor = AfterPreLogin();
+        var login = new Login7 { Features = [new FeatureExt(FeatureId.FedAuth, [0x02 << 1, 0x01])] };
+        var answer = Assert.IsType<AcceptorStep.Send>(acceptor.Step(PacketType.Login7, login.Encode()));
+        Assert.Equal(18456, Assert.IsType<MessageToken>(TestTdsClient.Decode(answer.Payload)[0]).Message.Number);
+        Assert.IsType<AcceptorStep.Close>(acceptor.Step());
+    }
+
     [Theory]
     [InlineData(true, "db")]
     [InlineData(false, null)]

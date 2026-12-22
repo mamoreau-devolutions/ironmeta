@@ -169,6 +169,71 @@ public class RequestTests
         }
     }
 
+    /// <summary>A call that is not to run is still one, and does not hide the next.</summary>
+    [Fact]
+    public void SkippedCallsSeparateToo()
+    {
+        var calls = new[] { new RpcCall("a", new RpcParam("", 1)) { IsSkipped = true }, new RpcCall("b"), new RpcCall("c") };
+        var bytes = new RpcRequest(new AllHeaders(), calls).Encode();
+        var decoded = RpcRequest.Decode(bytes);
+        Assert.Equal([("a", true), ("b", false), ("c", false)], decoded.Calls.Select(call => (call.Name!, call.IsSkipped)));
+        Assert.Equal(bytes, decoded.Encode());
+
+        // A separator that nothing follows means nothing.
+        Assert.Equal(3, RpcRequest.Decode([.. bytes, 0xFF]).Calls.Count);
+    }
+
+    /// <summary>A UDT has names only in a request. Read as that of a column, it would swallow what follows.</summary>
+    [Fact]
+    public void UserDefinedTypesRoundTrip()
+    {
+        var type = new TypeInfo(DataType.Udt, TypeLength.Plp) { Udt = new UdtInfo("db", "sys", "hierarchyid") };
+        var table = new TableValuedParameter("t", [new TvpColumn(type)]) { Rows = [[SqlValue.Udt([1, 2])]] };
+        var request = new RpcRequest(
+            new AllHeaders(),
+            [
+                new RpcCall(
+                    "p",
+                    new RpcParam("@a", new ParamValue.Scalar(SqlValue.Null, type)),
+                    new RpcParam("@b", new ParamValue.Table(table))),
+                new RpcCall("q"),
+            ]);
+        var bytes = request.Encode();
+        var decoded = RpcRequest.Decode(bytes);
+        Assert.Equal(["p", "q"], decoded.Calls.Select(call => call.Name));
+        Assert.Equal(type, Assert.IsType<ParamValue.Scalar>(decoded.Calls[0].Parameters[0].Value).Type);
+        Assert.Equal(bytes, decoded.Encode());
+    }
+
+    [Fact]
+    public void TooManyParametersAreRefused()
+    {
+        static byte[] Request(int count) =>
+            new RpcRequest(new AllHeaders(), [new RpcCall("p", Enumerable.Repeat(new RpcParam("", 1), count).ToArray())]).Encode();
+
+        Assert.Equal(2100, RpcRequest.Decode(Request(2100)).Calls[0].Parameters.Count);
+        Assert.Throws<WireFormatException>(() => RpcRequest.Decode(Request(2101)));
+    }
+
+    /// <summary>Nothing in the headers stays unread: a filter would not know of it.</summary>
+    [Fact]
+    public void HeadersHideNothing()
+    {
+        static void Decode(string headers)
+        {
+            var body = Convert.FromHexString(headers);
+            var reader = new TdsReader([(byte)(body.Length + 4), 0, 0, 0, .. body]);
+            AllHeaders.Decode(ref reader);
+        }
+
+        const string Transaction = "12000000" + "0200" + "0000000000000000" + "01000000";
+        const string Notification = "0C000000" + "0100" + "0000" + "0000" + "0000";
+        Decode(Transaction);
+        Assert.Throws<WireFormatException>(() => Decode("14000000" + Transaction[8..] + "2F2A"));
+        Assert.Throws<WireFormatException>(() => Decode(Transaction + Transaction));
+        Assert.Throws<WireFormatException>(() => Decode(Transaction + Notification));
+    }
+
     /// <summary>
     /// Columns sent as their default take no bytes in the rows: a small message must not become a huge table.
     /// </summary>

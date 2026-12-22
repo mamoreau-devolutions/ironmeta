@@ -28,10 +28,17 @@ public sealed record AllHeaders(
         var body = SplitCounted(ref reader, "TotalLength");
         var headers = new AllHeaders(OutstandingRequestCount: 0);
         var hasTransaction = false;
+        var seen = 0;
         while (!body.IsEmpty)
         {
             var header = SplitCounted(ref body, "HeaderLength");
             var type = header.ReadUInt16();
+            if (type <= TypeTraceActivity && (seen & (1 << type)) != 0)
+            {
+                throw new WireFormatException($"{Name}: two headers of type {type}");
+            }
+
+            seen |= 1 << type;
             switch (type)
             {
                 case TypeQueryNotifications:
@@ -60,6 +67,9 @@ public sealed record AllHeaders(
                 default:
                     throw new WireFormatException($"{Name}: unknown header type {type}");
             }
+
+            // What a filter does not see must not pass.
+            header.EnsureEnd();
         }
 
         // The transaction descriptor is mandatory ([MS-TDS] 2.2.5.3).

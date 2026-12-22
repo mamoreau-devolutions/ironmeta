@@ -449,6 +449,12 @@ public class SqlServerTests
                 credentials = request.Credentials;
                 return new LoginDecision.Route(new EnvChangeToken.Routing("elsewhere", 1444, "db"));
             },
+        }, new SqlServerOptions
+        {
+            Acceptor = new AcceptorOptions
+            {
+                FedAuthInfo = new FedAuthInfoToken("https://login.example.com/tenant", "https://database.example.com/"),
+            },
         });
         var config = TestTdsClient.Config(EncryptionMode.On) with
         {

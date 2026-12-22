@@ -19,6 +19,8 @@ public sealed class AdoTests
             "rows" => Numbers(3),
             "two" => [.. Numbers(2), Reply.Table(["s"], ["x"])],
             "none" => Numbers(0),
+            "fail in rows, rows" =>
+                [new Reply.Raw(NoRowsYet), new Reply.Error(50_000, "bad"), new Reply.Done(), .. Numbers(2)],
             "fail" => [new Reply.Error(50_000, "bad")],
             "row, fail" => [Reply.Scalar("n", 1), new Reply.Error(50_000, "bad"), new Reply.Error(50_001, "worse")],
             "wait" => [new Reply.Delay(TimeSpan.FromSeconds(60))],
@@ -47,6 +49,9 @@ public sealed class AdoTests
         + $"Application Name=test{Interlocked.Increment(ref _pools)};{more}";
 
     private static ColumnMetadata Int(string name) => new(name, TypeInfo.FromSqlType("int")!);
+
+    /// <summary>The COLMETADATA of an int: what <c>SELECT 1/0</c> sends before its error.</summary>
+    private static byte[] NoRowsYet => [0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, (byte)'n', 0];
 
     private static Reply[] Numbers(int count) =>
         [new Reply.Rows([Int("n"), Int("N")], Enumerable.Range(1, count).Select(i => new SqlValue[] { i, i * 10 }))];
@@ -317,6 +322,17 @@ public sealed class AdoTests
         second.Close();
         first.Open();
         Assert.Equal("ok", Command(first, "ok").ExecuteScalar());
+    }
+
+    /// <summary>An error instead of rows is not lost on who goes to the next result without reading.</summary>
+    [Fact]
+    public void An_error_before_the_next_result_is_thrown()
+    {
+        using var connection = Open();
+        using var reader = Command(connection, "fail in rows, rows").ExecuteReader();
+        Assert.Equal(50_000, Assert.Throws<SqlException>(() => reader.NextResult()).Number);
+        Assert.True(reader.NextResult());
+        Assert.True(reader.Read());
     }
 
     /// <summary>XML may be text without any element, or nothing at all.</summary>

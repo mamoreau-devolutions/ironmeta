@@ -21,7 +21,7 @@ internal sealed class TestTdsClient : IDisposable
     private SslStream? _tls;
     private byte _packetId = 1;
 
-    private TestTdsClient(Stream stream)
+    internal TestTdsClient(Stream stream)
     {
         _stream = stream;
         _raw = new ServerPreLoginStream(stream);

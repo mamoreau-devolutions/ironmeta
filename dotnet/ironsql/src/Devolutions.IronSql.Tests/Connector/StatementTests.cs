@@ -107,6 +107,22 @@ public class StatementTests
                 new RpcCall(ProcId.SpExecuteSql)));
     }
 
+    /// <summary>What may change data says so, or says that it cannot be read.</summary>
+    [Fact]
+    public void NothingRunsAsHousekeeping()
+    {
+        Assert.Equal(
+            [
+                new SqlStatement.Unreadable(ProcId.SpCursor),
+                new SqlStatement.Unreadable(ProcId.SpPrepExecRpc),
+                new SqlStatement.Unreadable(ProcId.SpPrepExecRpc),
+            ],
+            Of(
+                new RpcCall(ProcId.SpCursor, Positional(1), Positional(1), Positional(1), Positional("t"), Positional("SET c = 1")),
+                new RpcCall(ProcId.SpPrepExecRpc, Positional(SqlValue.Null), Positional("sp_executesql"), Positional("DROP TABLE t")),
+                new RpcCall(ProcId.SpPrepExecRpc, Positional(SqlValue.Null), Positional("sys.sp_execute\u200Dsql"))));
+    }
+
     [Fact]
     public void TheFilterFailsClosed()
     {

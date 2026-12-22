@@ -10,7 +10,7 @@ namespace Devolutions.IronSql.Connector;
 /// <remarks>
 /// System procedures are recognized by number and by name (<c>sp_executesql</c>, <c>[master].[sys].[SP_EXECUTESQL]</c>), so
 /// calling one by name does not hide its text. A name that may be one of them under the collation of the server is
-/// <see cref="Unreadable"/>. The text is found by position, as SQL Server does: it ignores the names given to parameters.
+/// <see cref="Unreadable"/>, as is <c>sp_cursor</c>, which changes rows with pieces of statements. The text is found by position, as SQL Server does: it ignores the names given to parameters.
 /// What the text itself runs (<c>EXEC</c>, dynamic SQL) is for the policy to judge.
 /// </remarks>
 /// <param name="Via">The system procedure called; null for a batch or another procedure.</param>
@@ -142,9 +142,12 @@ public abstract record SqlStatement(ProcId? Via)
             ProcId.SpExecute or ProcId.SpCursorExecute => new ExecutePrepared(
                 Value(0) is { Kind: SqlValueKind.Int } handle ? handle.AsInt() : null,
                 id),
-            ProcId.SpPrepExecRpc => Text(1) is { } name ? new Procedure(name) : new Unreadable(id),
-            ProcId.SpCursor or ProcId.SpCursorUnprepare or ProcId.SpCursorFetch or ProcId.SpCursorOption
-                or ProcId.SpCursorClose or ProcId.SpUnprepare => new Housekeeping(id),
+            // The text for a system procedure would be in the parameters of that one.
+            ProcId.SpPrepExecRpc => Text(1) is { } name && FindSystemProcedure(name).Id is null
+                ? new Procedure(name)
+                : new Unreadable(id),
+            ProcId.SpCursorUnprepare or ProcId.SpCursorFetch or ProcId.SpCursorOption or ProcId.SpCursorClose
+                or ProcId.SpUnprepare => new Housekeeping(id),
             _ => new Unreadable(id),
         };
 

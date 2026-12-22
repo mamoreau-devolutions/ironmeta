@@ -49,9 +49,10 @@ public sealed record AcceptorOptions
     /// <summary>The answer to <c>FEDAUTHREQUIRED</c>, for the clients that send that option.</summary>
     public bool FedAuthRequired { get; init; }
 
-    /// <summary>Where the clients that ask the server for it get their access token.</summary>
-    public FedAuthInfoToken FedAuthInfo { get; init; } =
-        new("https://login.example.com/tenant", "https://database.example.com/");
+    /// <summary>
+    /// Where the clients that ask the server for it get their access token. Null, the default, refuses their logins.
+    /// </summary>
+    public FedAuthInfoToken? FedAuthInfo { get; init; }
 
     public Collation Collation { get; init; } = Collation.Default;
 

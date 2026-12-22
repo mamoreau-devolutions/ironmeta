@@ -32,7 +32,7 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     /// <summary>The first row, read ahead for <see cref="HasRows"/>.</summary>
     private SqlRow? _ahead;
 
-    /// <summary>What reading ahead found, for the <see cref="Read()"/> it belongs to.</summary>
+    /// <summary>What reading ahead found, for the <see cref="Read()"/> it belongs to, or the next result without one.</summary>
     private SqlException? _error;
     private bool _resultEnded = true;
     private bool _hasRead;
@@ -535,7 +535,14 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         _columns = null;
         _origins = null;
         _row = _ahead = null;
-        _error = null;
+        if (_error is { } error)
+        {
+            // Nobody read the rows it came instead of. The next call goes on from here.
+            _error = null;
+            _resultEnded = true;
+            throw error;
+        }
+
         _hasRead = false;
         _resultEnded = true;
         while (await Next(async, cancellationToken).ConfigureAwait(false) is { } item)

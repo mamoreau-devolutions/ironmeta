@@ -69,7 +69,16 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
 
     public bool IsPlp => Length.Kind == LengthKind.Plp;
 
-    public static TypeInfo Decode(ref TdsReader reader)
+    /// <summary>Reads the TYPE_INFO of a column or of a returned value.</summary>
+    public static TypeInfo Decode(ref TdsReader reader) => Decode(ref reader, isParameter: false);
+
+    /// <summary>
+    /// Reads the TYPE_INFO of the parameter of an RPC, or of a column of a table in one: that of a UDT has names only
+    /// ([MS-TDS] 2.2.5.5.2).
+    /// </summary>
+    public static TypeInfo DecodeParameter(ref TdsReader reader) => Decode(ref reader, isParameter: true);
+
+    private static TypeInfo Decode(ref TdsReader reader, bool isParameter)
     {
         var type = (DataType)reader.ReadByte();
         if (type.FixedSize() is { } size)
@@ -125,7 +134,7 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
                         : new XmlSchema(reader.ReadBVarChar(), reader.ReadBVarChar(), reader.ReadUsVarChar()),
                 };
             case DataType.Udt:
-                var maxSize = reader.ReadUInt16();
+                var maxSize = isParameter ? (ushort)0 : reader.ReadUInt16();
                 return new TypeInfo(type, TypeLength.Plp)
                 {
                     Udt = new UdtInfo(
@@ -133,15 +142,20 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
                         reader.ReadBVarChar(),
                         reader.ReadBVarChar(),
                         maxSize,
-                        reader.ReadUsVarChar()),
+                        isParameter ? "" : reader.ReadUsVarChar()),
                 };
             default:
                 throw new WireFormatException($"{Name}: unsupported data type 0x{(byte)type:x2}");
         }
     }
 
-    /// <summary>Writes the TYPE_INFO as a client does (RPC parameters, bulk load metadata).</summary>
-    public void Encode(WireWriter writer)
+    /// <summary>Writes the TYPE_INFO of a column or of a returned value.</summary>
+    public void Encode(WireWriter writer) => Encode(writer, isParameter: false);
+
+    /// <summary>Writes the TYPE_INFO of the parameter of an RPC, or of a column of a table in one.</summary>
+    public void EncodeParameter(WireWriter writer) => Encode(writer, isParameter: true);
+
+    private void Encode(WireWriter writer, bool isParameter)
     {
         writer.WriteByte((byte)Type);
         switch (Length.Kind)
@@ -178,7 +192,7 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
                 EncodeCollation(writer);
                 break;
             case LengthKind.Plp:
-                EncodePlp(writer);
+                EncodePlp(writer, isParameter);
                 break;
         }
     }
@@ -388,7 +402,7 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
         }
     }
 
-    private void EncodePlp(WireWriter writer)
+    private void EncodePlp(WireWriter writer, bool isParameter)
     {
         switch (Type)
         {
@@ -405,9 +419,19 @@ public sealed record TypeInfo(DataType Type, TypeLength Length)
                 break;
             case DataType.Udt:
                 var udt = Udt ?? throw EncodeException.Field(Name, "UDT_INFO", "missing");
+                if (!isParameter)
+                {
+                    writer.WriteUInt16LittleEndian(udt.MaxByteSize);
+                }
+
                 writer.WriteBVarChar(udt.DatabaseName, Name);
                 writer.WriteBVarChar(udt.SchemaName, Name);
                 writer.WriteBVarChar(udt.TypeName, Name);
+                if (!isParameter)
+                {
+                    writer.WriteUsVarChar(udt.AssemblyQualifiedName, Name);
+                }
+
                 break;
             default:
                 writer.WriteUInt16LittleEndian(0xFFFF);

@@ -311,7 +311,10 @@ public class TerminateTests
     [Fact]
     public async Task Logs_in_with_an_entra_token()
     {
-        await using var server = new EchoServer();
+        await using var server = new EchoServer(new AcceptorOptions
+        {
+            FedAuthInfo = new FedAuthInfoToken("https://login.example.com/tenant", "https://database.example.com/"),
+        });
         var requests = new ConcurrentQueue<EntraTokenRequest>();
         await using var proxy = Terminate(new SqlProxyOptions
         {
@@ -476,6 +479,56 @@ public class TerminateTests
         Assert.DoesNotContain(tokens, token => token is RowToken);
         Assert.DoesNotContain("> Batch", log);
         Assert.Contains(await client.BatchAsync("SELECT 1").WaitAsync(Limit), token => token is RowToken);
+    }
+
+    /// <summary>The reset asked for by an abandoned request is still to be done.</summary>
+    [Fact]
+    public async Task An_abandoned_message_leaves_its_reset_to_the_next()
+    {
+        await using var server = new EchoServer();
+        await using var proxy = Terminate(server.Address, new TestFilter(new()));
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(proxy.Address);
+        var config = ClientConfig(proxy.Address, EncryptionMode.NotSupported);
+        using var client = await TestTdsClient.ConnectAsync(tcp.GetStream(), config).WaitAsync(Limit);
+        var message = new TdsMessage(
+            PacketType.SqlBatch,
+            new SqlBatch(new AllHeaders(), "SELECT 1").Encode(),
+            PacketStatus.ResetConnection).ToPackets(Packet.DefaultSize);
+        message[1] |= (byte)PacketStatus.Ignore;
+        await client.Current.WriteAsync(message);
+        await client.ReadTokensAsync().WaitAsync(Limit);
+        var row = (await client.BatchAsync("RESETS").WaitAsync(Limit)).OfType<RowToken>().Single();
+        Assert.Equal("1", row.Values[0].AsString());
+    }
+
+    /// <summary>What the server would not do must not look done.</summary>
+    [Theory]
+    [InlineData("version", "TDS 7.3")]
+    [InlineData("password", "passwords")]
+    [InlineData("file", "databases")]
+    public async Task Refuses_logins_it_cannot_pass_on(string what, string reason)
+    {
+        await using var server = new EchoServer();
+        await using var proxy = Terminate(server.Address, new TestFilter(new()));
+        using var tcp = new TcpClient { NoDelay = true };
+        await tcp.ConnectAsync(proxy.Address);
+        var stream = tcp.GetStream();
+        using var client = new TestTdsClient(stream);
+        await client.SendAsync(PacketType.PreLogin, new PreLogin { Encryption = PreLoginEncryption.NotSupported }.Encode());
+        await client.ReadMessageAsync().WaitAsync(Limit);
+        var login = new Login7
+        {
+            TdsVersion = what == "version" ? TdsVersion.V7_1 : TdsVersion.V7_4,
+            UserName = ProxyUser,
+            Password = ProxyPassword,
+            ChangePassword = what == "password" ? "new" : "",
+            AttachDbFile = what == "file" ? "c:\\data.mdf" : "",
+        };
+        await client.SendAsync(PacketType.Login7, login.Encode());
+        var tokens = TestTdsClient.Decode(await client.ReadMessageAsync().WaitAsync(Limit));
+        Assert.Contains(reason, Assert.IsType<MessageToken>(tokens[0]).Message.Message);
+        Assert.False(server.HasLogins);
     }
 
     /// <summary>An account that the connector gives for a connection replaces the proxy's own, and so does its KDC.</summary>

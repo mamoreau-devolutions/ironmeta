@@ -50,7 +50,7 @@ public sealed record TableValuedParameter(string TypeName, IReadOnlyList<TvpColu
             writer.WriteUInt32LittleEndian(0); // UserType
             writer.WriteUInt16LittleEndian(
                 (ushort)((column.IsNullable ? FlagNullable : 0) | (column.IsDefault ? FlagDefault : 0)));
-            column.Type.Encode(writer);
+            column.Type.EncodeParameter(writer);
             writer.WriteByte(0); // The name must be empty.
         }
 
@@ -174,7 +174,7 @@ public sealed record TableValuedParameter(string TypeName, IReadOnlyList<TvpColu
         {
             reader.ReadUInt32(); // UserType
             var flags = reader.ReadUInt16();
-            var type = TypeInfo.Decode(ref reader);
+            var type = TypeInfo.DecodeParameter(ref reader);
             reader.ReadBVarChar(); // The name, which must be empty.
             columns[i] = new TvpColumn(type, (flags & FlagNullable) != 0, (flags & FlagDefault) != 0);
         }

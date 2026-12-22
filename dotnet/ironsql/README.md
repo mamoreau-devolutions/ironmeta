@@ -97,7 +97,8 @@ which walks the lengths of a row without decoding it and says how much data to w
 - `RelayAsync` passes the client's own login on. Its filter sees what the encryption leaves visible: see
   [the Rust proxy](../../ironsql/crates/ironsql-proxy/README.md) for what that is.
 - `TerminateAsync` is the server of the client, with its own certificate, and a client of the real server, with its own
-  credentials. The client never has them, and the filter sees every request, whatever the encryption.
+  credentials. The client never has them, and the filter sees every request, whatever the encryption. Logins that it could
+  not pass on are refused: from clients older than TDS 7.3B, with a new password, or with a database file to attach.
 
 ```csharp
 using var proxy = new SqlProxy(new SqlProxyOptions
