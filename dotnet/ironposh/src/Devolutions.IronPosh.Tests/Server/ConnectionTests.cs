@@ -17,7 +17,7 @@ namespace Devolutions.IronPosh.Tests.Server;
 public class ConnectionTests
 {
     /// <summary>A self-signed certificate, which no store ever has.</summary>
-    private static X509Certificate2 NewCertificate()
+    internal static X509Certificate2 NewCertificate()
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN=IronPosh test {Guid.NewGuid():N}", key, HashAlgorithmName.SHA256);

@@ -17,7 +17,6 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 {
     public const string User = "alice", Password = "Passw0rd!";
 
-    private readonly NetworkCredential[] _accounts;
     private readonly Lazy<WinRmServer> _server;
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentBag<Task> _connections = [];
@@ -26,13 +25,15 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     public TestShellServer(IWinRmService service, params NetworkCredential[] accounts)
     {
         Service = service;
-        _accounts = [new NetworkCredential(User, Password), new NetworkCredential("bob", Password), .. accounts];
+        Accounts = [new NetworkCredential(User, Password), new NetworkCredential("bob", Password), .. accounts];
         _server = new(() => new WinRmServer(
             new()
             {
-                Accounts = _accounts,
+                Accounts = Accounts,
                 Certificate = Certificate,
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                KerberosKey = KerberosKey,
+                RequireChannelBinding = RequireChannelBinding,
                 AllowBasic = true,
                 AllowUnencrypted = true,
                 OnFailure = Failures.Add,
@@ -47,10 +48,17 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 
     public IWinRmService Service { get; }
 
+    public NetworkCredential[] Accounts { get; init; }
+
     public ConcurrentBag<Exception> Failures { get; } = [];
 
     /// <summary>The certificate of HTTPS; null for HTTP.</summary>
     public SslStreamCertificateContext? Certificate { get; init; }
+
+    /// <summary>The service that Kerberos clients ask for; null for NTLM only.</summary>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    public bool RequireChannelBinding { get; init; }
 
     /// <summary>What a gateway gives with each connection: an account, or a KDC.</summary>
     public Func<ConnectedStream, ConnectedStream> OnConnect { get; init; } = stream => stream;

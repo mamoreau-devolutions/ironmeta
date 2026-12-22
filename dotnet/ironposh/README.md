@@ -97,6 +97,10 @@ var server = new WinRmServer(options, service);
 await server.ListenAsync(listener, useTls: true, cancellationToken);
 ```
 
+Clients sign in with NTLM, and with Kerberos when `WinRmServerOptions.KerberosKey` has the account of the service. A
+ticket is not enough: the user must also be one of `Accounts`, and an account without a domain is for users of the
+service's own realm only.
+
 A session belongs to the user who opened it, on any connection, until it is deleted or idle for too long. A
 `SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network.
 
@@ -122,6 +126,9 @@ await using var service = new WinRmShellService(async (request, cancellationToke
 - The server gets the pipeline that the policy saw, and not the bytes of the client.
 - Secure strings stay encrypted from the client to the server, so a policy cannot read them.
 - Either side may be WinRM or a stream, such as an SSH channel.
+- Choose the target by `request.Client.Name`, or by the user together with the domain: the user name alone may be that of
+  someone else in another domain.
+- Kerberos clients ask for a ticket for the name they reach the proxy by: that is the service of its `KerberosKey`.
 
 ## Tests
 
