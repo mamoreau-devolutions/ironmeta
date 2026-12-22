@@ -210,3 +210,28 @@ async fn a_dropped_wait_loses_no_change() {
     }
     watcher.close().await.expect("close");
 }
+
+/// The handle of a watched directory follows a rename, and so does its watch.
+#[tokio::test]
+async fn a_watch_follows_its_directory() {
+    let fixture = Fixture::start().await;
+    let watching = fixture.tree(ClientConfig::default()).await;
+    let other = fixture.tree(ClientConfig::default()).await;
+    watching.create_directory("before").await.expect("mkdir");
+    let watcher = watching.watch("before", NAMES, false).await.expect("watch");
+    // Starts the watch.
+    other.write_file(r"before\a.txt", b"a").await.expect("write");
+    let _ = tokio::time::timeout(Duration::from_millis(200), watcher.next()).await;
+    other.rename("before", "after", false).await.expect("rename");
+    other.write_file(r"after\b.txt", b"b").await.expect("write");
+    let changes = tokio::time::timeout(crate::common::PATIENCE, async {
+        loop {
+            let changes = watcher.next().await.expect("change notify").changes;
+            if changes.contains(&change(FileAction::ADDED, "b.txt")) {
+                return;
+            }
+        }
+    })
+    .await;
+    changes.expect("the change after the rename");
+}

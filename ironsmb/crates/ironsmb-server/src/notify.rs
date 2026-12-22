@@ -76,6 +76,8 @@ pub(crate) struct Watch {
     pub(crate) overflow: bool,
     /// The last change recorded (or sent before the watch began).
     seq: u64,
+    /// Where the directory was before a rename, for the changes up to its number still on their way.
+    before: Vec<(u64, PathBuf)>,
 }
 
 /// Lowercase components, to compare paths as Windows does.
@@ -104,12 +106,19 @@ impl Watch {
             buffered: Vec::new(),
             overflow: false,
             seq: 0,
+            before: Vec::new(),
         }
+    }
+
+    /// The directory is at `directory` after the change `seq`, the rename.
+    pub(crate) fn moved(&mut self, directory: PathBuf, seq: u64) {
+        let old = std::mem::replace(&mut self.directory, directory);
+        self.before.push((seq, old));
     }
 
     /// Name of `path` relative to the watched directory, when the watch covers it.
     fn relative_name(&self, path: &Path) -> Option<String> {
-        let directory = folded(&self.directory);
+        let directory = folded(self.before.first().map_or(&self.directory, |(_, directory)| directory));
         let target = folded(path);
         if target.len() <= directory.len() || target[..directory.len()] != directory[..] {
             return None;
@@ -133,6 +142,7 @@ impl Watch {
             return false;
         }
         self.seq = change.seq;
+        self.before.retain(|(seq, _)| change.seq <= *seq);
         if !change.filter.intersects(self.filter) {
             return false;
         }
@@ -208,6 +218,24 @@ mod tests {
         assert!(
             !sizes.record(&change("/srv/data/a.txt", FileAction::ADDED)),
             "filtered out"
+        );
+    }
+
+    #[test]
+    fn follows_its_directory() {
+        let mut watch = Watch::new(PathBuf::from("/d"), false, CompletionFilter::FILE_NAME);
+        let (before, rename, after) = (
+            change("/d/a", FileAction::ADDED),
+            change("/d", FileAction::RENAMED_OLD_NAME),
+            change("/e/b", FileAction::ADDED),
+        );
+        watch.moved(PathBuf::from("/e"), rename.seq);
+        assert!(watch.record(&before), "made before the rename, told after it");
+        assert!(!watch.record(&rename));
+        assert!(watch.record(&after));
+        assert!(
+            !watch.record(&change("/d/c", FileAction::ADDED)),
+            "another directory now"
         );
     }
 

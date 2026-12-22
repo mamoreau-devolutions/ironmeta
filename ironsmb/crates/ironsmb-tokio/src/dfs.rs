@@ -174,18 +174,29 @@ impl DfsResolver {
 
     /// The session to `unc`'s server, connecting and authenticating once per server.
     async fn session(&self, unc: &UncPath) -> Result<Session> {
-        let address = match unc.port {
+        self.session_at(&unc.server, &self.address_of(unc)).await
+    }
+
+    fn address_of(&self, unc: &UncPath) -> String {
+        match unc.port {
             Some(_) => unc.address(),
             None => (self.address)(&unc.server),
-        };
-        self.session_at(&unc.server, &address).await
+        }
+    }
+
+    /// The key of a session: two servers may have the same name and different ports.
+    fn session_key(server: &str, address: &str) -> String {
+        format!("{server} {address}").to_ascii_lowercase()
     }
 
     /// The session to `server` at `address`, connecting and authenticating once per server.
     async fn session_at(&self, server: &str, address: &str) -> Result<Session> {
-        let key = server.to_ascii_lowercase();
+        let key = Self::session_key(server, address);
         let mut sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(&key) {
+        // One whose connection was lost is made again.
+        if let Some(session) = sessions.get(&key)
+            && !session.client().connection().is_closed()
+        {
             return Ok(session.clone());
         }
         let mut client = Client::connect(address, server, self.config.clone()).await?;
@@ -285,10 +296,10 @@ impl DfsResolver {
                 Err(error) => {
                     tracing::debug!(%error, target = %request_path(&candidate.unc), "DFS target failed");
                     // A session to a server that went away is not reused.
-                    self.sessions
-                        .lock()
-                        .await
-                        .remove(&candidate.unc.server.to_ascii_lowercase());
+                    self.sessions.lock().await.remove(&Self::session_key(
+                        &candidate.unc.server,
+                        &self.address_of(&candidate.unc),
+                    ));
                     last_error = Some(error);
                 }
             }

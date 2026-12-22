@@ -26,6 +26,8 @@ pub struct SessionInfo {
     pub signing_required: bool,
     /// Requests are signed: signing is required, or the client always signs.
     pub sign_requests: bool,
+    /// TREE_CONNECT requests are signed even when the others are not (SMB 3.1.1, [MS-SMB2] 3.2.4.2.4).
+    pub sign_tree_connects: bool,
     /// Every message of the session must be encrypted.
     pub encrypt_data: bool,
 }
@@ -362,6 +364,12 @@ impl SessionSetup {
                 "guest or anonymous session, but signing is required",
             ));
         }
+        // Nothing protects the guest flag: whoever sets it on the way would get the session in clear.
+        if unauthenticated && self.info.encryption == EncryptionMode::Required && !self.info.accept_transport_security {
+            return Err(ConnectorError::protocol(
+                "guest or anonymous session, but encryption is required",
+            ));
+        }
 
         tracing::debug!(
             session_id = self.session_id,
@@ -374,6 +382,7 @@ impl SessionSetup {
             flags,
             signing_required: self.info.require_signing && !unauthenticated,
             sign_requests: keys.is_some() && (self.info.require_signing || self.info.always_sign),
+            sign_tree_connects: keys.is_some() && self.info.dialect == Dialect::SMB_3_1_1,
             encrypt_data,
             keys,
         }))

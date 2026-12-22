@@ -5,9 +5,10 @@
 use ironsmb_core::ReadCursor;
 use ironsmb_crypto::{EncryptionKey, Signer, transform_session_id};
 use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
+use ironsmb_pdu::fscc::fsctl;
 use ironsmb_pdu::{
-    COMPRESSION_PROTOCOL_ID, Command, FrameKind, HEADER_SIZE, Header, HeaderFlags, MAX_TRANSPORT_FRAME, NtStatus,
-    RequestBody, split_compound,
+    COMPRESSION_PROTOCOL_ID, Command, ErrorResponse, FrameKind, HEADER_SIZE, Header, HeaderFlags, MAX_TRANSPORT_FRAME,
+    NtStatus, RequestBody, split_compound,
 };
 
 use crate::session::SessionInfo;
@@ -26,6 +27,8 @@ pub struct SessionCrypto {
     pub signing_required: bool,
     /// Requests are signed (when not encrypted).
     pub sign_requests: bool,
+    /// TREE_CONNECT requests are signed even when the others are not.
+    pub sign_tree_connects: bool,
 }
 
 impl SessionCrypto {
@@ -37,7 +40,18 @@ impl SessionCrypto {
             decryption: info.keys.as_ref().and_then(|k| k.server_to_client.clone()),
             signing_required: info.signing_required,
             sign_requests: info.sign_requests,
+            sign_tree_connects: info.sign_tree_connects,
         }
+    }
+
+    /// Whether `body` is signed when it is not encrypted ([MS-SMB2] 3.2.4.1.1, 3.2.4.2.4, 3.2.5.5).
+    fn signs(&self, body: &RequestBody) -> bool {
+        self.sign_requests
+            || match body {
+                RequestBody::TreeConnect(_) => self.sign_tree_connects,
+                RequestBody::Ioctl(ioctl) => ioctl.ctl_code == fsctl::VALIDATE_NEGOTIATE_INFO,
+                _ => false,
+            }
     }
 }
 
@@ -107,7 +121,7 @@ pub fn seal_request_with(
         None
     };
     let signer = match (encryption, session) {
-        (None, Some(s)) if s.sign_requests => s.signer.as_ref(),
+        (None, Some(s)) if s.signs(body) => s.signer.as_ref(),
         _ => None,
     };
     if signer.is_some() {
@@ -227,11 +241,17 @@ pub fn verify_response(
         }
         return Ok(());
     }
-    let exempt = matches!(
-        header.status,
-        NtStatus::PENDING | NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED
-    ) || (header.command == Command::SessionSetup as u16
-        && header.status == NtStatus::MORE_PROCESSING_REQUIRED);
+    // Only the statuses are exempt, not the data a forged response would carry with them.
+    let error_body = message
+        .get(HEADER_SIZE..HEADER_SIZE + 2)
+        .is_some_and(|size| u16::from_le_bytes([size[0], size[1]]) == ErrorResponse::STRUCTURE_SIZE);
+    let exempt = (error_body
+        && match header.status {
+            NtStatus::PENDING => header.is_async(),
+            NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED => true,
+            _ => false,
+        })
+        || (header.command == Command::SessionSetup as u16 && header.status == NtStatus::MORE_PROCESSING_REQUIRED);
     if session.signing_required && !exempt {
         return Err(ConnectorError::protocol(
             "unsigned response on a session that requires signing",
@@ -243,7 +263,7 @@ pub fn verify_response(
 #[cfg(test)]
 mod tests {
     use ironsmb_crypto::{Cipher, SessionKeys, SigningAlgorithm};
-    use ironsmb_pdu::Dialect;
+    use ironsmb_pdu::{Dialect, Message, ReadResponse, ResponseBody};
 
     use super::*;
 
@@ -261,6 +281,7 @@ mod tests {
             decryption: keys.client_to_server,
             signing_required: true,
             sign_requests: true,
+            sign_tree_connects: true,
         }
     }
 
@@ -314,7 +335,30 @@ mod tests {
         assert!(verify_response(sealed.frame(), &header, Some(&crypto), false).is_err());
         assert!(verify_response(sealed.frame(), &header, None, false).is_ok());
         assert!(verify_response(sealed.frame(), &header, Some(&crypto), true).is_ok());
-        header.status = NtStatus::PENDING;
-        assert!(verify_response(sealed.frame(), &header, Some(&crypto), false).is_ok());
+        // An interim response is not signed, and says nothing but that.
+        let respond = |status: NtStatus, flags: HeaderFlags, body: ResponseBody| {
+            header.status = status;
+            header.flags = HeaderFlags::SERVER_TO_REDIR | flags;
+            let message = Message::response(header.clone(), body).encode().expect("encode");
+            verify_response(&message, &header, Some(&crypto), false).is_ok()
+        };
+        let mut respond = respond;
+        let error = || ResponseBody::Error(ErrorResponse::default());
+        assert!(respond(NtStatus::PENDING, HeaderFlags::ASYNC_COMMAND, error()));
+        assert!(respond(NtStatus::USER_SESSION_DELETED, HeaderFlags::empty(), error()));
+        assert!(!respond(NtStatus::PENDING, HeaderFlags::empty(), error()));
+        assert!(!respond(NtStatus::ACCESS_DENIED, HeaderFlags::empty(), error()));
+        // Data under a status that is not signed.
+        for status in [
+            NtStatus::PENDING,
+            NtStatus::USER_SESSION_DELETED,
+            NtStatus::NETWORK_SESSION_EXPIRED,
+        ] {
+            let data = ResponseBody::Read(ReadResponse {
+                data: b"forged".to_vec(),
+                ..ReadResponse::default()
+            });
+            assert!(!respond(status, HeaderFlags::ASYNC_COMMAND, data), "{status}");
+        }
     }
 }

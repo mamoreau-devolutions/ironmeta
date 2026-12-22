@@ -422,3 +422,51 @@ async fn an_unreachable_domain_is_not_remembered() {
     let resolved = resolver.resolve(path).await.expect("the domain answers now");
     assert_eq!(resolved.unc, "\\\\files\\data\\docs");
 }
+
+/// A session whose connection was lost is made again, not used to fail.
+#[tokio::test]
+async fn resolver_reconnects_to_a_server_that_restarted() {
+    use std::sync::{Arc, Mutex};
+    let first = Fixture::start().await;
+    // One address, whichever server is behind it.
+    let server = Arc::new(Mutex::new(first.addr()));
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = front.local_addr().expect("address");
+    tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            while let Ok((mut client, _)) = front.accept().await {
+                let server = *server.lock().expect("lock");
+                tokio::spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(server).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        }
+    });
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()))
+        .with_address_resolver(move |_| address.to_string());
+    let path = format!("\\\\localhost\\{SHARE}\\x");
+    let before = resolver.resolve(&path).await.expect("the first server");
+    let second = Fixture::start().await;
+    *server.lock().expect("lock") = second.addr();
+    first.shutdown().await;
+    // Until the client has seen the end of the connection.
+    while before.tree.session().client().echo().await.is_ok() {}
+    resolver.resolve(&path).await.expect("the server that came back");
+}
+
+/// Two servers with one name on different ports are two servers.
+#[tokio::test]
+async fn resolver_tells_ports_apart() {
+    let (first, second) = (Fixture::start().await, Fixture::start().await);
+    std::fs::write(first.path("who.txt"), b"first").expect("write");
+    std::fs::write(second.path("who.txt"), b"second").expect("write");
+    let resolver = DfsResolver::new(credentials(), crate::common::patient(ClientConfig::default()));
+    for (server, expected) in [(&first, &b"first"[..]), (&second, b"second")] {
+        let path = format!("smb://localhost:{}/{SHARE}/who.txt", server.addr().port());
+        let resolved = resolver.resolve(&path).await.expect("resolve");
+        assert_eq!(resolved.tree.read_file(&resolved.path).await.expect("read"), expected);
+    }
+}

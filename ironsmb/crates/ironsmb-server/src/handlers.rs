@@ -2232,6 +2232,7 @@ impl Connection {
             ],
         );
 
+        let renamed = self.changes.seq();
         // The opens under the old path, of every session, follow the rename.
         self.locks.renamed(&source, &target);
         self.oplocks.renamed(&source, &target);
@@ -2243,6 +2244,9 @@ impl Connection {
                 let root = session.trees.get(&open.tree_id).and_then(|t| t.share.as_ref());
                 if let Some(relative) = root.and_then(|share| sfs::relative_to(&share.path, &path)) {
                     open.relative = relative;
+                }
+                if let Some(watch) = open.watch.as_mut() {
+                    watch.moved(path.clone(), renamed);
                 }
                 open.path = path;
             }

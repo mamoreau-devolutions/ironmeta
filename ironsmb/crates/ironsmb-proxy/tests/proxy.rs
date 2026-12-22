@@ -17,7 +17,7 @@ use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, CloseResponse, Command, CompletionFilter,
-    CreateRequest, CreateResponse, FileId, Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest,
+    CreateRequest, CreateResponse, Dialect, FileId, Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest,
     RequestBody, ResponseBody, TreeConnectRequest, chain_compound,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
@@ -105,11 +105,12 @@ async fn relay_proxy<F: Filter + 'static>(
     (addr, task)
 }
 
+/// No request on a share is signed: SMB 3.1.1 signs TREE_CONNECT, which the relay then cannot answer.
 fn unsigned() -> ClientConfig {
     ClientConfig {
         require_signing: false,
         always_sign: false,
-        ..patient(ClientConfig::default())
+        ..patient(ClientConfig::default().with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_3_0_2))
     }
 }
 
@@ -417,7 +418,7 @@ async fn reoriginate_rejects_unknown_users() {
 #[tokio::test]
 async fn reoriginate_serves_every_dialect() {
     let backend = backend(|c| c).await;
-    for dialect in ironsmb_tokio::pdu::Dialect::ALL {
+    for dialect in Dialect::ALL {
         let (proxy, task) =
             terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
         let config = patient(ClientConfig::default()).with_dialect_range(dialect, dialect);
@@ -1218,6 +1219,26 @@ async fn reoriginate_offers_what_the_server_takes() {
     tree.write_file("copy.bin", &data).await.unwrap();
     assert!(std::fs::read(backend.data.path().join("copy.bin")).unwrap() == data);
     drop((tree, session));
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// [MS-SMB2] 3.3.5.7: an SMB 3.1.1 client signs its TREE_CONNECT even when the proxy requires no signing.
+#[tokio::test]
+async fn reoriginate_refuses_unsigned_tree_connects() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let inbound = inbound().with_signing_required(false);
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+    let (mut client, _) = raw_client(proxy).await;
+    let header = client.header(Command::TreeConnect);
+    let body = RequestBody::TreeConnect(TreeConnectRequest {
+        flags: 0,
+        path: r"\\localhost\data".to_owned(),
+    });
+    client.send_clear(header, body).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::ACCESS_DENIED]);
+    drop(client);
     finish(task).await;
     backend.handle.shutdown().await;
 }

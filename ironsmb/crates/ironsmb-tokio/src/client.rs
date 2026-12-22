@@ -845,6 +845,7 @@ impl Session {
             decryption: None,
             signing_required: true,
             sign_requests: true,
+            sign_tree_connects: true,
         };
         let SessionStep::Bound(signer) = client.run_session_setup(setup, Some(&binding), false).await? else {
             return Err(Error::protocol("session binding ended without a channel"));
@@ -856,6 +857,7 @@ impl Session {
             decryption: self.crypto.decryption.clone(),
             signing_required: self.crypto.signing_required,
             sign_requests: true,
+            sign_tree_connects: true,
         });
         client.connection.share_breaks_with(&self.client.connection);
         client

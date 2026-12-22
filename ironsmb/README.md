@@ -42,7 +42,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
   list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs; any request
   as it is (`Session::request_raw`); requests of an authenticated session are signed even when neither side
-  requires it, unless `ClientConfig::always_sign` is off (then only when required, as Windows clients do)
+  requires it, unless `ClientConfig::always_sign` is off (then only when required, as Windows clients do, and the
+  requests that always are, such as the TREE_CONNECTs of SMB 3.1.1)
 - **Sessions**: reauthentication when the server reports `STATUS_NETWORK_SESSION_EXPIRED` (the failed request
   is sent again), or on demand with the same or new credentials
 - **Locks and cancel**: byte-range locks (shared or exclusive, blocking or not); dropping a request future,

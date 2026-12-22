@@ -44,7 +44,8 @@ pub struct ClientConfig {
     /// Require signed messages even when the server does not.
     pub require_signing: bool,
     /// Sign every request of an authenticated session, even when neither side requires signing (the default).
-    /// Off, requests are signed only when signing is required ([MS-SMB2] 3.2.4.1.1), as Windows clients do;
+    /// Off, requests are signed only when signing is required ([MS-SMB2] 3.2.4.1.1), as Windows clients do,
+    /// and the requests that always are (the TREE_CONNECTs of SMB 3.1.1, FSCTL_VALIDATE_NEGOTIATE_INFO);
     /// responses that are signed are still verified.
     pub always_sign: bool,
     pub encryption: EncryptionMode,

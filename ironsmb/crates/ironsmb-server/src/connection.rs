@@ -1306,6 +1306,17 @@ impl Connection {
 
         // A binding is signed with the session's key, which the SESSION_SETUP handler checks.
         let binding = matches!(&body, RequestBody::SessionSetup(r) if r.flags.contains(SessionSetupFlags::BINDING));
+        // [MS-SMB2] 3.3.5.7: the TREE_CONNECT of SMB 3.1.1 authenticates the connection, whatever signing it uses.
+        let protected = encrypted || signed;
+        if matches!(body, RequestBody::TreeConnect(_))
+            && !protected
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| n.dialect == Dialect::SMB_3_1_1)
+        {
+            return Err(Fail::Disconnect("an unsigned TREE_CONNECT"));
+        }
         if let Some(session) = self.channel_session(header.session_id) {
             if signed
                 && !encrypted

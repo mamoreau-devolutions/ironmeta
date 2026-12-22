@@ -7,10 +7,10 @@ use std::time::Duration;
 use ironsmb_tokio::connector::{KdcClient, SessionSetup};
 use ironsmb_tokio::pdu::{
     Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, Message,
-    NegotiateRequest, NtStatus, QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, chain_compound,
-    transport_frame, transport_frame_len,
+    NegotiateRequest, NtStatus, QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest,
+    chain_compound, transport_frame, transport_frame_len,
 };
-use ironsmb_tokio::{Client, ClientConfig, Error, OpenOptions};
+use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -287,4 +287,60 @@ async fn counts_beyond_the_request_are_refused() {
     assert!(matches!(written, Err(Error::Protocol(_))), "{written:?}");
     let read = file.read_at(0, 4).await;
     assert!(matches!(read, Err(Error::Protocol(_))), "{read:?}");
+}
+
+/// Nothing signs the guest flag of a SESSION_SETUP response: a client that requires encryption must not take it as
+/// a reason to go on in clear.
+#[tokio::test]
+async fn a_forged_guest_session_does_not_turn_encryption_off() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let (relay, altering) = altering_relay(fixture.addr(), |frame| {
+        let status = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+        // SESSION_SETUP with STATUS_SUCCESS: SMB2_SESSION_FLAG_IS_GUEST, without SMB2_FLAGS_SIGNED.
+        if frame.starts_with(b"\xFESMB") && frame[12] == 1 && status == 0 {
+            frame[16] &= !0x08;
+            frame[66] |= 1;
+        }
+    })
+    .await;
+    altering.store(true, Ordering::SeqCst);
+    let config = ClientConfig {
+        encryption: EncryptionMode::Required,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let result = client.authenticate(&credentials()).await;
+    assert!(result.is_err(), "encrypted: {}", result.is_ok_and(|s| s.is_encrypted()));
+}
+
+/// [MS-SMB2] 3.2.4.2.4, 3.3.5.7: the TREE_CONNECT of SMB 3.1.1 is signed even when nobody requires signing, and
+/// FSCTL_VALIDATE_NEGOTIATE_INFO always is.
+#[tokio::test]
+async fn tree_connects_are_signed_whatever_the_configuration() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    for dialect in [Dialect::SMB_3_0_2, Dialect::SMB_3_1_1] {
+        let config = ClientConfig {
+            require_signing: false,
+            always_sign: false,
+            ..ClientConfig::default().with_dialect_range(dialect, dialect)
+        };
+        let tree = fixture.tree(config).await;
+        tree.write_file("unsigned.txt", b"data").await.expect("write");
+    }
+    let mut client = raw_session(&fixture).await;
+    let header = client.header(Command::TreeConnect);
+    let connect = RequestBody::TreeConnect(TreeConnectRequest {
+        flags: 0,
+        path: format!("\\\\localhost\\{SHARE}"),
+    });
+    client.send_clear(header, connect).await;
+    assert!(client.receive().await.is_none(), "the server ends the connection");
 }

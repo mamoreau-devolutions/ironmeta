@@ -352,6 +352,14 @@ impl Terminator {
         let Some(session) = self.sessions.get(&header.session_id).filter(|s| s.keys.is_some()) else {
             return Local::Answer(fail(NtStatus::USER_SESSION_DELETED));
         };
+        // [MS-SMB2] 3.3.5.7: signed whatever the session requires.
+        if matches!(body, RequestBody::TreeConnect(_))
+            && !encrypted
+            && !header.flags.contains(HeaderFlags::SIGNED)
+            && self.negotiated.is_some_and(|n| n.dialect == Dialect::SMB_3_1_1)
+        {
+            return Local::Answer(fail(NtStatus::ACCESS_DENIED));
+        }
         if session.encrypt && !encrypted {
             return Local::Answer(fail(NtStatus::ACCESS_DENIED));
         }

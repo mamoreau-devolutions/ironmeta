@@ -20,6 +20,11 @@ const ABSTRACT_SYNTAX_NOT_SUPPORTED: u16 = 1;
 /// Bind rejection reason: proposed transfer syntaxes not supported.
 const TRANSFER_SYNTAXES_NOT_SUPPORTED: u16 = 2;
 
+/// Largest stub of a fragmented request: a client may not make the server keep more.
+const MAX_REQUEST: usize = 1024 * 1024;
+/// Length of the common header of an RPC PDU, the least a fragment has.
+const PDU_HEADER: usize = 16;
+
 /// A named pipe served by the test server (message mode): what clients write reaches [`PipeHandler::write`],
 /// and reads return the messages of [`PipeHandler::next_message`], in parts when a read is too small.
 ///
@@ -230,6 +235,12 @@ impl SrvsvcPipe {
         while let Some(len) = Pdu::frame_len(&self.input)
             && self.input.len() >= len
         {
+            if len < PDU_HEADER {
+                // Where the next PDU begins is unknown.
+                self.input.clear();
+                self.refuse("fragment shorter than its header");
+                return;
+            }
             let frame: Vec<u8> = self.input.drain(..len).collect();
             let replies = match Pdu::decode(&frame) {
                 Ok(pdu) => self.handle(pdu),
@@ -248,6 +259,16 @@ impl SrvsvcPipe {
                 }
             }
         }
+    }
+
+    /// Answers something that is not an RPC PDU.
+    fn refuse(&mut self, reason: &str) {
+        debug!(reason, "malformed RPC PDU");
+        let fault = Pdu::Fault {
+            call_id: 0,
+            status: NCA_S_PROTO_ERROR,
+        };
+        self.output.extend(fault.encode().ok());
     }
 
     fn handle(&mut self, pdu: Pdu) -> Vec<Pdu> {
@@ -314,6 +335,13 @@ impl SrvsvcPipe {
                 if first {
                     self.request.clear();
                 }
+                if self.request.len() + stub.len() > MAX_REQUEST {
+                    self.request = Vec::new();
+                    return vec![Pdu::Fault {
+                        call_id,
+                        status: NCA_S_PROTO_ERROR,
+                    }];
+                }
                 self.request.extend(stub);
                 if !last {
                     return Vec::new();
@@ -368,6 +396,38 @@ mod tests {
         assert!(is_known("srvsvc"));
         assert!(is_known("\\PIPE\\SrvSvc"));
         assert!(!is_known("lsarpc"));
+    }
+
+    /// A fragment length of zero never moves past the PDU: the server used to answer it for ever.
+    #[test]
+    fn a_fragment_shorter_than_its_header_is_refused_once() {
+        let mut pipe = SrvsvcPipe::new(Vec::new());
+        pipe.write(&[0; 40]);
+        let fault = pipe.next_message().expect("a fault");
+        assert!(matches!(Pdu::decode(&fault), Ok(Pdu::Fault { .. })));
+        assert_eq!(pipe.next_message(), None);
+    }
+
+    /// Fragments without a last one do not pile up.
+    #[test]
+    fn a_fragmented_request_has_a_limit() {
+        let mut pipe = SrvsvcPipe::new(Vec::new());
+        pipe.bound_context = Some(0);
+        let fragment = Pdu::Request {
+            call_id: 1,
+            context_id: 0,
+            opnum: OPNUM_NETR_SHARE_ENUM,
+            first: false,
+            last: false,
+            stub: vec![0; 4000],
+        }
+        .encode()
+        .expect("encode");
+        for _ in 0..400 {
+            pipe.write(&fragment);
+        }
+        assert!(pipe.request.len() <= MAX_REQUEST);
+        assert!(pipe.next_message().is_some(), "a fault");
     }
 
     #[test]
