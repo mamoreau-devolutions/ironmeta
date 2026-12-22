@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Security;
 
@@ -26,6 +27,12 @@ public sealed class LdapCredentials
     /// The KDC (<c>tcp://dc.example.com:88</c>) or KDC proxy (<c>https://</c>), for Kerberos. Not for the current user.
     /// </summary>
     public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// The authorities to trust, besides those of the system, for the certificate of an <c>https://</c> KDC proxy: see
+    /// <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
     /// <summary>The service principal name; <c>ldap/&lt;server name&gt;</c> when null.</summary>
     public string? ServicePrincipalName { get; init; }

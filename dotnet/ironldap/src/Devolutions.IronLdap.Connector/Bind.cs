@@ -283,6 +283,7 @@ public sealed class Bind : IDisposable
             UseCurrentUser = credentials.UseCurrentUser,
             TargetName = credentials.ServicePrincipalName ?? $"ldap/{serverName}",
             KdcUrl = credentials.KdcUrl,
+            KdcCertificateAuthorities = credentials.KdcCertificateAuthorities,
             ChannelBinding = options.ChannelBinding,
             Sign = protect,
             Encrypt = protect,

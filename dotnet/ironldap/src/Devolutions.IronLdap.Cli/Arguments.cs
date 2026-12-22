@@ -54,7 +54,8 @@ internal sealed class Arguments
               --cert <file>        client certificate (PEM or DER), for --auth external
               --key <file>         its private key (PEM or PKCS#8 DER)
               --kdc <url>          KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
-                                   (https://gateway.example.com/KdcProxy), whose certificate the system must trust
+                                   (https://gateway.example.com/KdcProxy)
+              --kdc-ca <file>      trust this CA certificate (PEM or DER) for an https:// KDC proxy
               --page <size>        page the search with this page size
               --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
                                    reverse its order, as in `--sort sn,-whenCreated`
@@ -125,6 +126,7 @@ internal sealed class Arguments
     private string? _proxyCertificate;
     private string? _proxyKey;
     private Uri? _kdc;
+    private string? _kdcAuthorities;
 
     private Arguments()
     {
@@ -331,6 +333,9 @@ internal sealed class Arguments
                 _kdc = Uri.TryCreate(url, UriKind.Absolute, out var uri)
                     ? uri
                     : throw new UsageException($"--kdc: \"{url}\" is not a URL");
+                break;
+            case "--kdc-ca":
+                _kdcAuthorities = value();
                 break;
             case "--plain":
                 _isPlain = true;
@@ -563,6 +568,7 @@ internal sealed class Arguments
                 ? new NetworkCredential(name, Password, domain)
                 : new NetworkCredential(user, Password),
             KdcUrl = _kdc,
+            KdcCertificateAuthorities = _kdcAuthorities is null ? null : LoadCertificates(_kdcAuthorities),
         };
     }
 }

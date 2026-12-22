@@ -41,6 +41,10 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
 
     public bool? IsChannelBound { get; private set; }
 
+    public bool? IsSigningRequested { get; private set; }
+
+    public bool? IsEncryptionRequested { get; private set; }
+
     public SecuritySizes Sizes => new(TagLength, TagLength, 1);
 
     public static ISecurityContext Client(ClientSecurityOptions options) => new ScriptedSecurityContext(options, null);
@@ -189,6 +193,13 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
                 : _server.RequireChannelBinding))
         {
             throw new SecurityContextException(SecurityError.BadChannelBinding, "bad binding");
+        }
+
+        if (PackageName != "Kerberos")
+        {
+            var flags = BinaryPrimitives.ReadUInt32LittleEndian(token[60..]);
+            IsSigningRequested = (flags & 0x10) != 0;
+            IsEncryptionRequested = (flags & 0x20) != 0;
         }
 
         ClientName = name;

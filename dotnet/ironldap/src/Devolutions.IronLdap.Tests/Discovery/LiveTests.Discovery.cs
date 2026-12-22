@@ -2,9 +2,12 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Server;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
@@ -53,6 +56,47 @@ public partial class LiveTests
                 await AssertIdentityAsync(client);
             }
         }
+    }
+
+    /// <summary>A KDC proxy whose certificate the system does not trust, but the credentials do.</summary>
+    [SkippableFact]
+    public async Task KdcProxyWithItsOwnAuthority()
+    {
+        var options = Options;
+        using var certificates = new Certificates();
+        using var stop = new CancellationTokenSource();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxy = new KdcProxy(Host, 88, certificates.IssueServer("127.0.0.1"));
+        var listening = proxy.ListenAsync(listener, stop.Token);
+        string realm;
+        await using (var anonymous = await LdapClient.ConnectAsync(options))
+        {
+            realm = (await anonymous.ReadRootDseAsync()).KerberosRealm!;
+        }
+
+        LdapClientOptions Trusting(X509Certificate2Collection? authorities) => options with
+        {
+            Authentication = LdapAuthentication.Sasl(new LdapCredentials
+            {
+                Credential = new NetworkCredential(Account, Password, realm),
+                Package = SecurityPackage.Kerberos,
+                KdcUrl = new Uri($"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/KdcProxy"),
+                KdcCertificateAuthorities = authorities,
+            }),
+        };
+        using var others = new Certificates();
+        var error = await Assert.ThrowsAsync<SecurityContextException>(
+            () => LdapClient.ConnectAsync(Trusting([others.Authority])));
+        Assert.Equal(SecurityError.NoAuthority, error.Error);
+        await using (var client = await LdapClient.ConnectAsync(Trusting([certificates.Authority])))
+        {
+            await AssertIdentityAsync(client);
+        }
+
+        Assert.True(proxy.Requests > 0);
+        await stop.CancelAsync();
+        await listening.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     /// <summary>

@@ -59,6 +59,7 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - An operation with a result other than success throws `LdapResultException`: the code, the server's text and the controls.
 - The account and the KDC that a connector returns with a connection (Devolutions Gateway's temporary ones) replace those of
   every bind on it but anonymous and `EXTERNAL` ones.
+- `LdapCredentials.KdcCertificateAuthorities` are for the certificate of a KDC proxy that the system does not trust.
 - `LdapCredentials.UseCurrentUser` binds as the current Windows user.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it; with a `Locator`, a URL
   that names a domain, as those of Active Directory do, reaches one of its domain controllers.
@@ -146,8 +147,9 @@ await proxy.ListenAsync(
 ## Command-line tool
 
 `dotnet run --project ironldap/src/Devolutions.IronLdap.Cli -- --help` lists the commands: those of the
-[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi` nor `--kdc-ca`, binds as
-the current Windows user only with `--current-user`, and `-v` only logs the messages of the proxy.
+[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi`, binds as the
+current Windows user only with `--current-user`, and `-v` only logs the messages of the proxy. `--insecure` does not concern
+the KDC proxy, whose certificate the system or `--kdc-ca` must trust.
 
 ## BER
 
@@ -191,5 +193,4 @@ one.
 - Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO. The test server takes the
   contexts of `LdapServerOptions.SecurityContextFactory` instead, for `GSSAPI` too with `AcceptGssapi`.
 - The current user anywhere but on Windows.
-- A certificate authority of its own for an HTTPS KDC proxy: the system must trust it.
 - A choice of post-quantum key exchange: TLS is the platform's.

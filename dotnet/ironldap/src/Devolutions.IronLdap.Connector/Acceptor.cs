@@ -78,9 +78,9 @@ public sealed class Acceptor : IDisposable
     }
 
     /// <summary>
-    /// Whether the client asked for a security layer, once the bind is done; true as well when its messages did not
-    /// say. On a connection without TLS, everything it sends after the bind must then come in the layer: a message in
-    /// clear is not from the client, but from someone in between, or who relayed the bind.
+    /// Whether the client asked for a security layer, once the bind is done; true as well when that is not known. On a
+    /// connection without TLS, everything it sends after the bind must then come in the layer: a message in clear is
+    /// not from the client, but from someone in between, or who relayed the bind.
     /// </summary>
     public bool IsProtected => _protected ?? true;
 
@@ -177,18 +177,14 @@ public sealed class Acceptor : IDisposable
             Mechanism.Ntlm => SecurityPackage.Ntlm,
             _ => token.AsSpan().StartsWith(NtlmMessages.Signature) ? SecurityPackage.Ntlm : _options.Package,
         }));
-        if (NtlmMessages.AsksProtection(token) is { } asks)
-        {
-            _protected = asks || _protected == true;
-        }
-
         var step = await _context.StepAsync(token, cancellationToken).ConfigureAwait(false);
         if (!step.IsComplete)
         {
             return new AcceptStep(step.Token.ToArray(), null);
         }
 
-        // A Kerberos client's request for a layer is encrypted in its ticket: IsProtected stays true for it.
+        // Either is enough for a layer. Unknown stays unknown.
+        _protected = _context.IsSigningRequested | _context.IsEncryptionRequested;
         _client = ParseClient(_context.ClientName, _context.PackageName);
         if (_mechanism != Mechanism.Gssapi)
         {
@@ -247,32 +243,8 @@ public sealed class Acceptor : IDisposable
     }
 }
 
-/// <summary>What an acceptor reads itself in NTLM messages (MS-NLMP 2.2.1).</summary>
+/// <summary>What tells NTLM messages from SPNEGO's (MS-NLMP 2.2.1).</summary>
 internal static class NtlmMessages
 {
-    /// <summary><c>NTLMSSP_NEGOTIATE_SIGN</c> and <c>NTLMSSP_NEGOTIATE_SEAL</c>.</summary>
-    private const uint ProtectionFlags = 0x10 | 0x20;
-
     public static ReadOnlySpan<byte> Signature => "NTLMSSP\0"u8;
-
-    private static ReadOnlySpan<byte> Authenticate => "NTLMSSP\0\u0003\0\0\0"u8;
-
-    /// <summary>
-    /// Whether an AUTHENTICATE message in <paramref name="token"/>, raw or in SPNEGO, asks for signing or sealing; null
-    /// when there is none. Of several, one that asks is enough, and so is one that cannot be read.
-    /// </summary>
-    public static bool? AsksProtection(ReadOnlySpan<byte> token)
-    {
-        bool? asks = null;
-        while (token.IndexOf(Authenticate) is >= 0 and var at)
-        {
-            token = token[at..];
-            asks = asks == true
-                || token.Length < 64
-                || (BinaryPrimitives.ReadUInt32LittleEndian(token[60..]) & ProtectionFlags) != 0;
-            token = token[Authenticate.Length..];
-        }
-
-        return asks;
-    }
 }

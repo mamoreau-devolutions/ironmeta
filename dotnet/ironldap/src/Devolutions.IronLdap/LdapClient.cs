@@ -669,6 +669,7 @@ public sealed class LdapClient : IAsyncDisposable
         Credential = _credential ?? credentials.Credential,
         UseCurrentUser = credentials.UseCurrentUser && _credential is null,
         KdcUrl = _kdcUrl ?? credentials.KdcUrl,
+        KdcCertificateAuthorities = credentials.KdcCertificateAuthorities,
         ServicePrincipalName = credentials.ServicePrincipalName,
         SecurityContextFactory = credentials.SecurityContextFactory ?? SspiSecurityContextFactory.Instance,
     };

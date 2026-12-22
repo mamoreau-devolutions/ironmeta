@@ -387,23 +387,33 @@ public class BindTests
         ExchangeMessages(clientLayer, serverLayer);
     }
 
-    [Fact]
-    public void NtlmProtectionFlags()
+    /// <summary>A client that asks for signing or encryption must then protect its messages.</summary>
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public async Task ProtectionThatTheClientAsksFor(bool sign, bool encrypt, bool expected)
     {
-        static byte[] Authenticate(byte flags)
+        using var client = ScriptedSecurityContext.Client(new ClientSecurityOptions
         {
-            var message = new byte[70];
-            "NTLMSSP\0\u0003\0\0\0"u8.CopyTo(message);
-            message[60] = flags;
-            return message;
+            Package = SecurityPackage.Ntlm,
+            Credential = new NetworkCredential("alice", "password", "CONTOSO"),
+            TargetName = "ldap/dc.contoso.com",
+            Sign = sign,
+            Encrypt = encrypt,
+        });
+        using var acceptor = Acceptor.Spnego(Server(), ScriptedFactory.Instance);
+        Assert.True(acceptor.IsProtected);
+        AcceptStep step;
+        byte[] token = [];
+        do
+        {
+            token = (await client.StepAsync(token)).Token.ToArray();
+            step = await acceptor.StepAsync(token);
+            token = step.Token;
         }
+        while (step.Client is null);
 
-        Assert.Null(NtlmMessages.AsksProtection("NTLMSSP\0\u0001\0\0\0"u8));
-        Assert.False(NtlmMessages.AsksProtection(Authenticate(0)));
-        Assert.True(NtlmMessages.AsksProtection(Authenticate(0x10)));
-        Assert.True(NtlmMessages.AsksProtection([0x60, .. Authenticate(0x20)]));
-        Assert.True(NtlmMessages.AsksProtection([.. Authenticate(0), .. Authenticate(0x20)]));
-        Assert.True(NtlmMessages.AsksProtection([.. Authenticate(0x20), .. Authenticate(0)]));
-        Assert.True(NtlmMessages.AsksProtection(Authenticate(0).AsSpan(0, 40)));
+        Assert.Equal(expected, acceptor.IsProtected);
     }
 }
