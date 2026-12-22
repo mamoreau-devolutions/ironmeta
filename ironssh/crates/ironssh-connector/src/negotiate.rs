@@ -100,14 +100,17 @@ pub(crate) fn negotiate(client: &KexInit, server: &KexInit) -> ConnectorResult<N
     })
 }
 
-/// Whether the sender's guessed key exchange packet (`first_kex_packet_follows`) used the wrong algorithms and
-/// must be ignored ([RFC 4253] section 7).
+/// Whether the key exchange packet `sender` guessed (`first_kex_packet_follows`) must be ignored: the guess is
+/// right only when both sides prefer the same algorithms ([RFC 4253] section 7), even if the exchange settles on
+/// the guessed ones anyway. The sender goes by the same rule, and sends the packet again.
 ///
 /// [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-7
-pub(crate) fn wrong_guess(server: &KexInit, negotiated: &NegotiatedAlgorithms) -> bool {
-    server.first_kex_packet_follows
-        && (server.kex_algorithms.iter().next() != Some(negotiated.kex_name.as_str())
-            || server.server_host_key_algorithms.iter().next() != Some(negotiated.host_key.as_str()))
+pub(crate) fn wrong_guess(sender: &KexInit, receiver: &KexInit) -> bool {
+    let preferred = |init: &KexInit| {
+        let first = |names: &NameList| names.iter().next().map(str::to_owned);
+        (first(&init.kex_algorithms), first(&init.server_host_key_algorithms))
+    };
+    sender.first_kex_packet_follows && preferred(sender) != preferred(receiver)
 }
 
 #[cfg(test)]
@@ -219,9 +222,10 @@ mod tests {
             &["aes128-ctr"],
             &["hmac-sha2-256-etm@openssh.com"],
         );
-        let negotiated = negotiate(&client, &server).unwrap();
-        assert!(!wrong_guess(&server, &negotiated));
+        assert!(!wrong_guess(&server, &client));
         server.first_kex_packet_follows = true;
-        assert!(wrong_guess(&server, &negotiated));
+        assert!(wrong_guess(&server, &client));
+        server.server_host_key_algorithms = client.server_host_key_algorithms.clone();
+        assert!(!wrong_guess(&server, &client));
     }
 }

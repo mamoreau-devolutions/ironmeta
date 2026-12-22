@@ -1368,7 +1368,7 @@ impl ServerConnector {
                 let negotiated = negotiate(&client, &server)?;
                 // A guessed first key exchange packet (RFC 4253 section 7) is used when the guess was right
                 // and ignored when it was wrong.
-                self.skip_guessed_packet = crate::negotiate::wrong_guess(&client, &negotiated);
+                self.skip_guessed_packet = crate::negotiate::wrong_guess(&client, &server);
                 if !self.initial_kex_done {
                     self.strict_kex = client.kex_algorithms.contains(KEX_STRICT_C);
                     self.client_takes_ext_info = client.kex_algorithms.contains(EXT_INFO_C);

@@ -132,6 +132,9 @@ pub(crate) struct Incoming {
     pub(crate) originator_port: u32,
 }
 
+/// How long the end of a connection waits for the peer to take what is still queued.
+pub(crate) const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
@@ -141,7 +144,7 @@ struct PendingChannel {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
-    /// Writes all pending output, without reading meanwhile: for authentication and the end of the connection.
+    /// Writes all pending output, without reading meanwhile: for authentication.
     async fn flush(&mut self) -> TokioResult<()> {
         self.collect_output();
         if !self.out.is_empty() {
@@ -150,6 +153,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             self.writer.flush().await?;
         }
         Ok(())
+    }
+
+    /// Writes the pending output at the end of the connection, and closes the stream. What still arrives is read
+    /// and dropped, as the server may write before it reads again; one that does neither is left after
+    /// [`LAST_WRITES`].
+    async fn finish(&mut self) {
+        self.collect_output();
+        let mut dropped = vec![0u8; 16 * 1024];
+        let mut reading = true;
+        let mut flush_due = true;
+        let last_writes = async {
+            while !self.out.is_empty() || flush_due {
+                tokio::select! {
+                    written = write_some(&mut self.writer, &mut self.out, &mut flush_due) => {
+                        if written.is_err() {
+                            return;
+                        }
+                    }
+                    read = self.reader.read(&mut dropped), if reading => reading = matches!(read, Ok(n) if n > 0),
+                }
+            }
+            let _ = self.writer.shutdown().await;
+        };
+        let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
     }
 
     fn collect_output(&mut self) {
@@ -749,12 +776,11 @@ pub(crate) async fn run<S>(
                 let Some(command) = command else {
                     // Every handle is gone.
                     let _ = driver.connector.disconnect("disconnected by the client");
-                    let _ = driver.flush().await;
+                    driver.finish().await;
                     return;
                 };
                 if !driver.command(command) {
-                    let _ = driver.flush().await;
-                    let _ = driver.writer.shutdown().await;
+                    driver.finish().await;
                     break "disconnected by the client".to_owned();
                 }
             }

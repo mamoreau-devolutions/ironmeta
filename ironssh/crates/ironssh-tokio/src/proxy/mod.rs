@@ -65,8 +65,6 @@ const MAX_QUEUED: usize = 1 << 20;
 /// Output waiting for one side to read it above which nothing more is read from that side: far more than the
 /// channel windows let through, so only a side that asks without reading the answers gets there.
 const MAX_UNREAD: usize = 16 << 20;
-/// How long the last output may take to leave when the session ends.
-const LAST_WRITES: core::time::Duration = core::time::Duration::from_secs(5);
 const AGENT_REQUEST: &str = ironssh_connector::AUTH_AGENT_REQUEST;
 const AGENT_CHANNEL: &str = ironssh_connector::AUTH_AGENT_CHANNEL;
 
@@ -154,7 +152,8 @@ pub trait ProxyFilter: Send {
         true
     }
 
-    /// A channel the filter let through is open on both sides.
+    /// A channel the filter let through opens, before anything else on it; [`channel_closed`](Self::channel_closed)
+    /// follows in the end. The client may still refuse one from the server, which closes it.
     fn channel_opened(&mut self, channel: ChannelId, channel_type: &ChannelType) {
         let _ = (channel, channel_type);
     }
@@ -211,7 +210,6 @@ pub trait ProxyFilter: Send {
 struct Link {
     down: ChannelId,
     up: ChannelId,
-    channel_type: ChannelType,
     down_closed: bool,
     up_closed: bool,
     /// Server data passed to the client but not yet credited upstream.
@@ -355,7 +353,7 @@ where
         };
         let _ = tokio::join!(down, up);
     };
-    let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
+    let _ = tokio::time::timeout(crate::driver::LAST_WRITES, last_writes).await;
     relay.close_remaining();
     result
 }
@@ -721,7 +719,13 @@ impl<F: ProxyFilter> Relay<F> {
                     }
                 }
             }
-            ServerEvent::Data { channel, data } | ServerEvent::ExtendedData { channel, data, .. } => {
+            // Servers have no use for a client's extended data, and drop it: it is no standard input.
+            ServerEvent::ExtendedData { channel, data, .. } => {
+                if let Some(link) = self.link_by_down(channel) {
+                    link.owed_down += data.len();
+                }
+            }
+            ServerEvent::Data { channel, data } => {
                 if let Some(link) = self.link_by_down(channel) {
                     link.owed_down += data.len();
                 }
@@ -760,12 +764,6 @@ impl<F: ProxyFilter> Relay<F> {
                     self.forget_closed();
                 }
             }
-            ServerEvent::ChannelConfirmed(channel) => {
-                if let Some(link) = self.link_by_down(channel) {
-                    let channel_type = link.channel_type.clone();
-                    self.filter.channel_opened(channel, &channel_type);
-                }
-            }
             _ => {}
         }
         Ok(())
@@ -780,19 +778,7 @@ impl<F: ProxyFilter> Relay<F> {
             Event::ChannelOpened(up) => {
                 if let Some((down, channel_type)) = self.opening.remove(&up.0) {
                     self.server.accept_channel(down)?;
-                    self.filter.channel_opened(down, &channel_type);
-                    self.links.push(Link {
-                        down,
-                        up,
-                        channel_type,
-                        down_closed: false,
-                        up_closed: false,
-                        owed: 0,
-                        owed_down: 0,
-                        sftp: None,
-                        sftp_accepted: false,
-                        requests: VecDeque::new(),
-                    });
+                    self.link(down, up, &channel_type);
                 }
             }
             Event::ChannelOpenFailed {
@@ -826,18 +812,7 @@ impl<F: ProxyFilter> Relay<F> {
                     &originator_address,
                     originator_port,
                 ) {
-                    Ok(down) => self.links.push(Link {
-                        down,
-                        up: channel,
-                        channel_type,
-                        down_closed: false,
-                        up_closed: false,
-                        owed: 0,
-                        owed_down: 0,
-                        sftp: None,
-                        sftp_accepted: false,
-                        requests: VecDeque::new(),
-                    }),
+                    Ok(down) => self.link(down, channel, &channel_type),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
                 }
             }
@@ -851,18 +826,7 @@ impl<F: ProxyFilter> Relay<F> {
                     None
                 };
                 match down {
-                    Some(down) => self.links.push(Link {
-                        down,
-                        up: channel,
-                        channel_type,
-                        down_closed: false,
-                        up_closed: false,
-                        owed: 0,
-                        owed_down: 0,
-                        sftp: None,
-                        sftp_accepted: false,
-                        requests: VecDeque::new(),
-                    }),
+                    Some(down) => self.link(down, channel, &channel_type),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
             }
@@ -882,18 +846,7 @@ impl<F: ProxyFilter> Relay<F> {
                     _ => None,
                 };
                 match down {
-                    Some(down) => self.links.push(Link {
-                        down,
-                        up: channel,
-                        channel_type,
-                        down_closed: false,
-                        up_closed: false,
-                        owed: 0,
-                        owed_down: 0,
-                        sftp: None,
-                        sftp_accepted: false,
-                        requests: VecDeque::new(),
-                    }),
+                    Some(down) => self.link(down, channel, &channel_type),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
             }
@@ -908,18 +861,7 @@ impl<F: ProxyFilter> Relay<F> {
                 };
                 match down {
                     // Opened once the client confirms it; data from the server waits for that.
-                    Some(down) => self.links.push(Link {
-                        down,
-                        up: channel,
-                        channel_type,
-                        down_closed: false,
-                        up_closed: false,
-                        owed: 0,
-                        owed_down: 0,
-                        sftp: None,
-                        sftp_accepted: false,
-                        requests: VecDeque::new(),
-                    }),
+                    Some(down) => self.link(down, channel, &channel_type),
                     None => lenient(self.up()?.close_channel(channel))?,
                 }
             }
@@ -1034,6 +976,23 @@ impl<F: ProxyFilter> Relay<F> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Joins the channels `down` (the client's) and `up` (the server's).
+    fn link(&mut self, down: ChannelId, up: ChannelId, channel_type: &ChannelType) {
+        // Before any data: the server's may come before the client confirmed the channel.
+        self.filter.channel_opened(down, channel_type);
+        self.links.push(Link {
+            down,
+            up,
+            down_closed: false,
+            up_closed: false,
+            owed: 0,
+            owed_down: 0,
+            sftp: None,
+            sftp_accepted: false,
+            requests: VecDeque::new(),
+        });
     }
 
     /// Keeps the server side's list of forwards after `request`, whose successful reply held `reply`.

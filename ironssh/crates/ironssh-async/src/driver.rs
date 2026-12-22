@@ -162,7 +162,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
     }
 
-    /// Writes all pending output without reading: for authentication and the end of the connection.
+    /// Writes all pending output at the end of the connection, and closes the stream. What still arrives is read
+    /// and dropped: the server may write before it reads again.
+    async fn finish(&mut self) {
+        self.collect_output();
+        let mut dropped = vec![0u8; 16 * 1024];
+        let mut reading = true;
+        poll_fn(|cx| {
+            let mut progress = false;
+            if reading && let Poll::Ready(read) = Pin::new(&mut self.stream).poll_read(cx, &mut dropped) {
+                reading = matches!(read, Ok(n) if n > 0);
+                progress = true;
+            }
+            if self.out.is_empty() {
+                if Pin::new(&mut self.stream).poll_flush(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+            } else if let Poll::Ready(written) = Pin::new(&mut self.stream).poll_write(cx, &self.out) {
+                match written {
+                    Ok(n) if n > 0 => self.out.drain(..n.min(self.out.len())),
+                    _ => return Poll::Ready(()),
+                };
+                progress = true;
+            }
+            if progress {
+                // Again, once the other tasks had their turn.
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await;
+        let _ = self.stream.close().await;
+    }
+
+    /// Writes all pending output without reading: for authentication.
     async fn flush(&mut self) -> Result<()> {
         self.collect_output();
         if !self.out.is_empty() {
@@ -706,14 +739,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Ok(Step::Command(None)) => {
                     // Every handle is gone.
                     let _ = driver.connector.disconnect("disconnected by the client");
-                    let _ = driver.flush().await;
-                    let _ = driver.stream.close().await;
+                    driver.finish().await;
                     break Ok(());
                 }
                 Ok(Step::Command(Some(command))) => {
                     if !driver.command(command) {
-                        let _ = driver.flush().await;
-                        let _ = driver.stream.close().await;
+                        driver.finish().await;
                         break Ok(());
                     }
                 }

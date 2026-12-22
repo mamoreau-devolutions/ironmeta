@@ -272,3 +272,44 @@ async fn an_answer_nobody_takes() {
         .await
         .expect("the forward stays");
 }
+
+/// Round 14 bug: once its handles were gone, the client wrote its last output without reading, so with a server
+/// that writes before it reads again, each waited for the other for good.
+#[tokio::test]
+async fn the_end_of_a_connection_waits_for_nobody() {
+    // Less than what goes each way at once.
+    let (client_end, mut stream) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let mut server = ServerConnector::new(server_config()).expect("server");
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            while let Some(event) = server.poll_event() {
+                if let ServerEvent::Exec { channel, .. } = event {
+                    server.send_data(channel, &vec![0; 1 << 20]).expect("data");
+                }
+            }
+            if stream.write_all(&server.take_output()).await.is_err() {
+                return;
+            }
+            match stream.read(&mut buf).await {
+                Ok(n) if n > 0 && server.receive(&buf[..n]).is_ok() => {}
+                _ => return,
+            }
+        }
+    });
+    let config = Config::new(Credentials::password(USER, PASSWORD), HostKeyPolicy::AcceptAny);
+    let (client, connection) = ironssh_async::connect(Compat(client_end), config, &NoNetwork)
+        .await
+        .unwrap();
+    let running = tokio::spawn(connection.run());
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("cat").await.unwrap();
+    channel.write(&vec![0; 1 << 19]).await.unwrap();
+    drop(channel);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("still running")
+        .unwrap()
+        .unwrap();
+}

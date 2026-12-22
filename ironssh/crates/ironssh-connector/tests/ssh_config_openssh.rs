@@ -262,6 +262,7 @@ fn ours(
         "proxyjump",
         (!resolved.proxy_jump.is_empty()).then(|| resolved.proxy_jump.join(",")),
     );
+    // Next to other files, `none` means nothing: compared alone only.
     for path in &resolved.identity_files {
         add("identityfile", Some(path.clone()));
     }
@@ -391,7 +392,7 @@ fn random_files_read_as_openssh_does() {
                 .collect();
             let other: Vec<String> = theirs
                 .iter()
-                .filter(|(n, value)| *n == name && !(name == "identityfile" && *value == "none"))
+                .filter(|(n, value)| *n == name && (name != "identityfile" || *value != "none" || mine == ["none"]))
                 .map(|(_, value)| match name {
                     "rekeylimit" => value.split(' ').next().unwrap_or_default().to_owned(),
                     "ciphers" | "kexalgorithms" | "macs" => {

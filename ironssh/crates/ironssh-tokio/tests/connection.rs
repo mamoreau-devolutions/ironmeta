@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use ironssh_connector::{ConnectorResult, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_connector::{ClientConnector, ConnectorResult, Event, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_pdu::{ChannelRequestKind, DisconnectReason};
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, ConnectorError, Credentials, HostKeyPolicy, TokioError};
@@ -444,4 +444,165 @@ async fn proxy_legs_with_older_peers() {
         let client = client.expect("login");
         assert_eq!(client.exec("echo ok").await.expect("exec").stdout, b"ok\n");
     }
+}
+
+/// Round 14 bug: once its handles were gone, the client wrote its last output without reading, so with a server
+/// that writes before it reads again, each waited for the other for good, and the connection stayed open.
+#[tokio::test]
+async fn the_end_of_a_connection_waits_for_nobody() {
+    // Less than what goes each way at once.
+    let (client_end, server_end) = tokio::io::duplex(4096);
+    let server = tokio::spawn(serve(server_end, |server, event| {
+        if let ServerEvent::Exec { channel, .. } = event {
+            server.send_data(channel, &vec![0; 1 << 20])?;
+        }
+        Ok(true)
+    }));
+    let client = Client::connect_stream(client_end, password_config())
+        .await
+        .expect("connect");
+    let mut channel = client.open_session().await.expect("session");
+    channel.exec("cat").await.expect("exec");
+    channel.write(&vec![0; 1 << 19]).await.expect("write");
+    drop(channel);
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .expect("still open")
+        .expect("server");
+}
+
+/// A login to the proxy of a client driven by hand, whose messages can be anything, and the proxy's log.
+async fn raw_proxy_client<H>(handle: H) -> (RawClient, std::sync::Arc<std::sync::Mutex<common::ProxyLog>>)
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> ConnectorResult<bool> + Clone + Send + 'static,
+{
+    let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
+    let filter = common::TestFilter {
+        log: std::sync::Arc::clone(&log),
+        alice_key: None,
+        upstream: Box::new(move || {
+            let (proxy_end, server_end) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(serve(server_end, handle.clone()));
+            Some(Upstream::new(Box::new(proxy_end), common::injected_config()))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (stream, proxy_end) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(ironssh_tokio::proxy::relay(proxy_end, common::proxy_config(), filter));
+    let mut client = RawClient {
+        connector: ClientConnector::new(alice()).expect("client"),
+        stream,
+    };
+    client.until(|event| *event == Event::Authenticated).await;
+    (client, log)
+}
+
+struct RawClient {
+    connector: ClientConnector,
+    stream: DuplexStream,
+}
+
+impl RawClient {
+    fn send(&mut self, message: &ironssh_pdu::Message) {
+        let payload = ironssh_pdu::encode_vec(message).expect("encode");
+        self.connector.send_raw_payload(&payload).expect("send");
+    }
+
+    /// Runs the connection until the event `last`, and returns the events up to it.
+    async fn until(&mut self, last: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            while let Some(event) = self.connector.poll_event() {
+                let done = last(&event);
+                events.push(event);
+                if done {
+                    return events;
+                }
+            }
+            let output = self.connector.take_output();
+            self.stream.write_all(&output).await.expect("write");
+            let read = tokio::time::timeout(Duration::from_secs(10), self.stream.read(&mut buf));
+            let n = read.await.expect("no answer").expect("read");
+            assert_ne!(n, 0, "closed");
+            self.connector.receive(&buf[..n]).expect("receive");
+        }
+    }
+}
+
+/// Round 14 bug: the proxy passed a client's extended data on as standard input; servers drop it.
+#[tokio::test]
+async fn extended_data_is_not_input_through_the_proxy() {
+    let (mut client, _log) = raw_proxy_client(|server, event| {
+        match event {
+            ServerEvent::Data { channel, data } => server.send_data(channel, &data)?,
+            ServerEvent::Eof(channel) => server.close(channel)?,
+            _ => {}
+        }
+        Ok(true)
+    })
+    .await;
+    let channel = client.connector.open_session().expect("open");
+    client.until(|event| matches!(event, Event::ChannelOpened(_))).await;
+    client.send(&ironssh_pdu::Message::ChannelExtendedData(
+        ironssh_pdu::ChannelExtendedData {
+            recipient_channel: 0,
+            data_type_code: 1,
+            data: b"no input ".to_vec(),
+        },
+    ));
+    client.connector.send_data(channel, b"input").expect("data");
+    client.connector.send_eof(channel).expect("eof");
+    let events = client.until(|event| matches!(event, Event::ChannelClosed(_))).await;
+    let echoed: Vec<u8> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ChannelData { data, .. } => Some(data),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(echoed, b"input");
+}
+
+/// Round 14 bug: the filter heard that a channel closed without having heard of it, when the client refused what
+/// the server opened (and of its data before the channel, when the client was slow to confirm it).
+#[tokio::test]
+async fn the_filter_hears_of_a_channel_before_its_end() {
+    let (closed, mut closed_channels) = tokio::sync::mpsc::unbounded_channel();
+    let (mut client, log) = raw_proxy_client(move |server, event| {
+        match event {
+            ServerEvent::TcpipForward { address, port } => {
+                server.open_forwarded(&address, port, "198.51.100.7", 5555)?;
+            }
+            ServerEvent::Closed(_) => {
+                let _ = closed.send(());
+            }
+            _ => {}
+        }
+        Ok(true)
+    })
+    .await;
+    // The connector does not know of this one, and refuses its channels.
+    client.send(&ironssh_pdu::Message::GlobalRequest(ironssh_pdu::GlobalRequest {
+        want_reply: false,
+        request: ironssh_pdu::GlobalRequestKind::TcpipForward {
+            address_to_bind: "localhost".to_owned(),
+            port_to_bind: 8080,
+        },
+    }));
+    tokio::select! {
+        _ = client.until(|_| false) => {}
+        closed = closed_channels.recv() => closed.expect("closed"),
+    }
+    // The upstream close may be answered before the proxy forgets the channel.
+    for _ in 0..200 {
+        if log.lock().expect("log").closed > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let log = log.lock().expect("log");
+    assert_eq!((log.opened.len(), log.closed), (1, 1), "{:?}", log.opened);
 }

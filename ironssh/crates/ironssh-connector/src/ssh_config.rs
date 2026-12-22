@@ -196,6 +196,7 @@ pub struct HostConfig {
     pub host_name: String,
     pub port: Option<u16>,
     pub user: Option<String>,
+    /// `none` alone stands for no file: not even the default ones, which an empty list leaves to the caller.
     pub identity_files: Vec<String>,
     pub certificate_files: Vec<String>,
     pub identities_only: Option<bool>,
@@ -510,8 +511,12 @@ impl SshConfig {
             }
             paths
         };
+        let mut identity_files = all(Keyword::IdentityFile);
+        if identity_files.is_empty() && first(Keyword::IdentityFile).is_some() {
+            identity_files.push("none".to_owned());
+        }
         HostConfig {
-            identity_files: all(Keyword::IdentityFile),
+            identity_files,
             certificate_files: all(Keyword::CertificateFile),
             identities_only: flag(Keyword::IdentitiesOnly),
             proxy_jump: word(Keyword::ProxyJump)
@@ -1257,6 +1262,17 @@ Host *
     }
 
     /// Round 8 bug: with a `Match final` anywhere, every identity file was listed (and tried) twice.
+    /// Round 14 bug: `IdentityFile none` read as no `IdentityFile` at all, which stands for the default files.
+    #[test]
+    fn no_identity_file_is_not_the_default_ones() {
+        assert!(resolve("Port 22\n", "h").identity_files.is_empty());
+        assert_eq!(resolve("IdentityFile None\n", "h").identity_files, ["none"]);
+        assert_eq!(
+            resolve("IdentityFile none\nIdentityFile /k/a\n", "h").identity_files,
+            ["/k/a"]
+        );
+    }
+
     #[test]
     fn identity_files_are_listed_once() {
         let text = "IdentityFile ~/.ssh/a\nIdentityFile ~/.ssh/b\nMatch final\n  IdentityFile ~/.ssh/c\n";

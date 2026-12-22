@@ -773,7 +773,7 @@ impl ClientConnector {
                 let exchange = EcdhExchange::generate(negotiated.kex)?;
                 self.packets
                     .send(&encode_vec(&exchange.init_message())?, &mut self.output)?;
-                let skip_next = wrong_guess(&server, &negotiated);
+                let skip_next = wrong_guess(&server, &client);
                 self.kex = KexState::AwaitReply {
                     ours,
                     theirs: payload.to_vec(),

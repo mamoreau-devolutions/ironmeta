@@ -971,15 +971,24 @@ fn channel_requests_need_a_confirmed_open_channel() {
 
 /// Round 2 bug: a client that sets `first_kex_packet_follows` was disconnected, while RFC 4253 section 7
 /// says a wrong guess is ignored (and a right one used). The wrongly guessed packet is now skipped.
+///
+/// Round 14 bug: a guess of the algorithm both settled on was taken for right although the server prefers
+/// another, which makes it wrong: the client sends the packet again.
 #[test]
 fn a_wrongly_guessed_kex_packet_is_ignored() {
+    // First choice unknown to the server, then one it knows but does not prefer.
+    for guess in ["guess@example.com", "ecdh-sha2-nistp256"] {
+        wrong_guess(guess);
+    }
+}
+
+fn wrong_guess(guess: &str) {
     let algorithms = ironssh_connector::Algorithms::default();
     let list = |names: &[&str]| names.iter().copied().collect::<ironssh_pdu::NameList>();
     let owned = |names: &[String]| names.iter().map(String::as_str).collect::<ironssh_pdu::NameList>();
-    // First choice unknown to the server: the server negotiates curve25519, so the guess is wrong.
     let kexinit = ironssh_pdu::KexInit {
         cookie: [7; 16],
-        kex_algorithms: list(&["guess@example.com", "curve25519-sha256"]),
+        kex_algorithms: list(&[guess, "curve25519-sha256"]),
         server_host_key_algorithms: list(&["ssh-ed25519"]),
         encryption_algorithms_client_to_server: owned(&algorithms.ciphers),
         encryption_algorithms_server_to_client: owned(&algorithms.ciphers),
