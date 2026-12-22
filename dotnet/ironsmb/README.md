@@ -9,10 +9,10 @@ both.
 | `Devolutions.IronSmb.Pdu` | `ironsmb-core`, `ironsmb-pdu` | done: messages, information classes, DFS, share listing over RPC, compression |
 | `Devolutions.IronSmb.Crypto` | `ironsmb-crypto` | done: key derivation, signing, encryption |
 | `Devolutions.IronSmb.Connector` | `ironsmb-connector` | done: negotiation, session setup, message protection, options, paths |
-| `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | the client, but for the DFS resolver and QUIC |
+| `Devolutions.IronSmb` | `ironsmb-async`, `ironsmb-tokio`, `ironsmb` | the client, with the DFS resolver; not QUIC |
 | `Devolutions.IronSmb.Tests` | the tests of every crate | follows |
 
-Not started: the DFS resolver, the test server, the proxy, the command-line tool, QUIC.
+Not started: the test server, the proxy, the command-line tool, QUIC.
 
 ```csharp
 await using var client = await SmbClient.ConnectAsync("fs1.example.com", new SmbClientOptions());
@@ -60,3 +60,5 @@ key derivation, which .NET does not have in this form, are written over its AES 
   options. `SmbCredential.ContextFactory` takes any other `ISecurityContext`.
 - A connection attempt times out after 30 seconds unless told otherwise.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.
+- `DfsResolver` reaches the servers that referrals name through `SmbClientOptions.Connector`, which takes the place of Rust's
+  address resolver.

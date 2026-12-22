@@ -10,8 +10,8 @@ namespace Devolutions.IronSmb.Tests.Client;
 /// <summary>A share of a test server.</summary>
 internal sealed record ShareSetup(string Name)
 {
-    /// <summary>Its directory; that of the fixture when null.</summary>
-    public string? Path { get; init; }
+    /// <summary>Its directory, created in that of the fixture; that of the fixture itself by default.</summary>
+    public string Subdirectory { get; init; } = "";
 
     public bool Encrypt { get; init; }
 
@@ -213,7 +213,8 @@ internal sealed class TestServer : IAsyncDisposable
 
         foreach (var share in setup.Shares)
         {
-            var value = $"{share.Name}={share.Path ?? root}"
+            var directory = Directory.CreateDirectory(Path.Combine(root, share.Subdirectory));
+            var value = $"{share.Name}={directory.FullName}"
                 + (share.Encrypt ? ",encrypt" : "")
                 + (share.ReadOnly ? ",read-only" : "")
                 + (share.Compress ? ",compress" : "")
