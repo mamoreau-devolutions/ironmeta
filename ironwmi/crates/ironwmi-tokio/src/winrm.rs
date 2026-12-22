@@ -783,9 +783,11 @@ impl WinRmClient {
         let resource_uri = enumerate.resource_uri.clone();
         let mut page = EnumerationPage::decode(&self.send(enumerate).await?).map_err(Error::WsMan)?;
         let mut instances = core::mem::take(&mut page.items);
+        let mut empty = 0;
         while let Some(context) = page.context.take() {
             let pull = request::pull(&resource_uri, &context, batch_size);
             page = EnumerationPage::decode(&self.send(&pull).await?).map_err(Error::WsMan)?;
+            page.check_progress(&mut empty).map_err(Error::WsMan)?;
             instances.append(&mut page.items);
         }
         Ok(instances)

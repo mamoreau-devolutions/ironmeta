@@ -115,18 +115,25 @@ impl ObjectArrayDecoder {
         src.advance(header3.saturating_sub(12)).map_err(wmio)?;
 
         let mut objects = Vec::with_capacity(count.min(1024));
+        let mut class_copies = 0usize;
         for _ in 0..count {
             let header = src.read_u32().map_err(wmio)? as usize;
             let size = src.read_u32().map_err(wmio)? as usize;
             let kind = src.read_u8().map_err(wmio)?;
             src.advance(header.saturating_sub(9)).map_err(wmio)?;
             let mut object = src.split(size).map_err(wmio)?;
-            objects.push(self.decode_object(kind, &mut object)?);
+            objects.push(self.decode_object(kind, &mut object, &mut class_copies)?);
         }
         Ok(objects)
     }
 
-    fn decode_object(&mut self, kind: u8, src: &mut ReadCursor<'_>) -> DecodeResult<EncodingUnit> {
+    /// `class_copies` counts the octets of the classes given to instances sent without theirs.
+    fn decode_object(
+        &mut self,
+        kind: u8,
+        src: &mut ReadCursor<'_>,
+        class_copies: &mut usize,
+    ) -> DecodeResult<EncodingUnit> {
         let header = src.read_u32().map_err(wmio)? as usize;
         let size = src.read_u32().map_err(wmio)? as usize;
         let class_id = if kind == OBJECT_CLASS {
@@ -150,6 +157,16 @@ impl ObjectArrayDecoder {
                 let class = self.classes.get(&id).ok_or_else(|| {
                     DecodeError::invalid_field(CTX, "classID", "an instance without class of an unknown class")
                 })?;
+                // Each instance gets a copy of its class: one large class and many small instances would
+                // otherwise decode to an unbounded amount.
+                *class_copies =
+                    class_copies.saturating_add(class.encoded.as_ref().map_or(0, |encoded| encoded.as_bytes().len()));
+                if *class_copies > ironwmi_wmio::MAX_DECODED_BYTES {
+                    return Err(DecodeError::unsupported(
+                        CTX,
+                        "instances whose classes add up to more than MAX_DECODED_BYTES",
+                    ));
+                }
                 let InstanceNoClass {
                     flags,
                     decoration,
@@ -306,6 +323,24 @@ mod tests {
         out.extend_from_slice(&len(objects.len()));
         out.extend_from_slice(&body);
         out
+    }
+
+    // Every instance sent without its class gets a copy of it: one 1 MiB class and 70 small instances used to
+    // decode to 70 MiB. The copies of one ObjectArray are bounded by MAX_DECODED_BYTES.
+    #[test]
+    fn class_copies_are_bounded() {
+        let mut big = instance("a");
+        big.class.derivation = vec!["x".repeat(1 << 20)];
+        let objects = |count: usize| {
+            (0..count)
+                .map(|_| EncodingUnit::new(ObjectBlock::instance(big.clone())))
+                .collect::<Vec<_>>()
+        };
+        let within = ObjectArrayEncoder::new().encode(&objects(32)).unwrap();
+        assert_eq!(ObjectArrayDecoder::new().decode(&within).unwrap().len(), 32);
+        let over = ObjectArrayEncoder::new().encode(&objects(70)).unwrap();
+        assert!(over.len() < 2 << 20, "the class travels once");
+        assert!(ObjectArrayDecoder::new().decode(&over).is_err());
     }
 
     #[test]

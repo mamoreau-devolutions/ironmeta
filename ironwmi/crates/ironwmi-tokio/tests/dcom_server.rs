@@ -1171,3 +1171,54 @@ async fn context_reaches_methods() {
     );
     client.close().await.expect("close");
 }
+
+/// Event subscriptions run until cancelled, each in a task of its own: a client used to be able to start any
+/// number. The server runs at most 256 asynchronous operations at once.
+#[cfg(feature = "async-calls")]
+#[tokio::test(flavor = "multi_thread")]
+async fn asynchronous_operations_are_bounded() {
+    use ironwmi_tokio::pdu::AsyncCall;
+
+    let server = server().await;
+    let mut client = connect(&server, NAMESPACE).await.expect("login");
+    client.set_callback_address(std::net::Ipv4Addr::LOCALHOST.into());
+    let query = AsyncCall::ExecNotificationQuery {
+        query: "SELECT * FROM __InstanceCreationEvent WITHIN 1",
+    };
+    let mut running = Vec::new();
+    for _ in 0..256 {
+        running.push(client.call_async(query, 0).await.expect("within the bound"));
+    }
+    assert!(client.call_async(query, 0).await.is_err(), "the 257th");
+    let mut first = running.swap_remove(0);
+    first.cancel().await.expect("CancelAsyncCall");
+    while first.next().await.is_some() {}
+    client.call_async(query, 0).await.expect("one ended: room for another");
+}
+
+/// Each backup is a copy of the repository in memory: a client used to be able to make any number of them.
+#[tokio::test]
+async fn backups_are_bounded() {
+    use ironwmi_tokio::WmiBackupRestore;
+
+    let server = server().await;
+    let admin = WmiBackupRestore::connect_with(
+        DcomClient::new("127.0.0.1", credentials("s3cret!"))
+            .with_spn("host/testserver")
+            .with_resolver_port(server.address().port()),
+    )
+    .await
+    .expect("WbemBackupRestore");
+    for i in 0..64 {
+        admin
+            .backup(&format!("C:\\Temp\\{i}.rec"))
+            .await
+            .expect("within the bound");
+    }
+    assert!(admin.backup("C:\\Temp\\more.rec").await.is_err());
+    admin
+        .backup("C:\\Temp\\0.rec")
+        .await
+        .expect("a file kept is written again");
+    assert_eq!(server.backups().len(), 64);
+}

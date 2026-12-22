@@ -175,6 +175,9 @@ struct Admin {
     generation: u64,
 }
 
+/// The backups, and the client records, a server keeps.
+const MAX_ADMIN_ENTRIES: usize = 64;
+
 fn lock_admin(admin: &Mutex<Admin>) -> MutexGuard<'_, Admin> {
     admin.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -329,7 +332,12 @@ impl ComObject for Login {
                     results.write_u32(wbem(WbemStatus::WBEM_E_INVALID_PARAMETER));
                     return Ok(());
                 };
-                self.0.admin().clients.push((machine, process_id));
+                // A record of the clients that said who they are: the latest ones, bounded.
+                let mut admin = self.0.admin();
+                if admin.clients.len() >= MAX_ADMIN_ENTRIES {
+                    admin.clients.remove(0);
+                }
+                admin.clients.push((machine, process_id));
                 results.write_u32(0);
                 return Ok(());
             }
@@ -468,9 +476,19 @@ impl ComObject for BackupRestore {
         let hresult = match opnum {
             OPNUM_BACKUP => {
                 let (file, _flags) = ironwmi_pdu::read_file_request(params).map_err(bad)?;
-                let snapshot = self.0.repository().snapshot();
-                self.0.admin().backups.insert(file.to_ascii_lowercase(), snapshot);
-                WbemStatus::WBEM_S_NO_ERROR
+                // Each backup is a whole copy of the repository, kept in memory: bounded.
+                let file = file.to_ascii_lowercase();
+                let full = {
+                    let admin = self.0.admin();
+                    admin.backups.len() >= MAX_ADMIN_ENTRIES && !admin.backups.contains_key(&file)
+                };
+                if full {
+                    WbemStatus::WBEM_E_QUOTA_VIOLATION
+                } else {
+                    let snapshot = self.0.repository().snapshot();
+                    self.0.admin().backups.insert(file, snapshot);
+                    WbemStatus::WBEM_S_NO_ERROR
+                }
             }
             OPNUM_RESTORE => {
                 let (file, flags) = ironwmi_pdu::read_file_request(params).map_err(bad)?;
@@ -2281,6 +2299,9 @@ impl Services {
     }
 }
 
+/// The asynchronous operations a server runs at once.
+const MAX_ASYNC_OPERATIONS: usize = 256;
+
 /// Starts delivering `delivery` to `sink` in a task: the HRESULT of the call that starts it.
 fn start_delivery(context: &Context, sink: ObjRef, delivery: WbemResult<Delivery>) -> u32 {
     let (Some(std), Some(resolver)) = (sink.std().copied(), callback_resolver(&sink)) else {
@@ -2289,11 +2310,19 @@ fn start_delivery(context: &Context, sink: ObjRef, delivery: WbemResult<Delivery
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return wbem(WbemStatus::WBEM_E_FAILED);
     };
-    context
-        .operations
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(std.ipid, false);
+    {
+        let mut operations = context.operations.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each runs in its own task until it ends or is cancelled (event subscriptions do not end): bounded, as
+        // WinRM bounds its enumerations and subscriptions.
+        if operations.len() >= MAX_ASYNC_OPERATIONS {
+            return wbem(WbemStatus::WBEM_E_QUOTA_VIOLATION);
+        }
+        // Operations are known by their sink, which CancelAsyncCall names: one sink, one operation.
+        if operations.contains_key(&std.ipid) {
+            return wbem(WbemStatus::WBEM_E_INVALID_PARAMETER);
+        }
+        operations.insert(std.ipid, false);
+    }
     runtime.spawn(deliver(context.clone(), sink, std.ipid, resolver, delivery));
     0
 }

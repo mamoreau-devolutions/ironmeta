@@ -130,7 +130,28 @@ pub struct EnumerationPage {
     pub context: Option<String>,
 }
 
+/// The pages in a row with no items and a context that a client pulls before giving up on an enumeration: a
+/// server answering every `Pull` with an empty page would otherwise keep the client pulling forever (WinRM
+/// answers a `Pull` with no items in time with a `w:TimedOut` fault instead).
+pub const MAX_EMPTY_PAGES: u32 = 64;
+
 impl EnumerationPage {
+    /// Counts this page in `empty`, the pages in a row with no items: an error once a context has followed
+    /// [`MAX_EMPTY_PAGES`] of them.
+    pub fn check_progress(&self, empty: &mut u32) -> Result<()> {
+        if !self.items.is_empty() || self.context.is_none() {
+            *empty = 0;
+            return Ok(());
+        }
+        *empty += 1;
+        if *empty > MAX_EMPTY_PAGES {
+            return Err(Error::Protocol(format!(
+                "the server sent {MAX_EMPTY_PAGES} empty enumeration pages in a row"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn decode(document: &str) -> Result<Self> {
         let body = body(document)?;
         let response = body
@@ -314,6 +335,28 @@ mod tests {
     }
 
     use super::*;
+
+    // A server answering every Pull with a context and no items used to keep the clients pulling forever.
+    #[test]
+    fn empty_pages_in_a_row_end_the_enumeration() {
+        let empty = EnumerationPage {
+            items: vec![],
+            context: Some("uuid:1".into()),
+        };
+        let mut streak = 0;
+        for _ in 0..MAX_EMPTY_PAGES {
+            empty.check_progress(&mut streak).unwrap();
+        }
+        assert!(empty.check_progress(&mut streak).is_err());
+        // Items, or the end, start the count again.
+        let mut streak = MAX_EMPTY_PAGES;
+        let full = EnumerationPage {
+            items: vec![Instance::new("C", "")],
+            context: Some("uuid:1".into()),
+        };
+        full.check_progress(&mut streak).unwrap();
+        assert_eq!(streak, 0);
+    }
 
     const ENVELOPE: &str = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="a" xmlns:w="w" xmlns:n="n"><s:Header/><s:Body>"#;
 
