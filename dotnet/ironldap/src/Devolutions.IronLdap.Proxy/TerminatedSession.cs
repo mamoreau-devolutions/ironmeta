@@ -349,7 +349,18 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
         try
         {
             var upstream = await UpstreamAsync(_isBound).ConfigureAwait(false);
-            exchange = upstream.Send(operation, message.Controls);
+            try
+            {
+                exchange = upstream.Send(operation, message.Controls);
+            }
+            catch (LdapConnectionClosedException)
+            {
+                // Closed since it was looked at: the server got nothing. A request that did go out is not sent again, as
+                // the server may have run it.
+                await DisposeUpstreamAsync().ConfigureAwait(false);
+                upstream = await UpstreamAsync(_isBound).ConfigureAwait(false);
+                exchange = upstream.Send(operation, message.Controls);
+            }
         }
         catch (Exception e) when (!_stop.IsCancellationRequested)
         {

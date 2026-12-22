@@ -6,6 +6,10 @@
 
 mod common;
 
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use ironldap_connector::acceptor::NtlmUser;
@@ -20,6 +24,7 @@ use picky::signature::SignatureAlgorithm;
 use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
 use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 
 const BASE: &str = "DC=example,DC=com";
@@ -759,61 +764,182 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
 }
 
+/// A connection to a test server in memory, which can end without its user knowing it: until it sends something, which
+/// is lost.
+struct Link {
+    stream: tokio::io::DuplexStream,
+    lost: Arc<AtomicBool>,
+    ended: bool,
+}
+
+impl AsyncRead for Link {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.ended {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Link {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        if self.lost.load(Ordering::SeqCst) {
+            self.ended = true;
+            cx.waker().wake_by_ref();
+            return Poll::Ready(Ok(buf.len()));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Closed by its user: `Links::cut` waits for it.
+        self.lost.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The server side of a [`Link`], and its mark for what is lost.
+type Opened = (tokio::task::AbortHandle, Arc<AtomicBool>);
+
+/// The connections to a test server in memory.
+#[derive(Clone)]
+struct Links {
+    server: Server,
+    opened: Arc<Mutex<Vec<Opened>>>,
+}
+
+impl Links {
+    fn new() -> Self {
+        let directory = Directory::new()
+            .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+            .with_entry(ADMIN, [("objectClass", vec!["user"]), ("userPassword", vec![PASSWORD])]);
+        Self {
+            server: Server::new(directory, ServerConfig::default()),
+            opened: Arc::default(),
+        }
+    }
+
+    fn open(&self) -> Link {
+        let (stream, end) = tokio::io::duplex(64 * 1024);
+        let server = self.server.clone();
+        let serving = tokio::spawn(async move { server.serve(end).await }).abort_handle();
+        let lost = Arc::new(AtomicBool::new(false));
+        self.opened.lock().unwrap().push((serving, Arc::clone(&lost)));
+        Link {
+            stream,
+            lost,
+            ended: false,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.opened.lock().unwrap().len()
+    }
+
+    fn last(&self) -> Opened {
+        self.opened.lock().unwrap().last().unwrap().clone()
+    }
+
+    /// The server closes the last connection. Waits until its user has closed it too.
+    async fn cut(&self) {
+        let (serving, closed) = self.last();
+        serving.abort();
+        while !closed.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The same, but its user learns it only as it sends something.
+    fn cut_unnoticed(&self) {
+        self.last().1.store(true, Ordering::SeqCst);
+    }
+
+    /// A client of a proxy to the server; `given` for a proxy that has one connection.
+    async fn client(&self, auth: Auth, given: bool) -> Client {
+        let links = self.clone();
+        let mut upstream = client_config(0, TlsMode::None, None, simple());
+        upstream.connector = Some(ironldap_tokio::Connector::new(move |_, _| {
+            let link = links.open();
+            async move { Ok(link) }
+        }));
+        let config = ProxyConfig::new(upstream);
+        let (client, end) = tokio::io::duplex(64 * 1024);
+        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        let link = given.then(|| self.open());
+        tokio::spawn(async move {
+            match link {
+                Some(link) => proxy::terminate_streams(end, link, &config, accept, forward).await,
+                None => proxy::terminate(end, &config, accept, forward).await,
+            }
+        });
+        Client::connect_with_stream(client, &client_config(0, TlsMode::None, None, auth))
+            .await
+            .unwrap()
+    }
+}
+
+fn assert_unavailable<T>(result: ironldap_tokio::Result<T>) {
+    let error = result.err().unwrap();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+}
+
 /// A server closes connections (Active Directory, after 15 idle minutes): the proxy opens and binds another one for the
 /// client's next request or bind. On a connection the caller gave, there is no other: the client's bind fails.
 #[tokio::test]
 async fn credential_injection_after_the_server_closed() {
-    use std::time::Duration;
-
-    let (server, _) = start_server(None).await;
-    // Forwards to the server, each connection until told to cut it.
-    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let forwarded = forwarder.local_addr().unwrap().port();
-    let cut = Arc::new(tokio::sync::Notify::new());
-    let cutting = Arc::clone(&cut);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut inbound, _)) = forwarder.accept().await else {
-                continue;
-            };
-            let cut = Arc::clone(&cutting);
-            tokio::spawn(async move {
-                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
-                tokio::select! {
-                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
-                    () = cut.notified() => {}
-                }
-            });
-        }
-    });
-    let close = || async {
-        cut.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
-    let upstream = client_config(forwarded, TlsMode::None, None, simple());
-    let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream.clone())).await;
-    let to_proxy = client_config(port, TlsMode::None, None, gateway("token"));
-    let client = common::connect(&to_proxy).await.unwrap();
+    let links = Links::new();
+    let client = links.client(gateway("token"), false).await;
     for _ in 0..2 {
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
-        close().await;
+        links.cut().await;
     }
     client.rebind(gateway("token")).await.unwrap();
+    assert_eq!(links.count(), 3);
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    assert_eq!(links.count(), 3);
+
+    let client = links.client(gateway("token"), true).await;
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    links.cut().await;
+    assert_unavailable(client.who_am_i().await);
+    assert_unavailable(client.rebind(gateway("token")).await);
+    assert_eq!(links.count(), 4);
+}
+
+/// The proxy learns that the server closed the connection only as it uses it. A bind of its own goes to a new one; a
+/// request fails, once, since the server may have run it.
+#[tokio::test]
+async fn credential_injection_before_the_proxy_knows_that_the_server_closed() {
+    let links = Links::new();
+    let client = links.client(Auth::None, false).await;
+    client.root_dse().await.unwrap();
+    links.cut_unnoticed();
+    client.rebind(gateway("token")).await.unwrap();
+    assert_eq!(links.count(), 2);
     assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
 
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", forwarded)).await.unwrap();
-    let (client_side, proxy_side) = tokio::io::duplex(64 * 1024);
-    tokio::spawn(async move {
-        let config = ProxyConfig::new(upstream);
-        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
-        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
-        proxy::terminate_streams(proxy_side, stream, &config, accept, forward).await
-    });
-    let client = Client::connect_with_stream(client_side, &to_proxy).await.unwrap();
+    links.cut_unnoticed();
+    assert_unavailable(client.who_am_i().await);
+    assert_eq!(links.count(), 2);
     assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
-    close().await;
-    let error = client.rebind(gateway("token")).await.unwrap_err();
-    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+    assert_eq!(links.count(), 3);
+
+    // There is no other connection than the given one.
+    let client = links.client(Auth::None, true).await;
+    client.root_dse().await.unwrap();
+    links.cut_unnoticed();
+    assert_unavailable(client.rebind(gateway("token")).await);
+    assert_eq!(links.count(), 4);
 }
 
 /// Credential injection has at most `max_requests_in_flight` requests of a client at the server; the next ones

@@ -6,7 +6,9 @@ using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Proxy;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Core;
 using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Proxy;
@@ -195,7 +197,7 @@ internal class Authenticator : LdapProxyAuthenticator
     }
 }
 
-/// <summary>Forwards TCP connections to a server; counts them, delays them, and cuts them.</summary>
+/// <summary>Forwards TCP connections to a server; counts them, and delays them.</summary>
 internal sealed class Forwarder : IAsyncDisposable
 {
     private readonly CancellationTokenSource _stop = new();
@@ -229,21 +231,46 @@ internal sealed class Forwarder : IAsyncDisposable
 
     public int Connections => Volatile.Read(ref _connections);
 
-    public void Cut()
-    {
-        lock (_streams)
-        {
-            _streams.ForEach(stream => stream.Dispose());
-            _streams.Clear();
-        }
-    }
-
     public async ValueTask DisposeAsync()
     {
         await _stop.CancelAsync();
-        Cut();
+        lock (_streams)
+        {
+            _streams.ForEach(stream => stream.Dispose());
+        }
+
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _serving[0]);
         _listeners.ForEach(listener => listener.Dispose());
         _stop.Dispose();
     }
+}
+
+/// <summary>Connects to a test server in memory, and cuts the last connection.</summary>
+internal sealed class CuttingConnector(TestServer server) : IStreamConnector
+{
+    private (Duplex Client, Duplex Server) _last;
+
+    public int Connections { get; private set; }
+
+    public ValueTask<ConnectedStream> ConnectAsync(
+        string host,
+        int port,
+        CancellationToken cancellationToken = default)
+    {
+        _last = Duplex.Create();
+        _ = server.Server.ServeAsync(_last.Server, cancellationToken: CancellationToken.None);
+        Connections++;
+        return new(new ConnectedStream(_last.Client));
+    }
+
+    /// <summary>The server closes the connection. Waits until its user has closed it too.</summary>
+    public async Task CutAsync()
+    {
+        var (client, end) = _last;
+        await end.DisposeAsync();
+        await client.Disposed.WaitAsync(ScriptedServer.Patience);
+    }
+
+    /// <summary>The same, but its user learns it only as it sends something, which is lost.</summary>
+    public void CutUnnoticed() => _last.Client.Lose(_last.Server);
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -227,37 +228,107 @@ public sealed class TerminateTests : IDisposable
     public async Task AfterTheServerClosed()
     {
         await using var server = Start();
-        await using var forwarder = new Forwarder(server.Port);
-        var options = Options(server, Simple);
-        options = options with { Upstream = options.Upstream with { Port = forwarder.Port } };
-        await using var proxy = Terminate(options);
-        await using var client = await ConnectAsync(proxy.Port, LdapTlsMode.None, Token());
-        for (var i = 0; i < 2; i++)
+        var connector = new CuttingConnector(server);
+        await using (var client = await ConnectAsync(connector, Token()))
         {
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+                await connector.CutAsync();
+            }
+
+            await client.BindAsync(Token());
+            Assert.Equal(3, connector.Connections);
             Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
-            forwarder.Cut();
-            await Task.Delay(200);
+            Assert.Equal(3, connector.Connections);
         }
 
+        await using var given = await ConnectAsync(connector, Token(), isGiven: true);
+        Assert.Equal($"dn:{Admin}", await given.WhoAmIAsync());
+        await connector.CutAsync();
+        await given.WhoAmIAsync().AssertFailsAsync(ResultCode.Unavailable);
+        await given.BindAsync(Token()).AssertFailsAsync(ResultCode.Unavailable);
+        Assert.Equal(4, connector.Connections);
+    }
+
+    /// <summary>
+    /// The proxy learns that the server closed the connection only as it uses it. A bind of its own goes to a new one; a
+    /// request fails, once, since the server may have run it.
+    /// </summary>
+    [Fact]
+    public async Task BeforeTheProxyKnowsThatTheServerClosed()
+    {
+        await using var server = Start();
+        var connector = new CuttingConnector(server);
+        await using var client = await ConnectAsync(connector, null);
+        await client.ReadRootDseAsync();
+        connector.CutUnnoticed();
         await client.BindAsync(Token());
+        Assert.Equal(2, connector.Connections);
         Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
 
-        var (stream, end) = Duplex.Create();
-        var serving = new LdapProxy(options).TerminateAsync(
-            end,
-            await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", forwarder.Port),
-            new Authenticator());
-        await using (var given = await LdapClient.ConnectAsync(
-            new ConnectedStream(stream),
-            Options(0, LdapTlsMode.None, Token())))
+        connector.CutUnnoticed();
+        await client.WhoAmIAsync().AssertFailsAsync(ResultCode.Unavailable);
+        Assert.Equal(2, connector.Connections);
+        Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+        Assert.Equal(3, connector.Connections);
+
+        // There is no other connection than the given one.
+        await using var given = await ConnectAsync(connector, null, isGiven: true);
+        await given.ReadRootDseAsync();
+        connector.CutUnnoticed();
+        await given.BindAsync(Token()).AssertFailsAsync(ResultCode.Unavailable);
+        Assert.Equal(4, connector.Connections);
+    }
+
+    /// <summary>
+    /// The server closes the connection as a request comes: it fails when it may have reached the server, and never
+    /// because the proxy found the connection closed too late.
+    /// </summary>
+    [Fact]
+    public async Task AsTheServerCloses()
+    {
+        await using var server = Start();
+        var connector = new CuttingConnector(server);
+        var failures = new ConcurrentQueue<Exception>();
+        await using var client = await ConnectAsync(connector, Token(), onFailure: failures.Enqueue);
+        for (var i = 0; i < 5000; i++)
         {
-            Assert.Equal($"dn:{Admin}", await given.WhoAmIAsync());
-            forwarder.Cut();
-            await Task.Delay(200);
-            await given.BindAsync(Token()).AssertFailsAsync(ResultCode.Unavailable);
+            // On a new connection, which must work.
+            Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+            var spins = i % 100 * 20;
+            var cutting = Task.Run(() =>
+            {
+                Thread.SpinWait(spins);
+                return connector.CutAsync();
+            });
+            Assert.True(await client.WhoAmIAsync().CodeAsync() is var code
+                && (code == ResultCode.Success || code == ResultCode.Unavailable));
+            await cutting;
         }
 
-        await serving.WaitAsync(ScriptedServer.Patience);
+        Assert.Empty(failures);
+    }
+
+    /// <summary>A client of a proxy whose connections to the server are those of the connector, all in memory.</summary>
+    private async Task<LdapClient> ConnectAsync(
+        CuttingConnector connector,
+        LdapAuthentication? authentication,
+        bool isGiven = false,
+        Action<Exception>? onFailure = null)
+    {
+        var proxy = new LdapProxy(new LdapProxyOptions
+        {
+            Upstream = Options(0, LdapTlsMode.None, Simple) with { Connector = connector },
+            OnFailure = onFailure,
+        });
+        var (stream, end) = Duplex.Create();
+        _ = isGiven
+            ? proxy.TerminateAsync(end, await connector.ConnectAsync("", 0), new Authenticator())
+            : proxy.TerminateAsync(end, new Authenticator());
+        return await LdapClient.ConnectAsync(
+            new ConnectedStream(stream),
+            Options(0, LdapTlsMode.None, authentication));
     }
 
     /// <summary>Requests past the limit wait their turn, and an abandon makes room.</summary>

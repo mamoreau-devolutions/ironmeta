@@ -290,11 +290,39 @@ impl Client {
     /// and StartTLS are refused, since they change the connection itself. Each response must come within the
     /// operation timeout; for a long-lived search, such as a change notification, see [`Exchange::set_timeout`].
     pub fn send(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<Exchange> {
+        self.send_or_return(op, controls).map_err(Unsent::into_error)
+    }
+
+    /// As [`Client::send`]; gives the request back when the connection was closed before it, so that nothing was sent.
+    pub(crate) fn send_or_return(
+        &self,
+        op: ProtocolOp,
+        controls: Vec<Control>,
+    ) -> core::result::Result<Exchange, Unsent> {
         if let Some(reason) = request_refusal(&op) {
-            return Err(Error::Config(reason.to_owned()));
+            return Err(Unsent::Refused(Error::Config(reason.to_owned())));
+        }
+        let Ok(id) = self.next_id() else {
+            return Err(Unsent::Closed(Box::new((op, controls))));
+        };
+        let (route, receiver) = mpsc::unbounded_channel();
+        let command = Command::Send {
+            message: LdapMessage::new(id, op).with_controls(controls),
+            route: Some(route),
+            bind: false,
+        };
+        if let Err(mpsc::error::SendError(command)) = self.inner.commands.send(command) {
+            return Err(match command {
+                Command::Send { message, .. } => Unsent::Closed(Box::new((message.protocol_op, message.controls))),
+                _ => Unsent::Refused(Error::Closed(String::from("the connection is closed"))),
+            });
         }
         Ok(Exchange {
-            pending: Some(self.submit(op, controls)?),
+            pending: Some(Pending {
+                id,
+                receiver,
+                timeout: self.inner.operation_timeout,
+            }),
             client: self.clone(),
         })
     }
@@ -907,4 +935,21 @@ fn batch_messages(requests: Vec<(ProtocolOp, Vec<Control>)>) -> Vec<LdapMessage>
         .zip(requests)
         .map(|(id, (op, controls))| LdapMessage::new(id, op).with_controls(controls))
         .collect()
+}
+
+/// Why [`Client::send_or_return`] sent nothing.
+pub(crate) enum Unsent {
+    /// Not a request to send this way.
+    Refused(Error),
+    /// The connection was closed before: the request.
+    Closed(Box<(ProtocolOp, Vec<Control>)>),
+}
+
+impl Unsent {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Refused(error) => error,
+            Self::Closed(..) => Error::Closed(String::from("the connection is closed")),
+        }
+    }
 }

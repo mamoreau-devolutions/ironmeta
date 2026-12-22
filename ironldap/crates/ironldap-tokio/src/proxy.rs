@@ -46,16 +46,17 @@ use ironldap_connector::{
 };
 use ironldap_pdu::extended::START_TLS_OID;
 use ironldap_pdu::{
-    Authentication, BindRequest, BindResponse, ExtendedResponse, LdapMessage, LdapResult, ProtocolOp, ResultCode,
-    SearchScope, decode_exact, encode_sicily_response, encode_vec, message_len,
+    Authentication, BindRequest, BindResponse, Control, ExtendedResponse, LdapMessage, LdapResult, ProtocolOp,
+    ResultCode, SearchScope, decode_exact, encode_sicily_response, encode_vec, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::mpsc;
 
+use crate::client::Unsent;
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{MAX_MESSAGE_LEN, Setup};
 use crate::transport::{self, BoxedStream as Boxed};
-use crate::{Client, Error, Result, tls};
+use crate::{Client, Error, Exchange, Result, tls};
 
 /// Settings of the proxy.
 #[derive(Debug, Clone)]
@@ -688,6 +689,31 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         }
     }
 
+    /// The server closed the connection: the next use opens another, unless the caller gave this one.
+    fn lose_upstream(&mut self) {
+        tracing::debug!(self.dials, "the server closed the connection");
+        self.upstream = if self.dials {
+            Upstream::Unconnected(None)
+        } else {
+            Upstream::Failed
+        };
+    }
+
+    /// Sends a request to the server.
+    async fn forward(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Exchange> {
+        match self.upstream(self.bound).await?.send_or_return(op, controls) {
+            Ok(exchange) => Ok(exchange),
+            Err(Unsent::Refused(error)) => Err(error),
+            // Closed since it was looked at: the server got nothing. A request that did go out is not sent again, as the
+            // server may have run it.
+            Err(Unsent::Closed(request)) => {
+                let (op, controls) = *request;
+                self.lose_upstream();
+                self.upstream(self.bound).await?.send(op, controls)
+            }
+        }
+    }
+
     /// The connection to the server, opened (and, with `bind`, bound) now if it is not yet.
     async fn upstream(&mut self, bind: bool) -> Result<Client> {
         let auth = self
@@ -697,12 +723,34 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         let anonymous_server = matches!(auth, Auth::None);
         // Servers close idle connections. Kept, the closed one would fail every request from now on.
         if self.upstream.client().is_some_and(Client::is_closed) {
-            tracing::debug!(self.dials, "the server closed the connection");
-            self.upstream = if self.dials {
-                Upstream::Unconnected(None)
-            } else {
-                Upstream::Failed
+            self.lose_upstream();
+        }
+        // Bound already, but as another client; or not yet, for a rootDSE read before the bind.
+        let binds_again = bind
+            && match &self.upstream {
+                Upstream::Anonymous(_) => !anonymous_server,
+                Upstream::Bound(_) => self.rebind_upstream,
+                Upstream::Unconnected(_) | Upstream::Failed => false,
             };
+        if binds_again && let Some(client) = self.upstream.client().cloned() {
+            // After a failure, it is bound as nobody.
+            self.upstream = Upstream::Anonymous(client.clone());
+            let bound = client
+                .rebind(if anonymous_server {
+                    Auth::Anonymous
+                } else {
+                    auth.clone()
+                })
+                .await;
+            match bound {
+                Ok(()) => {
+                    self.rebind_upstream = false;
+                    self.upstream = Upstream::Bound(client);
+                }
+                // The server had closed it, which only shows now: a new connection does.
+                Err(Error::Closed(_)) if self.dials => self.lose_upstream(),
+                Err(error) => return Err(error),
+            }
         }
         match core::mem::replace(&mut self.upstream, Upstream::Failed) {
             Upstream::Unconnected(stream) => {
@@ -732,31 +780,6 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 } else {
                     Upstream::Anonymous(client.clone())
                 };
-                Ok(client)
-            }
-            Upstream::Anonymous(client) if bind && !anonymous_server => {
-                if let Err(error) = client.rebind(auth).await {
-                    self.upstream = Upstream::Anonymous(client);
-                    return Err(error);
-                }
-                self.rebind_upstream = false;
-                self.upstream = Upstream::Bound(client.clone());
-                Ok(client)
-            }
-            // The client is someone else now, with other credentials at the server.
-            Upstream::Bound(client) if bind && self.rebind_upstream => {
-                let rebound = if anonymous_server {
-                    client.rebind(Auth::Anonymous).await
-                } else {
-                    client.rebind(auth).await
-                };
-                if let Err(error) = rebound {
-                    // The server connection is no longer bound as anyone.
-                    self.upstream = Upstream::Anonymous(client);
-                    return Err(error);
-                }
-                self.rebind_upstream = false;
-                self.upstream = Upstream::Bound(client.clone());
                 Ok(client)
             }
             Upstream::Failed => Err(Error::Closed(String::from("the connection to the server failed"))),
@@ -1313,11 +1336,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     &op,
                     LdapResult::new(ResultCode::UNAVAILABLE, "the connection to the server failed"),
                 );
-                let sent = match self.upstream(self.bound).await {
-                    Ok(upstream) => upstream.send(op, message.controls),
-                    Err(error) => Err(error),
-                };
-                let mut exchange = match sent {
+                let mut exchange = match self.forward(op, message.controls).await {
                     Ok(exchange) => exchange,
                     Err(error) => {
                         tracing::debug!(%error, "request not sent to the server");

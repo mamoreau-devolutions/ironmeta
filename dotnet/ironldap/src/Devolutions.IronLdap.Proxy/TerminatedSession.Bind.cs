@@ -57,6 +57,24 @@ internal sealed partial class TerminatedSession
             await DisposeUpstreamAsync().ConfigureAwait(false);
         }
 
+        if (_upstream is not null && bind && (_isUpstreamBound ? _mustRebind : authentication is not null))
+        {
+            // After a failure, it is bound as nobody.
+            _isUpstreamBound = false;
+            try
+            {
+                await _upstream.BindAsync(authentication ?? LdapAuthentication.Anonymous, _stop.Token)
+                    .ConfigureAwait(false);
+                _isUpstreamBound = true;
+                _mustRebind = false;
+            }
+            catch (LdapConnectionClosedException) when (_dials)
+            {
+                // The server had closed it, which only shows now: a new connection does.
+                await DisposeUpstreamAsync().ConfigureAwait(false);
+            }
+        }
+
         if (_upstream is null)
         {
             var options = Options.Upstream with
@@ -79,15 +97,6 @@ internal sealed partial class TerminatedSession
             }
 
             _isUpstreamBound = bind || authentication is null;
-            _mustRebind = false;
-        }
-        else if (bind && (_isUpstreamBound ? _mustRebind : authentication is not null))
-        {
-            // After a failure, it is bound as nobody.
-            _isUpstreamBound = false;
-            await _upstream.BindAsync(authentication ?? LdapAuthentication.Anonymous, _stop.Token)
-                .ConfigureAwait(false);
-            _isUpstreamBound = true;
             _mustRebind = false;
         }
 

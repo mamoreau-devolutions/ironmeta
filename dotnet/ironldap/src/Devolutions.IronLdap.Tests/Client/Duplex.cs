@@ -7,6 +7,8 @@ internal sealed class Duplex : Stream
 {
     private readonly Stream _input;
     private readonly Stream _output;
+    private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile Duplex? _lost;
 
     private Duplex(PipeReader input, PipeWriter output)
     {
@@ -28,6 +30,9 @@ internal sealed class Duplex : Stream
         set => throw new NotSupportedException();
     }
 
+    /// <summary>Done once this end is disposed.</summary>
+    public Task Disposed => _disposed.Task;
+
     public static (Duplex Client, Duplex Server) Create(int capacity = 64 * 1024)
     {
         var options = new PipeOptions(pauseWriterThreshold: capacity, resumeWriterThreshold: capacity / 2);
@@ -35,14 +40,25 @@ internal sealed class Duplex : Stream
         return (new Duplex(down.Reader, up.Writer), new Duplex(up.Reader, down.Writer));
     }
 
+    /// <summary>The peer is gone, but this end learns it only as it writes, and what it writes is lost.</summary>
+    public void Lose(Duplex peer) => _lost = peer;
+
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
         _input.ReadAsync(buffer, cancellationToken);
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
         _input.ReadAsync(buffer, offset, count, cancellationToken);
 
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-        _output.WriteAsync(buffer, cancellationToken);
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_lost is { } peer)
+        {
+            peer.Dispose();
+            return default;
+        }
+
+        return _output.WriteAsync(buffer, cancellationToken);
+    }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
         _output.WriteAsync(buffer, offset, count, cancellationToken);
@@ -65,5 +81,6 @@ internal sealed class Duplex : Stream
         _input.Dispose();
         _output.Dispose();
         base.Dispose(disposing);
+        _disposed.TrySetResult();
     }
 }
