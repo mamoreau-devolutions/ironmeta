@@ -71,6 +71,10 @@ struct Channel {
     refused: bool,
     /// The server opened it: a forwarded connection, which has no command to exit.
     forwarded: bool,
+    /// A `session` channel: the only ones that take the client's requests.
+    session: bool,
+    /// A program was started on it: no other can be.
+    started: bool,
     up: Stream,
     down: Stream,
     stderr: Stream,
@@ -87,6 +91,8 @@ impl Channel {
             server,
             refused: false,
             forwarded: client.is_none(),
+            session: false,
+            started: false,
             up: Stream::default(),
             down: Stream::default(),
             stderr: Stream::default(),
@@ -288,6 +294,12 @@ impl Session {
             ServerEvent::DirectTcpip { channel, port, .. } => {
                 self.channels[port as usize].server = Some(channel);
             }
+            ServerEvent::SessionRequest {
+                channel,
+                request: ChannelRequestKind::Env { name, value },
+            } if name == "INDEX" => {
+                self.channels[value.parse::<usize>().unwrap()].server = Some(channel);
+            }
             ServerEvent::Data { channel, data } => {
                 let (i, channel) = self.by_server(channel);
                 assert!(!channel.up.close_received, "data after the close");
@@ -309,6 +321,18 @@ impl Session {
     fn client_event(&mut self, event: Event) {
         match event {
             Event::Authenticated => self.authenticated = true,
+            // A session says which one it is before anything else.
+            Event::ChannelOpened(id) => {
+                let (index, channel) = self.by_client(id);
+                if channel.session {
+                    channel.requests.push_back(true);
+                    let request = ChannelRequestKind::Env {
+                        name: "INDEX".to_owned(),
+                        value: index.to_string(),
+                    };
+                    self.client.channel_request(id, request, true).unwrap();
+                }
+            }
             Event::ChannelOpenFailed { channel, .. } => self.by_client(channel).1.refused = true,
             Event::ForwardedChannelOpened {
                 channel,
@@ -374,6 +398,13 @@ impl Session {
 
     async fn step(&mut self, rng: &mut Rng) {
         match rng.below(20) {
+            0 if self.channels.len() < MAX_CHANNELS as usize && rng.below(2) == 0 => {
+                let client = self.client.open_channel(ChannelType::Session).unwrap();
+                self.channels.push(Channel {
+                    session: true,
+                    ..Channel::new(Some(client), None)
+                });
+            }
             0 if self.channels.len() < MAX_CHANNELS as usize => {
                 let port = self.channels.len() as u32;
                 let host = if rng.below(6) == 0 { "blocked" } else { "h" };
@@ -503,17 +534,22 @@ impl Session {
                             },
                             false,
                         ),
-                        // The test filter refuses it; the test server takes any.
+                        // The test filter refuses it; the test server takes one per session.
                         _ => (
                             ChannelRequestKind::Exec {
                                 command: "forbidden".to_owned(),
                             },
-                            !proxied,
+                            !proxied && !channel.started,
                         ),
                     };
+                    let answer = answer && channel.session;
+                    let starts = answer && matches!(request, ChannelRequestKind::Exec { .. });
                     let want_reply = rng.below(3) != 0;
-                    if self.client.channel_request(client, request, want_reply).is_ok() && want_reply {
-                        channel.requests.push_back(answer);
+                    if self.client.channel_request(client, request, want_reply).is_ok() {
+                        channel.started |= starts;
+                        if want_reply {
+                            channel.requests.push_back(answer);
+                        }
                     }
                 }
                 21 => channel.up.eof_sent |= self.client.send_eof(client).is_ok(),

@@ -86,7 +86,6 @@ fn can_verify(algorithm: &str, public_key: &[u8]) -> bool {
 
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
-const MAX_PREAMBLE: usize = 64 * 1024;
 /// `SSH_EXTENDED_DATA_STDERR`.
 const EXTENDED_DATA_STDERR: u32 = 1;
 
@@ -387,6 +386,10 @@ enum Kex {
 struct Channel {
     /// Whether the client confirmed the channel (always, for channels it opened).
     confirmed: bool,
+    /// Whether it is a `session` channel, which programs run on.
+    session: bool,
+    /// Whether `exec`, `shell` or `subsystem` was accepted.
+    started: bool,
     remote_id: u32,
     remote_window: u32,
     remote_max_packet: u32,
@@ -747,6 +750,8 @@ impl ServerConnector {
             id,
             Channel {
                 confirmed: false,
+                session: false,
+                started: false,
                 remote_id: 0,
                 remote_window: 0,
                 remote_max_packet: 1,
@@ -801,6 +806,18 @@ impl ServerConnector {
         }
     }
 
+    /// The channel of a message from the client. Until the client confirmed one we opened, it has nothing to say on
+    /// it but that or a refusal, and our answer would go to another channel: we do not know its number yet.
+    fn confirmed_channel(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
+        let channel = self.channel_mut(id)?;
+        if !channel.confirmed {
+            return Err(ConnectorError::protocol(format!(
+                "a message on channel {id} before its confirmation"
+            )));
+        }
+        Ok(channel)
+    }
+
     fn channel_mut(&mut self, id: u32) -> ConnectorResult<&mut Channel> {
         self.channels
             .get_mut(&id)
@@ -808,30 +825,23 @@ impl ServerConnector {
     }
 
     fn read_identification(&mut self) -> ConnectorResult<bool> {
-        loop {
-            match read_version_line(&self.input) {
-                Ok((line, consumed)) => {
-                    let line = match line {
-                        VersionLine::Identification(identification) => Some(identification.to_line()),
-                        VersionLine::Other(_) => None,
-                    };
-                    self.input.drain(..consumed);
-                    if let Some(line) = line {
-                        if !line.starts_with("SSH-2.0-") {
-                            return Err(ConnectorError::protocol("the client does not speak SSH 2.0"));
-                        }
-                        self.client_identification = Some(line);
-                        return Ok(true);
-                    }
+        match read_version_line(&self.input) {
+            Ok((line, consumed)) => {
+                // Only a server may send other lines first (RFC 4253 section 4.2).
+                let VersionLine::Identification(identification) = line else {
+                    return Err(ConnectorError::protocol("the client's first line is no identification"));
+                };
+                let line = identification.to_line();
+                if !line.starts_with("SSH-2.0-") {
+                    return Err(ConnectorError::protocol("the client does not speak SSH 2.0"));
                 }
-                Err(e) if matches!(e.kind, DecodeErrorKind::NotEnoughBytes { .. }) => {
-                    if self.input.len() > MAX_PREAMBLE {
-                        return Err(ConnectorError::protocol("no identification line from the client"));
-                    }
-                    return Ok(false);
-                }
-                Err(e) => return Err(e.into()),
+                self.input.drain(..consumed);
+                self.client_identification = Some(line);
+                Ok(true)
             }
+            // `read_version_line` bounds the length of an unfinished line.
+            Err(e) if matches!(e.kind, DecodeErrorKind::NotEnoughBytes { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1175,6 +1185,8 @@ impl ServerConnector {
                     id,
                     Channel {
                         confirmed: true,
+                        session: open.channel_type == ChannelType::Session,
+                        started: false,
                         remote_id: open.sender_channel,
                         remote_window: open.initial_window_size,
                         remote_max_packet: open.maximum_packet_size.max(1),
@@ -1216,7 +1228,7 @@ impl ServerConnector {
             }
             Message::ChannelRequest(request) if self.config.delegate => {
                 let id = request.recipient_channel;
-                self.channel_mut(id)?;
+                self.confirmed_channel(id)?;
                 self.events.push_back(ServerEvent::ChannelRequest {
                     channel: ChannelId(id),
                     request: request.request,
@@ -1239,9 +1251,17 @@ impl ServerConnector {
             }
             Message::ChannelRequest(request) => {
                 let id = request.recipient_channel;
-                let open = self.channel_mut(id)?;
+                let open = self.confirmed_channel(id)?;
                 let (remote_id, close_sent) = (open.remote_id, open.close_sent);
+                let starts = matches!(
+                    request.request,
+                    ChannelRequestKind::Exec { .. } | ChannelRequestKind::Shell | ChannelRequestKind::Subsystem { .. }
+                );
+                // Every request below is for a session, and only one program runs on it (RFC 4254 section 6.5).
+                let refused = !open.session || (starts && open.started);
+                open.started |= starts && !refused;
                 let accepted = match request.request {
+                    _ if refused => false,
                     ChannelRequestKind::Exec { command } => {
                         self.events.push_back(ServerEvent::Exec {
                             channel: ChannelId(id),
@@ -1325,18 +1345,19 @@ impl ServerConnector {
             }
             Message::ChannelWindowAdjust(adjust) => {
                 let id = adjust.recipient_channel;
-                let channel = self.channel_mut(id)?;
+                let channel = self.confirmed_channel(id)?;
                 channel.remote_window = channel.remote_window.saturating_add(adjust.bytes_to_add);
                 self.flush_channel(id)
             }
             Message::ChannelEof(eof) => {
-                self.channel_mut(eof.recipient_channel)?;
+                self.confirmed_channel(eof.recipient_channel)?;
                 self.events
                     .push_back(ServerEvent::Eof(ChannelId(eof.recipient_channel)));
                 Ok(())
             }
             Message::ChannelClose(close) => {
                 let id = close.recipient_channel;
+                self.confirmed_channel(id)?;
                 self.close_now(id)?;
                 self.channels.remove(&id);
                 self.agent_sessions.remove(&id);
@@ -1886,6 +1907,8 @@ impl ServerConnector {
             channel.0,
             Channel {
                 confirmed: true,
+                session: open.channel_type == ChannelType::Session,
+                started: false,
                 remote_id: open.sender_channel,
                 remote_window: open.initial_window_size,
                 remote_max_packet: open.maximum_packet_size.max(1),
@@ -1998,7 +2021,7 @@ impl ServerConnector {
     /// it was granted (or a packet over the maximum) breaks the protocol, and would otherwise make the
     /// application buffer without bound.
     fn take_window(&mut self, id: u32, len: usize) -> ConnectorResult<()> {
-        let channel = self.channel_mut(id)?;
+        let channel = self.confirmed_channel(id)?;
         let len = u32::try_from(len).map_err(|_| ConnectorError::protocol("channel data too long"))?;
         if len > channel.local_window || len > LOCAL_MAX_PACKET {
             return Err(ConnectorError::protocol("the client overran the channel window"));

@@ -1580,3 +1580,152 @@ fn compression_starts_before_a_rekey_right_after_the_login() {
     }
     assert!(events.contains(&Event::Authenticated), "{events:?}");
 }
+
+fn send(client: &mut ClientConnector, message: &ironssh_pdu::Message) {
+    let payload = ironssh_pdu::encode_vec(message).expect("encode");
+    client.send_raw_payload(&payload).expect("send");
+}
+
+fn logged_in(configure: impl FnOnce(&mut ServerConfig)) -> (ClientConnector, ServerConnector) {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    configure(&mut server_config);
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("test harness");
+    for _ in 0..20 {
+        server.receive(&client.take_output()).expect("server");
+        while let Some(event) = server.poll_event() {
+            if matches!(event, ServerEvent::AuthRequest { .. }) {
+                server.accept_auth().expect("accept");
+            }
+        }
+        client.receive(&server.take_output()).expect("client");
+        while client.poll_event().is_some() {}
+    }
+    assert!(client.is_authenticated() && server.is_authenticated());
+    (client, server)
+}
+
+/// Round 15 bug: what a client sent on a channel it had not confirmed was answered on its channel 0, which may be
+/// another one, as its number was not known yet.
+#[test]
+fn messages_on_an_unconfirmed_channel_are_an_error() {
+    use ironssh_pdu::{ChannelClose, ChannelData, ChannelEof, ChannelRequest, ChannelRequestKind, ChannelWindowAdjust};
+    for delegate in [false, true] {
+        for case in 0..5 {
+            let (mut client, mut server) = logged_in(|config| config.delegate = delegate);
+            server.add_forward("localhost", 80);
+            let ChannelId(recipient_channel) = server.open_forwarded("localhost", 80, "h", 1).expect("open");
+            drop(server.take_output());
+            let message = match case {
+                0 => ironssh_pdu::Message::ChannelClose(ChannelClose { recipient_channel }),
+                1 => ironssh_pdu::Message::ChannelEof(ChannelEof { recipient_channel }),
+                2 => ironssh_pdu::Message::ChannelData(ChannelData {
+                    recipient_channel,
+                    data: b"early".to_vec(),
+                }),
+                3 => ironssh_pdu::Message::ChannelWindowAdjust(ChannelWindowAdjust {
+                    recipient_channel,
+                    bytes_to_add: 1,
+                }),
+                _ => ironssh_pdu::Message::ChannelRequest(ChannelRequest {
+                    recipient_channel,
+                    want_reply: true,
+                    request: ChannelRequestKind::Shell,
+                }),
+            };
+            send(&mut client, &message);
+            server
+                .receive(&client.take_output())
+                .expect_err("a message before the confirmation");
+            assert!(server.take_output().is_empty(), "case {case}: answered");
+        }
+    }
+}
+
+/// Runs `request` on `channel`: whether the server accepted it, and the events it had of it.
+fn ask(
+    client: &mut ClientConnector,
+    server: &mut ServerConnector,
+    channel: ChannelId,
+    request: ironssh_pdu::ChannelRequestKind,
+) -> (bool, usize) {
+    client.channel_request(channel, request, true).expect("request");
+    server.receive(&client.take_output()).expect("server");
+    let events = core::iter::from_fn(|| server.poll_event()).count();
+    client.receive(&server.take_output()).expect("client");
+    let accepted = core::iter::from_fn(|| client.poll_event()).find_map(|event| match event {
+        Event::ChannelRequestResult { success, .. } => Some(success),
+        _ => None,
+    });
+    (accepted.expect("an answer"), events)
+}
+
+fn open(client: &mut ClientConnector, server: &mut ServerConnector) {
+    server.receive(&client.take_output()).expect("server");
+    while server.poll_event().is_some() {}
+    client.receive(&server.take_output()).expect("client");
+    while client.poll_event().is_some() {}
+}
+
+/// Round 15 bug: a second `exec`, `shell` or `subsystem` on a channel was accepted; only one of them can succeed
+/// (RFC 4254 section 6.5).
+#[test]
+fn one_program_per_channel() {
+    use ironssh_pdu::ChannelRequestKind::{Env, Exec, Shell, Subsystem};
+    let (mut client, mut server) = logged_in(|_| {});
+    let first = [
+        Shell,
+        Exec {
+            command: "id".to_owned(),
+        },
+        Subsystem {
+            name: "sftp".to_owned(),
+        },
+    ];
+    for request in first.clone() {
+        let channel = client.open_session().expect("open");
+        open(&mut client, &mut server);
+        let env = Env {
+            name: "A".to_owned(),
+            value: "b".to_owned(),
+        };
+        assert_eq!(ask(&mut client, &mut server, channel, env), (true, 1));
+        assert_eq!(ask(&mut client, &mut server, channel, request), (true, 1));
+        for second in first.clone() {
+            assert_eq!(ask(&mut client, &mut server, channel, second), (false, 0));
+        }
+    }
+}
+
+/// Round 15 bug: requests for a session (a program, a terminal, agent forwarding) were accepted on the channel of a
+/// forwarded connection.
+#[test]
+fn session_requests_need_a_session() {
+    use ironssh_pdu::ChannelRequestKind::{Other, Shell};
+    let (mut client, mut server) = logged_in(|config| {
+        config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+        config.allow_agent_forwarding = true;
+    });
+    let channel = client.open_direct_tcpip("echo", 7, "h", 1).expect("open");
+    open(&mut client, &mut server);
+    let agent = Other {
+        name: "auth-agent-req@openssh.com".to_owned(),
+        data: Vec::new(),
+    };
+    for request in [Shell, agent] {
+        assert_eq!(ask(&mut client, &mut server, channel, request), (false, 0));
+    }
+}
+
+/// Round 15 bug: a client could send lines before its identification without end; only a server may send any
+/// (RFC 4253 section 4.2).
+#[test]
+fn a_client_identifies_itself_first() {
+    let mut server = ServerConnector::new(ServerConfig::new(ed25519())).expect("test harness");
+    server
+        .receive(b"GET / HTTP/1.1\r\n")
+        .expect_err("not an identification");
+}
