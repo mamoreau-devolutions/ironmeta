@@ -48,11 +48,17 @@ public sealed record SmbClientOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
-    /// Longest a request may take, from waiting for its turn to be sent and for credits to its final response (pending
-    /// ones included), from NEGOTIATE on. Null (the default) waits as long as the connection lives, which locks, change
-    /// notifications and reads of a pipe may need.
+    /// How long a request waits for the server, one minute by default (as Windows clients do): from its call, turn and
+    /// credits included, to its final response. The time starts again whenever the server answers a request sent
+    /// earlier, so that a slow link has the time to carry what is ahead. Null waits as long as the connection lives.
     /// </summary>
-    public TimeSpan? RequestTimeout { get; init; }
+    /// <remarks>
+    /// Requests that wait for something else than the server have no timeout, only their
+    /// <see cref="CancellationToken"/>: a lock that waits for its range, change notifications, what is done with an
+    /// open named pipe (except listing the shares), and the requests that a proxy passes on
+    /// (<see cref="IRequestSession.RequestRawAsync"/>).
+    /// </remarks>
+    public TimeSpan? RequestTimeout { get; init; } = TimeSpan.FromMinutes(1);
 
     /// <summary>Dialects to offer. The server picks the highest one it supports.</summary>
     public IReadOnlyList<Dialect> Dialects { get; init; } = Pdu.Dialects.All;

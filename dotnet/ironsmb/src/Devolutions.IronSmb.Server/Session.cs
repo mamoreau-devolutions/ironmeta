@@ -16,6 +16,9 @@ internal sealed class Session(ulong id) : IDisposable
 
     public SessionKeys? Keys { get; set; }
 
+    /// <summary>Whether it is that of a guest or of nobody, which nothing protects.</summary>
+    public bool IsUnproven { get; set; }
+
     public bool SigningRequired { get; set; }
 
     public bool EncryptData { get; set; }

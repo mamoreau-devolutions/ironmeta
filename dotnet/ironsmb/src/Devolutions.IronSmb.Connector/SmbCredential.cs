@@ -31,10 +31,21 @@ public sealed record SmbCredential
     /// </summary>
     public static SmbCredential CurrentUser { get; } = new();
 
+    /// <summary>
+    /// Nobody: a null session, on every platform. A server lets it do little, if it takes it at all, and nothing signs
+    /// or encrypts it. It is no guest: that is a user name which the server knows as such or does not know, given like
+    /// any other (<see cref="SessionInfo.IsGuest"/> tells).
+    /// </summary>
+    public static SmbCredential Anonymous { get; } = new() { IsAnonymous = true };
+
+    /// <summary>Whether this is <see cref="Anonymous"/>, for which the other properties mean nothing.</summary>
+    public bool IsAnonymous { get; private init; }
+
     /// <summary>Negotiate (Kerberos, falling back to NTLM) by default.</summary>
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
-    /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/>.</summary>
+    /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/> and
+    /// <see cref="Anonymous"/>.</summary>
     public NetworkCredential? Credential { get; }
 
     /// <summary>
@@ -47,8 +58,9 @@ public sealed record SmbCredential
     public string? ServicePrincipalName { get; init; }
 
     /// <summary>The security context of a new authentication to <paramref name="serverName"/>.</summary>
-    internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory) =>
-        factory.CreateClient(new ClientSecurityOptions
+    internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory) => IsAnonymous
+        ? new AnonymousContext()
+        : factory.CreateClient(new ClientSecurityOptions
         {
             Package = Package,
             Credential = Credential,
@@ -58,5 +70,7 @@ public sealed record SmbCredential
         });
 
     /// <summary>Without the password.</summary>
-    public override string ToString() => $"SmbCredential({Credential?.UserName ?? "current user"}, {Package})";
+    public override string ToString() => IsAnonymous
+        ? "SmbCredential(anonymous)"
+        : $"SmbCredential({Credential?.UserName ?? "current user"}, {Package})";
 }

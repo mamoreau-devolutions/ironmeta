@@ -20,6 +20,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     private const uint SmallMtu = 65536;
 
     private readonly Endpoint? _endpoint;
+    private readonly NetworkCredential? _connectionCredential;
     private readonly object _lock = new();
     private readonly List<SmbClient> _owned = [];
     private bool _disposed;
@@ -33,6 +34,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     {
         SecurityContextFactory = new ConnectionFactory(
             options.SecurityContextFactory ?? SspiSecurityContextFactory.Instance, connected);
+        _connectionCredential = connected.Credential;
         Connection = connection;
         ConnectionInfo = info;
         Options = options;
@@ -174,7 +176,8 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         SmbCredential credential, ulong previousSessionId = 0, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
-        using var setup = SessionSetup.Create(ConnectionInfo, credential, SecurityContextFactory, previousSessionId);
+        using var setup = SessionSetup.Create(
+            ConnectionInfo, CredentialHere(credential), SecurityContextFactory, previousSessionId);
         var step = await RunSessionSetupAsync(setup, null, false, cancellationToken).ConfigureAwait(false);
         return step is SessionStep.Established { Info: var info }
             ? new SmbSession(this, info, credential)
@@ -232,6 +235,13 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         client.Dispose();
         ObjectDisposedException.ThrowIf(true, this);
     }
+
+    /// <summary>
+    /// What authenticates as <paramref name="credential"/> on this connection: a credential that came with the
+    /// connection also takes the place of nobody. <see cref="SecurityContextFactory"/> sees to the others.
+    /// </summary>
+    internal SmbCredential CredentialHere(SmbCredential credential) =>
+        credential.IsAnonymous && _connectionCredential is { } own ? new SmbCredential(own) : credential;
 
     /// <summary>
     /// Runs a SESSION_SETUP exchange to its end. For a reauthentication, <paramref name="crypto"/> signs or encrypts

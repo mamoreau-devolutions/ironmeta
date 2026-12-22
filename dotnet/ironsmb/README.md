@@ -31,7 +31,20 @@ await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode
 `SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
 `SmbFile.AsStream` gives a stream.
 
-`SmbCredential.CurrentUser` authenticates as the current Windows user.
+`SmbCredential.CurrentUser` authenticates as the current Windows user, and `SmbCredential.Anonymous` as nobody, on every
+platform. A guest is a user name that the server makes one of (`SessionInfo.IsGuest` tells). Nothing signs or encrypts the
+session of either: a client that requires that refuses them.
+
+A request that the server does not answer fails with a `TimeoutException` after a minute (`SmbClientOptions.RequestTimeout`);
+on a slow link, the time starts again as the server answers the requests ahead of it. Locks that wait, change notifications and
+what is done with a named pipe have no timeout: cancel them.
+
+### Transfers
+
+The library moves files, not folders. What a file explorer adds is in `FileExplorerTests`, made of the public API only:
+recursive copies and deletions with `ListAsync`, progress and streaming with `SmbFile.CopyFromAsync` and `CopyToAsync`, and
+conflicts with `FileMode.CreateNew`, which fails with `STATUS_OBJECT_NAME_COLLISION` when the file is there.
+`SmbTree.CopyFileAsync` copies within a share without the data leaving the server.
 
 SMB over QUIC is a connector, on .NET 9 and later and where `SmbQuicConnector.IsSupported` (on Linux, MsQuic has to be
 installed):
@@ -68,7 +81,8 @@ await SmbProxy.TerminateAsync(
 ## Command-line tool
 
 `dotnet run --project ironsmb/src/Devolutions.IronSmb.Cli -- --help` prints the commands, which are those of the Rust tool. The
-current user is `--current-user`: an empty user name is an error. There is no `--sspi`, `--kdc-ca` or `--verbose`.
+current user is `--current-user`, and nobody `--anonymous`: an empty user name is an error. There is no
+`--sspi`, `--kdc-ca` or `--verbose`.
 
 ## Test server
 
@@ -103,6 +117,10 @@ Some tests need more, and are skipped without it:
   (`target/debug/ironsmb`).
 - Against a live server: `IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`, as for
   the Rust tests.
+- Guests and anonymous users: `IRONSMB_TEST_GUEST_SERVER` and `IRONSMB_TEST_GUEST_SHARE`, for which
+  `ironsmb/testsuite/docker-compose.yml` has `samba-guest` (`localhost:4447`, share `public`).
+- Kerberos: the `IRONSMB_TEST_KERBEROS_...` variables and `IRONSMB_TEST_KDC_URLS`, as for the Rust tests, except that the
+  system must trust the KDC proxy.
 
 ## Cryptography
 
@@ -119,7 +137,9 @@ key derivation, which .NET does not have in this form, are written over its AES 
   NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
 - There is no workstation name, and no certificate authority for the KDC proxy among the
   options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
-- A connection attempt times out after 30 seconds unless told otherwise.
+- A connection attempt times out after 30 seconds, and a request after one minute, unless told otherwise; Rust has no such
+  default, and its request timeout also ends locks and notifications.
+- Rust has no anonymous login.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.
 - `DfsResolver` reaches the servers that referrals name through `SmbClientOptions.Connector`, which takes the place of Rust's
   address resolver.

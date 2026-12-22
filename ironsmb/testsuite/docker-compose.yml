@@ -28,6 +28,20 @@ services:
       timeout: 5s
       retries: 30
 
+  # Lets in guests and anonymous users, in the `public` share.
+  samba-guest:
+    build: ./samba
+    hostname: samba
+    volumes:
+      - ./samba/guest.conf:/etc/samba/smb.conf:ro
+    ports:
+      - "${SAMBA_GUEST_PORT:-4447}:445"
+    healthcheck:
+      test: ["CMD-SHELL", "smbclient -N //localhost/public -c ls >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   dc:
     build: ./samba-ad
     hostname: dc

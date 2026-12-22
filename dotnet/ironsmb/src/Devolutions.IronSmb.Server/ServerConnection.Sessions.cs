@@ -198,7 +198,11 @@ internal sealed partial class ServerConnection
             acceptor, request, step => Authenticated(session, request, step) with { SessionId = session.Id });
     }
 
-    private Acceptor NewAcceptor() => new(_options.SecurityContextFactory, _options.Accounts);
+    private Acceptor NewAcceptor() => new(_options.SecurityContextFactory, _options.Accounts)
+    {
+        AllowAnonymous = _options.AllowAnonymous,
+        UnknownUsersAreGuests = _options.UnknownUsersAreGuests,
+    };
 
     private static Reply WaitFor(
         Acceptor acceptor, SessionSetupRequest request, Func<SecurityStep?, Reply> complete) =>
@@ -227,29 +231,29 @@ internal sealed partial class ServerConnection
             throw new StatusException(status);
         }
 
-        var (user, sessionKey) = identity;
+        var (user, sessionKey, flags) = identity;
         Reply reply;
         try
         {
             if (session.Keys is not null)
             {
                 // The same user must reauthenticate.
-                if (!user.Equals(session.User, StringComparison.OrdinalIgnoreCase))
+                if (session.IsUnproven != (flags != 0)
+                    || !user.Equals(session.User, StringComparison.OrdinalIgnoreCase))
                 {
                     _state.RemoveSession(session);
                     throw new StatusException(NtStatus.AccessDenied);
                 }
 
-                reply = SessionReply(NtStatus.Success, step, session.EncryptData ? SessionFlags.EncryptData : 0) with
-                {
-                    ForceSign = true,
-                };
+                flags |= session.EncryptData ? SessionFlags.EncryptData : 0;
+                reply = SessionReply(NtStatus.Success, step, flags) with { ForceSign = !session.IsUnproven };
             }
             else
             {
                 var negotiated = Settled;
                 session.EncryptData = _options.EncryptSessions && !negotiated.AcceptTransportSecurity;
-                if (session.EncryptData && negotiated.Cipher is null)
+                session.IsUnproven = flags != 0;
+                if (session.EncryptData && (negotiated.Cipher is null || session.IsUnproven))
                 {
                     _state.RemoveSession(session);
                     throw new StatusException(NtStatus.AccessDenied);
@@ -257,12 +261,13 @@ internal sealed partial class ServerConnection
 
                 session.Keys = SessionKeys.Derive(
                     negotiated.Dialect, sessionKey, session.Preauth, negotiated.Cipher, negotiated.Signing);
-                session.SigningRequired = _options.RequireSigning
-                    || (request.SecurityMode & SecurityMode.SigningRequired) != 0;
+                session.SigningRequired = !session.IsUnproven && (_options.RequireSigning
+                    || (request.SecurityMode & SecurityMode.SigningRequired) != 0);
                 session.User = user;
-                reply = SessionReply(NtStatus.Success, step, session.EncryptData ? SessionFlags.EncryptData : 0) with
+                flags |= session.EncryptData ? SessionFlags.EncryptData : 0;
+                reply = SessionReply(NtStatus.Success, step, flags) with
                 {
-                    ForceSign = negotiated.Dialect.IsSmb3() || session.SigningRequired,
+                    ForceSign = !session.IsUnproven && (negotiated.Dialect.IsSmb3() || session.SigningRequired),
                 };
             }
         }
@@ -319,6 +324,11 @@ internal sealed partial class ServerConnection
             return Reply.Error(NtStatus.UserSessionDeleted);
         }
 
+        if (session.IsUnproven)
+        {
+            return Reply.Error(NtStatus.NotSupported);
+        }
+
         if (session.Dialect != negotiated.Dialect || !header.IsSigned)
         {
             return Reply.Error(NtStatus.InvalidParameter);
@@ -370,7 +380,7 @@ internal sealed partial class ServerConnection
             throw new StatusException(NtStatus.LogonFailure);
         }
 
-        var (user, sessionKey) = identity;
+        var (user, sessionKey, _) = identity;
         try
         {
             if (!user.Equals(session.User, StringComparison.OrdinalIgnoreCase))
@@ -429,7 +439,7 @@ internal sealed partial class ServerConnection
 
             // QUIC's security takes the place of SMB encryption.
             encrypt = share.Encrypt && !negotiated.AcceptTransportSecurity;
-            if (encrypt && !(negotiated.Dialect.IsSmb3() && negotiated.Cipher is not null))
+            if (encrypt && (session.IsUnproven || !negotiated.Dialect.IsSmb3() || negotiated.Cipher is null))
             {
                 throw new StatusException(NtStatus.AccessDenied);
             }

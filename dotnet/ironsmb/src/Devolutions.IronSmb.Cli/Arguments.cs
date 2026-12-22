@@ -33,6 +33,7 @@ internal sealed class Arguments
           -u, --user <user>         user name (DOMAIN\user or user@REALM)
           -p, --password <pass>     password (default: $IRONSMB_PASSWORD)
               --current-user        authenticate as the current user, with Windows' own packages
+              --anonymous           authenticate as nobody, where the server allows it
               --package <name>      negotiate (default), ntlm or kerberos
               --spn <name>          service principal name (default: cifs/<server>)
               --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
@@ -69,6 +70,7 @@ internal sealed class Arguments
         var positional = new List<string>();
         string? user = null, password = null, spn = null;
         var isCurrentUser = false;
+        var isAnonymous = false;
         var package = SecurityPackage.Negotiate;
         Uri? kdc = null;
         var (minimum, maximum) = (Dialect.Smb202, Dialect.Smb311);
@@ -87,6 +89,9 @@ internal sealed class Arguments
                     break;
                 case "--current-user":
                     isCurrentUser = true;
+                    break;
+                case "--anonymous":
+                    isAnonymous = true;
                     break;
                 case "--package":
                     package = ParseEnum<SecurityPackage>(name, Value());
@@ -161,19 +166,22 @@ internal sealed class Arguments
             throw new UsageException("--min is above --max");
         }
 
-        // Nothing but the option means the current user: a script whose variable is empty must not sign in as it.
-        if (isCurrentUser == (user is not null) || (isCurrentUser && password is not null) || user is { Length: 0 })
+        // Nothing but the options means the current user or nobody: a script whose variable is empty must not sign in
+        // as either.
+        if (new[] { user is not null, isCurrentUser, isAnonymous }.Count(chosen => chosen) != 1
+            || (user is null && password is not null)
+            || user is { Length: 0 })
         {
-            throw new UsageException("either --user, with a password, or --current-user is needed");
+            throw new UsageException("one of --user (with a password), --current-user and --anonymous is needed");
         }
 
-        if (isCurrentUser && kdc is not null)
+        if (user is null && kdc is not null)
         {
-            throw new UsageException("Windows finds the KDC of the current user itself: --kdc is for --user");
+            throw new UsageException("--kdc is for --user: Windows finds the KDC of the current user itself");
         }
 
-        var credential = isCurrentUser
-            ? SmbCredential.CurrentUser
+        var credential = isAnonymous ? SmbCredential.Anonymous
+            : isCurrentUser ? SmbCredential.CurrentUser
             : new SmbCredential(new NetworkCredential(user, password ?? variable("IRONSMB_PASSWORD")));
         return new Arguments
         {

@@ -805,7 +805,8 @@ public sealed class SmbFile : IAsyncDisposable
         var body = make(binding.FileId);
         try
         {
-            return await binding.Tree.SendAsync(body, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return await binding.Tree.SendAsync(
+                body, waits: Waits(body), cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (SmbConnectionClosedException) when (binding.Durable is not null
             && !_handle.IsClosed
@@ -819,9 +820,17 @@ public sealed class SmbFile : IAsyncDisposable
         }
 
         binding = _handle.Binding;
-        return await binding.Tree.SendAsync(make(binding.FileId), cancellationToken: cancellationToken)
+        body = make(binding.FileId);
+        return await binding.Tree.SendAsync(body, waits: Waits(body), cancellationToken: cancellationToken)
             .ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Whether a request may take as long as others please: the other end of the pipe, or whoever holds the range or
+    /// changes the directory.
+    /// </summary>
+    private bool Waits(RequestBody body) => IsPipe || body is ChangeNotifyRequest || (body is LockRequest request
+        && request.Locks.Any(range => (range.Flags & (LockFlags.FailImmediately | LockFlags.Unlock)) == 0));
 
     private async Task CloseHandleAsync()
     {

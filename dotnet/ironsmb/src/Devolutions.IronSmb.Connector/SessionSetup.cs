@@ -77,6 +77,7 @@ public sealed class SessionSetup : IDisposable
 
     private readonly ulong _previousSessionId;
     private readonly bool _reauthentication;
+    private readonly bool _anonymous;
     private PreauthHash _preauth;
     private State _state;
 
@@ -94,6 +95,7 @@ public sealed class SessionSetup : IDisposable
         ArgumentNullException.ThrowIfNull(factory);
         _info = info;
         _context = credential.CreateContext(info.ServerName, factory);
+        _anonymous = credential.IsAnonymous;
         _preauth = info.Preauth;
         _binding = binding;
         _previousSessionId = previousSessionId;
@@ -277,10 +279,20 @@ public sealed class SessionSetup : IDisposable
 
     private SessionInfo Finish(in Header header, SessionFlags flags, ReadOnlySpan<byte> message)
     {
+        if (_anonymous && (flags & SessionFlags.IsGuest) == 0)
+        {
+            // The server may leave the flag out ([MS-SMB2] 3.3.5.5.3). Its key would be one that everybody knows.
+            flags |= SessionFlags.IsNull;
+        }
+
         var unauthenticated = (flags & (SessionFlags.IsGuest | SessionFlags.IsNull)) != 0;
         if (unauthenticated)
         {
-            if (_info.RequireSigning)
+            // [MS-SMB2] 3.2.5.3.1: a server that requires signing does not from these sessions. That is only believed
+            // of the anonymous one, which the client asked for: whoever is on the way could make any other a guest's.
+            if (_anonymous
+                ? (_info.ClientSecurityMode & SecurityMode.SigningRequired) != 0
+                : _info.RequireSigning)
             {
                 throw new SmbProtocolException("guest or anonymous session, but signing is required");
             }

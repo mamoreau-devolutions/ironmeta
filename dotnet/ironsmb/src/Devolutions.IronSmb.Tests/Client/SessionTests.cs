@@ -100,6 +100,36 @@ public abstract class SessionTests
         Assert.Equal("transceive", Encoding.UTF8.GetString(reply.Span));
     }
 
+    /// <summary>The timeout of requests is not for those that wait for others than the server.</summary>
+    [SkippableFact]
+    public async Task LocksPipesAndWatchesHaveNoTimeout()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync();
+        var ipc = await tree.Session.ConnectTreeAsync("IPC$");
+        await using var pipe = await ipc.OpenAsync("echo", SmbOpenOptions.Pipe);
+        await using var holder = await tree.OpenAsync("locked.bin", ReadWrite);
+        await using var other = await tree.OpenAsync("locked.bin", ReadWrite);
+        await using var watcher = await tree.WatchAsync("", CompletionFilter.FileName, recursive: false);
+        await holder.LockAsync(0, 10, exclusive: true);
+
+        var timeout = TimeSpan.FromSeconds(1);
+        tree.Session.Client.RequestTimeout = timeout;
+        var reading = pipe.ReadBlockAsync(0, 100);
+        var locking = other.LockAsync(0, 10, exclusive: true);
+        var watching = watcher.ReadAsync();
+        await Task.Delay(timeout * 2);
+        Assert.False(reading.IsCompleted || locking.IsCompleted || watching.IsCompleted);
+
+        tree.Session.Client.RequestTimeout = TestServer.Patience;
+        await pipe.WriteAsync(0, "late"u8.ToArray());
+        await holder.UnlockAsync(0, 10);
+        await tree.WriteAllBytesAsync("new.txt", new byte[1]);
+        Assert.Equal("late", Encoding.UTF8.GetString((await reading).Span));
+        await locking;
+        Assert.Equal("new.txt", (await watching).Changes[0].FileName);
+    }
+
     /// <summary>A message longer than the read gives the rest to the next one.</summary>
     [SkippableFact]
     public async Task LongPipeMessages()
@@ -141,15 +171,6 @@ public abstract class SessionTests
         await a.UnlockAsync(0, 10);
         await Task.Delay(Moment);
         Assert.True(await a.TryLockAsync(0, 10, exclusive: true), "the cancelled lock was granted");
-
-        // The same, out of time.
-        second.Session.Client.RequestTimeout = TimeSpan.FromMilliseconds(200);
-        await Assert.ThrowsAsync<TimeoutException>(() => b.LockAsync(0, 10, true));
-        second.Session.Client.RequestTimeout = TestServer.Patience;
-        await second.GetMetadataAsync("locked.bin");
-        await a.UnlockAsync(0, 10);
-        await Task.Delay(Moment);
-        Assert.True(await a.TryLockAsync(0, 10, exclusive: true), "the lock that timed out was granted");
 
         // Granted once it is free.
         var waiting = b.LockAsync(0, 10, exclusive: true);

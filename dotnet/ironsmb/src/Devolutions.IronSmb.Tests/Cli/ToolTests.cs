@@ -155,6 +155,8 @@ public class ArgumentsTests
     [InlineData("--current-user", "ls", @"\\files\data")]
     [InlineData("--current-user", "ls", @"\\files\data", "-u", "")]
     [InlineData("--current-user", "ls", @"\\files\data", "-u", "me", "--current-user")]
+    [InlineData("--anonymous", "ls", @"\\files\data", "--anonymous", "-u", "me")]
+    [InlineData("--anonymous", "ls", @"\\files\data", "--anonymous", "-p", "secret")]
     [InlineData("--kdc", "ls", @"\\files\data", "--current-user", "--kdc", "tcp://dc.example.com")]
     [InlineData("needs a URL", "ls", @"\\files\data", "-u", "me", "--kdc", "dc")]
     [InlineData("negotiate, kerberos, ntlm", "ls", @"\\files\data", "-u", "me", "--package", "1")]
@@ -191,6 +193,13 @@ public class ArgumentsTests
         Assert.Equal("from the environment", args.Credential.Credential!.Password);
         Assert.Equal("cifs/other", args.Credential.ServicePrincipalName);
         Assert.Equal("gateway.example.com", args.Credential.KdcUrl!.Host);
+    }
+
+    [Fact]
+    public void ReadsTheAnonymousUser()
+    {
+        var args = Arguments.Parse(["shares", @"\\files", "--anonymous"], _ => "from the environment");
+        Assert.True(args.Credential.IsAnonymous);
     }
 
     /// <summary>The names on a server must not steer the terminal.</summary>

@@ -272,7 +272,8 @@ internal sealed partial class ServerConnection
 
             // [MS-SMB2] 3.3.5.7: the TREE_CONNECT of SMB 3.1.1 authenticates the connection, whatever signing it uses.
             case TreeConnectRequest when !state.IsEncrypted && !header.IsSigned
-                && _negotiated?.Dialect == Dialect.Smb311:
+                && _negotiated?.Dialect == Dialect.Smb311
+                && FindSession(header.SessionId) is not { IsUnproven: true }:
                 throw new SmbDisconnectException("an unsigned TREE_CONNECT");
         }
 

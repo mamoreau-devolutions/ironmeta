@@ -150,6 +150,48 @@ public class ConnectionTests
         }
     }
 
+    /// <summary>
+    /// On a slow link, the answers to earlier requests start the time again, those to later ones do not: a request that
+    /// the server forgot ends.
+    /// </summary>
+    [Fact]
+    public async Task TheTimeoutStartsAgainWithEarlierAnswers()
+    {
+        var timeout = TimeSpan.FromSeconds(3);
+        using var peer = new Peer();
+        await peer.GrantAsync(10);
+        peer.Connection.RequestTimeout = timeout;
+        var first = peer.SendAsync(new EchoRequest());
+        var one = await peer.ReceiveAsync();
+        await Task.Delay(timeout / 2);
+        var second = peer.SendAsync(new EchoRequest());
+        var two = await peer.ReceiveAsync();
+        await Task.Delay(timeout / 3);
+        await peer.AnswerAsync(one, new EchoResponse());
+        await first;
+        await Task.Delay(timeout * 0.8);
+
+        // Longer than the timeout after it was sent.
+        Assert.False(second.IsCompleted);
+        var third = peer.SendAsync(new EchoRequest());
+        await peer.AnswerAsync(await peer.ReceiveAsync(), new EchoResponse());
+        await third;
+        await Assert.ThrowsAsync<TimeoutException>(() => second.WaitAsync(timeout * 0.8));
+        Assert.Equal(two.Header.MessageId, (await peer.ReceiveAsync()).Header.MessageId);
+    }
+
+    [Fact]
+    public async Task RequestsThatWaitForOthersHaveNoTimeout()
+    {
+        using var peer = new Peer();
+        peer.Connection.RequestTimeout = Moment;
+        var waiting = peer.Connection.SendAsync(new Request(new ChangeNotifyRequest()) { Waits = true }, default);
+        var request = await peer.ReceiveAsync();
+        await Task.Delay(3 * Moment);
+        await peer.AnswerAsync(request, new ChangeNotifyResponse());
+        await waiting;
+    }
+
     /// <summary>The server refuses an older ChannelSequence than it has seen: a request that waits takes the new
     /// one.</summary>
     [Fact]

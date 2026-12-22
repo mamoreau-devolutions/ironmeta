@@ -397,8 +397,11 @@ public sealed class SmbTree : IAsyncDisposable
     }
 
     internal Task<Response> SendAsync(
-        RequestBody body, HeaderFlags flags = HeaderFlags.None, CancellationToken cancellationToken = default) =>
-        Session.SendAsync(body, TreeId, _encrypt, flags, _compress && body is WriteRequest, cancellationToken);
+        RequestBody body,
+        HeaderFlags flags = HeaderFlags.None,
+        bool waits = false,
+        CancellationToken cancellationToken = default) => Session.SendAsync(
+            body, TreeId, _encrypt, flags, _compress && body is WriteRequest, waits, cancellationToken);
 
     /// <summary>Forgets a file that is closed.</summary>
     internal void Unregister(OpenHandle handle)
@@ -564,7 +567,8 @@ public sealed class SmbTree : IAsyncDisposable
             Contexts = contexts,
         };
         var response = await SendAsync(
-            request, IsDfs ? HeaderFlags.DfsOperations : HeaderFlags.None, cancellationToken).ConfigureAwait(false);
+            request, IsDfs ? HeaderFlags.DfsOperations : HeaderFlags.None, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
         return response.Expect<CreateResponse>(Command.Create);
     }
 

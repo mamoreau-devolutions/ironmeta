@@ -74,8 +74,30 @@ internal sealed class PipeRpc
         return output.ToArray();
     }
 
-    /// <summary>Writes a PDU and reads PDUs until one carries the last fragment of the reply.</summary>
+    /// <summary>
+    /// Writes a PDU and reads PDUs until one carries the last fragment of the reply. Requests on a pipe have no
+    /// timeout: the exchange gets that of the connection.
+    /// </summary>
     private async Task<List<RpcPdu>> ExchangeAsync(RpcPdu pdu, CancellationToken cancellationToken)
+    {
+        if (_pipe.Tree.Session.Client.RequestTimeout is not { } timeout)
+        {
+            return await ExchangeCoreAsync(pdu, cancellationToken).ConfigureAwait(false);
+        }
+
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(timeout);
+        try
+        {
+            return await ExchangeCoreAsync(pdu, limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("the server did not answer an RPC request in time");
+        }
+    }
+
+    private async Task<List<RpcPdu>> ExchangeCoreAsync(RpcPdu pdu, CancellationToken cancellationToken)
     {
         var first = await _pipe.TransceiveAsync(pdu.Encode(), _maxReceive, cancellationToken).ConfigureAwait(false);
         var buffer = first.ToArray();

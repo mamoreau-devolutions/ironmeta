@@ -48,6 +48,14 @@ internal sealed class Request(RequestBody body)
     public bool Compress { get; init; }
 
     /// <summary>
+    /// The request may wait for something else than the server (a lock, a change, a pipe): it has no timeout.
+    /// </summary>
+    public bool Waits { get; init; }
+
+    /// <summary>Its timeout, set by the connection.</summary>
+    public Deadline? Deadline { get; set; }
+
+    /// <summary>
     /// <c>Session.ChannelSequence</c>, for the header (SMB 3.x, [MS-SMB2] 3.2.4.1.2). Read when the request is written:
     /// it may wait long for its turn or for credits, and the server refuses an older one than it has seen.
     /// </summary>
@@ -63,6 +71,38 @@ internal sealed class Request(RequestBody body)
     /// Sees the message exactly as written (before encryption), for the preauthentication integrity hash.
     /// </summary>
     public Action<byte[]>? Sent { get; init; }
+}
+
+/// <summary>
+/// The time a request has left, which starts again when an earlier one is answered: on a slow link, those ahead of it
+/// take their time, but a request that the server forgot ends however busy the connection is.
+/// </summary>
+internal sealed class Deadline : IDisposable
+{
+    private readonly CancellationTokenSource _limit;
+    private readonly TimeSpan _timeout;
+
+    public Deadline(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        _timeout = timeout;
+        _limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _limit.CancelAfter(timeout);
+    }
+
+    public CancellationToken Token => _limit.Token;
+
+    /// <summary>The message id of the request; null until its turn comes.</summary>
+    public ulong? MessageId { get; set; }
+
+    public void AfterAnswer(ulong messageId)
+    {
+        if (MessageId is not { } own || messageId < own)
+        {
+            _limit.CancelAfter(_timeout);
+        }
+    }
+
+    public void Dispose() => _limit.Dispose();
 }
 
 /// <summary>
@@ -88,6 +128,7 @@ internal sealed class Connection
     private readonly object _lock = new();
     private readonly Dictionary<ulong, Pending> _pending = [];
     private readonly Dictionary<ulong, SessionCrypto> _sessions = [];
+    private readonly HashSet<Deadline> _deadlines = [];
 
     /// <summary>CANCELs of abandoned requests, written before the next request.</summary>
     private List<Pending> _cancels = [];
@@ -186,25 +227,38 @@ internal sealed class Connection
 
     /// <summary>
     /// Sends a request and waits for its final response (interim <c>STATUS_PENDING</c> responses are skipped). The
-    /// request timeout covers the writing too: a server that stops reading holds up the write, and the requests waiting
-    /// behind it. A request whose caller leaves is cancelled on the server.
+    /// request timeout (<see cref="SmbClientOptions.RequestTimeout"/>) covers the writing too: a server that stops
+    /// reading holds up the write, and the requests waiting behind it. A request whose caller leaves is cancelled on
+    /// the server.
     /// </summary>
     public async Task<Response> SendAsync(Request request, CancellationToken cancellationToken)
     {
-        if (RequestTimeout is not { } timeout)
+        if (request.Waits || RequestTimeout is not { } timeout)
         {
             return await ExchangeAsync(request, cancellationToken).ConfigureAwait(false);
         }
 
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
+        using var deadline = new Deadline(timeout, cancellationToken);
+        request.Deadline = deadline;
+        lock (_lock)
+        {
+            _deadlines.Add(deadline);
+        }
+
         try
         {
-            return await ExchangeAsync(request, limit.Token).ConfigureAwait(false);
+            return await ExchangeAsync(request, deadline.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException($"the server did not answer the {request.Body.Command} request in time");
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _deadlines.Remove(deadline);
+            }
         }
     }
 
@@ -384,6 +438,10 @@ internal sealed class Connection
             };
             _nextMessageId += charge;
             _pending.Add(pending.MessageId, pending);
+            if (request.Deadline is { } deadline)
+            {
+                deadline.MessageId = pending.MessageId;
+            }
 
             // Ask for what this request consumes, plus enough to reach the target balance.
             var missing = TargetCredits > _credits ? TargetCredits - _credits : 0;
@@ -633,6 +691,11 @@ internal sealed class Connection
                 {
                     pending.Answered = true;
                     _pending.Remove(header.MessageId);
+                    foreach (var deadline in _deadlines)
+                    {
+                        deadline.AfterAnswer(header.MessageId);
+                    }
+
                     session = _sessions.GetValueOrDefault(pending.SessionId) ?? pending.Session;
                 }
             }

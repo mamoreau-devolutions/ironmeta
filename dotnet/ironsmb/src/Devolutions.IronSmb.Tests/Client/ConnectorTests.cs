@@ -31,6 +31,19 @@ public class ConnectorTests
         await again.AuthenticateAsync(s_wrong);
     }
 
+    /// <summary>Also of a client that would have been anonymous.</summary>
+    [Fact]
+    public async Task ConnectionsBringTheirCredentialForAnonymousClients()
+    {
+        await using var server = LocalServer.Start(customize: options => options with { AllowAnonymous = true });
+        var account = new NetworkCredential(TestServer.User, TestServer.Password);
+        var client = await server.ConnectAsync(options => options with { Connector = new Injecting(account) });
+        var session = await client.AuthenticateAsync(SmbCredential.Anonymous);
+        Assert.False(session.Info.IsAnonymous);
+        await session.ReauthenticateAsync();
+        await session.AddChannelAsync(server.Address);
+    }
+
     [Fact]
     public async Task ConnectionsWithoutOneUseThatOfTheClient()
     {

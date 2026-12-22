@@ -259,6 +259,63 @@ public class ConnectorTests
         }
     }
 
+    /// <summary>
+    /// An anonymous session is one whatever the server says, for its key is known to all, and does without the signing
+    /// that the server requires of the others. What the client requires still holds.
+    /// </summary>
+    [Fact]
+    public async Task AnonymousSessions()
+    {
+        var options = new SmbClientOptions();
+        var strict = Answer311() with { SecurityMode = SecurityMode.SigningEnabled | SecurityMode.SigningRequired };
+        foreach (var flag in new[] { SessionFlags.None, SessionFlags.IsNull })
+        {
+            var result = await SetUpAsync(strict, options, flag, sign: false, credential: SmbCredential.Anonymous);
+            var session = Assert.IsType<SessionStep.Established>(result).Info;
+            Assert.True(session is { IsAnonymous: true, IsGuest: false, Keys: null, SignRequests: false });
+        }
+
+        foreach (var wants in new[]
+        {
+            options with { RequireSigning = true },
+            options with { Encryption = EncryptionMode.Required },
+        })
+        {
+            await Assert.ThrowsAsync<SmbProtocolException>(() => SetUpAsync(
+                strict, wants, SessionFlags.IsNull, sign: false, credential: SmbCredential.Anonymous));
+        }
+
+        // Anybody else is not a guest of a server that requires signing.
+        await RefusedAsync(strict, options, SessionFlags.IsGuest, sign: false);
+    }
+
+    /// <summary>What applications tell apart when a server refuses a user.</summary>
+    [Theory]
+    [InlineData(0xC0000022, "STATUS_ACCESS_DENIED")]
+    [InlineData(0xC000006A, "STATUS_WRONG_PASSWORD")]
+    [InlineData(0xC000006D, "STATUS_LOGON_FAILURE")]
+    [InlineData(0xC000006E, "STATUS_ACCOUNT_RESTRICTION")]
+    [InlineData(0xC000006F, "STATUS_INVALID_LOGON_HOURS")]
+    [InlineData(0xC0000070, "STATUS_INVALID_WORKSTATION")]
+    [InlineData(0xC0000071, "STATUS_PASSWORD_EXPIRED")]
+    [InlineData(0xC0000072, "STATUS_ACCOUNT_DISABLED")]
+    [InlineData(0xC000015B, "STATUS_LOGON_TYPE_NOT_GRANTED")]
+    [InlineData(0xC0000193, "STATUS_ACCOUNT_EXPIRED")]
+    [InlineData(0xC0000224, "STATUS_PASSWORD_MUST_CHANGE")]
+    [InlineData(0xC0000234, "STATUS_ACCOUNT_LOCKED_OUT")]
+    public async Task RefusedUsers(uint status, string name)
+    {
+        using var setup = MakeSetup(Negotiate(Answer311()));
+        await setup.StartAsync();
+        setup.RequestSent([1]);
+        var error = await Assert.ThrowsAsync<SmbStatusException>(
+            () => setup.ResponseReceivedAsync(MakeResponse(77, (NtStatus)status)).AsTask());
+        Assert.True(error.IsLogonFailure);
+        Assert.Equal(status, (uint)error.Status);
+        Assert.True(Enum.IsDefined(error.Status));
+        Assert.Contains(name, error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task SessionEncryption()
     {
@@ -378,11 +435,14 @@ public class ConnectorTests
         SmbClientOptions options,
         SessionFlags flags = SessionFlags.None,
         bool sign = true,
-        bool tamper = false)
+        bool tamper = false,
+        SmbCredential? credential = null)
     {
         var info = Negotiate(answer, options);
         var hash = info.Preauth;
-        using var setup = MakeSetup(info);
+        using var setup = credential is null
+            ? MakeSetup(info)
+            : SessionSetup.Create(info, credential, new ScriptedFactory());
         byte[] Sent(SessionSetupRequest request)
         {
             var message = request.EncodeRequest(new Header(Command.SessionSetup) { SessionId = setup.SessionId });

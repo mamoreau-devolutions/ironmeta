@@ -130,6 +130,65 @@ public class LiveTests
     }
 
     /// <summary>
+    /// Nobody, and a user that the server does not know: <c>IRONSMB_TEST_GUEST_SERVER</c> (<c>host[:port]</c>) lets
+    /// both into <c>IRONSMB_TEST_GUEST_SHARE</c>.
+    /// </summary>
+    [SkippableFact]
+    public async Task AnonymousAndGuest()
+    {
+        var variable = Environment.GetEnvironmentVariable("IRONSMB_TEST_GUEST_SERVER");
+        Skip.If(string.IsNullOrEmpty(variable), "IRONSMB_TEST_GUEST_SERVER is not set");
+        var server = UncPath.Parse($"//{variable}");
+        var share = Variable("IRONSMB_TEST_GUEST_SHARE");
+        var options = new SmbClientOptions { Port = server.Port ?? SmbClientOptions.DefaultPort };
+        foreach (var dialect in Dialects.All)
+        {
+            foreach (var credential in new[] { SmbCredential.Anonymous, new SmbCredential("no-such-user", "") })
+            {
+                await using var client = await SmbClient.ConnectAsync(
+                    server.Server, options.WithDialectRange(dialect, dialect));
+                await using var session = await client.AuthenticateAsync(credential);
+                Assert.Null(session.Info.Keys);
+                Assert.True(credential.IsAnonymous ? session.Info.IsAnonymous || session.Info.IsGuest
+                    : session.Info.IsGuest);
+                Assert.Contains(await session.ListSharesAsync(), s => s.Name == share);
+                await using var tree = await session.ConnectTreeAsync(share);
+                var name = $"ironsmb-{Guid.NewGuid():N}.txt";
+                await tree.WriteAllBytesAsync(name, "from nobody"u8.ToArray());
+                Assert.Equal("from nobody"u8.ToArray(), await tree.ReadAllBytesAsync(name));
+                await tree.DeleteFileAsync(name);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Kerberos, whose KDC each URL of <c>IRONSMB_TEST_KDC_URLS</c> gives: the KDC itself, or a KDC proxy whose
+    /// certificate the system trusts. The variables are those of the Rust test.
+    /// </summary>
+    [SkippableFact]
+    public async Task Kerberos()
+    {
+        var variable = Environment.GetEnvironmentVariable("IRONSMB_TEST_KERBEROS_SERVER");
+        Skip.If(string.IsNullOrEmpty(variable), "IRONSMB_TEST_KERBEROS_SERVER is not set");
+        var server = UncPath.Parse($"//{variable}");
+        var options = new SmbClientOptions { Port = server.Port ?? SmbClientOptions.DefaultPort };
+        foreach (var url in Variable("IRONSMB_TEST_KDC_URLS").Split(','))
+        {
+            await using var client = await SmbClient.ConnectAsync(server.Server, options);
+            await using var session = await client.AuthenticateAsync(
+                new SmbCredential(Variable("IRONSMB_TEST_KERBEROS_USER"), Variable("IRONSMB_TEST_KERBEROS_PASSWORD"))
+                {
+                    KdcUrl = new Uri(url),
+                    ServicePrincipalName = Variable("IRONSMB_TEST_KERBEROS_SPN"),
+                });
+            Assert.Equal("Kerberos", session.Info.PackageName);
+            await using var tree = await session.ConnectTreeAsync(Variable("IRONSMB_TEST_KERBEROS_SHARE"));
+            await ToListAsync(tree.ListAsync(""));
+            await session.ReauthenticateAsync();
+        }
+    }
+
+    /// <summary>
     /// Through the proxy: relayed as it is, signed, then terminated, the client with an account of the proxy and the
     /// proxy with that of the server, encrypting and read-only.
     /// </summary>
@@ -207,12 +266,13 @@ public class LiveTests
         }
     }
 
+    private static string Variable(string name) =>
+        Environment.GetEnvironmentVariable(name) ?? throw new InvalidOperationException($"{name} is not set");
+
     private static (string Server, SmbClientOptions Options, string Share, string User, string Password) Settings()
     {
         var server = Environment.GetEnvironmentVariable("IRONSMB_TEST_SERVER");
         Skip.If(string.IsNullOrEmpty(server), "IRONSMB_TEST_SERVER is not set");
-        static string Variable(string name) =>
-            Environment.GetEnvironmentVariable(name) ?? throw new InvalidOperationException($"{name} is not set");
         var address = UncPath.Parse($"//{server}");
         return (
             address.Server,

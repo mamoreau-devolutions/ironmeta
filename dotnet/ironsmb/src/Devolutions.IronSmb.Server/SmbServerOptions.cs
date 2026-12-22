@@ -111,6 +111,18 @@ public sealed record SmbServerOptions
     /// </summary>
     public IReadOnlyList<NetworkCredential> Accounts { get; init; } = [];
 
+    /// <summary>
+    /// Accepts anonymous logins ([MS-SMB2] 3.3.5.5.3), with the access of any account. Nothing protects their sessions:
+    /// they are refused where the server or the share encrypts.
+    /// </summary>
+    public bool AllowAnonymous { get; init; }
+
+    /// <summary>
+    /// Makes a guest of a user who is none of the <see cref="Accounts"/>, whatever the password, as anonymous logins
+    /// are treated. A wrong password for an account is still refused. The client must use NTLM.
+    /// </summary>
+    public bool UnknownUsersAreGuests { get; init; }
+
     public IReadOnlyList<SmbShare> Shares { get; init; } = [];
 
     /// <summary>

@@ -108,7 +108,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
     /// <summary>
     /// Sends any request of this session and returns its final response, even an error: what a proxy that terminated a
-    /// client's session forwards.
+    /// client's session forwards. It has no timeout: that client knows how long to wait.
     /// </summary>
     /// <param name="body">The request.</param>
     /// <param name="treeId">0 for requests outside a tree.</param>
@@ -125,7 +125,8 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var response = await SendAsync(body, treeId, encrypt, flags, false, cancellationToken).ConfigureAwait(false);
+        var response = await SendAsync(body, treeId, encrypt, flags, false, true, cancellationToken)
+            .ConfigureAwait(false);
         return new RawResponse(response.Header, response.Body, response.Encrypted);
     }
 
@@ -341,8 +342,8 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         {
             var channel = NextChannel();
             var response = await channel.Client.Connection.SendAsync(
-                MakeRequest(channel, new LogoffRequest(), 0, false, HeaderFlags.None, false, null), cancellationToken)
-                .ConfigureAwait(false);
+                MakeRequest(channel, new LogoffRequest(), 0, false, HeaderFlags.None, false, false, null),
+                cancellationToken).ConfigureAwait(false);
             response.Check(Command.Logoff);
         }
         finally
@@ -386,6 +387,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         bool encrypt = false,
         HeaderFlags flags = HeaderFlags.None,
         bool compress = false,
+        bool waits = false,
         CancellationToken cancellationToken = default)
     {
         var replays = new Replays(flags);
@@ -400,7 +402,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             {
                 // The gate goes with the request, which releases it once written.
                 response = await channel.Client.Connection.SendAsync(
-                    MakeRequest(channel, body, treeId, encrypt, flags, compress, gate), cancellationToken)
+                    MakeRequest(channel, body, treeId, encrypt, flags, compress, waits, gate), cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (SmbConnectionClosedException) when (CanReplay(channel, body) && replays.AfterLoss())
@@ -439,6 +441,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         bool encrypt,
         HeaderFlags flags,
         bool compress,
+        bool waits,
         IDisposable? gate)
     {
         var info = Client.ConnectionInfo;
@@ -450,6 +453,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             Encrypt = encrypt || IsEncrypted,
             Flags = flags,
             Compress = compress,
+            Waits = waits,
             ChannelSequence = info.SupportsMultichannel || info.SupportsPersistentHandles
                 ? () => ChannelSequence
                 : null,
@@ -553,7 +557,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
         credential ??= CurrentCredential();
         using var setup = SessionSetup.Reauthenticate(
-            Client.ConnectionInfo, credential, Client.SecurityContextFactory, SessionId);
+            Client.ConnectionInfo, Client.CredentialHere(credential), Client.SecurityContextFactory, SessionId);
         try
         {
             var step = await Client.RunSessionSetupAsync(
@@ -601,7 +605,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
         using var gate = await _gate.EnterSharedAsync(cancellationToken).ConfigureAwait(false);
         using var setup = SessionSetup.Bind(
-            info, CurrentCredential(), client.SecurityContextFactory, SessionId, keys.Signer);
+            info, client.CredentialHere(CurrentCredential()), client.SecurityContextFactory, SessionId, keys.Signer);
 
         // The session's key signs the binding requests, which are never encrypted ([MS-SMB2] 3.2.4.1.1).
         var binding = new SessionCrypto
