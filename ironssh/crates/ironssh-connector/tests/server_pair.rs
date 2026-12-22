@@ -1410,3 +1410,164 @@ fn a_forward_cancelled_before_its_answer_opens_nothing() {
         assert_eq!(opened, if cancelled { 0 } else { 2 });
     }
 }
+
+/// A client past the key exchange whose own login failed (it has no method to try), to send requests of its own.
+fn before_login(configure: impl FnOnce(&mut ServerConfig)) -> (ClientConnector, ServerConnector) {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    configure(&mut server_config);
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", ""), HostKeyPolicy::AcceptAny);
+    config.auth_methods = Vec::new();
+    let mut client = ClientConnector::new(config).expect("test harness");
+    let error = try_pump(&mut client, &mut server).expect_err("no method");
+    assert!(
+        matches!(error, ironssh_connector::ConnectorError::AuthenticationFailed { .. }),
+        "{error}"
+    );
+    (client, server)
+}
+
+fn userauth(method: ironssh_pdu::AuthMethod) -> Vec<u8> {
+    ironssh_pdu::encode_vec(&ironssh_pdu::Message::UserauthRequest(ironssh_pdu::UserauthRequest {
+        user_name: "user".to_owned(),
+        service_name: "ssh-connection".to_owned(),
+        method,
+    }))
+    .expect("encode")
+}
+
+fn password(password: &str, new_password: Option<&str>) -> Vec<u8> {
+    userauth(ironssh_pdu::AuthMethod::Password(ironssh_pdu::PasswordAuth {
+        password: password.to_owned(),
+        new_password: new_password.map(str::to_owned),
+    }))
+}
+
+/// Round 13 bug: a password change request logged in with the old password, and its success told the client
+/// that the password was changed (RFC 4252 section 8).
+#[test]
+fn a_password_change_is_refused() {
+    for delegate in [false, true] {
+        let (mut client, mut server) = before_login(|config| config.delegate = delegate);
+        client.send_raw_payload(&password("secret", Some("new"))).expect("send");
+        server.receive(&client.take_output()).expect("server");
+        assert!(!server.is_authenticated());
+        while let Some(event) = server.poll_event() {
+            assert!(!matches!(event, ServerEvent::AuthRequest { .. }), "{event:?}");
+        }
+        client.send_raw_payload(&password("secret", None)).expect("send");
+        server.receive(&client.take_output()).expect("server");
+        assert_eq!(server.is_authenticated(), !delegate);
+    }
+}
+
+/// Round 13 bugs: a request sent before the answer to the last ended the connection in delegate mode, and one
+/// after the success did in every mode (RFC 4252 sections 5.1 and 5.3).
+#[test]
+fn authentication_requests_sent_ahead() {
+    let (mut client, mut server) = before_login(|config| config.delegate = true);
+    for attempt in ["one", "two", "three"] {
+        client.send_raw_payload(&password(attempt, None)).expect("send");
+    }
+    server.receive(&client.take_output()).expect("server");
+    let mut next = || {
+        while let Some(event) = server.poll_event() {
+            if let ServerEvent::AuthRequest { attempt, .. } = event {
+                let ironssh_connector::AuthAttempt::Password(password) = attempt else {
+                    panic!("{attempt:?}");
+                };
+                assert_eq!(server.poll_event(), None, "one at a time");
+                if password.as_str() == "two" {
+                    server.accept_auth().expect("accept");
+                } else {
+                    server.reject_auth().expect("reject");
+                }
+                return Some(password.to_string());
+            }
+        }
+        None
+    };
+    assert_eq!(
+        (next().as_deref(), next().as_deref(), next()),
+        (Some("one"), Some("two"), None)
+    );
+
+    let (mut client, mut server) = before_login(|_| {});
+    for _ in 0..2 {
+        client.send_raw_payload(&password("secret", None)).expect("send");
+    }
+    server.receive(&client.take_output()).expect("server");
+    assert!(server.is_authenticated());
+}
+
+/// Round 13 bug: messages the server does not know, and answers to an exchange that is over, ended the
+/// connection instead of being answered with `SSH_MSG_UNIMPLEMENTED` (RFC 4253 section 11.4).
+#[test]
+fn unknown_messages_are_unimplemented() {
+    let (mut client, mut server) = before_login(|_| {});
+    // A vendor's message, and `SSH_MSG_USERAUTH_INFO_RESPONSE` without prompts.
+    for payload in [&[192u8, 1, 2][..], &[61, 0, 0, 0, 0]] {
+        client.send_raw_payload(payload).expect("send");
+        server.receive(&client.take_output()).expect("server");
+        client.receive(&server.take_output()).expect("client");
+    }
+    client.send_raw_payload(&password("secret", None)).expect("send");
+    client.send_raw_payload(&[192]).expect("send");
+    server.receive(&client.take_output()).expect("server");
+    assert!(server.is_authenticated());
+}
+
+/// Round 13 bug: a key was accepted for signing (`SSH_MSG_USERAUTH_PK_OK`) with an algorithm the server does
+/// not check signatures of, or that is not the key's.
+#[test]
+fn key_queries_with_algorithms_the_server_cannot_check() {
+    let key = ed25519();
+    for (algorithm, accepted) in [
+        ("ssh-ed25519", true),
+        ("sk-ssh-ed25519@openssh.com", false),
+        ("rsa-sha2-256", false),
+        ("ssh-ed25519-cert-v01@openssh.com", false),
+    ] {
+        for delegate in [false, true] {
+            let (mut client, mut server) = before_login(|config| {
+                config.delegate = delegate;
+                config
+                    .authorized_keys
+                    .push(("user".to_owned(), key.public_key_blob().to_vec()));
+            });
+            let query = userauth(ironssh_pdu::AuthMethod::PublicKey {
+                algorithm: algorithm.to_owned(),
+                public_key: key.public_key_blob().to_vec(),
+                signature: None,
+            });
+            client.send_raw_payload(&query).expect("send");
+            server.receive(&client.take_output()).expect("server");
+            let error = client.receive(&server.take_output()).expect_err("no query of its own");
+            let refused = matches!(error, ironssh_connector::ConnectorError::AuthenticationFailed { .. });
+            assert_eq!(refused, !accepted, "{algorithm}: {error}");
+        }
+    }
+}
+
+/// Round 13 bug: when the login's success itself made a rekey due, delayed compression never started on the
+/// server's side.
+#[test]
+fn compression_starts_before_a_rekey_right_after_the_login() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.rekey_after_bytes = Some(1);
+    let mut server = ServerConnector::new(server_config).expect("test harness");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config.algorithms.prefer_compression();
+    let mut client = ClientConnector::new(config).expect("test harness");
+    let mut events = Vec::new();
+    // It rekeys all the time: a few rounds are enough.
+    for _ in 0..30 {
+        server.receive(&client.take_output()).expect("server");
+        client.receive(&server.take_output()).expect("client");
+        events.extend(core::iter::from_fn(|| client.poll_event()));
+    }
+    assert!(events.contains(&Event::Authenticated), "{events:?}");
+}

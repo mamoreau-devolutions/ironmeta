@@ -22,8 +22,8 @@ use ironssh_pdu::{
     ChannelOpenConfirmation, ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind,
     ChannelSuccess, ChannelType, ChannelWindowAdjust, DecodeErrorKind, Disconnect, DisconnectReason, ExtInfo,
     Extension, GlobalRequestKind, Identification, KexEcdhInit, KexInit, Message, NameList, Prompt, RequestSuccess,
-    ServiceAccept, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse, UserauthPkOk, VersionLine, encode_vec,
-    read_version_line,
+    ServiceAccept, Unimplemented, UserauthFailure, UserauthInfoRequest, UserauthInfoResponse, UserauthPkOk,
+    VersionLine, encode_vec, read_version_line,
 };
 use ironssh_pdu::{
     GlobalRequest, RawMessage, UserauthGssapiMic, UserauthGssapiResponse, UserauthGssapiToken, gssapi_mic_data, msg,
@@ -73,6 +73,17 @@ const USER_SIGNATURE_ALGORITHMS: [&str; 6] = [
     "rsa-sha2-512",
     "rsa-sha2-256",
 ];
+/// Whether this server can check a signature `algorithm` makes with the key (or certificate) `public_key`.
+fn can_verify(algorithm: &str, public_key: &[u8]) -> bool {
+    let base = algorithm.strip_suffix(CERT_SUFFIX);
+    let plain = base.unwrap_or(algorithm);
+    USER_SIGNATURE_ALGORITHMS.contains(&plain)
+        && HostKey::parse(public_key).is_ok_and(|key| {
+            key.key_type() == crate::known_hosts::key_type_of_algorithm(plain)
+                && key.certificate().is_some() == base.is_some()
+        })
+}
+
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 const MAX_PREAMBLE: usize = 64 * 1024;
@@ -426,6 +437,8 @@ pub struct ServerConnector {
     socket_forwards: Vec<String>,
     /// Delegate mode: the login being decided (user and method).
     pending_auth: Option<(String, &'static str)>,
+    /// Requests the client sent without waiting for that decision, answered in turn after it.
+    queued_auth: VecDeque<ironssh_pdu::UserauthRequest>,
     /// The user whose `keyboard-interactive` prompts were sent, until the answers come.
     keyboard_interactive_user: Option<String>,
     /// `gssapi-with-mic` under way: the user and the acceptor context.
@@ -492,6 +505,7 @@ impl ServerConnector {
             agent_sessions: BTreeSet::new(),
             x11_sessions: BTreeSet::new(),
             pending_auth: None,
+            queued_auth: VecDeque::new(),
             keyboard_interactive_user: None,
             gssapi: None,
             pending_opens: BTreeMap::new(),
@@ -983,6 +997,10 @@ impl ServerConnector {
                 let response: UserauthInfoResponse = raw.decode_as()?;
                 self.keyboard_interactive_answers(response.responses)
             }
+            // Also a method's message that comes too late: an answer to prompts of an exchange that ended.
+            Message::Unknown(_) | Message::UserauthMethod(_) => {
+                self.send(&Message::Unimplemented(Unimplemented { sequence_number: seq }))
+            }
             _ if !self.authenticated => Err(ConnectorError::protocol("a message before authentication")),
             Message::GlobalRequest(request) if self.config.delegate => {
                 self.events.push_back(ServerEvent::GlobalRequest {
@@ -1452,27 +1470,30 @@ impl ServerConnector {
     }
 
     fn handle_userauth(&mut self, request: ironssh_pdu::UserauthRequest) -> ConnectorResult<()> {
-        if self.authenticated || request.service_name != SERVICE_CONNECTION {
+        if self.authenticated {
+            // Requests sent ahead of the success are to be ignored (RFC 4252 section 5.3).
+            return Ok(());
+        }
+        if request.service_name != SERVICE_CONNECTION {
             return Err(ConnectorError::protocol("unexpected authentication request"));
+        }
+        if self.pending_auth.is_some() {
+            // A client need not wait for an answer before its next request (RFC 4252 section 5.1).
+            let limit = usize::try_from(self.config.max_auth_tries).unwrap_or(usize::MAX);
+            if self.queued_auth.len() >= limit {
+                return Err(ConnectorError::protocol("too many authentication requests at once"));
+            }
+            self.queued_auth.push_back(request);
+            return Ok(());
         }
         self.keyboard_interactive_user = None;
         self.auth_failure_counts = !matches!(request.method, AuthMethod::None);
         // A new request abandons a `gssapi-with-mic` exchange under way.
         self.gssapi = None;
         if !self.offered_methods().contains(&request.method.name()) {
-            if self.pending_auth.is_some() {
-                return Err(ConnectorError::protocol(
-                    "an authentication request before the answer to the last",
-                ));
-            }
             return self.auth_failure();
         }
         if let AuthMethod::KeyboardInteractive { .. } = &request.method {
-            if self.pending_auth.is_some() {
-                return Err(ConnectorError::protocol(
-                    "an authentication request before the answer to the last",
-                ));
-            }
             let info = UserauthInfoRequest {
                 name: String::new(),
                 instruction: String::new(),
@@ -1491,11 +1512,6 @@ impl ServerConnector {
             return self.send_payload(&encode_vec(&info)?);
         }
         if let AuthMethod::GssapiWithMic { mechanisms } = &request.method {
-            if self.pending_auth.is_some() {
-                return Err(ConnectorError::protocol(
-                    "an authentication request before the answer to the last",
-                ));
-            }
             let acceptor = match &self.config.kerberos {
                 Some(settings) if mechanisms.iter().any(|oid| oid == KRB5_MECHANISM_OID) => {
                     KerberosAcceptor::new(settings)
@@ -1509,6 +1525,15 @@ impl ServerConnector {
             return self.send_payload(&encode_vec(&UserauthGssapiResponse {
                 mechanism: KRB5_MECHANISM_OID.to_vec(),
             })?);
+        }
+        match &request.method {
+            // A success would tell the client that its password was changed.
+            AuthMethod::Password(password) if password.new_password.is_some() => return self.auth_failure(),
+            // Not worth a signature, which may take the user's touch.
+            AuthMethod::PublicKey {
+                algorithm, public_key, ..
+            } if !can_verify(algorithm, public_key) => return self.auth_failure(),
+            _ => {}
         }
         if self.config.delegate {
             return self.delegate_userauth(request);
@@ -1591,11 +1616,6 @@ impl ServerConnector {
     }
 
     fn delegate_userauth(&mut self, request: ironssh_pdu::UserauthRequest) -> ConnectorResult<()> {
-        if self.pending_auth.is_some() {
-            return Err(ConnectorError::protocol(
-                "an authentication request before the answer to the last",
-            ));
-        }
         let attempt = match &request.method {
             AuthMethod::Password(password) => Some(AuthAttempt::Password(Zeroizing::new(password.password.clone()))),
             // A query: any key may be tried; the signed attempt is what the application judges.
@@ -1813,13 +1833,18 @@ impl ServerConnector {
     /// Sends `SSH_MSG_USERAUTH_SUCCESS`, after which delayed compression starts in both directions.
     fn send_auth_success(&mut self) -> ConnectorResult<()> {
         self.authenticated = true;
-        self.send(&Message::UserauthSuccess)?;
+        self.queued_auth.clear();
+        let payload = encode_vec(&Message::UserauthSuccess)?;
         if self.kex_in_progress() {
+            self.deferred.push(payload);
             self.authenticated_after_deferred = Some(self.deferred.len());
-        } else {
-            self.packets.authenticated();
+            return Ok(());
         }
-        Ok(())
+        // Delayed compression starts right after the message, before the rekey it may make due.
+        self.count_bytes(payload.len());
+        self.packets.send(&payload, &mut self.output)?;
+        self.packets.authenticated();
+        self.rekey_if_due()
     }
 
     /// Delegate mode: accepts the login of the last [`ServerEvent::AuthRequest`].
@@ -1840,7 +1865,13 @@ impl ServerConnector {
         self.pending_auth.take().ok_or(ConnectorError::InvalidState {
             reason: "no authentication request to answer",
         })?;
-        self.auth_failure()
+        self.auth_failure()?;
+        while self.pending_auth.is_none()
+            && let Some(request) = self.queued_auth.pop_front()
+        {
+            self.handle_userauth(request)?;
+        }
+        Ok(())
     }
 
     /// Delegate mode: confirms a channel of [`ServerEvent::ChannelOpenRequest`].
