@@ -32,6 +32,7 @@ public sealed class ReferralFollower : IAsyncDisposable
     private readonly LdapClientOptions _template;
     private readonly SemaphoreSlim _connecting = new(1, 1);
     private readonly Dictionary<Target, LdapClient> _clients = [];
+    private volatile bool _isDisposed;
 
     /// <param name="template">
     /// The options of the connections. Its server is the one of the URLs that name none.
@@ -109,6 +110,8 @@ public sealed class ReferralFollower : IAsyncDisposable
         await _connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // What would close a connection opened now has run.
+            ObjectDisposedException.ThrowIf(_isDisposed, this);
             if (_clients.TryGetValue(target, out var client))
             {
                 if (!client.IsClosed)
@@ -211,7 +214,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                     error = null;
                     break;
                 }
-                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested && !_isDisposed)
                 {
                     unreachable.Add(uri);
                     error = e;
@@ -247,9 +250,10 @@ public sealed class ReferralFollower : IAsyncDisposable
         }
     }
 
-    /// <summary>Closes the connections.</summary>
+    /// <summary>Closes the connections. A search that still follows references throws.</summary>
     public async ValueTask DisposeAsync()
     {
+        _isDisposed = true;
         await _connecting.WaitAsync().ConfigureAwait(false);
         try
         {

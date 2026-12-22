@@ -121,6 +121,43 @@ public class ReferralTests
                 .Order(StringComparer.Ordinal));
     }
 
+    /// <summary>Disposed as it connects, a follower closes that connection, and opens no other.</summary>
+    [Fact]
+    public async Task FollowerDisposedAsItConnects()
+    {
+        await using var remote = Start(null, Elsewhere());
+        await using var local = Start(null, Local());
+        await using var client = await local.ConnectAsync(Simple);
+        var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connections = 0;
+        var follower = new ReferralFollower(local.Options(Simple))
+        {
+            AddressMap = (_, _) => ("127.0.0.1", remote.Port),
+            Configure = async (_, options, _) =>
+            {
+                connections++;
+                connecting.TrySetResult();
+                await disposing.Task;
+                return options;
+            },
+        };
+        var first = follower.ConnectAsync(LdapUrl.Parse(RemoteUrl));
+        await connecting.Task;
+        var second = follower.ConnectAsync(LdapUrl.Parse("ldap://other.example.com"));
+        var disposed = follower.DisposeAsync();
+        disposing.SetResult();
+        await disposed;
+        Assert.True((await first).IsClosed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => second);
+
+        // Not one more reference that failed: the search ends.
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => follower.SearchAsync(
+            client,
+            new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll)));
+        Assert.Equal(1, connections);
+    }
+
     /// <summary>What a server found before its size limit is kept, whichever alternative it is.</summary>
     [Theory]
     [InlineData("bad.example.com", "none.example.com")]
