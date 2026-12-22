@@ -303,6 +303,57 @@ public sealed class WebSocketTests
         Assert.True(gateway.LastProtocol is SslProtocols.Tls12 or SslProtocols.Tls13);
     }
 
+    /// <summary>The same twice, for an HTTPS proxy and for the server behind it.</summary>
+    [Fact]
+    public async Task ChecksTheCertificateOfAProxyWithoutHurryingTheUser()
+    {
+        using var certificate = Certificate("localhost");
+        await using var gateway = new Gateway { Certificate = certificate };
+        var asked = 0;
+        var stream = await ConnectAsync(new Uri("wss://gateway.example.com/"), new WebSocketConnectorOptions
+        {
+            Proxy = new WebProxy(new Uri(gateway.Url.AbsoluteUri.Replace("wss:", "https:", StringComparison.Ordinal))),
+            ConnectTimeout = TimeSpan.FromSeconds(3),
+            CertificateValidationCallback = (_, _, _, _) =>
+            {
+                asked++;
+                Thread.Sleep(TimeSpan.FromSeconds(4));
+                return true;
+            },
+        });
+        await stream.DisposeAsync();
+        Assert.Equal(2, asked);
+    }
+
+    /// <summary>A write that starts while the stream is disposed fails instead of waiting forever.</summary>
+    [Fact]
+    public async Task DisposingEndsAWriteThatStarts()
+    {
+        // Which one comes first is a matter of nanoseconds, so this takes many tries.
+        for (var i = 0; i < 500; i++)
+        {
+            var stream = new WebSocketTunnelStream(new IdleWebSocket());
+            using var start = new Barrier(5);
+            var writing = Enumerable.Range(0, 4).Select(writer => Task.Factory.StartNew(
+                async () =>
+                {
+                    start.SignalAndWait();
+                    Thread.SpinWait((i % 50) + writer);
+                    while (true)
+                    {
+                        await stream.WriteAsync(new byte[1]);
+                    }
+                },
+                TaskCreationOptions.LongRunning).Unwrap()).ToArray();
+            start.SignalAndWait();
+            await stream.DisposeAsync();
+            foreach (var write in writing)
+            {
+                await Assert.ThrowsAsync<ObjectDisposedException>(() => write.WaitAsync(s_patience));
+            }
+        }
+    }
+
     private static async Task<Stream> ConnectAsync(
         Uri url, WebSocketConnectorOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -323,6 +374,50 @@ public sealed class WebSocketTests
 
         // Windows only serves TLS with a key from a file.
         return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pkcs12), null);
+    }
+
+    /// <summary>One that takes everything, and answers nothing but a close.</summary>
+    private sealed class IdleWebSocket : WebSocket
+    {
+        private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override WebSocketCloseStatus? CloseStatus => WebSocketCloseStatus.NormalClosure;
+
+        public override string? CloseStatusDescription => null;
+
+        public override WebSocketState State => WebSocketState.Open;
+
+        public override string? SubProtocol => null;
+
+        public override void Abort()
+        {
+        }
+
+        public override Task CloseAsync(
+            WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken) =>
+            CloseOutputAsync(closeStatus, statusDescription, cancellationToken);
+
+        public override Task CloseOutputAsync(
+            WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _closed.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+        }
+
+        public override async Task<WebSocketReceiveResult> ReceiveAsync(
+            ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            await _closed.Task;
+            return new WebSocketReceiveResult(0, WebSocketMessageType.Close, true);
+        }
+
+        public override Task SendAsync(
+            ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     /// <summary>Our stream and the other end's WebSocket, over a connection to this machine.</summary>
@@ -432,6 +527,28 @@ public sealed class WebSocketTests
             }
         }
 
+        private async Task<(Stream Stream, string Request)> ReceiveRequestAsync(Stream stream)
+        {
+            if (Certificate is not null)
+            {
+                var tls = new SslStream(stream);
+                await tls.AuthenticateAsServerAsync(
+                    new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stopping.Token);
+                LastProtocol = tls.SslProtocol;
+                stream = tls;
+            }
+
+            var request = new StringBuilder();
+            var one = new byte[1];
+            while (!request.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+            {
+                await stream.ReadExactlyAsync(one, _stopping.Token);
+                request.Append((char)one[0]);
+            }
+
+            return (stream, request.ToString());
+        }
+
         private async Task ServeAsync(TcpClient connection)
         {
             using (connection)
@@ -439,24 +556,14 @@ public sealed class WebSocketTests
                 try
                 {
                     Stream stream = connection.GetStream();
-                    if (Certificate is not null)
+                    (stream, LastRequest) = await ReceiveRequestAsync(stream);
+                    if (LastRequest.StartsWith("CONNECT ", StringComparison.Ordinal))
                     {
-                        var tls = new SslStream(stream);
-                        await tls.AuthenticateAsServerAsync(
-                            new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stopping.Token);
-                        LastProtocol = tls.SslProtocol;
-                        stream = tls;
+                        // A proxy, whose destination is this same server.
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\n\r\n"u8.ToArray(), _stopping.Token);
+                        (stream, LastRequest) = await ReceiveRequestAsync(stream);
                     }
 
-                    var request = new StringBuilder();
-                    var one = new byte[1];
-                    while (!request.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
-                    {
-                        await stream.ReadExactlyAsync(one, _stopping.Token);
-                        request.Append((char)one[0]);
-                    }
-
-                    LastRequest = request.ToString();
                     if (Answer is not null)
                     {
                         await stream.WriteAsync(Encoding.ASCII.GetBytes(Answer), _stopping.Token);

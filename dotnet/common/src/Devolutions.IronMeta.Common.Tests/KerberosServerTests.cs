@@ -323,6 +323,20 @@ public sealed class KerberosServerTests
             new ServerSecurityOptions { Package = SecurityPackage.Kerberos, Accounts = [] }));
         Assert.Throws<ArgumentException>(() => SecurityContext.CreateServer(
             new ServerSecurityOptions { Accounts = [], NetBiosComputerName = "SERVER\0" }));
+        foreach (var account in new NetworkCredential[] { new("svc-server", ""), new("", "x"), new("svc@example.com", "x") })
+        {
+            Assert.Throws<ArgumentException>(() => SecurityContext.CreateServer(new ServerSecurityOptions
+            {
+                Accounts = [],
+                KerberosKey = new KerberosServiceKey
+                {
+                    ServicePrincipalName = "host/server.example.com",
+                    Realm = TestKdc.Realm,
+                    Account = account,
+                },
+            }));
+        }
+
         foreach (var name in new[] { "", "host/", "host/server@EXAMPLE.COM", "host/sérver", "host/server\0" })
         {
             Assert.Throws<ArgumentException>(() => SecurityContext.CreateServer(new ServerSecurityOptions

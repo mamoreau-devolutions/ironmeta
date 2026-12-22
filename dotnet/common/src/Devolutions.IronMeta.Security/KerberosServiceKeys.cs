@@ -29,9 +29,16 @@ internal sealed class KerberosServiceKeys
                 "the service principal name must be in ASCII, without a realm or an empty part", nameof(service));
         }
 
-        if (AccountName.Of(service.Account).User.Length == 0)
+        if (AccountName.Of(service.Account).User is not { Length: > 0 } user || user.Contains('@', StringComparison.Ordinal))
         {
-            throw new ArgumentException("the service's account has no user name", nameof(service));
+            throw new ArgumentException(
+                "the service's account needs its sAMAccountName, not a user principal name", nameof(service));
+        }
+
+        // Anyone can derive the keys of an empty password, and so make tickets for any user.
+        if (service.Account.Password.Length == 0)
+        {
+            throw new ArgumentException("the service's account has no password", nameof(service));
         }
 
         var salt = Encoding.UTF8.GetBytes(service.Salt ?? DefaultSalt(service));

@@ -126,7 +126,7 @@ public sealed class ClientSecurityOptions
 /// a client that can use both does so. To accept Kerberos only, leave <see cref="Accounts"/> empty.
 /// </para>
 /// <para>
-/// A key that cannot be used (an empty realm or user name, a service principal name with a realm) is an
+/// A key that cannot be used (an empty realm, user name or password, a service principal name with a realm) is an
 /// <see cref="ArgumentException"/>, also from <see cref="ISecurityContextFactory.CreateServer"/>. One that is only wrong shows
 /// when a client comes, as a <see cref="SecurityContextException"/> from <see cref="ISecurityContext.StepAsync"/>:
 /// <see cref="SecurityError.Other"/> when the ticket cannot be decrypted (the password, the realm or the case of the account's

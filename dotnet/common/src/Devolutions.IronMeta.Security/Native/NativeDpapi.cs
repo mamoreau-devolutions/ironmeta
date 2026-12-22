@@ -191,10 +191,10 @@ internal static unsafe class NativeDpapi
             var name = AccountName.Of(options.Credential);
             Server = new NativeString(options.Server);
             UserName = new NativeString(Format(name));
-            Password = new NativeString(options.Credential.Password);
             ComputerName = new NativeString(options.ComputerName);
             ProxyUrl = new NativeString(options.Proxy?.Url.AbsoluteUri);
             KdcUrl = new NativeString(options.KdcUrl?.AbsoluteUri);
+            Password = new NativeString(options.Credential.Password);
             _proxy = options.Proxy;
             _cancellationToken = cancellationToken;
             if (options is { KdcUrl.Scheme: "https", KdcCertificateAuthorities: { Count: > 0 } authorities })

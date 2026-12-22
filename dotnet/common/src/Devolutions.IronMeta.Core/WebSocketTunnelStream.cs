@@ -220,9 +220,11 @@ public sealed class WebSocketTunnelStream : Stream
     private async Task CloseAsync()
     {
         using var timeout = new CancellationTokenSource(s_closeTimeout);
+        var isSending = false;
         try
         {
             await _sending.WaitAsync(timeout.Token).ConfigureAwait(false);
+            isSending = true;
             if (_webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 await _webSocket
@@ -247,6 +249,11 @@ public sealed class WebSocketTunnelStream : Stream
         {
             _webSocket.Dispose();
             _owner?.Dispose();
+            if (isSending)
+            {
+                // For a write that began just before: it finds the stream disposed.
+                _sending.Release();
+            }
         }
 
         // Nobody may be waiting for this one: observed, so that nothing reports it.

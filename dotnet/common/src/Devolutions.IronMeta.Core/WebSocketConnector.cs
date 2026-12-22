@@ -138,16 +138,17 @@ public sealed class WebSocketConnector : IStreamConnector
         };
         if (_options.CertificateValidationCallback is { } callback)
         {
+            // An HTTPS proxy has a certificate too: the time of each decision is left out.
+            var left = _options.ConnectTimeout;
             var started = Environment.TickCount64;
             handler.SslOptions.RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
             {
-                var limit = _options.ConnectTimeout;
-                if (limit == Timeout.InfiniteTimeSpan)
+                if (_options.ConnectTimeout == Timeout.InfiniteTimeSpan)
                 {
                     return callback(sender, certificate, chain, errors);
                 }
 
-                var left = limit - TimeSpan.FromMilliseconds(Environment.TickCount64 - started);
+                left -= TimeSpan.FromMilliseconds(Environment.TickCount64 - started);
                 timeout.CancelAfter(Timeout.InfiniteTimeSpan);
                 try
                 {
@@ -155,6 +156,7 @@ public sealed class WebSocketConnector : IStreamConnector
                 }
                 finally
                 {
+                    started = Environment.TickCount64;
                     timeout.CancelAfter(left > TimeSpan.Zero ? left : TimeSpan.Zero);
                 }
             };
