@@ -1460,6 +1460,15 @@ impl ClientConnector {
                 _ => None,
             };
             self.pending_global.push_back(PendingGlobal::Application(forward));
+        } else {
+            // No answer will tell: the server may open its channels from now on.
+            match &request {
+                GlobalRequestKind::TcpipForward { port_to_bind, .. } => self.remote_forwards.push(*port_to_bind),
+                GlobalRequestKind::StreamlocalForward { socket_path } => {
+                    self.remote_socket_forwards.push(socket_path.clone());
+                }
+                _ => {}
+            }
         }
         match &request {
             GlobalRequestKind::CancelTcpipForward { port_to_bind, .. } => {

@@ -8,10 +8,10 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::time::Duration;
 
-use ironssh_connector::{ChannelId, ClientConnector, Event, ServerConfig, ServerConnector, ServerEvent};
-use ironssh_pdu::ChannelRequestKind;
+use ironssh_connector::{AuthAttempt, ChannelId, ClientConnector, Event, ServerConfig, ServerConnector, ServerEvent};
+use ironssh_pdu::{ChannelRequestKind, GlobalRequestKind};
 use ironssh_sftp::{Hello, PacketReader, Request, Response, StatusCode, packet_type};
-use ironssh_tokio::proxy::{Upstream, relay};
+use ironssh_tokio::proxy::{ProxyFilter, Upstream, relay};
 use ironssh_tokio::{AuthMethodKind, Client, Config, Credentials, HostKeyPolicy, SftpClient};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
@@ -173,6 +173,14 @@ fn proxied<H>(handler: H) -> (DuplexStream, std::sync::Arc<std::sync::Mutex<comm
 where
     H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
 {
+    proxied_to(server_config(), handler)
+}
+
+/// [`proxied`], with the scripted server's configuration.
+fn proxied_to<H>(config: ServerConfig, handler: H) -> (DuplexStream, std::sync::Arc<std::sync::Mutex<common::ProxyLog>>)
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
     let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
     let handler = std::sync::Mutex::new(Some(handler));
     let filter = common::TestFilter {
@@ -181,7 +189,7 @@ where
         upstream: Box::new(move || {
             let handler = handler.lock().unwrap().take()?;
             Some(Upstream::new(
-                Box::new(scripted(server_config(), handler)),
+                Box::new(scripted(config.clone(), handler)),
                 common::injected_config(),
             ))
         }),
@@ -424,4 +432,128 @@ async fn a_flush_does_not_stop_the_reading() {
         .expect("both sides wait")
         .unwrap();
     writing.await.unwrap();
+}
+
+/// A proxy in front of a server that takes every login and channel, and leaves the requests to `handler`.
+fn proxied_to_delegate<H>(mut handler: H) -> DuplexStream
+where
+    H: FnMut(&mut ServerConnector, ServerEvent) + Send + 'static,
+{
+    let mut config = server_config();
+    config.delegate = true;
+    proxied_to(config, move |server, event| {
+        match event {
+            ServerEvent::AuthRequest { .. } => server.accept_auth().unwrap(),
+            ServerEvent::ChannelOpenRequest { channel, .. } => server.accept_channel(channel).unwrap(),
+            event => handler(server, event),
+        }
+        Duration::ZERO
+    })
+    .0
+}
+
+/// Round 8 bug: once the client had asked for the `sftp` subsystem, the channel was read as SFTP even when the
+/// server had refused it, and closed as soon as something else ran on it.
+#[tokio::test]
+async fn a_refused_sftp_subsystem_leaves_the_channel_usable() {
+    let stream = proxied_to_delegate(|server, event| match event {
+        ServerEvent::ChannelRequest { channel, request, .. } => {
+            let exec = matches!(request, ChannelRequestKind::Exec { .. });
+            server.request_reply(channel, exec).unwrap();
+        }
+        ServerEvent::Data { channel, data } => server.send_data(channel, &data).unwrap(),
+        _ => {}
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let channel = client.open_session().await;
+    let subsystem = ChannelRequestKind::Subsystem {
+        name: "sftp".to_owned(),
+    };
+    client.connector.channel_request(channel, subsystem, true).unwrap();
+    let refused = Event::ChannelRequestResult {
+        channel,
+        success: false,
+    };
+    client.wait(|event| *event == refused).await;
+    client.connector.exec(channel, "cat").unwrap();
+    client.connector.send_data(channel, b"plain text, no SFTP").unwrap();
+    let event = client
+        .wait(|event| matches!(event, Event::ChannelData { .. } | Event::ChannelClosed(_)))
+        .await;
+    assert_eq!(
+        event,
+        Event::ChannelData {
+            channel,
+            data: b"plain text, no SFTP".to_vec()
+        }
+    );
+}
+
+/// A server that takes `tcpip-forward` and connects to it at once, reporting `reported` as the address.
+fn forwarding(reported: &'static str) -> DuplexStream {
+    proxied_to_delegate(move |server, event| {
+        if let ServerEvent::GlobalRequest { request, want_reply } = event
+            && let GlobalRequestKind::TcpipForward { port_to_bind, .. } = request
+        {
+            if want_reply {
+                server.global_reply(Some(Vec::new())).unwrap();
+            }
+            server.add_forward(reported, port_to_bind);
+            server
+                .open_forwarded(reported, port_to_bind, "198.51.100.7", 5555)
+                .unwrap();
+        }
+    })
+}
+
+/// Round 8 bug: the proxy refused the connections of a remote forward when the server reported another form
+/// of the address than the client had asked for.
+#[tokio::test]
+async fn a_forward_reported_under_another_address() {
+    let mut client = SlowClient::login(forwarding("0.0.0.0"), alice()).await;
+    client.connector.tcpip_forward("", 8022).unwrap();
+    client
+        .wait(|event| matches!(event, Event::ForwardedChannelOpened { .. }))
+        .await;
+}
+
+/// Round 8 bug: a remote forward asked for without a reply was unknown to the proxy and to the client, which
+/// refused its connections.
+#[tokio::test]
+async fn a_forward_without_a_reply() {
+    let mut client = SlowClient::login(forwarding("127.0.0.1"), alice()).await;
+    let request = GlobalRequestKind::TcpipForward {
+        address_to_bind: "127.0.0.1".to_owned(),
+        port_to_bind: 8022,
+    };
+    client.connector.global_request(request, false).unwrap();
+    client
+        .wait(|event| matches!(event, Event::ForwardedChannelOpened { .. }))
+        .await;
+}
+
+/// A filter that never decides.
+struct Undecided;
+
+impl ProxyFilter for Undecided {
+    async fn authenticate(&mut self, _user: &str, _attempt: &AuthAttempt) -> Option<Upstream> {
+        core::future::pending().await
+    }
+}
+
+/// Round 8 bug: the login grace time was not counted while the filter decided on a login, or the upstream
+/// agent answered.
+#[tokio::test]
+async fn the_login_grace_time_bounds_the_filter() {
+    let mut config = common::proxy_config();
+    config.login_grace_time = Some(Duration::from_millis(500));
+    let (client_end, proxy_end) = tokio::io::duplex(64 * 1024);
+    let session = tokio::spawn(relay(proxy_end, config, Undecided));
+    let login = Client::connect_stream(client_end, alice());
+    tokio::time::timeout(Duration::from_secs(10), login)
+        .await
+        .expect("the client is left waiting")
+        .expect_err("no login");
+    let error = session.await.unwrap().expect_err("expired").to_string();
+    assert!(error.contains("grace"), "{error}");
 }

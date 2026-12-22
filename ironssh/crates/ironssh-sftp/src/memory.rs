@@ -925,4 +925,78 @@ mod tests {
         };
         assert_eq!(attrs.size, Some(200_000));
     }
+
+    /// Round 8 bug: `expand-path@openssh.com` was announced but left `~` as it is.
+    #[test]
+    fn the_home_directory_is_expanded() {
+        use crate::extensions::ExtendedRequest;
+
+        let mut server = server();
+        for (path, expanded) in [
+            ("~", "/home/user"),
+            ("~/a/../b", "/home/user/b"),
+            ("~alice/c", "/home/alice/c"),
+            ("/a/~", "/a/~"),
+        ] {
+            let request = ExtendedRequest::ExpandPath { path: path.to_owned() };
+            let Response::Name(names) = call(&mut server, request.to_request().unwrap()) else {
+                panic!("no name for {path}");
+            };
+            assert_eq!(names[0].filename, expanded, "{path}");
+        }
+    }
+
+    /// Round 8 bug: every request received was answered at once, so 64 KB of small reads made the server hold
+    /// hundreds of megabytes of replies. Requests now wait for the replies before them to be taken.
+    #[test]
+    fn requests_wait_for_the_replies_to_go() {
+        let mut fs = MemoryFs::new();
+        fs.insert_file("/big", vec![7u8; 300 * 1024]).unwrap();
+        let mut server = SftpServer::new(fs);
+        server
+            .receive(&Hello::init().encode_packet(packet_type::INIT).unwrap())
+            .unwrap();
+        server.poll_reply().unwrap();
+        let open = Request::Open {
+            path: "/big".to_owned(),
+            flags: OpenFlags::READ,
+            attrs: FileAttributes::default(),
+        };
+        let Response::Handle(handle) = call(&mut server, open) else {
+            panic!("not opened");
+        };
+        let mut requests = Vec::new();
+        for id in 0..64 {
+            let read = Request::Read {
+                handle: handle.clone(),
+                offset: 0,
+                len: 255 * 1024,
+            };
+            requests.extend(read.encode_packet(id).unwrap());
+        }
+        // Then a packet that is no SFTP.
+        requests.extend([0, 0, 0, 0]);
+        server.receive(&requests).unwrap();
+        // The reads that wait see the file as it is by then.
+        server.fs_mut().insert_file("/big", Vec::new()).unwrap();
+        let mut held = 0;
+        for id in 0..64 {
+            let (replied, response) = Response::decode_packet(&server.poll_reply().unwrap()[4..]).unwrap();
+            assert_eq!(replied, id);
+            held += usize::from(matches!(response, Response::Data(_)));
+        }
+        assert!(held < 8, "{held} replies held");
+        assert!(server.poll_reply().is_none());
+        assert!(server.receive(&[]).is_err());
+    }
+
+    /// Round 8 bug: a reply over the packet limit was sent, which ends the client's session.
+    #[test]
+    fn a_reply_over_the_packet_limit_is_a_failure() {
+        let mut server = server();
+        let request = Request::Realpath {
+            path: "x".repeat(200 * 1024),
+        };
+        assert_eq!(code(&call(&mut server, request)), StatusCode::FAILURE);
+    }
 }

@@ -619,7 +619,10 @@ impl ServerConnector {
         originator_address: &str,
         originator_port: u32,
     ) -> ConnectorResult<ChannelId> {
-        if !self.forwards.iter().any(|(a, p)| a == address && *p == port) {
+        // The server behind a delegate may report another form of the address than the one asked for
+        // (`0.0.0.0` for every address).
+        let known = |(a, p): &(String, u32)| *p == port && (a == address || self.config.delegate);
+        if !self.forwards.iter().any(known) {
             return Err(ConnectorError::InvalidState {
                 reason: "no tcpip-forward for that address and port",
             });

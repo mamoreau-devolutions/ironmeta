@@ -126,6 +126,10 @@ fn extension_version(name: &str) -> &'static str {
 /// keeps).
 pub const DEFAULT_MAX_HANDLES: usize = 512;
 
+/// Requests wait while more bytes of replies than this are queued: small `READ`s ask for far more than they
+/// weigh.
+const MAX_QUEUED_REPLIES: usize = 1024 * 1024;
+
 /// `copy-data` reads and writes this much at a time.
 const COPY_CHUNK: u32 = 64 * 1024;
 
@@ -149,6 +153,10 @@ pub struct SftpServer<F: FileSystem> {
     next_handle: u32,
     max_handles: usize,
     replies: VecDeque<Vec<u8>>,
+    /// The bytes in `replies`.
+    queued: usize,
+    /// An error met while going on with requests that waited, for the next [`receive`](Self::receive).
+    failed: Option<DecodeError>,
     /// The extensions announced and served.
     extensions: Vec<&'static str>,
 }
@@ -231,6 +239,8 @@ impl<F: FileSystem> SftpServer<F> {
             next_handle: 0,
             max_handles: DEFAULT_MAX_HANDLES,
             replies: VecDeque::new(),
+            queued: 0,
+            failed: None,
             extensions: EXTENSIONS.into_iter().filter(|name| fs.serves(name)).collect(),
             fs,
         }
@@ -269,11 +279,23 @@ impl<F: FileSystem> SftpServer<F> {
         self.fs
     }
 
-    /// Bytes from the client: every complete packet is answered. An error (bad framing, a packet that does
-    /// not decode, no `SSH_FXP_INIT` first) means the session should end.
+    /// Bytes from the client: every complete packet is answered. While over 1 MiB of replies are queued, the
+    /// requests left wait, and [`poll_reply`](Self::poll_reply) goes on with them: take every reply before
+    /// reading more. An error (bad framing, a packet that does not decode, no `SSH_FXP_INIT` first) means the
+    /// session should end; one in a request that waited is reported by the next call.
     pub fn receive(&mut self, data: &[u8]) -> DecodeResult<()> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         self.reader.push(data);
-        while let Some(packet) = self.reader.next_packet()? {
+        self.answer_requests()
+    }
+
+    /// Answers the requests received, as long as few replies are queued.
+    fn answer_requests(&mut self) -> DecodeResult<()> {
+        while self.queued < MAX_QUEUED_REPLIES
+            && let Some(packet) = self.reader.next_packet()?
+        {
             if !self.initialized {
                 let init = Hello::decode_packet(&packet, packet_type::INIT)?;
                 let version = Hello {
@@ -310,23 +332,34 @@ impl<F: FileSystem> SftpServer<F> {
                 },
             };
             let response = self.handle(request);
-            self.queue(response.encode_packet(id))?;
+            // A reply over the packet limit (the canonical form of a path of 200 KB) fails that request only.
+            let reply = match response.encode_packet(id) {
+                Ok(reply) if reply.len() <= MAX_PACKET_LEN => Ok(reply),
+                _ => status(StatusCode::FAILURE).encode_packet(id),
+            };
+            self.queue(reply)?;
         }
         Ok(())
     }
 
     /// The next reply packet (framed), in request order.
     pub fn poll_reply(&mut self) -> Option<Vec<u8>> {
-        self.replies.pop_front()
+        let reply = self.replies.pop_front()?;
+        self.queued = self.queued.saturating_sub(reply.len());
+        if self.failed.is_none() {
+            self.failed = self.answer_requests().err();
+        }
+        Some(reply)
     }
 
-    /// All replies so far, concatenated.
+    /// The replies to every request received so far, concatenated.
     pub fn take_output(&mut self) -> Vec<u8> {
-        self.replies.drain(..).flatten().collect()
+        core::iter::from_fn(|| self.poll_reply()).flatten().collect()
     }
 
     fn queue(&mut self, packet: crate::EncodeResult<Vec<u8>>) -> DecodeResult<()> {
         let packet = packet.map_err(|e| DecodeError::invalid_field("reply", "encoding", e.to_string()))?;
+        self.queued += packet.len();
         self.replies.push_back(packet);
         Ok(())
     }
@@ -414,7 +447,7 @@ impl<F: FileSystem> SftpServer<F> {
                 None => status(StatusCode::FAILURE),
             },
             ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.lsetstat(&path, &attrs)),
-            ExtendedRequest::ExpandPath { path } => one_name(self.fs.realpath(&path)),
+            ExtendedRequest::ExpandPath { path } => one_name(self.expand_path(&path)),
             ExtendedRequest::Statvfs { path } => match self.fs.statvfs(&path) {
                 Ok(stats) => Response::ExtendedReply(stats.encode()),
                 Err(code) => status(code),
@@ -444,6 +477,21 @@ impl<F: FileSystem> SftpServer<F> {
                 .encode(),
             ),
         }
+    }
+
+    /// `expand-path@openssh.com`: the canonical path, with a leading `~` (or `~user`) standing for the home
+    /// directory. For a file system that names none, `~` is the working directory, as OpenSSH's server starts
+    /// in the user's home.
+    fn expand_path(&mut self, path: &str) -> SftpResult<String> {
+        let Some(rest) = path.strip_prefix('~') else {
+            return self.fs.realpath(path);
+        };
+        let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let home = match self.fs.home_directory(user) {
+            Err(StatusCode::OP_UNSUPPORTED) if user.is_empty() => ".".to_owned(),
+            home => home?,
+        };
+        self.fs.realpath(&format!("{home}/{tail}"))
     }
 
     /// `copy-data`: `length` bytes (0: to the end of the source) through [`FileSystem::read`] and

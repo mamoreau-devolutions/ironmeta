@@ -25,6 +25,9 @@ struct Section {
     /// The criteria of a `Match` section, all of which must hold.
     criteria: Option<Vec<Criterion>>,
     options: Vec<(Keyword, Vec<String>)>,
+    /// The section this one was read within, which must apply too: for the sections of an included file, the
+    /// one holding the `Include`, and for the lines after an `Include`, the section it interrupted.
+    within: Option<usize>,
 }
 
 /// A supported `Match` criterion, `!` negating it.
@@ -210,7 +213,26 @@ struct Parser {
 }
 
 impl Parser {
-    fn parse(&mut self, text: &str, file: Option<&str>, depth: usize, include: &mut IncludeFn<'_>) {
+    /// Makes the next lines belong to the section `current`, unless they do already.
+    fn continue_section(&mut self, current: usize) {
+        if self.sections.len() != current + 1 {
+            self.sections.push(Section {
+                patterns: None,
+                criteria: None,
+                options: Vec::new(),
+                within: Some(current),
+            });
+        }
+    }
+
+    fn parse(
+        &mut self,
+        text: &str,
+        file: Option<&str>,
+        depth: usize,
+        within: Option<usize>,
+        include: &mut IncludeFn<'_>,
+    ) {
         // Inside a `Match` section, whose lines are skipped.
         let mut in_match = false;
         for (index, raw) in text.lines().enumerate() {
@@ -243,6 +265,7 @@ impl Parser {
                         patterns: Some(args),
                         criteria: None,
                         options: Vec::new(),
+                        within,
                     });
                 }
                 "match" => match parse_criteria(&args) {
@@ -252,6 +275,7 @@ impl Parser {
                             patterns: None,
                             criteria: Some(criteria),
                             options: Vec::new(),
+                            within,
                         });
                     }
                     Err(message) => {
@@ -275,25 +299,14 @@ impl Parser {
                             }
                         }
                     }
-                    let current = self
-                        .sections
-                        .last()
-                        .map(|section| (section.patterns.clone(), section.criteria.clone()));
+                    // Each file starts in the section of the `Include`, and so do this file's next lines: they
+                    // apply where that section did, whatever `Host` lines the files hold.
+                    let current = self.sections.len().saturating_sub(1);
                     for (name, text) in files {
-                        self.parse(&text, Some(&name), depth + 1, include);
+                        self.continue_section(current);
+                        self.parse(&text, Some(&name), depth + 1, Some(current), include);
                     }
-                    // Back in this file: its lines belong to its own section, not the included file's last.
-                    let after = self
-                        .sections
-                        .last()
-                        .map(|section| (section.patterns.clone(), section.criteria.clone()));
-                    if let Some((patterns, criteria)) = current.filter(|current| Some(current) != after.as_ref()) {
-                        self.sections.push(Section {
-                            patterns,
-                            criteria,
-                            options: Vec::new(),
-                        });
-                    }
+                    self.continue_section(current);
                 }
                 _ => match Keyword::parse(&keyword) {
                     Some(_) if args.is_empty() => warn(format!("`{keyword}` without a value")),
@@ -330,10 +343,11 @@ impl SshConfig {
                 patterns: None,
                 criteria: None,
                 options: Vec::new(),
+                within: None,
             }],
             warnings: Vec::new(),
         };
-        parser.parse(text, None, 0, &mut include);
+        parser.parse(text, None, 0, None, &mut include);
         (
             Self {
                 sections: parser.sections,
@@ -352,7 +366,14 @@ impl SshConfig {
         final_pass: bool,
         values: &mut Vec<(Keyword, &'s [String])>,
     ) {
-        for section in &self.sections {
+        let mut applies = vec![false; self.sections.len()];
+        for (index, section) in self.sections.iter().enumerate() {
+            if section
+                .within
+                .is_some_and(|within| !applies.get(within).copied().unwrap_or(false))
+            {
+                continue;
+            }
             if section
                 .patterns
                 .as_ref()
@@ -390,6 +411,9 @@ impl SshConfig {
                 if !holds {
                     continue;
                 }
+            }
+            if let Some(applies) = applies.get_mut(index) {
+                *applies = true;
             }
             for (keyword, args) in &section.options {
                 if keyword.accumulates() || !values.iter().any(|(k, _)| k == keyword) {
@@ -434,14 +458,22 @@ impl SshConfig {
         let port = word(Keyword::Port).and_then(|port| port.parse().ok());
         let user = context.user.map(str::to_owned).or_else(|| word(Keyword::User));
         let expand_path = |path: &str| expand(path, host, &host_name, port, user.as_deref());
+        // Each file once, as OpenSSH: the second pass of `Match final` meets the same lines again, and a server
+        // counts a key tried twice as two attempts.
         let all = |keyword: Keyword| {
-            values
+            let mut paths = Vec::new();
+            for path in values
                 .iter()
                 .filter(|(k, _)| *k == keyword)
                 .flat_map(|(_, args)| args.iter())
                 .filter(|path| !path.eq_ignore_ascii_case("none"))
                 .map(|path| expand_path(path))
-                .collect::<Vec<_>>()
+            {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            paths
         };
         HostConfig {
             identity_files: all(Keyword::IdentityFile),
@@ -1014,7 +1046,8 @@ Host *
         assert_eq!(web.host_name, "web.example");
         assert_eq!(web.port, Some(2222));
         assert_eq!(web.user.as_deref(), Some("base"));
-        assert_eq!(config.resolve("db").port, Some(5432));
+        // The file is included for `web` only (as `ssh -G` shows).
+        assert_eq!(config.resolve("db").port, None);
         assert_eq!(config.resolve("other").port, None);
         assert_eq!(
             warnings,
@@ -1134,5 +1167,35 @@ Host *
             ..MatchContext::default()
         };
         assert_eq!(config.resolve_with("db.corp", &dev).server_alive_interval, Some(9));
+    }
+
+    /// Round 8 bugs: the `Host` sections of a file included from a `Host` section applied to hosts that section
+    /// does not, and the lines after an `Include` were matched again, against a `HostName` set since.
+    #[test]
+    fn includes_stay_within_their_section() {
+        let file = |_: &str| Some(vec![("db".to_owned(), "Host db*\n  Port 5432\n".to_owned())]);
+        let text = "Host *.lan\n  Include db\n  User lan\nHost *\n  User other\n";
+        let (config, _) = SshConfig::parse_with_includes(text, file);
+        assert_eq!(config.resolve("db.lan").port, Some(5432));
+        assert_eq!(config.resolve("db.lan").user.as_deref(), Some("lan"));
+        assert_eq!(config.resolve("web.lan").port, None);
+        assert_eq!(config.resolve("web.lan").user.as_deref(), Some("lan"));
+        assert_eq!(config.resolve("db.org").port, None);
+        assert_eq!(config.resolve("db.org").user.as_deref(), Some("other"));
+
+        let text = "Match host web\n  HostName 192.0.2.1\n  Include db\n  User www\n";
+        let (config, _) = SshConfig::parse_with_includes(text, file);
+        assert_eq!(config.resolve("web").user.as_deref(), Some("www"));
+    }
+
+    /// Round 8 bug: with a `Match final` anywhere, every identity file was listed (and tried) twice.
+    #[test]
+    fn identity_files_are_listed_once() {
+        let text = "IdentityFile ~/.ssh/a\nIdentityFile ~/.ssh/b\nMatch final\n  IdentityFile ~/.ssh/c\n";
+        let (config, _) = SshConfig::parse(text);
+        assert_eq!(
+            config.resolve("web").identity_files,
+            ["~/.ssh/a", "~/.ssh/b", "~/.ssh/c"]
+        );
     }
 }

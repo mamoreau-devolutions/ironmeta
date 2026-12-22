@@ -220,9 +220,21 @@ struct Link {
     owed_down: usize,
     /// SFTP parsing, once the `sftp` subsystem is requested.
     sftp: Option<SftpInspector>,
-    /// The client's channel requests waiting for an answer, in order: `true` when forwarded upstream, `false`
-    /// when refused by the proxy behind forwarded ones (its failure waits for their answers).
-    requests: VecDeque<bool>,
+    /// Whether the server took an `sftp` request (or was not asked to say): it then speaks SFTP for good.
+    sftp_accepted: bool,
+    /// The client's channel requests waiting for an answer, in order.
+    requests: VecDeque<PendingRequest>,
+}
+
+/// A channel request of the client's that waits for its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRequest {
+    /// Forwarded upstream.
+    Forwarded,
+    /// The `sftp` subsystem, forwarded upstream.
+    Sftp,
+    /// Refused by the proxy behind forwarded ones: its failure waits for their answers.
+    Refused,
 }
 
 /// The SFTP packets of a channel, both ways.
@@ -401,7 +413,14 @@ impl<F: ProxyFilter> Relay<F> {
         let mut down_buf = vec![0u8; 64 * 1024];
         let mut up_buf = vec![0u8; 64 * 1024];
         loop {
-            self.step().await?;
+            // The grace time also bounds the filter's decision and the upstream agent.
+            match login_deadline.filter(|_| !self.server.is_authenticated()) {
+                Some(deadline) => match tokio::time::timeout_at(deadline, self.step()).await {
+                    Ok(stepped) => stepped?,
+                    Err(_) => return self.login_expired(),
+                },
+                None => self.step().await?,
+            }
             down_out.extend(self.server.take_output());
             let login_deadline = login_deadline.filter(|_| !self.server.is_authenticated());
             let keepalive = self.up.as_ref().filter(|up| up.authenticated).and_then(|up| {
@@ -441,13 +460,7 @@ impl<F: ProxyFilter> Relay<F> {
                     self.keepalives_unanswered += 1;
                     keepalive_at = Some(tokio::time::Instant::now() + interval);
                 }
-                () = sleep_until_optional(login_deadline) => {
-                    self.server
-                        .disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
-                    return Err(TokioError::Closed {
-                        reason: Some("the client did not log in within the login grace time".to_owned()),
-                    });
-                }
+                () = sleep_until_optional(login_deadline) => return self.login_expired(),
                 written = crate::driver::write_some(down_writer, down_out, &mut down_flush_due), if !down_out.is_empty() || down_flush_due => written?,
                 written = write_optional(up_writer) => {
                     self.upstream_failure(written.map_err(TokioError::from))?;
@@ -643,13 +656,19 @@ impl<F: ProxyFilter> Relay<F> {
                         if matches!(&request, ChannelRequestKind::X11 { .. }) {
                             self.x11_session = Some(channel);
                         }
-                        if matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp")
-                            && let Some(link) = self.link_by_down(channel)
-                        {
-                            link.sftp = Some(SftpInspector::default());
-                        }
-                        if want_reply && let Some(link) = self.link_by_down(channel) {
-                            link.requests.push_back(true);
+                        let sftp = matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp");
+                        if let Some(link) = self.link_by_down(channel) {
+                            if sftp {
+                                link.sftp.get_or_insert_default();
+                                link.sftp_accepted |= !want_reply;
+                            }
+                            if want_reply {
+                                link.requests.push_back(if sftp {
+                                    PendingRequest::Sftp
+                                } else {
+                                    PendingRequest::Forwarded
+                                });
+                            }
                         }
                         // The server may have closed the channel while the request was on its way.
                         lenient(self.up()?.channel_request(up, request, want_reply))?;
@@ -657,7 +676,7 @@ impl<F: ProxyFilter> Relay<F> {
                     _ if want_reply => {
                         // After the answers to forwarded requests still pending on the channel.
                         match self.link_by_down(channel) {
-                            Some(link) if link.requests.contains(&true) => link.requests.push_back(false),
+                            Some(link) if !link.requests.is_empty() => link.requests.push_back(PendingRequest::Refused),
                             _ => lenient(self.server.request_reply(channel, false))?,
                         }
                     }
@@ -666,7 +685,10 @@ impl<F: ProxyFilter> Relay<F> {
             }
             ServerEvent::GlobalRequest { request, want_reply } => {
                 if !request.is_malformed() && self.filter.global_request(&request) {
-                    if want_reply {
+                    if !want_reply {
+                        // OpenSSH's client cancels its forwards without asking for a reply.
+                        self.track_forward(&request, &[]);
+                    } else {
                         let forward = matches!(
                             request,
                             GlobalRequestKind::TcpipForward { .. }
@@ -759,6 +781,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        sftp_accepted: false,
                         requests: VecDeque::new(),
                     });
                 }
@@ -803,6 +826,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        sftp_accepted: false,
                         requests: VecDeque::new(),
                     }),
                     Err(_) => lenient(self.up()?.close_channel(channel))?,
@@ -827,6 +851,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        sftp_accepted: false,
                         requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
@@ -857,6 +882,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        sftp_accepted: false,
                         requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
@@ -882,6 +908,7 @@ impl<F: ProxyFilter> Relay<F> {
                         owed: 0,
                         owed_down: 0,
                         sftp: None,
+                        sftp_accepted: false,
                         requests: VecDeque::new(),
                     }),
                     None => lenient(self.up()?.close_channel(channel))?,
@@ -892,10 +919,16 @@ impl<F: ProxyFilter> Relay<F> {
             Event::ChannelRequestResult { channel, success } => {
                 if let Some(link) = self.link_by_up(channel) {
                     let down = link.down;
-                    link.requests.pop_front();
+                    if link.requests.pop_front() == Some(PendingRequest::Sftp) {
+                        link.sftp_accepted |= success;
+                        // Refused: the client may ask for something else on this channel, which is no SFTP.
+                        if !link.sftp_accepted && !link.requests.contains(&PendingRequest::Sftp) {
+                            link.sftp = None;
+                        }
+                    }
                     // Then the refusals that waited for this answer.
                     let mut refused = 0;
-                    while link.requests.front() == Some(&false) {
+                    while link.requests.front() == Some(&PendingRequest::Refused) {
                         link.requests.pop_front();
                         refused += 1;
                     }
@@ -957,31 +990,8 @@ impl<F: ProxyFilter> Relay<F> {
                     // The proxy's own: the server is alive, and the client never asked.
                     return self.answer_refused_globals();
                 }
-                if let Some(PendingGlobal::Client(Some(request))) = pending {
-                    match request {
-                        GlobalRequestKind::TcpipForward {
-                            address_to_bind,
-                            port_to_bind,
-                        } if success => {
-                            let port = if port_to_bind == 0 {
-                                bound_port(&data).unwrap_or(0)
-                            } else {
-                                port_to_bind
-                            };
-                            self.server.add_forward(&address_to_bind, port);
-                        }
-                        GlobalRequestKind::CancelTcpipForward {
-                            address_to_bind,
-                            port_to_bind,
-                        } if success => self.server.remove_forward(&address_to_bind, port_to_bind),
-                        GlobalRequestKind::StreamlocalForward { socket_path } if success => {
-                            self.server.add_socket_forward(&socket_path);
-                        }
-                        GlobalRequestKind::CancelStreamlocalForward { socket_path } if success => {
-                            self.server.remove_socket_forward(&socket_path);
-                        }
-                        _ => {}
-                    }
+                if success && let Some(PendingGlobal::Client(Some(request))) = pending {
+                    self.track_forward(&request, &data);
                 }
                 self.server.global_reply(success.then_some(data))?;
                 self.answer_refused_globals()?;
@@ -1015,6 +1025,41 @@ impl<F: ProxyFilter> Relay<F> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Keeps the server side's list of forwards after `request`, whose successful reply held `reply`.
+    fn track_forward(&mut self, request: &GlobalRequestKind, reply: &[u8]) {
+        match request {
+            GlobalRequestKind::TcpipForward {
+                address_to_bind,
+                port_to_bind,
+            } => {
+                let port = if *port_to_bind == 0 {
+                    bound_port(reply).unwrap_or(0)
+                } else {
+                    *port_to_bind
+                };
+                self.server.add_forward(address_to_bind, port);
+            }
+            GlobalRequestKind::CancelTcpipForward {
+                address_to_bind,
+                port_to_bind,
+            } => self.server.remove_forward(address_to_bind, *port_to_bind),
+            GlobalRequestKind::StreamlocalForward { socket_path } => self.server.add_socket_forward(socket_path),
+            GlobalRequestKind::CancelStreamlocalForward { socket_path } => {
+                self.server.remove_socket_forward(socket_path);
+            }
+            _ => {}
+        }
+    }
+
+    /// The client took longer than the login grace time: tells it, and gives the session's error.
+    fn login_expired(&mut self) -> TokioResult<()> {
+        self.server
+            .disconnect(DisconnectReason::BY_APPLICATION, "login grace time exceeded")?;
+        Err(TokioError::Closed {
+            reason: Some("the client did not log in within the login grace time".to_owned()),
+        })
     }
 
     /// Passes server data to the client, crediting it upstream later ([`Self::credit_upstream`]).
