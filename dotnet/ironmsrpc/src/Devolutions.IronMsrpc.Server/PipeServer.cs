@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Server;
@@ -14,10 +15,19 @@ public sealed class PipeServer : IAsyncDisposable
     private readonly PipeTransport _transport;
     private readonly Task _serving;
 
-    internal PipeServer(RpcServer server)
+    /// <param name="serve">Serves the pipe until its end, then closes it: a server, or a proxy.</param>
+    /// <param name="onFailure">Hears why the association ended, when it did not end well.</param>
+    public PipeServer(Func<IRpcTransport, CancellationToken, Task> serve, Action<Exception>? onFailure = null)
+        : this(serve, onFailure, Association.MaxStubSize)
     {
-        _transport = new PipeTransport(server.Options.MaxBuffered);
-        _serving = ServeAsync(server);
+    }
+
+    internal PipeServer(
+        Func<IRpcTransport, CancellationToken, Task> serve, Action<Exception>? onFailure, int maxBuffered)
+    {
+        ArgumentNullException.ThrowIfNull(serve);
+        _transport = new PipeTransport(maxBuffered);
+        _serving = ServeAsync(serve, onFailure);
     }
 
     /// <summary>
@@ -51,18 +61,19 @@ public sealed class PipeServer : IAsyncDisposable
         await _serving.ConfigureAwait(false);
     }
 
-    private async Task ServeAsync(RpcServer server)
+    private async Task ServeAsync(
+        Func<IRpcTransport, CancellationToken, Task> serve, Action<Exception>? onFailure)
     {
         try
         {
-            await server.ServeAsync(_transport, _stop.Token).ConfigureAwait(false);
+            await serve(_transport, _stop.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_stop.IsCancellationRequested)
         {
         }
         catch (Exception e)
         {
-            server.Options.OnFailure?.Invoke(e);
+            onFailure?.Invoke(e);
         }
     }
 

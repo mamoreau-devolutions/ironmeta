@@ -129,10 +129,11 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     private async Task CallAsync(IncomingCall call, CancellationToken cancellationToken)
     {
         byte[]? response = null;
+        var described = Describe(call);
         var status = await RunAsync(
             call,
             async service => response = await service
-                .CallAsync(Describe(call), call.Stub, cancellationToken).ConfigureAwait(false),
+                .CallAsync(described, call.Stub, cancellationToken).ConfigureAwait(false),
             cancellationToken).ConfigureAwait(false);
         await SendAsync(
             status is null ? connection.Respond(call, response) : [Fault(call, status.Value)],
@@ -185,6 +186,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         var output = Channel.CreateBounded<byte[]>(BufferLength);
         var stubInput = new StubInput(input.Reader);
         var stopped = stop.Token;
+        var described = Describe(call);
         var worker = RunStreamingAsync();
         try
         {
@@ -334,7 +336,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
             {
                 return await RunAsync(
                     call,
-                    service => service.CallStreamingAsync(Describe(call), stubInput, new StubOutput(output.Writer), stopped),
+                    service => service.CallStreamingAsync(described, stubInput, new StubOutput(output.Writer), stopped),
                     stopped).ConfigureAwait(false);
             }
             finally
@@ -353,16 +355,20 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         _ => 0,
     };
 
+    /// <summary>Not while the connection handles a PDU, which can change what this reads.</summary>
     private RpcCall Describe(IncomingCall call) => new()
     {
         Interface = call.Context.Interface,
         Opnum = call.Opnum,
         CallId = call.CallId,
+        ContextId = call.Context.ContextId,
         Syntax = call.Context.Syntax,
         Object = call.Object,
         Client = connection.ClientName,
+        AuthType = connection.AuthType,
         AuthLevel = connection.AuthLevel,
         IsVerified = call.Verification is not null,
+        BoundInterfaces = server.Fallback is null ? [] : [.. connection.Contexts.Select(c => c.Interface).Distinct()],
     };
 
     private byte[] Fault(IncomingCall call, uint status) => connection.Fault(call.CallId, call.Context.ContextId, status);

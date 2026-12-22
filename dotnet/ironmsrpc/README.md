@@ -11,11 +11,12 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy). Next: named pipes |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`) |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`) |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
+| `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the other interfaces, the proxy.
+Not started: the other interfaces.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
@@ -110,6 +111,29 @@ join to its own.
 
 `DcomServer` adds classes and their objects: give its `CreateServices` to an `RpcServer`, and its endpoint to `SetEndpoint`.
 
+## Standing between a client and a server
+
+`RpcProxy` takes any two transports. The relay leaves the authentication to the client and the server, and sees what their
+level lets it see:
+
+```csharp
+var policy = new RpcPolicy().AllowOperations(SessionInterface, 5, 7).RequireAuthLevel(AuthLevel.PacketPrivacy);
+await RpcProxy.RelayAsync(client, server, new Relay(policy.CreateFilter(log)), cancellationToken);
+```
+
+The terminating proxy authenticates the client itself, then calls the server with credentials that the client never sees:
+
+```csharp
+await RpcProxy.TerminateAsync(
+    client,
+    (identity, interfaces, token) => ConnectAsync(CredentialFor(identity), interfaces, token),
+    new RpcServerOptions { Accounts = proxyAccounts, MinimumAuthLevel = AuthLevel.PacketPrivacy },
+    policy.CreateFilter(log),
+    cancellationToken);
+```
+
+Derive from `RpcFilter` for other decisions, such as rewriting a request.
+
 ## Differences from Rust
 
 - Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
@@ -138,3 +162,9 @@ join to its own.
   there, the server expects it encrypted with the session key of SMB, which is not supported yet.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time
   of the server; Rust documents it as UTC. No password can be given for the account of a task.
+- `Registry` keeps every character of a string, where Rust stops at the first null, and at least doubles the room for a value
+  each time that the server asks for more. `Shares` also closes open files and sessions.
+- `RpcProxy.TerminateAsync` stands for the three `reoriginate` functions: it always connects at the first call, and its
+  clients use NDR 2.0 only. It runs on `RpcServer`, passes the answer of an operation on before the end of its request, and
+  asks the filter about the client before it holds a request. A request too large to hold fails, and the connection goes on.
+- A `PipeServer` can serve a proxy, where Rust has `PduFramer`.

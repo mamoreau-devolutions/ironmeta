@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="src/Devolutions.IronMsrpc.Proxy/Devolutions.IronMsrpc.Proxy.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Server/Devolutions.IronMsrpc.Server.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Interfaces/Devolutions.IronMsrpc.Interfaces.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Dcom/Devolutions.IronMsrpc.Dcom.csproj" />

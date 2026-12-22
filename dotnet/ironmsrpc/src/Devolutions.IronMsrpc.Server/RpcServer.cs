@@ -86,10 +86,13 @@ public sealed class RpcServer
         ServeAsync(transport, "", cancellationToken);
 
     /// <summary>Opens a named pipe, served on an association of its own: see <see cref="PipeServer"/>.</summary>
-    public PipeServer OpenPipe() => new(this);
+    public PipeServer OpenPipe() => new(ServeAsync, Options.OnFailure, Options.MaxBuffered);
+
+    /// <summary>Serves the interfaces that have no service, when <see cref="RpcServerOptions.AcceptAnyInterface"/> lets them in.</summary>
+    internal IRpcService? Fallback { get; init; }
 
     internal IRpcService? Find(SyntaxId syntax) =>
-        _services.FirstOrDefault(s => s.Interface.Uuid == syntax.Uuid && s.Interface.Major == syntax.Major);
+        _services.FirstOrDefault(s => s.Interface.Uuid == syntax.Uuid && s.Interface.Major == syntax.Major) ?? Fallback;
 
     private async Task ServeAsync(IRpcTransport transport, string address, CancellationToken cancellationToken)
     {

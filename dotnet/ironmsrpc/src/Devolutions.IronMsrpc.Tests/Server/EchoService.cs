@@ -41,6 +41,8 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
     /// <summary>Sends its response until the client leaves.</summary>
     public const ushort Endless = 11;
 
+    public const ushort EchoAgain = 12;
+
     public const uint Failure = 0x1234;
 
     public static readonly SyntaxId First = new("12345678-9abc-def0-0102-030405060708", 1, 0);
@@ -76,7 +78,7 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
     {
         switch (call.Opnum)
         {
-            case Echo:
+            case Echo or EchoAgain:
                 return stub.ToArray();
             case WhoAmI:
                 return Encoding.UTF8.GetBytes(call.Client ?? "");

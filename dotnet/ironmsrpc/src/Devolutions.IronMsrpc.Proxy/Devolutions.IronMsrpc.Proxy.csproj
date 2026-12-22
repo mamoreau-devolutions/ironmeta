@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>MS-RPC proxy: filters the binds and calls of a relayed connection, or terminates it and calls the server with other credentials.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronMsrpc.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
+  </ItemGroup>
+
+</Project>

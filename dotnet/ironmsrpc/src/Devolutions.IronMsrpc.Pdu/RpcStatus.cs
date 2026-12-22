@@ -34,6 +34,9 @@ public static class RpcStatus
     /// <summary>ERROR_ACCESS_DENIED.</summary>
     public const uint ErrorAccessDenied = 0x0000_0005;
 
+    /// <summary>RPC_S_SERVER_UNAVAILABLE.</summary>
+    public const uint RpcSServerUnavailable = 0x0000_06BA;
+
     /// <summary>RPC_X_BAD_STUB_DATA: the server could not unmarshal the request.</summary>
     public const uint RpcXBadStubData = 0x0000_06F7;
 
@@ -61,6 +64,7 @@ public static class RpcStatus
         NcaSUnsupportedAuthnLevel => "nca_s_unsupported_authn_level",
         NcaSInvalidChecksum => "nca_s_invalid_checksum",
         ErrorAccessDenied => "ERROR_ACCESS_DENIED",
+        RpcSServerUnavailable => "RPC_S_SERVER_UNAVAILABLE",
         RpcXBadStubData => "RPC_X_BAD_STUB_DATA",
         _ => null,
     };

@@ -11,7 +11,7 @@ namespace Devolutions.IronMsrpc;
 /// (<see cref="Ndr.NdrStreamDecoder"/> decodes pipe chunks as they come).
 /// </summary>
 /// <remarks>
-/// Not thread-safe. Disposed before the end of the request, it ends it with what was sent (the server then fails to unmarshal
+/// The request can be sent while the response is read; otherwise not thread-safe. Disposed before the end of the request, it ends it with what was sent (the server then fails to unmarshal
 /// it); disposed before the end of the response, it abandons the call.
 /// </remarks>
 public sealed class StreamingCall : IAsyncDisposable

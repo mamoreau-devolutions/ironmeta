@@ -1,0 +1,138 @@
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Ndr;
+using Devolutions.IronMsrpc.Pdu;
+using Devolutions.IronMsrpc.Server;
+
+namespace Devolutions.IronMsrpc.Proxy;
+
+/// <summary>
+/// Opens the association of a terminating proxy to the server.
+/// </summary>
+/// <param name="client">The client that the proxy authenticated; null if it did not authenticate.</param>
+/// <param name="interfaces">What the client has bound so far, to bind too. The proxy adds later ones itself.</param>
+/// <param name="cancellationToken">Canceled when the client leaves.</param>
+/// <returns>A connection bound without NDR64, which the proxy then owns.</returns>
+public delegate Task<RpcClient> ConnectServerAsync(
+    ClientIdentity? client, IReadOnlyList<SyntaxId> interfaces, CancellationToken cancellationToken);
+
+/// <summary>
+/// Stands between an RPC client and a server, over any transports: TCP or any stream (<see cref="StreamTransport"/>), RPC over
+/// HTTP (<see cref="HttpChannels"/>, <see cref="HttpProxyChannels"/>, <see cref="HttpTransport"/>), or named pipes
+/// (<see cref="PipeServer"/>).
+/// </summary>
+public static class RpcProxy
+{
+    /// <summary>
+    /// Relays a connection until either side closes it, then closes both. The client and the server authenticate each other:
+    /// the filter of the relay sees every call, but not the stubs that are sealed.
+    /// </summary>
+    /// <param name="client">The client's connection. Closed at the end.</param>
+    /// <param name="server">The connection to the server. Closed at the end.</param>
+    /// <param name="relay">Decides what passes, for this connection only.</param>
+    /// <param name="cancellationToken">Ends the connection.</param>
+    public static async Task RelayAsync(
+        IRpcTransport client, IRpcTransport server, Relay relay, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(relay);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var toClient = new SemaphoreSlim(1);
+        var upstream = PumpAsync(client, relay.FromClient);
+        var downstream = PumpAsync(server, relay.FromServer);
+        try
+        {
+            await (await Task.WhenAny(upstream, downstream).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await client.DisposeAsync().ConfigureAwait(false);
+            await server.DisposeAsync().ConfigureAwait(false);
+
+            // The other direction fails, now that its connections are closed.
+            await Task.WhenAll(upstream, downstream)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        async Task PumpAsync(IRpcTransport from, Func<byte[], RelayOutput> handle)
+        {
+            while (await from.ReceiveAsync(stop.Token).ConfigureAwait(false) is { } pdu)
+            {
+                RelayOutput output;
+                lock (relay)
+                {
+                    output = handle(pdu);
+                }
+
+                if (output.ToClient.Count > 0)
+                {
+                    await toClient.WaitAsync(stop.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await SendAsync(client, output.ToClient).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        toClient.Release();
+                    }
+                }
+
+                // Only from what the client sends, so one at a time.
+                await SendAsync(server, output.ToServer).ConfigureAwait(false);
+                if (output.Close)
+                {
+                    return;
+                }
+            }
+        }
+
+        async Task SendAsync(IRpcTransport to, IReadOnlyList<byte[]> pdus)
+        {
+            foreach (var pdu in pdus)
+            {
+                await to.SendAsync(pdu, stop.Token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ends the association of the client here, and makes its calls again on another one, with credentials that the client does
+    /// not know (credential injection). Each side signs or seals with its own security context, so the filter gets every stub that
+    /// it asks for in the clear, and may rewrite it. The other calls stream through, both ways.
+    /// </summary>
+    /// <param name="client">The client's connection. Closed at the end.</param>
+    /// <param name="connect">
+    /// Connects to the server at the first call, so that a client which does not authenticate cannot make the proxy
+    /// authenticate. When it fails, every call faults with <see cref="RpcStatus.RpcSServerUnavailable"/>.
+    /// </param>
+    /// <param name="options">
+    /// How the client authenticates to the proxy: with <see cref="RpcServerOptions.Accounts"/>, at the
+    /// <see cref="RpcServerOptions.MinimumAuthLevel"/> or above. It may bind any interface, and NDR 2.0 only, as the stubs go on
+    /// as they are: the server says whether it has the interface, at the first call.
+    /// </param>
+    /// <param name="filter">Decides about the calls, for this connection only.</param>
+    /// <param name="cancellationToken">Ends the connection.</param>
+    /// <returns>
+    /// Ends when the client closes the connection. Throws when it ends otherwise: the client broke the protocol, or the
+    /// connection.
+    /// </returns>
+    public static async Task TerminateAsync(
+        IRpcTransport client,
+        ConnectServerAsync connect,
+        RpcServerOptions options,
+        RpcFilter filter,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(connect);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(filter);
+        await using var session = new TerminatedSession(connect, filter, options.OnFailure);
+        var server = new RpcServer([], options with { AcceptAnyInterface = true, Syntaxes = [NdrSyntax.Ndr20] })
+        {
+            Fallback = session,
+        };
+        await server.ServeAsync(client, cancellationToken).ConfigureAwait(false);
+    }
+}

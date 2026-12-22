@@ -14,6 +14,9 @@ public sealed record RpcCall
 
     public uint CallId { get; init; }
 
+    /// <summary>The number of the presentation context.</summary>
+    public ushort ContextId { get; init; }
+
     /// <summary>The transfer syntax of the stubs.</summary>
     public required NdrSyntax Syntax { get; init; }
 
@@ -22,6 +25,9 @@ public sealed record RpcCall
     /// <summary>The authenticated client, as it named itself (<c>DOMAIN\user</c>); null without authentication.</summary>
     public string? Client { get; init; }
 
+    /// <summary>How the client authenticated; null without authentication.</summary>
+    public AuthType? AuthType { get; init; }
+
     public AuthLevel AuthLevel { get; init; }
 
     /// <summary>
@@ -29,6 +35,9 @@ public sealed record RpcCall
     /// known for a streaming call, whose request ends later.
     /// </summary>
     public bool IsVerified { get; init; }
+
+    /// <summary>What the client had bound when it called.</summary>
+    internal IReadOnlyList<SyntaxId> BoundInterfaces { get; init; } = [];
 }
 
 /// <summary>
