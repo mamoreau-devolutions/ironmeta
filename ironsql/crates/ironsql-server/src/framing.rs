@@ -8,7 +8,6 @@ use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketHeader, PacketStatus, PacketType, write_message};
 use ironsql_tls::server::ServerTlsStream;
 use tokio::io::{AsyncBufRead as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::net::TcpStream;
 
 use crate::Result;
 
@@ -43,7 +42,10 @@ pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R, max_size:
 }
 
 /// Reads a LOGIN7 sent with login-only encryption: its first packet is encrypted, the others are not.
-pub(crate) async fn read_login_only_message(conn: &mut Conn, max_size: usize) -> Result<Option<Incoming>> {
+pub(crate) async fn read_login_only_message<S: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut Conn<S>,
+    max_size: usize,
+) -> Result<Option<Incoming>> {
     let mut message = Partial::default();
     loop {
         let packet = message.read_packet(conn, max_size).await?;
@@ -175,10 +177,10 @@ async fn write_packets<W: AsyncWrite + Unpin>(writer: &mut W, mut packets: &[u8]
 
 /// The connection's byte stream.
 #[derive(Debug)]
-pub(crate) enum Conn {
-    Plain(TcpStream),
+pub(crate) enum Conn<S> {
+    Plain(S),
     /// TLS, with what is left to read of the current record (see [`Conn::tls`]).
-    Tls(Box<ServerTlsStream<TcpStream>>, usize),
+    Tls(Box<ServerTlsStream<S>>, usize),
     /// Placeholder while TLS is being set up or torn down.
     Closed,
 }
@@ -187,8 +189,8 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "connection closed")
 }
 
-impl Conn {
-    pub(crate) fn tls(stream: ServerTlsStream<TcpStream>) -> Self {
+impl<S> Conn<S> {
+    pub(crate) fn tls(stream: ServerTlsStream<S>) -> Self {
         Self::Tls(Box::new(stream), 0)
     }
 
@@ -232,7 +234,7 @@ fn check_record(record: &[u8]) -> io::Result<()> {
     }
 }
 
-impl AsyncRead for Conn {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Conn<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
@@ -257,7 +259,7 @@ impl AsyncRead for Conn {
     }
 }
 
-impl AsyncWrite for Conn {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Conn<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write(cx, buf),

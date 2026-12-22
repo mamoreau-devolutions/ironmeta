@@ -48,4 +48,6 @@ let client = ironsql_tokio::Client::connect_str(&format!(
 )).await?;
 ```
 
+`serve_stream` serves one client over any stream, such as `tokio::io::duplex`, without a listener or a socket.
+
 [MC-SMP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-smp/

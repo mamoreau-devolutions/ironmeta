@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::packet::HEADER_SIZE as TDS_HEADER_SIZE;
 use ironsql_pdu::smp::{HEADER_SIZE, SmpHeader, SmpKind};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadHalf};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
@@ -181,20 +181,28 @@ fn reap(tasks: &mut JoinSet<()>) {
 }
 
 /// Serves a MARS connection after its login: one request loop per SMP session.
-pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session, packet_size: usize) -> Result<()> {
+pub(crate) async fn serve<S, H>(conn: Conn<S>, handler: Arc<H>, base: Session, packet_size: usize) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
     // Aborted with the connection.
     let mut tasks = JoinSet::new();
     multiplex(conn, handler, base, packet_size, &mut tasks).await
 }
 
 /// [`serve`], with the tasks of its sessions in `tasks`.
-async fn multiplex<H: Handler>(
-    conn: Conn,
+async fn multiplex<S, H>(
+    conn: Conn<S>,
     handler: Arc<H>,
     base: Session,
     packet_size: usize,
     tasks: &mut JoinSet<()>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
     let (mut read, mut write) = tokio::io::split(conn);
     let (frames, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
     let sender = tokio::spawn(async move {

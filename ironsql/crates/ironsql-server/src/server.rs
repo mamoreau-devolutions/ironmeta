@@ -16,8 +16,8 @@ use ironsql_pdu::tm::{TmRequest, TransactionManagerRequest};
 use ironsql_pdu::token::{ColumnFlags, EnvChange, ReturnValue, ReturnValueStatus, SessionState, SessionStateEntry};
 use ironsql_pdu::types::{SqlValue, param_type_info};
 use ironsql_tls::server::ServerTlsConfig;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -392,6 +392,9 @@ pub trait Handler: Send + Sync + 'static {
     }
 }
 
+/// SQL Server keeps the lower ones for itself.
+const FIRST_SESSION_ID: u16 = 51;
+
 /// A listening server.
 #[derive(Debug)]
 pub struct Server<H> {
@@ -419,7 +422,7 @@ impl<H: Handler> Server<H> {
     /// Accepts connections until the future is dropped, which also closes them. A connection that cannot be accepted
     /// (the client gave up, the process has no file descriptor left) does not stop the server.
     pub async fn run(self) -> io::Result<()> {
-        let next_id = AtomicU16::new(51);
+        let next_id = AtomicU16::new(FIRST_SESSION_ID);
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
@@ -430,7 +433,10 @@ impl<H: Handler> Server<H> {
                     let mut dropped = self.drop_connections.subscribe();
                     connections.spawn(async move {
                         tokio::select! {
-                            served = serve(tcp, &config, Arc::clone(&handler), id) => {
+                            served = async {
+                                tcp.set_nodelay(true)?;
+                                serve(tcp, &config, Arc::clone(&handler), id).await
+                            } => {
                                 if let Err(error) = served {
                                     tracing::debug!(%peer, %error, "connection ended with an error");
                                 }
@@ -513,15 +519,29 @@ impl Drop for ServerHandle {
     }
 }
 
+/// Serves one client over a stream the caller opened, such as [`tokio::io::duplex`], until it closes: a server without
+/// a listener or a socket.
+pub async fn serve_stream<S, H>(stream: S, config: &ServerConfig, handler: Arc<H>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
+    serve(stream, config, handler, FIRST_SESSION_ID).await
+}
+
 /// Runs a connection: login, then requests.
-async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H>, id: u16) -> Result<()> {
-    tcp.set_nodelay(true)?;
-    let mut first = [0u8; 1];
-    if tcp.peek(&mut first).await? == 0 {
-        return Ok(());
-    }
+async fn serve<S, H>(stream: S, config: &ServerConfig, handler: Arc<H>, id: u16) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
+    // Only to look at the first byte: larger reads go past the buffer.
+    let mut stream = BufReader::with_capacity(1, stream);
     // TDS 8.0 starts with a TLS ClientHello instead of PRELOGIN.
-    let strict = first[0] == 0x16;
+    let strict = match stream.fill_buf().await?.first() {
+        Some(first) => *first == 0x16,
+        None => return Ok(()),
+    };
     let tls_config = || {
         config
             .tls
@@ -529,9 +549,9 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
             .ok_or_else(|| Error::Protocol(String::from("the client asks for TLS, which is not configured")))
     };
     let mut conn = if strict {
-        Conn::tls(ironsql_tls::server::accept(tcp, tls_config()?, false).await?)
+        Conn::tls(ironsql_tls::server::accept(stream, tls_config()?, false).await?)
     } else {
-        Conn::Plain(tcp)
+        Conn::Plain(stream)
     };
 
     let mut acceptor_config = config.acceptor.clone();
@@ -557,10 +577,10 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
             }
             Step::Send(message) => writer.send(&mut conn, message.ty, &message.payload).await?,
             Step::TlsHandshake => {
-                let Conn::Plain(tcp) = core::mem::replace(&mut conn, Conn::Closed) else {
+                let Conn::Plain(stream) = core::mem::replace(&mut conn, Conn::Closed) else {
                     return Err(Error::Protocol(String::from("TLS is already established")));
                 };
-                conn = Conn::tls(ironsql_tls::server::accept(tcp, tls_config()?, true).await?);
+                conn = Conn::tls(ironsql_tls::server::accept(stream, tls_config()?, true).await?);
             }
             Step::DisableTls => conn.disable_tls()?,
             Step::Authenticate(request) => {

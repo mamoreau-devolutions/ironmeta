@@ -1845,123 +1845,105 @@ async fn terminate_gives_up_on_a_client_that_does_not_log_in() {
     }
 }
 
-/// Forwards one connection to `target`, and cuts both sides once `limit` bytes went from the client to the server
+/// Forwards between `client` and `server`, and cuts both once `limit` bytes went from the client to the server
 /// (`requests`) or back. Counts what passed.
 async fn cut_after(
-    target: std::net::SocketAddr,
+    client: tokio::io::DuplexStream,
+    server: tokio::io::DuplexStream,
     requests: bool,
     limit: usize,
-) -> (std::net::SocketAddr, Arc<Mutex<usize>>) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    passed: Arc<Mutex<usize>>,
+) {
+    async fn forward(
+        mut from: impl tokio::io::AsyncRead + Unpin,
+        mut to: impl tokio::io::AsyncWrite + Unpin,
+        limit: Option<(usize, Arc<Mutex<usize>>)>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let passed = Arc::new(Mutex::new(0));
-    let count = Arc::clone(&passed);
-    tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
-        let (mut client_read, mut client_write) = client.into_split();
-        let (mut server_read, mut server_write) = TcpStream::connect(target).await.unwrap().into_split();
-        let up = async {
-            let mut buffer = vec![0u8; 16 * 1024];
-            while let Ok(n @ 1..) = client_read.read(&mut buffer).await {
-                let n = if requests {
-                    n.min(limit - *count.lock().unwrap())
-                } else {
-                    n
-                };
-                if server_write.write_all(&buffer[..n]).await.is_err() {
+        let mut buffer = vec![0u8; 16 * 1024];
+        while let Ok(read @ 1..) = from.read(&mut buffer).await {
+            let length = match &limit {
+                Some((limit, passed)) => read.min(limit - *passed.lock().unwrap()),
+                None => read,
+            };
+            if to.write_all(&buffer[..length]).await.is_err() {
+                break;
+            }
+            if let Some((limit, passed)) = &limit {
+                *passed.lock().unwrap() += length;
+                if *passed.lock().unwrap() == *limit {
                     break;
                 }
-                if requests {
-                    *count.lock().unwrap() += n;
-                    if *count.lock().unwrap() == limit {
-                        break;
-                    }
-                }
             }
-        };
-        let down = async {
-            let mut buffer = vec![0u8; 16 * 1024];
-            while let Ok(n @ 1..) = server_read.read(&mut buffer).await {
-                let n = if requests {
-                    n
-                } else {
-                    n.min(limit - *count.lock().unwrap())
-                };
-                if client_write.write_all(&buffer[..n]).await.is_err() {
-                    break;
-                }
-                if !requests {
-                    *count.lock().unwrap() += n;
-                    if *count.lock().unwrap() == limit {
-                        break;
-                    }
-                }
-            }
-        };
-        tokio::select! {
-            () = up => {}
-            () = down => {}
         }
-    });
-    (address, passed)
+    }
+
+    let (client_read, client_write) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let limit = Some((limit, passed));
+    let (up, down) = if requests { (limit, None) } else { (None, limit) };
+    tokio::select! {
+        () = forward(client_read, server_write, up) => {}
+        () = forward(server_read, client_write, down) => {}
+    }
 }
 
-/// The connection of either side cut anywhere, in the login, a request, a response or a bulk load: the proxy ends, and
-/// so does the client, without any time limit to help.
+/// The connection of either side cut anywhere, in the login, a request or a response: the proxy ends, and so does the
+/// client, without any time limit to help. In memory, where nothing else can hold a connection up.
 #[tokio::test]
 async fn terminate_ends_when_either_side_is_cut() {
     use std::time::Duration;
 
     /// Where to cut, spread over each exchange.
-    const CUTS: usize = 8;
+    const CUTS: usize = 32;
 
     /// The whole exchange, with the bytes that passed the cut and whether the client got to its end.
-    async fn exchange(
-        server: &ServerHandle,
-        mode: EncryptionMode,
-        client_side: bool,
-        requests: bool,
-        limit: usize,
-    ) -> (usize, bool) {
+    async fn exchange(mode: EncryptionMode, client_side: bool, requests: bool, limit: usize) -> (usize, bool) {
+        // Smaller than a request: writes wait for the other side too.
+        const PIPE: usize = 4096;
+
         let case = format!("{mode:?} client_side={client_side} requests={requests} limit={limit}");
-        let mut upstream_address = server.local_addr();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut proxy_address = listener.local_addr().unwrap();
-        let passed = if client_side {
-            let (address, passed) = cut_after(proxy_address, requests, limit).await;
-            proxy_address = address;
-            passed
+        let passed = Arc::new(Mutex::new(0));
+        let (client_stream, near_client) = tokio::io::duplex(PIPE);
+        let (near_server, server_stream) = tokio::io::duplex(PIPE);
+        // The cut is on one side of the proxy, and the other side connects to it directly.
+        let (proxy_client, proxy_upstream) = if client_side {
+            let (cut, proxy_client) = tokio::io::duplex(PIPE);
+            tokio::spawn(cut_after(near_client, cut, requests, limit, Arc::clone(&passed)));
+            (proxy_client, near_server)
         } else {
-            let (address, passed) = cut_after(upstream_address, requests, limit).await;
-            upstream_address = address;
-            passed
+            let (proxy_upstream, cut) = tokio::io::duplex(PIPE);
+            tokio::spawn(cut_after(cut, near_server, requests, limit, Arc::clone(&passed)));
+            (near_client, proxy_upstream)
         };
-        let mut upstream = client_config(
-            &format!("127.0.0.1,{}", upstream_address.port()),
-            mode,
-            SERVER_USER,
-            SERVER_PASSWORD,
-        );
+        tokio::spawn(async move {
+            let config = ServerConfig {
+                tls: Some(tls()),
+                ..ServerConfig::default()
+            };
+            let _ = ironsql_server::serve_stream(server_stream, &config, Arc::new(Echo::default())).await;
+        });
+        let mut upstream = client_config("127.0.0.1", mode, SERVER_USER, SERVER_PASSWORD);
         upstream.connect_timeout = Duration::ZERO;
         let mut config = TerminateConfig::new(upstream).with_tls(tls());
         config.login_timeout = Duration::ZERO;
         let served = tokio::spawn(async move {
-            let (client, _) = listener.accept().await.unwrap();
-            let _ = ironsql_proxy::terminate(client, &config, proxy_authenticator, ForwardAll).await;
+            let _ = ironsql_proxy::terminate_streams(
+                proxy_client,
+                proxy_upstream,
+                &config,
+                proxy_authenticator,
+                ForwardAll,
+            )
+            .await;
         });
 
-        let mut config = client_config(
-            &format!("127.0.0.1,{}", proxy_address.port()),
-            mode,
-            PROXY_USER,
-            PROXY_PASSWORD,
-        );
+        let mut config = client_config("127.0.0.1", mode, PROXY_USER, PROXY_PASSWORD);
         config.connect_timeout = Duration::ZERO;
         let step = std::cell::Cell::new("connect");
         let client = async {
-            let mut client = Client::connect(config).await?;
+            let mut client = Client::connect_over(client_stream, config).await?;
             step.set("requests");
             // Several packets each way.
             client.execute(&"x".repeat(9_000), &[]).await?;
@@ -1987,7 +1969,6 @@ async fn terminate_ends_when_either_side_is_cut() {
         (passed, done.is_ok())
     }
 
-    let server = server(Echo::default()).await;
     for mode in [
         EncryptionMode::NotSupported,
         EncryptionMode::Off,
@@ -1996,11 +1977,11 @@ async fn terminate_ends_when_either_side_is_cut() {
     ] {
         for client_side in [true, false] {
             for requests in [true, false] {
-                let (total, complete) = exchange(&server, mode, client_side, requests, usize::MAX).await;
+                let (total, complete) = exchange(mode, client_side, requests, usize::MAX).await;
                 assert!(complete, "{mode:?}");
                 for point in 0..CUTS {
                     let limit = 1 + (total - 2) * point / CUTS;
-                    let (_, complete) = exchange(&server, mode, client_side, requests, limit).await;
+                    let (_, complete) = exchange(mode, client_side, requests, limit).await;
                     assert!(
                         !complete,
                         "{mode:?} client_side={client_side} requests={requests} limit={limit}"
