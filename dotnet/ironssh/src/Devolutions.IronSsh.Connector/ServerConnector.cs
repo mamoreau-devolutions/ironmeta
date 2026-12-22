@@ -245,7 +245,7 @@ public sealed class ServerConnector : IDisposable
     private NameList GetHostKeyAlgorithms()
     {
         var certified = _hostCertificates.SelectMany(key => key.KeyType.SignatureAlgorithms).ToHashSet();
-        var signed = _hostKeys.SelectMany(key => key.KeyType.SignatureAlgorithms).ToHashSet();
+        var signed = _hostKeys.SelectMany(key => key.SignatureAlgorithms(Config.Algorithms)).ToHashSet();
         return NameList.Create(
             Config.Algorithms.SignatureAlgorithms.Where(certified.Contains).Select(name => name + KeyType.CertificateSuffix)
                 .Concat((Config.HostKeyAlgorithms ?? Config.Algorithms.SignatureAlgorithms).Where(signed.Contains)));
@@ -261,7 +261,7 @@ public sealed class ServerConnector : IDisposable
             return (certificate.Blob, FindHostKey(certificate.PublicKeyBlob)!, plain);
         }
 
-        var signer = _hostKeys.First(key => key.KeyType.SignatureAlgorithms.Contains(algorithm));
+        var signer = _hostKeys.First(key => key.SignatureAlgorithms(Config.Algorithms).Contains(algorithm));
         return (signer.PublicKeyBlob, signer, algorithm);
     }
 
@@ -328,7 +328,7 @@ public sealed class ServerConnector : IDisposable
             state.Ours);
         var negotiated = state.Negotiated;
         var (blob, signer, algorithm) = SelectHostKey(negotiated.HostKeyAlgorithm);
-        var (reply, output) = negotiated.Kex.Respond(transcript, init, blob, hash => signer.Sign(algorithm, hash));
+        var (reply, output) = negotiated.Kex.Respond(transcript, init, blob, hash => signer.Sign(algorithm, hash, Config.Algorithms));
         using (output)
         {
             _rsaProofAlgorithm = algorithm == "rsa-sha2-256" ? algorithm : "rsa-sha2-512";

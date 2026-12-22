@@ -739,11 +739,11 @@ public sealed class ClientConnector : IDisposable
         }
 
         var key = credentials.PrivateKeys[_nextKey];
-        var algorithm = key.SignatureAlgorithm(ServerSignatureAlgorithms);
+        var algorithm = key.SignatureAlgorithm(ServerSignatureAlgorithms, Config.Algorithms);
 
         // With a certificate, the request names its algorithm, but the signature itself keeps the plain one.
         var method = new AuthMethod.PublicKey(key.AuthenticationAlgorithm(algorithm), key.AuthenticationBlob);
-        var signature = key.Sign(algorithm, CreateAuthRequest(method).SignedData(SessionId));
+        var signature = key.Sign(algorithm, CreateAuthRequest(method).SignedData(SessionId), Config.Algorithms);
         Send(CreateAuthRequest(method with { Signature = signature }));
     }
 
@@ -769,9 +769,13 @@ public sealed class ClientConnector : IDisposable
             type = type.StartsWith("sk-", StringComparison.Ordinal) ? type + OpenSsh : type;
         }
 
-        var algorithm = type != KeyType.Rsa.Name ? type
-            : ServerSignatureAlgorithms?.Contains("rsa-sha2-512") == true ? "rsa-sha2-512"
-            : "rsa-sha2-256";
+        var algorithm = type;
+        if (type == KeyType.Rsa.Name)
+        {
+            var names = (Config.Algorithms.FindKeyType(type) ?? KeyType.Rsa).SignatureAlgorithms;
+            algorithm = names.FirstOrDefault(name => ServerSignatureAlgorithms?.Contains(name) == true) ?? names[^1];
+        }
+
         var plain = algorithm.EndsWith(OpenSsh, StringComparison.Ordinal) ? algorithm[..^OpenSsh.Length] : algorithm;
         _pendingSignature = CreateAuthRequest(
             new AuthMethod.PublicKey(isCertificate ? plain + KeyType.CertificateSuffix : algorithm, publicKey));

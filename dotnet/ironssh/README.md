@@ -38,7 +38,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | Variable | Test |
 | --- | --- |
 | `IRONSSH_TEST_SSH_KEYGEN` | keys and certificates against `ssh-keygen` |
-| `IRONSSH_TEST_OPENSSH` | random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
+| `IRONSSH_TEST_OPENSSH` | OpenSSH's client with this server, with each algorithm; random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
 | `IRONSSH_TEST_RUST_EXAMPLES` | the Rust client and proxy with this server, proxy and client: the directory of `cargo build -p ironssh-tokio --examples` |
 | `IRONSSH_TEST_SERVER` | a real server, `host` or `host:port`, with the account of `RDP_USERNAME` and `RDP_PASSWORD`; the server is Windows |
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
@@ -67,9 +67,15 @@ Some tests need a program or a server, named by an environment variable, and are
 - OpenSSH private keys with a passphrase (`aes256-ctr` or `aes256-cbc`, `ssh-keygen`'s default), PuTTY keys of versions 2 and
   3, and Ed25519 keys in PKCS#8. These need .NET 10, the only version Picky supports.
 
-It is a project of its own because of its native code: the others depend only on .NET. An algorithm that neither has plugs in
+This project is apart because of its native code: the others depend only on .NET. An algorithm that neither has plugs in
 the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `CipherAlgorithm`, and list the result in an
 `SshAlgorithms`.
+
+`WithLegacy()`, on either set, adds what only old servers and devices need: `aes256-cbc`, `aes192-cbc`, `aes128-cbc`,
+`3des-cbc`, `hmac-sha1` with and without `-etm@openssh.com`, `ssh-rsa` signatures with SHA-1, and `aes192-ctr`. Nothing uses it
+unless a connection asks for it (`--legacy` with the tool), and even then the others are preferred. Certificates signed with
+SHA-1 stay refused. A server that knows no other key exchange than Diffie-Hellman over finite fields
+(`diffie-hellman-group14-sha1` and the like) is still out of reach.
 
 ## Proxy
 
@@ -101,6 +107,7 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
   format.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are left out: .NET has only `BigInteger` for
   them, which is not constant-time.
+- `WithLegacy()` has no counterpart: Rust has no CBC and no SHA-1.
 - `sntrup761x25519-sha512` and `chacha20-poly1305@openssh.com` are left out: neither .NET nor the libraries above have them.
 - RSA keys above 16384 bits are refused, as by OpenSSH; Rust accepts any size.
 - The server connector takes nothing more from the client while the application verifies a Kerberos token: a client sends its

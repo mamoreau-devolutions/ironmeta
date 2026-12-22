@@ -37,6 +37,24 @@ public class KeyTests
         Assert.DoesNotContain("PRIVATE", key.ToString());
     }
 
+    /// <summary>SHA-1 is only for those who ask for it, and never for a certificate.</summary>
+    [Fact]
+    public void RsaWithSha1()
+    {
+        var legacy = SshAlgorithms.Default.WithLegacy();
+        using var key = UserKey.Generate(KeyType.Rsa);
+        Assert.Equal("rsa-sha2-256", key.SignatureAlgorithm(null));
+        Assert.Equal("ssh-rsa", key.SignatureAlgorithm(null, legacy));
+        Assert.Equal("rsa-sha2-512", key.SignatureAlgorithm(legacy.SignatureAlgorithms, legacy));
+        Fails(SshCryptoError.Unsupported, () => key.Sign("ssh-rsa", "data"u8));
+        var signature = key.Sign("ssh-rsa", "data"u8, legacy);
+        HostKey.Parse(key.PublicKeyBlob, legacy).Verify("ssh-rsa", "data"u8, signature);
+        Fails(SshCryptoError.Unsupported, () => HostKey.Parse(key.PublicKeyBlob).Verify("ssh-rsa", "data"u8, signature));
+        Assert.Equal(legacy.Ciphers.Select(c => c.Name), legacy.WithLegacy().Ciphers.Select(c => c.Name));
+        Assert.DoesNotContain(SshAlgorithms.Default.Ciphers, cipher => cipher.Name.Contains("cbc"));
+        Assert.DoesNotContain(SshAlgorithms.Default.Macs, mac => mac.Name.Contains("sha1"));
+    }
+
     [Fact]
     public void KnownRsaSignatures()
     {

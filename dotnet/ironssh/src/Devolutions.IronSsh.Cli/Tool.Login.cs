@@ -54,7 +54,7 @@ internal sealed partial class Tool
         };
         var config = host.Apply(new ClientConfig(credentials, GetHostKeyPolicy(args, host, port))
         {
-            Algorithms = NativeAlgorithms.Default,
+            Algorithms = args.AllowsLegacy ? NativeAlgorithms.Default.WithLegacy() : NativeAlgorithms.Default,
         });
         if (args.UsesKerberos)
         {

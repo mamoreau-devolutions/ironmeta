@@ -29,6 +29,42 @@ public class ServerPairTests
         Assert.Equal(127u, pair.Exec("nope").Status);
     }
 
+    /// <summary>Each old algorithm, with an RSA host key and an RSA login, both signed with SHA-1.</summary>
+    [Theory]
+    [InlineData("aes128-cbc", "hmac-sha1")]
+    [InlineData("aes192-cbc", "hmac-sha2-256")]
+    [InlineData("aes256-cbc", "hmac-sha1-etm@openssh.com")]
+    [InlineData("3des-cbc", "hmac-sha1")]
+    [InlineData("3des-cbc", "hmac-sha2-512-etm@openssh.com")]
+    [InlineData("aes192-ctr", "hmac-sha1")]
+    public void LegacyAlgorithms(string cipher, string mac)
+    {
+        var legacy = Algorithms.WithLegacy();
+        var old = legacy with
+        {
+            Ciphers = [legacy.FindCipher(cipher)!],
+            Macs = [legacy.FindMac(mac)!],
+        };
+        ClientConfig Client(ClientConfig config) => config with
+        {
+            Credentials = new ClientCredentials("user") { PrivateKeys = [RsaKey] },
+            AuthMethods = [AuthMethodKind.PublicKey],
+        };
+        ServerConfig Server(ServerConfig config) => new ServerConfig(RsaKey)
+        {
+            Algorithms = old,
+            HostKeyAlgorithms = ["ssh-rsa"],
+            AuthorizedKeys = [("user", RsaKey.PublicKeyBlob)],
+        };
+        using var pair = Pair.LoggedIn(config => Client(config) with { Algorithms = legacy }, Server);
+        Assert.Equal(("hello\n", 0u), pair.ExecText("echo hello"));
+
+        // Nobody gets them without asking.
+        using var modern = new Pair(Client, Server);
+        Assert.Equal(
+            SshConnectionError.NoCommonAlgorithm, Assert.Throws<SshConnectionException>(() => modern.Pump()).Error);
+    }
+
     [Fact]
     public void WrongPasswordIsRefused()
     {

@@ -14,6 +14,9 @@ internal sealed class PacketLayer : IDisposable
     /// </summary>
     internal const long MaxPacketsPerKey = 1L << 31;
 
+    /// <summary>More than any packet takes, with its MAC.</summary>
+    internal const int MaxWireLength = Framing.LengthSize + Framing.MaxPacketLength + 64;
+
     private readonly WireWriter _writer = new(1024);
     private readonly byte[] _padding = new byte[Framing.MaxPadding];
     private readonly Direction _outgoing = new();
@@ -21,6 +24,8 @@ internal sealed class PacketLayer : IDisposable
     private Compressor? _compressor;
     private Decompressor? _decompressor;
     private bool _authenticated;
+    private WireFormatException? _hiddenFailure;
+    private int _bytesUntilFailure;
 
     /// <summary>Whether the keys protected so many packets that they must be replaced.</summary>
     public bool AreKeysWorn => Math.Max(_outgoing.Packets, _incoming.Packets) >= MaxPacketsPerKey;
@@ -58,20 +63,46 @@ internal sealed class PacketLayer : IDisposable
     {
         sequenceNumber = _incoming.SequenceNumber;
         payload = [];
-        if (input.Length < Framing.LengthSize)
+        var cipher = _incoming.Cipher;
+        if (_hiddenFailure is not null)
+        {
+            var count = Math.Min(input.Length, _bytesUntilFailure);
+            input.Consume(count);
+            _bytesUntilFailure -= count;
+            return _bytesUntilFailure == 0 ? throw _hiddenFailure : false;
+        }
+
+        if (input.Length < cipher.HeaderSize)
         {
             return false;
         }
 
-        var framing = _incoming.Cipher.Framing;
-        var length = framing.WireLength(_incoming.Cipher.ReadLength(sequenceNumber, input.Span[..Framing.LengthSize]));
-        if (input.Length < length)
+        var framing = cipher.Framing;
+        var taken = 0;
+        byte[] packet;
+        int length;
+        try
         {
-            return false;
+            length = framing.WireLength(cipher.ReadLength(sequenceNumber, input.Span[..cipher.HeaderSize]));
+            if (input.Length < length)
+            {
+                return false;
+            }
+
+            packet = input.Take(length);
+            taken = length;
+            cipher.Open(sequenceNumber, packet);
+        }
+        catch (WireFormatException e) when (cipher.HidesFailures)
+        {
+            // A wrong length and a wrong MAC look the same, and come after the same number of bytes.
+            _hiddenFailure = e is SshCryptoException
+                ? e
+                : new SshCryptoException(SshCryptoError.PacketAuthentication, "packet authentication failed", e);
+            _bytesUntilFailure = MaxWireLength - taken;
+            return TryReceive(input, out sequenceNumber, out payload);
         }
 
-        var packet = input.Take(length);
-        _incoming.Cipher.Open(sequenceNumber, packet);
         var plaintext = Framing.GetPayload(packet.AsSpan(0, length - framing.MacLength));
         payload = _decompressor is null ? plaintext.ToArray() : _decompressor.Decompress(plaintext);
         _incoming.Advance();

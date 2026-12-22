@@ -173,20 +173,26 @@ public sealed class UserKey : IDisposable
 
     /// <summary>
     /// The algorithm to sign with, given the server's <c>server-sig-algs</c> when it sent them. An RSA key uses
-    /// <c>rsa-sha2-512</c> when the server lists it, otherwise <c>rsa-sha2-256</c>, and never SHA-1.
+    /// <c>rsa-sha2-512</c> when the server lists it, otherwise <c>rsa-sha2-256</c>, or SHA-1 if <paramref name="algorithms"/>
+    /// allows it (see <see cref="SshAlgorithms.WithLegacy"/>).
     /// </summary>
-    public string SignatureAlgorithm(NameList? serverSigAlgs)
+    public string SignatureAlgorithm(NameList? serverSigAlgs, SshAlgorithms? algorithms = null)
     {
-        var algorithms = KeyType.SignatureAlgorithms;
-        return algorithms.FirstOrDefault(name => serverSigAlgs?.Contains(name) == true) ?? algorithms[^1];
+        var names = SignatureAlgorithms(algorithms);
+        return names.FirstOrDefault(name => serverSigAlgs?.Contains(name) == true) ?? names[^1];
     }
+
+    /// <summary>What the key signs with, as <paramref name="algorithms"/> allows for its type.</summary>
+    public IReadOnlyList<string> SignatureAlgorithms(SshAlgorithms? algorithms) =>
+        (algorithms?.FindKeyType(KeyType.Name) ?? KeyType).SignatureAlgorithms;
 
     /// <summary>The algorithm to name in the request, which says when there is a certificate.</summary>
     public string AuthenticationAlgorithm(string signatureAlgorithm) =>
         Certificate is null ? signatureAlgorithm : signatureAlgorithm + KeyType.CertificateSuffix;
 
-    /// <summary>Signs, giving a signature blob.</summary>
-    public byte[] Sign(string algorithm, ReadOnlySpan<byte> data) => KeyType.SignatureAlgorithms.Contains(algorithm)
+    /// <summary>Signs, giving a signature blob, with an algorithm that <paramref name="algorithms"/> allows.</summary>
+    public byte[] Sign(string algorithm, ReadOnlySpan<byte> data, SshAlgorithms? algorithms = null) =>
+        SignatureAlgorithms(algorithms).Contains(algorithm)
         ? HostKey.EncodeSignature(algorithm, _key.Sign(algorithm, data))
         : throw SshCryptoException.Unsupported($"signature algorithm `{algorithm}` with a `{KeyType}` key");
 

@@ -80,7 +80,14 @@ public sealed class HostKey
         }
 
         var signatureReader = new WireReader(signature);
-        Parse(authority, algorithms).Verify(signatureReader.ReadSshString(), blob[..signedLength], signature);
+        var signatureAlgorithm = signatureReader.ReadSshString();
+        if (signatureAlgorithm == RsaKeyType.Sha1Name)
+        {
+            // Whoever gets a certificate can forge another with a collision, unlike the signature of a login.
+            throw SshCryptoException.Unsupported("a certificate signed with SHA-1");
+        }
+
+        Parse(authority, algorithms).Verify(signatureAlgorithm, blob[..signedLength], signature);
         return certified;
     }
 

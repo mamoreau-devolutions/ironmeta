@@ -26,7 +26,13 @@ public abstract class KeyType
         new EcdsaKeyType("nistp521", ECCurve.NamedCurves.nistP521, 66, HashAlgorithmName.SHA512);
 
     /// <summary><c>ssh-rsa</c>, with SHA-2 signatures only (RFC 8332).</summary>
-    public static KeyType Rsa { get; } = new RsaKeyType();
+    public static KeyType Rsa { get; } = new RsaKeyType([RsaKeyType.Sha512Name, RsaKeyType.Sha256Name]);
+
+    /// <summary>
+    /// <c>ssh-rsa</c>, with SHA-1 signatures too, for old servers only. Certificates signed with SHA-1 are still refused.
+    /// </summary>
+    public static KeyType RsaWithSha1 { get; } =
+        new RsaKeyType([RsaKeyType.Sha512Name, RsaKeyType.Sha256Name, RsaKeyType.Sha1Name]);
 
     /// <summary>The name in key blobs, such as <c>ssh-rsa</c>.</summary>
     public abstract string Name { get; }
@@ -214,7 +220,7 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
     private HashAlgorithmName Hash => hash;
 }
 
-internal sealed class RsaKeyType : KeyType
+internal sealed class RsaKeyType(IReadOnlyList<string> signatureAlgorithms) : KeyType
 {
     /// <summary>The smallest modulus accepted, as OpenSSH does.</summary>
     public const int MinBits = 1024;
@@ -222,12 +228,15 @@ internal sealed class RsaKeyType : KeyType
     /// <summary>The largest one, as OpenSSH does: a larger one only costs time.</summary>
     public const int MaxBits = 16384;
 
+    /// <summary>Also the name of the type.</summary>
+    public const string Sha1Name = "ssh-rsa";
+
     public const string Sha256Name = "rsa-sha2-256";
     public const string Sha512Name = "rsa-sha2-512";
 
-    public override string Name => "ssh-rsa";
+    public override string Name => Sha1Name;
 
-    public override IReadOnlyList<string> SignatureAlgorithms => [Sha512Name, Sha256Name];
+    public override IReadOnlyList<string> SignatureAlgorithms => signatureAlgorithms;
 
     public override VerifyingKey ReadPublicKey(ref WireReader reader)
     {
@@ -308,6 +317,7 @@ internal sealed class RsaKeyType : KeyType
     {
         Sha256Name => HashAlgorithmName.SHA256,
         Sha512Name => HashAlgorithmName.SHA512,
+        Sha1Name => HashAlgorithmName.SHA1,
         _ => throw SshCryptoException.Unsupported($"signature algorithm `{algorithm}` with an RSA key"),
     };
 

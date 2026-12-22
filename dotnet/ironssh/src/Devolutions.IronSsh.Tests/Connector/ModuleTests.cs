@@ -36,6 +36,58 @@ public class ModuleTests
         Assert.Throws<ArgumentOutOfRangeException>(() => queue.Consume(queue.Length + 1));
     }
 
+    /// <summary>
+    /// CPNI-957037: with CBC, a wrong length and a wrong MAC fail alike, after the same number of bytes, or an attacker learns
+    /// from which it was a part of any block they send again.
+    /// </summary>
+    [Fact]
+    public void CbcFailuresLookAlike()
+    {
+        var legacy = SshAlgorithms.Default.WithLegacy();
+        foreach (var (cipher, mac) in legacy.Ciphers.Where(cipher => cipher.Name.EndsWith("-cbc")).SelectMany(
+            cipher => legacy.Macs.Where(mac => !mac.IsEncryptThenMac).Select(mac => (cipher, mac))))
+        {
+            var errors = new HashSet<string>();
+            foreach (var at in new[] { 0, 3, 40 })
+            {
+                using var sender = Layer(cipher, mac, sends: true);
+                using var receiver = Layer(cipher, mac, sends: false);
+                var output = new ByteQueue();
+                sender.Send(new byte[50], output);
+                var input = output.Take(output.Length);
+                input[at] ^= 0x55;
+                var queue = new ByteQueue();
+                queue.Append(input);
+                Assert.False(receiver.TryReceive(queue, out _, out _));
+                queue.Append(new byte[PacketLayer.MaxWireLength - input.Length - 1]);
+                Assert.False(receiver.TryReceive(queue, out _, out _));
+                queue.Append([0]);
+                var error = Assert.Throws<SshCryptoException>(() => receiver.TryReceive(queue, out _, out _));
+                errors.Add($"{error.Error} {error.Message}");
+            }
+
+            Assert.Equal("PacketAuthentication packet authentication failed", Assert.Single(errors));
+        }
+
+        static PacketLayer Layer(CipherAlgorithm cipher, MacAlgorithm mac, bool sends)
+        {
+            var sizes = cipher.GetKeySizes(mac);
+            using var keys = new DirectionKeys(
+                new byte[sizes.Iv], [.. Enumerable.Range(0, sizes.EncryptionKey).Select(i => (byte)i)], new byte[sizes.IntegrityKey]);
+            var layer = new PacketLayer();
+            if (sends)
+            {
+                layer.SetOutgoing(cipher.Create(keys, mac), Compression.None, false);
+            }
+            else
+            {
+                layer.SetIncoming(cipher.Create(keys, mac), Compression.None, false);
+            }
+
+            return layer;
+        }
+    }
+
     [Fact]
     public void KeysWearOut()
     {

@@ -36,6 +36,33 @@ public sealed record SshAlgorithms
         [MacAlgorithm.HmacSha256Etm, MacAlgorithm.HmacSha512Etm, MacAlgorithm.HmacSha256, MacAlgorithm.HmacSha512];
 
     /// <summary>
+    /// The same, then those that only old servers and devices need: AES and 3DES in CBC mode, HMAC with SHA-1, RSA signatures
+    /// with SHA-1, and <c>aes192-ctr</c>. Use it for the connections that fail without it: these algorithms are weak, and an
+    /// attacker may recover data or, with time, pass for the server. Everything else is still preferred.
+    /// </summary>
+    /// <remarks>
+    /// The key exchanges <c>diffie-hellman-group14-sha1</c>, <c>-group1-sha1</c> and <c>-group-exchange-*</c> are missing: .NET
+    /// has no constant-time implementation of them.
+    /// </remarks>
+    public SshAlgorithms WithLegacy() => this with
+    {
+        KeyTypes = [.. KeyTypes.Select(type => type == KeyType.Rsa ? KeyType.RsaWithSha1 : type)],
+        Ciphers =
+        [
+            .. Ciphers.UnionBy(
+                [
+                    CipherAlgorithm.Ctr(192),
+                    CipherAlgorithm.Cbc(256),
+                    CipherAlgorithm.Cbc(192),
+                    CipherAlgorithm.Cbc(128),
+                    CipherAlgorithm.TripleDesCbc,
+                ],
+                cipher => cipher.Name),
+        ],
+        Macs = [.. Macs.UnionBy([MacAlgorithm.HmacSha1Etm, MacAlgorithm.HmacSha1], mac => mac.Name)],
+    };
+
+    /// <summary>
     /// Reads the private key files that .NET cannot, such as OpenSSH's with a passphrase and PuTTY's: null to refuse them.
     /// </summary>
     public PrivateKeyConverter? PrivateKeyConverter { get; init; }

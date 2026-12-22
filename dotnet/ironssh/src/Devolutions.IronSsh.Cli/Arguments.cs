@@ -33,6 +33,7 @@ internal sealed class Arguments
               --kerberos           log in with Kerberos, with the password of the account
               --kdc URL            the KDC, tcp://host:port, or a KDC proxy, https://host/KdcProxy
           -F, --config FILE        an ssh_config file
+              --legacy             also use the weak algorithms of old servers
               --timeout SECONDS    the time to connect (30)
           The password comes from $IRONSSH_PASSWORD, and the passphrase of the keys from $IRONSSH_PASSPHRASE.
           Without them, they are asked for on a terminal.
@@ -119,6 +120,8 @@ internal sealed class Arguments
 
     public string? ConfigFile { get; private set; }
 
+    public bool AllowsLegacy { get; private set; }
+
     public TimeSpan? ConnectTimeout { get; private set; }
 
     public string? KnownHostsFile { get; private set; }
@@ -192,6 +195,9 @@ internal sealed class Arguments
                     break;
                 case "-F" or "--config":
                     result.ConfigFile = Next();
+                    break;
+                case "--legacy":
+                    result.AllowsLegacy = true;
                     break;
                 case "--timeout":
                     result.ConnectTimeout = TimeSpan.FromSeconds(ParseNumber(option, Next(), 1, 86400));
