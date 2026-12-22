@@ -182,6 +182,35 @@ public class PipeLiveTests
         Assert.Contains(processes, p => p.UserSid is { Length: >= 12 });
     }
 
+    /// <summary>Only reads. A disconnected session keeps the name of its client; a session has to exist.</summary>
+    [SkippableFact]
+    public async Task ReadsTheClientsOfSessions()
+    {
+        await using var rpc = await LiveServer.ConnectPipeAsync(
+            LocalSessionManager.Pipe,
+            LocalSessionManager.EnumerationInterface,
+            AuthLevel.PacketPrivacy,
+            others: LocalSessionManager.SessionInterface);
+        var sessions = await new TerminalServicesClient(rpc).GetUserSessionsAsync();
+        Skip.If(sessions.Count == 0, "no user is logged on to the server");
+        await using var manager = await LiveServer.ConnectPipeAsync(
+            RemoteConnectionManager.Pipe, RemoteConnectionManager.Interface, AuthLevel.PacketPrivacy);
+        var client = new RemoteConnectionClient(manager);
+        foreach (var session in sessions)
+        {
+            var details = await client.GetSessionClientAsync(session.Session.Id);
+            Assert.DoesNotContain('\0', details.ComputerName);
+            Assert.DoesNotContain('\0', details.UserName);
+            _ = await client.GetLastInputTimeAsync(session.Session.Id);
+            if (session.Session.State == SessionState.Active)
+            {
+                Assert.NotEmpty(details.ComputerName);
+                Assert.NotEmpty(details.Address);
+                Assert.NotEqual(0, (await client.GetRemoteAddressAsync(session.Session.Id)).Port);
+            }
+        }
+    }
+
     [SkippableFact]
     public async Task ReadsServices()
     {
