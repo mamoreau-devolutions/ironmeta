@@ -273,6 +273,58 @@ async fn dcom_through_a_policy() {
 /// Connections are shared as a Windows client shares them: one object resolver connection for the activations,
 /// OXID resolutions and pings, one connection per object exporter for all its objects. In a browser each connection
 /// is a JMUX channel and, with Kerberos, a logon through the KDC proxy.
+/// Connections to the test server that the test can cut.
+struct Cuttable {
+    address: SocketAddr,
+    forwards: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Connect for Cuttable {
+    type Stream = Compat<tokio::io::DuplexStream>;
+
+    fn connect(&self, _port: u16) -> LocalBoxFuture<'_, std::io::Result<Self::Stream>> {
+        Box::pin(async move {
+            let mut server = TcpStream::connect(self.address).await?;
+            let (client, mut gateway) = tokio::io::duplex(64 * 1024);
+            let forward = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut gateway, &mut server).await;
+            });
+            self.forwards.lock().unwrap().push(forward.abort_handle());
+            Ok(Compat(client))
+        })
+    }
+}
+
+/// An object of an exporter whose connection failed gets a new one, though older objects still hold the failed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_exporter_connection_is_not_reused() {
+    let (address, _server) = start_server().await;
+    let forwards = Arc::default();
+    let connect = Cuttable {
+        address,
+        forwards: Arc::clone(&forwards),
+    };
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let make_binder = Box::new(move |interfaces| {
+        let provider = SspiProvider::new(
+            &credentials,
+            "host/testserver",
+            Arc::new(ironmsrpc_async::connector::KdcClient),
+        )?;
+        Binder::with_security(BindConfig::new(interfaces), Box::new(provider))
+    });
+    let dcom = DcomClient::new(connect, make_binder, None);
+    let old = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    // The resolver's connection is the first, the exporter's the second.
+    forwards.lock().unwrap()[1].abort();
+    assert!(old.call(OPNUM_ADD, &add_stub(1, 1)).await.is_err());
+    let new = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    let (sum, _) = read_u32_and_hresult(&new.call(OPNUM_ADD, &add_stub(1, 2)).await.unwrap());
+    assert_eq!(sum, 3);
+    drop(old);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_are_shared() {
     let (address, server) = start_server().await;

@@ -26,6 +26,9 @@ pub const COMMAND_END: u16 = 0x4000;
 pub const COMMAND_MUST_PROCESS: u16 = 0x8000;
 /// The command type: the low 14 bits.
 const COMMAND_TYPE: u16 = 0x3FFF;
+/// How far from the end of the stub a trailer is looked for: its known commands take 80 bytes in all. Without a
+/// bound, a stub full of signatures would take a time quadratic in its size.
+const MAX_TRAILER: usize = 4096;
 
 /// `CLIENT_SUPPORT_HEADER_SIGNING` of `rpc_sec_vt_bitmask`: the bind carried `PFC_SUPPORT_HEADER_SIGN`.
 pub const CLIENT_SUPPORT_HEADER_SIGNING: u32 = 0x0000_0001;
@@ -114,19 +117,20 @@ impl VerificationTrailer {
     /// unknown, so this is the signature's offset) and the trailer, or `None` without one.
     ///
     /// The server cannot know where the stub data ends before it unmarshals the parameters, so it searches
-    /// backwards ([MS-RPCE] 2.2.2.13 asks servers to search rather than assume a position).
+    /// the last 4 KiB backwards ([MS-RPCE] 2.2.2.13 asks servers to search rather than assume a position).
     ///
     /// [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
     pub fn find(stub: &[u8]) -> Option<(usize, Self)> {
         let last = stub.len().checked_sub(SIGNATURE.len())?;
         let mut offset = last - last % 4;
+        let first = stub.len().saturating_sub(MAX_TRAILER);
         loop {
             if stub[offset..].starts_with(&SIGNATURE)
                 && let Ok(trailer) = Self::decode_commands(&stub[offset + SIGNATURE.len()..])
             {
                 return Some((offset, trailer));
             }
-            offset = offset.checked_sub(4)?;
+            offset = offset.checked_sub(4).filter(|&offset| offset >= first)?;
         }
     }
 

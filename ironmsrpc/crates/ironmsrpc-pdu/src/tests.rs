@@ -681,4 +681,16 @@ mod verification_trailer {
         twice.extend_from_slice(&[4, 0, 0, 0, 0, 0]);
         assert_eq!(VerificationTrailer::find(&twice), None);
     }
+
+    /// Signatures whose commands each run to the end of the stub, and fail there: the search took quadratic time,
+    /// minutes for this one.
+    #[test]
+    fn the_search_for_a_trailer_is_bounded() {
+        // An unknown command whose body is the next signature.
+        let unit = [&SIGNATURE[..], &[5, 0, 8, 0]].concat();
+        let stub = unit.repeat((1 << 20) / unit.len());
+        let start = std::time::Instant::now();
+        assert_eq!(VerificationTrailer::find(&stub), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 }

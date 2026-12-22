@@ -689,6 +689,10 @@ where
         };
         let room = buf.len().min(self.pdu_left).min(window);
         if room == 0 {
+            if self.via_proxy && self.out_closed {
+                // The proxy's acknowledgments come on the OUT channel, which ended.
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "the OUT channel ended")));
+            }
             // The window is full: an acknowledgment, read on either connection, wakes the writer.
             return Poll::Pending;
         }
@@ -813,7 +817,7 @@ mod base64 {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use std::sync::{Arc, Mutex};
 
@@ -865,6 +869,24 @@ mod tests {
     fn write(stream: &mut HttpStream<Mock, Mock>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let waker = futures_util::task::noop_waker();
         Pin::new(stream).poll_write(&mut Context::from_waker(&waker), buf)
+    }
+
+    /// Through a proxy, a write that waits for the window fails once the OUT channel ended: it used to wait for ever.
+    #[test]
+    fn a_full_window_fails_when_the_out_channel_ends() {
+        let ended = futures_util::io::Cursor::new(Vec::new());
+        let mut stream = HttpStream::new(ended, Mock::default(), true, (OUT_COOKIE, IN_COOKIE), 1000);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let data = pdu(1500);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &data),
+            Poll::Ready(Ok(1000))
+        ));
+        match Pin::new(&mut stream).poll_write(&mut cx, &data[1000..]) {
+            Poll::Ready(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::BrokenPipe),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

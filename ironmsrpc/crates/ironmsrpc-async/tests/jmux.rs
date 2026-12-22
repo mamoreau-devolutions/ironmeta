@@ -8,9 +8,11 @@ mod common;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use common::jmux_server::start_jmux_server;
 use common::{Compat, WsClient, start_gateway};
+use futures_util::AsyncWriteExt as _;
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
 use ironmsrpc_core::Uuid;
@@ -58,6 +60,54 @@ fn ntlm_binder_with(config: BindConfig) -> Binder {
     credentials.package = AuthPackage::Ntlm;
     let provider = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
     Binder::with_security(config, Box::new(provider)).unwrap()
+}
+
+/// An `open` given up on closes the channel the gateway opened for it, whether its answer came before or after, and
+/// the connection ends with its last handle: the gateway kept the channels, and the driver the connection.
+#[tokio::test]
+async fn abandoned_opens_and_dropped_handles() {
+    use jmux::proto::{Message, read_message};
+
+    const SOON: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(10);
+
+    let (client, gateway) = tokio::io::duplex(64 * 1024);
+    let mut gateway = Compat(gateway);
+    let (mux, driver) = jmux::connect(Compat(client));
+    let driver = tokio::spawn(driver);
+    for (remote_id, answered_first) in [(77, false), (78, true)] {
+        let mut open = Box::pin(mux.open("tcp://a:1"));
+        assert!(tokio::time::timeout(SOON, &mut open).await.is_err());
+        let Message::Open { sender, .. } = read_message(&mut gateway).await.unwrap() else {
+            panic!("no CHANNEL_OPEN");
+        };
+        let answer = Message::OpenSuccess {
+            recipient: sender,
+            sender: remote_id,
+            window: 1000,
+            max_packet: 1000,
+        };
+        if answered_first {
+            gateway.write_all(&answer.encode().unwrap()).await.unwrap();
+            // The driver takes it; the future is not polled again.
+            tokio::time::sleep(SOON).await;
+            drop(open);
+        } else {
+            drop(open);
+            gateway.write_all(&answer.encode().unwrap()).await.unwrap();
+        }
+        let closed = tokio::time::timeout(LONG, read_message(&mut gateway)).await;
+        assert_eq!(
+            closed.expect("the channel stays open").unwrap(),
+            Message::Close { recipient: remote_id }
+        );
+    }
+    drop(mux);
+    tokio::time::timeout(LONG, driver)
+        .await
+        .expect("the driver goes on without handles")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

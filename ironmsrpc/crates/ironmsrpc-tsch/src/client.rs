@@ -123,7 +123,8 @@ impl<T: Transport> TaskSchedulerClient<T> {
     /// `SchRpcRegisterTask`: registers (or, with [`register_flags::UPDATE`](crate::register_flags::UPDATE),
     /// updates) the task `xml` at `path` (the server picks a name when `None`), running as the XML's principal
     /// with a [`logon_type`](crate::logon_type); the task's path. An invalid XML gives an
-    /// [`Error::Protocol`] naming where.
+    /// [`Error::Protocol`] naming where. A task registered with a reservation (some triggers failed, or its user
+    /// lacks the right to log on as a batch job) is registered: its path is returned.
     pub async fn register_task(&self, path: Option<&str>, xml: &str, flags: u32, logon_type: u32) -> Result<String> {
         let (syntax, stub) = self
             .call(OPNUM_REGISTER_TASK, |s| {
@@ -131,7 +132,9 @@ impl<T: Transport> TaskSchedulerClient<T> {
             })
             .await?;
         let (actual_path, xml_error, status) = register_task_response(syntax, &stub)?;
-        if let (Some(e), true) = (xml_error, status != hresult::S_OK) {
+        // SCHED_S_SOME_TRIGGERS_FAILED and SCHED_S_BATCH_LOGON_PROBLEM are successes ([MS-TSCH] 2.3.14).
+        let failed = status & 0x8000_0000 != 0;
+        if let (Some(e), true) = (xml_error, failed) {
             return Err(Error::Protocol(format!(
                 "SchRpcRegisterTask: {status:#010x} at line {} column {} ({:?} = {:?})",
                 e.line,
@@ -140,7 +143,9 @@ impl<T: Transport> TaskSchedulerClient<T> {
                 e.value.map(|v| v.0)
             )));
         }
-        check("SchRpcRegisterTask", status)?;
+        if failed {
+            check("SchRpcRegisterTask", status)?;
+        }
         actual_path.ok_or_else(|| Error::Protocol(String::from("SchRpcRegisterTask returned no path")))
     }
 

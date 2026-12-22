@@ -12,6 +12,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -279,8 +280,7 @@ impl<C: Connect> DcomClient<C> {
         ipid_rem_unknown: Uuid,
         iid: Uuid,
     ) -> Result<Arc<Exporter<C::Stream>>> {
-        if let Some(exporter) = self.live_exporter(oxid) {
-            exporter.ensure_context(iid).await;
+        if let Some(exporter) = self.live_exporter(oxid, iid).await {
             return Ok(exporter);
         }
         let client = self.bind(port, vec![IREM_UNKNOWN2, SyntaxId::new(iid, 0, 0)]).await?;
@@ -289,6 +289,7 @@ impl<C: Connect> DcomClient<C> {
         }
         let exporter = Arc::new(Exporter {
             client: AsyncMutex::new(client),
+            failed: AtomicBool::new(false),
             oxid,
             ipid_rem_unknown,
         });
@@ -298,9 +299,12 @@ impl<C: Connect> DcomClient<C> {
         Ok(exporter)
     }
 
-    /// The connection to exporter `oxid`, if one of its objects still holds it.
-    fn live_exporter(&self, oxid: u64) -> Option<Arc<Exporter<C::Stream>>> {
-        self.exporters().get(&oxid).and_then(Weak::upgrade)
+    /// The connection to exporter `oxid`, if one of its objects still holds it and it did not fail, with a
+    /// presentation context for `iid`.
+    async fn live_exporter(&self, oxid: u64, iid: Uuid) -> Option<Arc<Exporter<C::Stream>>> {
+        let exporter = self.exporters().get(&oxid).and_then(Weak::upgrade)?;
+        exporter.ensure_context(iid).await;
+        (!exporter.failed.load(Ordering::Relaxed)).then_some(exporter)
     }
 
     fn exporters(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Weak<Exporter<C::Stream>>>> {
@@ -337,8 +341,7 @@ impl<C: Connect> DcomClient<C> {
         let std = *objref
             .std()
             .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
-        if let Some(exporter) = self.live_exporter(std.oxid) {
-            exporter.ensure_context(objref.iid).await;
+        if let Some(exporter) = self.live_exporter(std.oxid, objref.iid).await {
             return Ok(self.object(exporter, objref.iid, std));
         }
         let (syntax, stub) = self
@@ -455,11 +458,31 @@ impl<C: Connect> DcomClient<C> {
 /// A connection to an object exporter (one OXID), shared by its objects; one call at a time.
 struct Exporter<S> {
     client: AsyncMutex<AsyncRpcClient<S>>,
+    /// The connection failed: its objects are lost, and the next ones take another.
+    failed: AtomicBool,
     oxid: u64,
     ipid_rem_unknown: Uuid,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Exporter<S> {
+    /// Takes note of an error that ends the connection, rather than the call alone.
+    fn note(&self, error: &Error) {
+        if matches!(
+            error,
+            Error::Io(_) | Error::Closed | Error::Connector(_) | Error::Protocol(_)
+        ) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    async fn call(&self, interface: &SyntaxId, opnum: u16, ipid: Uuid, stub: &[u8]) -> Result<Vec<u8>> {
+        let mut client = self.client.lock().await;
+        client
+            .call(interface, opnum, Some(ipid), stub)
+            .await
+            .inspect_err(|error| self.note(error))
+    }
+
     /// Adds a presentation context for `iid` on the connection if it has none.
     async fn ensure_context(&self, iid: Uuid) {
         let interface = SyntaxId::new(iid, 0, 0);
@@ -467,6 +490,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Exporter<S> {
         if client.context(&interface).is_err() {
             // IUnknown and the like need no context of their own: only their IPID matters.
             if let Err(error) = client.alter_context(interface, false).await {
+                self.note(&error);
                 tracing::debug!(%iid, %error, "no presentation context for the interface");
             }
         }
@@ -518,24 +542,21 @@ impl<C: Connect> ComObject<C> {
     /// response stub, to read with [`ironmsrpc_dcom::OrpcResponse::decode`].
     pub async fn call(&self, opnum: u16, stub: &[u8]) -> Result<Vec<u8>> {
         let interface = SyntaxId::new(self.iid, 0, 0);
-        let mut client = self.exporter.client.lock().await;
-        client.call(&interface, opnum, Some(self.std.ipid), stub).await
+        self.exporter.call(&interface, opnum, self.std.ipid, stub).await
     }
 
     /// `QueryInterface` through `RemQueryInterface`: another interface of the same object.
     pub async fn query_interface(&self, iid: Uuid) -> Result<ComObject<C>> {
         let stub = rem_query_interface_stub(&orpc_this()?, self.std.ipid, 1, &[iid])?;
-        let stub = {
-            let mut client = self.exporter.client.lock().await;
-            client
-                .call(
-                    &IREM_UNKNOWN2,
-                    OPNUM_REM_QUERY_INTERFACE,
-                    Some(self.exporter.ipid_rem_unknown),
-                    &stub,
-                )
-                .await?
-        };
+        let stub = self
+            .exporter
+            .call(
+                &IREM_UNKNOWN2,
+                OPNUM_REM_QUERY_INTERFACE,
+                self.exporter.ipid_rem_unknown,
+                &stub,
+            )
+            .await?;
         let response = RemQueryInterfaceResponse::from_stub(&stub)?;
         let result = response.results.first().copied().ok_or(Error::Status {
             operation: "RemQueryInterface",
@@ -582,17 +603,10 @@ impl<C: Connect> ComObject<C> {
             private_refs: 0,
         }];
         let stub = rem_release_stub(&orpc_this()?, &refs)?;
-        let stub = {
-            let mut client = self.exporter.client.lock().await;
-            client
-                .call(
-                    &IREM_UNKNOWN2,
-                    OPNUM_REM_RELEASE,
-                    Some(self.exporter.ipid_rem_unknown),
-                    &stub,
-                )
-                .await?
-        };
+        let stub = self
+            .exporter
+            .call(&IREM_UNKNOWN2, OPNUM_REM_RELEASE, self.exporter.ipid_rem_unknown, &stub)
+            .await?;
         let response = RemReleaseResponse::from_stub(&stub)?;
         if hresult::failed(response.hresult) {
             return Err(Error::Status {

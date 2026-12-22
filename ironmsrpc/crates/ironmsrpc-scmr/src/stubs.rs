@@ -356,7 +356,8 @@ pub fn parse_enum_buffer(buffer: &[u8], count: u32) -> DecodeResult<Vec<EnumServ
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| DecodeError::not_enough_bytes("ENUM_SERVICE_STATUSW", buffer.len(), at + 4))
     };
-    let mut services = Vec::with_capacity(count as usize);
+    // `count` is the server's: the buffer bounds it, entry by entry.
+    let mut services = Vec::new();
     for i in 0..count as usize {
         let at = i * ENTRY_SIZE;
         let field = |n: usize| u32_at(at + 8 + 4 * n);

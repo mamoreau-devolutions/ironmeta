@@ -101,6 +101,8 @@ fn enum_services() {
     assert_eq!(response.services[1].display_name, "Windows Time");
     assert_eq!(response.services[1].status.current_state, current_state::STOPPED);
     assert!(parse_enum_buffer(&buffer, 3).is_err());
+    // A count that no buffer holds: its entries used to be allocated first, which aborts.
+    assert!(parse_enum_buffer(&buffer, u32::MAX).is_err());
 }
 
 #[test]

@@ -346,10 +346,12 @@ pub fn lookup_names_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) -> 
         .zip(names)
         .map(|(t, &name)| {
             let domain = domain(&domains, t.domain_index);
-            let sid = domain.and_then(|d| d.sid.as_ref()).map(|sid| match t.sid_type.0 {
+            let sid = domain.and_then(|d| d.sid.as_ref()).and_then(|sid| match t.sid_type.0 {
+                // A name its domain does not know comes with the domain, and no RID.
+                sid_type::UNKNOWN | sid_type::INVALID => None,
                 // The SID of a domain is the domain's own.
-                sid_type::DOMAIN => sid.clone(),
-                _ => sid.with_rid(t.relative_id),
+                sid_type::DOMAIN => Some(sid.clone()),
+                _ => Some(sid.with_rid(t.relative_id)),
             });
             Translation {
                 sid_type: t.sid_type.0,

@@ -251,9 +251,12 @@ impl DcomClient {
         Ok(self.object(exporter, iid, std))
     }
 
-    /// The connection to exporter `oxid`, if one of its objects still holds it.
-    fn live_exporter(&self, oxid: u64) -> Option<Arc<Exporter>> {
-        self.exporters().get(&oxid).and_then(Weak::upgrade)
+    /// The connection to exporter `oxid`, if one of its objects still holds it and it still works, with a
+    /// presentation context for `iid`.
+    async fn live_exporter(&self, oxid: u64, iid: Uuid) -> Option<Arc<Exporter>> {
+        let exporter = self.exporters().get(&oxid).and_then(Weak::upgrade)?;
+        exporter.ensure_context(iid).await;
+        (!exporter.client.is_closed()).then_some(exporter)
     }
 
     fn exporters(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Weak<Exporter>>> {
@@ -309,8 +312,7 @@ impl DcomClient {
     /// Connects to an object exporter on `port`, binding `IRemUnknown2` and `iid`, unless a live object of `oxid`
     /// holds a connection to it already.
     async fn connect_exporter(&self, port: u16, oxid: u64, ipid_rem_unknown: Uuid, iid: Uuid) -> Result<Arc<Exporter>> {
-        if let Some(exporter) = self.live_exporter(oxid) {
-            exporter.ensure_context(iid).await;
+        if let Some(exporter) = self.live_exporter(oxid, iid).await {
             return Ok(exporter);
         }
         // The bindings name the server by its own names: connect to the address the caller gave instead.
@@ -348,8 +350,7 @@ impl DcomClient {
         let std = *objref
             .std()
             .ok_or_else(|| Error::protocol("only standard OBJREFs can be unmarshaled"))?;
-        if let Some(exporter) = self.live_exporter(std.oxid) {
-            exporter.ensure_context(objref.iid).await;
+        if let Some(exporter) = self.live_exporter(std.oxid, objref.iid).await {
             return Ok(self.object(exporter, objref.iid, std));
         }
         let (syntax, stub) = self

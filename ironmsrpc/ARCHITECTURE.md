@@ -220,6 +220,8 @@ only speaks TCP and UDP.
   The proxy queues at most 1 MiB of a client that sends beyond the IN channel's receive window.
 - The IN channel recycles when a request would not fit, and also when the acknowledgments of a long response use it
   up: the reader starts that on a task, and keeps its latest acknowledgment for the successor.
+- The Tokio server runs services on blocking threads, one call at a time per connection: a service may block without
+  holding up other connections. Named pipes (`PipeServer`) call them on the thread that writes to the pipe.
 - What waits for the end of a streaming call is bounded (64 MiB), as are the requests a filtering relay holds for
   inspection on one connection.
 - Every wait on the other side of a virtual connection through a proxy is bounded, so that a channel lost on the

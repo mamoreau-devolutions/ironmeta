@@ -6,9 +6,11 @@
 mod common;
 
 use core::future::Future;
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use common::{Compat, WsClient, start_gateway};
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
@@ -24,7 +26,37 @@ const OTHER: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8,
 const OP_ECHO: u16 = 0;
 const OP_WHOAMI: u16 = 1;
 const OP_FAIL: u16 = 2;
+/// Echoes once the test lets it ([`open_gate`]).
+const OP_GATED: u16 = 3;
 const FAILURE: u32 = 0x0000_4321;
+
+/// The calls of `OP_GATED` that may answer, by the number that starts their stub.
+static OPENED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static OPENING: Condvar = Condvar::new();
+
+/// `stub` with a new number at its start, and that number: `OP_GATED` echoes it once [`open_gate`] is given the
+/// number. A call abandoned before that is abandoned before its answer, however the threads are scheduled.
+fn gated(stub: &[u8]) -> (u32, Vec<u8>) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    (number, [&number.to_le_bytes()[..], stub].concat())
+}
+
+fn open_gate(number: u32) {
+    OPENED.lock().unwrap().insert(number);
+    OPENING.notify_all();
+}
+
+fn wait_for_gate(stub: &[u8]) {
+    let number = u32::from_le_bytes(stub[..4].try_into().unwrap());
+    // Bounded, so that a test that failed before opening it does not keep the server.
+    let (_opened, waited) = OPENING
+        .wait_timeout_while(OPENED.lock().unwrap(), Duration::from_secs(30), |opened| {
+            !opened.remove(&number)
+        })
+        .unwrap();
+    assert!(!waited.timed_out(), "call {number} was never let go");
+}
 
 struct Echo(SyntaxId);
 
@@ -38,6 +70,10 @@ impl Service for Echo {
             OP_ECHO => Ok(stub.to_vec()),
             OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
             OP_FAIL => Err(FAILURE),
+            OP_GATED => {
+                wait_for_gate(stub);
+                Ok(stub.to_vec())
+            }
             _ => Err(status::NCA_S_OP_RNG_ERROR),
         }
     }
@@ -139,13 +175,11 @@ where
         // Abandoned calls leave the stream in step: dropped at their first poll (before their answer, maybe
         // before the end of their request), or after a millisecond (maybe in the middle of a PDU of the answer).
         for _ in 0..3 {
-            assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());
+            let (number, stub) = gated(&big);
+            assert!(poll_once(rpc.call(&ECHO, OP_GATED, None, &stub)).await.is_none());
+            open_gate(number);
             assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"next").await.unwrap(), b"next");
-            let _ = tokio::time::timeout(
-                core::time::Duration::from_millis(1),
-                rpc.call(&ECHO, OP_ECHO, None, &big),
-            )
-            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(1), rpc.call(&ECHO, OP_ECHO, None, &big)).await;
             assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"then").await.unwrap(), b"then");
         }
         assert_eq!(rpc.association().outstanding_calls(), 0);

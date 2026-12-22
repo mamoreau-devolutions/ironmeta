@@ -256,11 +256,50 @@ fn broken(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, reason.into())
 }
 
-/// A JMUX connection: opens channels.
+/// The messages to send; `None` once every handle is gone, after what they sent.
+#[derive(Clone)]
+struct Queue(mpsc::UnboundedSender<Option<Message>>);
+
+impl Queue {
+    fn send(&self, message: Message) -> io::Result<()> {
+        self.0
+            .unbounded_send(Some(message))
+            .map_err(|_| broken("the JMUX connection ended"))
+    }
+}
+
+/// The queue as [`Jmux`] and its channels share it: the driver, which answers the gateway through the queue too,
+/// ends when they are all dropped.
+struct Handles(Queue);
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        let _ = self.0.0.unbounded_send(None);
+    }
+}
+
+/// Sends `CHANNEL_CLOSE` for channel `id` unless it was sent.
+fn close_channel(shared: &Mutex<Shared>, outgoing: &Queue, id: u32) {
+    let mut state = lock(shared);
+    let Some(channel) = state.channels.get_mut(&id) else {
+        return;
+    };
+    if !channel.close_sent {
+        channel.close_sent = true;
+        let _ = outgoing.send(Message::Close {
+            recipient: channel.remote_id,
+        });
+    }
+    if channel.closed {
+        state.channels.remove(&id);
+    }
+}
+
+/// A JMUX connection: opens channels. The connection ends once it and its channels are dropped.
 #[derive(Clone)]
 pub struct Jmux {
     shared: Arc<Mutex<Shared>>,
-    outgoing: mpsc::UnboundedSender<Message>,
+    outgoing: Arc<Handles>,
 }
 
 impl core::fmt::Debug for Jmux {
@@ -281,9 +320,10 @@ where
 {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (outgoing, to_send) = mpsc::unbounded();
+    let outgoing = Queue(outgoing);
     let jmux = Jmux {
         shared: Arc::clone(&shared),
-        outgoing: outgoing.clone(),
+        outgoing: Arc::new(Handles(outgoing.clone())),
     };
     let driver = drive(stream, shared, outgoing, to_send);
     (jmux, driver)
@@ -292,8 +332,8 @@ where
 async fn drive<S>(
     stream: S,
     shared: Arc<Mutex<Shared>>,
-    outgoing: mpsc::UnboundedSender<Message>,
-    mut to_send: mpsc::UnboundedReceiver<Message>,
+    outgoing: Queue,
+    mut to_send: mpsc::UnboundedReceiver<Option<Message>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -306,7 +346,7 @@ where
         }
     };
     let writing = async {
-        while let Some(message) = to_send.next().await {
+        while let Some(Some(message)) = to_send.next().await {
             writer.write_all(&message.encode()?).await?;
             writer.flush().await?;
         }
@@ -339,7 +379,7 @@ where
     }
 }
 
-fn dispatch(shared: &Mutex<Shared>, outgoing: &mpsc::UnboundedSender<Message>, message: Message) {
+fn dispatch(shared: &Mutex<Shared>, outgoing: &Queue, message: Message) {
     let mut state = lock(shared);
     match message {
         Message::OpenSuccess {
@@ -349,7 +389,9 @@ fn dispatch(shared: &Mutex<Shared>, outgoing: &mpsc::UnboundedSender<Message>, m
             max_packet,
         } => {
             let Some(pending) = state.pending.remove(&recipient) else {
+                // Its `open` was dropped: nobody else would close the connection the gateway made.
                 tracing::debug!(recipient, "JMUX open success for no pending channel");
+                let _ = outgoing.send(Message::Close { recipient: sender });
                 return;
             };
             let (incoming, receiver) = mpsc::unbounded();
@@ -411,7 +453,7 @@ fn dispatch(shared: &Mutex<Shared>, outgoing: &mpsc::UnboundedSender<Message>, m
                     state.channels.remove(&recipient);
                 } else {
                     channel.close_sent = true;
-                    let _ = outgoing.unbounded_send(Message::Close {
+                    let _ = outgoing.send(Message::Close {
                         recipient: channel.remote_id,
                     });
                 }
@@ -419,11 +461,28 @@ fn dispatch(shared: &Mutex<Shared>, outgoing: &mpsc::UnboundedSender<Message>, m
         }
         Message::Open { sender, .. } => {
             // The gateway does not open channels towards a client; refuse any.
-            let _ = outgoing.unbounded_send(Message::OpenFailure {
+            let _ = outgoing.send(Message::OpenFailure {
                 recipient: sender,
                 reason: 1,
                 description: String::from("the client accepts no channels"),
             });
+        }
+    }
+}
+
+/// A channel being opened: dropped before it is done, it takes the request back, or closes the channel if the
+/// gateway answered already.
+struct Opening<'a> {
+    jmux: &'a Jmux,
+    id: u32,
+    done: bool,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            lock(&self.jmux.shared).pending.remove(&self.id);
+            close_channel(&self.jmux.shared, &self.jmux.outgoing.0, self.id);
         }
     }
 }
@@ -442,20 +501,24 @@ impl Jmux {
             state.pending.insert(id, answer);
             id
         };
-        self.outgoing
-            .unbounded_send(Message::Open {
-                sender: id,
-                window: LOCAL_WINDOW,
-                max_packet: LOCAL_MAX_PACKET,
-                url: url.to_owned(),
-            })
-            .map_err(|_| broken("the JMUX connection ended"))?;
+        let mut opening = Opening {
+            jmux: self,
+            id,
+            done: false,
+        };
+        self.outgoing.0.send(Message::Open {
+            sender: id,
+            window: LOCAL_WINDOW,
+            max_packet: LOCAL_MAX_PACKET,
+            url: url.to_owned(),
+        })?;
         let opened = opened.await.map_err(|_| broken("the JMUX connection ended"))??;
+        opening.done = true;
         tracing::debug!(id = opened.id, url, "JMUX channel open");
         Ok(JmuxChannel {
             id: opened.id,
             shared: Arc::clone(&self.shared),
-            outgoing: self.outgoing.clone(),
+            outgoing: Arc::clone(&self.outgoing),
             incoming: opened.incoming,
             buffer: Vec::new(),
             position: 0,
@@ -469,7 +532,7 @@ impl Jmux {
 pub struct JmuxChannel {
     id: u32,
     shared: Arc<Mutex<Shared>>,
-    outgoing: mpsc::UnboundedSender<Message>,
+    outgoing: Arc<Handles>,
     incoming: mpsc::UnboundedReceiver<Vec<u8>>,
     buffer: Vec<u8>,
     position: usize,
@@ -493,23 +556,7 @@ impl JmuxChannel {
 
     /// Sends `CHANNEL_CLOSE` unless it was sent.
     fn send_close(&self) {
-        let mut state = lock(&self.shared);
-        let Some(channel) = state.channels.get_mut(&self.id) else {
-            return;
-        };
-        if channel.close_sent {
-            if channel.closed {
-                state.channels.remove(&self.id);
-            }
-            return;
-        }
-        channel.close_sent = true;
-        let _ = self.outgoing.unbounded_send(Message::Close {
-            recipient: channel.remote_id,
-        });
-        if channel.closed {
-            state.channels.remove(&self.id);
-        }
+        close_channel(&self.shared, &self.outgoing.0, self.id);
     }
 }
 
@@ -534,9 +581,7 @@ impl AsyncRead for JmuxChannel {
             && let Some(recipient) = self.remote_id()
         {
             let adjustment = core::mem::take(&mut self.consumed);
-            let _ = self
-                .outgoing
-                .unbounded_send(Message::WindowAdjust { recipient, adjustment });
+            let _ = self.outgoing.0.send(Message::WindowAdjust { recipient, adjustment });
         }
         Poll::Ready(Ok(n))
     }
@@ -571,9 +616,7 @@ impl AsyncWrite for JmuxChannel {
             recipient: channel.remote_id,
             data: buf[..n].to_vec(),
         };
-        self.outgoing
-            .unbounded_send(message)
-            .map_err(|_| broken("the JMUX connection ended"))?;
+        self.outgoing.0.send(message)?;
         Poll::Ready(Ok(n))
     }
 
@@ -585,7 +628,7 @@ impl AsyncWrite for JmuxChannel {
         if !self.eof_sent {
             self.eof_sent = true;
             if let Some(recipient) = self.remote_id() {
-                let _ = self.outgoing.unbounded_send(Message::Eof { recipient });
+                let _ = self.outgoing.0.send(Message::Eof { recipient });
             }
             self.send_close();
         }

@@ -12,7 +12,7 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::SyntaxId;
 
-use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, oneshot};
 
 use crate::transport::{TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
@@ -65,8 +65,8 @@ pub struct RpcClient<T: Transport> {
     /// The writer task's queue, one entry per call (its fragments), in the order the PDUs were protected.
     outgoing: StdMutex<Option<mpsc::UnboundedSender<Outgoing>>>,
     writer: Option<tokio::task::JoinHandle<T::Writer>>,
-    /// One alter_context at a time.
-    altering: Mutex<()>,
+    /// One alter_context at a time: held until its answer, even when its caller gave up.
+    altering: Arc<Mutex<()>>,
     /// Held while queuing requests: for the whole request of a streaming call, whose fragments must not be
     /// interleaved with other requests' fragments.
     sending: Mutex<()>,
@@ -102,7 +102,7 @@ struct Waiters {
     calls: HashMap<u32, Waiter>,
     /// Calls whose response streams: every fragment goes to them.
     streams: HashMap<u32, StreamWaiter>,
-    alter: Option<(u32, Waiter)>,
+    alter: Option<(u32, Waiter, OwnedMutexGuard<()>)>,
     /// Why the connection is unusable.
     failure: Option<Failure>,
 }
@@ -147,8 +147,8 @@ impl Shared {
         let mut waiters = lock(&self.waiters);
         if let Some(waiter) = waiters.calls.remove(&call_id) {
             let _ = waiter.send(Ok(received));
-        } else if waiters.alter.as_ref().is_some_and(|(id, _)| *id == call_id)
-            && let Some((_, waiter)) = waiters.alter.take()
+        } else if waiters.alter.as_ref().is_some_and(|(id, ..)| *id == call_id)
+            && let Some((_, waiter, _turn)) = waiters.alter.take()
         {
             let _ = waiter.send(Ok(received));
         } else {
@@ -165,21 +165,21 @@ impl Shared {
             // A full channel gets its end when the sender is dropped.
             let _ = stream.try_send(Err(failure.error()));
         }
-        if let Some((_, waiter)) = waiters.alter.take() {
+        if let Some((_, waiter, _turn)) = waiters.alter.take() {
             let _ = waiter.send(Err(failure.error()));
         }
         waiters.failure.get_or_insert(failure);
     }
 
-    /// Registers a waiter for `call_id`, unless the connection failed.
-    fn wait(&self, call_id: u32, alter: bool) -> Result<oneshot::Receiver<Result<Received>>> {
+    /// Registers a waiter for `call_id`, an alter_context when it has the turn of one, unless the connection failed.
+    fn wait(&self, call_id: u32, alter: Option<OwnedMutexGuard<()>>) -> Result<oneshot::Receiver<Result<Received>>> {
         let mut waiters = lock(&self.waiters);
         if let Some(failure) = &waiters.failure {
             return Err(failure.error());
         }
         let (tx, rx) = oneshot::channel();
-        if alter {
-            waiters.alter = Some((call_id, tx));
+        if let Some(turn) = alter {
+            waiters.alter = Some((call_id, tx, turn));
         } else {
             waiters.calls.insert(call_id, tx);
         }
@@ -207,7 +207,7 @@ async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
             Ok(received @ Received::ContextsAltered(_)) => {
                 let alter = lock(&shared.waiters).alter.take();
                 match alter {
-                    Some((_, waiter)) => {
+                    Some((_, waiter, _turn)) => {
                         let _ = waiter.send(Ok(received));
                     }
                     None => tracing::debug!("alter_context_resp nobody waits for"),
@@ -335,7 +335,7 @@ impl<T: Transport> RpcClient<T> {
             shared,
             outgoing: StdMutex::new(Some(queue)),
             writer: Some(writer),
-            altering: Mutex::new(()),
+            altering: Arc::new(Mutex::new(())),
             sending: Mutex::new(()),
             reader: Some(reader),
         })
@@ -390,13 +390,18 @@ impl<T: Transport> RpcClient<T> {
         }
     }
 
+    /// Whether the connection ended or failed: every call fails from then on.
+    pub fn is_closed(&self) -> bool {
+        lock(&self.shared.waiters).failure.is_some()
+    }
+
     /// Adds `interface` to the association; fails with [`Error::InterfaceNotBound`] if the server rejects it.
     pub async fn alter_context(&self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
-        let _altering = self.altering.lock().await;
+        let turn = Arc::clone(&self.altering).lock_owned().await;
         let sending = self.sending.lock().await;
         let answer = self.send_with(|shared| {
             let pdu = lock(&shared.association).alter_context(interface, ndr64)?;
-            let answer = shared.wait(call_id_of(&pdu), true)?;
+            let answer = shared.wait(call_id_of(&pdu), Some(turn))?;
             Ok((vec![pdu], answer))
         })?;
         drop(sending);
@@ -414,7 +419,7 @@ impl<T: Transport> RpcClient<T> {
         let sending = self.sending.lock().await;
         let (call_id, answer) = self.send_with(|shared| {
             let call = lock(&shared.association).request(context.context_id, opnum, object, stub)?;
-            let answer = shared.wait(call.call_id, false)?;
+            let answer = shared.wait(call.call_id, None)?;
             Ok((call.fragments, (call.call_id, answer)))
         })?;
         drop(sending);

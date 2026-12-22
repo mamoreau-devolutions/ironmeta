@@ -411,3 +411,43 @@ async fn connections_are_shared() {
     assert_eq!(dcom.exporter_connections(), 1);
     adder.release().await.unwrap();
 }
+
+/// An object of an exporter whose connection failed gets a new one, though older objects still hold the failed one:
+/// they used to share it, and every call on them failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_exporter_connection_is_not_reused() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    // The exporter is behind a forwarder that the test can cut.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    server.set_endpoint("testserver", listener.local_addr().unwrap().port());
+    let (cut, _) = tokio::sync::broadcast::channel::<()>(1);
+    let forwarder = tokio::spawn({
+        let cut = cut.clone();
+        async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut cut = cut.subscribe();
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
+                    tokio::select! {
+                        _ = cut.recv() => {}
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    }
+                });
+            }
+        }
+    });
+    let dcom = DcomClient::unauthenticated("127.0.0.1").with_resolver_port(address.port());
+    let old = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    assert_eq!(add(&old.call(OPNUM_ADD, &add_stub(1, 1)).await.unwrap()), 2);
+    cut.send(()).unwrap();
+    assert!(old.call(OPNUM_ADD, &add_stub(1, 1)).await.is_err());
+    let new = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    assert_eq!(add(&new.call(OPNUM_ADD, &add_stub(1, 2)).await.unwrap()), 3);
+    drop(old);
+    forwarder.abort();
+}

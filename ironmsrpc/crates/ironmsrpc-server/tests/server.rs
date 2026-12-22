@@ -6,8 +6,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::future::Future;
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
@@ -28,12 +30,41 @@ const OP_WHOAMI: u16 = 1;
 const OP_FAIL: u16 = 2;
 const OP_SYNTAX: u16 = 3;
 const OP_VERIFIED: u16 = 4;
-const OP_SLOW: u16 = 5;
+/// Echoes once the test lets it ([`open_gate`]).
+const OP_GATED: u16 = 5;
 /// `void Scale([in] long factor, [in] pipe long values, [out] pipe long scaled, [out] long count)`.
 const OP_PIPE: u16 = 6;
 /// Answers with as many bytes as asked for.
 const OP_DOWNLOAD: u16 = 7;
 const FAILURE: u32 = 0x0000_1234;
+
+/// The calls of `OP_GATED` that may answer, by the number that starts their stub.
+static OPENED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static OPENING: Condvar = Condvar::new();
+
+/// `stub` with a new number at its start, and that number: `OP_GATED` echoes it once [`open_gate`] is given the
+/// number. A call abandoned before that is abandoned before its answer, however the threads are scheduled.
+fn gated(stub: &[u8]) -> (u32, Vec<u8>) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    (number, [&number.to_le_bytes()[..], stub].concat())
+}
+
+fn open_gate(number: u32) {
+    OPENED.lock().unwrap().insert(number);
+    OPENING.notify_all();
+}
+
+fn wait_for_gate(stub: &[u8]) {
+    let number = u32::from_le_bytes(stub[..4].try_into().unwrap());
+    // Bounded, so that a test that failed before opening it does not keep the server.
+    let (_opened, waited) = OPENING
+        .wait_timeout_while(OPENED.lock().unwrap(), Duration::from_secs(30), |opened| {
+            !opened.remove(&number)
+        })
+        .unwrap();
+    assert!(!waited.timed_out(), "call {number} was never let go");
+}
 
 /// Echoes stubs, names the client, fails on demand.
 struct Echo(SyntaxId);
@@ -51,8 +82,8 @@ impl Service for Echo {
             OP_SYNTAX => Ok(vec![u8::from(call.syntax == NdrSyntax::Ndr64), call.auth_level.0]),
             OP_VERIFIED => Ok(vec![u8::from(call.verified)]),
             OP_PIPE => scale(call.syntax, stub).map_err(|_| status::NCA_S_FAULT_INVALID_BOUND),
-            OP_SLOW => {
-                std::thread::sleep(Duration::from_millis(300));
+            OP_GATED => {
+                wait_for_gate(stub);
                 Ok(stub.to_vec())
             }
             OP_DOWNLOAD => Ok(vec![
@@ -99,7 +130,7 @@ impl Service for Echo {
                     count += u32::try_from(scaled.len()).unwrap();
                     e.write_pipe_chunk(&scaled).unwrap();
                     if !input.request_complete() {
-                        RESPONDED_EARLY.store(true, std::sync::atomic::Ordering::Relaxed);
+                        RESPONDED_EARLY.store(true, Ordering::Relaxed);
                     }
                     if !output.send(e.take_written()) {
                         return Ok(());
@@ -481,20 +512,67 @@ async fn abandoned_calls() {
         .unwrap();
     let big: Vec<u8> = (0..50_000u32).map(|i| (i % 241) as u8).collect();
     for _ in 0..3 {
-        // The timer first: on a loaded machine the task may be polled only after the answer is in, which
-        // `tokio::time::timeout` (the call first) would take.
-        let slow = tokio::select! {
-            biased;
-            () = tokio::time::sleep(Duration::from_millis(50)) => None,
-            answer = rpc.call(&ECHO, OP_SLOW, None, &big) => Some(answer),
-        };
-        assert!(slow.is_none(), "the slow call answered in time: {slow:?}");
+        let (number, stub) = gated(&big);
+        let slow = tokio::time::timeout(Duration::from_millis(50), rpc.call(&ECHO, OP_GATED, None, &stub)).await;
+        assert!(slow.is_err(), "answered before it was let go: {slow:?}");
+        open_gate(number);
         assert_eq!(rpc.association().outstanding_calls(), 0);
         // Dropped before its first poll ended: written whole all the same.
-        assert!(poll_once(rpc.call(&ECHO, OP_ECHO, None, &big)).await.is_none());
+        let (number, stub) = gated(&big);
+        assert!(poll_once(rpc.call(&ECHO, OP_GATED, None, &stub)).await.is_none());
+        open_gate(number);
         assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"next").await.unwrap(), b"next");
     }
     rpc.close().await.unwrap();
+}
+
+/// A service that blocks holds up its own connection only, even on a runtime of one thread: it used to run on it.
+#[tokio::test]
+async fn a_blocking_service_holds_its_connection_only() {
+    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let bind = || async {
+        connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+            .await
+            .unwrap()
+    };
+    let (blocked, other) = (bind().await, bind().await);
+    let (number, stub) = gated(b"blocked");
+    let others = async {
+        // Let the first call reach its service.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let echoed = other.call(&ECHO, OP_ECHO, None, b"meanwhile").await;
+        open_gate(number);
+        echoed
+    };
+    let (gated, echoed) = tokio::join!(blocked.call(&ECHO, OP_GATED, None, &stub), others);
+    assert_eq!(echoed.unwrap(), b"meanwhile");
+    assert_eq!(gated.unwrap(), stub);
+}
+
+/// An alter_context given up on before its answer: the next one waits for that answer, on a connection that works.
+/// It used to fail at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_alter_context() {
+    let address = start(ConnectionConfig::new(Vec::new())).await;
+    let rpc = connect(address, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+        .await
+        .unwrap();
+    // The server answers nothing else on this connection until this call returns.
+    let (number, stub) = gated(b"busy");
+    let others = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let given_up = tokio::time::timeout(Duration::from_millis(100), rpc.alter_context(OTHER, false)).await;
+        assert!(given_up.is_err());
+        let open = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            open_gate(number);
+        };
+        tokio::join!(rpc.alter_context(OTHER, false), open).0
+    };
+    let (busy, altered) = tokio::join!(rpc.call(&ECHO, OP_GATED, None, &stub), others);
+    assert_eq!(busy.unwrap(), stub);
+    altered.unwrap();
+    assert_eq!(rpc.call(&OTHER, OP_ECHO, None, b"other").await.unwrap(), b"other");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -799,7 +877,7 @@ async fn streaming_pipes() {
         assert!(parts > 10, "{parts} response fragments");
         assert_eq!(scaled, (0..50_000_u32).map(|v| v * 3).collect::<Vec<_>>());
         assert_eq!(other.await.unwrap(), b"between");
-        assert!(RESPONDED_EARLY.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(RESPONDED_EARLY.load(Ordering::Relaxed));
 
         // A whole response, and a request abandoned halfway: the connection goes on.
         let mut call = rpc.start_call(&ECHO, OP_ECHO, None).await.unwrap();
@@ -859,7 +937,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
         fail: usize,
         how: Failure,
         /// The other ends of stalled connections, kept open.
-        stalled: std::sync::Mutex<Vec<tokio::io::DuplexStream>>,
+        stalled: Mutex<Vec<tokio::io::DuplexStream>>,
     }
 
     impl ProxyConnector for Failing {
@@ -929,7 +1007,7 @@ async fn rpc_over_http_recycling_with_a_failed_connection() {
                     made: AtomicUsize::new(0),
                     fail,
                     how,
-                    stalled: std::sync::Mutex::default(),
+                    stalled: Mutex::default(),
                 })
             };
             tokio::time::timeout(Duration::from_secs(30), async {

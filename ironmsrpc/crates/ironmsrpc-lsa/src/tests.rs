@@ -34,7 +34,7 @@ fn lookups() {
         let mut e = NdrEncoder::new(syntax);
         e.write_value(&domain_list()).unwrap();
         let sids = TranslatedSids {
-            entries: 2,
+            entries: 3,
             sids: Some(vec![
                 TranslatedSid {
                     sid_type: NdrEnum(sid_type::USER),
@@ -46,12 +46,18 @@ fn lookups() {
                     relative_id: 0,
                     domain_index: -1,
                 },
+                // Its domain is known, the name is not.
+                TranslatedSid {
+                    sid_type: NdrEnum(sid_type::UNKNOWN),
+                    relative_id: 0,
+                    domain_index: 0,
+                },
             ]),
         };
         e.write_value(&sids).unwrap();
         e.write_value(&1u32).unwrap();
         e.write_value(&status::SOME_NOT_MAPPED).unwrap();
-        let names = ["CONTOSO\\Administrator", "nobody"];
+        let names = ["CONTOSO\\Administrator", "nobody", "CONTOSO\\nobody"];
         let (translations, st) = lookup_names_response(syntax, &e.into_inner(), &names).unwrap();
         assert_eq!(st, status::SOME_NOT_MAPPED);
         assert_eq!(translations[0].name, "Administrator");
@@ -59,6 +65,8 @@ fn lookups() {
         assert_eq!(translations[0].sid.as_ref().unwrap().to_string(), "S-1-5-21-1-2-3-500");
         assert!(!translations[1].is_mapped());
         assert_eq!(translations[1].sid, None);
+        assert_eq!(translations[2].domain.as_deref(), Some("CONTOSO"));
+        assert_eq!(translations[2].sid, None);
 
         let mut e = NdrEncoder::new(syntax);
         e.write_value(&domain_list()).unwrap();

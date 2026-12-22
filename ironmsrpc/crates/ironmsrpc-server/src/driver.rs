@@ -203,18 +203,27 @@ impl Server {
                     return Ok(());
                 }
                 Event::Call(call) => {
+                    // Off the runtime's threads: a service may block, and would stall the other connections, or
+                    // the timers and sockets of the whole runtime, with it.
                     let client = connection.client_name();
-                    let info = CallInfo {
-                        call_id: call.call_id,
-                        syntax: call.context.syntax,
-                        object: call.object,
-                        client: client.as_deref(),
-                        auth_level: connection.auth_level(),
-                        verified: call.verification.is_some(),
-                    };
-                    let result = self
-                        .services
-                        .dispatch(&call.context.interface, &info, call.opnum, &call.stub);
+                    let auth_level = connection.auth_level();
+                    let services = self.services.clone();
+                    let call = Arc::new(call);
+                    let worker = tokio::task::spawn_blocking({
+                        let call = Arc::clone(&call);
+                        move || {
+                            let info = CallInfo {
+                                call_id: call.call_id,
+                                syntax: call.context.syntax,
+                                object: call.object,
+                                client: client.as_deref(),
+                                auth_level,
+                                verified: call.verification.is_some(),
+                            };
+                            services.dispatch(&call.context.interface, &info, call.opnum, &call.stub)
+                        }
+                    });
+                    let result = worker.await.unwrap_or(Err(status::NCA_S_FAULT_UNSPEC));
                     for fragment in connection.respond(&call, result)? {
                         writer.send(&fragment).await.map_err(transport_error)?;
                     }

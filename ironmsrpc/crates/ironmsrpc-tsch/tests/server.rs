@@ -224,7 +224,12 @@ impl Scheduler {
             });
             task.xml = xml.0;
             task.enabled = enabled;
-            (Some(WideString(task.path.clone())), None, hresult::S_OK)
+            let result = if task.xml.contains("NoBatchLogon") {
+                BATCH_LOGON_PROBLEM
+            } else {
+                hresult::S_OK
+            };
+            (Some(WideString(task.path.clone())), None, result)
         };
         e.write_value(&actual).unwrap();
         e.write_value(&error).unwrap();
@@ -395,6 +400,9 @@ fn status_of(error: Error) -> u32 {
     }
 }
 
+/// `SCHED_S_BATCH_LOGON_PROBLEM`: the task is registered, but may not start.
+const BATCH_LOGON_PROBLEM: u32 = 0x0004_131C;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn task_scheduler_against_the_test_server() {
     let scheduler = Arc::new(Scheduler::new());
@@ -431,6 +439,18 @@ async fn task_scheduler_against_the_test_server() {
         assert!(tsch.tasks("\\Microsoft\\Windows", 0).await.unwrap().is_empty());
         let missing = tsch.tasks("\\Nope", 0).await.unwrap_err();
         assert_eq!(status_of(missing), hresult::FILE_NOT_FOUND);
+
+        // Registered, with a reservation: it was reported as a failure.
+        let registered = tsch
+            .register_task(
+                Some("\\NoBatch"),
+                "<Task>NoBatchLogon</Task>",
+                register_flags::CREATE,
+                logon_type::INTERACTIVE_TOKEN,
+            )
+            .await;
+        assert_eq!(registered.unwrap(), "\\NoBatch");
+        tsch.delete("\\NoBatch").await.unwrap();
 
         // Reads.
         assert!(tsch.task_xml("\\backup").await.unwrap().contains("backup.exe"));
