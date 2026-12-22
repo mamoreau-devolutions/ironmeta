@@ -66,6 +66,22 @@ impl core::fmt::Debug for Client {
     }
 }
 
+/// How long a connection stays idle before TCP probes the server, and the time between the probes.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Sets the options of an SMB connection's socket. A server that goes without a word (power, network) sends
+/// nothing that ends the connection: only the keepalive probes tell, or a request that waits long for its answer
+/// (a watch, a lock) would wait forever. Windows clients set them too ([MS-SMB2] 3.2.5.14.9, note 197).
+fn prepare_socket(stream: &TcpStream) -> Result<()> {
+    stream.set_nodelay(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)?;
+    Ok(())
+}
+
 /// The network client of a new connection: KDC proxy URLs on the current runtime (with the `kdc-proxy` feature),
 /// the KDC itself over TCP or UDP.
 fn default_network() -> Arc<dyn NetworkClient + Send + Sync> {
@@ -85,7 +101,7 @@ impl Client {
     /// Connects over TCP and negotiates. `server_name` is the host name (for the SPN and the share paths).
     pub async fn connect(addr: impl ToSocketAddrs, server_name: &str, config: ClientConfig) -> Result<Self> {
         let stream = TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
+        prepare_socket(&stream)?;
         let peer = stream.peer_addr().ok();
         let mut client = Self::connect_stream(stream, server_name, config).await?;
         client.peer = peer;
@@ -941,7 +957,7 @@ impl Session {
 
     /// [`Session::add_channel`] over a connected socket.
     async fn add_channel_over(&self, stream: TcpStream) -> Result<Client> {
-        stream.set_nodelay(true)?;
+        prepare_socket(&stream)?;
         let peer = stream.peer_addr().ok();
         let mut client =
             Client::connect_stream(stream, &self.client.info.server_name, (*self.client.config).clone()).await?;
@@ -1294,5 +1310,22 @@ impl Session {
         self.unregister_everywhere();
         result?.check(Command::Logoff)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without probes, a server that vanished would leave a watch waiting forever.
+    #[tokio::test]
+    async fn sockets_probe_a_silent_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
+        prepare_socket(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert!(stream.nodelay().unwrap());
     }
 }

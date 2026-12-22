@@ -1789,6 +1789,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-native-certs",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tracing",

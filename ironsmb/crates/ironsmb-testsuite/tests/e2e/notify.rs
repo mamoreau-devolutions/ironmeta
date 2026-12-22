@@ -6,7 +6,7 @@ use ironsmb_tokio::pdu::fscc::{FileAction, FileNotifyInformation};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CompletionFilter, HeaderFlags, NtStatus, RequestBody,
 };
-use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions, Watcher};
+use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions, Tree, Watcher};
 
 use crate::common::Fixture;
 
@@ -17,6 +17,31 @@ fn change(action: FileAction, name: &str) -> FileNotifyInformation {
         action,
         file_name: name.to_owned(),
     }
+}
+
+/// Writes `count` files named `prefix` and a number, 32 at a time: one after the other, their round trips add up to
+/// minutes on a machine whose network stalls.
+async fn write_files(tree: &Tree, prefix: &str, count: usize, data: &'static [u8]) {
+    let mut next = 0;
+    while next < count {
+        let end = count.min(next + 32);
+        let mut writes = tokio::task::JoinSet::new();
+        for i in next..end {
+            let (tree, name) = (tree.clone(), format!("{prefix}{i:03}"));
+            writes.spawn(async move { tree.write_file(&name, data).await });
+        }
+        while let Some(written) = writes.join_next().await {
+            written.expect("task").expect("write");
+        }
+        next = end;
+    }
+}
+
+/// Fails a test that makes many requests, each within its own timeout, when all of them take too long.
+async fn bounded(test: impl Future<Output = ()>) {
+    tokio::time::timeout(2 * crate::common::PATIENCE, test)
+        .await
+        .expect("the test in time");
 }
 
 /// Collects changes until `count` arrived.
@@ -133,6 +158,10 @@ async fn filter_selects_changes() {
 
 #[tokio::test]
 async fn cancelled_request_keeps_the_watch() {
+    bounded(cancelled_request()).await;
+}
+
+async fn cancelled_request() {
     for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
         let fixture = Fixture::start().await;
         let tree = fixture
@@ -153,14 +182,16 @@ async fn cancelled_request_keeps_the_watch() {
         tree.write_file("after.txt", b"x").await.expect("write");
         assert_eq!(collect(&watcher, 1).await, [change(FileAction::ADDED, "after.txt")]);
         // The connection still works, and its credits were given back.
-        for i in 0..64 {
-            tree.write_file(&format!("more-{i}.txt"), b"x").await.expect("write");
-        }
+        write_files(&tree, "more-", 64, b"x").await;
     }
 }
 
 #[tokio::test]
 async fn too_many_changes_overflow() {
+    bounded(too_many_changes()).await;
+}
+
+async fn too_many_changes() {
     let fixture = Fixture::start().await;
     let tree = fixture.tree(ClientConfig::default()).await;
     let watcher = tree.watch("", NAMES, false).await.expect("watch");
@@ -169,9 +200,7 @@ async fn too_many_changes_overflow() {
             .await
             .is_err()
     );
-    for i in 0..600 {
-        tree.write_file(&format!("f{i:03}"), b"").await.expect("create");
-    }
+    write_files(&tree, "f", 600, b"").await;
     // The request left waiting above takes the first changes; the overflow comes with the next one.
     let mut changes = watcher.next().await.expect("change notify");
     if !changes.overflow {

@@ -146,6 +146,43 @@ async fn forged_responses_are_refused() {
     assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
 }
 
+/// Takes the signature off the final SESSION_SETUP response.
+#[expect(clippy::ptr_arg, reason = "what `altering_relay` takes")]
+fn unsigned_session_setup(frame: &mut Vec<u8>) {
+    // Command, and Status: success.
+    if frame[12] == 1 && frame[8..12] == [0; 4] {
+        frame[16] &= !0x08;
+        frame[48..64].fill(0);
+    }
+}
+
+/// [MS-SMB2] 3.2.5.1.3, 3.2.5.3.1: the final SESSION_SETUP response is signed on every dialect, and a client that
+/// requires signing (or whose server does) wants to see it. SMB 3.0.2 and earlier used to take an unsigned one.
+#[tokio::test]
+async fn the_final_session_setup_response_must_be_signed() {
+    for server_requires in [false, true] {
+        let fixture = Fixture::with_config(|mut config| {
+            config.require_signing = server_requires;
+            config
+        })
+        .await;
+        for dialect in Dialect::ALL {
+            let (relay, altering) = altering_relay(fixture.addr(), unsigned_session_setup).await;
+            altering.store(true, Ordering::SeqCst);
+            let config = ClientConfig {
+                require_signing: !server_requires,
+                ..patient(ClientConfig::default().with_dialect_range(dialect, dialect))
+            };
+            let client = Client::connect(relay, "localhost", config).await.expect("connect");
+            let result = client.authenticate(&credentials()).await;
+            assert!(
+                matches!(&result, Err(Error::Connector(e)) if e.to_string().contains("not signed")),
+                "{dialect:?}, required by the server: {server_requires}: {result:?}"
+            );
+        }
+    }
+}
+
 async fn raw_session(fixture: &Fixture) -> RawClient {
     let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
     client.authenticate(&credentials()).await;

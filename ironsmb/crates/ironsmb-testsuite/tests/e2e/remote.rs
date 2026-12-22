@@ -127,6 +127,30 @@ async fn remote_every_dialect() {
 }
 
 #[tokio::test]
+async fn remote_required_signing() {
+    let Some(target) = target() else { return };
+    for dialect in Dialect::ALL {
+        for encryption in [EncryptionMode::Disabled, EncryptionMode::Auto, EncryptionMode::Required] {
+            if encryption == EncryptionMode::Required && dialect < Dialect::SMB_3_0 {
+                continue;
+            }
+            let config = ClientConfig {
+                require_signing: true,
+                encryption,
+                ..ClientConfig::default().with_dialect_range(dialect, dialect)
+            };
+            let Some(tree) = connect(&target, config).await else {
+                assert!(!all_dialects_required(), "the server rejected {dialect:?}");
+                continue;
+            };
+            exercise(&tree, &format!("signed-{:04x}-{encryption:?}", dialect.0)).await;
+            tree.session().reauthenticate().await.expect("reauthenticate");
+            exercise(&tree, &format!("signed-again-{:04x}-{encryption:?}", dialect.0)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn remote_encryption() {
     let Some(target) = target() else { return };
     for dialect in [Dialect::SMB_3_0, Dialect::SMB_3_0_2, Dialect::SMB_3_1_1] {

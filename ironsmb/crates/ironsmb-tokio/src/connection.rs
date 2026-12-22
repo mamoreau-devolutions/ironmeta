@@ -556,22 +556,27 @@ impl Connection {
 
     /// Like [`Connection::send`]; `sent` sees the message exactly as written (before encryption), for the
     /// preauthentication integrity hash.
-    pub(crate) async fn send_inspect(&self, mut request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
-        let encrypt = request.encrypt;
-        let gate = request.gate.take();
+    pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
         let timeout = *self
             .inner
             .request_timeout
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut guard = self.write_request(request, timeout, sent).await?;
+        // The timeout covers the writing too: a server that stops reading holds up the write, and the requests
+        // waiting behind it.
+        let exchange = self.exchange(request, sent);
+        match timeout {
+            Some(t) => tokio::time::timeout(t, exchange).await.unwrap_or(Err(Error::Timeout)),
+            None => exchange.await,
+        }
+    }
+
+    async fn exchange(&self, mut request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
+        let encrypt = request.encrypt;
+        let gate = request.gate.take();
+        let mut guard = self.write_request(request, sent).await?;
         drop(gate);
-        let result = match timeout {
-            Some(t) => tokio::time::timeout(t, &mut guard.rx)
-                .await
-                .map_err(|_| Error::Timeout)?,
-            None => (&mut guard.rx).await,
-        };
+        let result = (&mut guard.rx).await;
         guard.armed = false;
         let response = result.map_err(|_| Error::Closed(self.inner.closed_reason()))??;
         if encrypt && !response.encrypted {
@@ -580,12 +585,7 @@ impl Connection {
         Ok(response)
     }
 
-    async fn write_request(
-        &self,
-        request: Request<'_>,
-        timeout: Option<Duration>,
-        sent: impl FnOnce(&[u8]),
-    ) -> Result<CancelOnDrop> {
+    async fn write_request(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<CancelOnDrop> {
         let large_mtu = self.inner.large_mtu.load(Ordering::Relaxed);
         let charge = if large_mtu {
             u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
@@ -595,7 +595,6 @@ impl Connection {
 
         // The writer lock keeps requests in message id order; tokio's mutex is fair.
         let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
-        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
         let (mut guard, credit_request) = loop {
             let notified = self.inner.credits_available.notified();
             // CANCELs cost no credit, and may be what gives some back: they do not wait for credits.
@@ -646,12 +645,7 @@ impl Connection {
                 }
                 tracing::trace!(credits = state.credits, charge, "waiting for credits");
             }
-            match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, notified)
-                    .await
-                    .map_err(|_| Error::Timeout)?,
-                None => notified.await,
-            }
+            notified.await;
         };
 
         let message_id = guard.message_id;
@@ -1164,6 +1158,22 @@ mod tests {
             .expect("the timeout of the request");
         assert!(matches!(result, Err(Error::Timeout)));
         waiting.abort();
+    }
+
+    /// A server that stops reading holds up the write of a request: the request timeout ends the wait, for that
+    /// request and for those that wait to be written after it.
+    #[tokio::test]
+    async fn a_write_held_up_by_the_server_times_out() {
+        // Too small for the request, and nobody reads.
+        let (client, _peer) = tokio::io::duplex(16);
+        let connection = Connection::start(client);
+        connection.set_request_timeout(Some(Duration::from_millis(50)));
+        for request in ["held up", "behind it"] {
+            let result = tokio::time::timeout(Duration::from_secs(5), connection.send(Request::new(RequestBody::Echo)))
+                .await
+                .expect(request);
+            assert!(matches!(result, Err(Error::Timeout)), "{request}");
+        }
     }
 
     /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.

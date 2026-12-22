@@ -337,7 +337,9 @@ impl SessionSetup {
                         "invalid signature on the final SESSION_SETUP response (wrong password or tampering)",
                     ));
                 }
-            } else if self.info.dialect == Dialect::SMB_3_1_1 {
+            } else if self.info.dialect == Dialect::SMB_3_1_1 || self.info.require_signing {
+                // The server signs it on every dialect ([MS-SMB2] 3.3.5.5.3); the client must see to it on 3.1.1
+                // (3.2.5.3.1), and wherever signing is required (3.2.5.1.3).
                 return Err(ConnectorError::protocol(
                     "the final SESSION_SETUP response is not signed",
                 ));

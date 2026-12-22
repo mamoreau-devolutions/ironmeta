@@ -62,9 +62,10 @@ pub struct ClientConfig {
     /// negotiated ([MS-SMB2] `CompressWrite`, `CompressRead`). Shares that ask for it (`SMB2_SHAREFLAG_COMPRESS_DATA`)
     /// get it anyway.
     pub compress_data: bool,
-    /// Longest a request may take, from waiting for credits to its final response (pending ones included), for the
-    /// drivers that time requests (ironsmb-tokio): applies from NEGOTIATE on, and to the connections made from
-    /// this one (channels, reconnections). `None` (the default) waits as long as the connection lives.
+    /// Longest a request may take, from waiting for its turn to be sent and for credits to its final response
+    /// (pending ones included), for the drivers that time requests (ironsmb-tokio): applies from NEGOTIATE on, and
+    /// to the connections made from this one (channels, reconnections). `None` (the default) waits as long as the
+    /// connection lives.
     pub request_timeout: Option<core::time::Duration>,
 }
 
