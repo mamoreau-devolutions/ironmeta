@@ -1303,10 +1303,9 @@ public sealed class ServerConnector : IDisposable
             }
 
             channel.RemoteWindow -= (uint)count;
-            var data = pending.Take(count);
-            Send(isStderr
-                ? new ChannelExtendedData(channel.RemoteId, ChannelExtendedData.Stderr, data)
-                : new ChannelData(channel.RemoteId, data));
+            uint? type = isStderr ? ChannelExtendedData.Stderr : null;
+            _bytesSinceKex += _packets.SendData(channel.RemoteId, type, pending, count, _output);
+            RekeyIfDue();
         }
     }
 

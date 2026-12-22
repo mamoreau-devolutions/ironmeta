@@ -2,6 +2,7 @@
 
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 
@@ -12,6 +13,11 @@ use crate::driver::Command;
 use crate::{Channel, ChannelEvent, TokioError, TokioResult};
 
 type Pending = oneshot::Receiver<TokioResult<()>>;
+
+/// Writes, and their bytes, that may wait for the connection before the next one does: small messages then go out
+/// together, not each after a turn of the connection's task.
+const MAX_WRITES: usize = 64;
+const MAX_WRITE_BYTES: usize = 64 * 1024;
 
 fn io_error(e: TokioError) -> io::Error {
     match e {
@@ -33,7 +39,9 @@ pub struct ChannelStream {
     read_pos: usize,
     read_done: bool,
     exit_status: Option<u32>,
-    write: Option<Pending>,
+    /// Writes not yet taken by the connection, oldest first, with their lengths.
+    writes: VecDeque<(Pending, usize)>,
+    write_bytes: usize,
     eof: Option<Pending>,
     eof_done: bool,
 }
@@ -46,7 +54,8 @@ impl ChannelStream {
             read_pos: 0,
             read_done: false,
             exit_status: None,
-            write: None,
+            writes: VecDeque::new(),
+            write_bytes: 0,
             eof: None,
             eof_done: false,
         }
@@ -78,6 +87,21 @@ impl ChannelStream {
             .map_err(|_| io_error(TokioError::closed()))?;
         Ok(pending)
     }
+
+    /// Waits until at most `writes` writes with `bytes` bytes are left. The first error ends it.
+    fn poll_writes(&mut self, cx: &mut Context<'_>, writes: usize, bytes: usize) -> Poll<io::Result<()>> {
+        while let Some((pending, len)) = self.writes.front_mut() {
+            let result = match Pin::new(pending).poll(cx) {
+                Poll::Ready(result) => result,
+                Poll::Pending if self.writes.len() <= writes && self.write_bytes <= bytes => break,
+                Poll::Pending => return Poll::Pending,
+            };
+            self.write_bytes -= *len;
+            self.writes.pop_front();
+            taken(result)?;
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 fn poll_pending(slot: &mut Option<Pending>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -86,11 +110,16 @@ fn poll_pending(slot: &mut Option<Pending>, cx: &mut Context<'_>) -> Poll<io::Re
     };
     let result = ready!(Pin::new(pending).poll(cx));
     *slot = None;
-    Poll::Ready(match result {
+    Poll::Ready(taken(result))
+}
+
+/// What the connection answered to a command.
+fn taken(result: Result<TokioResult<()>, oneshot::error::RecvError>) -> io::Result<()> {
+    match result {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(io_error(e)),
         Err(_) => Err(io_error(TokioError::closed())),
-    })
+    }
 }
 
 impl AsyncRead for ChannelStream {
@@ -123,24 +152,26 @@ impl AsyncRead for ChannelStream {
 impl AsyncWrite for ChannelStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // One write in flight at a time: it is acknowledged once the channel's queue is short enough.
-        ready!(poll_pending(&mut this.write, cx))?;
+        // The connection takes a write once the channel's queue is short enough, which holds back the next ones here.
+        ready!(this.poll_writes(cx, MAX_WRITES - 1, MAX_WRITE_BYTES))?;
         if this.eof_done || this.eof.is_some() {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "EOF already sent")));
         }
         let id = this.channel.id;
         let data = buf.to_vec();
-        this.write = Some(this.send(|reply| Command::Data { id, data, reply })?);
+        let pending = this.send(|reply| Command::Data { id, data, reply })?;
+        this.writes.push_back((pending, buf.len()));
+        this.write_bytes += buf.len();
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        poll_pending(&mut self.get_mut().write, cx)
+        self.get_mut().poll_writes(cx, 0, 0)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(poll_pending(&mut this.write, cx))?;
+        ready!(this.poll_writes(cx, 0, 0))?;
         if this.eof_done {
             return Poll::Ready(Ok(()));
         }

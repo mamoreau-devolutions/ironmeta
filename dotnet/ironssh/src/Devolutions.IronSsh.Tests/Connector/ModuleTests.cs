@@ -36,6 +36,36 @@ public class ModuleTests
         Assert.Throws<ArgumentOutOfRangeException>(() => queue.Consume(queue.Length + 1));
     }
 
+    [Fact]
+    public void ByteQueuesKeepTheirMemoryDuringATransferOnly()
+    {
+        var queue = new ByteQueue();
+        var large = new byte[ByteQueue.SmallCapacity * 2];
+        Use(large);
+        for (var i = 0; i < ByteQueue.MaxSmallUses - 1; i++)
+        {
+            Use([1]);
+        }
+
+        Assert.Equal(large.Length, queue.Capacity);
+        Use(large);
+        for (var i = 0; i < ByteQueue.MaxSmallUses; i++)
+        {
+            Assert.Equal(large.Length, queue.Capacity);
+            Use([1]);
+        }
+
+        Assert.Equal(0, queue.Capacity);
+        Use(new byte[ByteQueue.MaxKeptCapacity + 1]);
+        Assert.Equal(0, queue.Capacity);
+
+        void Use(byte[] bytes)
+        {
+            queue.Append(bytes);
+            Assert.Equal(bytes, queue.Take(bytes.Length));
+        }
+    }
+
     /// <summary>
     /// CPNI-957037: with CBC, a wrong length and a wrong MAC fail alike, after the same number of bytes, or an attacker learns
     /// from which it was a part of any block they send again.

@@ -152,6 +152,9 @@ const MAX_REST: usize = 16 << 20;
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
+/// Commands handled in one turn of the loop, besides the first.
+const COMMANDS_AT_ONCE: usize = 64;
+
 struct PendingChannel {
     sender: mpsc::UnboundedSender<ChannelEvent>,
     receiver: mpsc::UnboundedReceiver<ChannelEvent>,
@@ -823,7 +826,15 @@ pub(crate) async fn run<S>(
                     driver.finish().await;
                     return;
                 };
-                if !driver.command(command) {
+                // The others that wait go into the same write, but reading has its turn again.
+                let mut open = driver.command(command);
+                for _ in 0..COMMANDS_AT_ONCE {
+                    match commands.try_recv() {
+                        Ok(command) if open => open = driver.command(command),
+                        _ => break,
+                    }
+                }
+                if !open {
                     driver.finish().await;
                     break "disconnected by the client".to_owned();
                 }

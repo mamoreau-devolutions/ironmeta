@@ -17,7 +17,7 @@ use ironssh_pdu::{
 
 use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate, wrong_guess};
-use crate::packet::PacketLayer;
+use crate::packet::{PacketLayer, take_front};
 use crate::{AuthMethodKind, Config, ConnectorError, ConnectorResult, HostKeyPolicy};
 
 /// The window this client grants each channel, and the size it tops it back up to.
@@ -402,8 +402,9 @@ impl ClientConnector {
             return Ok(());
         }
         let mut input = core::mem::take(&mut self.input);
+        let mut rest = input.as_slice();
         let result: ConnectorResult<()> = (|| {
-            while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+            while let Some((seq, payload)) = self.packets.receive(&mut rest)? {
                 // Key exchange messages do not count, or a small limit would rekey after every exchange.
                 if !is_kex_message(payload.first().copied().unwrap_or_default()) {
                     self.count_bytes(payload.len());
@@ -412,6 +413,9 @@ impl ClientConnector {
             }
             Ok(())
         })();
+        // Once for all the packets: each time, what follows moves to the front.
+        let used = input.len() - rest.len();
+        input.drain(..used);
         self.input = input;
         result?;
         self.rekey_if_due()
@@ -1377,7 +1381,7 @@ impl ClientConnector {
             if chunk == 0 {
                 return Ok(());
             }
-            let data: Vec<u8> = channel.pending.drain(..chunk).collect();
+            let data = take_front(&mut channel.pending, chunk);
             channel.remote_window -= chunk as u32;
             self.send(&Message::ChannelData(ChannelData {
                 recipient_channel: remote_id,

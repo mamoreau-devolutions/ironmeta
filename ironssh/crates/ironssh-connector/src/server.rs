@@ -31,7 +31,7 @@ use ironssh_pdu::{
 
 use crate::hostkeys;
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
-use crate::packet::PacketLayer;
+use crate::packet::{PacketLayer, take_front};
 use crate::{
     AUTH_AGENT_CHANNEL, AUTH_AGENT_REQUEST, Algorithms, ChannelId, ConnectorError, ConnectorResult, KerberosAcceptor,
     KerberosAcceptorSettings,
@@ -562,8 +562,9 @@ impl ServerConnector {
             return Ok(());
         }
         let mut input = core::mem::take(&mut self.input);
+        let mut rest = input.as_slice();
         let result: ConnectorResult<()> = (|| {
-            while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+            while let Some((seq, payload)) = self.packets.receive(&mut rest)? {
                 if !self.kex_in_progress() {
                     self.count_bytes(payload.len());
                 }
@@ -571,6 +572,9 @@ impl ServerConnector {
             }
             Ok(())
         })();
+        // Once for all the packets: each time, what follows moves to the front.
+        let used = input.len() - rest.len();
+        input.drain(..used);
         self.input = input;
         result?;
         self.rekey_if_due()
@@ -2122,7 +2126,7 @@ impl ServerConnector {
             } else {
                 &mut channel.pending
             };
-            let data: Vec<u8> = queue.drain(..len).collect();
+            let data = take_front(queue, len);
             channel.remote_window -= u32::try_from(len).unwrap_or(u32::MAX);
             let recipient_channel = channel.remote_id;
             if stderr {

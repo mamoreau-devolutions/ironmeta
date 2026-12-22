@@ -18,6 +18,7 @@ internal sealed class PacketLayer : IDisposable
     internal const int MaxWireLength = Framing.LengthSize + Framing.MaxPacketLength + 64;
 
     private readonly WireWriter _writer = new(1024);
+    private readonly WireWriter _payload = new(1024);
     private readonly byte[] _padding = new byte[Framing.MaxPadding];
     private readonly Direction _outgoing = new();
     private readonly Direction _incoming = new();
@@ -54,6 +55,32 @@ internal sealed class PacketLayer : IDisposable
         _outgoing.Cipher.Seal(_outgoing.SequenceNumber, _writer.Patch(0, _writer.Length));
         _outgoing.Advance();
         output.Append(_writer.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Sends the first bytes of <paramref name="data"/> in one data message, and returns the length of its payload. It does
+    /// what <see cref="Send"/> does with a <see cref="ChannelData"/> or a <see cref="ChannelExtendedData"/>, without the
+    /// copies in between: most of what goes over a connection passes here.
+    /// </summary>
+    /// <param name="recipient">The number of the channel on the other side.</param>
+    /// <param name="type">The type of extended data; null for ordinary data.</param>
+    /// <param name="data">The queue that the bytes are taken from.</param>
+    /// <param name="count">The number of bytes.</param>
+    /// <param name="output">Where the packet goes.</param>
+    public int SendData(uint recipient, uint? type, ByteQueue data, int count, ByteQueue output)
+    {
+        _payload.Clear();
+        _payload.WriteByte(type is null ? MessageNumber.ChannelData : MessageNumber.ChannelExtendedData);
+        _payload.WriteUInt32BigEndian(recipient);
+        if (type is { } value)
+        {
+            _payload.WriteUInt32BigEndian(value);
+        }
+
+        _payload.WriteSshBytes(data.Span[..count]);
+        data.Consume(count);
+        Send(_payload.WrittenSpan, output);
+        return _payload.Length;
     }
 
     /// <summary>
@@ -147,6 +174,7 @@ internal sealed class PacketLayer : IDisposable
         _compressor?.Dispose();
         _decompressor?.Dispose();
         _writer.Clear();
+        _payload.Clear();
     }
 
     private sealed class Direction

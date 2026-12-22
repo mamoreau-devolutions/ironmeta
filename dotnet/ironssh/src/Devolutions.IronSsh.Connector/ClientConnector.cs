@@ -1444,7 +1444,8 @@ public sealed class ClientConnector : IDisposable
             }
 
             channel.RemoteWindow -= (uint)count;
-            Send(new ChannelData(channel.RemoteId, pending.Take(count)));
+            _bytesSinceKex += _packets.SendData(channel.RemoteId, null, pending, count, _output);
+            RekeyIfDue();
         }
     }
 

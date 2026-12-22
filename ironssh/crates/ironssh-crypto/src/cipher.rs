@@ -28,6 +28,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use hmac::{Hmac, Mac};
 use ironssh_pdu::Framing;
 use poly1305::Poly1305;
+use poly1305::universal_hash::UniversalHash;
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
@@ -325,11 +326,15 @@ fn chacha(key: &[u8; 32], seq: u32) -> ChaCha20Legacy {
     ChaCha20Legacy::new(key.into(), &nonce.into())
 }
 
-/// The Poly1305 key of a packet: the first 32 bytes of the main key stream at block 0.
-fn chacha_poly_key(main_key: &[u8; 32], seq: u32) -> Poly1305 {
+/// The tag of a packet. The Poly1305 key is the first 32 bytes of the main key stream, at block 0.
+fn chacha_poly_tag(main_key: &[u8; 32], seq: u32, data: &[u8]) -> poly1305::Tag {
     let mut poly_key = Zeroizing::new([0u8; 32]);
     chacha(main_key, seq).apply_keystream(poly_key.as_mut_slice());
-    Poly1305::new((&*poly_key).into())
+    let mut mac = Poly1305::new((&*poly_key).into());
+    // `compute_unpadded` alone takes one block at a time, which is half as fast.
+    let (blocks, rest) = poly1305::Block::slice_as_chunks(data);
+    mac.update(blocks);
+    mac.compute_unpadded(rest)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -407,7 +412,7 @@ impl PacketSealer {
                 let mut main = chacha(main_key, seq);
                 main.seek(64u64);
                 main.apply_keystream(&mut packet[LENGTH_LEN..]);
-                let tag = chacha_poly_key(main_key, seq).compute_unpadded(packet);
+                let tag = chacha_poly_tag(main_key, seq, packet);
                 packet.extend_from_slice(&tag);
             }
             State::Ctr128 { cipher, mac } => {
@@ -506,7 +511,7 @@ impl PacketOpener {
                 next_gcm_nonce(nonce);
             }
             State::ChaCha { main_key, length_key } => {
-                let expected = chacha_poly_key(main_key, seq).compute_unpadded(&wire[..body_end]);
+                let expected = chacha_poly_tag(main_key, seq, &wire[..body_end]);
                 if !constant_time_eq(&expected, &wire[body_end..]) {
                     return Err(CryptoError::Open);
                 }
