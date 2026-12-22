@@ -367,7 +367,7 @@ fn instance_properties_iterate_in_order() {
     }
 }
 
-/// Embedded objects decoded for one object are bounded in all ([`MAX_EMBEDDED_BYTES`]): heap references can share
+/// Embedded objects decoded for one object are bounded in all ([`MAX_DECODED_BYTES`]): heap references can share
 /// one embedded object at every level of nesting, which decoded without a bound grows exponentially.
 #[test]
 fn embedded_objects_are_bounded_in_all() {
@@ -402,7 +402,8 @@ fn embedded_objects_are_bounded_in_all() {
             },
         })
     };
-    let within = MAX_EMBEDDED_BYTES / (1 << 20) - 1;
+    // Each part counts twice: the embedded object and its string.
+    let within = MAX_DECODED_BYTES / (2 << 20) - 1;
     roundtrip_unit(holder(within));
     let bytes = encode_vec(&EncodingUnit {
         object: holder(within + 2),
@@ -411,4 +412,108 @@ fn embedded_objects_are_bounded_in_all() {
     assert!(decode_exact::<EncodingUnit>(&bytes).is_err());
     // The bound is per object: the next one decodes again.
     roundtrip_unit(holder(1));
+}
+
+/// Heap references can share one string: an array of 100 references to one 1 MiB string used to decode to
+/// 100 MiB from 1 MiB of input. Strings count against [`MAX_DECODED_BYTES`] each time they are referenced.
+#[test]
+fn shared_strings_are_bounded_in_all() {
+    const COUNT: usize = 100;
+    let instance = ObjectBlock::instance(InstanceType {
+        class: ClassPart {
+            name: Some("Shared".into()),
+            properties: vec![
+                Property::new("Big", string(), 0, 0),
+                Property::new("Many", CimType::array_of(CimBaseType::String), 1, 0),
+            ],
+            ..ClassPart::default()
+        },
+        instance: InstancePart {
+            class_name: "Shared".into(),
+            values: vec![
+                InstanceProperty::value(CimValue::String("y".repeat(1 << 20))),
+                InstanceProperty::value(CimValue::Array(vec![CimValue::String("x".into()); COUNT])),
+            ],
+            ..InstancePart::default()
+        },
+    });
+    let mut bytes = encode_vec(&EncodingUnit { object: instance }).expect("encode");
+    // The array: its count, then references 3 octets apart (each "x" is encoded 00 'x' 00).
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let array = (0..bytes.len() - 4 * (COUNT + 1))
+        .find(|&i| {
+            u32_at(&bytes, i) == COUNT as u32
+                && (1..COUNT).all(|k| u32_at(&bytes, i + 4 * (k + 1)) == u32_at(&bytes, i + 4) + 3 * k as u32)
+        })
+        .expect("the array of references");
+    let first_x = bytes
+        .windows(3)
+        .position(|w| w == [0, b'x', 0])
+        .expect("the first string of the array");
+    let heap_base = first_x - u32_at(&bytes, array + 4) as usize;
+    let big = bytes
+        .windows(4)
+        .position(|w| w == [0, b'y', b'y', b'y'])
+        .expect("the big string");
+    let big_ref = u32::try_from(big - heap_base).unwrap();
+    for k in 0..COUNT {
+        let at = array + 4 * (k + 1);
+        bytes[at..at + 4].copy_from_slice(&big_ref.to_le_bytes());
+    }
+    assert!(decode_exact::<EncodingUnit>(&bytes).is_err());
+}
+
+/// The budget is per object for every decoder: instances decoded without their class (as a smart enumeration
+/// does) used to draw on a budget that only `ObjectBlock` refilled, so that a thread decoding enough of them
+/// refused valid ones.
+#[test]
+fn the_budget_is_refilled_for_each_instance_without_class() {
+    let part = ObjectBlock::instance(InstanceType {
+        class: ClassPart {
+            name: Some("Blob".into()),
+            properties: vec![Property::new("Data", string(), 0, 0)],
+            ..ClassPart::default()
+        },
+        instance: InstancePart {
+            class_name: "Blob".into(),
+            values: vec![InstanceProperty::value(CimValue::String("x".repeat(1 << 20)))],
+            ..InstancePart::default()
+        },
+    });
+    let class = ClassPart {
+        name: Some("Holder".into()),
+        properties: vec![Property::new("Parts", CimType::array_of(CimBaseType::Object), 0, 0)],
+        ..ClassPart::default()
+    };
+    // About a quarter of the budget each.
+    let no_class = InstanceNoClass {
+        flags: ObjectFlags::INSTANCE,
+        decoration: None,
+        instance: InstancePart {
+            class_name: "Holder".into(),
+            values: vec![InstanceProperty::value(CimValue::Array(vec![
+                CimValue::Object(
+                    Box::new(part)
+                );
+                MAX_DECODED_BYTES
+                    / (8 << 20)
+            ]))],
+            ..InstancePart::default()
+        },
+    };
+    let mut buf = WriteBuf::new();
+    no_class.encode(&class, &mut buf).unwrap();
+    for _ in 0..6 {
+        InstanceNoClass::decode(&mut ReadCursor::new(buf.as_slice()), &class).expect("decode");
+    }
+    // And bounded: one over the budget is refused.
+    let mut over = no_class.clone();
+    let Some(CimValue::Array(parts)) = over.instance.values[0].value.as_mut() else {
+        panic!("the array")
+    };
+    let part = parts[0].clone();
+    parts.resize(MAX_DECODED_BYTES / (2 << 20) + 2, part);
+    let mut buf = WriteBuf::new();
+    over.encode(&class, &mut buf).unwrap();
+    assert!(InstanceNoClass::decode(&mut ReadCursor::new(buf.as_slice()), &class).is_err());
 }

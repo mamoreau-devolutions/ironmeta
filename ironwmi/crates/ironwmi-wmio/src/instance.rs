@@ -213,6 +213,7 @@ impl InstancePart {
     /// of [MS-WMI]) the `InstPropQualSetFlag` with its property qualifier sets and the instance heap with
     /// its `HeapLength`. There is no class name: it is that of `class`.
     pub fn decode_refreshed(bytes: &[u8], class: &ClassPart) -> DecodeResult<Self> {
+        let _scope = crate::budget::scope();
         let ctx = Self::REFRESHED;
         let count = class.properties.len();
         let layout = class

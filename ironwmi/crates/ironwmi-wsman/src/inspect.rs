@@ -163,21 +163,37 @@ impl RequestInfo {
                     .collect()
             })
             .unwrap_or_default();
-        let (namespace, class) = if let Some((namespace, class)) = resource_uri
+        let selector = |wanted: &str| {
+            selectors
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                .map(|(_, value)| value.clone())
+        };
+        let (namespace, class) = if resource_uri == crate::request::CIM_XML_SCHEMA_URI {
+            // The definition of a class: the class is a selector, as is its namespace.
+            (
+                Some(selector("__cimnamespace").unwrap_or_else(|| "root/cimv2".to_owned())),
+                selector("ClassName").filter(|class| !class.is_empty()),
+            )
+        } else if let Some((namespace, class)) = resource_uri
             .strip_prefix(WMI_RESOURCE_PREFIX)
             .and_then(|path| path.rsplit_once('/'))
         {
             (Some(namespace.to_owned()), Some(class.to_owned()))
         } else if let Some(class) = resource_uri
             .strip_prefix(CIM_RESOURCE_PREFIX)
-            .filter(|class| !class.is_empty() && !class.contains('/'))
+            .filter(|class| !class.is_empty())
         {
             // WinRM serves the DMTF CIM URI of a class from the `__cimnamespace` selector, root/cimv2 without.
+            // The path is read as the target reads it, `<namespace>/<class>` split at its last `/`: a class such
+            // as `cimv2/Win32_Process` with `__cimnamespace=root` names Win32_Process in root/cimv2.
             let namespace = selectors
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("__cimnamespace"))
                 .map_or_else(|| "root/cimv2".to_owned(), |(_, value)| value.clone());
-            (Some(namespace), Some(class.to_owned()))
+            let path = format!("{}/{class}", namespace.trim_matches('/'));
+            let (namespace, class) = path.rsplit_once('/').unwrap_or(("", &path));
+            (Some(namespace.to_owned()), Some(class.to_owned()))
         } else {
             (None, None)
         };
@@ -516,6 +532,19 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(other.namespace.as_deref(), Some("root/StandardCimv2"));
+        // Part of the namespace in the URI: the server serves Win32_Process of root/cimv2, which a class policy
+        // used not to see (no class).
+        let split = RequestInfo::parse(&envelope(&request::get(
+            &format!("{CIM_RESOURCE_PREFIX}cimv2/Win32_Process"),
+            &[("__cimnamespace", "root"), ("Handle", "4")],
+        )))
+        .unwrap();
+        assert_eq!(split.classes(), ["Win32_Process"]);
+        assert_eq!(split.namespace.as_deref(), Some("root/cimv2"));
+        // The definition of a class names it in a selector, which a class policy used not to see.
+        let schema = RequestInfo::parse(&envelope(&request::get_class("root\\cimv2", "Win32_Process"))).unwrap();
+        assert_eq!(schema.classes(), ["Win32_Process"]);
+        assert_eq!(schema.namespace.as_deref(), Some("root/cimv2"));
     }
 
     #[test]

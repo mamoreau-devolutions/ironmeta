@@ -79,7 +79,10 @@ impl<'a> HeapReader<'a> {
                 )
             });
         }
-        read_encoded_string(&mut self.cursor_at(context, heap_ref)?).map(Some)
+        let string = read_encoded_string(&mut self.cursor_at(context, heap_ref)?)?;
+        // References can share one string: count each.
+        crate::budget::spend(context, string.len())?;
+        Ok(Some(string))
     }
 
     /// Resolves a `HeapStringRef` that must not be NULL.

@@ -109,8 +109,7 @@ pub fn query_classes(query: &str) -> Vec<String> {
     classes
 }
 
-/// Words of a WQL query, with `{...}` paths and quoted strings kept whole, and `=` on its own unless inside a
-/// word.
+/// Words of a WQL query, with `{...}` paths and quoted strings kept whole, and operators on their own.
 fn wql_tokens(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -136,8 +135,12 @@ fn wql_tokens(query: &str) -> Vec<String> {
                 }
                 tokens.push(core::mem::take(&mut current));
             }
-            // A string, in which `\` escapes the next character (`"a\""`).
+            // A string, in which `\` escapes the next character (`"a\""`); a token of its own, as against a
+            // keyword (`ISA'Win32_Process'`).
             '\'' | '"' => {
+                if !current.is_empty() {
+                    tokens.push(core::mem::take(&mut current));
+                }
                 current.push(c);
                 while let Some(inner) = chars.next() {
                     current.push(inner);
@@ -153,7 +156,14 @@ fn wql_tokens(query: &str) -> Vec<String> {
                     tokens.push(core::mem::take(&mut current));
                 }
             }
-            '=' if current.is_empty() && chars.peek().is_some_and(|n| n.is_whitespace()) => tokens.push("=".to_owned()),
+            // Operators end a word and are tokens of their own, as WMI's lexer reads them: `SELECT*FROM X` and
+            // `SELECT Name)FROM X` name X.
+            '=' | '*' | ',' | '(' | ')' | '<' | '>' | '!' => {
+                if !current.is_empty() {
+                    tokens.push(core::mem::take(&mut current));
+                }
+                tokens.push(c.to_string());
+            }
             c => current.push(c),
         }
     }
@@ -268,6 +278,20 @@ mod tests {
         assert_eq!(
             query_classes("REFERENCES OF {Win32_Process.Handle='4 OF x'}"),
             ["Win32_Process"]
+        );
+        // Keywords against operators and strings, as WMI reads them: these named no class.
+        assert_eq!(query_classes("SELECT*FROM Win32_Process"), ["Win32_Process"]);
+        assert_eq!(
+            query_classes("SELECT Name,Handle)FROM Win32_Process"),
+            ["Win32_Process"]
+        );
+        assert_eq!(
+            query_classes("SELECT * FROM __InstanceCreationEvent WHERE TargetInstance ISA'Win32_Process'"),
+            ["__InstanceCreationEvent", "Win32_Process"]
+        );
+        assert_eq!(
+            query_classes("ASSOCIATORS OF {Win32_Service.Name='x'} WHERE AssocClass=Win32_DependentService"),
+            ["Win32_Service", "Win32_DependentService"]
         );
     }
 

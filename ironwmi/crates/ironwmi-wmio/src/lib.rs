@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod budget;
 mod cim;
 mod class;
 mod heap;
@@ -9,6 +10,7 @@ mod path;
 mod qualifier;
 pub mod string;
 
+pub use budget::MAX_DECODED_BYTES;
 pub use cim::{CimBaseType, CimType, CimValue};
 pub use class::{ClassAndMethods, ClassPart, EncodedClassPart, Method, MethodFlags, NdFlags, Property, nd_table_len};
 pub use heap::{HIGH_BIT, NULL_REF};
@@ -18,8 +20,8 @@ pub use ironwmi_core::{
     decode_exact, encode_vec,
 };
 pub use object::{
-    ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, MAX_EMBEDDED_BYTES,
-    ObjectBlock, ObjectFlags, PropertyError, SIGNATURE,
+    ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, ObjectBlock, ObjectFlags,
+    PropertyError, SIGNATURE,
 };
 pub use path::{ObjectPath, path_class, query_classes};
 pub use qualifier::{Qualifier, QualifierFlavor, find_qualifier};

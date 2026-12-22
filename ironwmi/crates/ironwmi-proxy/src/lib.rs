@@ -64,10 +64,17 @@ impl<A: Policy, B: Policy> Policy for (A, B) {
     fn request(&self, user: &str, request: &RequestInfo, envelope: &str) -> Decision {
         match self.0.request(user, request, envelope) {
             Decision::Allow => self.1.request(user, request, envelope),
-            Decision::Rewrite(rewritten) => match self.1.request(user, request, &rewritten) {
-                Decision::Allow => Decision::Rewrite(rewritten),
-                other => other,
-            },
+            // The second judges the rewritten request, not the original one (whose classes, operation and
+            // selectors may no longer be those forwarded).
+            Decision::Rewrite(rewritten) => {
+                let Ok(rewritten_request) = RequestInfo::parse(&rewritten) else {
+                    return Decision::Deny("the rewritten request is not a valid WS-Management request".to_owned());
+                };
+                match self.1.request(user, &rewritten_request, &rewritten) {
+                    Decision::Allow => Decision::Rewrite(rewritten),
+                    other => other,
+                }
+            }
             deny @ Decision::Deny(_) => deny,
         }
     }
@@ -434,5 +441,40 @@ impl ProxySession {
                 inspect::fault_envelope(&request.message_id, &fault)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironwmi_wsman::inspect::{RequestInfo, replace_text};
+    use ironwmi_wsman::request;
+
+    use super::{Decision, DeniedClasses, Policy};
+
+    struct ToDenied;
+    impl Policy for ToDenied {
+        fn request(&self, _user: &str, _request: &RequestInfo, envelope: &str) -> Decision {
+            Decision::Rewrite(
+                replace_text(
+                    envelope,
+                    &["Body", "Enumerate", "Filter"],
+                    "SELECT * FROM Win32_Process",
+                )
+                .unwrap(),
+            )
+        }
+    }
+
+    // The second policy used to judge the original request: a rewrite to a denied class went through.
+    #[test]
+    fn the_second_policy_sees_the_rewritten_request() {
+        let envelope = request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Service", 10)
+            .envelope(&ironwmi_wsman::Settings::new("http://proxy:5985/wsman"), "uuid:1");
+        let original = RequestInfo::parse(&envelope).unwrap();
+        let chain = (ToDenied, DeniedClasses::new(["Win32_Process"]));
+        assert!(matches!(
+            chain.request("alice", &original, &envelope),
+            Decision::Deny(_)
+        ));
     }
 }
