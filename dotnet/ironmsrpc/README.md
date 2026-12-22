@@ -176,7 +176,7 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - `Services` sends the password of a service's account over a connection with `PacketPrivacy` only, as Rust does. Over a named
   pipe the protocol also encrypts it, with DES.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time
-  of the server; Rust documents it as UTC. No password can be given for the account of a task.
+  of the server.
 - `Registry` keeps every character of a string, where Rust stops at the first null, and at least doubles the room for a value
   each time that the server asks for more. `Shares` also closes open files and sessions.
 - `EventLog` ignores the offset of data that has no length, as MS-EVEN asks, and refuses records out of order. `EventLog` and

@@ -1,9 +1,12 @@
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.TaskScheduler;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
+using Devolutions.IronMsrpc.Server;
 using Devolutions.IronMsrpc.Tests.Client;
+using Devolutions.IronMsrpc.Tests.Server;
 
 namespace Devolutions.IronMsrpc.Tests.Interfaces;
 
@@ -42,6 +45,17 @@ public class TaskSchedulerTests
             "RegisterWithoutPath",
             TaskSchedulerService.RegisterTask,
             (null, "<Task/>", (uint)TaskRegisterFlags.ValidateOnly, null, (uint)TaskLogonType.None, 0u, null));
+        Check(
+            "RegisterWithCredentials",
+            TaskSchedulerService.RegisterTask,
+            (
+                @"\t",
+                "<Task/>",
+                (uint)TaskRegisterFlags.Create,
+                null,
+                (uint)TaskLogonType.Password,
+                1u,
+                [new TaskUserCredential { UserId = @"D\u", Password = "pass" }]));
         Check(
             "Run",
             TaskSchedulerService.Run,
@@ -186,6 +200,40 @@ public class TaskSchedulerTests
         await server.AnswerAsync(TaskSchedulerService.RegisterTask, (null, null, TaskSchedulerError.AlreadyExists));
         Assert.Equal(
             TaskSchedulerError.AlreadyExists, (await Assert.ThrowsAsync<RpcException>(() => register)).Status);
+    }
+
+    /// <summary>The password of the account of a task is only sent sealed, and whole.</summary>
+    [Fact]
+    public async Task RegistersWithAPassword()
+    {
+        const string xml = "<Task/>";
+        (uint Count, uint LogonType, string? User, string? Password)? received = null;
+        var service = new RpcService(TaskSchedulerService.Interface).Serve(TaskSchedulerService.RegisterTask, (_, r) =>
+        {
+            received = (r.CredentialCount, r.LogonType, r.Credentials?[0].UserId, r.Credentials?[0].Password);
+            return (r.Path, null, 0u);
+        });
+        await using (var plain = await TestServer.ConnectAsync(service))
+        {
+            var client = new TaskSchedulerClient(plain);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => client.RegisterTaskAsync(@"\t", xml, @"D\u", "pass"));
+            Assert.Null(received);
+        }
+
+        var options = new RpcServerOptions
+        {
+            Accounts = [EchoService.Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        };
+        await using var rpc = await TestServer.ConnectAsync(
+            new RpcServer([service], options),
+            TestServer.Authenticated(new BindConfig(TaskSchedulerService.Interface)));
+        var sealing = new TaskSchedulerClient(rpc);
+        await Assert.ThrowsAsync<ArgumentException>(() => sealing.RegisterTaskAsync(@"\t", xml, @"D\u", "pa\0ss"));
+        Assert.Null(received);
+        Assert.Equal(@"\t", await sealing.RegisterTaskAsync(@"\t", xml, @"D\u", "pass"));
+        Assert.Equal((1u, (uint)TaskLogonType.Password, @"D\u", "pass"), received);
     }
 
     [Fact]

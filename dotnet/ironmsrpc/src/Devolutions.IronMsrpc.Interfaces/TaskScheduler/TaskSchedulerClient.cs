@@ -1,5 +1,6 @@
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Interfaces.TaskScheduler;
 
@@ -132,17 +133,70 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
     /// <param name="cancellationToken">Cancels the call; the task may be registered then.</param>
     /// <returns>The path of the task.</returns>
     /// <exception cref="TaskXmlException">The definition is invalid.</exception>
-    public async Task<string> RegisterTaskAsync(
+    public Task<string> RegisterTaskAsync(
         string? path,
         string xml,
         TaskRegisterFlags flags = TaskRegisterFlags.Create,
         TaskLogonType logonType = TaskLogonType.None,
+        CancellationToken cancellationToken = default) =>
+        RegisterAsync(path, xml, flags, logonType, null, cancellationToken);
+
+    /// <summary>
+    /// Registers a task that runs as an account with its password, which the server stores: see the overload without them.
+    /// The protocol does not encrypt the password.
+    /// </summary>
+    /// <param name="path">The path of the task; null to let the server choose it.</param>
+    /// <param name="xml">The definition.</param>
+    /// <param name="user">The account, such as <c>DOMAIN\user</c> or <c>user@domain</c>.</param>
+    /// <param name="password">Its password.</param>
+    /// <param name="flags">What to do.</param>
+    /// <param name="logonType">
+    /// <see cref="TaskLogonType.Password"/> or <see cref="TaskLogonType.InteractiveTokenOrPassword"/>.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call; the task may be registered then.</param>
+    /// <returns>The path of the task.</returns>
+    /// <exception cref="TaskXmlException">The definition is invalid.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// The connection does not have <see cref="AuthLevel.PacketPrivacy"/>; nothing is sent.
+    /// </exception>
+    public Task<string> RegisterTaskAsync(
+        string? path,
+        string xml,
+        string user,
+        string password,
+        TaskRegisterFlags flags = TaskRegisterFlags.Create,
+        TaskLogonType logonType = TaskLogonType.Password,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        ArgumentNullException.ThrowIfNull(password);
+        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy)
+        {
+            throw new InvalidOperationException(
+                $"the password of a task is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}");
+        }
+
+        if (user.Contains('\0') || password.Contains('\0'))
+        {
+            throw new ArgumentException("the user or the password of the task has a NUL");
+        }
+
+        TaskUserCredential[] credentials = [new() { UserId = user, Password = password }];
+        return RegisterAsync(path, xml, flags, logonType, credentials, cancellationToken);
+    }
+
+    private async Task<string> RegisterAsync(
+        string? path,
+        string xml,
+        TaskRegisterFlags flags,
+        TaskLogonType logonType,
+        TaskUserCredential[]? credentials,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(xml);
         var (actualPath, errorInfo, status) = await Rpc.CallAsync(
             TaskSchedulerService.RegisterTask,
-            (path, xml, (uint)flags, null, (uint)logonType, 0u, null),
+            (path, xml, (uint)flags, null, (uint)logonType, (uint)(credentials?.Length ?? 0), credentials),
             cancellationToken).ConfigureAwait(false);
 
         // SCHED_S_SOME_TRIGGERS_FAILED and SCHED_S_BATCH_LOGON_PROBLEM are successes.

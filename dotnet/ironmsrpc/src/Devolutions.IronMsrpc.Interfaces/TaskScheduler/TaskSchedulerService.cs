@@ -33,7 +33,7 @@ public enum TaskLogonType : uint
     /// <summary>That of the definition of the task, or else the interactive token.</summary>
     None,
 
-    /// <summary>With a stored password, which <see cref="TaskSchedulerClient"/> cannot send.</summary>
+    /// <summary>With a password, which the server stores.</summary>
     Password,
     S4U,
     InteractiveToken,

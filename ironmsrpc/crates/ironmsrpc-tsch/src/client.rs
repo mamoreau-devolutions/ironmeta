@@ -2,16 +2,17 @@
 
 use ironmsrpc_core::{EncodeResult, Uuid};
 use ironmsrpc_ndr::NdrSyntax;
+use ironmsrpc_pdu::AuthLevel;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::definition::TaskDefinition;
 use crate::stubs::{
     EnumResponse, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
-    OPNUM_RUN, SystemTime, TASK_SCHEDULER, create_folder_stub, delete_stub, dword_response, empty_stub,
-    enable_task_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub, get_task_info_response,
-    get_task_info_stub, hresult, hresult_response, register_task_response, register_task_stub, retrieve_task_response,
-    retrieve_task_stub, run_response, run_stub,
+    OPNUM_RUN, SystemTime, TASK_SCHEDULER, TaskCredentials, create_folder_stub, delete_stub, dword_response,
+    empty_stub, enable_task_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub,
+    get_task_info_response, get_task_info_stub, hresult, hresult_response, register_task_response, register_task_stub,
+    retrieve_task_response, retrieve_task_stub, run_response, run_stub,
 };
 
 /// How many names an enumeration asks for at once.
@@ -20,7 +21,7 @@ const REQUESTED: u32 = 256;
 /// The last run of a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastRun {
-    /// UTC.
+    /// In the local time of the server.
     pub time: SystemTime,
     /// The exit code of the task's last run.
     pub return_code: u32,
@@ -134,9 +135,46 @@ impl<T: Transport> TaskSchedulerClient<T> {
     /// [`Error::Protocol`] naming where. A task registered with a reservation (some triggers failed, or its user
     /// lacks the right to log on as a batch job) is registered: its path is returned.
     pub async fn register_task(&self, path: Option<&str>, xml: &str, flags: u32, logon_type: u32) -> Result<String> {
+        self.register(path, xml, flags, logon_type, None).await
+    }
+
+    /// `SchRpcRegisterTask` of a task that runs as an account with its password, which the server stores: see
+    /// [`register_task`](Self::register_task). The `logon_type` is [`PASSWORD`](crate::logon_type::PASSWORD) or
+    /// [`INTERACTIVE_TOKEN_OR_PASSWORD`](crate::logon_type::INTERACTIVE_TOKEN_OR_PASSWORD).
+    ///
+    /// The protocol does not encrypt the password: without packet privacy, this fails and sends nothing.
+    pub async fn register_task_with_credentials(
+        &self,
+        path: Option<&str>,
+        xml: &str,
+        flags: u32,
+        logon_type: u32,
+        credentials: TaskCredentials<'_>,
+    ) -> Result<String> {
+        if self.rpc.association().auth_level() != AuthLevel::PKT_PRIVACY {
+            return Err(Error::Protocol(
+                "the password of a task is only sent with packet privacy".into(),
+            ));
+        }
+        if credentials.user.contains('\0') || credentials.password.contains('\0') {
+            return Err(Error::Protocol(
+                "the user or the password of a task has a NUL, where the server would cut it".into(),
+            ));
+        }
+        self.register(path, xml, flags, logon_type, Some(credentials)).await
+    }
+
+    async fn register(
+        &self,
+        path: Option<&str>,
+        xml: &str,
+        flags: u32,
+        logon_type: u32,
+        credentials: Option<TaskCredentials<'_>>,
+    ) -> Result<String> {
         let (syntax, stub) = self
             .call(OPNUM_REGISTER_TASK, |s| {
-                register_task_stub(s, path, xml, flags, logon_type)
+                register_task_stub(s, path, xml, flags, logon_type, credentials)
             })
             .await?;
         let (actual_path, xml_error, status) = register_task_response(syntax, &stub)?;

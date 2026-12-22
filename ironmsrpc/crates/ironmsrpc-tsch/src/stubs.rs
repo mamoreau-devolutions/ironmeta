@@ -51,6 +51,8 @@ pub mod logon_type {
     pub const GROUP: u32 = 4;
     /// Local System, Local Service or Network Service.
     pub const SERVICE_ACCOUNT: u32 = 5;
+    /// [`INTERACTIVE_TOKEN`] if the user is logged on when the task starts, [`PASSWORD`] otherwise.
+    pub const INTERACTIVE_TOKEN_OR_PASSWORD: u32 = 6;
 }
 
 /// `flags` of `SchRpcRun`.
@@ -198,13 +200,41 @@ ndr_struct! {
     }
 }
 
-/// `SchRpcRegisterTask` request without credentials: the account comes from the XML and `logon_type`.
+/// The account that a task runs as, with its password. The server stores it.
+#[derive(Clone, Copy)]
+pub struct TaskCredentials<'a> {
+    /// Such as `DOMAIN\user` or `user@domain`.
+    pub user: &'a str,
+    pub password: &'a str,
+}
+
+impl core::fmt::Debug for TaskCredentials<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TaskCredentials")
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+ndr_struct! {
+    /// `TASK_USER_CRED` ([MS-TSCH] 2.3.8).
+    #[derive(Clone, PartialEq, Eq, Default)]
+    pub struct TaskUserCredential {
+        pub user: Option<WideString>,
+        pub password: Option<WideString>,
+        /// 1 for credentials that the account of the XML has precedence over.
+        pub flags: u32,
+    }
+}
+
+/// `SchRpcRegisterTask` request: without credentials, the account comes from the XML and `logon_type`.
 pub fn register_task_stub(
     syntax: NdrSyntax,
     path: Option<&str>,
     xml: &str,
     flags: u32,
     logon_type: u32,
+    credentials: Option<TaskCredentials<'_>>,
 ) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(&path.map(WideString::from))?;
@@ -212,8 +242,14 @@ pub fn register_task_stub(
     e.write_value(&flags)?;
     e.write_value(&None::<WideString>)?;
     e.write_value(&logon_type)?;
-    e.write_value(&0u32)?;
-    e.write_value(&None::<Vec<u32>>)?;
+    e.write_value(&u32::from(credentials.is_some()))?;
+    e.write_value(&credentials.map(|c| {
+        vec![TaskUserCredential {
+            user: Some(WideString::from(c.user)),
+            password: Some(WideString::from(c.password)),
+            flags: 0,
+        }]
+    }))?;
     Ok(e.into_inner())
 }
 

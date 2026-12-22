@@ -76,6 +76,19 @@ public class TaskSchedulerLiveTests
             ignoreCase: true);
         await FailsAsync(TaskSchedulerError.FileNotFound, () => client.GetTaskAsync(path));
 
+        // With an account: Windows takes the credentials, and refuses an account that does not exist.
+        await ValidateAsync(
+            LiveServer.Require("IRONMSRPC_TEST_USER"), LiveServer.Require("IRONMSRPC_TEST_PASSWORD"));
+        await Assert.ThrowsAnyAsync<RpcException>(() => ValidateAsync(@".\ironmsrpc-nobody", "x"));
+        await FailsAsync(TaskSchedulerError.FileNotFound, () => client.GetTaskAsync(path));
+
+        Task<string> ValidateAsync(string user, string password)
+        {
+            var other = TaskDefinition.Parse(definition.ToXml());
+            other.Principals[0].UserId = user;
+            return client.RegisterTaskAsync(path, other.ToXml(), user, password, TaskRegisterFlags.ValidateOnly);
+        }
+
         Assert.Equal(
             path,
             await client.RegisterTaskAsync(path, definition, logonType: TaskLogonType.ServiceAccount),

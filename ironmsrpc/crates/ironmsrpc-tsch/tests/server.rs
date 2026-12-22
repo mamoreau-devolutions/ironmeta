@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -18,9 +18,9 @@ use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
 use ironmsrpc_tsch::{
     ActionKind, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
-    OPNUM_RUN, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskDateTime,
-    TaskSchedulerClient, TaskTrigger, TaskXmlErrorInfo, TimeTrigger, TriggerKind, hresult, logon_type, register_flags,
-    task_state, version,
+    OPNUM_RUN, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskCredentials,
+    TaskDateTime, TaskSchedulerClient, TaskTrigger, TaskUserCredential, TaskXmlErrorInfo, TimeTrigger, TriggerKind,
+    hresult, logon_type, register_flags, task_state, version,
 };
 
 /// Names per enumeration response, so that the client pages.
@@ -192,10 +192,17 @@ impl Scheduler {
         let sddl: Option<WideString> = d.read_value()?;
         assert!(sddl.is_none());
         let logon: u32 = d.read_value()?;
-        assert_eq!(logon, logon_type::INTERACTIVE_TOKEN);
-        let credentials: u32 = d.read_value()?;
-        assert_eq!(credentials, 0);
-        let _credentials: Option<Vec<u32>> = d.read_value()?;
+        let count: u32 = d.read_value()?;
+        let credentials: Option<Vec<TaskUserCredential>> = d.read_value()?;
+        assert_eq!(count as usize, credentials.as_ref().map_or(0, Vec::len));
+        if let Some(credentials) = credentials {
+            assert_eq!(logon, logon_type::PASSWORD);
+            assert_eq!(credentials[0].user.as_ref().unwrap().0, "EXAMPLE\\bob");
+            assert_eq!(credentials[0].password.as_ref().unwrap().0, "S3cret!");
+            assert_eq!(credentials[0].flags, 0);
+        } else {
+            assert_eq!(logon, logon_type::INTERACTIVE_TOKEN);
+        }
         let mut state = self.state.lock().unwrap();
         let path = path.map_or_else(
             || {
@@ -482,6 +489,37 @@ async fn task_scheduler_against_the_test_server() {
             .await;
         assert_eq!(registered.unwrap(), "\\NoBatch");
         tsch.delete("\\NoBatch").await.unwrap();
+
+        // With the password of an account: only sealed.
+        let credentials = TaskCredentials {
+            user: "EXAMPLE\\bob",
+            password: "S3cret!",
+        };
+        assert!(!format!("{credentials:?}").contains("S3cret"));
+        let registered = tsch
+            .register_task_with_credentials(
+                Some("\\AsBob"),
+                "<Task/>",
+                register_flags::CREATE,
+                logon_type::PASSWORD,
+                credentials,
+            )
+            .await;
+        assert_eq!(registered.unwrap(), "\\AsBob");
+        tsch.delete("\\AsBob").await.unwrap();
+        let plain = Binder::new(BindConfig::new(vec![TASK_SCHEDULER]).with_ndr64(ndr64)).unwrap();
+        let plain = TaskSchedulerClient::new(RpcClient::bind(server.connect_in_memory(), plain).await.unwrap());
+        let refused = plain
+            .register_task_with_credentials(
+                Some("\\AsBob"),
+                "<Task/>",
+                register_flags::CREATE,
+                logon_type::PASSWORD,
+                credentials,
+            )
+            .await;
+        assert!(matches!(refused, Err(Error::Protocol(_))), "{refused:?}");
+        assert!(tsch.task_xml("\\AsBob").await.is_err());
 
         // Reads.
         assert!(tsch.task_xml("\\backup").await.unwrap().contains("backup.exe"));

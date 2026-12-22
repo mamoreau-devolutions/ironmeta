@@ -8,9 +8,9 @@
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
 use ironmsrpc_tsch::{
-    BootTrigger, ExecAction, PIPE, RunLevel, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskDateTime, TaskDefinition,
-    TaskPrincipal, TaskSchedulerClient, TaskTrigger, TimeTrigger, TriggerKind, hresult, logon_type, register_flags,
-    task_state, version,
+    BootTrigger, ExecAction, PIPE, RunLevel, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskCredentials, TaskDateTime,
+    TaskDefinition, TaskPrincipal, TaskSchedulerClient, TaskTrigger, TimeTrigger, TriggerKind, hresult, logon_type,
+    register_flags, task_state, version,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -187,6 +187,28 @@ async fn list_and_read_tasks() {
         .await
         .expect("SchRpcRegisterTask, validation");
     assert!(validated.eq_ignore_ascii_case(&path), "{validated}");
+    assert!(tasks.task_xml(&path).await.is_err(), "a validated task was registered");
+    // With an account: Windows takes the credentials, and refuses those of one that does not exist.
+    let (user, password) = (
+        std::env::var("IRONMSRPC_TEST_USER").unwrap(),
+        std::env::var("IRONMSRPC_TEST_PASSWORD").unwrap(),
+    );
+    let with_account = async |user: &str, password: &str| {
+        let xml = TASK_XML.replace("S-1-5-18", user);
+        let credentials = TaskCredentials { user, password };
+        tasks
+            .register_task_with_credentials(
+                Some(&path),
+                &xml,
+                register_flags::VALIDATE_ONLY,
+                logon_type::PASSWORD,
+                credentials,
+            )
+            .await
+    };
+    with_account(&user, &password).await.expect("a task with credentials");
+    let unknown = with_account(r".\ironmsrpc-nobody", "x").await;
+    assert!(unknown.is_err(), "{unknown:?}");
     assert!(tasks.task_xml(&path).await.is_err(), "a validated task was registered");
     let registered = tasks
         .register_task(
