@@ -366,3 +366,49 @@ fn instance_properties_iterate_in_order() {
         assert_eq!(value, instance.get(name));
     }
 }
+
+/// Embedded objects decoded for one object are bounded in all ([`MAX_EMBEDDED_BYTES`]): heap references can share
+/// one embedded object at every level of nesting, which decoded without a bound grows exponentially.
+#[test]
+fn embedded_objects_are_bounded_in_all() {
+    let big = ObjectBlock::instance(InstanceType {
+        class: ClassPart {
+            name: Some("Blob".into()),
+            properties: vec![Property::new("Data", string(), 0, 0)],
+            ..ClassPart::default()
+        },
+        instance: InstancePart {
+            class_name: "Blob".into(),
+            values: vec![InstanceProperty::value(CimValue::String("x".repeat(1 << 20)))],
+            ..InstancePart::default()
+        },
+    });
+    let holder = |count: usize| {
+        ObjectBlock::instance(InstanceType {
+            class: ClassPart {
+                name: Some("Holder".into()),
+                properties: vec![Property::new("Parts", CimType::array_of(CimBaseType::Object), 0, 0)],
+                ..ClassPart::default()
+            },
+            instance: InstancePart {
+                class_name: "Holder".into(),
+                values: vec![InstanceProperty::value(CimValue::Array(vec![
+                    CimValue::Object(
+                        Box::new(big.clone())
+                    );
+                    count
+                ]))],
+                ..InstancePart::default()
+            },
+        })
+    };
+    let within = MAX_EMBEDDED_BYTES / (1 << 20) - 1;
+    roundtrip_unit(holder(within));
+    let bytes = encode_vec(&EncodingUnit {
+        object: holder(within + 2),
+    })
+    .expect("encode");
+    assert!(decode_exact::<EncodingUnit>(&bytes).is_err());
+    // The bound is per object: the next one decodes again.
+    roundtrip_unit(holder(1));
+}

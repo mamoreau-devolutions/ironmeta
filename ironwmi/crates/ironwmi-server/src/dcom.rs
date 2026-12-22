@@ -842,6 +842,7 @@ impl Services {
         Ok(Source::Events {
             namespace: self.namespace.clone(),
             query,
+            cursor: self.context.repository().event_cursor(),
         })
     }
 
@@ -1298,7 +1299,12 @@ enum Source {
         position: usize,
     },
     /// The events of the namespace its query selects, as they are raised.
-    Events { namespace: String, query: wql::Query },
+    Events {
+        namespace: String,
+        query: wql::Query,
+        /// The sequence number of the next event to look at.
+        cursor: u64,
+    },
 }
 
 impl Source {
@@ -1327,7 +1333,14 @@ impl Context {
                 *position = end;
                 (taken, WbemStatus::WBEM_S_FALSE)
             }
-            Source::Events { namespace, query } => (self.events(namespace, query, count), WbemStatus::WBEM_S_TIMEDOUT),
+            Source::Events {
+                namespace,
+                query,
+                cursor,
+            } => (
+                self.events(namespace, query, cursor, count),
+                WbemStatus::WBEM_S_TIMEDOUT,
+            ),
         };
         let status = if objects.len() == count {
             WbemStatus::WBEM_S_NO_ERROR
@@ -1338,18 +1351,9 @@ impl Context {
     }
 
     /// Takes up to `count` pending events of `namespace` that `query` selects.
-    fn events(&self, namespace: &str, query: &wql::Query, count: usize) -> Vec<EncodingUnit> {
-        let mut repository = self.repository();
-        let pending = repository.events.entry(normalize(namespace)).or_default();
-        let mut selected = Vec::new();
-        let mut i = 0;
-        while i < pending.len() && selected.len() < count {
-            if crate::repository::is_of(&pending[i], &query.class) && query.selects(&pending[i]) {
-                selected.push(pending.remove(i));
-            } else {
-                i += 1;
-            }
-        }
+    fn events(&self, namespace: &str, query: &wql::Query, cursor: &mut u64, count: usize) -> Vec<EncodingUnit> {
+        let repository = self.repository();
+        let selected = repository.take_events(namespace, query, cursor, count);
         selected
             .iter()
             .map(|event| {

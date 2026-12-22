@@ -18,8 +18,8 @@ pub use ironwmi_core::{
     decode_exact, encode_vec,
 };
 pub use object::{
-    ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, ObjectBlock, ObjectFlags,
-    PropertyError, SIGNATURE,
+    ClassType, Decoration, Encoding, EncodingUnit, InstanceNoClass, InstanceType, MAX_DEPTH, MAX_EMBEDDED_BYTES,
+    ObjectBlock, ObjectFlags, PropertyError, SIGNATURE,
 };
 pub use path::{ObjectPath, path_class, query_classes};
 pub use qualifier::{Qualifier, QualifierFlavor, find_qualifier};

@@ -813,3 +813,37 @@ async fn a_cancelled_call_does_not_answer_the_next_one() {
     let fast = client.invoke("Timing", &[], "Fast", &[]).await.unwrap();
     assert_eq!(fast.text("ReturnValue"), Some("fast"));
 }
+
+/// An event used to go to the first subscription that pulled it, and to stay for subscriptions created after it
+/// was raised: every matching subscription gets it now, and only those that existed when it was raised.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_subscription_gets_each_event_once() {
+    let server = server().await;
+    let query = "SELECT * FROM __InstanceCreationEvent WITHIN 1";
+    let mut first = connect(&server).await;
+    let mut second = connect(&server).await;
+    let mut a = first.subscribe(query).await.expect("subscribe");
+    let mut b = second.subscribe(query).await.expect("subscribe");
+    let raise = |name: &str| {
+        let repository = server.repository();
+        repository.lock().expect("repository").raise_event(
+            NAMESPACE,
+            Instance::new("__InstanceCreationEvent", "").with("TargetInstance", Value::Instance(process(name, "1"))),
+        );
+    };
+    raise("one.exe");
+    assert_eq!(first.next_events(&mut a, 10, 100).await.expect("pull").len(), 1);
+    assert_eq!(second.next_events(&mut b, 10, 100).await.expect("pull").len(), 1);
+    assert!(
+        first.next_events(&mut a, 10, 100).await.expect("pull").is_empty(),
+        "once"
+    );
+    let mut late = connect(&server).await;
+    let mut c = late.subscribe(query).await.expect("subscribe");
+    assert!(
+        late.next_events(&mut c, 10, 100).await.expect("pull").is_empty(),
+        "raised before"
+    );
+    raise("two.exe");
+    assert_eq!(late.next_events(&mut c, 10, 100).await.expect("pull").len(), 1);
+}

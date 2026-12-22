@@ -32,6 +32,8 @@ struct Subscription {
     namespace: String,
     query: wql::Query,
     expires: Instant,
+    /// The sequence number of the next event to look at.
+    cursor: u64,
 }
 
 /// The lifetime of a subscription whose `Subscribe` asks for none, as WinRM answers.
@@ -571,21 +573,16 @@ impl Responder {
             .unwrap_or_default();
         let max = max_elements(pull);
         self.drop_expired();
-        if let Some(subscription) = self.subscriptions.get(&context) {
+        let repository = Arc::clone(&self.repository);
+        if let Some(subscription) = self.subscriptions.get_mut(&context) {
             let namespace = normalize(&subscription.namespace);
             let query = subscription.query.clone();
-            let mut repository = self.repository();
-            let pending = repository.events.entry(namespace.clone()).or_default();
-            let mut selected = Vec::new();
-            let mut i = 0;
-            while i < pending.len() && selected.len() < max {
-                if crate::repository::is_of(&pending[i], &query.class) && query.selects(&pending[i]) {
-                    selected.push(pending.remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            drop(repository);
+            let selected = repository.lock().unwrap_or_else(PoisonError::into_inner).take_events(
+                &namespace,
+                &query,
+                &mut subscription.cursor,
+                max,
+            );
             if selected.is_empty() {
                 return Err(fault("s:Receiver", "w:TimedOut", "The operation timed out.", None));
             }
@@ -633,12 +630,14 @@ impl Responder {
             return Err(quota_limit());
         }
         let identifier = self.new_id();
+        let cursor = self.repository().event_cursor();
         self.subscriptions.insert(
             identifier.clone(),
             Subscription {
                 namespace,
                 query,
                 expires: deadline(ms),
+                cursor,
             },
         );
         // As WinRM: the identifier in reference properties, used both for Unsubscribe and as the context.

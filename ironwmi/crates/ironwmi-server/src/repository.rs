@@ -33,7 +33,11 @@ pub struct Repository {
     /// CIM-XML class definitions (`<CLASS>` elements) by `namespace:class` (lower case).
     classes: HashMap<String, String>,
     /// Pending events by namespace, delivered to the subscriptions whose query selects their class.
-    pub(crate) events: HashMap<String, Vec<Instance>>,
+    /// Raised events by namespace, with their sequence numbers: each subscription reads them from its own
+    /// cursor, so that every matching subscription gets each event, and one created later none raised before.
+    pub(crate) events: HashMap<String, Vec<(u64, Instance)>>,
+    /// The sequence number of the next event raised.
+    pub(crate) next_event: u64,
 }
 
 /// The events [`Repository::raise_event`] keeps per namespace until a subscription takes them.
@@ -299,7 +303,38 @@ impl Repository {
         if pending.len() >= MAX_PENDING_EVENTS {
             pending.remove(0);
         }
-        pending.push(event);
+        pending.push((self.next_event, event));
+        self.next_event += 1;
+    }
+
+    /// Where a subscription created now starts reading events.
+    pub(crate) fn event_cursor(&self) -> u64 {
+        self.next_event
+    }
+
+    /// Up to `max` events of `namespace` raised at or after `cursor` that `query` selects, moving `cursor` past
+    /// the events looked at. Events stay for the other subscriptions.
+    pub(crate) fn take_events(
+        &self,
+        namespace: &str,
+        query: &crate::wql::Query,
+        cursor: &mut u64,
+        max: usize,
+    ) -> Vec<Instance> {
+        let mut selected = Vec::new();
+        for (sequence, event) in self.events.get(&normalize(namespace)).into_iter().flatten() {
+            if selected.len() >= max {
+                break;
+            }
+            if *sequence < *cursor {
+                continue;
+            }
+            *cursor = sequence + 1;
+            if is_of(event, &query.class) && query.selects(event) {
+                selected.push(event.clone());
+            }
+        }
+        selected
     }
 
     /// The instances of `class` in `namespace`.
@@ -480,6 +515,6 @@ mod tests {
         }
         let pending = &repository.events["root/cimv2"];
         assert_eq!(pending.len(), MAX_PENDING_EVENTS);
-        assert_eq!(pending[0].text("N"), Some("1"), "the oldest is dropped");
+        assert_eq!(pending[0].1.text("N"), Some("1"), "the oldest is dropped");
     }
 }

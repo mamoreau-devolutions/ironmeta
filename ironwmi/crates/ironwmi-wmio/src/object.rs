@@ -325,13 +325,37 @@ impl ObjectBlock {
     /// the object, within its length, are ignored.
     pub(crate) fn decode_embedded(src: &mut ReadCursor<'_>, depth: usize) -> DecodeResult<Self> {
         let length = src.read_u32()? as usize;
+        // Heap references can share one embedded object, at every level of nesting: without a bound, a few
+        // kilobytes decode to an exponential number of objects.
+        let within_budget = EMBEDDED_BUDGET.with(|budget| {
+            let left = budget.get();
+            budget.set(left.saturating_sub(length));
+            left >= length
+        });
+        if !within_budget {
+            return Err(DecodeError::unsupported(
+                Self::CTX,
+                format!("embedded objects of more than {MAX_EMBEDDED_BYTES} octets in all"),
+            ));
+        }
         Self::decode_depth(&mut src.split(length)?, depth + 1)
     }
 }
 
+/// The octets of embedded objects decoded, in all, for one object (a shared embedded object counts each time).
+pub const MAX_EMBEDDED_BYTES: usize = 64 * 1024 * 1024;
+
+std::thread_local! {
+    /// What is left of [`MAX_EMBEDDED_BYTES`] for the object being decoded on this thread.
+    static EMBEDDED_BUDGET: core::cell::Cell<usize> = const { core::cell::Cell::new(MAX_EMBEDDED_BYTES) };
+}
+
 impl<'de> Decode<'de> for ObjectBlock {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        Self::decode_depth(src, 0)
+        let outer = EMBEDDED_BUDGET.with(|budget| budget.replace(MAX_EMBEDDED_BYTES));
+        let decoded = Self::decode_depth(src, 0);
+        EMBEDDED_BUDGET.with(|budget| budget.set(outer));
+        decoded
     }
 }
 

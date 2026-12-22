@@ -135,17 +135,20 @@ async fn query_get_call_watch() {
         "{out}"
     );
 
-    {
-        let repository = server.repository();
-        let mut repository = repository.lock().unwrap();
-        repository.raise_event(
-            "root\\cimv2",
-            Instance::new("__InstanceDeletionEvent", "").with(
-                "TargetInstance",
-                Value::Instance(Instance::new("Win32_Process", "").with("Name", Value::Text("cmd.exe".into()))),
-            ),
-        );
-    }
+    // A subscription gets only the events raised after it is made: raise one until the watch has taken it.
+    let repository = server.repository();
+    let raising = tokio::spawn(async move {
+        loop {
+            repository.lock().unwrap().raise_event(
+                "root\\cimv2",
+                Instance::new("__InstanceDeletionEvent", "").with(
+                    "TargetInstance",
+                    Value::Instance(Instance::new("Win32_Process", "").with("Name", Value::Text("cmd.exe".into()))),
+                ),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    });
     args = vec![
         "watch",
         "SELECT * FROM __InstanceDeletionEvent WITHIN 1",
@@ -153,6 +156,7 @@ async fn query_get_call_watch() {
         "1",
     ];
     let (ok, out) = ironwmi(&server, &args).await;
+    raising.abort();
     assert!(ok);
     assert!(
         out.starts_with("__InstanceDeletionEvent\n  TargetInstance = <instance of Win32_Process>"),
