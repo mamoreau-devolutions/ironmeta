@@ -86,7 +86,7 @@ public class ClientLiveTests
         for (var i = 0; i < 5; i++)
         {
             using var cancellation = new CancellationTokenSource();
-            var call = RpcConnection.MapTcpAsync(rpc, Drsuapi, cancellation.Token);
+            var call = RpcConnection.MapTcpAsync(rpc, Drsuapi, default, cancellation.Token);
             await cancellation.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
             Assert.Equal(port, await RpcConnection.MapTcpAsync(rpc, Drsuapi));

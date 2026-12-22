@@ -32,6 +32,12 @@ public sealed record RpcConnectionOptions
     public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
 
     /// <summary>
+    /// The object UUID that the server registered the endpoint of the interface with, for the few that have one: the endpoint
+    /// mapper does not find it otherwise.
+    /// </summary>
+    public Guid EndpointObject { get; init; }
+
+    /// <summary>
     /// The settings of the bind. Its interfaces, if any, are bound along with the one the connection is for, when the server
     /// has them (<see cref="RpcClient.IsBound"/>).
     /// </summary>
@@ -111,34 +117,45 @@ public static class RpcConnection
         string host, SyntaxId syntax, RpcConnectionOptions options, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        var port = await MapTcpAsync(host, syntax, options.Connector, cancellationToken).ConfigureAwait(false);
+        var port = await MapTcpAsync(host, syntax, options.Connector, options.EndpointObject, cancellationToken)
+            .ConfigureAwait(false);
         return await ConnectAsync(host, port, syntax, options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// The TCP port of <paramref name="syntax"/> on <paramref name="host"/>, from an unauthenticated <c>ept_map</c>.
     /// </summary>
+    /// <param name="host">The server.</param>
+    /// <param name="syntax">The interface.</param>
+    /// <param name="connector">How to connect; directly over TCP when null.</param>
+    /// <param name="objectId">See <see cref="RpcConnectionOptions.EndpointObject"/>.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
     public static async Task<int> MapTcpAsync(
         string host,
         SyntaxId syntax,
         IStreamConnector? connector = null,
+        Guid objectId = default,
         CancellationToken cancellationToken = default)
     {
         var options = new RpcConnectionOptions { Connector = connector ?? TcpStreamConnector.Instance };
         var mapper = await ConnectAsync(host, Epm.Port, Epm.Interface, options, cancellationToken).ConfigureAwait(false);
         await using (mapper.ConfigureAwait(false))
         {
-            return await MapTcpAsync(mapper, syntax, cancellationToken).ConfigureAwait(false);
+            return await MapTcpAsync(mapper, syntax, objectId, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>The TCP port of <paramref name="syntax"/>, through a connection to an endpoint mapper.</summary>
+    /// <param name="mapper">The connection.</param>
+    /// <param name="syntax">The interface.</param>
+    /// <param name="objectId">See <see cref="RpcConnectionOptions.EndpointObject"/>.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
     public static async Task<int> MapTcpAsync(
-        RpcClient mapper, SyntaxId syntax, CancellationToken cancellationToken = default)
+        RpcClient mapper, SyntaxId syntax, Guid objectId = default, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(mapper);
         var transferSyntax = mapper.Context(Epm.Interface).Syntax;
-        var stub = new EptMapRequest(Tower.OverTcp(syntax)).Encode(transferSyntax);
+        var stub = new EptMapRequest(Tower.OverTcp(syntax)) { Object = objectId }.Encode(transferSyntax);
         var response = EptMapResponse.Decode(
             transferSyntax,
             await mapper.CallAsync(Epm.Interface, Epm.OpnumMap, stub, null, cancellationToken).ConfigureAwait(false));
