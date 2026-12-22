@@ -83,6 +83,8 @@ pub(crate) struct Request<'a> {
     /// Held until the request is written: no reauthentication starts meanwhile. Not until the response, which may
     /// take for ever (a lock, a change notification).
     pub(crate) gate: Option<RwLockReadGuard<'a, ()>>,
+    /// The request may wait for something else than the server (a lock, a change, a pipe): it has no timeout.
+    pub(crate) waits: bool,
 }
 
 impl Request<'_> {
@@ -98,6 +100,41 @@ impl Request<'_> {
             compress: false,
             channel_sequence: None,
             gate: None,
+            waits: false,
+        }
+    }
+}
+
+/// The time a request has left, which starts again when an earlier one is answered: on a slow link, those ahead of
+/// it take their time, but a request that the server forgot ends however busy the connection is.
+struct Deadline {
+    timeout: Duration,
+    at: Instant,
+    /// `None` until its turn comes.
+    message_id: Option<u64>,
+}
+
+impl Deadline {
+    fn new(timeout: Duration) -> Self {
+        let mut deadline = Self {
+            timeout,
+            at: Instant::now(),
+            message_id: None,
+        };
+        deadline.restart();
+        deadline
+    }
+
+    fn restart(&mut self) {
+        /// Farther than any connection lives, for a timeout that no clock can hold.
+        const FAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+        let now = Instant::now();
+        self.at = now.checked_add(self.timeout).unwrap_or_else(|| now + FAR);
+    }
+
+    fn after_answer(&mut self, message_id: u64) {
+        if self.message_id.is_none_or(|own| message_id < own) {
+            self.restart();
         }
     }
 }
@@ -165,6 +202,9 @@ struct State {
     closed: Option<String>,
     /// CANCELs of dropped requests, written before the next request.
     cancels: Vec<QueuedCancel>,
+    /// Those of the requests under way, by a number of their own.
+    deadlines: HashMap<u64, Deadline>,
+    next_deadline: u64,
 }
 
 /// The opens that hold an oplock or a lease, and their break events. The channels of a session share it: a
@@ -250,6 +290,8 @@ impl Connection {
                 sessions: HashMap::new(),
                 closed: None,
                 cancels: Vec::new(),
+                deadlines: HashMap::new(),
+                next_deadline: 0,
             }),
             credits_available: Notify::new(),
             reader: Mutex::new(None),
@@ -295,6 +337,14 @@ impl Connection {
 
     pub(crate) fn set_compression(&self, compression: Option<CompressionContext>) {
         *self.inner.compression.lock().unwrap_or_else(PoisonError::into_inner) = compression.map(Arc::new);
+    }
+
+    pub(crate) fn request_timeout(&self) -> Option<Duration> {
+        *self
+            .inner
+            .request_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn set_request_timeout(&self, timeout: Option<Duration>) {
@@ -492,16 +542,11 @@ impl Connection {
         runtime.spawn(async move {
             let session = connection.inner.lock_state().sessions.get(&record.session_id).cloned();
             let request = Request {
-                body: Cow::Owned(RequestBody::OplockBreak(ack)),
                 session_id: record.session_id,
                 tree_id: record.tree_id,
                 session: session.as_deref(),
                 encrypt: record.encrypt,
-                payload_size: 0,
-                flags: HeaderFlags::empty(),
-                compress: false,
-                channel_sequence: None,
-                gate: None,
+                ..Request::new(RequestBody::OplockBreak(ack))
             };
             match connection.send(request).await {
                 Ok(response) if response.header.status == NtStatus::SUCCESS => {}
@@ -557,24 +602,28 @@ impl Connection {
     /// Like [`Connection::send`]; `sent` sees the message exactly as written (before encryption), for the
     /// preauthentication integrity hash.
     pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
-        let timeout = *self
-            .inner
-            .request_timeout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let Some(timeout) = self.request_timeout().filter(|_| !request.waits) else {
+            return self.exchange(request, None, sent).await;
+        };
+        let deadline = DeadlineGuard::new(&self.inner, timeout);
         // The timeout covers the writing too: a server that stops reading holds up the write, and the requests
         // waiting behind it.
-        let exchange = self.exchange(request, sent);
-        match timeout {
-            Some(t) => tokio::time::timeout(t, exchange).await.unwrap_or(Err(Error::Timeout)),
-            None => exchange.await,
+        tokio::select! {
+            biased;
+            result = self.exchange(request, Some(deadline.id), sent) => result,
+            () = deadline.passed() => Err(Error::Timeout),
         }
     }
 
-    async fn exchange(&self, mut request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
+    async fn exchange(
+        &self,
+        mut request: Request<'_>,
+        deadline: Option<u64>,
+        sent: impl FnOnce(&[u8]),
+    ) -> Result<Response> {
         let encrypt = request.encrypt;
         let gate = request.gate.take();
-        let mut guard = self.write_request(request, sent).await?;
+        let mut guard = self.write_request(request, deadline, sent).await?;
         drop(gate);
         let result = (&mut guard.rx).await;
         guard.armed = false;
@@ -585,7 +634,12 @@ impl Connection {
         Ok(response)
     }
 
-    async fn write_request(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<CancelOnDrop> {
+    async fn write_request(
+        &self,
+        request: Request<'_>,
+        deadline: Option<u64>,
+        sent: impl FnOnce(&[u8]),
+    ) -> Result<CancelOnDrop> {
         let large_mtu = self.inner.large_mtu.load(Ordering::Relaxed);
         let charge = if large_mtu {
             u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
@@ -608,6 +662,9 @@ impl Connection {
                     state.credits -= u32::from(charge);
                     let message_id = state.next_message_id;
                     state.next_message_id += u64::from(charge);
+                    if let Some(deadline) = deadline.and_then(|id| state.deadlines.get_mut(&id)) {
+                        deadline.message_id = Some(message_id);
+                    }
                     let (tx, rx) = oneshot::channel();
                     let session = state.sessions.get(&request.session_id).cloned();
                     state.pending.insert(
@@ -814,6 +871,46 @@ impl Connection {
     }
 }
 
+/// Keeps the deadline of a request while it is under way.
+struct DeadlineGuard<'a> {
+    inner: &'a Inner,
+    id: u64,
+}
+
+impl<'a> DeadlineGuard<'a> {
+    fn new(inner: &'a Inner, timeout: Duration) -> Self {
+        let mut state = inner.lock_state();
+        let id = state.next_deadline;
+        state.next_deadline += 1;
+        state.deadlines.insert(id, Deadline::new(timeout));
+        drop(state);
+        Self { inner, id }
+    }
+
+    /// Waits until the time is over. It is only ever put off, so there is nothing to wake up for before.
+    async fn passed(&self) {
+        while let Some(at) = self.at()
+            && at > Instant::now()
+        {
+            tokio::time::sleep_until(at.into()).await;
+        }
+    }
+
+    fn at(&self) -> Option<Instant> {
+        self.inner
+            .lock_state()
+            .deadlines
+            .get(&self.id)
+            .map(|deadline| deadline.at)
+    }
+}
+
+impl Drop for DeadlineGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.lock_state().deadlines.remove(&self.id);
+    }
+}
+
 /// Cancels a request whose response is no longer awaited, or undoes it when the response just came.
 struct CancelOnDrop {
     connection: Connection,
@@ -935,7 +1032,13 @@ impl Inner {
                 }
                 None
             } else {
-                state.pending.remove(&header.message_id)
+                let pending = state.pending.remove(&header.message_id);
+                if pending.is_some() {
+                    for deadline in state.deadlines.values_mut() {
+                        deadline.after_answer(header.message_id);
+                    }
+                }
+                pending
             }
         };
         self.credits_available.notify_waiters();
@@ -1158,6 +1261,79 @@ mod tests {
             .expect("the timeout of the request");
         assert!(matches!(result, Err(Error::Timeout)));
         waiting.abort();
+    }
+
+    /// Answers `request`, with credits to spare.
+    async fn answer(peer: &mut tokio::io::DuplexStream, request: &Message<RequestBody>, body: ResponseBody) {
+        let mut header = request.header.clone();
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.credits = 10;
+        write_frame(peer, &Message::response(header, body).encode().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// On a slow link, the answers to earlier requests start the time again, those to later ones do not: a request
+    /// that the server forgot ends.
+    #[tokio::test]
+    async fn the_timeout_starts_again_with_earlier_answers() {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let echo = || {
+            let connection = connection.clone();
+            tokio::spawn(async move { connection.send(Request::new(RequestBody::Echo)).await })
+        };
+        let (credits, request) = (echo(), next_request(&mut peer).await);
+        answer(&mut peer, &request, ResponseBody::Echo).await;
+        credits.await.unwrap().unwrap();
+
+        connection.set_request_timeout(Some(TIMEOUT));
+        let (first, one) = (echo(), next_request(&mut peer).await);
+        tokio::time::sleep(TIMEOUT / 2).await;
+        let (second, _two) = (echo(), next_request(&mut peer).await);
+        tokio::time::sleep(TIMEOUT / 3).await;
+        answer(&mut peer, &one, ResponseBody::Echo).await;
+        first.await.unwrap().unwrap();
+        tokio::time::sleep(TIMEOUT * 4 / 5).await;
+        // Longer than the timeout after it was sent.
+        assert!(!second.is_finished());
+        let (third, three) = (echo(), next_request(&mut peer).await);
+        answer(&mut peer, &three, ResponseBody::Echo).await;
+        third.await.unwrap().unwrap();
+        let result = tokio::time::timeout(TIMEOUT * 4 / 5, second)
+            .await
+            .expect("the timeout of the request");
+        assert!(matches!(result.unwrap(), Err(Error::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn requests_that_wait_for_others_have_no_timeout() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        connection.set_request_timeout(Some(Duration::from_millis(50)));
+        let waiting = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let request = Request {
+                    waits: true,
+                    ..Request::new(RequestBody::Echo)
+                };
+                connection.send(request).await
+            }
+        });
+        let request = next_request(&mut peer).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        answer(&mut peer, &request, ResponseBody::Echo).await;
+        waiting.await.unwrap().unwrap();
+        // One that no clock can hold is none.
+        connection.set_request_timeout(Some(Duration::MAX));
+        let echo = connection.send(Request::new(RequestBody::Echo));
+        let (response, ()) = tokio::join!(echo, async {
+            let request = next_request(&mut peer).await;
+            answer(&mut peer, &request, ResponseBody::Echo).await;
+        });
+        response.unwrap();
     }
 
     /// A server that stops reading holds up the write of a request: the request timeout ends the wait, for that

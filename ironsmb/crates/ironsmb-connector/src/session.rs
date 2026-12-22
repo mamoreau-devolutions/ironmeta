@@ -72,6 +72,7 @@ pub struct SessionSetup {
     session_id: u64,
     state: State,
     reauthentication: bool,
+    anonymous: bool,
     /// For a session binding: the session's signing key, which signs the requests and the intermediate
     /// responses.
     binding: Option<Signer>,
@@ -97,6 +98,7 @@ impl SessionSetup {
             session_id: 0,
             state: State::Initial,
             reauthentication: false,
+            anonymous: credentials.anonymous,
             binding: None,
             previous_session_id: 0,
         })
@@ -312,7 +314,11 @@ impl SessionSetup {
             return self.finish_binding(&response.header.flags, message);
         }
 
-        let flags = body.session_flags;
+        let mut flags = body.session_flags;
+        if self.anonymous && !flags.contains(SessionFlags::IS_GUEST) {
+            // The server may leave the flag out ([MS-SMB2] 3.3.5.5.3). Its key would be one that everybody knows.
+            flags |= SessionFlags::IS_NULL;
+        }
         let unauthenticated = flags.intersects(SessionFlags::IS_GUEST | SessionFlags::IS_NULL);
         let keys = if unauthenticated {
             None
@@ -361,7 +367,14 @@ impl SessionSetup {
                 ));
             }
         }
-        if unauthenticated && self.info.require_signing {
+        // [MS-SMB2] 3.2.5.3.1: a server that requires signing does not from these sessions. That is only believed of the
+        // anonymous one, which the client asked for: whoever is on the way could make any other a guest's.
+        let signing_required = if self.anonymous {
+            self.info.client_security_mode.contains(SecurityMode::SIGNING_REQUIRED)
+        } else {
+            self.info.require_signing
+        };
+        if unauthenticated && signing_required {
             return Err(ConnectorError::protocol(
                 "guest or anonymous session, but signing is required",
             ));

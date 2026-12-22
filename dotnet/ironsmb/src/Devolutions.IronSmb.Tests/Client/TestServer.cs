@@ -41,6 +41,10 @@ internal sealed record ServerSetup
 
     public bool EncryptSessions { get; init; }
 
+    public bool AllowAnonymous { get; init; }
+
+    public bool UnknownUsersAreGuests { get; init; }
+
     public bool LargeMtu { get; init; } = true;
 
     public bool Leasing { get; init; } = true;
@@ -199,6 +203,8 @@ internal sealed class LocalServer : TestServer
             Dialects = [.. Dialects.All.Where(dialect => dialect >= setup.Minimum && dialect <= setup.Maximum)],
             RequireSigning = setup.RequireSigning,
             EncryptSessions = setup.EncryptSessions,
+            AllowAnonymous = setup.AllowAnonymous,
+            UnknownUsersAreGuests = setup.UnknownUsersAreGuests,
             LargeMtu = setup.LargeMtu,
             Leasing = setup.Leasing,
             Multichannel = setup.Multichannel,
@@ -329,6 +335,8 @@ internal sealed class RustServer : TestServer
 
         Flag("--require-signing", setup.RequireSigning);
         Flag("--encrypt-sessions", setup.EncryptSessions);
+        Flag("--allow-anonymous", setup.AllowAnonymous);
+        Flag("--unknown-users-are-guests", setup.UnknownUsersAreGuests);
         Flag("--no-large-mtu", !setup.LargeMtu);
         Flag("--no-leasing", !setup.Leasing);
         Flag("--no-multichannel", !setup.Multichannel);

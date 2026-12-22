@@ -20,6 +20,7 @@ const USAGE: &str = "options:
   --session-lifetime MILLISECONDS
   --break-timeout MILLISECONDS
   --quic CERTIFICATE,KEY       DER files; also listens on QUIC, and prints `QUIC on <address>` (`quic` feature)
+  --allow-anonymous, --unknown-users-are-guests
   --require-signing, --encrypt-sessions, --no-large-mtu, --no-leasing, --no-multichannel, --no-compression";
 
 type Error = Box<dyn core::error::Error>;
@@ -63,6 +64,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
     let (mut ciphers, mut signing) = (Vec::new(), Vec::new());
     while let Some(option) = args.next() {
         match option.as_str() {
+            "--allow-anonymous" => config.allow_anonymous = true,
+            "--unknown-users-are-guests" => config.unknown_users_are_guests = true,
             "--require-signing" => config.require_signing = true,
             "--encrypt-sessions" => config.encrypt_sessions = true,
             "--no-large-mtu" => config.large_mtu = false,

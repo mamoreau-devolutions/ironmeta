@@ -106,6 +106,12 @@ public sealed class SmbFile : IAsyncDisposable
     /// <summary>Output buffer of QUERY_DIRECTORY and CHANGE_NOTIFY requests.</summary>
     private const uint ListingBuffer = 65536;
 
+    /// <summary>Enough for a security descriptor, but those with the longest lists.</summary>
+    private const uint SecurityBuffer = 65536;
+
+    /// <summary>Two lists of at most 64 KiB, and two identifiers.</summary>
+    private const uint LargestSecurity = 3 * 65536;
+
     private readonly OpenHandle _handle;
 
     internal SmbFile(OpenHandle handle, SmbMetadata metadata)
@@ -547,6 +553,38 @@ public sealed class SmbFile : IAsyncDisposable
         return SetInfoAsync(
             InfoType.File, (byte)FileInformationClass.Basic, writer.WrittenMemory, 0, cancellationToken);
     }
+
+    /// <summary>
+    /// The security descriptor, in its self-relative form ([MS-DTYP] 2.4.6): the owner, the group and the access
+    /// control list, unless told otherwise. It needs <see cref="AccessMask.ReadControl"/>. On Windows,
+    /// <c>System.Security.AccessControl.RawSecurityDescriptor</c> reads it.
+    /// </summary>
+    public async Task<ReadOnlyMemory<byte>> GetSecurityAsync(
+        SecurityInformation parts = SecurityInformation.Owner | SecurityInformation.Group | SecurityInformation.Dacl,
+        CancellationToken cancellationToken = default)
+    {
+        var size = Math.Min(SecurityBuffer, Client.MaxTransactSize);
+        try
+        {
+            return await QueryInfoAsync(InfoType.Security, 0, size, (uint)parts, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (SmbStatusException e) when (e.Status == NtStatus.BufferTooSmall && size < Client.MaxTransactSize)
+        {
+            size = Math.Min(LargestSecurity, Client.MaxTransactSize);
+            return await QueryInfoAsync(InfoType.Security, 0, size, (uint)parts, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Replaces parts of the security descriptor with those of <paramref name="descriptor"/>, which is self-relative.
+    /// The access control list needs <see cref="AccessMask.WriteDac"/>; the owner and the group need
+    /// <see cref="AccessMask.WriteOwner"/>.
+    /// </summary>
+    public Task SetSecurityAsync(
+        SecurityInformation parts, ReadOnlyMemory<byte> descriptor, CancellationToken cancellationToken = default) =>
+        SetInfoAsync(InfoType.Security, 0, descriptor, (uint)parts, cancellationToken);
 
     /// <summary>Truncates or extends the file.</summary>
     public Task SetLengthAsync(ulong length, CancellationToken cancellationToken = default)

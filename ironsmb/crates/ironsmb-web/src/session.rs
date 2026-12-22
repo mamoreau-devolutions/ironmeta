@@ -38,6 +38,7 @@ pub struct ConnectOptions {
     spn: Option<String>,
     require_encryption: bool,
     compress: bool,
+    anonymous: bool,
 }
 
 #[wasm_bindgen]
@@ -58,6 +59,12 @@ impl ConnectOptions {
     pub fn credentials(mut self, username: String, password: String) -> Self {
         self.username = Some(username);
         self.password = Some(password);
+        self
+    }
+
+    /// Logs in as nobody, instead of [`ConnectOptions::credentials`].
+    pub fn anonymous(mut self) -> Self {
+        self.anonymous = true;
         self
     }
 
@@ -103,6 +110,9 @@ impl ConnectOptions {
 
 impl ConnectOptions {
     fn credentials_for(&self) -> Result<Credentials, String> {
+        if self.anonymous {
+            return Ok(Credentials::anonymous());
+        }
         let (Some(username), Some(password)) = (&self.username, &self.password) else {
             return Err(String::from("credentials are required"));
         };

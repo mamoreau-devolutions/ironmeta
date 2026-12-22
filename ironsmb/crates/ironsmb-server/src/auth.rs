@@ -1,6 +1,7 @@
 //! SPNEGO/NTLM acceptor on top of sspi-rs: the users of a [`ServerConfig`], also for a proxy that authenticates
 //! clients itself.
 
+use ironsmb_pdu::SessionFlags;
 use secrecy::ExposeSecret as _;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
@@ -9,6 +10,9 @@ use sspi::{
 };
 
 use crate::config::ServerConfig;
+
+/// A SPNEGO `NegTokenResp` that says accept-completed (RFC 4178 4.2.2).
+const ACCEPT_COMPLETED: [u8; 9] = [0xA1, 0x07, 0x30, 0x05, 0xA0, 0x03, 0x0A, 0x01, 0x00];
 
 /// Outcome of one acceptor step.
 pub enum AuthStep {
@@ -21,12 +25,16 @@ pub enum AuthStep {
         session_key: Vec<u8>,
         /// Domain of the account, when the configuration gives it one.
         domain: Option<String>,
+        /// `IS_GUEST` or `IS_NULL` for a client that proved nothing: a guest, or nobody.
+        unproven: SessionFlags,
     },
 }
 
 pub struct Acceptor {
     /// The accounts: user name and domain.
     accounts: Vec<(String, Option<String>)>,
+    allow_anonymous: bool,
+    unknown_users_are_guests: bool,
     negotiate: Negotiate,
     handle: <Negotiate as SspiImpl>::CredentialsHandle,
 }
@@ -77,12 +85,41 @@ impl Acceptor {
             .collect();
         Ok(Self {
             accounts,
+            allow_anonymous: config.allow_anonymous,
+            unknown_users_are_guests: config.unknown_users_are_guests,
             negotiate,
             handle,
         })
     }
 
+    /// The session of a client named `name` (empty for nobody) that needs to prove nothing.
+    fn unproven(&self, name: &str) -> Option<AuthStep> {
+        let (user, unproven) = if name.is_empty() {
+            self.allow_anonymous
+                .then_some(("ANONYMOUS LOGON", SessionFlags::IS_NULL))?
+        } else {
+            let known = self
+                .accounts
+                .iter()
+                .any(|(account, _)| account.eq_ignore_ascii_case(name));
+            (self.unknown_users_are_guests && !known).then_some(("Guest", SessionFlags::IS_GUEST))?
+        };
+        Some(AuthStep::Done {
+            token: ACCEPT_COMPLETED.to_vec(),
+            user: user.to_owned(),
+            // All zeros ([MS-NLMP] 5.1).
+            session_key: vec![0; 16],
+            domain: None,
+            unproven,
+        })
+    }
+
     pub fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
+        if (self.allow_anonymous || self.unknown_users_are_guests)
+            && let Some(step) = ntlm_client_name(token).and_then(|name| self.unproven(&name))
+        {
+            return Ok(step);
+        }
         let mut input = [SecurityBuffer::new(token.to_vec(), BufferType::Token)];
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
 
@@ -144,6 +181,7 @@ impl Acceptor {
                     user,
                     session_key,
                     domain,
+                    unproven: SessionFlags::empty(),
                 })
             }
             other => Err(sspi::Error::new(
@@ -152,4 +190,28 @@ impl Acceptor {
             )),
         }
     }
+}
+
+/// The user name in an NTLM AUTHENTICATE_MESSAGE ([MS-NLMP] 2.2.1.3), also inside SPNEGO: empty for an anonymous
+/// client, `None` when there is no such message.
+fn ntlm_client_name(token: &[u8]) -> Option<String> {
+    const START: &[u8] = b"NTLMSSP\0\x03\0\0\0";
+    const USER_NAME_FIELD: usize = 36;
+    const FLAGS_FIELD: usize = 60;
+    let start = token.windows(START.len()).position(|window| window == START)?;
+    let message = &token[start..];
+    let field = message.get(USER_NAME_FIELD..USER_NAME_FIELD + 8)?;
+    let length = usize::from(u16::from_le_bytes([field[0], field[1]]));
+    if length == 0 {
+        return Some(String::new());
+    }
+    let offset = usize::try_from(u32::from_le_bytes([field[4], field[5], field[6], field[7]])).ok()?;
+    let name = message.get(offset..offset.checked_add(length)?)?;
+    let is_unicode = message.get(FLAGS_FIELD)? & 1 != 0;
+    Some(if is_unicode {
+        let units: Vec<u16> = name.as_chunks().0.iter().copied().map(u16::from_le_bytes).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        name.iter().copied().map(char::from).collect()
+    })
 }

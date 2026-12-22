@@ -1,5 +1,6 @@
 //! End-to-end tests (see the crate documentation).
 
+mod anonymous;
 mod common;
 mod compression;
 mod dfs;
@@ -15,4 +16,5 @@ mod quic;
 mod raw;
 mod reauth;
 mod remote;
+mod security;
 mod shares;

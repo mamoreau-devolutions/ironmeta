@@ -33,6 +33,7 @@ use crate::locks::{LockSequences, LockTable, Owner, Range};
 use crate::notify::{Change, ChangeHub, Watch};
 use crate::oplocks::{Notice, OplockTable};
 use crate::pipe::OpenPipe;
+use crate::security::SecurityTable;
 
 /// Credits the server lets a client hold.
 const MAX_CREDITS: u32 = 512;
@@ -168,6 +169,8 @@ pub(crate) struct Session {
     pub(crate) acceptor: Option<Acceptor>,
     pub(crate) preauth: PreauthHash,
     pub(crate) keys: Option<SessionKeys>,
+    /// The session of a guest or of nobody, which nothing protects.
+    pub(crate) unproven: bool,
     pub(crate) signing_required: bool,
     pub(crate) encrypt_data: bool,
     pub(crate) user: String,
@@ -277,6 +280,7 @@ pub(crate) struct Shared {
     pub(crate) oplocks: Arc<OplockTable>,
     pub(crate) durable: Arc<DurableTable>,
     pub(crate) sessions: Arc<SessionTable>,
+    pub(crate) security: Arc<SecurityTable>,
 }
 
 pub(crate) struct TreeConnect {
@@ -378,6 +382,7 @@ pub(crate) struct Connection {
     pub(crate) id: u64,
     pub(crate) locks: Arc<LockTable>,
     pub(crate) pending_locks: Vec<PendingLock>,
+    pub(crate) security: Arc<SecurityTable>,
     pub(crate) changes: ChangeHub,
     pub(crate) pending_notifies: Vec<PendingNotify>,
     pub(crate) pending_pipe_reads: Vec<PendingPipeRead>,
@@ -552,6 +557,7 @@ impl Connection {
             oplocks,
             durable,
             sessions,
+            security,
         } = shared;
         Self {
             id,
@@ -559,6 +565,7 @@ impl Connection {
             oplocks,
             durable,
             shared_sessions: sessions,
+            security,
             bindings: HashMap::new(),
             counted: HashMap::new(),
             pipe_wake: Arc::new(Notify::new()),
@@ -1327,6 +1334,7 @@ impl Connection {
                 .negotiated
                 .as_ref()
                 .is_some_and(|n| n.dialect == Dialect::SMB_3_1_1)
+            && !self.channel_session(header.session_id).is_some_and(|s| s.unproven)
         {
             return Err(Fail::Disconnect("an unsigned TREE_CONNECT"));
         }

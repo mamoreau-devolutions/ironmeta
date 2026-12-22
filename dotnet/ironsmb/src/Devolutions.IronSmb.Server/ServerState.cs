@@ -14,6 +14,9 @@ internal sealed class ServerState(SmbServerOptions options)
 
     private readonly Dictionary<string, ServerFile> _files = new(FileSystem.PathComparer);
 
+    /// <summary>The security descriptors that clients set, by path.</summary>
+    private readonly Dictionary<string, SecurityDescriptor> _security = new(FileSystem.PathComparer);
+
     /// <summary>Durable opens whose connection is gone, by the persistent part of their id.</summary>
     private readonly Dictionary<ulong, Open> _parked = [];
 
@@ -44,6 +47,21 @@ internal sealed class ServerState(SmbServerOptions options)
         foreach (var connection in Connections)
         {
             connection.WakePending();
+        }
+    }
+
+    public SecurityDescriptor SecurityOf(string path) => _security.GetValueOrDefault(path, SecurityDescriptor.Default);
+
+    /// <summary>Null for a new file, which has none from a deleted one.</summary>
+    public void SetSecurity(string path, SecurityDescriptor? descriptor)
+    {
+        if (descriptor is null)
+        {
+            _security.Remove(path);
+        }
+        else
+        {
+            _security[path] = descriptor;
         }
     }
 
@@ -157,6 +175,14 @@ internal sealed class ServerState(SmbServerOptions options)
     /// </summary>
     public void Renamed(string source, string target)
     {
+        var moved = _security
+            .Select(entry => (Old: entry.Key, New: FileSystem.RenamedPath(entry.Key, source, target), entry.Value))
+            .Where(entry => entry.New is not null)
+            .ToList();
+        moved.ForEach(entry => _security.Remove(entry.Old));
+        _security.Remove(target);
+        moved.ForEach(entry => _security[entry.New!] = entry.Value);
+
         foreach (var file in _files.Values.ToList())
         {
             if (FileSystem.RenamedPath(file.Path, source, target) is not { } path)

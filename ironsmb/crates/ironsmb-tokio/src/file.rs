@@ -6,18 +6,26 @@ use std::sync::{Arc, PoisonError, RwLock};
 pub use ironsmb_connector::{DirectoryChanges, Metadata};
 use ironsmb_core::ReadCursor;
 pub use ironsmb_pdu::fscc::DirectoryEntry;
-use ironsmb_pdu::fscc::{FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType};
+use ironsmb_pdu::fscc::{
+    FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType, SecurityInformation,
+};
 use ironsmb_pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
     FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, NtStatus, QueryDirectoryFlags,
-    QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody, SetInfoRequest, WriteFlags,
-    WriteRequest,
+    QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody, SetInfoRequest, ShareType,
+    WriteFlags, WriteRequest,
 };
 use tokio::task::JoinSet;
 
 use crate::oplock::{Caching, OpenRecord};
 use crate::tree::{DurableHandle, Tree};
 use crate::{Error, Result};
+
+/// Enough for a security descriptor, but those with the longest lists.
+const SECURITY_BUFFER: u32 = 65536;
+
+/// Two lists of at most 64 KiB, and two identifiers.
+const LARGEST_SECURITY: u32 = 3 * 65536;
 
 /// The most `read_to_end` reserves up front.
 const PREALLOCATED: usize = 64 << 20;
@@ -83,7 +91,7 @@ impl Handle {
         let binding = self.binding();
         let body = make(binding.file_id);
         let lock = matches!(body, RequestBody::Lock(_));
-        match binding.tree.send(body, size).await {
+        match Self::send_on(&binding.tree, body, size).await {
             Err(error) if self.reclaims(&binding, &error) => {
                 tracing::debug!(%error, "connection lost: reclaiming durable handles");
                 binding.tree.recover().await?;
@@ -91,9 +99,28 @@ impl Handle {
                 if lock {
                     return Err(error);
                 }
-                binding.tree.send(make(binding.file_id), size).await
+                Self::send_on(&binding.tree, make(binding.file_id), size).await
             }
             result => result,
+        }
+    }
+
+    /// Sends a request on an open, without a timeout when it may take as long as others please: the other end of the
+    /// pipe, or whoever holds the range or changes the directory.
+    async fn send_on(tree: &Tree, body: RequestBody, size: usize) -> Result<crate::connection::Response> {
+        let waits = tree.share_type() == ShareType::PIPE
+            || match &body {
+                RequestBody::ChangeNotify(_) => true,
+                RequestBody::Lock(request) => request
+                    .locks
+                    .iter()
+                    .any(|lock| !lock.flags.intersects(LockFlags::FAIL_IMMEDIATELY | LockFlags::UNLOCK)),
+                _ => false,
+            };
+        if waits {
+            tree.send_waiting(body, size).await
+        } else {
+            tree.send(body, size).await
         }
     }
 
@@ -430,6 +457,16 @@ impl File {
 
     /// Sends a QUERY_INFO request and returns the output buffer.
     pub async fn query_info(&self, info_type: InfoType, class: u8, output_buffer_length: u32) -> Result<Vec<u8>> {
+        self.query(info_type, class, output_buffer_length, 0).await
+    }
+
+    async fn query(
+        &self,
+        info_type: InfoType,
+        class: u8,
+        output_buffer_length: u32,
+        additional_information: u32,
+    ) -> Result<Vec<u8>> {
         let response = self
             .handle
             .send(output_buffer_length as usize, |file_id| {
@@ -438,7 +475,7 @@ impl File {
                     file_info_class: class,
                     output_buffer_length,
                     input: Vec::new(),
-                    additional_information: 0,
+                    additional_information,
                     flags: 0,
                     file_id,
                 })
@@ -455,13 +492,17 @@ impl File {
 
     /// Sends a SET_INFO request.
     pub async fn set_info(&self, info_type: InfoType, class: u8, buffer: Vec<u8>) -> Result<()> {
+        self.set(info_type, class, buffer, 0).await
+    }
+
+    async fn set(&self, info_type: InfoType, class: u8, buffer: Vec<u8>, additional_information: u32) -> Result<()> {
         let size = buffer.len();
         self.handle
             .send(size, |file_id| {
                 RequestBody::SetInfo(SetInfoRequest {
                     info_type,
                     file_info_class: class,
-                    additional_information: 0,
+                    additional_information,
                     file_id,
                     buffer: buffer.clone(),
                 })
@@ -469,6 +510,27 @@ impl File {
             .await?
             .check(Command::SetInfo)?;
         Ok(())
+    }
+
+    /// Parts of the security descriptor, in its self-relative form ([MS-DTYP] 2.4.6). The owner, the group and the
+    /// access control list need `READ_CONTROL`, which [`OpenOptions::read`](crate::OpenOptions::read) asks for.
+    pub async fn security(&self, parts: SecurityInformation) -> Result<Vec<u8>> {
+        let limit = self.tree().session().client().limits().max_transact;
+        let query = |size| self.query(InfoType::SECURITY, 0, size, parts.bits());
+        let size = SECURITY_BUFFER.min(limit);
+        match query(size).await {
+            Err(Error::Status { status, .. }) if status == NtStatus::BUFFER_TOO_SMALL && size < limit => {
+                query(LARGEST_SECURITY.min(limit)).await
+            }
+            result => result,
+        }
+    }
+
+    /// Replaces parts of the security descriptor with those of `descriptor`, which is self-relative. The access control
+    /// list needs `WRITE_DAC`; the owner and the group need `WRITE_OWNER`
+    /// ([`OpenOptions::access`](crate::OpenOptions::access)).
+    pub async fn set_security(&self, parts: SecurityInformation, descriptor: Vec<u8>) -> Result<()> {
+        self.set(InfoType::SECURITY, 0, descriptor, parts.bits()).await
     }
 
     /// Current attributes, times and size.

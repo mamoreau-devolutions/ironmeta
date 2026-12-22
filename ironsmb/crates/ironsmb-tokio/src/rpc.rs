@@ -98,8 +98,20 @@ impl<'a> PipeRpc<'a> {
         Ok(output)
     }
 
-    /// Writes a PDU and reads PDUs until one carries the last fragment of the reply.
+    /// Writes a PDU and reads PDUs until one carries the last fragment of the reply. Requests on a pipe have no
+    /// timeout: the exchange gets that of the connection.
     async fn exchange(&self, pdu: &Pdu) -> Result<Vec<Pdu>> {
+        let timeout = self.pipe.tree().session().client().connection().request_timeout();
+        let exchange = self.exchange_untimed(pdu);
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, exchange)
+                .await
+                .unwrap_or(Err(Error::Timeout)),
+            None => exchange.await,
+        }
+    }
+
+    async fn exchange_untimed(&self, pdu: &Pdu) -> Result<Vec<Pdu>> {
         let mut buffer = self.pipe.transceive(pdu.encode()?, u32::from(self.max_recv)).await?;
         let mut replies = Vec::new();
         loop {

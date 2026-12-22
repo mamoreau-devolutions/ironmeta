@@ -20,7 +20,7 @@ use ironsmb_pdu::fscc::{
     AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAction, FileAllInformation,
     FileAttributes, FileBasicInformation, FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation,
     FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
-    FsInformationClass, InfoType, OplockLevel, ShareAccess, fsctl,
+    FsInformationClass, InfoType, OplockLevel, SecurityInformation, ShareAccess, fsctl,
 };
 use ironsmb_pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
 use ironsmb_pdu::oplock::{
@@ -29,8 +29,8 @@ use ironsmb_pdu::oplock::{
 use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
     Capabilities, ChangeNotifyFlags, ChangeNotifyRequest, CipherId, CloseFlags, CloseResponse, Command,
-    CompletionFilter, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, Dialect, FileId,
-    HashAlgorithm, Header, HeaderFlags, IoctlFlags, IoctlRequest, IoctlResponse, LockFlags, LockRequest,
+    CompletionFilter, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, Dialect, ErrorResponse,
+    FileId, HashAlgorithm, Header, HeaderFlags, IoctlFlags, IoctlRequest, IoctlResponse, LockFlags, LockRequest,
     NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags,
     QueryDirectoryRequest, QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags,
     SessionSetupFlags, SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags,
@@ -51,13 +51,14 @@ use crate::locks::{LockSequences, LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
 use crate::oplocks::{Actor, OpenInfo, OplockTable, Requested, Requester};
 use crate::pipe::{self, OpenPipe, PipeWaker, SrvsvcPipe};
+use crate::security::SecurityDescriptor;
 
 /// Capacity reported for every share, in allocation units.
 const TOTAL_UNITS: u64 = 1 << 28;
 const AVAILABLE_UNITS: u64 = 1 << 27;
 
-/// `FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK`.
-const FILE_SYSTEM_ATTRIBUTES: u32 = 0x0000_0007;
+/// `FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK | FILE_PERSISTENT_ACLS`.
+const FILE_SYSTEM_ATTRIBUTES: u32 = 0x0000_000F;
 
 /// Expands generic access rights to file-specific ones.
 fn normalize_access(access: AccessMask) -> AccessMask {
@@ -292,6 +293,7 @@ impl Connection {
                     acceptor: Some(acceptor),
                     preauth: self.preauth.clone(),
                     keys: None,
+                    unproven: false,
                     signing_required: false,
                     encrypt_data: false,
                     user: String::new(),
@@ -352,11 +354,12 @@ impl Connection {
                 user,
                 session_key,
                 domain,
+                unproven,
             }) if reauthentication => {
-                let known = config.find_user(&user).is_some();
+                let known = !unproven.is_empty() || config.find_user(&user).is_some();
                 let user = identity(domain.as_deref(), user);
                 // The same user must reauthenticate; the keys stay those of the first authentication.
-                if !user.eq_ignore_ascii_case(&session.user) || !known {
+                if !user.eq_ignore_ascii_case(&session.user) || !known || session.unproven == unproven.is_empty() {
                     debug!(user, session_user = session.user, "reauthentication rejected");
                     self.remove_session(session_id);
                     return Err(NtStatus::ACCESS_DENIED.into());
@@ -365,7 +368,7 @@ impl Connection {
                 session.acceptor = None;
                 session.expires_at = config.session_lifetime.map(|d| Instant::now() + d);
                 info!(user, session_id, "session reauthenticated");
-                let mut flags = SessionFlags::empty();
+                let mut flags = unproven;
                 if session.encrypt_data {
                     flags |= SessionFlags::ENCRYPT_DATA;
                 }
@@ -373,7 +376,7 @@ impl Connection {
                     session_flags: flags,
                     security_buffer: token,
                 }));
-                reply.force_sign = true;
+                reply.force_sign = !session.unproven;
                 reply
             }
             Ok(AuthStep::Done {
@@ -381,11 +384,12 @@ impl Connection {
                 user,
                 session_key,
                 domain,
+                unproven,
             }) => {
-                let known = config.find_user(&user).is_some();
+                let known = !unproven.is_empty() || config.find_user(&user).is_some();
                 let user = identity(domain.as_deref(), user);
                 let encrypt = config.encrypt_sessions && !transport_security;
-                if !known || (encrypt && cipher.is_none()) {
+                if !known || (encrypt && (cipher.is_none() || !unproven.is_empty())) {
                     debug!(user, known, "session rejected");
                     self.sessions.remove(&session_id);
                     let status = if known {
@@ -399,13 +403,14 @@ impl Connection {
                 let keys = SessionKeys::derive(dialect, &session_key, preauth, cipher, signing);
                 session.keys = Some(keys);
                 session.acceptor = None;
-                session.signing_required =
-                    config.require_signing || request.security_mode.contains(SecurityMode::SIGNING_REQUIRED);
+                session.unproven = !unproven.is_empty();
+                session.signing_required = !session.unproven
+                    && (config.require_signing || request.security_mode.contains(SecurityMode::SIGNING_REQUIRED));
                 session.encrypt_data = encrypt;
                 session.expires_at = config.session_lifetime.map(|d| Instant::now() + d);
                 info!(user, session_id, ?dialect, "session established");
                 session.user = user;
-                let mut flags = SessionFlags::empty();
+                let mut flags = unproven;
                 if encrypt {
                     flags |= SessionFlags::ENCRYPT_DATA;
                 }
@@ -413,7 +418,7 @@ impl Connection {
                     session_flags: flags,
                     security_buffer: token,
                 }));
-                reply.force_sign = dialect.is_smb3() || session.signing_required;
+                reply.force_sign = !session.unproven && (dialect.is_smb3() || session.signing_required);
                 reply
             }
             Err(error) => {
@@ -466,6 +471,9 @@ impl Connection {
         let session_id = header.session_id;
         let connection = self.id;
         let session = self.sessions.get(&session_id).ok_or(NtStatus::USER_SESSION_DELETED)?;
+        if session.unproven {
+            return Err(NtStatus::NOT_SUPPORTED.into());
+        }
         if session.dialect != dialect || !header.flags.contains(HeaderFlags::SIGNED) {
             return Err(NtStatus::INVALID_PARAMETER.into());
         }
@@ -521,6 +529,7 @@ impl Connection {
                 user: bound_user,
                 session_key,
                 domain,
+                ..
             }) => {
                 let bound_user = identity(domain.as_deref(), bound_user);
                 let binding = self.bindings.remove(&session_id).ok_or(NtStatus::INVALID_PARAMETER)?;
@@ -613,7 +622,9 @@ impl Connection {
 
     pub(crate) fn tree_connect(&mut self, session_id: u64, request: &TreeConnectRequest) -> HandlerResult {
         let negotiated = self.negotiated()?;
-        let can_encrypt = negotiated.dialect.is_smb3() && negotiated.cipher.is_some();
+        let can_encrypt = negotiated.dialect.is_smb3()
+            && negotiated.cipher.is_some()
+            && !self.channel_session(session_id).is_some_and(|session| session.unproven);
         let name = request
             .path
             .trim_end_matches('\\')
@@ -919,6 +930,7 @@ impl Connection {
                 .break_parent(&path, Actor::of_request(client_guid, requested));
         }
         if action == CreateAction::CREATED {
+            self.security.forget(&path);
             self.changes.one(&path, FileAction::ADDED, name_filter(is_dir));
         } else if action != CreateAction::OPENED {
             self.changes.one(
@@ -2102,6 +2114,9 @@ impl Connection {
             .as_ref()
             .map(|s| s.name.clone())
             .unwrap_or_default();
+        if request.info_type == InfoType::SECURITY {
+            return self.query_security(session_id, tree_id, request);
+        }
         let oplocks = Arc::clone(&self.oplocks);
         let open = self.open(session_id, tree_id, request.file_id)?;
         let metadata = fs::metadata(&open.path).map_err(|e| status_from_io(&e))?;
@@ -2233,6 +2248,79 @@ impl Connection {
         finish_query(buffer, false, request.output_buffer_length, minimum)
     }
 
+    /// [MS-SMB2] 3.3.5.20.3.
+    fn query_security(&mut self, session_id: u64, tree_id: u32, request: &QueryInfoRequest) -> HandlerResult {
+        let is_311 = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|negotiated| negotiated.dialect == Dialect::SMB_3_1_1);
+        let security = Arc::clone(&self.security);
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        let parts = SecurityInformation::from_bits_retain(request.additional_information);
+        let mut needed = AccessMask::empty();
+        needed.set(
+            AccessMask::ACCESS_SYSTEM_SECURITY,
+            parts.contains(SecurityInformation::SACL),
+        );
+        needed.set(
+            AccessMask::READ_CONTROL,
+            !parts.difference(SecurityInformation::SACL).is_empty(),
+        );
+        if !open.access.contains(needed) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let buffer = security.get(&open.path).encode(parts);
+        if buffer.len() <= request.output_buffer_length as usize {
+            return Ok(Reply::ok(ResponseBody::QueryInfo(OutputBufferResponse { buffer })));
+        }
+        // Never a part of it: the client learns the size it takes, in an error context with 3.1.1.
+        let mut error_data = Vec::new();
+        if is_311 {
+            error_data.extend_from_slice(&4u32.to_le_bytes());
+            error_data.extend_from_slice(&0u32.to_le_bytes());
+        }
+        error_data.extend_from_slice(&u32::try_from(buffer.len()).unwrap_or(u32::MAX).to_le_bytes());
+        Ok(Reply::with_status(
+            NtStatus::BUFFER_TOO_SMALL,
+            ResponseBody::Error(ErrorResponse {
+                error_context_count: u8::from(is_311),
+                error_data,
+            }),
+        ))
+    }
+
+    /// [MS-SMB2] 3.3.5.21.3.
+    fn set_security(&mut self, session_id: u64, tree_id: u32, request: &SetInfoRequest) -> HandlerResult {
+        let security = Arc::clone(&self.security);
+        let changes = self.changes.clone();
+        let oplocks = Arc::clone(&self.oplocks);
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        let parts = SecurityInformation::from_bits_retain(request.additional_information);
+        // Windows looks at the descriptor before the access.
+        let descriptor = SecurityDescriptor::decode(&request.buffer)
+            .and_then(|given| security.get(&open.path).with(parts, given))
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
+        let ownership = SecurityInformation::OWNER | SecurityInformation::GROUP | SecurityInformation::LABEL;
+        let mut needed = AccessMask::empty();
+        needed.set(
+            AccessMask::ACCESS_SYSTEM_SECURITY,
+            parts.contains(SecurityInformation::SACL),
+        );
+        needed.set(AccessMask::WRITE_DAC, parts.contains(SecurityInformation::DACL));
+        needed.set(AccessMask::WRITE_OWNER, parts.intersects(ownership));
+        if !open.access.contains(needed) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        security.set(&open.path, descriptor);
+        let owner = Owner {
+            connection: open.owner,
+            file: request.file_id.volatile,
+        };
+        oplocks.break_parent(&open.path, oplocks.actor(&open.path, owner));
+        changes.one(&open.path, FileAction::MODIFIED, CompletionFilter::SECURITY);
+        Ok(Reply::ok(ResponseBody::SetInfo))
+    }
+
     pub(crate) fn set_info(&mut self, session_id: u64, tree_id: u32, request: &SetInfoRequest) -> HandlerResult {
         let break_timeout = self.config.oplock_break_timeout;
         let share = self
@@ -2242,6 +2330,9 @@ impl Connection {
             .ok_or(NtStatus::INVALID_HANDLE)?;
         if share.read_only {
             return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if request.info_type == InfoType::SECURITY {
+            return self.set_security(session_id, tree_id, request);
         }
         if request.info_type != InfoType::FILE {
             return Err(NtStatus::NOT_SUPPORTED.into());
@@ -2447,6 +2538,7 @@ impl Connection {
         let renamed = self.changes.seq();
         // The opens under the old path, of every session, follow the rename.
         self.locks.renamed(&source, &target);
+        self.security.renamed(&source, &target);
         self.oplocks.renamed(&source, &target);
         for session in self.sessions.values_mut() {
             for open in session.opens.values_mut() {

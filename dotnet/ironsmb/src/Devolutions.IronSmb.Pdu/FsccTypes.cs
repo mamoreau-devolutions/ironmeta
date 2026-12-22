@@ -145,6 +145,29 @@ public enum InfoType : byte
     Quota = 0x04,
 }
 
+/// <summary>
+/// Parts of a security descriptor, in the <c>AdditionalInformation</c> of QUERY_INFO and SET_INFO ([MS-SMB2] 2.2.37).
+/// </summary>
+[Flags]
+public enum SecurityInformation : uint
+{
+    None = 0,
+    Owner = 0x0000_0001,
+    Group = 0x0000_0002,
+
+    /// <summary>The access control list.</summary>
+    Dacl = 0x0000_0004,
+
+    /// <summary>The audit list, which takes <see cref="AccessMask.AccessSystemSecurity"/>.</summary>
+    Sacl = 0x0000_0008,
+
+    /// <summary>The integrity label.</summary>
+    Label = 0x0000_0010,
+    Attribute = 0x0000_0020,
+    Scope = 0x0000_0040,
+    Backup = 0x0001_0000,
+}
+
 /// <summary>File information classes ([MS-FSCC] 2.4).</summary>
 public enum FileInformationClass : byte
 {

@@ -19,7 +19,10 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   compresses the READ responses asked for, and the relay proxy reads compressed frames
 - **Authentication**: NTLM, Kerberos and Negotiate (SPNEGO). The security library is chosen for each session:
   [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can also log in as the
-  current user)
+  current user). `Credentials::anonymous` (`--anonymous` in the CLI) logs in as nobody, on every platform, and
+  a user the server does not know may get a guest's session (`SessionInfo::is_guest`): nothing signs or encrypts
+  either, so a client that requires that refuses them. `Error::is_logon_failure` tells a refused user from other
+  failures
 - **Kerberos through a KDC proxy** ([MS-KKDCP]): a `https://` KDC URL (`Credentials::kdc_url`, or `--kdc` in
   the CLI) sends the Kerberos exchanges over HTTPS, as through a Devolutions Gateway or a Windows KDC proxy.
   `Client::with_kdc_proxy(KdcProxyOptions)` adds a trusted CA, or trusts only that CA (`exclude_system_roots`;
@@ -48,6 +51,14 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   is sent again), or on demand with the same or new credentials
 - **Locks and cancel**: byte-range locks (shared or exclusive, blocking or not); dropping a request future,
   or a request timeout, sends SMB2 CANCEL
+- **Timeouts** (`ironsmb-tokio`): a request that the server does not answer fails after a minute
+  (`ClientConfig::request_timeout`). The time starts again as the server answers the requests ahead of it, so a
+  slow link is no failure. A connection has 30 seconds to be made and negotiated
+  (`ClientConfig::connect_timeout`). Locks that wait, change notifications, what is done with a named pipe and
+  `Session::request_raw` have no timeout: drop their future. `ironsmb-async` has no timer, and so no timeout
+- **Access control lists**: `File::security` and `File::set_security` read and replace the owner, the group and the
+  lists of a file or directory, as a self-relative security descriptor ([MS-DTYP] 2.4.6). The test server keeps
+  them without enforcing them
 - **DFS**: DFS shares (`SMB2_FLAGS_DFS_OPERATIONS` paths), referrals (`FSCTL_DFS_GET_REFERRALS`, versions 1
   to 4) and a resolver that follows links across shares and servers, and domain-based namespaces
   (`\\domain\namespace`: a DC referral to the domain, then a root referral from one of its DCs; `SYSVOL` and
@@ -178,6 +189,9 @@ docker compose -f testsuite/docker-compose.yml up -d --build --wait
 IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=alice \
   IRONSMB_TEST_PASSWORD=Wonderland-2026 cargo test -p ironsmb-testsuite remote
 ```
+
+`samba-guest` of the same file lets in guests and anonymous users: `IRONSMB_TEST_GUEST_SERVER=localhost:4447
+IRONSMB_TEST_GUEST_SHARE=public`.
 
 With the same variables, `cargo test -p ironsmb-proxy --test proxy live_` goes to that server through the relay
 and the terminating proxy.

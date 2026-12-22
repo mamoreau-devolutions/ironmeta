@@ -10,6 +10,7 @@ mod locks;
 mod notify;
 mod oplocks;
 mod pipe;
+mod security;
 mod server;
 
 pub use auth::{Acceptor, AuthStep};

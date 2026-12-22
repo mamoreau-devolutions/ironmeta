@@ -39,6 +39,20 @@ A request that the server does not answer fails with a `TimeoutException` after 
 on a slow link, the time starts again as the server answers the requests ahead of it. Locks that wait, change notifications and
 what is done with a named pipe have no timeout: cancel them.
 
+### Access control lists
+
+`SmbFile.GetSecurityAsync` and `SetSecurityAsync` read and replace the owner, the group and the lists of a file or directory.
+Both work on the bytes of a self-relative security descriptor, which `RawSecurityDescriptor` understands on Windows. The
+file has to be open with the rights for it:
+
+```csharp
+await using var file = await tree.OpenAsync("a.txt", new() { Access = AccessMask.ReadControl | AccessMask.WriteDac });
+var descriptor = await file.GetSecurityAsync();
+await file.SetSecurityAsync(SecurityInformation.Dacl, descriptor);
+```
+
+The test server keeps them, and does not enforce them.
+
 ### Transfers
 
 The library moves files, not folders. What a file explorer adds is in `FileExplorerTests`, made of the public API only:
@@ -137,9 +151,7 @@ key derivation, which .NET does not have in this form, are written over its AES 
   NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
 - There is no workstation name, and no certificate authority for the KDC proxy among the
   options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
-- A connection attempt times out after 30 seconds, and a request after one minute, unless told otherwise; Rust has no such
-  default, and its request timeout also ends locks and notifications.
-- Rust has no anonymous login.
+- An empty user name is an error; in Rust it is the current user on Windows.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.
 - `DfsResolver` reaches the servers that referrals name through `SmbClientOptions.Connector`, which takes the place of Rust's
   address resolver.

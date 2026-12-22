@@ -230,6 +230,24 @@ impl InfoType {
     pub const QUOTA: Self = Self(0x04);
 }
 
+bitflags! {
+    /// Parts of a security descriptor, in the `AdditionalInformation` of QUERY_INFO and SET_INFO ([MS-SMB2] 2.2.37).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct SecurityInformation: u32 {
+        const OWNER = 0x0000_0001;
+        const GROUP = 0x0000_0002;
+        /// The access control list.
+        const DACL = 0x0000_0004;
+        /// The audit list, which takes [`AccessMask::ACCESS_SYSTEM_SECURITY`].
+        const SACL = 0x0000_0008;
+        /// The integrity label.
+        const LABEL = 0x0000_0010;
+        const ATTRIBUTE = 0x0000_0020;
+        const SCOPE = 0x0000_0040;
+        const BACKUP = 0x0001_0000;
+    }
+}
+
 /// File information classes ([MS-FSCC] 2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FileInformationClass(pub u8);

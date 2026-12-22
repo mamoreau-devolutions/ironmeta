@@ -48,6 +48,11 @@ impl Error {
         }
     }
 
+    /// `true` when the server refused the user; [`Error::status`] tells why.
+    pub fn is_logon_failure(&self) -> bool {
+        matches!(self, Self::Connector(e) if e.is_logon_failure())
+    }
+
     /// `true` when the error means the file or directory does not exist.
     pub fn is_not_found(&self) -> bool {
         matches!(

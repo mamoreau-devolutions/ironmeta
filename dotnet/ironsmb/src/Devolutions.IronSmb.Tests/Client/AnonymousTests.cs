@@ -16,6 +16,22 @@ public class AnonymousTests
     {
         // The server requires signing, which such a session cannot do.
         await using var server = Start(new() { RequireSigning = true });
+        await AnonymousAsync(server, dialect);
+    }
+
+    [SkippableTheory]
+    [MemberData(nameof(AllDialects))]
+    public async Task WithTheRustServer(Dialect dialect)
+    {
+        await using var server = await RustServer.StartAsync(
+            new() { RequireSigning = true, AllowAnonymous = true });
+        await AnonymousAsync(server, dialect);
+        await using var guests = await RustServer.StartAsync(new() { UnknownUsersAreGuests = true });
+        await GuestsAsync(guests, dialect);
+    }
+
+    private static async Task AnonymousAsync(TestServer server, Dialect dialect)
+    {
         var client = await server.ConnectAsync(o => o.WithDialectRange(dialect, dialect));
         var session = await client.AuthenticateAsync(SmbCredential.Anonymous);
         Assert.True(session.Info is { IsAnonymous: true, IsGuest: false, Keys: null });
@@ -44,6 +60,11 @@ public class AnonymousTests
     public async Task Guests(Dialect dialect)
     {
         await using var server = Start();
+        await GuestsAsync(server, dialect);
+    }
+
+    private static async Task GuestsAsync(TestServer server, Dialect dialect)
+    {
         var client = await server.ConnectAsync(o => o.WithDialectRange(dialect, dialect));
         foreach (var password in new[] { "", "anything" })
         {
@@ -91,7 +112,7 @@ public class AnonymousTests
     }
 
     private static LocalServer Start(ServerSetup? setup = null) => LocalServer.Start(
-        setup, options => options with { AllowAnonymous = true, UnknownUsersAreGuests = true });
+        (setup ?? new()) with { AllowAnonymous = true, UnknownUsersAreGuests = true });
 
     private static async Task UseAsync(SmbSession session)
     {

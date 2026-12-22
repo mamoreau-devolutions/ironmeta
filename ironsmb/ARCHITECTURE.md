@@ -69,7 +69,8 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 
 The SSPI layer wraps sspi-rs (`Negotiate`, with NTLM and Kerberos, and a blocking KDC client) and, on Windows,
 the system SSPI (`AcquireCredentialsHandleW` / `InitializeSecurityContextW`, including the current user's
-credentials). Kerberos steps may block on the KDC, so the Tokio driver runs the sync steps on a blocking thread;
+credentials). An anonymous login needs neither: `anonymous` holds the two constant tokens of its NTLM exchange.
+Kerberos steps may block on the KDC, so the Tokio driver runs the sync steps on a blocking thread;
 the futures driver uses the async steps instead. `KdcClient` reaches the KDC over TCP or UDP; KDC proxy URLs need
 an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `fetch` in the browser.
 
@@ -87,6 +88,9 @@ an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `
   requests wait meanwhile) and is sent again. The session keys do not change.
 - Cancel: a request whose future is dropped before its response arrives is cancelled with SMB2 CANCEL, using
   the `AsyncId` of its interim response when it got one.
+- Timeouts: each request has a deadline among the state of its connection, put off when a request with a lower
+  message id is answered. A request that waits for something else than the server (`Request::waits`) has none;
+  `rpc` times its exchanges itself.
 - `DfsResolver`: referral requests over `IPC$` and one session per server, following links until a share
   that is not DFS, or the DFS root itself, holds the path. A first component that answers a DC referral is a
   domain (kept in a DomainCache with its DCs): the root referral goes to one of its DCs, and the root target

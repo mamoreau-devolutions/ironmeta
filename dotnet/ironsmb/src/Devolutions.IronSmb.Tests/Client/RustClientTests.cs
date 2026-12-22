@@ -60,6 +60,18 @@ public class RustClientTests
     }
 
     [SkippableFact]
+    public async Task LogsInAsNobodyAndAsAGuest()
+    {
+        await using var server = LocalServer.Start(new() { AllowAnonymous = true, UnknownUsersAreGuests = true });
+        await File.WriteAllTextAsync(server.PathOf("a.txt"), "content");
+        string[][] logins = [["--anonymous"], ["--user", "visitor", "--password", "x", "--sspi", "sspi-rs"]];
+        foreach (var login in logins)
+        {
+            Assert.Equal("content", await RunAsync(server.Address, "cat", @"data\a.txt", login));
+        }
+    }
+
+    [SkippableFact]
     public async Task FollowsDfsLinks()
     {
         await using var target = LocalServer.Start();
@@ -90,15 +102,19 @@ public class RustClientTests
             server.Address, TestServer.User, TestServer.Password, command, $@"{share}{path}", options);
 
     /// <summary>Runs a command on <c>share\path</c>; returns what it printed.</summary>
-    internal static async Task<string> RunAsync(
-        IPEndPoint address, string user, string password, string command, string path, params string[] options)
+    internal static Task<string> RunAsync(
+        IPEndPoint address, string user, string password, string command, string path, params string[] options) =>
+        RunAsync(
+            address,
+            command,
+            path,
+            [.. options, "--user", user, "--password", password, "--sspi", "sspi-rs"]);
+
+    private static async Task<string> RunAsync(IPEndPoint address, string command, string path, string[] options)
     {
         var program = Environment.GetEnvironmentVariable(Variable);
         Skip.If(string.IsNullOrEmpty(program), $"{Variable} is not set");
-        string[] arguments =
-        [
-            command, $@"\\{address}\{path}", .. options, "--user", user, "--password", password, "--sspi", "sspi-rs",
-        ];
+        string[] arguments = [command, $@"\\{address}\{path}", .. options];
         using var process = new Process
         {
             StartInfo = new ProcessStartInfo(program!, arguments)

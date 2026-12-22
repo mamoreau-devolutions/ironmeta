@@ -180,6 +180,7 @@ internal sealed partial class ServerConnection
             _state.BreakParent(path, requester);
             if (action == CreateAction.Created)
             {
+                _state.SetSecurity(path, null);
                 _state.Record(ServerState.NameFilter(metadata.IsDirectory), (path, FileAction.Added));
             }
             else

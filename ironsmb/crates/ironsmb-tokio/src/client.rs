@@ -97,15 +97,28 @@ fn default_network() -> Arc<dyn NetworkClient + Send + Sync> {
     }
 }
 
+/// The result of `future`, unless it takes longer than `timeout`.
+async fn within<T>(timeout: Option<Duration>, future: impl Future<Output = Result<T>>) -> Result<T> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, future)
+            .await
+            .unwrap_or(Err(Error::Timeout)),
+        None => future.await,
+    }
+}
+
 impl Client {
     /// Connects over TCP and negotiates. `server_name` is the host name (for the SPN and the share paths).
     pub async fn connect(addr: impl ToSocketAddrs, server_name: &str, config: ClientConfig) -> Result<Self> {
-        let stream = TcpStream::connect(addr).await?;
-        prepare_socket(&stream)?;
-        let peer = stream.peer_addr().ok();
-        let mut client = Self::connect_stream(stream, server_name, config).await?;
-        client.peer = peer;
-        Ok(client)
+        within(config.connect_timeout, async {
+            let stream = TcpStream::connect(addr).await?;
+            prepare_socket(&stream)?;
+            let peer = stream.peer_addr().ok();
+            let mut client = Self::connect_stream_with(stream, server_name, config, false).await?;
+            client.peer = peer;
+            Ok(client)
+        })
+        .await
     }
 
     /// Connects over QUIC ([MS-SMB2] 2.1, UDP port 443 unless `addr` says otherwise) and negotiates SMB 3.1.1,
@@ -118,13 +131,17 @@ impl Client {
         config: ClientConfig,
         options: &crate::quic::QuicOptions,
     ) -> Result<Self> {
-        let addr = tokio::net::lookup_host(addr)
-            .await?
-            .next()
-            .ok_or_else(|| Error::InvalidInput(String::from("the address resolves to nothing")))?;
-        let stream = crate::quic::connect(addr, server_name, options).await?;
-        let mut client =
-            Self::connect_stream_with(stream, server_name, config, options.accept_transport_security).await?;
+        let (addr, mut client) = within(config.connect_timeout, async {
+            let addr = tokio::net::lookup_host(addr)
+                .await?
+                .next()
+                .ok_or_else(|| Error::InvalidInput(String::from("the address resolves to nothing")))?;
+            let stream = crate::quic::connect(addr, server_name, options).await?;
+            let client =
+                Self::connect_stream_with(stream, server_name, config, options.accept_transport_security).await?;
+            Ok((addr, client))
+        })
+        .await?;
         client.quic = Some((addr, Arc::new(options.clone())));
         if client.info.dialect != Dialect::SMB_3_1_1 {
             return Err(Error::InvalidInput(format!(
@@ -182,7 +199,11 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
-        Self::connect_stream_with(stream, server_name, config, false).await
+        within(
+            config.connect_timeout,
+            Self::connect_stream_with(stream, server_name, config, false),
+        )
+        .await
     }
 
     /// [`Client::connect_stream`], offering the transport's security in place of SMB encryption when
@@ -270,8 +291,8 @@ impl Client {
         self.info.dialect
     }
 
-    /// Sets a timeout for each request of this connection (by default [`ClientConfig::request_timeout`]); the
-    /// connections made from it later (channels, reconnections) take the configuration's.
+    /// Sets the timeout of the requests of this connection (by default [`ClientConfig::request_timeout`], which tells
+    /// how it counts and which requests have none); the connections made from it later (channels, reconnections) take the configuration's.
     pub fn set_request_timeout(&self, timeout: Option<Duration>) {
         self.connection.set_request_timeout(timeout);
     }
@@ -647,7 +668,8 @@ impl Session {
     ///
     /// `tree_id` is 0 for requests outside a tree. The request is encrypted when the session is, or when `encrypt`
     /// is set (a tree whose TREE_CONNECT response asked for it). The credit charge follows the body's payload.
-    /// Dropping the future cancels the request.
+    /// Dropping the future cancels the request. It has no timeout: the client whose request it is knows how long to
+    /// wait.
     pub async fn request_raw(
         &self,
         body: RequestBody,
@@ -657,7 +679,7 @@ impl Session {
     ) -> Result<RawResponse> {
         let payload_size = body.payload_size();
         let response = self
-            .send_with_flags(body, tree_id, encrypt, payload_size, flags)
+            .send_inner(body, tree_id, encrypt, payload_size, flags, false, true)
             .await?;
         Ok(RawResponse {
             header: response.header,
@@ -688,7 +710,7 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
     ) -> Result<Response> {
-        self.send_inner(body, tree_id, encrypt, payload_size, flags, false)
+        self.send_inner(body, tree_id, encrypt, payload_size, flags, false, false)
             .await
     }
 
@@ -700,10 +722,25 @@ impl Session {
         encrypt: bool,
         payload_size: usize,
     ) -> Result<Response> {
-        self.send_inner(body, tree_id, encrypt, payload_size, HeaderFlags::empty(), true)
+        self.send_inner(body, tree_id, encrypt, payload_size, HeaderFlags::empty(), true, false)
             .await
     }
 
+    /// Like [`Session::send`], for a request that waits for something else than the server: it has no timeout.
+    pub(crate) async fn send_waiting(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+        compress: bool,
+    ) -> Result<Response> {
+        let flags = HeaderFlags::empty();
+        self.send_inner(body, tree_id, encrypt, payload_size, flags, compress, true)
+            .await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "what the other senders have in common")]
     async fn send_inner(
         &self,
         body: RequestBody,
@@ -712,6 +749,7 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
         compress: bool,
+        waits: bool,
     ) -> Result<Response> {
         let mut replays = Replays::new(flags);
         let mut flags = flags;
@@ -722,6 +760,7 @@ impl Session {
             let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
             request.flags = flags;
             request.compress = compress;
+            request.waits = waits;
             request.gate = Some(gate);
             let in_flight = InFlight::new(&channel.state);
             let result = channel.client.connection.send(request).await;
@@ -758,6 +797,7 @@ impl Session {
         let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
         request.flags = flags;
         request.compress = compress;
+        request.waits = waits;
         request.gate = Some(gate);
         let _in_flight = InFlight::new(&channel.state);
         channel.client.connection.send(request).await
@@ -818,6 +858,7 @@ impl Session {
                 None
             },
             gate: None,
+            waits: false,
         }
     }
 
@@ -960,7 +1001,9 @@ impl Session {
     /// Connects to `addr` (one of [`Session::network_interfaces`], say) with the session's configuration and
     /// binds the new connection to the session (see [`Session::bind`]).
     pub async fn add_channel(&self, addr: SocketAddr) -> Result<Client> {
-        self.add_channel_over(TcpStream::connect(addr).await?).await
+        let connecting = async { Ok(TcpStream::connect(addr).await?) };
+        let stream = within(self.client.config.connect_timeout, connecting).await?;
+        self.add_channel_over(stream).await
     }
 
     /// [`Session::add_channel`] over a connected socket.
@@ -1324,6 +1367,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_says_nothing_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ClientConfig {
+            connect_timeout: Some(Duration::from_millis(100)),
+            ..ClientConfig::default()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), Client::connect(addr, "server", config))
+            .await
+            .expect("the timeout of the connection");
+        assert!(matches!(result, Err(Error::Timeout)));
+    }
 
     /// Without probes, a server that vanished would leave a watch waiting forever.
     #[tokio::test]

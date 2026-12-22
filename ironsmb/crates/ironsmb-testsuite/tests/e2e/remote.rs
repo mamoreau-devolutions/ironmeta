@@ -13,6 +13,9 @@
 //!
 //! Without `IRONSMB_TEST_SERVER`, the tests pass without doing anything.
 //!
+//! The guest test runs when `IRONSMB_TEST_GUEST_SERVER` and `IRONSMB_TEST_GUEST_SHARE` name a share for guests and
+//! anonymous users (`samba-guest` in `testsuite/docker-compose.yml`: `localhost:4447`, share `public`).
+//!
 //! The Kerberos test runs against an Active Directory domain controller when `IRONSMB_TEST_KERBEROS_SERVER`
 //! is set, with `IRONSMB_TEST_KERBEROS_USER` (`user@REALM`), `IRONSMB_TEST_KERBEROS_PASSWORD`,
 //! `IRONSMB_TEST_KERBEROS_SPN`, `IRONSMB_TEST_KERBEROS_SHARE` and `IRONSMB_TEST_KDC_URLS`: the KDC URLs to try,
@@ -28,11 +31,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ironsmb_server::Dialect;
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::pdu::NtStatus;
+use ironsmb_tokio::pdu::fscc::{AccessMask, SecurityInformation};
 use ironsmb_tokio::{
     Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, KdcProxyOptions, OpenOptions, Tree,
 };
 
 use crate::common::{credentials_for, init_tracing, pattern, severable_client};
+use crate::security::{EVERYTHING, parts_of, with_list};
 
 pub(crate) struct Target {
     pub(crate) address: String,
@@ -281,6 +286,37 @@ async fn remote_dfs() {
     let tree = connect(&target, ClientConfig::default()).await.expect("connect");
     assert_eq!(tree.read_file(&name).await.expect("read through the share"), b"via dfs");
     tree.remove_file(&name).await.expect("rm");
+}
+
+#[tokio::test]
+async fn remote_access_control_lists() {
+    let Some(target) = target() else { return };
+    let Some(tree) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let dir = unique_dir("acl");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let path = format!("{dir}/a.txt");
+    tree.write_file(&path, b"x").await.expect("write");
+    let options = OpenOptions::new().access(AccessMask::READ_CONTROL | AccessMask::WRITE_DAC);
+    let file = tree.open(&path, &options).await.expect("open");
+    let (owner, original) = parts_of(&file.security(EVERYTHING).await.expect("security"));
+    assert!(!owner.is_empty() && !original.is_empty());
+    file.set_security(SecurityInformation::DACL, with_list(1))
+        .await
+        .expect("set the list");
+    // Samba has POSIX permissions, and makes a list of them.
+    let changed = file.security(EVERYTHING).await.expect("security");
+    let everyone = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    assert!(changed.windows(everyone.len()).any(|part| part == everyone));
+    let error = file
+        .set_security(SecurityInformation::OWNER, changed)
+        .await
+        .expect_err("no WRITE_OWNER");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED));
+    file.close().await.expect("close");
+    tree.remove_file(&path).await.expect("rm");
+    tree.remove_directory(&dir).await.expect("rmdir");
 }
 
 #[tokio::test]
@@ -801,6 +837,39 @@ async fn remote_quic() {
         tree.remove_file(&path).await.expect("rm");
         tree.remove_directory(&dir).await.expect("rmdir");
         session.logoff().await.expect("logoff");
+    }
+}
+
+/// Nobody, and a user that the server does not know: `IRONSMB_TEST_GUEST_SERVER` (`host:port`) lets both into
+/// `IRONSMB_TEST_GUEST_SHARE`.
+#[tokio::test]
+async fn remote_anonymous_and_guest() {
+    let Some(server) = std::env::var("IRONSMB_TEST_GUEST_SERVER")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    init_tracing();
+    let share = std::env::var("IRONSMB_TEST_GUEST_SHARE").expect("IRONSMB_TEST_GUEST_SHARE is not set");
+    let host = server.rsplit_once(':').map_or(server.as_str(), |(host, _)| host);
+    for dialect in Dialect::ALL {
+        for credentials in [Credentials::anonymous(), credentials_for("no-such-user", "")] {
+            let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+            let client = Client::connect(server.as_str(), host, config).await.expect("connect");
+            let session = client.authenticate(&credentials).await.expect("authenticate");
+            let info = session.info();
+            assert!(info.keys.is_none());
+            assert!(info.is_guest() || (credentials.anonymous && info.is_anonymous()));
+            let shares = session.list_shares().await.expect("shares");
+            assert!(shares.iter().any(|s| s.name == share), "{shares:?}");
+            let tree = session.tree_connect(&share).await.expect("tree connect");
+            let path = unique_dir("nobody");
+            tree.write_file(&path, b"from nobody").await.expect("write");
+            assert_eq!(tree.read_file(&path).await.expect("read"), b"from nobody");
+            tree.remove_file(&path).await.expect("remove");
+            session.logoff().await.expect("logoff");
+        }
     }
 }
 

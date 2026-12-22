@@ -20,7 +20,7 @@ use sspi::{
 
 use crate::config::{Credentials, SspiBackend, SspiPackage};
 use crate::network::{AsyncNetworkClient, Blocking, now};
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, anonymous};
 
 const KDC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KDC_PORT: u16 = 88;
@@ -42,6 +42,8 @@ struct PortableContext {
 }
 
 enum Provider {
+    /// The number of rounds done.
+    Anonymous(u8),
     Portable(Box<PortableContext>),
     #[cfg(windows)]
     System(Box<crate::system_sspi::SystemContext>),
@@ -59,6 +61,7 @@ pub struct SspiSession {
 impl core::fmt::Debug for SspiSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let backend = match self.provider {
+            Provider::Anonymous(_) => "anonymous",
             Provider::Portable(_) => "sspi-rs",
             #[cfg(windows)]
             Provider::System(_) => "system",
@@ -79,6 +82,15 @@ impl SspiSession {
         client_computer_name: &str,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> ConnectorResult<Self> {
+        if credentials.anonymous {
+            return Ok(Self {
+                provider: Provider::Anonymous(0),
+                target,
+                network,
+                complete: false,
+                kerberos_possible: false,
+            });
+        }
         let backend = credentials.backend.resolve(credentials);
         tracing::debug!(?backend, package = ?credentials.package, %target, "starting SSPI");
         let kerberos_possible = credentials.package != SspiPackage::Ntlm;
@@ -200,6 +212,14 @@ impl SspiSession {
         network: Option<&dyn AsyncNetworkClient>,
     ) -> ConnectorResult<SspiOutput> {
         let (status, token) = match &mut self.provider {
+            Provider::Anonymous(rounds) => {
+                *rounds += 1;
+                match rounds {
+                    1 => (SecurityStatus::ContinueNeeded, anonymous::first_token()),
+                    2 => (SecurityStatus::Ok, anonymous::last_token()),
+                    _ => return Err(ConnectorError::InvalidState("the authentication is complete")),
+                }
+            }
             Provider::Portable(ctx) => {
                 let blocking_client = Arc::clone(&self.network);
                 let blocking = Blocking(blocking_client.as_ref());
@@ -237,6 +257,8 @@ impl SspiSession {
     /// The session key of the established context (`SECPKG_ATTR_SESSION_KEY`).
     pub fn session_key(&self) -> ConnectorResult<Vec<u8>> {
         match &self.provider {
+            // All zeros, which protects nothing ([MS-NLMP] 5.1).
+            Provider::Anonymous(_) => Err(ConnectorError::InvalidState("an anonymous session has no key")),
             Provider::Portable(ctx) => {
                 use secrecy::ExposeSecret as _;
                 let keys = ctx.provider.query_context_session_key()?;

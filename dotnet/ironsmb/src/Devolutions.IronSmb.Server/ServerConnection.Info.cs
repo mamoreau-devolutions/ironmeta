@@ -16,7 +16,7 @@ internal sealed partial class ServerConnection
     private const uint VolumeSerialNumber = 0x1BAD_5EED;
 
     /// <summary><c>FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK</c>.</summary>
-    private const uint FileSystemAttributes = 0x0000_0007;
+    private const uint FileSystemAttributes = 0x0000_000F;
 
     private static Reply QueryDirectory(in Request request, QueryDirectoryRequest query)
     {
@@ -112,7 +112,7 @@ internal sealed partial class ServerConnection
         return entries;
     }
 
-    private static Reply QueryInfo(in Request request, QueryInfoRequest query)
+    private Reply QueryInfo(in Request request, QueryInfoRequest query)
     {
         var open = FindOpen(request, query.FileId);
         if (open.File is not { } file)
@@ -124,10 +124,73 @@ internal sealed partial class ServerConnection
         var metadata = FileMetadata.Get(file.Path);
         return query.InfoType switch
         {
+            InfoType.Security => QuerySecurity(query, open, file),
             InfoType.File => QueryFileInfo(query, open, metadata, open.DeleteOnClose || file.DeletePending),
             InfoType.Filesystem => QueryVolumeInfo(query, request.Tree.Share?.Name ?? ""),
             _ => throw new StatusException(NtStatus.NotSupported),
         };
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.20.3.</summary>
+    private Reply QuerySecurity(QueryInfoRequest query, Open open, ServerFile file)
+    {
+        var parts = (SecurityInformation)query.AdditionalInformation;
+        var needed = (parts.HasFlag(SecurityInformation.Sacl) ? AccessMask.AccessSystemSecurity : 0)
+            | ((parts & ~SecurityInformation.Sacl) != 0 ? AccessMask.ReadControl : 0);
+        if ((open.Access & needed) != needed)
+        {
+            throw new StatusException(NtStatus.AccessDenied);
+        }
+
+        var descriptor = _state.SecurityOf(file.Path).Encode(parts);
+        if ((uint)descriptor.Length <= query.OutputBufferLength)
+        {
+            return new Reply(new QueryInfoResponse { Buffer = descriptor });
+        }
+
+        // Never a part of it: the client learns the size it takes, in an error context with 3.1.1.
+        var isContext = Settled.Dialect == Dialect.Smb311;
+        var error = new WireWriter();
+        if (isContext)
+        {
+            error.WriteUInt32LittleEndian(sizeof(uint));
+            error.WriteUInt32LittleEndian(0);
+        }
+
+        error.WriteUInt32LittleEndian((uint)descriptor.Length);
+        return new Reply(
+            NtStatus.BufferTooSmall,
+            new ErrorResponse { ErrorContextCount = (byte)(isContext ? 1 : 0), ErrorData = error.WrittenMemory });
+    }
+
+    /// <summary>[MS-SMB2] 3.3.5.21.3.</summary>
+    private Reply SetSecurity(SetInfoRequest set, Open open, ServerFile file)
+    {
+        var parts = (SecurityInformation)set.AdditionalInformation;
+
+        // Windows looks at the descriptor before the access.
+        var descriptor = SecurityDescriptor.Decode(set.Buffer.Span) is { } given
+            ? _state.SecurityOf(file.Path).With(parts, given)
+            : null;
+        if (descriptor is null)
+        {
+            throw new StatusException(NtStatus.InvalidParameter);
+        }
+
+        const SecurityInformation Ownership =
+            SecurityInformation.Owner | SecurityInformation.Group | SecurityInformation.Label;
+        var needed = (parts.HasFlag(SecurityInformation.Sacl) ? AccessMask.AccessSystemSecurity : 0)
+            | (parts.HasFlag(SecurityInformation.Dacl) ? AccessMask.WriteDac : 0)
+            | ((parts & Ownership) != 0 ? AccessMask.WriteOwner : 0);
+        if ((open.Access & needed) != needed)
+        {
+            throw new StatusException(NtStatus.AccessDenied);
+        }
+
+        _state.SetSecurity(file.Path, descriptor);
+        _state.BreakParent(file.Path, open.Requester);
+        _state.Record(CompletionFilter.Security, (file.Path, FileAction.Modified));
+        return new Reply(new SetInfoResponse());
     }
 
     private static Reply QueryFileInfo(
@@ -279,13 +342,18 @@ internal sealed partial class ServerConnection
             throw new StatusException(NtStatus.AccessDenied);
         }
 
-        if (set.InfoType != InfoType.File)
+        if (set.InfoType is not (InfoType.File or InfoType.Security))
         {
             throw new StatusException(NtStatus.NotSupported);
         }
 
         var open = FindOpen(request, set.FileId);
         var file = open.File ?? throw new StatusException(NtStatus.InvalidParameter);
+        if (set.InfoType == InfoType.Security)
+        {
+            return SetSecurity(set, open, file);
+        }
+
         void Need(AccessMask access)
         {
             if ((open.Access & access) == 0)

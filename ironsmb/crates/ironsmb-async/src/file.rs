@@ -7,6 +7,7 @@ use ironsmb_connector::{DirectoryChanges, Metadata};
 use ironsmb_core::ReadCursor;
 use ironsmb_pdu::fscc::{
     DirectoryEntry, FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, InfoType,
+    SecurityInformation,
 };
 use ironsmb_pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
@@ -18,10 +19,16 @@ use ironsmb_pdu::{
 use crate::tree::Tree;
 use crate::{Error, Result};
 
-/// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
 /// The most `read_to_end` reserves up front.
 const PREALLOCATED: usize = 64 << 20;
 
+/// Enough for a security descriptor, but those with the longest lists.
+const SECURITY_BUFFER: u32 = 65536;
+
+/// Two lists of at most 64 KiB, and two identifiers.
+const LARGEST_SECURITY: u32 = 3 * 65536;
+
+/// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
 const PIPELINE_DEPTH: usize = 4;
 /// Output buffer of QUERY_DIRECTORY requests.
 const DIRECTORY_BUFFER: u32 = 65536;
@@ -250,12 +257,22 @@ impl File {
 
     /// Sends a QUERY_INFO request and returns the output buffer.
     pub async fn query_info(&self, info_type: InfoType, class: u8, output_buffer_length: u32) -> Result<Vec<u8>> {
+        self.query(info_type, class, output_buffer_length, 0).await
+    }
+
+    async fn query(
+        &self,
+        info_type: InfoType,
+        class: u8,
+        output_buffer_length: u32,
+        additional_information: u32,
+    ) -> Result<Vec<u8>> {
         let request = RequestBody::QueryInfo(QueryInfoRequest {
             info_type,
             file_info_class: class,
             output_buffer_length,
             input: Vec::new(),
-            additional_information: 0,
+            additional_information,
             flags: 0,
             file_id: self.file_id,
         });
@@ -271,16 +288,41 @@ impl File {
 
     /// Sends a SET_INFO request.
     pub async fn set_info(&self, info_type: InfoType, class: u8, buffer: Vec<u8>) -> Result<()> {
+        self.set(info_type, class, buffer, 0).await
+    }
+
+    async fn set(&self, info_type: InfoType, class: u8, buffer: Vec<u8>, additional_information: u32) -> Result<()> {
         let size = buffer.len();
         let request = RequestBody::SetInfo(SetInfoRequest {
             info_type,
             file_info_class: class,
-            additional_information: 0,
+            additional_information,
             file_id: self.file_id,
             buffer,
         });
         self.tree.send(&request, size).await?.check(Command::SetInfo)?;
         Ok(())
+    }
+
+    /// Parts of the security descriptor, in its self-relative form ([MS-DTYP] 2.4.6). The owner, the group and the
+    /// access control list need `READ_CONTROL`, which [`OpenOptions::read`](crate::OpenOptions::read) asks for.
+    pub async fn security(&self, parts: SecurityInformation) -> Result<Vec<u8>> {
+        let limit = self.tree.session().client().limits().max_transact;
+        let query = |size| self.query(InfoType::SECURITY, 0, size, parts.bits());
+        let size = SECURITY_BUFFER.min(limit);
+        match query(size).await {
+            Err(Error::Status { status, .. }) if status == NtStatus::BUFFER_TOO_SMALL && size < limit => {
+                query(LARGEST_SECURITY.min(limit)).await
+            }
+            result => result,
+        }
+    }
+
+    /// Replaces parts of the security descriptor with those of `descriptor`, which is self-relative. The access control
+    /// list needs `WRITE_DAC`; the owner and the group need `WRITE_OWNER`
+    /// ([`OpenOptions::access`](crate::OpenOptions::access)).
+    pub async fn set_security(&self, parts: SecurityInformation, descriptor: Vec<u8>) -> Result<()> {
+        self.set(InfoType::SECURITY, 0, descriptor, parts.bits()).await
     }
 
     /// Current attributes, times and size.

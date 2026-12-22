@@ -38,6 +38,67 @@ public abstract class FileTests
         await tree.Session.LogoffAsync();
     }
 
+    [SkippableTheory]
+    [MemberData(nameof(AllDialects))]
+    public async Task AccessControlLists(Dialect dialect)
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync(o => o.WithDialectRange(dialect, dialect));
+        var list = Descriptors.WithList(1);
+        await tree.WriteAllBytesAsync("a.txt", "content"u8.ToArray());
+        await using (var file = await tree.OpenAsync(
+            "a.txt", new() { Access = AccessMask.ReadControl | AccessMask.WriteDac | AccessMask.WriteOwner }))
+        {
+            var (owner, _) = Descriptors.PartsOf(await file.GetSecurityAsync());
+            Assert.NotEmpty(owner);
+
+            // The list changes, not the owner.
+            await file.SetSecurityAsync(SecurityInformation.Dacl, list);
+            Assert.Equal(list, (await file.GetSecurityAsync(SecurityInformation.Dacl)).ToArray());
+            var (sameOwner, changed) = Descriptors.PartsOf(await file.GetSecurityAsync());
+            Assert.Equal(owner, sameOwner);
+            Assert.Equal(Descriptors.PartsOf(list).Dacl, changed);
+            Assert.Empty(Descriptors.PartsOf(await file.GetSecurityAsync(SecurityInformation.Owner)).Dacl);
+
+            // Too long for the first buffer; with 2.0.2, for any.
+            await file.SetSecurityAsync(SecurityInformation.Dacl, Descriptors.WithList(3275));
+            if (dialect == Dialect.Smb202)
+            {
+                await FailsAsync(NtStatus.BufferTooSmall, () => file.GetSecurityAsync());
+            }
+            else
+            {
+                Assert.True((await file.GetSecurityAsync()).Length > 65536);
+            }
+
+            await FailsAsync(
+                NtStatus.InvalidParameter,
+                () => file.SetSecurityAsync(SecurityInformation.Dacl, new byte[10]));
+            await FailsAsync(
+                NtStatus.InvalidParameter, () => file.SetSecurityAsync(SecurityInformation.Owner, list));
+            await FailsAsync(NtStatus.AccessDenied, () => file.GetSecurityAsync(SecurityInformation.Sacl));
+            await file.SetSecurityAsync(SecurityInformation.Dacl, list);
+        }
+
+        await using (var file = await tree.OpenAsync("a.txt", new() { Access = AccessMask.ReadControl }))
+        {
+            await FailsAsync(NtStatus.AccessDenied, () => file.SetSecurityAsync(SecurityInformation.Dacl, list));
+        }
+
+        // They follow a rename, and go with the file.
+        await tree.RenameAsync("a.txt", "b.txt");
+        Assert.Equal(list, await ListOfAsync("b.txt"));
+        await tree.DeleteFileAsync("b.txt");
+        await tree.WriteAllBytesAsync("b.txt", "content"u8.ToArray());
+        Assert.NotEqual(list, await ListOfAsync("b.txt"));
+
+        async Task<byte[]> ListOfAsync(string path)
+        {
+            await using var file = await tree.OpenAsync(path, new() { Access = AccessMask.ReadControl });
+            return (await file.GetSecurityAsync(SecurityInformation.Dacl)).ToArray();
+        }
+    }
+
     [SkippableFact]
     public async Task HighestCommonDialectIsSelected()
     {

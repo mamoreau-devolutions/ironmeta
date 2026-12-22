@@ -31,6 +31,7 @@ Commands:
 Options:
   -u, --user <user>         user name (DOMAIN\\user or user@REALM); empty = current user (Windows)
   -p, --password <pass>     password (default: $IRONSMB_PASSWORD)
+      --anonymous           log in as nobody, instead of --user
       --package <name>      negotiate (default), ntlm or kerberos
       --sspi <library>      auto (default), sspi-rs or system
       --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
@@ -63,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
     let mut min = Dialect::SMB_2_0_2;
     let mut max = Dialect::SMB_3_1_1;
     let mut password = None;
+    let mut anonymous = false;
     let mut verbose = false;
     let mut kdc_proxy = KdcProxyOptions::default();
     let mut args = std::env::args().skip(1);
@@ -71,6 +73,7 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "-u" | "--user" => credentials.username = value(&arg)?,
             "-p" | "--password" => password = Some(value(&arg)?),
+            "--anonymous" => anonymous = true,
             "--package" => credentials.package = value(&arg)?.parse::<SspiPackage>().map_err(|e| e.to_string())?,
             "--sspi" => credentials.backend = value(&arg)?.parse::<SspiBackend>().map_err(|e| e.to_string())?,
             "--kdc" => credentials.kdc_url = Some(value(&arg)?),
@@ -95,6 +98,12 @@ fn parse_args() -> Result<Args, String> {
     credentials.password = password
         .or_else(|| std::env::var("IRONSMB_PASSWORD").ok())
         .unwrap_or_default();
+    if anonymous {
+        if !credentials.username.is_empty() {
+            return Err(String::from("--anonymous takes no --user"));
+        }
+        credentials = Credentials::anonymous();
+    }
     config = config.with_dialect_range(min, max);
     let mut positional = positional.into_iter();
     let command = positional.next().ok_or("missing command")?;

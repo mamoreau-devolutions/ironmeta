@@ -113,6 +113,12 @@ impl OpenOptions {
         self
     }
 
+    /// Asks for these rights too, such as [`AccessMask::WRITE_DAC`] to change the access control list.
+    pub fn access(mut self, rights: AccessMask) -> Self {
+        self.access |= rights;
+        self
+    }
+
     /// Delete access (needed to rename or delete).
     pub fn delete(mut self, delete: bool) -> Self {
         self.access.set(AccessMask::DELETE, delete);

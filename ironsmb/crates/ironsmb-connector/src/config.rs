@@ -62,10 +62,18 @@ pub struct ClientConfig {
     /// negotiated ([MS-SMB2] `CompressWrite`, `CompressRead`). Shares that ask for it (`SMB2_SHAREFLAG_COMPRESS_DATA`)
     /// get it anyway.
     pub compress_data: bool,
-    /// Longest a request may take, from waiting for its turn to be sent and for credits to its final response
-    /// (pending ones included), for the drivers that time requests (ironsmb-tokio): applies from NEGOTIATE on, and
-    /// to the connections made from this one (channels, reconnections). `None` (the default) waits as long as the
-    /// connection lives.
+    /// Longest a connection may take, 30 seconds by default, from opening it to the end of the negotiation, for the
+    /// drivers that time requests (ironsmb-tokio). `None` leaves it to the system.
+    pub connect_timeout: Option<core::time::Duration>,
+    /// How long a request waits for the server, one minute by default (as Windows clients do), for the drivers that
+    /// time requests (ironsmb-tokio): from its call, turn and credits included, to its final response. The time starts
+    /// again whenever the server answers a request sent earlier, so that a slow link has the time to carry what is
+    /// ahead. Applies from NEGOTIATE on, and to the connections made from this one (channels, reconnections). `None`
+    /// waits as long as the connection lives.
+    ///
+    /// Requests that wait for something else than the server have no timeout, only their caller's: a lock that waits
+    /// for its range, change notifications, what is done with an open named pipe (except listing the shares), and the
+    /// requests that a proxy passes on (`Session::request_raw`).
     pub request_timeout: Option<core::time::Duration>,
 }
 
@@ -89,7 +97,8 @@ impl Default for ClientConfig {
             client_name: default_client_name(),
             compression: CompressionAlgorithm::SUPPORTED.to_vec(),
             compress_data: false,
-            request_timeout: None,
+            connect_timeout: Some(core::time::Duration::from_secs(30)),
+            request_timeout: Some(core::time::Duration::from_secs(60)),
         }
     }
 }
@@ -176,7 +185,7 @@ impl SspiBackend {
         cfg!(windows)
     }
 
-    /// The backend `Auto` stands for with these credentials.
+    /// The backend `Auto` stands for with these credentials (anonymous ones use none).
     pub fn resolve(self, credentials: &Credentials) -> Self {
         match self {
             Self::Auto if credentials.username.is_empty() && Self::system_available() => Self::System,
@@ -217,6 +226,8 @@ pub struct Credentials {
     pub kdc_url: Option<String>,
     /// Service principal name. Defaults to `cifs/<host>`.
     pub spn: Option<String>,
+    /// Logs in as nobody ([`Credentials::anonymous`]); the other fields mean nothing then.
+    pub anonymous: bool,
 }
 
 impl Credentials {
@@ -237,6 +248,16 @@ impl Credentials {
         }
     }
 
+    /// Nobody: a null session, on every platform. A server lets it do little, if it takes it at all, and nothing signs
+    /// or encrypts it. It is no guest: that is a user name which the server knows as such or does not know, given like
+    /// any other ([`SessionInfo::is_guest`](crate::SessionInfo::is_guest) tells).
+    pub fn anonymous() -> Self {
+        Self {
+            anonymous: true,
+            ..Self::default()
+        }
+    }
+
     pub fn with_package(mut self, package: SspiPackage) -> Self {
         self.package = package;
         self
@@ -253,6 +274,7 @@ impl fmt::Debug for Credentials {
             .field("domain", &self.domain)
             .field("kdc_url", &self.kdc_url)
             .field("spn", &self.spn)
+            .field("anonymous", &self.anonymous)
             .finish()
     }
 }

@@ -158,6 +158,18 @@ impl Tree {
             .await
     }
 
+    /// Like [`Tree::send`], for a request that waits for something else than the server: it has no timeout.
+    pub(crate) async fn send_waiting(
+        &self,
+        body: RequestBody,
+        payload_size: usize,
+    ) -> Result<crate::connection::Response> {
+        let compress = self.inner.compress && matches!(body, RequestBody::Write(_));
+        self.session
+            .send_waiting(body, self.inner.tree_id, self.inner.encrypt, payload_size, compress)
+            .await
+    }
+
     /// Opens a file or directory (`path` is relative to the share; `/` and `\` are accepted).
     pub async fn open(&self, path: &str, options: &OpenOptions) -> Result<File> {
         let name = normalize_share_path(path).map_err(|e| Error::InvalidInput(e.to_string()))?;

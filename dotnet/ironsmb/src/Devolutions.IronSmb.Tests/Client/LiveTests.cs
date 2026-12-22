@@ -53,6 +53,31 @@ public class LiveTests
     }
 
     [SkippableFact]
+    public async Task AccessControlLists() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            await tree.WriteAllBytesAsync($"{directory}/a.txt", new byte[] { 1 });
+            await using var file = await tree.OpenAsync(
+                $"{directory}/a.txt", new() { Access = AccessMask.ReadControl | AccessMask.WriteDac });
+            var (owner, original) = Descriptors.PartsOf(await file.GetSecurityAsync());
+            Assert.NotEmpty(owner);
+            Assert.NotEmpty(original);
+            await file.SetSecurityAsync(SecurityInformation.Dacl, Descriptors.WithList(1));
+
+            // Samba has POSIX permissions, and makes a list of them.
+            var changed = await file.GetSecurityAsync();
+            ReadOnlySpan<byte> everyone = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            Assert.True(changed.Span.IndexOf(everyone) > 0);
+            var error = await Assert.ThrowsAsync<SmbStatusException>(
+                () => file.QueryInfoAsync(InfoType.Security, 0, 8, (uint)SecurityInformation.Dacl));
+            Assert.Equal(NtStatus.BufferTooSmall, error.Status);
+            error = await Assert.ThrowsAsync<SmbStatusException>(
+                () => file.SetSecurityAsync(SecurityInformation.Owner, changed));
+            Assert.Equal(NtStatus.AccessDenied, error.Status);
+        });
+
+    [SkippableFact]
     public async Task ListsShares()
     {
         await using var tree = await ConnectAsync(o => o);

@@ -46,6 +46,11 @@ impl ConnectorError {
             _ => None,
         }
     }
+
+    /// `true` when the server refused the user (the status tells why).
+    pub fn is_logon_failure(&self) -> bool {
+        matches!(self, Self::Status { command: Command::SessionSetup, status } if status.is_error())
+    }
 }
 
 impl fmt::Display for ConnectorError {

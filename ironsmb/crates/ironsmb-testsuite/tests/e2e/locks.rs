@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use ironsmb_tokio::pdu::NtStatus;
+use ironsmb_tokio::pdu::{CompletionFilter, NtStatus};
 use ironsmb_tokio::{ClientConfig, Error, File, OpenOptions, Tree};
 
-use crate::common::Fixture;
+use crate::common::{Fixture, PATIENCE};
 
 async fn open_rw(tree: &Tree, path: &str) -> File {
     tree.open(path, &OpenOptions::new().read(true).write(true).create(true))
@@ -124,7 +124,7 @@ async fn blocked_lock_is_granted_on_release() {
     second.metadata("wait.bin").await.expect("metadata while a lock waits");
 
     a.unlock(0, 10).await.expect("unlock");
-    let b = tokio::time::timeout(crate::common::PATIENCE, waiter)
+    let b = tokio::time::timeout(PATIENCE, waiter)
         .await
         .expect("granted after the release")
         .expect("join")
@@ -147,7 +147,7 @@ async fn blocked_lock_is_granted_when_the_owner_disconnects() {
     assert!(!waiter.is_finished());
     drop(a);
     first.disconnect().await.expect("tree disconnect");
-    tokio::time::timeout(crate::common::PATIENCE, waiter)
+    tokio::time::timeout(PATIENCE, waiter)
         .await
         .expect("granted after the tree disconnect")
         .expect("join")
@@ -193,33 +193,50 @@ async fn dropping_a_blocked_lock_cancels_it() {
     }
 }
 
+/// The request timeout is not for the requests that wait for others than the server.
 #[tokio::test]
-async fn request_timeout_cancels_a_blocked_lock() {
-    let fixture = Fixture::start().await;
-    let first = fixture.tree(ClientConfig::default()).await;
-    let second = fixture.tree(ClientConfig::default()).await;
-    let a = open_rw(&first, "timeout.bin").await;
-    let b = open_rw(&second, "timeout.bin").await;
-    a.lock(0, 10, true).await.expect("lock");
-
-    second
-        .session()
-        .client()
-        .set_request_timeout(Some(Duration::from_millis(200)));
-    let error = b.lock(0, 10, true).await.expect_err("times out");
-    assert!(matches!(error, Error::Timeout), "{error}");
-    second.session().client().set_request_timeout(None);
-    // A round trip on the same connection: the CANCEL went out before it.
-    second
-        .metadata("timeout.bin")
+async fn locks_pipes_and_watches_have_no_timeout() {
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let fixture = Fixture::with_config(|config| {
+        config.with_pipe(
+            "echo",
+            std::sync::Arc::new(|| Box::new(ironsmb_server::EchoPipe::default())),
+        )
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let ipc = tree.session().tree_connect("IPC$").await.expect("IPC$");
+    let pipe = ipc
+        .open("echo", &OpenOptions::new().read(true).write(true))
         .await
-        .expect("round trip after the CANCEL");
-    a.unlock(0, 10).await.expect("unlock");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        a.try_lock(0, 10, true).await.expect("try lock"),
-        "the timed-out lock was cancelled"
-    );
+        .expect("pipe");
+    let holder = open_rw(&tree, "locked.bin").await;
+    let other = open_rw(&tree, "locked.bin").await;
+    let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
+    holder.lock(0, 10, true).await.expect("lock");
+
+    let client = tree.session().client().clone();
+    client.set_request_timeout(Some(TIMEOUT));
+    let waiting = async {
+        tokio::join!(pipe.read_at(0, 100), other.lock(0, 10, true), async {
+            watcher.next().await
+        })
+    };
+    tokio::pin!(waiting);
+    tokio::time::timeout(TIMEOUT * 2, &mut waiting)
+        .await
+        .expect_err("nothing happened yet");
+
+    client.set_request_timeout(Some(PATIENCE));
+    let (answers, ()) = tokio::join!(waiting, async {
+        pipe.write_at(0, b"late").await.expect("write");
+        holder.unlock(0, 10).await.expect("unlock");
+        tree.write_file("new.txt", b"x").await.expect("write");
+    });
+    let (read, locked, changes) = answers;
+    assert_eq!(read.expect("read"), b"late");
+    locked.expect("lock");
+    assert_eq!(changes.expect("changes").changes[0].file_name, "new.txt");
 }
 
 /// [MS-FSA] 2.1.5.7: a range whose last byte would be past 2^64 - 1 is refused; one ending exactly there is not.

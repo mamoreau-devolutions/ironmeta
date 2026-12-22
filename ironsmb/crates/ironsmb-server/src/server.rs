@@ -18,6 +18,7 @@ use crate::handlers::finish_open;
 use crate::locks::LockTable;
 use crate::notify::ChangeHub;
 use crate::oplocks::OplockTable;
+use crate::security::SecurityTable;
 
 /// An SMB server bound to a TCP address.
 pub struct Server {
@@ -167,6 +168,7 @@ impl Server {
             oplocks: Arc::new(OplockTable::default()),
             durable: Arc::new(DurableTable::default()),
             sessions: Arc::clone(&self.sessions),
+            security: Arc::new(SecurityTable::default()),
         };
         let Shared {
             locks,

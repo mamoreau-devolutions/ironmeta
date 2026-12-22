@@ -293,6 +293,12 @@ pub struct ServerConfig {
     /// (`SMB2_READFLAG_REQUEST_COMPRESSED`).
     pub compression: Option<ironsmb_pdu::compression::CompressionContext>,
     pub users: Vec<User>,
+    /// Accepts anonymous logins ([MS-SMB2] 3.3.5.5.3), with the access of any user. Nothing protects their sessions:
+    /// they are refused where the server or the share encrypts.
+    pub allow_anonymous: bool,
+    /// Makes a guest of a user who is none of `users`, whatever the password, as anonymous logins are treated. A wrong
+    /// password for one of `users` is still refused. The client must use NTLM.
+    pub unknown_users_are_guests: bool,
     pub shares: Vec<Share>,
     /// Named pipes of `IPC$` served besides `srvsvc` ([`ServerConfig::with_pipe`]).
     pub pipes: Vec<(String, PipeFactory)>,
@@ -307,6 +313,8 @@ impl core::fmt::Debug for ServerConfig {
             .field("encrypt_sessions", &self.encrypt_sessions)
             .field("ciphers", &self.ciphers)
             .field("users", &self.users)
+            .field("allow_anonymous", &self.allow_anonymous)
+            .field("unknown_users_are_guests", &self.unknown_users_are_guests)
             .field("shares", &self.shares)
             .field("pipes", &self.pipes.iter().map(|(name, _)| name).collect::<Vec<_>>())
             .finish_non_exhaustive()
@@ -345,6 +353,8 @@ impl Default for ServerConfig {
             disable_encryption_over_secure_transport: false,
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
+            allow_anonymous: false,
+            unknown_users_are_guests: false,
             shares: Vec::new(),
             pipes: Vec::new(),
         }
