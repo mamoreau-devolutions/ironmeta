@@ -47,7 +47,8 @@ public class SrvResolverTests
         await using var server = new DnsServer();
         server.Add(Name, First);
         var connector = new RecordingConnector((_, _) => server.Address);
-        var resolver = new DnsSrvResolver { Servers = [new IPEndPoint(IPAddress.Parse("192.0.2.1"), 53)], Connector = connector };
+        var resolver = new DnsSrvResolver
+        { Servers = [new IPEndPoint(IPAddress.Parse("192.0.2.1"), 53)], Connector = connector };
         Assert.Equal([First], await resolver.ResolveAsync(Name));
         Assert.Equal(["192.0.2.1:53"], connector.Calls);
         Assert.Equal([$"tcp {Name}"], server.Queries);
@@ -64,14 +65,17 @@ public class SrvResolverTests
         informed.Add(Name, First);
         var timeout = TimeSpan.FromSeconds(3);
         async Task<IReadOnlyList<SrvRecord>> ResolveAsync(params DnsServer[] servers) =>
-            await new DnsSrvResolver { Servers = [.. servers.Select(s => s.Address)], Timeout = timeout }.ResolveAsync(Name);
+            await new DnsSrvResolver
+            { Servers = [.. servers.Select(s => s.Address)], Timeout = timeout }.ResolveAsync(Name);
 
         Assert.Equal([First], await ResolveAsync(ignorant, silent, refusing, informed));
         Assert.Empty(await ResolveAsync(ignorant, refusing));
         Assert.Contains(
-            "code 5", (await Assert.ThrowsAsync<IOException>(() => ResolveAsync(refusing))).Message, StringComparison.Ordinal);
+            "code 5",
+            (await Assert.ThrowsAsync<IOException>(() => ResolveAsync(refusing))).Message, StringComparison.Ordinal);
         Assert.Contains(
-            "in time", (await Assert.ThrowsAsync<IOException>(() => ResolveAsync(silent))).Message, StringComparison.Ordinal);
+            "in time",
+            (await Assert.ThrowsAsync<IOException>(() => ResolveAsync(silent))).Message, StringComparison.Ordinal);
         await Assert.ThrowsAsync<IOException>(() => ResolveAsync());
         using var cancelled = new CancellationTokenSource(100);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -102,7 +106,8 @@ public class SrvResolverTests
         var query = DnsMessage.Query(7, Name);
         byte[] answer =
         [
-            .. query, 0xC0, 12, 0, 33, 0, 1, 0, 0, 0, 9, 0, 12, 0, 1, 0, 2, 1, 133, 3, (byte)'d', (byte)'c', (byte)'1', 0xC0, 33,
+            .. query, 0xC0, 12, 0, 33, 0, 1, 0, 0, 0, 9, 0, 12, 0, 1, 0, 2, 1, 133,
+            3, (byte)'d', (byte)'c', (byte)'1', 0xC0, 33,
         ];
         answer[2] |= 0x80;
         answer[7] = 1;
@@ -138,7 +143,8 @@ internal sealed class RecordingConnector(Func<string, int, IPEndPoint?> map) : I
     /// <summary>Completes a connection, for example with credentials.</summary>
     public Func<string, ConnectedStream, ConnectedStream> Complete { get; init; } = (_, stream) => stream;
 
-    public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+    public async ValueTask<ConnectedStream> ConnectAsync(
+        string host, int port, CancellationToken cancellationToken = default)
     {
         lock (Calls)
         {

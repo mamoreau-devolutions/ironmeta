@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text;
 using Devolutions.IronLdap.Pdu;
 
 namespace Devolutions.IronLdap.Server;
@@ -84,8 +85,15 @@ internal static class Matching
             ? a.CompareTo(b)
             : ValueComparer.Instance.Compare(value, assertion);
 
-    private static bool HasValue(LdapEntry entry, string attribute, byte[] value) =>
-        Visible(entry, attribute).Contains(value, ValueComparer.Instance);
+    /// <summary>An attribute has a value; Active Directory also takes the text of a security identifier.</summary>
+    private static bool HasValue(LdapEntry entry, string attribute, byte[] value)
+    {
+        var values = Visible(entry, attribute);
+        return values.Contains(value, ValueComparer.Instance)
+            || (value.AsSpan().StartsWith("S-1-"u8)
+                && ActiveDirectory.SidFromString(Encoding.UTF8.GetString(value)) is { } sid
+                && values.Contains(sid, ValueComparer.Instance));
+    }
 
     private static bool MatchesBits(LdapEntry entry, string attribute, byte[] assertion, Func<long, long, bool> test) =>
         TryParseInteger(assertion, out var mask)

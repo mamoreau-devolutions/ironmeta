@@ -38,8 +38,8 @@ public enum DomainControllerFlags : uint
 
 /// <summary>
 /// The answer of a domain controller to an LDAP ping (MS-ADTS 6.3.3): which domain and forest it serves, under both
-/// kinds of names, and in which site. Anyone can ask without a bind, so on a connection without TLS anyone on the network
-/// can also forge the answer.
+/// kinds of names, and in which site. Anyone can ask without a bind, so on a connection without TLS anyone on the
+/// network can also forge the answer.
 /// </summary>
 public sealed record NetlogonResponse
 {
@@ -162,7 +162,8 @@ public sealed record NetlogonResponse
         var output = new List<byte>(new byte[NamesOffset]);
         string[] names =
         [
-            DnsForestName, DnsDomainName, DnsHostName, NetBiosDomainName, NetBiosComputerName, "", SiteName, ClientSiteName,
+            DnsForestName, DnsDomainName, DnsHostName, NetBiosDomainName, NetBiosComputerName, "",
+            SiteName, ClientSiteName,
             .. NextClosestSiteName is { } next ? [next] : Array.Empty<string>(),
         ];
         foreach (var name in names)

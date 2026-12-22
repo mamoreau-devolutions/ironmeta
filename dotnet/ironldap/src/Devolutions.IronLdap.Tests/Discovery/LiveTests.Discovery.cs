@@ -18,7 +18,8 @@ public partial class LiveTests
     {
         Resolver = new DnsSrvResolver
         {
-            Servers = [.. (await Dns.GetHostAddressesAsync(Host, AddressFamily.InterNetwork)).Select(a => new IPEndPoint(a, 53))],
+            Servers = [.. (await Dns.GetHostAddressesAsync(Host, AddressFamily.InterNetwork))
+                .Select(a => new IPEndPoint(a, 53))],
         },
         Required = DomainControllerFlags.Writable | DomainControllerFlags.KeyDistributionCenter,
     };
@@ -54,14 +55,17 @@ public partial class LiveTests
         }
     }
 
-    /// <summary>What Windows LAPS stores, but encrypted here: the schema of the domain may not have its attributes.</summary>
+    /// <summary>
+    /// What Windows LAPS stores, but encrypted here: the schema of the domain may not have its attributes.
+    /// </summary>
     [SkippableFact]
     public async Task EncryptedLapsPassword()
     {
         await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
         var rootDse = await client.ReadRootDseAsync();
         var sid = ActiveDirectory.SidString(await SidAsync(client))!;
-        var json = Encoding.Unicode.GetBytes("""{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
+        var json = Encoding.Unicode.GetBytes(
+            """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
         var options = new DpapiNgOptions
         {
             Server = rootDse.DnsHostName!,

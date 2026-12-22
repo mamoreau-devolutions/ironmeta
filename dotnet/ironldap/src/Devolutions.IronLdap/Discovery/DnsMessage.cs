@@ -26,7 +26,9 @@ internal static class DnsMessage
         return bytes;
     }
 
-    /// <summary>Whether a message answers the query, and not another one: its ID and its question are the same.</summary>
+    /// <summary>
+    /// Whether a message answers the query, and not another one: its ID and its question are the same.
+    /// </summary>
     public static bool IsResponseTo(ReadOnlySpan<byte> message, ReadOnlySpan<byte> query, string name)
     {
         var position = HeaderLength;

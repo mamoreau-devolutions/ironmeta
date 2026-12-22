@@ -31,8 +31,8 @@ public interface ISrvResolver
 /// Asks DNS servers for SRV records: over UDP, then over TCP when the answer does not fit a datagram.
 /// </summary>
 /// <remarks>
-/// It asks every server at once and takes the first answer with records: with a VPN, only some of them know the names of
-/// a private network. DNS answers are not authenticated.
+/// It asks every server at once and takes the first answer with records: with a VPN, only some of them know the names
+/// of a private network. DNS answers are not authenticated.
 /// </remarks>
 public sealed class DnsSrvResolver : ISrvResolver
 {

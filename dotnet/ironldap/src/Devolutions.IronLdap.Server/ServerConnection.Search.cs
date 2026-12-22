@@ -242,7 +242,8 @@ internal sealed partial class ServerConnection
     /// </summary>
     private static SearchResultEntry Ping(NetlogonResponse response, Filter filter)
     {
-        var items = filter is Filter.And { Filters: var filters } ? filters.OfType<Filter.EqualityMatch>().ToList() : [];
+        var items = filter is Filter.And { Filters: var filters }
+            ? filters.OfType<Filter.EqualityMatch>().ToList() : [];
         byte[]? Argument(string name) =>
             items.Find(item => item.Attribute.Equals(name, StringComparison.OrdinalIgnoreCase))?.Value;
 

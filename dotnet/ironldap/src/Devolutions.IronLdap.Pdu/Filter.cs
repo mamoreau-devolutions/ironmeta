@@ -48,8 +48,8 @@ public abstract record Filter
     public static Filter Parse(string text) => FilterParser.Parse(text, isLenient: false);
 
     /// <summary>
-    /// As <see cref="Parse"/>, for filters that users type: it also takes spaces between the components, a filter without
-    /// its outer parentheses (<c>&amp;(a=1)(b=2)</c>), and an item without its own behind <c>!</c>
+    /// As <see cref="Parse"/>, for filters that users type: it also takes spaces between the components, a filter
+    /// without its outer parentheses (<c>&amp;(a=1)(b=2)</c>), and an item without its own behind <c>!</c>
     /// (<c>(!cn=admin)</c>). Anything else is an error, as ignoring a part would match other entries than asked.
     /// </summary>
     /// <exception cref="FilterParseException">The text is not a filter.</exception>

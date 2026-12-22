@@ -35,7 +35,8 @@ public sealed record LdapServerOptions
 
     /// <summary>
     /// What the server answers to an LDAP ping (MS-ADTS 6.3.3), for the domain
-    /// <see cref="NetlogonResponse.DnsDomainName"/>. Null for a server that is no domain controller.
+    /// <see cref="NetlogonResponse.DnsDomainName"/>; the rootDSE has the name of the controller. Null for a server that
+    /// is no domain controller.
     /// </summary>
     public NetlogonResponse? Netlogon { get; init; }
 

@@ -31,13 +31,13 @@ public sealed class LdapServerNotFoundException : IOException
 /// </summary>
 /// <remarks>
 /// <para>
-/// It goes on to the next server only when it could not talk to one: no connection, no answer, or a controller that says
-/// it does not serve the domain or is not ready. A certificate that is refused ends the search, and the credentials go to
-/// one server only: a wrong password must not count as one attempt per controller.
+/// It goes on to the next server only when it could not talk to one: no connection, no answer, or a controller that
+/// says it does not serve the domain or is not ready. A certificate that is refused ends the search, and the
+/// credentials go to one server only: a wrong password must not count as one attempt per controller.
 /// </para>
 /// <para>
-/// DNS answers are not authenticated, and TLS or Kerberos then only prove the name that DNS gave. So it uses only servers
-/// whose name is in the domain; for controllers under other names, give the list to
+/// DNS answers are not authenticated, and TLS or Kerberos then only prove the name that DNS gave. So it uses only
+/// servers whose name is in the domain; for controllers under other names, give the list to
 /// <see cref="ConnectAsync(LdapClientOptions, IReadOnlyList{string}, CancellationToken)"/>.
 /// </para>
 /// </remarks>
@@ -47,8 +47,8 @@ public sealed class DomainControllerLocator
     public ISrvResolver Resolver { get; init; } = new DnsSrvResolver();
 
     /// <summary>
-    /// The site whose controllers to try first. Null to ask the first controller which site the client is in, and move to
-    /// one of that site if there is one.
+    /// The site whose controllers to try first. Null to ask the first controller which site the client is in, and move
+    /// to one of that site if there is one.
     /// </summary>
     public string? SiteName { get; init; }
 
@@ -57,8 +57,8 @@ public sealed class DomainControllerLocator
 
     /// <summary>
     /// The time for each server to accept the connection, start TLS and answer, if shorter than
-    /// <see cref="LdapClientOptions.ConnectTimeout"/>, which is that of the bind here. It does not run while a certificate
-    /// callback waits for the user.
+    /// <see cref="LdapClientOptions.ConnectTimeout"/>, which is that of the bind here. It does not run while a
+    /// certificate callback waits for the user.
     /// </summary>
     public TimeSpan AttemptTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
@@ -66,7 +66,8 @@ public sealed class DomainControllerLocator
     /// The names of the controllers of a domain, in the order to try them (RFC 2782): by priority, then at random by
     /// weight. Those of <paramref name="siteName"/> come first. Empty when DNS has none.
     /// </summary>
-    /// <param name="domain">The DNS name of the domain. For its short name, see <see cref="LdapClient.PingAsync"/>.</param>
+    /// <param name="domain">The DNS name of the domain. For its short name, see
+    /// <see cref="LdapClient.PingAsync"/>.</param>
     /// <param name="siteName">A site, or null.</param>
     /// <param name="cancellationToken">Cancels the queries.</param>
     public async Task<IReadOnlyList<string>> FindAsync(
@@ -191,7 +192,8 @@ public sealed class DomainControllerLocator
                     continue;
                 }
 
-                var (found, ping, error) = await TryAsync(options with { ServerName = server }, domain, cancellationToken)
+                var (found, ping, error) =
+                    await TryAsync(options with { ServerName = server }, domain, cancellationToken)
                     .ConfigureAwait(false);
                 if (found is null)
                 {
@@ -243,7 +245,9 @@ public sealed class DomainControllerLocator
         }
     }
 
-    /// <summary>The controllers of the client's site alone. There is one connected already: errors do not matter.</summary>
+    /// <summary>
+    /// The controllers of the client's site alone. There is one connected already: errors do not matter.
+    /// </summary>
     private async Task<IReadOnlyList<string>> FindInSiteAsync(
         string domain,
         string siteName,
@@ -254,7 +258,12 @@ public sealed class DomainControllerLocator
             var records = await Resolver
                 .ResolveAsync($"_ldap._tcp.{siteName}._sites.dc._msdcs.{domain}", cancellationToken)
                 .ConfigureAwait(false);
-            return [.. Order(records).Select(record => record.Target.TrimEnd('.')).Where(target => IsIn(target, domain))];
+            return
+            [
+                .. Order(records)
+                    .Select(record => record.Target.TrimEnd('.'))
+                    .Where(target => IsIn(target, domain)),
+            ];
         }
         catch (Exception e) when (e is IOException or SocketException or ArgumentException)
         {
@@ -270,7 +279,11 @@ public sealed class DomainControllerLocator
         CancellationToken cancellationToken)
     {
         var isShorter = options.ConnectTimeout == Timeout.InfiniteTimeSpan || AttemptTimeout < options.ConnectTimeout;
-        options = options with { Authentication = null, ConnectTimeout = isShorter ? AttemptTimeout : options.ConnectTimeout };
+        options = options with
+        {
+            Authentication = null,
+            ConnectTimeout = isShorter ? AttemptTimeout : options.ConnectTimeout,
+        };
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         ConnectedStream stream;
         try

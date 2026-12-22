@@ -47,7 +47,8 @@ internal static class CompressedName
                 position = hasJumped ? position : cursor;
                 hasJumped = true;
 
-                // Only backwards: pointers in a row then end, and a loop with labels in it goes over the maximum length.
+                // Only backwards: pointers in a row then end, and a loop with labels in it goes over the maximum
+                // length.
                 if (target >= start)
                 {
                     return false;
@@ -63,7 +64,8 @@ internal static class CompressedName
             }
 
             var label = message.Slice(cursor, length);
-            if (!System.Text.Unicode.Utf8.IsValid(label) || label.Contains((byte)0) || (!allowDots && label.Contains((byte)'.')))
+            if (!System.Text.Unicode.Utf8.IsValid(label) || label.Contains((byte)0)
+                || (!allowDots && label.Contains((byte)'.')))
             {
                 return false;
             }

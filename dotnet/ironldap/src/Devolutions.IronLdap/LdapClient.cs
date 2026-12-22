@@ -202,8 +202,8 @@ public sealed class LdapClient : IAsyncDisposable
     }
 
     /// <summary>
-    /// Asks a domain controller what it is, with an LDAP ping (MS-ADTS 6.3.3), for which it needs no bind: the names of its
-    /// domain, its site and that of the client. Null when the server does not serve this domain, or is no domain
+    /// Asks a domain controller what it is, with an LDAP ping (MS-ADTS 6.3.3), for which it needs no bind: the names of
+    /// its domain, its site and that of the client. Null when the server does not serve this domain, or is no domain
     /// controller.
     /// </summary>
     /// <param name="dnsDomain">The DNS name of the domain; null for the controller's own.</param>

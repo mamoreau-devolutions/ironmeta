@@ -474,6 +474,11 @@ internal sealed partial class ServerConnection
             attributes.Add(new PartialAttribute("defaultNamingContext", first));
         }
 
+        if (Options.Netlogon is { DnsHostName: { Length: > 0 } name })
+        {
+            attributes.Add(new PartialAttribute("dnsHostName", name));
+        }
+
         return new LdapEntry("", attributes);
     }
 }

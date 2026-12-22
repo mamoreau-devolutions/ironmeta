@@ -22,18 +22,21 @@ public class LocatorTests
         AllowCleartextPassword = true,
     };
 
-    private static SrvRecord Record(string host, int priority = 0, int weight = 100) => new(host, 389, priority, weight);
+    private static SrvRecord Record(string host, int priority = 0, int weight = 100) =>
+        new(host, 389, priority, weight);
 
-    private static NetlogonResponse Ping(string host, DomainControllerFlags flags = Closest, string clientSite = "Here") => new()
-    {
-        DnsDomainName = "example.com",
-        NetBiosDomainName = "EXAMPLE",
-        DnsHostName = host,
-        Flags = flags,
-        ClientSiteName = clientSite,
-    };
+    private static NetlogonResponse Ping(
+        string host, DomainControllerFlags flags = Closest, string clientSite = "Here") => new()
+        {
+            DnsDomainName = "example.com",
+            NetBiosDomainName = "EXAMPLE",
+            DnsHostName = host,
+            Flags = flags,
+            ClientSiteName = clientSite,
+        };
 
-    private static TestServer Start(NetlogonResponse? ping) => TestServer.Start(new LdapServerOptions { Netlogon = ping });
+    private static TestServer Start(NetlogonResponse? ping) =>
+        TestServer.Start(new LdapServerOptions { Netlogon = ping });
 
     private static IPEndPoint At(TestServer server) => new(IPAddress.Loopback, server.Port);
 
@@ -116,7 +119,8 @@ public class LocatorTests
         await using (var client = await locator.ConnectAsync(options))
         {
             // The connection is ready, and bound.
-            Assert.True((await client.FindAsync(TestServer.Base, SearchScope.BaseObject, "(objectClass=*)")).Result.IsSuccess);
+            Assert.True(
+                (await client.FindAsync(TestServer.Base, SearchScope.BaseObject, "(objectClass=*)")).Result.IsSuccess);
             Assert.StartsWith("dn:", await client.WhoAmIAsync(), StringComparison.Ordinal);
             Assert.Equal("good.example.com", (await client.PingAsync())!.DnsHostName);
             Assert.Null(await client.PingAsync("example.org"));
@@ -130,7 +134,8 @@ public class LocatorTests
         Assert.Equal(servers.Keys.SkipLast(1), error.Failures.Select(failure => failure.Server));
         Assert.IsType<InvalidOperationException>(error.Failures[0].Error);
         Assert.IsType<TimeoutException>(error.Failures[1].Error);
-        Assert.Contains("ro.example.com: the domain controller is not Writable", error.Message, StringComparison.Ordinal);
+        Assert.Contains("ro.example.com: the domain controller is not Writable",
+            error.Message, StringComparison.Ordinal);
         Assert.Empty((await Assert.ThrowsAsync<LdapServerNotFoundException>(
             () => locator.ConnectAsync(options with { ServerName = "example.org" }))).Failures);
 
@@ -263,7 +268,11 @@ public class LocatorTests
         {
             Locator = new DomainControllerLocator
             {
-                Resolver = new Records { ["_ldap._tcp.dc._msdcs.child.example.com"] = [Record("dc.child.example.com")] },
+                Resolver = new Records
+                {
+                    ["_ldap._tcp.dc._msdcs.child.example.com"] =
+                    [Record("dc.child.example.com")]
+                },
             },
         };
         await follower.ConnectAsync(LdapUrl.Parse("ldap://child.example.com/DC=child,DC=example,DC=com"));
@@ -276,7 +285,8 @@ public class LocatorTests
     {
         public HashSet<string> Failing { get; } = [];
 
-        public ValueTask<IReadOnlyList<SrvRecord>> ResolveAsync(string name, CancellationToken cancellationToken = default) =>
+        public ValueTask<IReadOnlyList<SrvRecord>> ResolveAsync(
+            string name, CancellationToken cancellationToken = default) =>
             Failing.Contains(name)
                 ? throw new IOException("DNS does not answer")
                 : ValueTask.FromResult<IReadOnlyList<SrvRecord>>(this.GetValueOrDefault(name, []));

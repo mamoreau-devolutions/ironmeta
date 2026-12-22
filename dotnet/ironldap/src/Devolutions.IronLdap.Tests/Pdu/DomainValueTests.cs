@@ -81,7 +81,8 @@ public class DomainValueTests
             var mutated = (byte[])value.Clone();
             for (var i = random.Next(1, 5); i > 0; i--)
             {
-                mutated[random.Next(24, mutated.Length - 8)] = random.Next(3) == 0 ? (byte)0xC0 : (byte)random.Next(256);
+                mutated[random.Next(24, mutated.Length - 8)] =
+                    random.Next(3) == 0 ? (byte)0xC0 : (byte)random.Next(256);
             }
 
             try
@@ -114,7 +115,8 @@ public class DomainValueTests
         Assert.Equal("a.b", name);
         Assert.Throws<ArgumentException>(() => CompressedName.Write([], "a..b"));
         Assert.Throws<ArgumentException>(() => CompressedName.Write([], new string('a', 64)));
-        Assert.Throws<ArgumentException>(() => CompressedName.Write([], string.Join('.', Enumerable.Repeat("abcdefg", 40))));
+        Assert.Throws<ArgumentException>(
+            () => CompressedName.Write([], string.Join('.', Enumerable.Repeat("abcdefg", 40))));
     }
 
     [Fact]
@@ -133,7 +135,8 @@ public class DomainValueTests
         Assert.Equal("20261222174501.0Z", ActiveDirectory.FormatGeneralizedTime(time.ToOffset(TimeSpan.FromHours(-5))));
         foreach (var text in new[]
         {
-            "20261222174501.0Z", "20261222174501Z", "20261222124501-0500", "20261222174501.000Z", "20261222124501.0-0500",
+            "20261222174501.0Z", "20261222174501Z", "20261222124501-0500",
+            "20261222174501.000Z", "20261222124501.0-0500",
         })
         {
             Assert.Equal(time, ActiveDirectory.ParseGeneralizedTime(text));
@@ -147,7 +150,8 @@ public class DomainValueTests
     [Fact]
     public void Win32Errors()
     {
-        Assert.Equal(0x52Du, ActiveDirectory.Win32Error("0000052D: Constraint violation - check_password_restrictions"));
+        Assert.Equal(0x52Du,
+            ActiveDirectory.Win32Error("0000052D: Constraint violation - check_password_restrictions"));
         Assert.Equal(0x80090308, ActiveDirectory.Win32Error("80090308: LdapErr: DSID-0C09058A, data 52e, v4f7c"));
         Assert.Null(ActiveDirectory.Win32Error(""));
         Assert.Null(ActiveDirectory.Win32Error("no error: here"));
@@ -166,7 +170,8 @@ public class DomainValueTests
 
         var other = LapsPassword.Parse("""{"x":[1,{"p":"no"}],"p":"é\"","n":"a"}"""u8);
         Assert.Equal(("a", "é\"", null), (other.AccountName, other.Password, other.UpdateTime));
-        foreach (var bad in new[] { "", "[]", "{", """{"n":"a"}""", """{"n":"a","p":1}""", """{"n":"a","p":"secret""", "null" })
+        foreach (var bad in new[] { "", "[]", "{", """{"n":"a"}""",
+            """{"n":"a","p":1}""", """{"n":"a","p":"secret""", "null" })
         {
             var error = Assert.Throws<LdapFormatException>(() => LapsPassword.Parse(Encoding.UTF8.GetBytes(bad)));
             Assert.DoesNotContain("secret", error.ToString(), StringComparison.Ordinal);

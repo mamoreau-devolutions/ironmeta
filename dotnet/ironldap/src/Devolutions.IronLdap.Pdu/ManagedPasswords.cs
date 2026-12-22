@@ -74,7 +74,8 @@ public sealed record LapsPassword
     }
 
     /// <summary>
-    /// Reads what decrypting <see cref="LapsEncryptedPassword.Blob"/> gives: the same JSON, in UTF-16 with a null behind.
+    /// Reads what decrypting <see cref="LapsEncryptedPassword.Blob"/> gives: the same JSON, in UTF-16 with a null
+    /// behind.
     /// </summary>
     /// <exception cref="LdapFormatException">It is something else.</exception>
     public static LapsPassword ParseDecrypted(ReadOnlySpan<byte> plaintext) =>
@@ -104,7 +105,8 @@ public sealed record LapsEncryptedPassword(DateTimeOffset? UpdateTime, byte[] Bl
     public static LapsEncryptedPassword Decode(ReadOnlySpan<byte> value)
     {
         if (value.Length < HeaderLength
-            || BinaryPrimitives.ReadUInt32LittleEndian(value[8..]) is var length && length != value.Length - HeaderLength)
+            || BinaryPrimitives.ReadUInt32LittleEndian(value[8..]) is var length
+                && length != value.Length - HeaderLength)
         {
             throw new LdapFormatException("an encrypted LAPS password does not have the size it says");
         }
@@ -118,8 +120,8 @@ public sealed record LapsEncryptedPassword(DateTimeOffset? UpdateTime, byte[] Bl
 
 /// <summary>
 /// The passwords of a group managed service account: the value of <c>msDS-ManagedPassword</c>
-/// (<c>MSDS-MANAGEDPASSWORD_BLOB</c>, MS-ADTS 2.2.19), which a domain controller gives to those allowed to use the account,
-/// over an encrypted connection.
+/// (<c>MSDS-MANAGEDPASSWORD_BLOB</c>, MS-ADTS 2.2.19), which a domain controller gives to those allowed to use the
+/// account, over an encrypted connection.
 /// </summary>
 /// <remarks>
 /// The passwords are 256 random bytes, seldom valid text: they are the UTF-16LE code units, for hashing or for

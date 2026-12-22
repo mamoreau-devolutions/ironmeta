@@ -43,19 +43,21 @@ public static partial class ActiveDirectory
 
     /// <summary>
     /// The date of a large integer attribute, such as <c>pwdLastSet</c>, <c>accountExpires</c> or
-    /// <c>msLAPS-PasswordExpirationTime</c>. Null for the values that stand for no date, 0 and the largest, and for text
-    /// that is no such integer.
+    /// <c>msLAPS-PasswordExpirationTime</c>. Null for the values that stand for no date, 0 and the largest, and for
+    /// text that is no such integer.
     /// </summary>
     public static DateTimeOffset? ParseFileTime(string? value) =>
-        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) ? FromFileTime(ticks) : null;
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var ticks)
+            ? FromFileTime(ticks)
+            : null;
 
     /// <summary>The value of a large integer attribute for a date.</summary>
     public static string FormatFileTime(DateTimeOffset time) =>
         time.ToFileTime().ToString(CultureInfo.InvariantCulture);
 
     /// <summary>
-    /// The date of an attribute such as <c>whenChanged</c>, a generalized time (RFC 4517 section 3.3.13): with a fraction or
-    /// not, in UTC or with an offset. Null when the text is no such date.
+    /// The date of an attribute such as <c>whenChanged</c>, a generalized time (RFC 4517 section 3.3.13): with a
+    /// fraction or not, in UTC or with an offset. Null when the text is no such date.
     /// </summary>
     public static DateTimeOffset? ParseGeneralizedTime(string? value)
     {
@@ -74,13 +76,15 @@ public static partial class ActiveDirectory
             : null;
     }
 
-    /// <summary>A date as Active Directory writes it, <c>20261222174500.0Z</c>, for filters on <c>whenChanged</c>.</summary>
+    /// <summary>
+    /// A date as Active Directory writes it, <c>20261222174500.0Z</c>, for filters on <c>whenChanged</c>.
+    /// </summary>
     public static string FormatGeneralizedTime(DateTimeOffset time) =>
         time.UtcDateTime.ToString(GeneralizedTimeFormat, CultureInfo.InvariantCulture);
 
     /// <summary>
-    /// The Win32 error at the start of a diagnostic message of Active Directory: 0x52d (a password against the policy) in
-    /// <c>0000052D: Constraint violation - check_password_restrictions…</c>. Null when there is none.
+    /// The Win32 error at the start of a diagnostic message of Active Directory: 0x52d (a password against the policy)
+    /// in <c>0000052D: Constraint violation - check_password_restrictions…</c>. Null when there is none.
     /// </summary>
     public static uint? Win32Error(string diagnosticMessage)
     {

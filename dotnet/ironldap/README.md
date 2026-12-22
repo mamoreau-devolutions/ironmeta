@@ -84,6 +84,13 @@ names, and an overload of `ConnectAsync` takes a list of servers instead of a do
 - `LdapClient.PingAsync` is the ping alone: the names of the domain and of the controller, its roles, the client's site.
   `NetlogonResponse.FindDnsDomain` gives the DNS name for a NetBIOS one.
 
+### Synchronous applications
+
+The client is asynchronous only. `LdapConnection` in the tests (`src/Devolutions.IronLdap.Tests/Adapter`) is an example of an
+adapter for applications whose calls block and return result codes: separate steps to connect and bind, a choice of the next
+bind when one fails, a lost connection opened again without making a change twice, connections through Devolutions Gateway,
+certificates trusted by thumbprint. `AdapterTests` has a test for each need of the applications of Devolutions.
+
 ### Values of Active Directory
 
 - `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
