@@ -42,6 +42,8 @@ const KEEPALIVE: u32 = 300_000;
 const ECHO_BODY: [u8; 4] = [0xF8, 0xE8, 0x18, 0x08];
 /// Largest PDU accepted on the OUT channel.
 const MAX_PDU: usize = 0xFFFF;
+/// What the OUT channel may bring that the client does not read, while it writes.
+const MAX_UNREAD: usize = 64 * 1024 * 1024;
 /// The longest HTTP header read.
 const MAX_HEAD: usize = 16 * 1024;
 /// The bytes of a PDU header that hold its `frag_length`.
@@ -631,6 +633,9 @@ where
     fn read_out(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         let mut chunk = [0; 8192];
         while !self.out_closed {
+            if self.ready.len() - self.position > MAX_UNREAD {
+                return Err(invalid("the server sends far more than the client reads"));
+            }
             match Pin::new(&mut self.out_channel).poll_read(cx, &mut chunk) {
                 Poll::Ready(Ok(0)) => self.out_closed = true,
                 Poll::Ready(Ok(n)) => {
@@ -887,6 +892,45 @@ mod tests {
             Poll::Ready(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::BrokenPipe),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A connection that brings 80 MiB at once.
+    struct Flood(usize);
+
+    impl AsyncRead for Flood {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.0 >= 80 * 1024 * 1024 {
+                return Poll::Pending;
+            }
+            let data = [pdu(4096), pdu(4096)].concat();
+            buf.copy_from_slice(&data);
+            this.0 += data.len();
+            Poll::Ready(Ok(data.len()))
+        }
+    }
+
+    impl AsyncWrite for Flood {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// While the client writes, what the server sends was kept without a limit, and acknowledged for more.
+    #[test]
+    fn what_comes_during_a_write_is_bounded() {
+        let mut stream = HttpStream::new(Flood(0), Mock::default(), true, (OUT_COOKIE, IN_COOKIE), 1000);
+        let waker = futures_util::task::noop_waker();
+        let written = Pin::new(&mut stream).poll_write(&mut Context::from_waker(&waker), &pdu(100));
+        assert!(matches!(written, Poll::Ready(Err(_))), "80 MiB kept");
     }
 
     #[test]

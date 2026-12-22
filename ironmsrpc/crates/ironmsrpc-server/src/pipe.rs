@@ -295,6 +295,11 @@ impl PipeServer {
         for event in events {
             match event {
                 Event::Send(pdu) => self.output.push(pdu),
+                Event::Refuse {
+                    call_id,
+                    context_id,
+                    status,
+                } => self.output.push(self.connection.refuse(call_id, context_id, status)?),
                 Event::Close => {
                     self.end();
                     return Ok(());

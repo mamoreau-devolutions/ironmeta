@@ -137,6 +137,9 @@ pub enum Event {
     /// A streaming call ends without its response: the client orphaned it, or its verification trailer failed (a
     /// fault follows then).
     StreamAborted { call_id: u32 },
+    /// Refuse this call: send what [`ServerConnection::refuse`] returns. It is protected then, and not before, as the
+    /// PDUs of an association are numbered in the order they are sent.
+    Refuse { call_id: u32, context_id: u16, status: u32 },
     /// Close the connection (after sending what came before).
     Close,
 }
@@ -146,6 +149,8 @@ pub enum Event {
 struct Security {
     provider: Box<dyn ServerSecurityProvider>,
     level: AuthLevel,
+    /// The `auth_context_id` the client chose.
+    context_id: u32,
     sign_header: bool,
     /// The context is established.
     complete: bool,
@@ -408,6 +413,7 @@ impl ServerConnection {
             let mut security = Security {
                 provider,
                 level: auth.auth_level,
+                context_id: auth.context_id,
                 sign_header: flags.contains(PfcFlags::SUPPORT_HEADER_SIGN),
                 complete: false,
                 failed: false,
@@ -501,8 +507,14 @@ impl ServerConnection {
     fn alter_context(&mut self, call_id: u32, alter: &Bind, auth: Option<AuthVerifier>) -> ServerResult<Vec<Event>> {
         let authenticating = auth.is_some();
         let token = self.continue_authentication(auth);
-        if authenticating && self.security.as_ref().is_some_and(|s| s.failed) {
-            return self.fault(call_id, 0, status::ERROR_ACCESS_DENIED, false);
+        // Without a security context since the bind, there is none to go on with either.
+        if authenticating && self.security.as_ref().is_none_or(|s| s.failed) {
+            return Ok(vec![Event::Send(self.fault(
+                call_id,
+                0,
+                status::ERROR_ACCESS_DENIED,
+                false,
+            )?)]);
         }
         let results = self.negotiate_contexts(alter);
         let ack = BindAck {
@@ -561,7 +573,11 @@ impl ServerConnection {
         if denied || self.auth_level() < self.config.min_auth_level {
             self.partial.remove(&call_id);
             return if pdu.is_last_frag() {
-                self.fault(call_id, request.context_id, status::ERROR_ACCESS_DENIED, true)
+                Ok(vec![Event::Refuse {
+                    call_id,
+                    context_id: request.context_id,
+                    status: status::ERROR_ACCESS_DENIED,
+                }])
             } else {
                 Ok(Vec::new())
             };
@@ -574,7 +590,11 @@ impl ServerConnection {
         else {
             self.partial.remove(&call_id);
             return if pdu.is_last_frag() {
-                self.fault(call_id, request.context_id, status::NCA_S_UNK_IF, true)
+                Ok(vec![Event::Refuse {
+                    call_id,
+                    context_id: request.context_id,
+                    status: status::NCA_S_UNK_IF,
+                }])
             } else {
                 Ok(Vec::new())
             };
@@ -668,7 +688,11 @@ impl ServerConnection {
                 if partial.streaming && !pdu.is_first_frag() {
                     events.push(Event::StreamAborted { call_id });
                 }
-                events.extend(self.fault(call_id, request.context_id, status::ERROR_ACCESS_DENIED, true)?);
+                events.push(Event::Refuse {
+                    call_id,
+                    context_id: request.context_id,
+                    status: status::ERROR_ACCESS_DENIED,
+                });
                 return Ok(events);
             }
             partial.stub.truncate(offset);
@@ -709,14 +733,12 @@ impl ServerConnection {
 
     /// The fault of a call, as PDUs to send.
     pub fn fault_fragments(&mut self, call_id: u32, context_id: u16, status: u32) -> ServerResult<Vec<Vec<u8>>> {
-        let events = self.fault(call_id, context_id, status, false)?;
-        Ok(events
-            .into_iter()
-            .filter_map(|e| match e {
-                Event::Send(pdu) => Some(pdu),
-                _ => None,
-            })
-            .collect())
+        Ok(vec![self.fault(call_id, context_id, status, false)?])
+    }
+
+    /// The fault of a call refused before it was executed ([`Event::Refuse`]), to send at once.
+    pub fn refuse(&mut self, call_id: u32, context_id: u16, status: u32) -> ServerResult<Vec<u8>> {
+        self.fault(call_id, context_id, status, true)
     }
 
     /// Starts the response of a call whose stub data is sent as it is produced: [`response_part`](Self::response_part),
@@ -813,7 +835,7 @@ impl ServerConnection {
     }
 
     /// A fault for a call, protected when the association protects its packets.
-    fn fault(&mut self, call_id: u32, context_id: u16, status: u32, did_not_execute: bool) -> ServerResult<Vec<Event>> {
+    fn fault(&mut self, call_id: u32, context_id: u16, status: u32, did_not_execute: bool) -> ServerResult<Vec<u8>> {
         let mut flags = PfcFlags::SINGLE_FRAG;
         if did_not_execute {
             flags |= PfcFlags::DID_NOT_EXECUTE;
@@ -835,7 +857,7 @@ impl ServerConnection {
         if let Some(security) = self.security.as_mut().filter(|_| protected) {
             protect(security, &mut bytes, FAULT_HEADER_SIZE, true)?;
         }
-        Ok(vec![Event::Send(bytes)])
+        Ok(bytes)
     }
 
     /// A `shutdown` PDU, asking the client to close the connection.
@@ -883,7 +905,7 @@ fn verifier(security: &Security, token: Vec<u8>, pad_length: u8) -> AuthVerifier
         auth_type: security.provider.auth_type(),
         auth_level: security.level,
         pad_length,
-        context_id: 0,
+        context_id: security.context_id,
         token,
     }
 }

@@ -369,6 +369,18 @@ where
                 writer.send(&pdu).await?;
                 continue;
             }
+            Event::Refuse {
+                call_id,
+                context_id,
+                status,
+            } => {
+                let fault = inbound
+                    .connection
+                    .refuse(call_id, context_id, status)
+                    .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+                writer.send(&fault).await?;
+                continue;
+            }
             Event::Close => {
                 let _ = writer.close().await;
                 return Ok(());
@@ -511,7 +523,7 @@ fn waiting_size(event: &Event) -> usize {
     let data = match event {
         Event::Send(data) | Event::StreamPart { stub: data, .. } => data.len(),
         Event::Call(call) | Event::StreamStart { call, .. } => call.stub.len(),
-        Event::StreamAborted { .. } | Event::Close => 0,
+        Event::StreamAborted { .. } | Event::Refuse { .. } | Event::Close => 0,
     };
     data + size_of::<Event>()
 }

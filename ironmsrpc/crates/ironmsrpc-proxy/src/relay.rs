@@ -316,6 +316,14 @@ impl<F: Filter> Relay<F> {
                         Ok(Output::default())
                     }
                     Some(CallState::Dropped { .. }) => Ok(Output::default()),
+                    // The server may never answer it: nothing is kept for it any more, and what still comes passes.
+                    Some(CallState::Forwarded { .. }) if orphaned => {
+                        self.forget(call_id);
+                        Ok(Output {
+                            to_server: vec![pdu.to_vec()],
+                            ..Output::default()
+                        })
+                    }
                     _ => Ok(Output {
                         to_server: vec![pdu.to_vec()],
                         to_client: Vec::new(),
@@ -946,6 +954,27 @@ mod tests {
         assert_eq!(relay.kept, 0);
         relay.from_server(&part(PfcFlags::LAST_FRAG)).unwrap();
         assert!(relay.calls.is_empty());
+    }
+
+    /// The start of a response whose call was orphaned was kept for as long as the connection.
+    #[test]
+    fn an_orphaned_call_keeps_nothing() {
+        let mut relay = Relay::new(crate::AllowAll).with_response_stubs();
+        relay.from_client(&pdu(1, b"")).unwrap();
+        let response = ironmsrpc_pdu::Response {
+            alloc_hint: 0,
+            context_id: 0,
+            cancel_count: 0,
+            stub_data: vec![0; 1000],
+        };
+        let part = |flags| encode_vec(&Pdu::new(1, PduBody::Response(response.clone())).with_flags(flags)).unwrap();
+        relay.from_server(&part(PfcFlags::FIRST_FRAG)).unwrap();
+        let orphaned = encode_vec(&Pdu::new(1, PduBody::Orphaned)).unwrap();
+        assert_eq!(relay.from_client(&orphaned).unwrap().to_server, [orphaned]);
+        assert_eq!((relay.kept, relay.calls.len()), (0, 0));
+        // What was on its way still passes.
+        let last = part(PfcFlags::LAST_FRAG);
+        assert_eq!(relay.from_server(&last).unwrap().to_client, [last]);
     }
 
     #[test]
