@@ -445,4 +445,19 @@ public sealed class LocalFileSystemTests : IDisposable
     private void Link(string name, string target) => CreateLink(Path.Combine(_root, name), target);
 
     private SftpFile Open(string path, SftpOpenFlags flags) => _files.Open(path, flags, SftpAttributes.None);
+
+    /// <summary>
+    /// Round 13 bug: a change of owner, which .NET cannot make, succeeded without changing anything.
+    /// </summary>
+    [Fact]
+    public void AChangeOfOwnerIsNoEmptyPromise()
+    {
+        var file = Open("/f", Read | Write | Create);
+        var other = new SftpAttributes { Owner = (1000, 1000), Times = (5, 6) };
+        Fails(SftpStatus.OpUnsupported, () => _files.SetAttributes("/f", other));
+        Assert.Equal(6u, _files.GetAttributes("/f").Times?.Modified);
+        Fails(SftpStatus.OpUnsupported, () => file.SetAttributes(other with { Times = (5, 7) }));
+        file.Close();
+        Assert.Equal(7u, _files.GetAttributes("/f").Times?.Modified);
+    }
 }

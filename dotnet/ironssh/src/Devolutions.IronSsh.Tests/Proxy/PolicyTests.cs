@@ -130,6 +130,10 @@ public class PolicyTests
         Assert.False(policy.Allows(new ChannelRequestKind.Exec("whoami\nrm -rf /")));
         Assert.False(policy.Allows(new ChannelRequestKind.Exec("ls \nrm -rf /")));
         Assert.False(policy.Allows(new ChannelRequestKind.Exec("rm x")));
+
+        // Round 13 bug: a command of several lines was refused even where every command may run.
+        Assert.True(ProxyPolicy.AllowAll.Allows(new ChannelRequestKind.Exec("cd /tmp\nls")));
+        Assert.False(ProxyPolicy.DenyAll.Allows(new ChannelRequestKind.Exec("cd /tmp\nls")));
         Assert.False(policy.Allows(new ChannelRequestKind.Shell()));
         Assert.True(policy.Allows(new ChannelRequestKind.Subsystem("sftp")));
         Assert.True(policy.Allows(new ChannelRequestKind.Signal("INT")));

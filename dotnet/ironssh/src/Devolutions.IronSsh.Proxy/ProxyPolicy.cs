@@ -104,7 +104,9 @@ public sealed record ProxyPolicy
         ChannelRequestKind.X11 => X11Forwarding,
         ChannelRequestKind.Env r => Environment.Allows(r.Variable),
         ChannelRequestKind.Shell => Shell,
-        ChannelRequestKind.Exec r => r.Command.AsSpan().IndexOfAny('\n', '\r', '\0') < 0 && Commands.Allows(r.Command),
+        // A pattern for one line says nothing about the next ones.
+        ChannelRequestKind.Exec r =>
+            Commands.AllowsAll || (r.Command.AsSpan().IndexOfAny('\n', '\r', '\0') < 0 && Commands.Allows(r.Command)),
         ChannelRequestKind.Subsystem r => Subsystems.Allows(r.SubsystemId),
         { Name: ChannelRequestKind.AuthAgentName } => AgentForwarding,
         ChannelRequestKind.Other => Other || Steering.Contains(request.Name),

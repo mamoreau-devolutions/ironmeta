@@ -70,6 +70,9 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     private const string Root = "/";
 
+    /// <summary>The symbolic links followed in a path, as in Linux.</summary>
+    private const int MaxLinks = 40;
+
     private readonly SortedDictionary<string, MemoryNode> _nodes =
         new(StringComparer.Ordinal) { [Root] = MemoryNode.Directory.Instance };
 
@@ -101,11 +104,13 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override SftpFile Open(string path, SftpOpenFlags flags, SftpAttributes attributes)
     {
-        path = Resolve(path);
+        // What must not exist yet is not looked for behind a link.
+        var isExclusive = flags.HasFlag(SftpOpenFlags.Create | SftpOpenFlags.Exclusive);
+        path = isExclusive ? ResolveLink(path) : Resolve(path);
         switch (_nodes.GetValueOrDefault(path))
         {
             case MemoryNode.Directory:
-            case not null when flags.HasFlag(SftpOpenFlags.Create | SftpOpenFlags.Exclusive):
+            case not null when isExclusive:
                 throw new SftpException(SftpStatus.Failure);
             case not null when !flags.HasFlag(SftpOpenFlags.Truncate):
                 break;
@@ -139,12 +144,14 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override SftpAttributes GetAttributes(string path) => AttributesOf(Require(Resolve(path)));
 
-    public override SftpAttributes GetLinkAttributes(string path) => AttributesOf(Require(Normalize(path)));
+    public override SftpAttributes GetLinkAttributes(string path) => AttributesOf(Require(ResolveLink(path)));
 
     /// <summary>Only the size of a file is applied; other attributes are accepted and ignored.</summary>
-    public override void SetAttributes(string path, SftpAttributes attributes)
+    public override void SetAttributes(string path, SftpAttributes attributes) =>
+        SetSize(Require(Resolve(path)), attributes);
+
+    private void SetSize(MemoryNode node, SftpAttributes attributes)
     {
-        var node = Require(Resolve(path));
         if (attributes.Size is not { } size)
         {
             return;
@@ -161,7 +168,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override void RemoveFile(string path)
     {
-        path = Normalize(path);
+        path = ResolveLink(path);
         if (Require(path) is MemoryNode.Directory)
         {
             throw new SftpException(SftpStatus.Failure);
@@ -172,7 +179,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override void CreateDirectory(string path, SftpAttributes attributes)
     {
-        path = Normalize(path);
+        path = ResolveLink(path);
         RequireAbsent(path);
         RequireRoom(LengthOf(path));
         _nodes[path] = MemoryNode.Directory.Instance;
@@ -180,7 +187,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override void RemoveDirectory(string path)
     {
-        path = Normalize(path);
+        path = ResolveLink(path);
         if (Require(path) is not MemoryNode.Directory || path == Root || HasChildren(path))
         {
             throw new SftpException(SftpStatus.Failure);
@@ -193,7 +200,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     public override void Rename(string from, string to, bool overwrite)
     {
-        (from, to) = (Normalize(from), Normalize(to));
+        (from, to) = (ResolveLink(from), ResolveLink(to));
         var source = Require(from);
         var target = _nodes.GetValueOrDefault(to);
         if (target is not null && !overwrite)
@@ -223,8 +230,16 @@ public sealed class MemoryFileSystem : SftpFileSystem
             throw new SftpException(SftpStatus.Failure);
         }
 
-        // A directory moves with everything under it.
-        foreach (var path in _nodes.Keys.Where(path => path == from || IsBelow(path, prefix)).ToArray())
+        // A directory moves with everything under it. Every path gets longer or shorter by as much; what is replaced goes.
+        var moved = _nodes.Keys.Where(path => path == from || IsBelow(path, prefix)).ToArray();
+        var longer = moved.Length * (LengthOf(to) - LengthOf(from));
+        var replaced = target is null ? 0 : LengthOf(to) + SizeOf(target);
+        if (longer > replaced)
+        {
+            RequireRoom(longer - replaced);
+        }
+
+        foreach (var path in moved)
         {
             _nodes.Remove(path, out var node);
             _nodes[to + path[from.Length..]] = node!;
@@ -232,13 +247,13 @@ public sealed class MemoryFileSystem : SftpFileSystem
     }
 
     public override string ReadLink(string path) =>
-        Require(Normalize(path)) is MemoryNode.SymbolicLink link
+        Require(ResolveLink(path)) is MemoryNode.SymbolicLink link
             ? link.Target
             : throw new SftpException(SftpStatus.Failure);
 
     public override void CreateSymbolicLink(string link, string target)
     {
-        link = Normalize(link);
+        link = ResolveLink(link);
         RequireAbsent(link);
         RequireRoom(LengthOf(link) + LengthOf(target));
         _nodes[link] = new MemoryNode.SymbolicLink(target);
@@ -247,7 +262,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
     /// <summary>Files are values here: the new name gets a copy, which counts against <see cref="Capacity"/>.</summary>
     public override void CreateHardLink(string existing, string link)
     {
-        link = Normalize(link);
+        link = ResolveLink(link);
         if (_nodes.GetValueOrDefault(Resolve(existing)) is not MemoryNode.File file)
         {
             throw new SftpException(SftpStatus.Failure);
@@ -321,6 +336,13 @@ public sealed class MemoryFileSystem : SftpFileSystem
 
     private static long LengthOf(string text) => Encoding.UTF8.GetByteCount(text);
 
+    private static long SizeOf(MemoryNode node) => node switch
+    {
+        MemoryNode.File file => file.Contents.Length,
+        MemoryNode.SymbolicLink link => LengthOf(link.Target),
+        _ => 0,
+    };
+
     private MemoryNode Require(string path) =>
         _nodes.GetValueOrDefault(path) ?? throw new SftpException(SftpStatus.NoSuchFile);
 
@@ -348,13 +370,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
     /// <summary>Fails unless there is room for <paramref name="cost"/> more bytes.</summary>
     private void RequireRoom(long cost)
     {
-        var used = _nodes.Sum(node => LengthOf(node.Key) + node.Value switch
-        {
-            MemoryNode.File file => file.Contents.Length,
-            MemoryNode.SymbolicLink link => LengthOf(link.Target),
-            _ => 0,
-        });
-        if (used + cost > Capacity)
+        if (_nodes.Sum(node => LengthOf(node.Key) + SizeOf(node.Value)) + cost > Capacity)
         {
             throw new SftpException(SftpStatus.Failure);
         }
@@ -368,17 +384,59 @@ public sealed class MemoryFileSystem : SftpFileSystem
         }
     }
 
-    /// <summary>The path normalized, with a final symbolic link followed, up to a few links.</summary>
-    private string Resolve(string path)
+    /// <summary>The path normalized, with every symbolic link in it followed.</summary>
+    private string Resolve(string path) => Follow(path, followsLast: true);
+
+    /// <summary>
+    /// The path normalized, with the symbolic links before its last name followed, for an operation on that name.
+    /// </summary>
+    private string ResolveLink(string path) => Follow(path, followsLast: false);
+
+    private string Follow(string path, bool followsLast)
     {
-        path = Normalize(path);
-        for (var i = 0; i < 8 && _nodes.GetValueOrDefault(path) is MemoryNode.SymbolicLink link; i++)
+        // What is left to follow; only targets of links have some `..` left.
+        var left = new Stack<string>(NamesOf(Normalize(path)).Reverse());
+        var current = Root;
+        var links = 0;
+        while (left.TryPop(out var name))
         {
-            path = Normalize(link.Target.StartsWith('/') ? link.Target : $"{ParentOf(path)}/{link.Target}");
+            if (name == "..")
+            {
+                current = ParentOf(current);
+                continue;
+            }
+
+            var next = PrefixOf(current) + name;
+            switch (_nodes.GetValueOrDefault(next))
+            {
+                case MemoryNode.SymbolicLink link when followsLast || left.Count != 0:
+                    if (++links > MaxLinks)
+                    {
+                        throw new SftpException(SftpStatus.Failure);
+                    }
+
+                    current = link.Target.StartsWith('/') ? Root : current;
+                    foreach (var part in NamesOf(link.Target).Reverse())
+                    {
+                        left.Push(part);
+                    }
+
+                    break;
+                case null:
+                    // Nothing is below what does not exist.
+                    return left.Contains("..")
+                        ? throw new SftpException(SftpStatus.NoSuchFile)
+                        : string.Join('/', [next, .. left]);
+                default:
+                    current = next;
+                    break;
+            }
         }
 
-        return path;
+        return current;
     }
+
+    private static IEnumerable<string> NamesOf(string path) => path.Split('/').Where(name => name is not ("" or "."));
 
     private bool HasChildren(string path)
     {
@@ -457,7 +515,8 @@ public sealed class MemoryFileSystem : SftpFileSystem
                 RequireWritable();
             }
 
-            fileSystem.SetAttributes(path, attributes);
+            fileSystem.SetSize(
+                fileSystem._nodes.GetValueOrDefault(path) ?? throw new SftpException(SftpStatus.NoSuchFile), attributes);
         }
 
         public override SftpStatVfs GetStatistics() => fileSystem.GetStatistics();

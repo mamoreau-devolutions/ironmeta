@@ -203,4 +203,43 @@ public class SftpProxyTests
         Assert.Equal("debug1: start\n", Encoding.UTF8.GetString(await channel.StandardError.ReadBytesAsync(14)));
         Assert.Equal(1, proxy.Count("answer"));
     }
+
+    /// <summary>
+    /// Round 13 bugs: a request of a type that the proxy does not know closed the channel, with everything in progress on it,
+    /// where a server answers that it does not support it. And what the proxy answers itself came before the server's version
+    /// when the client had not waited for that.
+    /// </summary>
+    [Fact]
+    public async Task ARequestThatTheProxyDoesNotKnowIsAnswered()
+    {
+        var proxy = Before(
+            stream => SftpClientTests.ServeAsync(stream, new SftpServer(new MemoryFileSystem()), reverses: false), ProxyPolicy.AllowAll);
+        await using var client = await proxy.ConnectAsync();
+        using var channel = await client.StartSubsystemAsync("sftp");
+        byte[] sent =
+        [
+            .. SftpHello.Init.EncodePacket(SftpPacketType.Init),
+            0, 0, 0, 5, SftpPacketType.Symlink + 1, 0, 0, 0, 8,
+            .. new SftpRequest.Stat("/").EncodePacket(9),
+        ];
+        await channel.StandardInput.WriteAsync(sent);
+        var reader = new SftpPacketReader();
+        var packets = new List<byte[]>();
+        var buffer = new byte[1000];
+        while (packets.Count < 3)
+        {
+            var count = await channel.StandardOutput.ReadAsync(buffer).AsTask().WaitAsync(ClientFixture.Limit);
+            Assert.NotEqual(0, count);
+            reader.Push(buffer.AsSpan(0, count));
+            while (reader.TryRead(out var packet))
+            {
+                packets.Add(packet);
+            }
+        }
+
+        Assert.Equal(SftpPacketType.Version, packets[0][0]);
+        var answers = packets.Skip(1).Select(packet => SftpResponse.DecodePacket(packet)).ToDictionary(answer => answer.Id, answer => answer.Response);
+        Assert.Equal(SftpStatus.OpUnsupported, Assert.IsType<SftpResponse.Status>(answers[8]).Code);
+        Assert.IsType<SftpResponse.Attributes>(answers[9]);
+    }
 }

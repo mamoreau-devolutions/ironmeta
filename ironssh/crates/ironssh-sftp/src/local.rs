@@ -43,6 +43,7 @@ fn status(error: &io::Error) -> StatusCode {
         // A path below a file does not exist either, as OpenSSH answers.
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => StatusCode::NO_SUCH_FILE,
         io::ErrorKind::PermissionDenied => StatusCode::PERMISSION_DENIED,
+        io::ErrorKind::Unsupported => StatusCode::OP_UNSUPPORTED,
         _ => StatusCode::FAILURE,
     }
 }
@@ -136,7 +137,24 @@ fn long_name(name: &str, attrs: &FileAttributes) -> String {
     format!("{kind}{bits} 1 owner group {:>8} {name}", attrs.size.unwrap_or(0))
 }
 
-/// Applies the attributes a client may set: size, permissions, times.
+/// Changes the owner, which only Unix has: elsewhere it fails, once the other attributes are applied.
+fn change_owner(path: &Path, file: Option<&File>, (uid, gid): (u32, u32)) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{chown, fchown};
+        match file {
+            Some(file) => fchown(file, Some(uid), Some(gid)),
+            None => chown(path, Some(uid), Some(gid)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file, uid, gid);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Applies the attributes a client may set: size, times, permissions, owner.
 fn apply_attributes(path: &Path, file: Option<&File>, attrs: &FileAttributes) -> io::Result<()> {
     if let Some(size) = attrs.size {
         match file {
@@ -165,7 +183,7 @@ fn apply_attributes(path: &Path, file: Option<&File>, attrs: &FileAttributes) ->
         permissions.set_readonly(mode & 0o222 == 0);
         fs::set_permissions(path, permissions)?;
     }
-    Ok(())
+    attrs.uid_gid.map_or(Ok(()), |owner| change_owner(path, file, owner))
 }
 
 /// Opens `path` (a file or a directory) only to set its times: no write access to the contents is needed
@@ -318,6 +336,9 @@ impl FileSystem for LocalFs {
             #[cfg(not(unix))]
             permissions.set_readonly(mode & 0o222 == 0);
             file.file.set_permissions(permissions).map_err(|e| status(&e))?;
+        }
+        if let Some(owner) = attrs.uid_gid {
+            change_owner(Path::new(""), Some(&file.file), owner).map_err(|e| status(&e))?;
         }
         Ok(())
     }
@@ -721,6 +742,38 @@ mod tests {
             local.open("/a/below", OpenFlags::READ, &none).err(),
             Some(StatusCode::NO_SUCH_FILE)
         );
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    /// Round 13 bug: a change of owner succeeded without changing anything.
+    #[test]
+    fn a_change_of_owner_is_no_empty_promise() {
+        let dir = scratch("owner");
+        fs::write(dir.join("f"), b"x").expect("write");
+        let mut local = LocalFs::new(&dir).expect("root");
+        let mut file = local
+            .open("/f", OpenFlags::READ | OpenFlags::WRITE, &FileAttributes::default())
+            .expect("open");
+        let (uid, gid) = local.stat("/f").expect("stat").uid_gid.unwrap_or((1000, 1000));
+        let other = FileAttributes {
+            uid_gid: Some((uid + 1, gid)),
+            atime_mtime: Some((5, 6)),
+            ..FileAttributes::default()
+        };
+        // Only a privileged user may give a file away.
+        for result in [local.setstat("/f", &other), local.fsetstat(&mut file, &other)] {
+            let now = local.stat("/f").expect("stat");
+            assert_eq!(result.is_ok(), now.uid_gid == other.uid_gid, "{result:?}");
+            assert_eq!(now.atime_mtime.map(|(_, mtime)| mtime), Some(6), "the rest is applied");
+        }
+        if let Some(own) = local.stat("/f").expect("stat").uid_gid {
+            let own = FileAttributes {
+                uid_gid: Some(own),
+                ..FileAttributes::default()
+            };
+            local.setstat("/f", &own).expect("the present owner");
+            local.fsetstat(&mut file, &own).expect("the present owner");
+        }
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

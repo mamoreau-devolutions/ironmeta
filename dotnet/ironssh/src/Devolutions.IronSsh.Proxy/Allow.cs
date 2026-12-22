@@ -24,6 +24,8 @@ public sealed class Allow
     public bool Allows(string value) =>
         _patterns is null || (!value.Contains('\0', StringComparison.Ordinal) && _patterns.Any(pattern => Matches(pattern, value)));
 
+    internal bool AllowsAll => _patterns is null;
+
     /// <summary>Whether something may go through.</summary>
     internal bool AllowsAny => _patterns is not { Length: 0 };
 

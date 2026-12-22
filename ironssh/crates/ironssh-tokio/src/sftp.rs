@@ -298,6 +298,8 @@ impl SftpClient {
                 handle: directory.handle.clone(),
             };
             match self.call(request).await {
+                // Some servers end with an answer without names rather than `EOF`.
+                Ok(Response::Name(names)) if names.is_empty() => break Ok(()),
                 Ok(Response::Name(names)) => match listed(names) {
                     Ok(names) => entries.extend(names),
                     Err(e) => break Err(e),
@@ -473,6 +475,11 @@ impl SftpFile {
 
     /// Writes all of `data` from `offset`, in 32 KiB pieces with several in flight.
     pub async fn write_all(&self, offset: u64, data: &[u8]) -> TokioResult<()> {
+        // Checked first, so that nothing is written.
+        let len = u64::try_from(data.len()).map_err(|_| protocol_error("offset overflow"))?;
+        if offset.checked_add(len).is_none() {
+            return Err(protocol_error("offset overflow"));
+        }
         let mut in_flight = VecDeque::new();
         let mut result = Ok(());
         for (i, chunk) in data.chunks(WRITE_CHUNK).enumerate() {

@@ -284,7 +284,10 @@ impl ProxyPolicy {
             ChannelRequestKind::X11 { .. } => self.x11,
             ChannelRequestKind::Env { name, .. } => self.env.allows(name),
             ChannelRequestKind::Shell => self.shell,
-            ChannelRequestKind::Exec { command } => !command.contains(['\n', '\r', '\0']) && self.exec.allows(command),
+            // A pattern for one line says nothing about the next ones.
+            ChannelRequestKind::Exec { command } => {
+                self.exec == Allow::All || (!command.contains(['\n', '\r', '\0']) && self.exec.allows(command))
+            }
             ChannelRequestKind::Subsystem { name } => self.subsystems.allows(name),
             ChannelRequestKind::Other { name, .. } if name == super::AGENT_REQUEST => self.agent_forwarding,
             ChannelRequestKind::Other { name, .. } => self.other || STEERING_REQUESTS.contains(&name.as_str()),
@@ -836,6 +839,9 @@ mod tests {
         assert!(policy.allows_channel_request(&exec("ls /tmp")));
         assert!(!policy.allows_channel_request(&exec("whoami\nrm -rf /")));
         assert!(!policy.allows_channel_request(&exec("rm x")));
+        // Round 13 bug: a command of several lines was refused even where every command may run.
+        assert!(ProxyPolicy::allow_all().allows_channel_request(&exec("cd /tmp\nls")));
+        assert!(!ProxyPolicy::deny_all().allows_channel_request(&exec("cd /tmp\nls")));
         assert!(!policy.allows_channel_request(&ChannelRequestKind::Shell));
         assert!(policy.allows_channel_request(&ChannelRequestKind::Subsystem {
             name: "sftp".to_owned()

@@ -145,6 +145,8 @@ public sealed class LocalFileSystem : SftpFileSystem
         {
             SetPermissions(local, permissions);
         }
+
+        RequireNoOwner(attributes);
     }
 
     public override void RemoveFile(string path)
@@ -489,6 +491,18 @@ public sealed class LocalFileSystem : SftpFileSystem
         }
     }
 
+    /// <summary>
+    /// .NET cannot change the owner: such a request fails, once its other attributes are applied, rather than succeed without
+    /// having done it.
+    /// </summary>
+    private static void RequireNoOwner(SftpAttributes attributes)
+    {
+        if (attributes.Owner is not null)
+        {
+            throw new SftpException(SftpStatus.OpUnsupported);
+        }
+    }
+
     /// <summary>Windows has a read-only attribute: set when nobody may write.</summary>
     private static FileAttributes WithReadOnly(FileAttributes attributes, uint permissions)
     {
@@ -646,6 +660,8 @@ public sealed class LocalFileSystem : SftpFileSystem
                     File.SetUnixFileMode(handle, (UnixFileMode)(permissions & PermissionBits));
                 }
             }
+
+            RequireNoOwner(attributes);
         }
 
         public override void Flush() => RandomAccess.FlushToDisk(handle);

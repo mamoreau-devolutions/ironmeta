@@ -383,18 +383,15 @@ public class SftpClientTests
     }
 
     /// <summary>
-    /// Rust, round 5: names with a slash went to the caller, who may join them to a local directory. And an empty listing,
-    /// which is not the end, was asked for again forever.
+    /// Rust, round 5: names with a slash went to the caller, who may join them to a local directory.
     /// </summary>
-    [Theory]
-    [InlineData("../.profile")]
-    [InlineData(null)]
-    public async Task BadListings(string? name)
+    [Fact]
+    public async Task ABadListing()
     {
         var (stream, requests) = Script(request => request switch
         {
             SftpRequest.Opendir => new SftpResponse.Handle("d"u8.ToArray()),
-            SftpRequest.Readdir => new SftpResponse.Name(name is null ? [] : [new SftpName(name, "", SftpAttributes.None)]),
+            SftpRequest.Readdir => new SftpResponse.Name([new SftpName("../.profile", "", SftpAttributes.None)]),
             _ => Ok,
         });
         await using var client = await SftpClient.ConnectAsync(stream);
@@ -405,6 +402,32 @@ public class SftpClientTests
         // The end of the connection may overtake what nobody waits for.
         using var limit = new CancellationTokenSource(ClientFixture.Limit);
         Assert.Contains(requests.GetConsumingEnumerable(limit.Token), request => request is SftpRequest.Close);
+    }
+
+    /// <summary>
+    /// Round 13 bug: a server that ends a listing with an answer without names, which OpenSSH's client accepts, was an error.
+    /// </summary>
+    [Fact]
+    public async Task AnAnswerWithoutNamesEndsAListing()
+    {
+        var isListed = false;
+        var (stream, _) = Script(request =>
+        {
+            switch (request)
+            {
+                case SftpRequest.Opendir:
+                    return new SftpResponse.Handle("d"u8.ToArray());
+                case SftpRequest.Readdir:
+                    var names = isListed ? [] : new[] { new SftpName("a", "", SftpAttributes.None) };
+                    isListed = true;
+                    return new SftpResponse.Name(names);
+                default:
+                    return Ok;
+            }
+        });
+        await using var client = await SftpClient.ConnectAsync(stream);
+        var entries = await client.ListDirectoryAsync("/").WaitAsync(ClientFixture.Limit);
+        Assert.Equal("a", Assert.Single(entries).FileName);
     }
 
     /// <summary>Rust, round 5: the handle of an opening given up stayed open on the server.</summary>

@@ -174,6 +174,6 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
   configuration, or of a set given to it.
 - The errors of the client derive from `SshException`, an `IOException`; `Error` says which kind it is.
 - The file systems of an SFTP server fail with exceptions, and their open files are objects. `LocalFileSystem` has no hard
-  links.
+  links, and cannot change the owner of a file.
 - The proxy's grace time is a property of `SshProxy`, and an expired one a `TimeoutException`.
 - `AsciicastRecorder` writes to a `Stream`, where Rust returns the writer.

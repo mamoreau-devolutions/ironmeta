@@ -207,7 +207,8 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
                     }
 
                     break;
-                case SftpResponse.Status { Code: SftpStatus.Eof }:
+                // Some servers end with an answer without names.
+                case SftpResponse.Status { Code: SftpStatus.Eof } or SftpResponse.Name:
                     await directory.CloseAsync(cancellationToken).ConfigureAwait(false);
                     return entries;
                 case var other:

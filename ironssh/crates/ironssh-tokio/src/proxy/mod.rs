@@ -258,6 +258,15 @@ enum SftpVerdict {
     Malformed,
 }
 
+/// The id of a request of a type that SFTP version 3 does not have.
+fn unknown_request(packet: &[u8]) -> Option<u32> {
+    use ironssh_sftp::packet_type::{EXTENDED, SYMLINK};
+
+    let (&kind, rest) = packet.split_first()?;
+    let id = rest.first_chunk()?;
+    (kind > SYMLINK && kind != EXTENDED).then(|| u32::from_be_bytes(*id))
+}
+
 fn framed(packet: &[u8]) -> Vec<u8> {
     let len = u32::try_from(packet.len()).unwrap_or(u32::MAX);
     [&len.to_be_bytes()[..], packet].concat()
@@ -1119,16 +1128,21 @@ impl<F: ProxyFilter> Relay<F> {
                     if self.filter.sftp_request(channel, id, &request) {
                         forward.extend(framed(&packet));
                     } else {
-                        denials.push(id);
+                        denials.push((id, StatusCode::PERMISSION_DENIED, "refused by the proxy"));
                     }
                 }
-                Err(_) => return Ok(SftpVerdict::Malformed),
+                // The filter cannot judge a request of an unknown type: the client hears that it is not supported,
+                // as it would from a server.
+                Err(_) => match unknown_request(&packet) {
+                    Some(id) => denials.push((id, StatusCode::OP_UNSUPPORTED, "not known to the proxy")),
+                    None => return Ok(SftpVerdict::Malformed),
+                },
             }
         }
-        for id in denials {
+        for (id, code, message) in denials {
             let status = Response::Status {
-                code: StatusCode::PERMISSION_DENIED,
-                message: "refused by the proxy".to_owned(),
+                code,
+                message: message.to_owned(),
                 language_tag: String::new(),
             };
             sftp.held
@@ -1149,7 +1163,9 @@ impl<F: ProxyFilter> Relay<F> {
         else {
             return Ok(());
         };
-        if sftp.held.is_empty() || (!sftp.to_client_broken && sftp.to_client.buffered() != 0) {
+        // Nothing comes before the server's version either.
+        let between = sftp.to_client_broken || (sftp.version_seen && sftp.to_client.buffered() == 0);
+        if sftp.held.is_empty() || !between {
             return Ok(());
         }
         let held = core::mem::take(&mut sftp.held);

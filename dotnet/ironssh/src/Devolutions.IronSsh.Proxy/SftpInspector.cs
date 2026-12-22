@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Sftp;
@@ -38,13 +39,19 @@ internal sealed class SftpInspector(ChannelId channel, ProxyFilter filter)
 
                     _isInitSeen = true;
                 }
+                else if (packet[0] is > SftpPacketType.Symlink and not SftpPacketType.Extended && packet.Length >= 5)
+                {
+                    // The filter cannot judge a request of an unknown type: the client hears that it is not supported, as it
+                    // would from a server.
+                    Refuse(BinaryPrimitives.ReadUInt32BigEndian(packet.AsSpan(1)), SftpStatus.OpUnsupported, "not known to the proxy");
+                    continue;
+                }
                 else
                 {
                     var (id, request) = SftpRequest.DecodePacket(packet);
                     if (!filter.AllowSftpRequest(channel, id, request))
                     {
-                        _refusals.WriteBytes(
-                            new SftpResponse.Status(SftpStatus.PermissionDenied, "refused by the proxy").EncodePacket(id));
+                        Refuse(id, SftpStatus.PermissionDenied, "refused by the proxy");
                         continue;
                     }
                 }
@@ -92,11 +99,12 @@ internal sealed class SftpInspector(ChannelId channel, ProxyFilter filter)
 
     /// <summary>
     /// The answers to the requests that were refused, once those of the server are between two packets: in the middle of one,
-    /// they would break the client's stream.
+    /// they would break the client's stream, and nothing comes before the version.
     /// </summary>
     public byte[] TakeRefusals()
     {
-        if (_refusals.Length == 0 || (!_isResponseBroken && _responses.Buffered != 0))
+        var isBetween = _isResponseBroken || (_isVersionSeen && _responses.Buffered == 0);
+        if (_refusals.Length == 0 || !isBetween)
         {
             return [];
         }
@@ -105,4 +113,7 @@ internal sealed class SftpInspector(ChannelId channel, ProxyFilter filter)
         _refusals.Clear();
         return refusals;
     }
+
+    private void Refuse(uint id, SftpStatus status, string message) =>
+        _refusals.WriteBytes(new SftpResponse.Status(status, message).EncodePacket(id));
 }

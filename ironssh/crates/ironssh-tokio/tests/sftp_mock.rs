@@ -716,3 +716,79 @@ async fn an_empty_data_reply_is_an_error() {
     drop(client);
     server.await.unwrap();
 }
+
+/// Round 13 bug: a request of a type that the proxy does not know (`SSH_FXP_LINK` of later versions) closed the channel,
+/// with everything in progress on it, where a server answers that it does not support it. And what the proxy answers
+/// itself came before the server's version when the client had not waited for that.
+#[tokio::test]
+async fn a_request_the_proxy_does_not_know_is_answered() {
+    use ironssh_sftp::{PacketReader, Request, Response};
+    use ironssh_tokio::proxy::ProxyPolicy;
+
+    let handler: common::SubsystemHandler = Box::new(|name, mut stream| {
+        if name == "sftp" {
+            // In order, unlike `serve`.
+            tokio::spawn(async move {
+                let mut server = SftpServer::new(MemoryFs::new());
+                let mut buf = [0; 1000];
+                while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                    server.receive(&buf[..n]).expect("requests");
+                    while let Some(reply) = server.poll_reply() {
+                        stream.write_all(&reply).await.expect("write");
+                    }
+                }
+            });
+        }
+        name == "sftp"
+    });
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, _log) =
+        common::connect_through_proxy_with_policy(config, Some(handler), ProxyPolicy::allow_all()).await;
+    let client = client.expect("login through the proxy");
+    let mut channel = client.open_session().await.expect("session");
+    channel.subsystem("sftp").await.expect("subsystem");
+    let mut stream = channel.into_stream();
+    let mut sent = Hello::init().encode_packet(packet_type::INIT).expect("init");
+    sent.extend([0, 0, 0, 5, 21, 0, 0, 0, 8]);
+    let stat = Request::Stat { path: "/".to_owned() };
+    sent.extend(stat.encode_packet(9).expect("stat"));
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &sent)
+        .await
+        .expect("write");
+    let mut reader = PacketReader::new();
+    let mut packets = Vec::new();
+    while packets.len() < 3 {
+        let mut buf = [0; 1000];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("read");
+        assert_ne!(n, 0, "the proxy closed the channel");
+        reader.push(&buf[..n]);
+        while let Some(packet) = reader.next_packet().expect("framing") {
+            packets.push(packet);
+        }
+    }
+    let mut answers: Vec<_> = packets[1..]
+        .iter()
+        .map(|packet| Response::decode_packet(packet).expect("answer"))
+        .collect();
+    answers.sort_by_key(|(id, _)| *id);
+    assert!(
+        matches!(
+            &answers[0],
+            (
+                8,
+                Response::Status {
+                    code: StatusCode::OP_UNSUPPORTED,
+                    ..
+                }
+            )
+        ),
+        "{answers:?}"
+    );
+    assert!(matches!(&answers[1], (9, Response::Attrs(_))), "{answers:?}");
+}

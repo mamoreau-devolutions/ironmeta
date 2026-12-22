@@ -136,3 +136,59 @@ async fn a_failed_write_stops_the_others() {
     }
     assert!(writes < 40, "{writes} writes sent");
 }
+
+/// Round 13 bug: a server that ends a listing with an answer without names, as OpenSSH's client accepts, was asked
+/// again forever.
+#[tokio::test]
+async fn an_answer_without_names_ends_a_listing() {
+    let mut listed = false;
+    let (stream, _requests) = spawn(move |request| match request {
+        Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
+        Request::Readdir { .. } if !listed => {
+            listed = true;
+            Response::Name(vec![NameEntry {
+                filename: "a".to_owned(),
+                longname: String::new(),
+                attrs: FileAttributes::default(),
+            }])
+        }
+        Request::Readdir { .. } => Response::Name(Vec::new()),
+        _ => status(StatusCode::OK),
+    });
+    let client = SftpClient::start_on(stream).await.expect("start");
+    let entries = tokio::time::timeout(Duration::from_secs(60), client.read_dir("/"))
+        .await
+        .expect("asked again forever")
+        .expect("entries");
+    assert_eq!(entries.len(), 1);
+}
+
+/// Round 13 bug: writing past the last offset there is panicked, or wrapped around to the start of the file.
+#[tokio::test]
+async fn a_write_past_the_last_offset_fails() {
+    let (stream, mut requests) = spawn(|request| match request {
+        Request::Open { .. } => Response::Handle(b"f".to_vec()),
+        _ => status(StatusCode::OK),
+    });
+    let client = SftpClient::start_on(stream).await.expect("start");
+    let file = client.open("/f", OpenFlags::WRITE).await.expect("open");
+    let error = file
+        .write_all(u64::MAX - 1000, &[0; 40 * 1024])
+        .await
+        .expect_err("no such offset");
+    assert!(!matches!(error, TokioError::Sftp { .. }), "{error}");
+    file.close().await.expect("close");
+    drop(client);
+    while let Some(request) = requests.recv().await {
+        assert!(
+            !matches!(
+                request,
+                Request::Write {
+                    offset: 0..1_000_000,
+                    ..
+                }
+            ),
+            "wrapped around"
+        );
+    }
+}
