@@ -549,13 +549,13 @@ async fn live_injection_to_windows() {
                 let privacy = AuthLevel::PKT_PRIVACY;
                 match way {
                     "tcp" => {
-                        inject(client, shared, false, privacy, target, |binder| async move {
+                        Box::pin(inject(client, shared, false, privacy, target, |binder| async move {
                             RpcClient::connect_tcp(&server, epm::EPM_PORT, binder).await
-                        })
+                        }))
                         .await;
                     }
                     "pipe" => {
-                        inject(client, shared, false, privacy, target, |binder| async move {
+                        Box::pin(inject(client, shared, false, privacy, target, |binder| async move {
                             let smb =
                                 smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
                                     .await
@@ -566,12 +566,12 @@ async fn live_injection_to_windows() {
                                 .expect("SMB to the server");
                             let ipc = session.tree_connect("IPC$").await.expect("SMB to the server");
                             RpcClient::connect_pipe(&ipc, "epmapper", binder).await
-                        })
+                        }))
                         .await;
                     }
                     _ => {
                         let rpc_proxy = rpc_proxy.unwrap();
-                        inject(client, shared, false, privacy, target, |binder| async move {
+                        Box::pin(inject(client, shared, false, privacy, target, |binder| async move {
                             let mut options = ProxyOptions::new(rpc_proxy.clone(), server.clone(), 593);
                             options.auth = Some(ProxyAuth::with_credentials(
                                 Credentials::new(user, password),
@@ -580,7 +580,7 @@ async fn live_injection_to_windows() {
                             ));
                             let connector = Arc::new(TcpProxyConnector::new(rpc_proxy, 80));
                             RpcClient::bind(HttpTransport::connect_proxy(connector, &options).await?, binder).await
-                        })
+                        }))
                         .await;
                     }
                 }
