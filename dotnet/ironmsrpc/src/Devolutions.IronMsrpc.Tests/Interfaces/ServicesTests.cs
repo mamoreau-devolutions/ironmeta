@@ -16,6 +16,7 @@ namespace Devolutions.IronMsrpc.Tests.Interfaces;
 public class ServicesTests
 {
     private const string Password = "p\u00E9!";
+    private static readonly byte[] SessionKey = Convert.FromHexString("4E98C910B2A988D792FB5AA33E8EF786");
 
     private static readonly ContextHandle Handle = new(0, new Guid(1, 2, 3, [4, 4, 4, 4, 4, 4, 4, 4]));
 
@@ -387,12 +388,12 @@ public class ServicesTests
         Assert.False(server.HasReceived);
     }
 
-    /// <summary>Over a named pipe the password would have to be encrypted with the session key of SMB.</summary>
+    /// <summary>A pipe in an anonymous SMB session, or a guest's.</summary>
     [Fact]
-    public async Task APasswordIsNotSentOverAPipe()
+    public async Task APasswordIsNotSentOverAPipeWithoutAKey()
     {
         await using var server = await ProtectedServer.StartAsync(AuthLevel.PacketPrivacy, @"\PIPE\svcctl");
-        await RefusesAsync<NotSupportedException>(new RemoteService(server.Client, Handle), Password);
+        await RefusesAsync<InvalidOperationException>(new RemoteService(server.Client, Handle), Password);
         Assert.False(server.HasReceived);
     }
 
@@ -426,6 +427,48 @@ public class ServicesTests
         await RefusesAsync<ArgumentException>(service, new string('x', 257));
         await RefusesAsync<ArgumentException>(service, "ab\0cd");
         Assert.False(server.HasReceived);
+    }
+
+    [Fact]
+    public async Task APasswordIsEncryptedOverAPipe()
+    {
+        await using var server = await ProtectedServer.StartAsync(
+            AuthLevel.PacketPrivacy, @"\PIPE\svcctl", SessionKey);
+        var service = new RemoteService(server.Client, Handle);
+        var change = service.ChangeConfigurationAsync(new ServiceConfigurationChange { Password = Password });
+        var (_, request) = await server.AnswerAsync(ServiceControl.ChangeServiceConfig, (null, 0));
+        await change;
+        byte[] clear = [.. Encoding.Unicode.GetBytes(Password), 0, 0];
+        Assert.Equal(clear, ServiceSecret.Decrypt(request.Password, SessionKey));
+
+        var manager = new ServiceManager(server.Client, Handle);
+        var create = manager.CreateServiceAsync(
+            new NewService { ServiceName = "Test", BinaryPath = "x", AccountName = @".\svc", Password = Password });
+        var (_, created) = await server.AnswerAsync(ServiceControl.CreateService, (null, Handle, 0));
+        await create;
+        Assert.Equal(@".\svc", created.AccountName);
+        Assert.Equal(clear, ServiceSecret.Decrypt(created.Password, SessionKey));
+
+        change = service.ChangeConfigurationAsync(new ServiceConfigurationChange { Password = new string('x', 251) });
+        (_, request) = await server.AnswerAsync(ServiceControl.ChangeServiceConfig, (null, 0));
+        await change;
+        Assert.Equal(512, request.Password!.Length);
+        await RefusesAsync<ArgumentException>(service, new string('x', 252));
+        Assert.False(server.HasReceived);
+    }
+
+    /// <summary>The example of MS-LSAD 5.1.4.1.</summary>
+    [Fact]
+    public void Secrets()
+    {
+        var secret = Encoding.Unicode.GetBytes("Password123");
+        var encrypted = ServiceSecret.Encrypt(secret, SessionKey);
+        Assert.Equal(
+            Convert.FromHexString("AF784403FBA092278C95FC7E88564CCD7CD0C241DA6F14415626CDA581E9223D"), encrypted);
+        Assert.Equal(secret, ServiceSecret.Decrypt(encrypted, SessionKey));
+        Assert.Null(ServiceSecret.Decrypt(encrypted, Convert.FromHexString("00112233445566778899AABBCCDDEEFF")));
+        Assert.Null(ServiceSecret.Decrypt(encrypted[1..], SessionKey));
+        Assert.Null(ServiceSecret.Decrypt([], SessionKey));
     }
 
     private static async Task RefusesAsync<TException>(RemoteService service, string password)
@@ -558,13 +601,14 @@ public class ServicesTests
         /// <summary>Whether a request came. A client writes one before its call returns a task that fails.</summary>
         public bool HasReceived => (_next ??= transport.ReceiveAsync().AsTask()).IsCompleted;
 
-        public static async Task<ProtectedServer> StartAsync(AuthLevel level, string secondaryAddress)
+        public static async Task<ProtectedServer> StartAsync(
+            AuthLevel level, string secondaryAddress, byte[]? sessionKey = null)
         {
             var (clientStream, serverStream) = DuplexStream.Create();
             var transport = new StreamTransport(serverStream);
             var config = new BindConfig(ServiceControl.Interface) { AuthLevel = level };
             var binding = RpcClient.BindAsync(
-                new StreamTransport(clientStream),
+                new KeyedTransport(clientStream, sessionKey),
                 new Binder(config, MockSecurityContext.ThreeLeg(), AuthType.WinNt));
             var bind = RpcPdu.Decode((await transport.ReceiveAsync())!);
             await transport.SendAsync(new RpcPdu(bind.CallId, new BindAck(PacketType.BindAck)

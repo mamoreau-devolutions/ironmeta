@@ -61,6 +61,12 @@ public sealed class RpcClient : IAsyncDisposable
     /// <summary>The bind time features both sides support.</summary>
     public BindTimeFeatures BindTimeFeatures { get; }
 
+    /// <summary>
+    /// The session key of the transport: that of SMB for a named pipe, unless its session is anonymous or a guest's, and
+    /// null for the others. Some interfaces encrypt passwords with it. The caller clears it.
+    /// </summary>
+    public byte[]? GetSessionKey() => _transport.GetSessionKey();
+
     /// <summary>Calls sent and not answered yet.</summary>
     public int OutstandingCalls
     {

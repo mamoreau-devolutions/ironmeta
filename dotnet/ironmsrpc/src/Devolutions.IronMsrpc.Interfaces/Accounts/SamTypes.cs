@@ -315,7 +315,8 @@ public abstract record UserInfoBuffer
         .Arm<FullName, string?>(8, UnicodeString, i => i.Value, v => new FullName(v))
         .Arm<AdminComment, string?>(13, UnicodeString, i => i.Value, v => new AdminComment(v))
         .Arm<Control, uint>(16, U32, i => (uint)i.Value, v => new Control((UserAccountControl)v))
-        .Arm<All, UserInformation>(AllClass, UserInformation.Ndr, i => i.Value, v => new All(v));
+        .Arm<All, UserInformation>(AllClass, UserInformation.Ndr, i => i.Value, v => new All(v))
+        .Arm<Password, UserPassword>(31, UserPassword.Ndr, i => i.Value, v => new Password(v));
 
     /// <summary><c>UserAllInformation</c>.</summary>
     internal const ushort AllClass = 21;
@@ -331,6 +332,9 @@ public abstract record UserInfoBuffer
     public sealed record Control(UserAccountControl Value) : UserInfoBuffer;
 
     public sealed record All(UserInformation Value) : UserInfoBuffer;
+
+    /// <summary><c>UserInternal7Information</c>.</summary>
+    public sealed record Password(UserPassword Value) : UserInfoBuffer;
 }
 
 /// <summary><c>SAMPR_DOMAIN_INFO_BUFFER</c>: the arms that are read here.</summary>

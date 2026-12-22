@@ -394,6 +394,102 @@ public class AccountsTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => sam.GetAliasMembersAsync(alias));
     }
 
+    [Fact]
+    public async Task PasswordOfAUser()
+    {
+        byte[] key = [.. Enumerable.Range(0, 16).Select(i => (byte)i)];
+        var (rpc, server) = await ScriptedServer.ConnectAsync(new BindConfig(Sam.Interface), key);
+        await using var a = rpc;
+        await using var b = server;
+        var sam = new SamClient(rpc);
+        var user = await OpenAsync(sam, server);
+        var set = sam.SetUserPasswordAsync(user, "P\u00E9ssw0rd!", isExpired: true);
+        var request = await AnswerAsync(server, Sam.SetInformationUser2)(0u);
+        await set;
+        Assert.Equal(31, request.Class);
+        var sent = Assert.IsType<UserInfoBuffer.Password>(request.Buffer).Value;
+        Assert.True(sent.IsExpired);
+        Assert.Equal("P\u00E9ssw0rd!", sent.Password.Decrypt(key));
+        Assert.DoesNotContain("ssw0rd", request.ToString());
+    }
+
+    /// <summary>Without a session key, nothing is sent: the next call is the first that the server sees.</summary>
+    [Fact]
+    public async Task APasswordNeedsASessionKey()
+    {
+        var (rpc, server) = await ScriptedServer.ConnectAsync(new BindConfig(Sam.Interface));
+        await using var a = rpc;
+        await using var b = server;
+        var sam = new SamClient(rpc);
+        var user = await OpenAsync(sam, server);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sam.SetUserPasswordAsync(user, "x"));
+        var set = sam.SetUserDescriptionAsync(user, "x");
+        await AnswerAsync(server, Sam.SetInformationUser2)(0u);
+        await set;
+    }
+
+    [Fact]
+    public void EncryptedPasswords()
+    {
+        // What Rust encrypted.
+        byte[] key = [.. Enumerable.Range(0, 16).Select(i => (byte)i)];
+        var fromRust = new EncryptedPassword
+        {
+            Salt = Convert.FromHexString("82D97C6E026E18516A3346767D16C077"),
+            AuthData = Convert.FromHexString(
+            "2C2F2BC794895869CAC7D4D97BFA0D8F66BB307891C1E50B8C40074A6CB990D3C2D16802D1EDC9CB4BCF561CA3375558CCB0" +
+            "D07F898DCBCFBBB432D358C63149"),
+            Cipher = Convert.FromHexString(
+            "B50273FEBE3F4E50D5FA2401C4DB080DC60A7CE2FB76FAC64616477DDB9EF3DB1E1F640BA1201A8FDF4D86F98E19CE04755E" +
+            "32F14B8A5410CE54B13738943E2DFA2123F491239ACF38C154686F55C0F14100676F2038CA51FBE6F03C0B9E8C1554C5EF89" +
+            "24C104C02D8F9902ADC6DBD733D1B4B51A72B04AE2C8DEF0C6B4D75F02B8E3BAB668CDBAB944CE44518CCA7A517E490022E1" +
+            "BF33450E2461C57093B5D7B4523652318256681BC085803DF4D84CA65531FAA37A0A4A49F9257625BBA5856CD49411B1FB81" +
+            "879B9DA3B41BDCBB53D86D2BA6274D83240A953FBD2DD143A8D03E5B01B48E905A06BF3CC90337CDF6598AC3797023BE8E94" +
+            "2FBDD66A6E6C2E053FDDFA8B778B49CC184F7AF0A83736D4BAE9C1981A1764024ABD33C5826D9679CC087044312F16E0880B" +
+            "3A4CA716CA26F07DEFD428054F0214B42D3D67CE73CCDB980E6C31F16095BA11215E89A08CF49493BF43803E663555B0B315" +
+            "4916B0750C8FA47834F3264A42BA5974791301013F0940136D9A5DD8DBBB4E724C18FC57255DF5FF5ECA420F5F974E2DFAE5" +
+            "5518E4F87D1B3C952F815483FB223D0963FAD3D24310C8161DE03132EEE237B65F6774F0CBDBDFEE81F30CBF873264509681" +
+            "A638A5B2A093BBCE16A2D369EE3BA3B06F7ED3AC4F6E180F2D7C0A957B0EE2C463FC3001F4170D77381D6B298F777CA87188" +
+            "954A629D5D06F8942236E7B76A81D58C78188F98E4905D07B627C932"),
+        };
+        Assert.Equal("P\u00E9ssw0rd!", fromRust.Decrypt(key));
+
+        foreach (var password in new[] { "", "p", "\U0001F600", new string('x', 256) })
+        {
+            var encrypted = EncryptedPassword.Encrypt(password, key);
+
+            // 514 bytes and their padding, whatever the password.
+            Assert.Equal(528, encrypted.Cipher!.Length);
+            Assert.Equal(password, encrypted.Decrypt(key));
+            Assert.Null(encrypted.Decrypt(new byte[16]));
+            encrypted.Salt[0] ^= 1;
+            Assert.Null(encrypted.Decrypt(key));
+        }
+
+        var error = Assert.Throws<ArgumentException>(() => EncryptedPassword.Encrypt(new string('x', 257), key));
+        Assert.DoesNotContain("xx", error.ToString());
+    }
+
+    [Fact]
+    public void PasswordLayout()
+    {
+        var encrypted = new EncryptedPassword { Cipher = [1, 2, 3, 4] };
+        encrypted.AuthData.AsSpan().Fill(0xAA);
+        encrypted.Salt.AsSpan().Fill(0xBB);
+        var stub = Sam.SetInformationUser2.Request.Encode(
+            NdrSyntax.Ndr20,
+            (Handle, 31, new UserInfoBuffer.Password(new UserPassword { Password = encrypted, IsExpired = true })));
+
+        // The class twice, as the parameter and as the discriminant, then the structure at a multiple of 8.
+        byte[] expected =
+        [
+            31, 0, 31, 0, .. encrypted.AuthData, .. encrypted.Salt, 4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4,
+        ];
+        Assert.Equal(expected, stub[20..]);
+        CheckHostile(Sam.SetInformationUser2.Request, NdrSyntax.Ndr20, stub);
+    }
+
     private static async Task<SamHandle> OpenAsync(SamClient sam, ScriptedServer server)
     {
         var open = sam.OpenServerAsync();

@@ -40,6 +40,8 @@ public class PipeTransportTests
         await using (var plain = await PipeConnection.BindAsync(ipc, SmbPipes.Name, EchoService.First))
         {
             Assert.Equal(AuthLevel.None, plain.AuthLevel);
+            Assert.Equal(16, plain.GetSessionKey()?.Length);
+            Assert.Equal(ipc.Session.GetApplicationKey(), plain.GetSessionKey());
             await CheckAsync(plain);
         }
 

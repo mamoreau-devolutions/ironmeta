@@ -316,6 +316,7 @@ public sealed record ServiceConfiguration
 }
 
 /// <summary>A service to create.</summary>
+/// <remarks>Not a record, whose <c>ToString</c> would show the password.</remarks>
 public sealed class NewService
 {
     public required string ServiceName { get; init; }
@@ -332,10 +333,12 @@ public sealed class NewService
     public required string BinaryPath { get; init; }
 
     /// <summary>
-    /// The account, <c>LocalSystem</c> if null. For one with a password, create the service, then set both with
-    /// <see cref="RemoteService.ChangeConfigurationAsync"/>.
+    /// The account, <c>LocalSystem</c> if null: see <see cref="ServiceConfigurationChange.AccountName"/>.
     /// </summary>
     public string? AccountName { get; init; }
+
+    /// <summary>As in <see cref="ServiceConfigurationChange.Password"/>.</summary>
+    public string? Password { get; init; }
 }
 
 /// <summary>Changes of the configuration of a service. What is null does not change.</summary>
@@ -360,9 +363,8 @@ public sealed class ServiceConfigurationChange
     public string? AccountName { get; init; }
 
     /// <summary>
-    /// The password of the account, of 256 characters at most. It takes a connection with
-    /// <see cref="Pdu.AuthLevel.PacketPrivacy"/>, and not over a named pipe: see
-    /// <see cref="RemoteService.ChangeConfigurationAsync"/>.
+    /// The password of the account, of 256 characters at most, or 251 over a named pipe. It takes a connection with
+    /// <see cref="Pdu.AuthLevel.PacketPrivacy"/>: see <see cref="RemoteService.ChangeConfigurationAsync"/>.
     /// </summary>
     public string? Password { get; init; }
 }

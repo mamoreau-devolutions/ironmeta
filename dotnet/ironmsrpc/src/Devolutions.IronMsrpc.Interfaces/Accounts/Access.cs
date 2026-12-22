@@ -36,6 +36,7 @@ public enum UserAccess : uint
     ReadLogon = 0x0008,
     ReadAccount = 0x0010,
     WriteAccount = 0x0020,
+    ForcePasswordChange = 0x0080,
     ListGroups = 0x0100,
     Delete = 0x0001_0000,
 }

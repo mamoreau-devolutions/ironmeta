@@ -95,6 +95,9 @@ public sealed class PipeTransport : IRpcTransport
     public async ValueTask SendAsync(ReadOnlyMemory<byte> pdu, CancellationToken cancellationToken = default) =>
         await _pipe.WriteAsync(0, pdu, cancellationToken).ConfigureAwait(false);
 
+    /// <inheritdoc/>
+    public byte[]? GetSessionKey() => _pipe.Tree.Session.GetApplicationKey();
+
     public async ValueTask DisposeAsync()
     {
         try

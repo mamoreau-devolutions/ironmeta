@@ -173,6 +173,10 @@ public sealed class RemoteConnectionClient(RpcClient rpc)
     }
 
     /// <summary>The address from which the client of a session is connected, as the server sees it.</summary>
+    /// <remarks>
+    /// For a session without a remote client, Windows fails to marshal an address of no family: that is a fault with
+    /// <c>nca_s_fault_invalid_tag</c> (0x1C000006).
+    /// </remarks>
     public async Task<IPEndPoint> GetRemoteAddressAsync(int sessionId, CancellationToken cancellationToken = default)
     {
         var (address, status) = await Rpc

@@ -13,6 +13,12 @@ public interface IRpcTransport : IAsyncDisposable
 
     /// <summary>Sends one PDU.</summary>
     ValueTask SendAsync(ReadOnlyMemory<byte> pdu, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The session key of the transport, if it has one: that of SMB, for a named pipe. Some interfaces encrypt passwords
+    /// with it. The caller clears it.
+    /// </summary>
+    byte[]? GetSessionKey() => null;
 }
 
 /// <summary>

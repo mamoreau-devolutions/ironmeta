@@ -164,18 +164,17 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - Disposing a `ComObject` releases its references on the server; dropping one in Rust only stops its pings.
 - `DcomClient` takes the same `RpcConnectionOptions` as any connection. An unauthenticated client is one without a
   credential.
-- `TerminalServices` also logs off and disconnects sessions, shows messages, and gives their client, its address, the last
-  input time, the processes and the shutdown of the server, which the Rust crate does not.
 - `HttpTransport` opens its connections itself, through an `IStreamConnector`, and always recycles its channels through a
   proxy; Rust can also take two open streams, and then does not recycle. Basic authentication needs an `https` URL.
 - `HttpProxyChannels` takes accounts and an `ISecurityContextFactory` where Rust has `HttpAuthenticator` and
   `HttpAcceptor`.
-- `Accounts` returns a result for every name or RID looked up, however many, and changes no password yet.
+- `Accounts` returns a result for every name or RID looked up, however many. `SetUserPasswordAsync` needs a named pipe, whose SMB session
+  gives the key, and a Windows server with its updates of July 2021: the older encryption is RC4, which .NET does not have.
 - A service of `RpcServer` is asynchronous, and a named pipe takes the same path as the other connections. A streaming service
   learns that its client left on every transport; in Rust, on named pipes only. The server authenticates clients with NTLM,
   alone or in SPNEGO, and not with Kerberos yet.
-- `Services` also changes the password of a service's account, over a connection with `PacketPrivacy` that is not a named pipe:
-  there, the server expects it encrypted with the session key of SMB, which is not supported yet.
+- `Services` sends the password of a service's account over a connection with `PacketPrivacy` only, as Rust does. Over a named
+  pipe the protocol also encrypts it, with DES.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time
   of the server; Rust documents it as UTC. No password can be given for the account of a task.
 - `Registry` keeps every character of a string, where Rust stops at the first null, and at least doubles the room for a value

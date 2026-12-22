@@ -124,6 +124,56 @@ public abstract class ServiceObject : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// The password of a service in UTF-16 with its NUL, encrypted for a named pipe; <c>dwPwSize</c> is its size then.
+    /// Throws unless the connection hides it, also over a named pipe: the protocol encrypts it with DES there.
+    /// </summary>
+    private protected byte[]? EncodePassword(string? password)
+    {
+        if (password is null)
+        {
+            return null;
+        }
+
+        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy)
+        {
+            throw new InvalidOperationException(
+                $"the password of a service is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}");
+        }
+
+        if (password.Contains('\0'))
+        {
+            throw new ArgumentException("the password of the service has a NUL");
+        }
+
+        var key = Rpc.GetSessionKey();
+
+        // The secondary address of a connection over SMB is the pipe.
+        if (key is null && Rpc.SecondaryAddress.StartsWith(@"\PIPE\", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "the password of a service needs a session key over a named pipe, and the SMB session has none");
+        }
+
+        var bytes = new byte[(password.Length + 1) * 2];
+        Encoding.Unicode.GetBytes(password, bytes);
+        if (key is not null)
+        {
+            var clear = bytes;
+            bytes = ServiceSecret.Encrypt(clear, key);
+            CryptographicOperations.ZeroMemory(clear);
+            CryptographicOperations.ZeroMemory(key);
+        }
+
+        if (bytes.Length > ServiceControl.MaxPasswordSize)
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            throw new ArgumentException("the password of the service is too long");
+        }
+
+        return bytes;
+    }
+
     private protected static bool CanGrow(bool isTooSmall, uint needed, uint maximum, int attempt, ref uint size)
     {
         if (!isTooSmall || needed <= size || needed > maximum || attempt >= MaxAttempts)
@@ -196,6 +246,10 @@ public sealed class ServiceManager : ServiceObject
     }
 
     /// <summary>Creates a service. It takes <see cref="ServiceManagerAccess.CreateService"/>.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// There is a password, and the connection does not hide it: see <see cref="RemoteService.ChangeConfigurationAsync"/>.
+    /// Nothing is sent.
+    /// </exception>
     /// <param name="service">The service.</param>
     /// <param name="access">The access to the service that is returned.</param>
     /// <param name="cancellationToken">Cancels the call; the service may exist then.</param>
@@ -203,22 +257,31 @@ public sealed class ServiceManager : ServiceObject
         NewService service, ServiceAccess access = ServiceAccess.All, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(service);
-        var request = new CreateServiceRequest
+        var password = EncodePassword(service.Password);
+        try
         {
-            Manager = Handle,
-            ServiceName = service.ServiceName,
-            DisplayName = service.DisplayName,
-            DesiredAccess = access,
-            ServiceType = service.ServiceType,
-            StartType = service.StartType,
-            ErrorControl = service.ErrorControl,
-            BinaryPath = service.BinaryPath,
-            AccountName = service.AccountName,
-        };
-        var (_, handle, error) = await Rpc.CallAsync(ServiceControl.CreateService, request, cancellationToken)
-            .ConfigureAwait(false);
-        RpcException.ThrowIfFailed(ServiceControl.CreateService.Name, error);
-        return new RemoteService(Rpc, handle);
+            var request = new CreateServiceRequest
+            {
+                Manager = Handle,
+                ServiceName = service.ServiceName,
+                DisplayName = service.DisplayName,
+                DesiredAccess = access,
+                ServiceType = service.ServiceType,
+                StartType = service.StartType,
+                ErrorControl = service.ErrorControl,
+                BinaryPath = service.BinaryPath,
+                AccountName = service.AccountName,
+                Password = password,
+            };
+            var (_, handle, error) = await Rpc.CallAsync(ServiceControl.CreateService, request, cancellationToken)
+                .ConfigureAwait(false);
+            RpcException.ThrowIfFailed(ServiceControl.CreateService.Name, error);
+            return new RemoteService(Rpc, handle);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+        }
     }
 
     /// <summary>The display name of the service <paramref name="serviceName"/>.</summary>
@@ -366,20 +429,19 @@ public sealed class RemoteService : ServiceObject
     /// restarts, but for its display name.
     /// </summary>
     /// <remarks>
-    /// The password travels in clear text inside the call, so only the protection of the connection hides it. Over a
-    /// named pipe the server expects it encrypted with the session key of SMB instead, which is not supported yet.
+    /// Over TCP the password travels in clear text inside the call, so only the protection of the connection hides it. Over
+    /// a named pipe it is encrypted with the session key of SMB too, but with DES. Windows does not check the password,
+    /// and does not give the account the right to log on as a service: <c>SecurityPolicy</c> can.
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    /// There is a password, and the connection does not have <see cref="AuthLevel.PacketPrivacy"/>. Nothing is sent.
-    /// </exception>
-    /// <exception cref="NotSupportedException">
-    /// There is a password, and the connection is a named pipe. Nothing is sent.
+    /// There is a password, and the connection does not have <see cref="AuthLevel.PacketPrivacy"/>, or is a named pipe
+    /// without a session key. Nothing is sent.
     /// </exception>
     public async Task ChangeConfigurationAsync(
         ServiceConfigurationChange change, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(change);
-        var password = change.Password is null ? null : EncodePassword(change.Password);
+        var password = EncodePassword(change.Password);
         try
         {
             var request = new ChangeServiceConfigRequest
@@ -457,32 +519,5 @@ public sealed class RemoteService : ServiceObject
                 cancellationToken)
             .ConfigureAwait(false);
         RpcException.ThrowIfFailed(ServiceControl.ChangeServiceConfig2.Name, error);
-    }
-
-    /// <summary>
-    /// The password in UTF-16 with its NUL, which <c>dwPwSize</c> counts. Throws unless the connection hides it.
-    /// </summary>
-    private byte[] EncodePassword(string password)
-    {
-        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy)
-        {
-            throw new InvalidOperationException(
-                $"the password of a service is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}");
-        }
-
-        // The secondary address of a connection over SMB is the pipe.
-        if (Rpc.SecondaryAddress.StartsWith(@"\PIPE\", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new NotSupportedException("the password of a service cannot be sent over a named pipe yet");
-        }
-
-        if ((password.Length + 1) * 2 > ServiceControl.MaxPasswordSize || password.Contains('\0'))
-        {
-            throw new ArgumentException("the password of the service is too long, or has a NUL");
-        }
-
-        var bytes = new byte[(password.Length + 1) * 2];
-        Encoding.Unicode.GetBytes(password, bytes);
-        return bytes;
     }
 }

@@ -11,11 +11,12 @@ internal sealed class ScriptedServer : IAsyncDisposable
     private ScriptedServer(Stream stream) => _transport = new StreamTransport(stream);
 
     /// <summary>A bound client and its server, over a connection in memory.</summary>
-    public static async Task<(RpcClient Client, ScriptedServer Server)> ConnectAsync(BindConfig config)
+    public static async Task<(RpcClient Client, ScriptedServer Server)> ConnectAsync(
+        BindConfig config, byte[]? sessionKey = null)
     {
         var (client, server) = DuplexStream.Create();
         var scripted = new ScriptedServer(server);
-        var binding = RpcClient.BindAsync(new StreamTransport(client), new Binder(config));
+        var binding = RpcClient.BindAsync(new KeyedTransport(client, sessionKey), new Binder(config));
         await scripted.AcceptAsync();
         for (var i = 1; i < config.Interfaces.Count; i++)
         {

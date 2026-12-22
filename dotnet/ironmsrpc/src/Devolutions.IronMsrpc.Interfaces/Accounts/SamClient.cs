@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Ndr;
@@ -342,6 +343,40 @@ public sealed class SamClient(RpcClient rpc)
     public Task SetUserAccountControlAsync(
         SamHandle user, UserAccountControl accountControl, CancellationToken cancellationToken = default) =>
         SetUserAsync(user, new UserInfoBuffer.Control(accountControl), cancellationToken);
+
+    /// <summary>
+    /// Sets the password of a user, without the old one, with <see cref="UserAccess.ForcePasswordChange"/>.
+    /// </summary>
+    /// <remarks>
+    /// The password is encrypted with the session key of SMB, so the connection has to be a named pipe, in an SMB session
+    /// that is neither anonymous nor a guest's. The server needs the AES encryption of passwords, which Windows has since
+    /// its updates of July 2021; an older one answers <c>STATUS_INVALID_INFO_CLASS</c>.
+    /// </remarks>
+    /// <param name="user">The user.</param>
+    /// <param name="password">The password, of <see cref="EncryptedPassword.MaxLength"/> characters at most.</param>
+    /// <param name="isExpired">Whether the user has to change it at the next logon.</param>
+    /// <param name="cancellationToken">Cancels the call; the password may have changed then.</param>
+    /// <exception cref="InvalidOperationException">The connection has no session key. Nothing is sent.</exception>
+    public Task SetUserPasswordAsync(
+        SamHandle user, string password, bool isExpired = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        ArgumentNullException.ThrowIfNull(password);
+        var key = Rpc.GetSessionKey()
+            ?? throw new InvalidOperationException(
+                "a password is only set over a named pipe, whose SMB session has a session key");
+        UserPassword encrypted;
+        try
+        {
+            encrypted = new UserPassword { Password = EncryptedPassword.Encrypt(password, key), IsExpired = isExpired };
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+
+        return SetUserAsync(user, new UserInfoBuffer.Password(encrypted), cancellationToken);
+    }
 
     /// <summary>Renames an alias, with <see cref="AliasAccess.WriteAccount"/>.</summary>
     public Task SetAliasNameAsync(SamHandle alias, string name, CancellationToken cancellationToken = default) =>
