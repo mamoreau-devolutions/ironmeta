@@ -1,0 +1,101 @@
+using System.Threading.Channels;
+using Devolutions.IronPosh.Psrp;
+
+namespace Devolutions.IronPosh;
+
+/// <summary>
+/// Makes the host calls of one pipeline, or of the session, one after the other, apart from the loop that receives: the
+/// user may take a while, and other pipelines go on.
+/// </summary>
+internal sealed class HostCallQueue
+{
+    private readonly RunspacePool _pool;
+    private readonly Guid _pipelineId;
+    private readonly CancellationToken _over;
+    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly Channel<PsHostCall> _calls = Channel.CreateUnbounded<PsHostCall>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+
+    private Task? _running;
+
+    /// <param name="pool">The pool.</param>
+    /// <param name="pipelineId">The pipeline; empty for the session.</param>
+    /// <param name="over">Canceled when nobody waits for answers any more.</param>
+    public HostCallQueue(RunspacePool pool, Guid pipelineId, CancellationToken over)
+    {
+        _pool = pool;
+        _pipelineId = pipelineId;
+        _over = over;
+    }
+
+    /// <summary>Takes no more calls. What was written before is still given to the host.</summary>
+    public void Complete() => _calls.Writer.TryComplete();
+
+    /// <summary>
+    /// Completes when no call is in progress, after <see cref="Complete"/> or once the session is closed.
+    /// </summary>
+    public Task Completion => _running ?? Task.CompletedTask;
+
+    /// <summary>Called by the loop that receives only.</summary>
+    public void Add(PsHostCall call)
+    {
+        _calls.Writer.TryWrite(call);
+        _running ??= Task.Run(RunAsync, CancellationToken.None);
+    }
+
+    private async Task RunAsync()
+    {
+        try
+        {
+            await foreach (var call in _calls.Reader.ReadAllAsync(_pool.Closing).ConfigureAwait(false))
+            {
+                if (!call.NeedsResponse || !_over.IsCancellationRequested)
+                {
+                    await InvokeAsync(call, call.NeedsResponse ? _over : _pool.Closing).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception e) when (RunspacePool.IsExpected(e))
+        {
+            // The pipeline or the session is over.
+        }
+    }
+
+    private async Task InvokeAsync(PsHostCall call, CancellationToken cancellationToken)
+    {
+        PsHostResponse response;
+        try
+        {
+            var result = _pool.Options.Host is { } host
+                ? await host.InvokeAsync(call, cancellationToken).ConfigureAwait(false)
+                : throw new NotSupportedException($"there is no host for {call.Method}");
+            response = new PsHostResponse(call.CallId, call.Method, result);
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Whatever a host throws, the script gets it: it decides what happens.
+            response = new PsHostResponse(call.CallId, call.Method, Error: new PsErrorRecord(e.Message)
+            {
+                FullyQualifiedErrorId = e.GetType().Name,
+                Category = e is NotSupportedException or NotImplementedException
+                    ? PsErrorCategory.NotImplemented
+                    : PsErrorCategory.InvalidOperation,
+                CategoryReason = e.GetType().Name,
+            });
+        }
+
+        if (call.NeedsResponse)
+        {
+            await _pool.SendAsync(
+                _pipelineId == Guid.Empty
+                    ? PsrpMessageType.RunspacePoolHostResponse
+                    : PsrpMessageType.PipelineHostResponse,
+                _pipelineId,
+                PsrpStream.PromptResponse,
+                _lock,
+                response.ToValue(),
+                cancellationToken,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+}

@@ -1,4 +1,5 @@
 <Solution>
   <Project Path="src/Devolutions.IronPosh.Psrp/Devolutions.IronPosh.Psrp.csproj" />
+  <Project Path="src/Devolutions.IronPosh/Devolutions.IronPosh.csproj" />
   <Project Path="src/Devolutions.IronPosh.Tests/Devolutions.IronPosh.Tests.csproj" />
 </Solution>

@@ -18,7 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Devolutions.IronPosh.Psrp\Devolutions.IronPosh.Psrp.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
   </ItemGroup>
 
 </Project>

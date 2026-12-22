@@ -67,12 +67,12 @@ public sealed record PsrpMessage(
     /// <param name="type">The type.</param>
     /// <param name="poolId">The runspace pool.</param>
     /// <param name="pipelineId">The pipeline; empty for a message of the pool.</param>
-    /// <param name="value">The data.</param>
+    /// <param name="value">The data; null for a message without any, as END_OF_PIPELINE_INPUT is.</param>
     /// <param name="key">The session key, which data with a <see cref="PsSecureString"/> in it needs.</param>
     public static PsrpMessage Create(
-        PsrpDestination destination, PsrpMessageType type, Guid poolId, Guid pipelineId, PsValue value,
+        PsrpDestination destination, PsrpMessageType type, Guid poolId, Guid pipelineId, PsValue? value,
         SessionKey? key = null) =>
-        new(destination, type, poolId, pipelineId, ClixmlWriter.WriteBytes(value, key));
+        new(destination, type, poolId, pipelineId, value is null ? default(ReadOnlyMemory<byte>) : ClixmlWriter.WriteBytes(value, key));
 
     /// <summary>Reads the data.</summary>
     /// <param name="key">The session key, for the secure strings in it.</param>

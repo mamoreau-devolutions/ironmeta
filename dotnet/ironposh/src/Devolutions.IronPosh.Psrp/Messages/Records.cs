@@ -326,10 +326,18 @@ public sealed record PsInformationRecord(PsValue MessageData) : IPsrpBody
     public bool NoNewLine => MessageData.OptionalBoolean("NoNewLine");
 
     /// <summary>The color <c>Write-Host</c> was given.</summary>
-    public ConsoleColor? ForegroundColor => (ConsoleColor?)MessageData.OptionalInt32("ForegroundColor");
+    public ConsoleColor? ForegroundColor => Color("ForegroundColor");
 
     /// <inheritdoc cref="ForegroundColor"/>
-    public ConsoleColor? BackgroundColor => (ConsoleColor?)MessageData.OptionalInt32("BackgroundColor");
+    public ConsoleColor? BackgroundColor => Color("BackgroundColor");
+
+    /// <summary>PowerShell sends the name of the color.</summary>
+    private ConsoleColor? Color(string property) => MessageData.Optional(property) switch
+    {
+        null => null,
+        var value when value.AsInt32() is { } number => (ConsoleColor)number,
+        var value => Enum.TryParse<ConsoleColor>(value.ToString(), ignoreCase: true, out var color) ? color : null,
+    };
 
     public PsValue ToValue() => PsObject.Create(
         ("MessageData", MessageData),

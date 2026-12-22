@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>An asynchronous PowerShell remoting client: runspace pools and pipelines over any transport, such as a local pwsh process or an SSH channel.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Psrp\Devolutions.IronPosh.Psrp.csproj" />
+  </ItemGroup>
+
+</Project>
