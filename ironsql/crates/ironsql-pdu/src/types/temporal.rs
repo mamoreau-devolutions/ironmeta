@@ -287,7 +287,13 @@ impl fmt::Display for DateTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let dt = self.to_datetime2();
         let (h, m, s, nanos) = dt.time.hms_nano();
-        write!(f, "{} {h:02}:{m:02}:{s:02}.{:03}", dt.date, nanos / 1_000_000)
+        // To the nearest millisecond, as SQL Server writes it: .000, .003 or .007. The last tick of a second is .997.
+        write!(
+            f,
+            "{} {h:02}:{m:02}:{s:02}.{:03}",
+            dt.date,
+            (nanos + 500_000) / 1_000_000
+        )
     }
 }
 
@@ -360,6 +366,11 @@ mod tests {
         };
         assert_eq!(dt.to_string(), "2000-01-01 00:00:01.000");
         assert_eq!(DateTime::from_datetime2(dt.to_datetime2()), Some(dt));
+        // Ticks of 1/300 s show as SQL Server's CONVERT(varchar, d, 121) does.
+        for (ticks, shown) in [(0, "000"), (1, "003"), (2, "007"), (3, "010"), (299, "997")] {
+            let dt = DateTime { days: 0, ticks };
+            assert_eq!(dt.to_string(), format!("1900-01-01 00:00:00.{shown}"));
+        }
     }
 
     /// Rounding carries into the next day, as SQL Server does; dates the types cannot hold are refused.
@@ -376,7 +387,7 @@ mod tests {
         assert_eq!(datetime(at(2024, 1, 1, last)).unwrap(), "2024-01-02 00:00:00.000");
         assert_eq!(
             datetime(at(2024, 1, 1, (23, 59, 59, 997_000_000))).unwrap(),
-            "2024-01-01 23:59:59.996"
+            "2024-01-01 23:59:59.997"
         );
         assert_eq!(datetime(at(9999, 12, 31, last)), None);
         assert_eq!(

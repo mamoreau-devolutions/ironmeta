@@ -47,6 +47,8 @@ impl Client {
 
         let BulkPlan { columns, statement } = BulkPlan::new(table, &metadata, options).map_err(Error::Usage)?;
         self.execute(&statement, &[]).await?;
+        // The server now takes nothing but the data (error 4022), even if none is sent before the insert is dropped.
+        self.unfinished = Some(PacketType::BulkLoad);
 
         let mut buf = WriteBuf::new();
         encode_bulk_metadata(&mut buf, &columns)?;

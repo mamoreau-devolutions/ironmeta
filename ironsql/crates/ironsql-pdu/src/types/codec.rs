@@ -107,8 +107,7 @@ fn invalid_len(ty: DataType, len: usize) -> DecodeError {
 }
 
 fn decode_string(info: &TypeInfo, data: &[u8]) -> String {
-    let encoding = info.collation.unwrap_or_default().encoding();
-    encoding.decode_without_bom_handling(data).0.into_owned()
+    info.collation.unwrap_or_default().decode_text(data)
 }
 
 fn decode_decimal(info: &TypeInfo, data: &[u8]) -> DecodeResult<Decimal> {
@@ -333,13 +332,19 @@ fn f32_to_f16(value: f32) -> u16 {
         }
         let mant = mant | 0x0080_0000;
         let shift = u32::try_from(14 - e).unwrap_or(31);
-        let half = mant >> shift;
-        let round = (mant >> (shift - 1)) & 1;
-        return sign | u16::try_from(half + round).unwrap_or(0);
+        return sign | u16::try_from(round_half_even(mant, shift)).unwrap_or(0);
     }
-    let half = (u32::try_from(e).unwrap_or(0) << 10) | (mant >> 13);
-    let round = (mant >> 12) & 1;
-    sign | u16::try_from(half + round).unwrap_or(0x7C00)
+    // A carry out of the fraction goes to the exponent, up to infinity.
+    let half = round_half_even((u32::try_from(e).unwrap_or(0) << 23) | mant, 13);
+    sign | u16::try_from(half).unwrap_or(0x7C00)
+}
+
+/// `bits >> shift`, rounded to nearest and ties to even, as IEEE 754 does. `shift` is 1 to 31.
+fn round_half_even(bits: u32, shift: u32) -> u32 {
+    let kept = bits >> shift;
+    let dropped = bits & ((1 << shift) - 1);
+    let tie = 1 << (shift - 1);
+    kept + u32::from(dropped > tie || (dropped == tie && kept & 1 == 1))
 }
 
 fn decode_vector(data: &[u8]) -> DecodeResult<Vector> {
@@ -644,16 +649,17 @@ fn value_bytes(info: &TypeInfo, value: &SqlValue) -> EncodeResult<Vec<u8>> {
         }
         Char | VarChar | BigChar | BigVarChar | Text => {
             let text = as_text(value).ok_or_else(err)?;
-            let encoding = info.collation.unwrap_or_default().encoding();
-            let (bytes, _, had_errors) = encoding.encode(&text);
-            if had_errors {
-                return Err(EncodeError::invalid_field(
+            let collation = info.collation.unwrap_or_default();
+            collation.encode_text(&text).ok_or_else(|| {
+                EncodeError::invalid_field(
                     CTX,
                     "value",
-                    format!("string not representable in the column code page ({})", encoding.name()),
-                ));
-            }
-            bytes.into_owned()
+                    format!(
+                        "string not representable in the column code page ({:?})",
+                        collation.code_page()
+                    ),
+                )
+            })?
         }
         NChar | NVarChar | NText | Xml => utf16_bytes(&as_text(value).ok_or_else(err)?),
         Json => as_text(value).ok_or_else(err)?.as_bytes().to_vec(),
@@ -965,6 +971,32 @@ mod tests {
             let bytes = buf.into_inner();
             let decoded = decode_value_no_textptr(&mut ReadCursor::new(&bytes), &info).unwrap();
             assert_eq!(decoded, SqlValue::Null);
+        }
+    }
+
+    /// To half precision, ties go to the even neighbour (IEEE 754, as `np.float16` or F16C do).
+    #[test]
+    fn half_precision_rounding() {
+        for (value, bits) in [
+            (1.0f32, 0x3C00),
+            // Halfway between 0x3C00 and 0x3C01, then between 0x3C01 and 0x3C02.
+            (1.0 + 1.0 / 2048.0, 0x3C00),
+            (1.0 + 3.0 / 2048.0, 0x3C02),
+            (1.0 + 1.0 / 2048.0 + f32::EPSILON, 0x3C01),
+            (-(1.0 + 1.0 / 2048.0), 0xBC00),
+            // Subnormals: half of the smallest, just over it, one and a half.
+            (2f32.powi(-25), 0x0000),
+            (2f32.powi(-25) * 1.5, 0x0001),
+            (2f32.powi(-24) * 1.5, 0x0002),
+            // The largest, and halfway to the next power of two: infinity.
+            (65504.0, 0x7BFF),
+            (65519.0, 0x7BFF),
+            (65520.0, 0x7C00),
+        ] {
+            assert_eq!(f32_to_f16(value), bits, "{value}");
+        }
+        for bits in 0..=0x7C00 {
+            assert_eq!(f32_to_f16(f16_to_f32(bits)), bits);
         }
     }
 

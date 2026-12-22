@@ -109,6 +109,8 @@ pub struct Session {
     state_sequence: u32,
     /// The query notification subscription of the request being answered.
     notification: Option<QueryNotification>,
+    /// An `INSERT BULK` ran: the next message is its data, or abandons it.
+    expects_bulk_load: bool,
 }
 
 /// The transaction of a connection: the active descriptor (0 for none) and the last one handed out.
@@ -170,6 +172,7 @@ impl Session {
             recoverable: true,
             state_sequence: 0,
             notification: None,
+            expects_bulk_load: false,
         }
     }
 
@@ -192,6 +195,7 @@ impl Session {
             recoverable: self.recoverable,
             state_sequence: 0,
             notification: None,
+            expects_bulk_load: false,
         }
     }
 
@@ -681,6 +685,7 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
 ) -> Result<bool> {
     if incoming.ignored {
         // An abandoned request is answered by a single DONE with DONE_ERROR ([MS-TDS] 2.2.1.6).
+        session.expects_bulk_load = false;
         let mut response = ResponseWriter::new(Scope::Batch);
         response.ignored();
         output.finish(&mut response).await?;
@@ -702,6 +707,10 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
         }
     };
 
+    // An `INSERT BULK` that ran is followed by its data, whatever else the client meant to send.
+    let expects_bulk_load = core::mem::take(&mut session.expects_bulk_load);
+    let starts_bulk_load = matches!(&request, Request::Batch(batch) if is_insert_bulk(&batch.sql));
+
     let scope = if matches!(request, Request::Rpc(_)) {
         Scope::Procedure
     } else {
@@ -712,6 +721,16 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
     if matches!(request, Request::Attention) {
         // The response it cancels is already complete.
         response.attention_ack();
+        output.finish(&mut response).await?;
+        return Ok(true);
+    }
+    if expects_bulk_load && !matches!(request, Request::BulkLoad(_)) {
+        response.set_scope(Scope::Batch);
+        response.write(&Reply::error(
+            4022,
+            "Bulk load data was expected but not sent. The batch will be terminated.",
+        ))?;
+        response.end_batch();
         output.finish(&mut response).await?;
         return Ok(true);
     }
@@ -754,6 +773,8 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
         }
     };
 
+    session.expects_bulk_load =
+        starts_bulk_load && !items.iter().any(|item| matches!(item, Item::Reply(Reply::Error(_))));
     for item in items {
         match item {
             Item::Reply(Reply::Delay(duration)) => {
@@ -801,6 +822,12 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
     }
     output.finish(&mut response).await?;
     Ok(!response.fatal)
+}
+
+fn is_insert_bulk(sql: &str) -> bool {
+    let mut words = sql.split_ascii_whitespace();
+    let mut next_is = |word: &str| words.next().is_some_and(|other| other.eq_ignore_ascii_case(word));
+    next_is("INSERT") && next_is("BULK")
 }
 
 fn request_headers(request: &Request) -> Option<&AllHeaders> {

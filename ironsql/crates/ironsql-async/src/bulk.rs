@@ -41,6 +41,8 @@ impl Client {
             .columns;
         let BulkPlan { columns, statement } = BulkPlan::new(table, &metadata, options).map_err(Error::Usage)?;
         self.simple_query(&statement).await?;
+        // The server now takes nothing but the data (error 4022), even if none is sent before the insert is dropped.
+        self.writing = Some(PacketType::BulkLoad);
 
         let mut buf = WriteBuf::new();
         encode_bulk_metadata(&mut buf, &columns)?;
@@ -69,7 +71,6 @@ impl BulkInsert<'_> {
         let chunk = self.client.io.packet_size - HEADER_SIZE;
         if self.pending.len() >= chunk * 4 {
             let full = (self.pending.len() / chunk) * chunk;
-            self.client.writing = Some(PacketType::BulkLoad);
             self.client
                 .io
                 .send_part(PacketType::BulkLoad, &self.pending[..full], PacketStatus::empty())

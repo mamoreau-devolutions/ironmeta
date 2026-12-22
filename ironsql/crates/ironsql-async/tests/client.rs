@@ -826,6 +826,20 @@ async fn bulk_insert() {
     drop(bulk);
     assert_eq!(scalar(&mut client, "after drop").await, "after drop");
     assert_eq!(BULK_LOADS.lock().unwrap().len(), 2);
+    // Before any packet went out, the server waits for the data all the same (error 4022 for anything else).
+    for rows in 0..2 {
+        let mut bulk = client.bulk_insert("people").await.unwrap();
+        for n in 0..rows {
+            bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n)]).await.unwrap();
+        }
+        drop(bulk);
+        assert_eq!(
+            scalar(&mut client, "after an early drop").await,
+            "after an early drop",
+            "{rows} rows"
+        );
+    }
+    assert_eq!(BULK_LOADS.lock().unwrap().len(), 2);
 
     // Columns that cannot be inserted are refused before anything is sent.
     let options = BulkOptions {

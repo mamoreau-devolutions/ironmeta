@@ -717,5 +717,21 @@ async fn bulk_insert_into_other_collations() {
     let stored: Vec<String> = (0..values.len()).map(|i| row.get::<String>(i).unwrap()).collect();
     assert_eq!(stored, values);
     assert_eq!(row.values()[values.len()], SqlValue::Binary(vec![1, 2, 3]));
+
+    // Dropped with no data sent, then with a row that was still buffered: nothing is loaded, the connection goes on.
+    for rows in 0..2 {
+        let mut bulk = client.bulk_insert("#collations").await.unwrap();
+        for _ in 0..rows {
+            bulk.send(&sent).await.unwrap();
+        }
+        drop(bulk);
+        assert_eq!(
+            text(&mut client, "SELECT CAST(COUNT(*) AS nvarchar(10)) FROM #collations")
+                .await
+                .as_deref(),
+            Some("1"),
+            "{rows} rows"
+        );
+    }
     client.close().await.unwrap();
 }

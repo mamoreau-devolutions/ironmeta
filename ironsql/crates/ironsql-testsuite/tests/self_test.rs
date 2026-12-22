@@ -2616,6 +2616,19 @@ async fn bulk_insert_options() {
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
     assert!(all_loads.lock().unwrap().is_empty());
 
+    // Dropped before any packet went out: the server waits for the data all the same (error 4022 for anything else).
+    for rows in 0..2 {
+        let mut bulk = client.bulk_insert("#opts").await.unwrap();
+        for n in 0..rows {
+            bulk.send(&[SqlValue::from("dropped"), SqlValue::Int(n), SqlValue::Int(n)])
+                .await
+                .unwrap();
+        }
+        drop(bulk);
+        assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1, "{rows} rows");
+    }
+    assert!(all_loads.lock().unwrap().is_empty());
+
     // Unknown, computed and (without keep_identity) identity columns are refused before anything is sent.
     for column in ["missing", "d", "id"] {
         let options = BulkOptions {

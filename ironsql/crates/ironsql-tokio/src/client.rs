@@ -92,8 +92,9 @@ pub struct Client {
     broken: bool,
     /// A message is being written: if that is abandoned (the future dropped), the stream is out of step.
     writing: bool,
-    /// A streamed message (a bulk load) stopped between whole packets: the next request abandons it (IGNORE).
-    unfinished: Option<PacketType>,
+    /// A streamed message (a bulk load) stopped between whole packets, or the server waits for its first one: the next
+    /// request abandons it (IGNORE).
+    pub(crate) unfinished: Option<PacketType>,
     /// Session state to restore on a new connection, when the server supports session recovery.
     recovery: Option<SessionRecovery>,
     reconnections: u32,

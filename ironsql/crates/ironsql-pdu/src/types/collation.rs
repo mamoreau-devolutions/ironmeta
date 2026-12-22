@@ -74,7 +74,7 @@ impl Collation {
         self.info & (3 << 24) != 0
     }
 
-    /// Resolves the code page of the collation.
+    /// Resolves the code page of the collation, as `COLLATIONPROPERTY(name, 'CodePage')` does.
     pub fn code_page(&self) -> CodePage {
         if self.is_utf8() {
             return CodePage::Utf8;
@@ -87,16 +87,62 @@ impl Collation {
         CodePage::Windows(lcid_code_page(self.lcid()))
     }
 
-    /// The `encoding_rs` encoding for this collation's code page.
-    ///
-    /// OEM code pages 437 and 850 (used by a few legacy SQL sort orders) have no WHATWG encoding: they
-    /// fall back to windows-1252, which agrees with them on the ASCII range.
-    pub fn encoding(&self) -> &'static Encoding {
+    /// Decodes character data in this collation's code page, replacing invalid sequences.
+    pub fn decode_text(&self, data: &[u8]) -> String {
         match self.code_page() {
-            CodePage::Utf8 => encoding_rs::UTF_8,
-            CodePage::Windows(cp) => code_page_encoding(cp),
+            CodePage::Windows(437) => decode_oem(data, CP437),
+            CodePage::Windows(850) => decode_oem(data, CP850),
+            CodePage::Utf8 => encoding_rs::UTF_8.decode_without_bom_handling(data).0.into_owned(),
+            CodePage::Windows(cp) => code_page_encoding(cp).decode_without_bom_handling(data).0.into_owned(),
         }
     }
+
+    /// Encodes text in this collation's code page; `None` when a character is not in it.
+    pub fn encode_text(&self, text: &str) -> Option<Vec<u8>> {
+        let encoding = match self.code_page() {
+            CodePage::Windows(437) => return encode_oem(text, CP437),
+            CodePage::Windows(850) => return encode_oem(text, CP850),
+            CodePage::Utf8 => encoding_rs::UTF_8,
+            CodePage::Windows(cp) => code_page_encoding(cp),
+        };
+        let (bytes, _, had_errors) = encoding.encode(text);
+        (!had_errors).then(|| bytes.into_owned())
+    }
+}
+
+/// Bytes 0x80 to 0xFF of OEM code page 437, which the WHATWG encodings lack: the `SQL_*_CP437_*` collations.
+const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»\
+                     ░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀\
+                     αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{A0}";
+
+/// Bytes 0x80 to 0xFF of OEM code page 850: the `SQL_*_CP850_*` collations, `SQL_AltDiction_*` among others.
+const CP850: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»\
+                     ░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀\
+                     ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{AD}±‗¾¶§÷¸°¨·¹³²■\u{A0}";
+
+fn decode_oem(data: &[u8], high: &str) -> String {
+    let high: Vec<char> = high.chars().collect();
+    data.iter()
+        .map(|&byte| match byte.checked_sub(0x80) {
+            None => char::from(byte),
+            Some(index) => high
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or(char::REPLACEMENT_CHARACTER),
+        })
+        .collect()
+}
+
+fn encode_oem(text: &str, high: &str) -> Option<Vec<u8>> {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                return u8::try_from(c).ok();
+            }
+            let index = high.chars().position(|other| other == c)?;
+            u8::try_from(index + 0x80).ok()
+        })
+        .collect()
 }
 
 /// Maps a Windows code page to its encoding.
@@ -158,7 +204,7 @@ fn lcid_code_page(lcid: u32) -> u16 {
     match lang & 0x03FF {
         0x01 | 0x20 | 0x29 | 0x8C | 0x80 => 1256,
         0x02 | 0x19 | 0x22 | 0x23 | 0x2F | 0x3F | 0x40 | 0x44 | 0x50 | 0x6D | 0x85 => 1251,
-        0x05 | 0x0E | 0x15 | 0x18 | 0x1A | 0x1B | 0x1C | 0x24 | 0x2E => 1250,
+        0x05 | 0x0E | 0x15 | 0x18 | 0x1A | 0x1B | 0x1C | 0x24 | 0x42 => 1250,
         0x08 => 1253,
         0x0D => 1255,
         0x11 => 932,
@@ -197,5 +243,44 @@ mod tests {
             sort_id: 0,
         };
         assert_eq!(c.code_page(), CodePage::Utf8);
+    }
+
+    /// Bytes of `varchar` data and their text, from SQL Server 2022 (`CAST(column AS nvarchar)`).
+    #[test]
+    fn oem_code_pages() {
+        // SQL_Latin1_General_CP437_CI_AS and SQL_Latin1_General_CP850_CI_AS.
+        let cp437 = Collation {
+            info: 0x00D0_0409,
+            sort_id: 32,
+        };
+        let cp850 = Collation {
+            info: 0x00D0_0409,
+            sort_id: 42,
+        };
+        let bytes = [b'A', 0x82, 0x9B, 0x9E, 0xB5, 0xD5, 0xE0, 0xEE, 0xFD, 0xFE, 0xFF];
+        assert_eq!(cp437.decode_text(&bytes), "Aé¢₧╡╒αε²■\u{A0}");
+        assert_eq!(cp850.decode_text(&bytes), "Aéø×ÁıÓ¯²■\u{A0}");
+        let all: Vec<u8> = (0..=0xFF).collect();
+        for collation in [cp437, cp850] {
+            let text = collation.decode_text(&all);
+            assert_eq!(text.chars().count(), 256);
+            assert_eq!(collation.encode_text(&text).as_deref(), Some(all.as_slice()));
+            // The euro sign came after both.
+            assert_eq!(collation.encode_text("€"), None);
+        }
+    }
+
+    /// `COLLATIONPROPERTY(name, 'CodePage')` of SQL Server 2022.
+    #[test]
+    fn turkmen_and_upper_sorbian() {
+        let code_page = |lcid: u32| {
+            Collation {
+                info: 0x20D0_0000 | lcid,
+                sort_id: 0,
+            }
+            .code_page()
+        };
+        assert_eq!(code_page(0x0442), CodePage::Windows(1250));
+        assert_eq!(code_page(0x042E), CodePage::Windows(1252));
     }
 }
