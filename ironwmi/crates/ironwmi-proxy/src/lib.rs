@@ -13,7 +13,7 @@ use ironwmi_tokio::{WinRmClient, WinRmConnector};
 
 pub use ironwmi_tokio::{Dial, DialFuture, UpstreamStream};
 use ironwmi_wsman::Fault;
-use ironwmi_wsman::inspect::{self, RequestInfo};
+use ironwmi_wsman::inspect::{self, Operation, RequestInfo};
 
 /// What to do with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +105,9 @@ impl Policy for ReadOnly {
 /// transport: as the class of the resource, of an object path, in a WQL query (`FROM`, `ISA`, `ASSOCIATORS OF`)
 /// or of a refresher's target. A [`Policy`] for WinRM and, with feature `dcom`, a [`dcom::WmiPolicy`].
 ///
-/// A request whose class cannot be read (an object put whose encoding is not understood) goes through: pair it
-/// with [`ReadOnly`] to keep writes out.
+/// A request on a resource whose class cannot be read (an object the proxy cannot decode, a resource URI that is
+/// not a WMI class's, a query it cannot parse) is refused when classes are denied, and the refusal logged; with no
+/// class denied, everything goes through.
 #[derive(Debug, Clone, Default)]
 pub struct DeniedClasses {
     classes: Vec<String>,
@@ -132,12 +133,30 @@ impl DeniedClasses {
     }
 }
 
+/// The action of the message Windows' WinRM client sends on its `FullDuplex` resource when an operation ends.
+const END_ACTION: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsman/End";
+
 impl Policy for DeniedClasses {
     fn request(&self, _user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
-        match self.denied(&request.classes()) {
-            Some(class) => Decision::Deny(format!("access to {class} is denied")),
-            None => Decision::Allow,
+        let classes = request.classes();
+        if let Some(class) = self.denied(&classes) {
+            return Decision::Deny(format!("access to {class} is denied"));
         }
+        // Pulls, releases, unsubscriptions and the `End` Windows' client sends when an operation is over continue
+        // an operation already judged; Identify names nothing.
+        let names_a_resource = !matches!(
+            request.operation,
+            Operation::Pull | Operation::Release | Operation::Unsubscribe | Operation::Identify
+        ) && request.action != END_ACTION;
+        if !self.classes.is_empty() && names_a_resource && classes.is_empty() {
+            tracing::warn!(
+                operation = ?request.operation,
+                resource_uri = %request.resource_uri,
+                "WinRM request refused: its class cannot be read"
+            );
+            return Decision::Deny("the class of this request cannot be read".to_owned());
+        }
+        Decision::Allow
     }
 }
 
@@ -449,7 +468,7 @@ mod tests {
     use ironwmi_wsman::inspect::{RequestInfo, replace_text};
     use ironwmi_wsman::request;
 
-    use super::{Decision, DeniedClasses, Policy};
+    use super::{Decision, DeniedClasses, END_ACTION, Policy};
 
     struct ToDenied;
     impl Policy for ToDenied {
@@ -463,6 +482,46 @@ mod tests {
                 .unwrap(),
             )
         }
+    }
+
+    // A request on a resource whose class could not be read went through a class policy.
+    #[test]
+    fn a_request_whose_class_cannot_be_read_is_denied_by_a_class_policy() {
+        let settings = ironwmi_wsman::Settings::new("http://proxy:5985/wsman");
+        let parse = |request: ironwmi_wsman::Request| {
+            let envelope = request.envelope(&settings, "uuid:1");
+            (RequestInfo::parse(&envelope).unwrap(), envelope)
+        };
+        let deny = DeniedClasses::new(["Win32_Process"]);
+        let shell = parse(request::get(
+            "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd",
+            &[],
+        ));
+        let unreadable = parse(request::enumerate_wql("root\\cimv2", "SELECT", 10));
+        for (request, envelope) in [&shell, &unreadable] {
+            assert!(matches!(deny.request("alice", request, envelope), Decision::Deny(_)));
+            // No class denied: transparent.
+            assert_eq!(
+                DeniedClasses::default().request("alice", request, envelope),
+                Decision::Allow
+            );
+        }
+        // Operations naming no resource, and readable ones, go through.
+        let envelope = request::identify_envelope();
+        let identify = RequestInfo::parse(&envelope).unwrap();
+        assert_eq!(deny.request("alice", &identify, &envelope), Decision::Allow);
+        let end = format!(
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" \
+             xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" \
+             xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\"><s:Header>\
+             <a:Action>{END_ACTION}</a:Action><a:MessageID>uuid:2</a:MessageID>\
+             <w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wsman/FullDuplex</w:ResourceURI>\
+             </s:Header><s:Body/></s:Envelope>"
+        );
+        let end_request = RequestInfo::parse(&end).unwrap();
+        assert_eq!(deny.request("alice", &end_request, &end), Decision::Allow);
+        let (query, envelope) = parse(request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Service", 10));
+        assert_eq!(deny.request("alice", &query, &envelope), Decision::Allow);
     }
 
     // The second policy used to judge the original request: a rewrite to a denied class went through.

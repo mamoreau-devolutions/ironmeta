@@ -348,3 +348,62 @@ async fn shared_policies() {
         "alice may only read"
     );
 }
+
+/// Windows' own WinRM client (PowerShell's CIM cmdlets) through the proxy to a Windows server, with a class
+/// policy: everyday requests go through (nothing refused because the proxy cannot read it), the denied class
+/// does not. Windows only, and only when `IRONWMI_PROXY_WINDOWS_CLIENT` is set besides the server's variables.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_client_through_a_class_policy() {
+    let (Ok(_), Ok(server), Ok(user), Ok(password)) = (
+        std::env::var("IRONWMI_PROXY_WINDOWS_CLIENT"),
+        std::env::var("IRONWMI_WINRM_SERVER"),
+        std::env::var("IRONWMI_TEST_USER"),
+        std::env::var("IRONWMI_TEST_PASSWORD"),
+    ) else {
+        return;
+    };
+    let upstream = WinRmConnector::http(&server, Credentials::new(user, password));
+    let proxy = WinRmProxy::start(
+        ServerConfig::with_user("alice", "proxy secret"),
+        upstream,
+        ironwmi_proxy::DeniedClasses::new(["Win32_Share"]),
+    )
+    .await
+    .unwrap();
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$credential = New-Object PSCredential('TEST\alice', (ConvertTo-SecureString 'proxy secret' -AsPlainText -Force))
+$session = New-CimSession -ComputerName localhost -Port $env:PROXY_PORT -Credential $credential -Authentication Negotiate
+"OS=" + (Get-CimInstance -CimSession $session Win32_OperatingSystem).Caption
+"SERVICE=" + (Get-CimInstance -CimSession $session Win32_Service -Filter "Name='WinRM'").State
+"CLASS=" + (Get-CimClass -CimSession $session Win32_Process).CimClassName
+"OWNER=" + (Get-CimInstance -CimSession $session Win32_Process -Filter 'ProcessId=4' | Invoke-CimMethod -MethodName GetOwner).ReturnValue
+"QUERY=" + @(Get-CimInstance -CimSession $session -Query 'SELECT Name FROM Win32_Service WHERE StartMode = "Auto"').Count
+try { Get-CimInstance -CimSession $session Win32_Share | Out-Null; 'SHARE=allowed' } catch { 'SHARE=denied' }
+"#;
+    let port = proxy.address().port().to_string();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("PROXY_PORT", port)
+            .output()
+    })
+    .await
+    .unwrap()
+    .expect("powershell.exe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = |key: &str| {
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(key).map(str::trim).map(str::to_owned))
+            .unwrap_or_else(|| panic!("no {key} in:\n{stdout}\n{stderr}"))
+    };
+    assert!(line("OS=").contains("Windows"));
+    assert_eq!(line("SERVICE="), "Running");
+    assert_eq!(line("CLASS="), "Win32_Process");
+    assert!(!line("OWNER=").is_empty());
+    assert!(line("QUERY=").parse::<u32>().unwrap() > 0);
+    assert_eq!(line("SHARE="), "denied");
+}

@@ -66,15 +66,11 @@ pub use crate::{DeniedClasses, ReadOnly};
 
 impl WmiPolicy for DeniedClasses {
     fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
-        // A write of an object the proxy could not read (its class unknown) may be of a denied class: refused,
-        // as the filter refuses calls it cannot decode.
-        if matches!(
-            call,
-            WmiCall::PutClass { class: None }
-                | WmiCall::PutInstance { class: None }
-                | WmiCall::AddTemplateToRefresher { class: None }
-        ) {
-            tracing::debug!("WMI write of an object whose class is unknown");
+        // A call on an object whose class the proxy cannot read (an object it cannot decode, a path or a query it
+        // cannot parse) may be on a denied class: refused when classes are denied, as the filter refuses calls it
+        // cannot decode. With no class denied, the proxy stays transparent.
+        if !self.classes.is_empty() && names_a_class(call) && call.classes().is_empty() {
+            tracing::warn!(?call, "WMI call refused: its class cannot be read");
             return Err(ACCESS_DENIED);
         }
         match self.denied(&call.classes()) {
@@ -84,6 +80,22 @@ impl WmiPolicy for DeniedClasses {
             }
             None => Ok(()),
         }
+    }
+}
+
+/// Whether `call` acts on objects of a class it names: a path, an object, or a query.
+fn names_a_class(call: &WmiCall) -> bool {
+    match call {
+        // An empty path gets an empty class, to make a new one from.
+        WmiCall::GetObject { path } => !path.trim().is_empty(),
+        WmiCall::PutClass { .. }
+        | WmiCall::PutInstance { .. }
+        | WmiCall::DeleteInstance { .. }
+        | WmiCall::ExecMethod { .. }
+        | WmiCall::AddObjectToRefresher { .. }
+        | WmiCall::AddTemplateToRefresher { .. }
+        | WmiCall::ExecQuery { .. } => true,
+        _ => false,
     }
 }
 
@@ -183,6 +195,21 @@ mod tests {
         let mut policy = DeniedClasses::new(["Win32_Process"]);
         assert_eq!(policy.call(&WmiCall::PutInstance { class: None }), Err(ACCESS_DENIED));
         assert_eq!(policy.call(&WmiCall::PutClass { class: None }), Err(ACCESS_DENIED));
+        // A query naming no class the proxy can read.
+        assert_eq!(
+            policy.call(&WmiCall::ExecQuery {
+                language: "WQL".into(),
+                query: "SELECT".into(),
+                notification: false,
+            }),
+            Err(ACCESS_DENIED)
+        );
+        assert_eq!(policy.call(&WmiCall::GetObject { path: String::new() }), Ok(()));
+        // With no class denied the proxy forwards what it cannot read.
+        assert_eq!(
+            DeniedClasses::default().call(&WmiCall::PutInstance { class: None }),
+            Ok(())
+        );
         assert_eq!(
             policy.call(&WmiCall::PutInstance {
                 class: Some("Win32_Share".into())

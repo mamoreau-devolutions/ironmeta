@@ -174,6 +174,7 @@ async fn respond_plain(
     body: &[u8],
     config: &ServerConfig,
     served: &mut usize,
+    extra_headers: Vec<(&'static str, String)>,
 ) -> std::io::Result<bool> {
     let response = session.respond(&envelope_text(body)).await;
     let status = if response.contains("<s:Fault>") {
@@ -182,6 +183,7 @@ async fn respond_plain(
         "200 OK"
     };
     let mut headers = vec![("Content-Type", "application/soap+xml;charset=UTF-8".to_owned())];
+    headers.extend(extra_headers);
     *served += 1;
     let last = config.requests_per_connection.is_some_and(|max| *served >= max);
     if last {
@@ -235,6 +237,8 @@ pub(crate) async fn connection(
             None => read_request(stream, &mut buffer).await?,
         };
         let Some(request) = request else { break };
+        // The final token of an authentication whose request also carries the first message, for its response.
+        let mut auth_headers: Vec<(&'static str, String)> = Vec::new();
         if !authenticated
             && request
                 .header("wsmanidentify")
@@ -271,7 +275,7 @@ pub(crate) async fn connection(
             credssp = None;
             credssp_done = false;
             let Some(session) = session.as_mut() else { continue };
-            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served, Vec::new()).await? {
                 return Ok(());
             }
             continue;
@@ -345,7 +349,7 @@ pub(crate) async fn connection(
         if credssp_done && let (Some(context), Some(session)) = (credssp.as_mut(), session.as_mut()) {
             let content_type = request.header("content-type").unwrap_or_default();
             if bindings.is_some() && content_type.starts_with("application/soap+xml") {
-                if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+                if respond_plain(stream, session.as_mut(), &request.body, config, &mut served, Vec::new()).await? {
                     return Ok(());
                 }
                 continue;
@@ -379,6 +383,13 @@ pub(crate) async fn connection(
         if let Some((given_scheme, token)) = authorization
             && let Some(token) = crate::base64::decode(token)
         {
+            // A client may authenticate again on a connection it authenticated (Windows' WinRM client does): a
+            // new exchange, with a new context; the finished one answered it with an NTLM state error.
+            if authenticated {
+                acceptor = None;
+                authenticated = false;
+                session = None;
+            }
             if acceptor.is_none() {
                 scheme = given_scheme;
                 let kerberos = config.kerberos.as_ref();
@@ -429,7 +440,14 @@ pub(crate) async fn connection(
                             format!("{scheme} {}", crate::base64::encode(&token)),
                         )]
                     };
-                    write_response(stream, "200 OK", &headers, &[]).await?;
+                    if request.body.is_empty() {
+                        write_response(stream, "200 OK", &headers, &[]).await?;
+                    } else {
+                        // Windows' client sends its first message with its last token: answered below. The empty
+                        // success it was given read as an empty result, and its next message, sealed with the
+                        // next sequence number, could not be unsealed.
+                        auth_headers = headers;
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(%error, "authentication failed");
@@ -437,7 +455,9 @@ pub(crate) async fn connection(
                     write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
                 }
             }
-            continue;
+            if !(authenticated && !request.body.is_empty()) {
+                continue;
+            }
         }
         let (Some(context), Some(session), true) = (acceptor.as_mut(), session.as_mut(), authenticated) else {
             write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
@@ -449,7 +469,16 @@ pub(crate) async fn connection(
                 .is_some_and(|t| t.starts_with("application/soap+xml"))
         {
             // HTTPS: TLS protects the messages.
-            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served).await? {
+            if respond_plain(
+                stream,
+                session.as_mut(),
+                &request.body,
+                config,
+                &mut served,
+                auth_headers,
+            )
+            .await?
+            {
                 return Ok(());
             }
             continue;
@@ -488,6 +517,7 @@ pub(crate) async fn connection(
         };
         let body = encryption::encode(protocol, response.len(), &signature, &sealed);
         let mut headers = vec![("Content-Type", protocol.content_type())];
+        headers.append(&mut auth_headers);
         served += 1;
         let last = config.requests_per_connection.is_some_and(|max| served >= max);
         if last {

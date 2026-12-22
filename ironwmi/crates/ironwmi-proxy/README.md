@@ -97,4 +97,7 @@ a policy that decides on `__ProviderArchitecture` or a provider's options implem
 `ReadOnly` and `DeniedClasses` are policies for both transports (`Policy` and `WmiPolicy`), and a pair of
 policies is a policy (the first refusal wins): `(ReadOnly, DeniedClasses::new(["Win32_Process"]))` lets only
 reads through and refuses every request that names `Win32_Process`, as its resource, in an object path, in its
-WQL (`FROM`, `ISA`, `ASSOCIATORS OF`) or as a refresher target (`RequestInfo::classes`, `WmiCall::classes`).
+WQL (`FROM`, `ISA`, `ASSOCIATORS OF`) or as a refresher target (`RequestInfo::classes`, `WmiCall::classes`). A
+request whose class the proxy cannot read (an object it cannot decode, a resource URI that is not a WMI class's,
+a query it cannot parse) is refused by a `DeniedClasses` that denies any class, and the refusal logged; with no
+class denied, everything goes through.
