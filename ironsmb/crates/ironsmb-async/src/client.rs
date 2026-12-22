@@ -282,8 +282,13 @@ impl Session {
         if (dialect == Dialect::SMB_3_0 || dialect == Dialect::SMB_3_0_2)
             && self.info.keys.is_some()
             && tree.share_type() != ShareType::PRINT
+            && let Err(error) = self.validate_negotiate(&tree).await
         {
-            self.validate_negotiate(&tree).await?;
+            // [MS-SMB2] 3.2.5.14.12: neither its sessions nor the connection are to be trusted.
+            self.client
+                .connection
+                .end(format!("the negotiation could not be validated: {error}"));
+            return Err(error);
         }
         Ok(tree)
     }

@@ -1927,6 +1927,9 @@ impl Connection {
                 if negotiated.dialect == Dialect::SMB_3_1_1 {
                     return Err(Fail::Disconnect("VALIDATE_NEGOTIATE_INFO on 3.1.1"));
                 }
+                if request.max_output_response < 24 {
+                    return Err(Fail::Disconnect("no room for the VALIDATE_NEGOTIATE_INFO response"));
+                }
                 let info = ValidateNegotiateInfoRequest::decode(&request.input)
                     .map_err(|_| Fail::Disconnect("malformed VALIDATE_NEGOTIATE_INFO"))?;
                 let matches = info.capabilities == negotiated.client_capabilities
@@ -2343,17 +2346,42 @@ impl Connection {
             self.oplocks.break_handles(&source, requester, break_timeout);
             self.close_lost_durable(&source);
         }
+        let replaced = (!same_file).then(|| sfs::name_on_disk(&target)).flatten();
+        let is_dir = fs::metadata(&source).is_ok_and(|metadata| metadata.is_dir());
         let actor = self.oplocks.actor(&source, owner);
         fs::rename(&source, &target).map_err(|e| status_from_io(&e))?;
         self.oplocks.break_parent(&source, actor);
         self.oplocks.break_parent(&target, actor);
-        self.changes.send(
-            name_filter(target.is_dir()),
-            vec![
-                (source.clone(), FileAction::RENAMED_OLD_NAME),
-                (target.clone(), FileAction::RENAMED_NEW_NAME),
-            ],
-        );
+        // [MS-FSA] 2.1.5.15.12: a move to another directory is no rename to those who watch either.
+        let moved = source.parent().map(sfs::file_key) != target.parent().map(sfs::file_key);
+        let (left, came) = if moved {
+            (FileAction::REMOVED, FileAction::ADDED)
+        } else {
+            (FileAction::RENAMED_OLD_NAME, FileAction::RENAMED_NEW_NAME)
+        };
+        match replaced {
+            // The replaced file becomes the source, which goes.
+            Some(old) if old == target => {
+                self.changes.one(&source, FileAction::REMOVED, name_filter(is_dir));
+                let everything = CompletionFilter::ATTRIBUTES
+                    | CompletionFilter::SIZE
+                    | CompletionFilter::LAST_WRITE
+                    | CompletionFilter::LAST_ACCESS
+                    | CompletionFilter::CREATION
+                    | CompletionFilter::SECURITY
+                    | CompletionFilter::EA;
+                self.changes.one(&target, FileAction::MODIFIED, everything);
+            }
+            replaced => {
+                if let Some(old) = replaced {
+                    self.changes.one(&old, FileAction::REMOVED, name_filter(false));
+                }
+                self.changes.send(
+                    name_filter(is_dir),
+                    vec![(source.clone(), left), (target.clone(), came)],
+                );
+            }
+        }
 
         let renamed = self.changes.seq();
         // The opens under the old path, of every session, follow the rename.

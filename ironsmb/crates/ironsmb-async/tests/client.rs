@@ -413,3 +413,90 @@ async fn short_reads_are_continued() {
     assert!(read == data, "the same bytes");
     fixture.shutdown().await;
 }
+
+/// [MS-SMB2] 3.2.5.14.12: a negotiation that cannot be validated ends the connection.
+#[tokio::test]
+async fn a_doubtful_negotiation_ends_the_connection() {
+    let fixture = Fixture::start().await;
+    let (relay, forging) = forger::altering_relay(fixture.addr(), forger::unsigned_ioctls).await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    client.echo().await.unwrap();
+    forging.store(true, std::sync::atomic::Ordering::SeqCst);
+    session.tree_connect(SHARE).await.unwrap_err();
+    let error = client.echo().await.unwrap_err();
+    assert!(matches!(error, ironsmb_async::Error::Closed(_)), "{error}");
+    fixture.shutdown().await;
+}
+
+/// A write given up halfway does not count for the next one.
+#[tokio::test]
+async fn an_abandoned_pipe_write_is_not_the_next_one() {
+    let fixture = Fixture::start().await;
+    let ipc = fixture
+        .session(ClientConfig::default())
+        .await
+        .tree_connect("IPC$")
+        .await
+        .unwrap();
+    let mut pipe = ipc.open_pipe("echo").await.unwrap();
+    // The stream's `write`: the pipe has one of its own.
+    let abandoned = futures_util::io::AsyncWriteExt::write(&mut pipe, b"a long message");
+    let _ = futures_util::future::poll_immediate(abandoned).await;
+    let n = futures_util::io::AsyncWriteExt::write(&mut pipe, b"ab").await.unwrap();
+    assert_eq!(n, 2, "bytes of this write");
+    pipe.flush().await.unwrap();
+    assert_eq!(pipe.read_message().await.unwrap(), b"a long message");
+    assert_eq!(pipe.read_message().await.unwrap(), b"ab");
+    fixture.shutdown().await;
+}
+
+/// A pipe message that goes on without data has no end.
+#[tokio::test]
+async fn an_endless_pipe_message_is_refused() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    // READ responses become STATUS_BUFFER_OVERFLOW without data.
+    let (relay, altering) = forger::altering_relay(fixture.addr(), |frame| {
+        if u16::from_le_bytes([frame[12], frame[13]]) == 8 {
+            frame[8..12].copy_from_slice(&0x8000_0005u32.to_le_bytes());
+            frame[68..72].fill(0);
+            frame.truncate(80);
+        }
+    })
+    .await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let pipe = session
+        .tree_connect("IPC$")
+        .await
+        .unwrap()
+        .open_pipe("echo")
+        .await
+        .unwrap();
+    // As many messages as a client that goes on would read, before it waits.
+    for _ in 0..100 {
+        pipe.write_all(b"x").await.unwrap();
+    }
+    altering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), pipe.read_message()).await;
+    let error = read.expect("an answer").unwrap_err();
+    assert!(matches!(error, ironsmb_async::Error::Protocol(_)), "{error}");
+}

@@ -12,18 +12,21 @@ use ironsmb_pdu::fscc::fsctl;
 use crate::file::{File, ReadResult};
 use crate::{Error, Result};
 
+/// The longest message read to its end: a server must not fill the memory of its client.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
 /// An open named pipe.
 ///
 /// [`Pipe::transact`] writes a message and reads the reply in one round trip (`FSCTL_PIPE_TRANSCEIVE`), which is
 /// what DCE/RPC clients do for each call; [`Pipe::write`] and [`Pipe::read`] are the plain operations. The pipe
-/// is also a byte stream (`futures` [`AsyncRead`] + [`AsyncWrite`]): each write is one WRITE request, and reads
-/// return what one READ request brought, across message boundaries.
+/// is also a byte stream (`futures` [`AsyncRead`] + [`AsyncWrite`]): each write is one WRITE request, whose end only
+/// a flush (or the next write) waits for, and reads return what one READ request brought, across message boundaries.
 pub struct Pipe {
     file: Arc<File>,
     read_buffer: Vec<u8>,
     read_position: usize,
     read_future: Option<BoxFuture<'static, Result<ReadResult>>>,
-    write_future: Option<BoxFuture<'static, Result<usize>>>,
+    write_future: Option<BoxFuture<'static, Result<()>>>,
     close_future: Option<BoxFuture<'static, Result<()>>>,
 }
 
@@ -42,6 +45,18 @@ fn io_error(error: Error) -> io::Error {
         Error::Closed(reason) => io::Error::new(io::ErrorKind::BrokenPipe, reason),
         other => io::Error::other(other),
     }
+}
+
+/// Writes all of `data` to a pipe, in order.
+async fn write_all(file: &File, mut data: &[u8]) -> Result<()> {
+    while !data.is_empty() {
+        let n = file.write_at(0, data).await?;
+        if n == 0 {
+            return Err(Error::protocol("the server wrote zero bytes to the pipe"));
+        }
+        data = data.get(n..).unwrap_or_default();
+    }
+    Ok(())
 }
 
 impl Pipe {
@@ -72,14 +87,11 @@ impl Pipe {
             .file
             .ioctl(fsctl::PIPE_TRANSCEIVE, input.to_vec(), self.max_transact())
             .await?;
-        let mut reply = first.data;
-        let mut more = first.more;
-        while more {
-            let next = self.file.read_raw(0, self.max_transact()).await?;
-            reply.extend_from_slice(&next.data);
-            more = next.more;
+        if first.more {
+            self.rest_of_message(first.data).await
+        } else {
+            Ok(first.data)
         }
-        Ok(reply)
     }
 
     /// Writes `data` (at most the negotiated write size); returns the bytes written.
@@ -88,15 +100,8 @@ impl Pipe {
     }
 
     /// Writes all of `data`, in order.
-    pub async fn write_all(&self, mut data: &[u8]) -> Result<()> {
-        while !data.is_empty() {
-            let n = self.file.write_at(0, data).await?;
-            if n == 0 {
-                return Err(Error::protocol("the server wrote zero bytes to the pipe"));
-            }
-            data = data.get(n..).unwrap_or_default();
-        }
-        Ok(())
+    pub async fn write_all(&self, data: &[u8]) -> Result<()> {
+        write_all(&self.file, data).await
     }
 
     /// Reads what the pipe has, up to `max` bytes (waiting for data to arrive); empty once the other end
@@ -107,12 +112,20 @@ impl Pipe {
 
     /// Reads one whole message of a message-mode pipe.
     pub async fn read_message(&self) -> Result<Vec<u8>> {
-        let mut message = Vec::new();
+        self.rest_of_message(Vec::new()).await
+    }
+
+    /// Reads a message to its end, after its beginning `message`.
+    async fn rest_of_message(&self, mut message: Vec<u8>) -> Result<Vec<u8>> {
         loop {
             let next = self.file.read_raw(0, self.max_transact()).await?;
             message.extend_from_slice(&next.data);
             if !next.more {
                 return Ok(message);
+            }
+            // The server says when a message ends: it could never do.
+            if next.data.is_empty() || message.len() > MAX_MESSAGE {
+                return Err(Error::protocol("a pipe message without an end"));
             }
         }
     }
@@ -156,19 +169,21 @@ impl AsyncRead for Pipe {
 
 impl AsyncWrite for Pipe {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        if this.write_future.is_none() {
-            if buf.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let file = Arc::clone(&this.file);
-            let data = buf.to_vec();
-            this.write_future = Some(Box::pin(async move { file.write_at(0, &data).await }));
+        // The data is taken at once and sent behind the caller's back, whose next call may bring other data. The
+        // next write, or a flush, waits for it and has its error.
+        ready!(self.as_mut().poll_flush(cx))?;
+        let len = buf
+            .len()
+            .min(self.file.tree().session().client().limits().max_write as usize);
+        let Some(data) = buf.get(..len).filter(|data| !data.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        let (file, data) = (Arc::clone(&self.file), data.to_vec());
+        self.write_future = Some(Box::pin(async move { write_all(&file, &data).await }));
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(len)),
         }
-        let future = this.write_future.as_mut().expect("set above");
-        let result = ready!(future.as_mut().poll(cx));
-        this.write_future = None;
-        Poll::Ready(result.map_err(io_error))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

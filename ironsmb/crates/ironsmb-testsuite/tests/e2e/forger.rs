@@ -82,3 +82,12 @@ pub(crate) async fn altering_relay(server: SocketAddr, alter: fn(&mut Vec<u8>)) 
     });
     (addr, forging)
 }
+
+/// Takes the signature off IOCTL responses.
+#[expect(clippy::ptr_arg, reason = "what `altering_relay` takes")]
+pub(crate) fn unsigned_ioctls(frame: &mut Vec<u8>) {
+    if u16::from_le_bytes([frame[12], frame[13]]) == 11 {
+        frame[16] &= !0x08;
+        frame[48..HEADER_SIZE].fill(0);
+    }
+}

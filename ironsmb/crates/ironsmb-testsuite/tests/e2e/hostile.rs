@@ -8,15 +8,15 @@ use ironsmb_tokio::connector::{KdcClient, SessionSetup};
 use ironsmb_tokio::pdu::{
     Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, HeaderFlags,
     IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
-    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest, chain_compound, transport_frame,
-    transport_frame_len,
+    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, TreeConnectRequest, ValidateNegotiateInfoRequest,
+    chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
-use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more};
+use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more, unsigned_ioctls};
 use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
@@ -461,4 +461,50 @@ async fn malformed_ioctls_are_refused() {
         NtStatus::NOT_SUPPORTED
     );
     assert_eq!(ioctl(IoctlFlags::IS_FSCTL, file).await, NtStatus::INVALID_PARAMETER);
+}
+
+/// [MS-SMB2] 3.2.5.14.12: a negotiation that cannot be validated ends the connection.
+#[tokio::test]
+async fn a_doubtful_negotiation_ends_the_connection() {
+    let fixture = Fixture::start().await;
+    let (relay, forging) = altering_relay(fixture.addr(), unsigned_ioctls).await;
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    client.echo().await.expect("echo");
+    forging.store(true, Ordering::SeqCst);
+    session.tree_connect(SHARE).await.expect_err("not validated");
+    let error = client.echo().await.expect_err("the connection ended");
+    assert!(matches!(error, Error::Closed(_)), "{error}");
+}
+
+/// [MS-SMB2] 3.3.5.15.12: a client without room for the answer is not one to talk to.
+#[tokio::test]
+async fn a_validation_without_room_for_its_answer_ends_the_connection() {
+    let fixture = Fixture::start().await;
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
+    let client = fixture.client(config).await;
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let info = client.connection_info();
+    let input = ValidateNegotiateInfoRequest {
+        capabilities: info.client_capabilities,
+        guid: info.client_guid,
+        security_mode: info.client_security_mode,
+        dialects: info.offered_dialects.clone(),
+    }
+    .encode()
+    .expect("encode");
+    let request = RequestBody::Ioctl(IoctlRequest {
+        ctl_code: ironsmb_tokio::pdu::fscc::fsctl::VALIDATE_NEGOTIATE_INFO,
+        file_id: FileId::RELATED,
+        input,
+        max_input_response: 0,
+        max_output_response: 23,
+        flags: IoctlFlags::IS_FSCTL,
+    });
+    let result = session
+        .request_raw(request, tree.tree_id(), false, HeaderFlags::empty())
+        .await;
+    assert!(result.is_err(), "{result:?}");
 }

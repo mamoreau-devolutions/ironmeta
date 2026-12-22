@@ -235,3 +235,51 @@ async fn a_watch_follows_its_directory() {
     .await;
     changes.expect("the change after the rename");
 }
+
+/// [MS-FSA] 2.1.5.15.12: who watches one of two directories sees a file moved between them go or come.
+#[tokio::test]
+async fn moves_between_directories_are_no_renames() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let other = fixture.tree(ClientConfig::default()).await;
+    for directory in ["from", "to"] {
+        tree.create_directory(directory).await.expect("mkdir");
+    }
+    other.write_file(r"from\a.txt", b"a").await.expect("write");
+    let from = tree.watch("from", NAMES, false).await.expect("watch");
+    let to = tree.watch("to", NAMES, false).await.expect("watch");
+    for watcher in [&from, &to] {
+        let early = tokio::time::timeout(Duration::from_millis(50), watcher.next()).await;
+        assert!(early.is_err(), "nothing yet");
+    }
+    other.rename(r"from\a.txt", r"to\b.txt", false).await.expect("move");
+    assert_eq!(collect(&from, 1).await, [change(FileAction::REMOVED, "a.txt")]);
+    assert_eq!(collect(&to, 1).await, [change(FileAction::ADDED, "b.txt")]);
+}
+
+/// [MS-FSA] 2.1.5.15.12: a file replaced by a rename changes, and the renamed one goes.
+#[tokio::test]
+async fn a_replaced_file_is_reported() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let other = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dir").await.expect("mkdir");
+    for name in [r"dir\new.txt", r"dir\old.txt"] {
+        other.write_file(name, b"x").await.expect("write");
+    }
+    let filter = NAMES | CompletionFilter::LAST_WRITE;
+    let watcher = tree.watch("dir", filter, false).await.expect("watch");
+    let early = tokio::time::timeout(Duration::from_millis(50), watcher.next()).await;
+    assert!(early.is_err(), "nothing yet");
+    other
+        .rename(r"dir\new.txt", r"dir\old.txt", true)
+        .await
+        .expect("replace");
+    assert_eq!(
+        collect(&watcher, 2).await,
+        [
+            change(FileAction::REMOVED, "new.txt"),
+            change(FileAction::MODIFIED, "old.txt"),
+        ]
+    );
+}

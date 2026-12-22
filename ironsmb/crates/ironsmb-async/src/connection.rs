@@ -484,6 +484,12 @@ impl Connection {
         let _ = self.shared.lock().outgoing.unbounded_send(Outgoing::Close);
     }
 
+    /// Ends the connection at once: its requests, those waiting and those to come, fail with `reason`.
+    pub(crate) fn end(&self, reason: String) {
+        self.close();
+        self.shared.close(reason);
+    }
+
     pub(crate) fn register_session(&self, session_id: u64, crypto: Arc<SessionCrypto>) {
         self.shared.lock().sessions.insert(session_id, crypto);
     }

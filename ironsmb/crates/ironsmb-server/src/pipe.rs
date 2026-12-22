@@ -201,7 +201,8 @@ pub(crate) struct SrvsvcPipe {
     shares: Vec<ShareInfo1>,
     input: Vec<u8>,
     output: VecDeque<Vec<u8>>,
-    bound_context: Option<u16>,
+    /// The presentation contexts accepted by the bind.
+    bound_contexts: Vec<u16>,
     max_xmit: u16,
     /// Stub of a fragmented request being received.
     request: Vec<u8>,
@@ -223,7 +224,7 @@ impl SrvsvcPipe {
             shares,
             input: Vec::new(),
             output: VecDeque::new(),
-            bound_context: None,
+            bound_contexts: Vec::new(),
             max_xmit: MAX_FRAGMENT,
             request: Vec::new(),
         }
@@ -280,6 +281,7 @@ impl SrvsvcPipe {
                 ..
             } => {
                 self.max_xmit = max_recv_frag.clamp(256, MAX_FRAGMENT);
+                self.bound_contexts.clear();
                 let results = contexts
                     .iter()
                     .map(|(id, abstract_syntax, transfer)| {
@@ -293,9 +295,7 @@ impl SrvsvcPipe {
                                 },
                             )
                         } else if transfer.contains(&NDR) {
-                            if self.bound_context.is_none() {
-                                self.bound_context = Some(*id);
-                            }
+                            self.bound_contexts.push(*id);
                             (0, 0, NDR)
                         } else {
                             (
@@ -326,7 +326,7 @@ impl SrvsvcPipe {
                 last,
                 stub,
             } => {
-                if self.bound_context != Some(context_id) {
+                if !self.bound_contexts.contains(&context_id) {
                     return vec![Pdu::Fault {
                         call_id,
                         status: NCA_S_PROTO_ERROR,
@@ -408,11 +408,42 @@ mod tests {
         assert_eq!(pipe.next_message(), None);
     }
 
+    /// Every context the bind accepted can be used, not only the first.
+    #[test]
+    fn requests_use_any_accepted_context() {
+        let mut pipe = SrvsvcPipe::new(Vec::new());
+        let bind = Pdu::Bind {
+            call_id: 1,
+            max_xmit_frag: MAX_FRAGMENT,
+            max_recv_frag: MAX_FRAGMENT,
+            contexts: vec![(0, SRVSVC, vec![NDR]), (1, SRVSVC, vec![NDR])],
+        };
+        pipe.write(&bind.encode().expect("encode"));
+        let ack = pipe.next_message().expect("answer");
+        let Ok(Pdu::BindAck { results, .. }) = Pdu::decode(&ack) else {
+            panic!("no BIND_ACK");
+        };
+        assert!(results.iter().all(|(result, _, _)| *result == 0));
+        for context_id in [0, 1] {
+            let request = Pdu::Request {
+                call_id: 2,
+                context_id,
+                opnum: OPNUM_NETR_SHARE_ENUM,
+                first: true,
+                last: true,
+                stub: NetShareEnumRequest::new("server").encode(),
+            };
+            pipe.write(&request.encode().expect("encode"));
+            let answer = Pdu::decode(&pipe.next_message().expect("answer"));
+            assert!(matches!(answer, Ok(Pdu::Response { .. })), "{context_id}: {answer:?}");
+        }
+    }
+
     /// Fragments without a last one do not pile up.
     #[test]
     fn a_fragmented_request_has_a_limit() {
         let mut pipe = SrvsvcPipe::new(Vec::new());
-        pipe.bound_context = Some(0);
+        pipe.bound_contexts = vec![0];
         let fragment = Pdu::Request {
             call_id: 1,
             context_id: 0,

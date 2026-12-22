@@ -143,6 +143,21 @@ pub(crate) fn set_read_only(path: &Path, metadata: &Metadata, read_only: bool) -
     fs::set_permissions(path, permissions)
 }
 
+/// The path of an existing file with its name as the directory spells it, which may differ in case.
+pub(crate) fn name_on_disk(path: &Path) -> Option<PathBuf> {
+    let (parent, name) = (path.parent()?, path.file_name()?.to_string_lossy().to_lowercase());
+    let mut found = None;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        if entry.path() == path {
+            return Some(entry.path());
+        }
+        if cfg!(windows) && entry.file_name().to_string_lossy().to_lowercase() == name {
+            found = Some(entry.path());
+        }
+    }
+    found
+}
+
 /// Maps an I/O error to the closest NTSTATUS.
 pub(crate) fn status_from_io(error: &io::Error) -> NtStatus {
     match error.kind() {

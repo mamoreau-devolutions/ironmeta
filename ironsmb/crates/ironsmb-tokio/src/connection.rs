@@ -355,6 +355,22 @@ impl Connection {
         self.registry().lock().opens.remove(&file_id);
     }
 
+    /// Ends the connection: its requests, those waiting and those to come, fail with `reason`.
+    pub(crate) fn end(&self, reason: String) {
+        self.inner.close(reason);
+        let reader = self.inner.reader.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(reader) = reader {
+            reader.abort();
+        }
+        // A write that a silent server holds up must not hold up the caller too.
+        let writer = Arc::clone(&self.inner.writer);
+        tokio::spawn(async move {
+            if let Err(error) = tokio::io::AsyncWriteExt::shutdown(&mut **writer.lock().await).await {
+                tracing::debug!(%error, "closing the transport failed");
+            }
+        });
+    }
+
     /// Processes a break notification ([MS-SMB2] 3.2.5.19.1, 3.2.5.19.2).
     fn handle_break(&self, notice: OplockBreakResponse) {
         match notice {
