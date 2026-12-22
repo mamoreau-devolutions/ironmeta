@@ -58,16 +58,32 @@ public sealed record LdapProxyOptions
 
     /// <summary>
     /// Creates the security contexts that accept clients, which allows <c>GSS-SPNEGO</c> and Sicily binds.
-    /// <c>SspiSecurityContextFactory.Instance</c> accepts NTLM, alone or in SPNEGO, with the
-    /// <see cref="ClientAccounts"/>.
+    /// <c>SspiSecurityContextFactory.Instance</c> accepts NTLM with the <see cref="ClientAccounts"/>, and Kerberos with
+    /// the <see cref="KerberosKey"/>.
     /// </summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>
-    /// Whether to accept <c>GSSAPI</c> binds, whose contexts <see cref="SecurityContextFactory"/> must create:
-    /// Kerberos.
+    /// The service whose Kerberos tickets the proxy accepts, in <c>GSS-SPNEGO</c> and <c>GSSAPI</c> binds; null for none.
+    /// Needs a <see cref="SecurityContextFactory"/>.
     /// </summary>
-    public bool AcceptGssapi { get; init; }
+    /// <remarks>
+    /// Anyone in the domain, or in one it trusts, can get such a ticket:
+    /// <see cref="LdapProxyAuthenticator.AuthenticateAccountAsync"/> decides who may use the proxy.
+    /// </remarks>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>The names of the proxy for NTLM clients; null for none.</summary>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsComputerName { get; init; }
 
     /// <summary>
     /// How long a client has for its TLS handshake, and to send its first request to a proxy that ends the binds:

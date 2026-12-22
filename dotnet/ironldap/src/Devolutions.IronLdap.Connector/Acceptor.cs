@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Formats.Asn1;
 using System.Security.Authentication;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
@@ -57,6 +58,8 @@ public sealed class Acceptor : IDisposable
         _factory = factory;
     }
 
+    private const string KerberosOid = "1.2.840.113554.1.2.2";
+
     private enum Mechanism
     {
         Spnego,
@@ -85,7 +88,8 @@ public sealed class Acceptor : IDisposable
     public bool IsProtected => _protected ?? true;
 
     /// <summary>
-    /// For <c>GSS-SPNEGO</c> binds. A client may also send raw NTLM messages, as Windows does when restricted to NTLM.
+    /// For <c>GSS-SPNEGO</c> binds. A client may also send the messages of NTLM or Kerberos without SPNEGO, as Windows does
+    /// when restricted to one of them.
     /// </summary>
     /// <param name="options">Whom to accept. Its package is that of SPNEGO.</param>
     /// <param name="contextFactory">Creates the security context.</param>
@@ -175,7 +179,9 @@ public sealed class Acceptor : IDisposable
         {
             Mechanism.Gssapi => SecurityPackage.Kerberos,
             Mechanism.Ntlm => SecurityPackage.Ntlm,
-            _ => token.AsSpan().StartsWith(NtlmMessages.Signature) ? SecurityPackage.Ntlm : _options.Package,
+            _ when token.AsSpan().StartsWith(NtlmMessages.Signature) => SecurityPackage.Ntlm,
+            _ when _options.KerberosKey is not null && IsKerberos(token) => SecurityPackage.Kerberos,
+            _ => _options.Package,
         }));
         var step = await _context.StepAsync(token, cancellationToken).ConfigureAwait(false);
         if (!step.IsComplete)
@@ -224,10 +230,36 @@ public sealed class Acceptor : IDisposable
     {
         Package = package,
         Accounts = _options.Accounts,
+        KerberosKey = package == SecurityPackage.Ntlm ? null : _options.KerberosKey,
+        NetBiosDomainName = _options.NetBiosDomainName,
+        NetBiosComputerName = _options.NetBiosComputerName,
+        DnsDomainName = _options.DnsDomainName,
+        DnsComputerName = _options.DnsComputerName,
         ChannelBinding = _options.ChannelBinding,
         RequireChannelBinding = _options.RequireChannelBinding,
         DceStyle = _options.DceStyle,
     };
+
+    /// <summary>Whether this is a Kerberos token of GSS-API (RFC 4121 4.1), not one of SPNEGO.</summary>
+    private static bool IsKerberos(byte[] token)
+    {
+        try
+        {
+            AsnDecoder.ReadSequence(
+                token,
+                AsnEncodingRules.BER,
+                out var start,
+                out _,
+                out _,
+                new Asn1Tag(TagClass.Application, 0, isConstructed: true));
+            var mechanism = AsnDecoder.ReadObjectIdentifier(token.AsSpan(start), AsnEncodingRules.BER, out _);
+            return mechanism == KerberosOid;
+        }
+        catch (AsnContentException)
+        {
+            return false;
+        }
+    }
 
     private static AcceptedClient ParseClient(string? name, string packageName)
     {

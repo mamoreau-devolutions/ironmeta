@@ -142,7 +142,7 @@ internal sealed partial class ServerConnection
         mechanism = name.ToUpperInvariant();
         return Options.SecurityContextFactory is not null
             && (mechanism == MechanismNames.GssSpnego
-                || (mechanism == MechanismNames.Gssapi && Options.AcceptGssapi));
+                || (mechanism == MechanismNames.Gssapi && Options.KerberosKey is not null));
     }
 
     /// <summary>A step of a <c>GSS-SPNEGO</c>, <c>GSSAPI</c> or Sicily bind.</summary>
@@ -192,6 +192,11 @@ internal sealed partial class ServerConnection
         var options = new ServerSecurityOptions
         {
             Accounts = _server.Access(Accounts),
+            KerberosKey = Options.KerberosKey,
+            NetBiosDomainName = Options.NetBiosDomainName,
+            NetBiosComputerName = Options.NetBiosComputerName,
+            DnsDomainName = Options.DnsDomainName,
+            DnsComputerName = Options.DnsComputerName,
             ChannelBinding = binding,
             RequireChannelBinding = binding is not null && Options.ChannelBinding == ChannelBindingCheck.Always,
         };

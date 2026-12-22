@@ -118,7 +118,9 @@ await server.ListenAsync(listener, cancellationToken: cancellationToken);
 
 It is for tests, not production: it keeps passwords, has no access control but "bind before you write", and no schema. It
 has Active Directory's extensions: ranged values, DirSync, change notifications, deleted objects, batches, dynamic objects
-and passwords through `unicodePwd`, and LDAP pings with `LdapServerOptions.Netlogon`. `LdapServerOptions` has the limits, the certificate and the channel binding check;
+and passwords through `unicodePwd`, and LDAP pings with `LdapServerOptions.Netlogon`. With `LdapServerOptions.KerberosKey`, the name and password of an account that has the
+server's service principal name, it accepts the Kerberos tickets of a real domain, in SPNEGO or not. `LdapServerOptions`
+also has the limits, the certificate and the channel binding check;
 `LdapServer.Access` reads or changes the directory while it runs; `ServeAsync` serves any stream.
 
 ## Proxy
@@ -138,9 +140,9 @@ await proxy.ListenAsync(
 - `RelayAsync` passes the client's binds to the server, and shows each message to an `IMessageFilter`. A SASL security layer
   hides what follows the bind from it: with a filter that must hold, set `AllowSaslLayer` to false.
 - `TerminateAsync` ends the client's binds and binds to the server itself: credential injection. The
-  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, certificates, and
-  NTLM through `ClientAccounts` and a `SecurityContextFactory`) and
-  picks the credentials for the server by the client's identity. The filter sees every message.
+  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, certificates, NTLM through `ClientAccounts`, and
+  Kerberos with `LdapProxyOptions.KerberosKey`; the last two need a `SecurityContextFactory`) and picks the credentials for
+  the server by the client's identity. The filter sees every message.
 - Both take any stream for the client, and one already open to the server. The proxy opens its own connection on the
   first request that needs one, and again when the server closed it.
 
@@ -165,8 +167,6 @@ one.
 - Messages are records, but values are arrays: `==` compares them by reference. Compare encoded messages, or filters as
   strings.
 - `LdapUrl.Filter` is the parsed filter, not its text.
-- The acceptor cannot tell whether a Kerberos client in SPNEGO asked for signing and sealing, so `Acceptor.IsProtected` is
-  true for it.
 - To reach *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`, or use
   `DomainControllerLocator`.
 - The test server has no list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a
@@ -175,7 +175,6 @@ one.
 ## Left out
 
 - Signing without encryption, in either direction: the security layer is sealed or absent.
-- Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO. The test server takes the
-  contexts of `LdapServerOptions.SecurityContextFactory` instead, for `GSSAPI` too with `AcceptGssapi`.
+- Accepting Kerberos tickets with other keys than AES ones.
 - The current user anywhere but on Windows.
 - A choice of post-quantum key exchange: TLS is the platform's.

@@ -263,7 +263,8 @@ internal sealed partial class TerminatedSession
     private bool IsNegotiated(string name, out string mechanism)
     {
         mechanism = name.ToUpperInvariant();
-        return mechanism == MechanismNames.GssSpnego || (mechanism == MechanismNames.Gssapi && Options.AcceptGssapi);
+        return mechanism == MechanismNames.GssSpnego
+            || (mechanism == MechanismNames.Gssapi && Options.KerberosKey is not null);
     }
 
     private async ValueTask<BindOutcome> AuthenticateCertificateAsync(byte[] authorizationId)
@@ -339,6 +340,11 @@ internal sealed partial class TerminatedSession
         var options = new ServerSecurityOptions
         {
             Accounts = Options.ClientAccounts ?? [],
+            KerberosKey = Options.KerberosKey,
+            NetBiosDomainName = Options.NetBiosDomainName,
+            NetBiosComputerName = Options.NetBiosComputerName,
+            DnsDomainName = Options.DnsDomainName,
+            DnsComputerName = Options.DnsComputerName,
 
             // Required but not known: a binding without its hash, which no client's matches.
             ChannelBinding = check == ChannelBindingCheck.Never

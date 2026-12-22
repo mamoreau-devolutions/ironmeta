@@ -80,15 +80,28 @@ public sealed record LdapServerOptions
 
     /// <summary>
     /// Creates the security contexts that accept clients, for <c>GSS-SPNEGO</c> and Sicily binds; without it, there are
-    /// only simple binds and certificates. <c>SspiSecurityContextFactory.Instance</c> accepts NTLM, alone or in SPNEGO.
+    /// only simple binds and certificates. <c>SspiSecurityContextFactory.Instance</c> accepts NTLM, and Kerberos with a
+    /// <see cref="KerberosKey"/>.
     /// </summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>
-    /// Whether to accept <c>GSSAPI</c> binds, whose contexts <see cref="SecurityContextFactory"/> must create:
-    /// Kerberos.
+    /// The service whose Kerberos tickets the server accepts, in <c>GSS-SPNEGO</c> and <c>GSSAPI</c> binds; null for NTLM
+    /// only. The client is the entry with the account name of its ticket, whatever the realm.
     /// </summary>
-    public bool AcceptGssapi { get; init; }
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>The names of the server for NTLM clients; null for none.</summary>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsComputerName { get; init; }
 
     /// <summary>Hears why a connection ended, when it did not end well. It must not throw.</summary>
     public Action<Exception>? OnConnectionFailed { get; init; }

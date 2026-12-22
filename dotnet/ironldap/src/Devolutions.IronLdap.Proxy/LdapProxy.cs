@@ -33,9 +33,12 @@ public sealed class LdapProxy
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Upstream);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRequestsInFlight);
-        if (options.ClientAccounts is not null && options.SecurityContextFactory is null)
+        if ((options.ClientAccounts is not null || options.KerberosKey is not null)
+            && options.SecurityContextFactory is null)
         {
-            throw new ArgumentException("ClientAccounts needs a SecurityContextFactory", nameof(options));
+            throw new ArgumentException(
+                "ClientAccounts and KerberosKey need a SecurityContextFactory",
+                nameof(options));
         }
 
         Options = options;

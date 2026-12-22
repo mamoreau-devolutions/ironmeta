@@ -454,7 +454,7 @@ internal sealed partial class ServerConnection
         var hasContexts = Options.SecurityContextFactory is not null;
         string[] mechanisms =
         [
-            .. hasContexts && Options.AcceptGssapi ? [MechanismNames.Gssapi] : Array.Empty<string>(),
+            .. hasContexts && Options.KerberosKey is not null ? [MechanismNames.Gssapi] : Array.Empty<string>(),
             .. hasContexts ? [MechanismNames.GssSpnego] : Array.Empty<string>(),
             MechanismNames.External,
         ];

@@ -237,5 +237,12 @@ internal sealed class ScriptedFactory(Func<ClientSecurityOptions, ISecurityConte
     public ISecurityContext CreateClient(ClientSecurityOptions options) =>
         (client ?? ScriptedSecurityContext.Client)(options);
 
-    public ISecurityContext CreateServer(ServerSecurityOptions options) => ScriptedSecurityContext.Server(options);
+    /// <summary>What the last server context was created with.</summary>
+    public ServerSecurityOptions? Accepting { get; private set; }
+
+    public ISecurityContext CreateServer(ServerSecurityOptions options)
+    {
+        Accepting = options;
+        return ScriptedSecurityContext.Server(options);
+    }
 }
