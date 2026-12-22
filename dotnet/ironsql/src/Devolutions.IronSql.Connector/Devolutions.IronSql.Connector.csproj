@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The connection sequence of TDS (SQL Server) without I/O: configuration, login, MARS sessions, session recovery, Always Encrypted and message relaying.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSql.Pdu\Devolutions.IronSql.Pdu.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSql" />
+    <InternalsVisibleTo Include="Devolutions.IronSql.Server" />
+    <InternalsVisibleTo Include="Devolutions.IronSql.Proxy" />
+    <InternalsVisibleTo Include="Devolutions.IronSql.Tests" />
+  </ItemGroup>
+
+</Project>

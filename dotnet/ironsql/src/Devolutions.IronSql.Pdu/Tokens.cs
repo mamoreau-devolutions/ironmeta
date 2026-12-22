@@ -485,7 +485,13 @@ public sealed record SessionStateEntry(byte Id, byte[] Value)
 {
     private const byte LongLength = 0xFF;
 
-    /// <summary>Reads a <c>SessionStateDataSet</c>: entries up to the end of the input.</summary>
+    /// <summary>Reads a <c>SessionStateDataSet</c>, such as the acknowledgement of session recovery.</summary>
+    public static List<SessionStateEntry> DecodeSet(ReadOnlySpan<byte> data)
+    {
+        var reader = new TdsReader(data);
+        return DecodeSet(ref reader);
+    }
+
     internal static List<SessionStateEntry> DecodeSet(ref TdsReader reader)
     {
         var entries = new List<SessionStateEntry>();
