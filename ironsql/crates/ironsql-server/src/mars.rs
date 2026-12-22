@@ -174,8 +174,27 @@ fn frame(header: SmpHeader, data: &[u8]) -> Vec<u8> {
     buf.as_slice().to_vec()
 }
 
+/// Lets go of the tasks of closed sessions, so that a client that opens and closes sessions does not pile them up for
+/// as long as its connection lasts.
+fn reap(tasks: &mut JoinSet<()>) {
+    while tasks.try_join_next().is_some() {}
+}
+
 /// Serves a MARS connection after its login: one request loop per SMP session.
 pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session, packet_size: usize) -> Result<()> {
+    // Aborted with the connection.
+    let mut tasks = JoinSet::new();
+    multiplex(conn, handler, base, packet_size, &mut tasks).await
+}
+
+/// [`serve`], with the tasks of its sessions in `tasks`.
+async fn multiplex<H: Handler>(
+    conn: Conn,
+    handler: Arc<H>,
+    base: Session,
+    packet_size: usize,
+    tasks: &mut JoinSet<()>,
+) -> Result<()> {
     let (mut read, mut write) = tokio::io::split(conn);
     let (frames, mut outgoing) = mpsc::channel::<Vec<u8>>(64);
     let sender = tokio::spawn(async move {
@@ -187,8 +206,6 @@ pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session
         std::io::Result::Ok(())
     });
     let _sender = AbortOnDrop(sender.abort_handle());
-    // Aborted with the connection.
-    let mut tasks = JoinSet::new();
     let mut sessions: HashMap<u16, Mux> = HashMap::new();
 
     let result = async {
@@ -209,6 +226,7 @@ pub(crate) async fn serve<H: Handler>(conn: Conn, handler: Arc<H>, base: Session
                 let (server_side, mux_side) = tokio::io::duplex(PIPE_SIZE);
                 let (from_session, input) = tokio::io::split(mux_side);
                 let (session_read, session_write) = tokio::io::split(server_side);
+                reap(tasks);
                 let handler = Arc::clone(&handler);
                 let session = base.mars_session();
                 tasks.spawn(async move {
@@ -338,7 +356,69 @@ async fn read_tds_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Option<Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    use ironsql_pdu::TdsVersion;
+    use ironsql_pdu::login7::Login7;
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
+    use crate::acceptor::{LoginCredentials, LoginInfo, NegotiatedEncryption};
+    use crate::response::Reply;
+    use crate::server::Query;
+
+    struct Silent;
+
+    impl Handler for Silent {
+        async fn query(&self, _: &mut Session, _: Query) -> Vec<Reply> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_sessions_leave_no_task_behind() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let info = LoginInfo {
+            login: Box::new(Login7::default()),
+            credentials: LoginCredentials::AccessToken(String::new()),
+            encryption: NegotiatedEncryption::None,
+            packet_size: 4096,
+            database: String::new(),
+            language: String::new(),
+            tds_version: TdsVersion::V7_4,
+            mars: true,
+            session_recovery: false,
+            column_encryption: false,
+            recovered: None,
+        };
+        let client = tokio::spawn(async move {
+            for session in 0..100 {
+                let packet = |kind| {
+                    let header = SmpHeader {
+                        kind,
+                        session,
+                        length: u32::try_from(HEADER_SIZE).unwrap(),
+                        sequence: 0,
+                        window: INITIAL_WINDOW,
+                    };
+                    frame(header, &[])
+                };
+                client.write_all(&packet(SmpKind::Syn)).await.unwrap();
+                client.write_all(&packet(SmpKind::Fin)).await.unwrap();
+                let mut fin = [0u8; HEADER_SIZE];
+                client.read_exact(&mut fin).await.unwrap();
+                let fin = SmpHeader::decode(&mut ReadCursor::new(&fin)).unwrap();
+                assert_eq!((fin.kind, fin.session), (SmpKind::Fin, session));
+            }
+        });
+        let mut tasks = JoinSet::new();
+        let base = Session::new(51, info, &[]);
+        multiplex(Conn::Plain(server), Arc::new(Silent), base, 4096, &mut tasks)
+            .await
+            .unwrap();
+        client.await.unwrap();
+        assert!(tasks.len() < 10, "{} tasks", tasks.len());
+    }
 
     #[tokio::test]
     async fn oversized_data_packet_is_refused() {

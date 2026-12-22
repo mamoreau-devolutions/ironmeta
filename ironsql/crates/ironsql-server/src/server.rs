@@ -117,7 +117,7 @@ struct Transaction {
 }
 
 impl Session {
-    fn new(id: u16, info: LoginInfo, initial_states: &[SessionStateEntry]) -> Self {
+    pub(crate) fn new(id: u16, info: LoginInfo, initial_states: &[SessionStateEntry]) -> Self {
         let to_map = |entries: &[SessionStateEntry]| {
             entries
                 .iter()
@@ -408,14 +408,14 @@ impl<H: Handler> Server<H> {
         self.listener.local_addr()
     }
 
-    /// Accepts connections until the future is dropped, which also closes them.
+    /// Accepts connections until the future is dropped, which also closes them. A connection that cannot be accepted
+    /// (the client gave up, the process has no file descriptor left) does not stop the server.
     pub async fn run(self) -> io::Result<()> {
         let next_id = AtomicU16::new(51);
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
-                    let (tcp, peer) = accepted?;
+                (tcp, peer) = accept_next(|| self.listener.accept()) => {
                     let id = next_id.fetch_add(1, Ordering::Relaxed);
                     let config = Arc::clone(&self.config);
                     let handler = Arc::clone(&self.handler);
@@ -446,6 +446,31 @@ impl<H: Handler> Server<H> {
             task: task.abort_handle(),
             drop_connections,
         })
+    }
+}
+
+/// How long to wait after an `accept` that failed for want of resources, which would fail again at once.
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The next connection `accept` gives, whatever errors come before it. Cancel safe if `accept` is.
+async fn accept_next<T, F>(accept: impl Fn() -> F) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(accepted) => return accepted,
+            Err(error) => {
+                tracing::warn!(%error, "accepting a connection failed");
+                // Errors of one connection are gone with it.
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                ) {
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                }
+            }
+        }
     }
 }
 
@@ -1002,5 +1027,24 @@ fn transaction_manager(session: &mut Session, request: TransactionManagerRequest
         TmRequest::GetDtcAddress | TmRequest::PropagateXact(_) | TmRequest::PromoteXact => {
             vec![Reply::error(8509, "Distributed transactions are not supported.")]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::RefCell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_errors_do_not_stop_the_server() {
+        let results = RefCell::new(vec![
+            Ok("connection"),
+            Err(io::Error::other("too many open files")),
+            Err(io::ErrorKind::ConnectionReset.into()),
+            Err(io::ErrorKind::ConnectionAborted.into()),
+        ]);
+        let accepted = accept_next(|| core::future::ready(results.borrow_mut().pop().unwrap())).await;
+        assert_eq!(accepted, "connection");
     }
 }

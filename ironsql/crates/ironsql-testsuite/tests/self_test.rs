@@ -3154,6 +3154,58 @@ async fn entra_builtin_flows() {
     assert!(error.to_string().contains("EntraTokenProvider"), "{error}");
 }
 
+/// The server names a token endpoint without TLS: no credentials are sent there. The address is one reserved for
+/// documentation (TEST-NET-1, RFC 5737).
+#[tokio::test]
+async fn entra_secrets_are_not_sent_over_http() {
+    use ironsql_tokio::{BuiltinTokenProvider, EntraAuthenticator};
+
+    let server = start_with(numbers(), |config| {
+        config.acceptor.fed_auth_info.sts_url = Some(String::from("http://192.0.2.1/contoso/"));
+    })
+    .await;
+    let mut device = BuiltinTokenProvider::default();
+    device.device_code_callback = Some(Arc::new(|_: &ironsql_tokio::DeviceCode| {}));
+    for method in ["Password", "ServicePrincipal", "DeviceCodeFlow"] {
+        let config = Config::from_connection_string(&format!(
+            "Server={};Authentication=ActiveDirectory{method};User ID=user;Password=hunter2;Encrypt=true;\
+             TrustServerCertificate=true;Connect Timeout=5",
+            server.server()
+        ))
+        .unwrap();
+        let error = Client::connect_with_entra(config, &EntraAuthenticator::new(device.clone()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not use https") && !error.contains("hunter2"),
+            "{method}: {error}"
+        );
+    }
+}
+
+/// `Connect Timeout=0` is no limit, for every way to log in.
+#[tokio::test]
+async fn connect_timeout_zero_is_no_limit() {
+    let server = start(numbers()).await;
+    let config = Config::from_connection_string(&format!(
+        "Server={};User Id=app;Password={PASSWORD};TrustServerCertificate=true;Connect Timeout=0",
+        server.server()
+    ))
+    .unwrap();
+    assert!(config.connect_timeout.is_zero());
+    let mut client = Client::connect(config.clone()).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+    // Recovered after an idle disconnection, too.
+    server.drop_connections();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
+    assert_eq!(client.reconnections(), 1);
+    let stream = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+    Client::connect_over(stream, config.clone()).await.unwrap();
+    ironsql_tokio::RawConnection::connect(config).await.unwrap();
+}
+
 /// The `x5t` of a JWT header, decoded.
 fn decode_x5t(header: &str, decode: &dyn Fn(&str) -> Vec<u8>) -> Vec<u8> {
     let (_, rest) = header.split_once(r#""x5t":""#).unwrap();

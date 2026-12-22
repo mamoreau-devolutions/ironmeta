@@ -35,6 +35,10 @@ acquires tokens over the client's own HTTP/1.1 client:
 | `ActiveDirectoryDefault` | workload identity, then `AZURE_CLIENT_SECRET`, then managed identity |
 | `ActiveDirectoryDeviceCodeFlow` | device authorization grant: `device_code_callback` shows the code, then the token endpoint is polled |
 
+The authority comes from the SQL Server (the STS URL of FEDAUTHINFO). It must be `https://`, as for MSAL: no secret is
+sent to an `http://` token endpoint, except on a loopback address. Its host is not checked against a list of known clouds:
+connect only to servers whose certificate is validated, or give a provider that knows its authority.
+
 Scopes are `<resource>/.default` (v2.0 endpoint); managed identity endpoints take the resource. Not built in:
 Azure CLI and other developer credentials of `DefaultAzureCredential`,
 `ActiveDirectoryIntegrated` and `ActiveDirectoryInteractive`; a provider does those. A refused request reports the identity platform's `error` and

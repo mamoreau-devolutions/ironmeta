@@ -314,6 +314,9 @@ fn decode_chunked(mut data: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if size == 0 {
             return Ok(Some(body));
         }
+        if size > MAX_RESPONSE {
+            return Err(invalid("response too large"));
+        }
         let Some(chunk) = data.get(chunk_start..chunk_start + size) else {
             return Ok(None);
         };
@@ -469,6 +472,7 @@ mod tests {
             &b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"[..],
             b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nwor",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nwor",
             b"garbage",
         ] {
             let (port, _server) = serve_once(response).await;

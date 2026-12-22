@@ -100,7 +100,9 @@ impl fmt::Debug for EntraCredentials {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthenticationParameters {
     pub method: EntraMethod,
-    /// The STS URL of FEDAUTHINFO, such as `https://login.microsoftonline.com/<tenant>/`: the authority.
+    /// The STS URL of FEDAUTHINFO, such as `https://login.microsoftonline.com/<tenant>/`: the authority. The SQL
+    /// Server names it: a provider must not send a secret there over `http://`, nor to a host it has no reason to
+    /// trust.
     pub authority: String,
     /// The SPN of FEDAUTHINFO, such as `https://database.windows.net/`: the resource.
     pub resource: String,
@@ -238,9 +240,10 @@ impl TokenCache {
 
     /// A cached token for `parameters` that is still good at `now`.
     pub fn get(&self, parameters: &AuthenticationParameters, now: SystemTime) -> Option<&AccessToken> {
-        self.tokens
-            .get(&parameters.cache_key())
-            .filter(|token| now + self.refresh_margin < token.expires_on)
+        self.tokens.get(&parameters.cache_key()).filter(|token| {
+            now.checked_add(self.refresh_margin)
+                .is_some_and(|margin| margin < token.expires_on)
+        })
     }
 
     /// Keeps `token` for `parameters`.
@@ -309,6 +312,9 @@ mod tests {
         assert_eq!(cache.get(&parameters, now), Some(&token));
         // Within the refresh margin of expiry: acquired again.
         assert!(cache.get(&parameters, now + Duration::from_secs(3000 + 1)).is_none());
+        // A margin beyond what the clock holds: never good enough, and no overflow.
+        let cautious = cache.clone().with_refresh_margin(Duration::MAX);
+        assert!(cautious.get(&parameters, now).is_none());
         let other_user = AuthenticationParameters {
             user_id: Some(String::from("other")),
             ..parameters.clone()

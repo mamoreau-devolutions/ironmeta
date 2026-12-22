@@ -16,7 +16,9 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 #![expect(clippy::print_stderr, reason = "skip notices")]
 
-use ironsql_tokio::{Client, Config, Credentials, QueryNotification, SspiBackend, SspiCredentials, SspiPackage};
+use ironsql_tokio::{
+    Client, Config, Credentials, QueryNotification, SqlValue, SspiBackend, SspiCredentials, SspiPackage,
+};
 
 /// Tests that create and drop databases run one at a time: concurrent `ALTER DATABASE` statements fail with error
 /// 952 ("database is in transition").
@@ -666,4 +668,54 @@ async fn large_packet_size() {
 async fn first_i32(stream: ironsql_tokio::QueryStream<'_>) -> ironsql_tokio::Result<i32> {
     let row = stream.into_row().await?.ok_or(ironsql_tokio::Error::Closed)?;
     Ok(row.get(0)?)
+}
+
+/// Bulk insert into columns whose collation, and so code page, is not the database's.
+#[tokio::test]
+async fn bulk_insert_into_other_collations() {
+    let Some(lab) = Lab::get("bulk_insert_into_other_collations") else {
+        return;
+    };
+    let mut client = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
+    client
+        .execute(
+            "CREATE TABLE #collations (cyrillic varchar(40) COLLATE Cyrillic_General_CI_AS NULL, \
+             greek varchar(max) COLLATE Greek_CI_AS NULL, japanese char(20) COLLATE Japanese_CI_AS NULL, \
+             utf8 varchar(40) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL, plain varchar(40) NULL, \
+             long varchar(8000) COLLATE Cyrillic_General_CI_AS NULL, old text COLLATE Cyrillic_General_CI_AS NULL, \
+             picture image NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let values = [
+        "Привет",
+        "Καλημέρα",
+        "こんにちは",
+        "Привет, こんにちは",
+        "déjà vu",
+        "мир",
+        "мир",
+    ];
+    let mut bulk = client.bulk_insert("#collations").await.unwrap();
+    let mut sent: Vec<SqlValue> = values.into_iter().map(SqlValue::from).collect();
+    sent.push(SqlValue::Binary(vec![1, 2, 3]));
+    bulk.send(&sent).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+    let row = client
+        .simple_query(
+            "SELECT CAST(cyrillic AS nvarchar(40)), CAST(greek AS nvarchar(40)), RTRIM(CAST(japanese AS nvarchar(40))), \
+             CAST(utf8 AS nvarchar(40)), CAST(plain AS nvarchar(40)), CAST(long AS nvarchar(40)), CAST(old AS nvarchar(max)), \
+             CAST(picture AS varbinary(10)) FROM #collations",
+        )
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: Vec<String> = (0..values.len()).map(|i| row.get::<String>(i).unwrap()).collect();
+    assert_eq!(stored, values);
+    assert_eq!(row.values()[values.len()], SqlValue::Binary(vec![1, 2, 3]));
+    client.close().await.unwrap();
 }

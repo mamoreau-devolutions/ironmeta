@@ -1,13 +1,11 @@
 //! A logged-in connection that carries whole TDS messages, for proxies that relay a client's requests.
 
-use std::time::Duration;
-
 use ironsql_connector::{Config, ConnectionResult};
 use ironsql_pdu::packet::{PacketHeader, PacketStatus, PacketType};
 
-use crate::client::{establish, handshake_over};
+use crate::Result;
+use crate::client::{establish, handshake_over, with_connect_timeout};
 use crate::transport::{BoxedStream, PacketIo, Stream};
-use crate::{Error, Result};
 
 /// A connection to SQL Server, logged in with the configuration's credentials, that sends and receives raw TDS
 /// messages: what a proxy that injects credentials needs on its server side. It keeps no session state: the
@@ -53,7 +51,7 @@ impl RawConnection {
         config.mars = false;
         let timeout = config.connect_timeout;
         let mut token_provider = crate::entra::token_callback(&config, entra);
-        let (io, info, _) = with_timeout(timeout, Box::pin(establish(config, &mut token_provider, recovery))).await?;
+        let (io, info, _) = with_connect_timeout(timeout, establish(config, &mut token_provider, recovery)).await?;
         Ok(Self::new(io, info))
     }
 
@@ -75,14 +73,9 @@ impl RawConnection {
     ) -> Result<Self> {
         config.mars = false;
         let mut token_provider = crate::entra::token_callback(&config, entra);
-        let (io, info) = with_timeout(
+        let (io, info) = with_connect_timeout(
             config.connect_timeout,
-            Box::pin(handshake_over(
-                BoxedStream::new(stream),
-                &config,
-                &mut token_provider,
-                recovery,
-            )),
+            handshake_over(BoxedStream::new(stream), &config, &mut token_provider, recovery),
         )
         .await?;
         Ok(Self::new(io, info))
@@ -146,10 +139,4 @@ impl RawConnection {
         self.io.transport.shutdown().await?;
         Ok(())
     }
-}
-
-async fn with_timeout<T>(timeout: Duration, future: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(timeout, future)
-        .await
-        .map_err(|_| Error::Timeout)?
 }

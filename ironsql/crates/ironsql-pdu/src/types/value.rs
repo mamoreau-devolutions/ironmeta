@@ -54,10 +54,16 @@ impl Decimal {
     /// Changes the scale, truncating extra fractional digits.
     pub fn rescale(self, scale: u8) -> Option<Self> {
         let value = if scale >= self.scale {
-            self.value
-                .checked_mul(10i128.checked_pow(u32::from(scale - self.scale))?)?
+            match 10i128.checked_pow(u32::from(scale - self.scale)) {
+                Some(factor) => self.value.checked_mul(factor)?,
+                None if self.value == 0 => 0,
+                None => return None,
+            }
         } else {
-            self.value / 10i128.pow(u32::from(self.scale - scale))
+            // Beyond 38 digits, nothing is left of any value.
+            10i128
+                .checked_pow(u32::from(self.scale - scale))
+                .map_or(0, |divisor| self.value / divisor)
         };
         Some(Self {
             value,
@@ -74,7 +80,10 @@ impl fmt::Display for Decimal {
         if self.scale == 0 {
             return write!(f, "{sign}{abs}");
         }
-        let unit = 10u128.pow(u32::from(self.scale));
+        // A scale beyond 38 digits: the value is less than one.
+        let Some(unit) = 10u128.checked_pow(u32::from(self.scale)) else {
+            return write!(f, "{sign}0.{abs:0width$}", width = usize::from(self.scale));
+        };
         write!(
             f,
             "{sign}{}.{:0width$}",
@@ -390,6 +399,18 @@ mod tests {
         assert!("9".repeat(38).parse::<Decimal>().is_ok());
         assert!(format!("-1{}", "0".repeat(38)).parse::<Decimal>().is_err());
         assert!(format!("1.{}", "0".repeat(38)).parse::<Decimal>().is_err());
+    }
+
+    #[test]
+    fn decimal_scales_far_apart() {
+        let rescaled = |value, from, to| Decimal::new(value, from).rescale(to).map(|d| d.value);
+        assert_eq!(rescaled(12_345, 3, 1), Some(123));
+        assert_eq!(rescaled(5, 38, 0), Some(0));
+        assert_eq!(rescaled(5, 39, 0), Some(0));
+        assert_eq!(rescaled(-i128::MAX, u8::MAX, 0), Some(0));
+        assert_eq!(rescaled(0, 0, 39), Some(0));
+        assert_eq!(rescaled(1, 0, 39), None);
+        assert_eq!(Decimal::new(-5, 40).to_string(), format!("-0.{}5", "0".repeat(39)));
     }
 
     #[test]

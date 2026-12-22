@@ -124,9 +124,7 @@ impl Client {
         Fut: Future<Output = Result<String>>,
     {
         let timeout = config.connect_timeout;
-        tokio::time::timeout(timeout, Self::connect_inner(config, &mut token_provider))
-            .await
-            .map_err(|_| Error::Timeout)?
+        with_connect_timeout(timeout, Self::connect_inner(config, &mut token_provider)).await
     }
 
     async fn connect_inner<F, Fut>(config: Config, token_provider: &mut F) -> Result<Self>
@@ -169,12 +167,11 @@ impl Client {
         Fut: Future<Output = Result<String>>,
     {
         config.connect_retry_count = 0;
-        let (io, info) = tokio::time::timeout(
+        let (io, info) = with_connect_timeout(
             config.connect_timeout,
             handshake_over(BoxedStream::new(stream), &config, &mut token_provider, None),
         )
-        .await
-        .map_err(|_| Error::Timeout)??;
+        .await?;
         Self::from_established(io, info, config)
     }
 
@@ -269,12 +266,11 @@ impl Client {
             }
             tracing::debug!(attempt, host = %self.config.host, "reconnecting to recover the session");
             let mut token_provider = no_token_provider;
-            let established = tokio::time::timeout(
+            let established = with_connect_timeout(
                 self.config.connect_timeout,
                 establish(self.config.clone(), &mut token_provider, Some(&data)),
             )
-            .await
-            .unwrap_or(Err(Error::Timeout));
+            .await;
             let (io, info, config) = match established {
                 Ok(established) => established,
                 Err(error) => {
@@ -920,6 +916,23 @@ impl Client {
             }
         }
         true
+    }
+}
+
+/// Runs a login within `Config::connect_timeout`; zero is no limit.
+pub(crate) fn with_connect_timeout<T>(
+    timeout: Duration,
+    login: impl Future<Output = Result<T>>,
+) -> impl Future<Output = Result<T>> {
+    // A login's future is large: boxed once here, not held by every caller's future.
+    let login = Box::pin(login);
+    async move {
+        if timeout.is_zero() {
+            return login.await;
+        }
+        tokio::time::timeout(timeout, login)
+            .await
+            .unwrap_or(Err(Error::Timeout))
     }
 }
 

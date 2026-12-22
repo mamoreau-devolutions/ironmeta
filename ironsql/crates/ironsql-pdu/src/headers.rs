@@ -1,6 +1,6 @@
 //! `ALL_HEADERS` stream headers ([MS-TDS] 2.2.5.3).
 
-use ironsql_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteBuf};
+use ironsql_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::string::{decode_utf16, utf16_bytes};
 
@@ -123,9 +123,9 @@ impl AllHeaders {
             let header_start = dst.len();
             dst.write_u32(0);
             dst.write_u16(QUERY_NOTIFICATIONS);
-            dst.write_u16(u16::try_from(id.len()).unwrap_or(u16::MAX));
+            dst.write_u16(notification_len(&id, "NotifyId")?);
             dst.write_slice(&id);
-            dst.write_u16(u16::try_from(deployment.len()).unwrap_or(u16::MAX));
+            dst.write_u16(notification_len(&deployment, "SSBDeployment")?);
             dst.write_slice(&deployment);
             if let Some(timeout) = qn.timeout {
                 dst.write_u32(timeout);
@@ -152,9 +152,37 @@ impl AllHeaders {
     }
 }
 
+/// The length of a query notification field, in bytes, on 16 bits.
+fn notification_len(field: &[u8], name: &'static str) -> EncodeResult<u16> {
+    u16::try_from(field.len())
+        .map_err(|_| EncodeError::invalid_field("ALL_HEADERS", name, "longer than 65,535 bytes in UTF-16"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_notification_fields_are_refused() {
+        let encode = |id: usize, deployment: usize| {
+            let headers = AllHeaders {
+                query_notification: Some(QueryNotification {
+                    notify_id: "i".repeat(id),
+                    ssb_deployment: "d".repeat(deployment),
+                    timeout: None,
+                }),
+                ..AllHeaders::default()
+            };
+            let mut buf = WriteBuf::new();
+            headers.encode(&mut buf).map(|()| {
+                let mut cursor = ReadCursor::new(buf.as_slice());
+                assert_eq!(AllHeaders::decode(&mut cursor).unwrap(), headers);
+            })
+        };
+        assert!(encode(32_767, 32_767).is_ok());
+        assert!(encode(32_768, 1).is_err());
+        assert!(encode(1, 32_768).is_err());
+    }
 
     #[test]
     fn transaction_descriptor_only() {

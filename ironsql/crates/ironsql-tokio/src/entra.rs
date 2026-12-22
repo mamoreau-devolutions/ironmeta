@@ -118,6 +118,9 @@ impl EntraAuthenticator {
 /// - `ActiveDirectoryDeviceCodeFlow`: the device authorization grant through the public client; `device_code_callback`
 ///   shows the user the code and where to enter it, then the token endpoint is polled until they did.
 ///
+/// The SQL Server names the token endpoint (the STS URL of FEDAUTHINFO). Secrets are sent there over `https://` only, as
+/// MSAL does; `http://` is accepted for a loopback address, for tests. Redirects are not followed.
+///
 /// [`BuiltinTokenProvider::from_environment`] reads those variables; `default()` reads none.
 #[cfg(feature = "entra-flows")]
 #[derive(Clone)]
@@ -366,6 +369,7 @@ impl BuiltinTokenProvider {
         let form = flows::form(&[("client_id", &self.public_client_id), ("scope", &scope)]);
         let headers = [("Content-Type", "application/x-www-form-urlencoded")];
         let url = format!("{authority}/oauth2/v2.0/devicecode");
+        flows::check_endpoint(&url)?;
         let (status, body) = flows::send(self, "POST", &url, &headers, form.as_bytes()).await?;
         let json = flows::json(status, &body)?;
         let text = |name: &str| json.get(name).and_then(serde_json::Value::as_str).map(str::to_owned);
@@ -380,11 +384,12 @@ impl BuiltinTokenProvider {
             user_code: text("user_code").unwrap_or_default(),
             verification_uri: text("verification_uri").unwrap_or_default(),
             message: text("message").unwrap_or_default(),
-            expires_in: Duration::from_secs(number("expires_in").unwrap_or(900)),
+            expires_in: Duration::from_secs(number("expires_in").unwrap_or(900)).min(flows::MAX_DEVICE_CODE_LIFETIME),
         };
         callback(&code);
         let deadline = tokio::time::Instant::now() + code.expires_in;
-        let mut interval = Duration::from_secs(number("interval").unwrap_or(5));
+        // Neither a busy loop nor a wait past the code's lifetime, whatever the server says.
+        let mut interval = Duration::from_secs(number("interval").unwrap_or(5).max(1)).min(code.expires_in);
         let form = flows::form(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("client_id", &self.public_client_id),
@@ -412,6 +417,7 @@ impl BuiltinTokenProvider {
     }
 
     async fn post_form(&self, url: &str, form: &str) -> Result<AccessToken> {
+        flows::check_endpoint(url)?;
         let headers = [("Content-Type", "application/x-www-form-urlencoded")];
         let (status, body) = flows::send(self, "POST", url, &headers, form.as_bytes()).await?;
         flows::json(status, &body)?;
@@ -508,6 +514,54 @@ mod flows {
     /// Microsoft.Data.SqlClient's public client application id, which it uses for the password and device code flows.
     pub(super) const SQLCLIENT_CLIENT_ID: &str = "2fd908ad-0664-4344-b9be-cd3e8b574c38";
 
+    /// Longest life of a device code taken from a response (the identity platform's is 15 minutes).
+    pub(super) const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+
+    /// Longest life of a token taken from a response (the identity platform's is a day or so).
+    const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+
+    /// Refuses to send a secret to a token endpoint without TLS: the SQL Server names the endpoint. A loopback
+    /// address is accepted, for tests.
+    pub(super) fn check_endpoint(url: &str) -> Result<()> {
+        let (https, host, _, _) = split_url(url)?;
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if https || loopback {
+            Ok(())
+        } else {
+            Err(Error::Usage(format!(
+                "the token endpoint {url} does not use https: no credentials are sent to it"
+            )))
+        }
+    }
+
+    /// `(https, host, port, target)` of an `http://` or `https://` URL.
+    fn split_url(url: &str) -> Result<(bool, &str, u16, &str)> {
+        // The URL ends up in the request's head, where these would start a field of its own.
+        if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(Error::Usage(format!("malformed token endpoint {url:?}")));
+        }
+        let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(Error::Usage(format!("unsupported token endpoint {url}")));
+        };
+        let (authority, target) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains('[') || host.ends_with(']') => (
+                host,
+                port.parse().map_err(|_| Error::Usage(format!("bad port in {url}")))?,
+            ),
+            _ => (authority, if https { 443 } else { 80 }),
+        };
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        Ok((https, host, port, if target.is_empty() { "/" } else { target }))
+    }
+
     /// `{authority}/oauth2/v2.0/token`: the authority is the STS URL with the tenant.
     pub(super) fn token_endpoint(authority: &str) -> String {
         format!("{}/oauth2/v2.0/token", authority.trim_end_matches('/'))
@@ -588,27 +642,12 @@ mod flows {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<(u16, Vec<u8>)> {
-        let (https, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            (true, rest)
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            (false, rest)
-        } else {
-            return Err(Error::Usage(format!("unsupported token endpoint {url}")));
-        };
-        let (authority, target) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.contains('[') || host.ends_with(']') => (
-                host.trim_matches(|c| c == '[' || c == ']'),
-                port.parse().map_err(|_| Error::Usage(format!("bad port in {url}")))?,
-            ),
-            _ => (authority, if https { 443 } else { 80 }),
-        };
+        let (https, host, port, target) = split_url(url)?;
         let tls = https.then(|| TlsOptions {
             server_name: host.to_owned(),
             ca_certificate: provider.ca_certificate.clone(),
             ..TlsOptions::default()
         });
-        let target = if target.is_empty() { "/" } else { target };
         let request = crate::kdc_proxy::HttpRequest {
             method,
             host,
@@ -634,14 +673,110 @@ mod flows {
             Some(serde_json::Value::String(s)) => s.parse().ok(),
             _ => None,
         };
-        let expires_on = match (seconds("expires_in"), seconds("expires_on")) {
-            (Some(expires_in), _) => SystemTime::now() + Duration::from_secs(expires_in),
-            (None, Some(unix)) => SystemTime::UNIX_EPOCH + Duration::from_secs(unix),
-            (None, None) => SystemTime::now() + Duration::from_secs(3600),
+        let now = SystemTime::now();
+        let lifetime = match (seconds("expires_in"), seconds("expires_on")) {
+            (Some(expires_in), _) => Duration::from_secs(expires_in),
+            (None, Some(unix)) => {
+                let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+                Duration::from_secs(unix).saturating_sub(now)
+            }
+            (None, None) => Duration::from_secs(3600),
         };
+        // Bounded: the time a response gives may be beyond what the clock holds.
+        let expires_on = now + lifetime.min(MAX_TOKEN_LIFETIME);
         Ok(AccessToken {
             token: token.to_owned(),
             expires_on,
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn secrets_need_https() {
+            for url in [
+                "https://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+                "https://login.partner.microsoftonline.cn/contoso/oauth2/v2.0/token",
+                "http://127.0.0.1:8080/contoso/oauth2/v2.0/token",
+                "http://[::1]:8080/token",
+                "http://localhost/token",
+            ] {
+                assert!(check_endpoint(url).is_ok(), "{url}");
+            }
+            for url in [
+                "http://login.microsoftonline.com/contoso/oauth2/v2.0/token",
+                "http://127.0.0.1.example.com/token",
+                "http://localhost@example.com/token",
+                "http://10.0.0.1/token",
+                "https://login.microsoftonline.com/x HTTP/1.1\r\nX: y",
+                "ftp://example.com/token",
+                "/oauth2/v2.0/token",
+            ] {
+                assert!(check_endpoint(url).is_err(), "{url}");
+            }
+        }
+
+        #[test]
+        fn token_lifetimes_are_bounded() {
+            let limit = SystemTime::now() + MAX_TOKEN_LIFETIME + Duration::from_secs(60);
+            for field in ["expires_in", "expires_on"] {
+                for value in ["18446744073709551615", "\"18446744073709551615\""] {
+                    let body = format!(r#"{{"access_token":"t","{field}":{value}}}"#);
+                    let token = parse_token(body.as_bytes()).unwrap();
+                    assert!(token.expires_on <= limit, "{body}");
+                }
+            }
+            let token = parse_token(br#"{"access_token":"t","expires_in":3600}"#).unwrap();
+            assert!(token.expires_on > SystemTime::now() + Duration::from_secs(3500));
+            // Expired already.
+            let token = parse_token(br#"{"access_token":"t","expires_on":"1"}"#).unwrap();
+            assert!(token.expires_on <= SystemTime::now());
+        }
+
+        /// A device code response whose times overflow the clock, then a token.
+        #[tokio::test]
+        async fn device_code_times_are_bounded() {
+            use ironsql_connector::entra::{AuthenticationParameters, EntraMethod};
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+            use crate::entra::EntraTokenProvider as _;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                for (end, body) in [
+                    (
+                        "%2F.default",
+                        r#"{"device_code":"d","expires_in":18446744073709551615,"interval":0}"#,
+                    ),
+                    ("&device_code=d", r#"{"access_token":"t"}"#),
+                ] {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(end.as_bytes()) {
+                        assert_ne!(tcp.read_buf(&mut request).await.unwrap(), 0);
+                    }
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    tcp.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let provider = BuiltinTokenProvider {
+                device_code_callback: Some(std::sync::Arc::new(|_| {})),
+                ..BuiltinTokenProvider::default()
+            };
+            let parameters = AuthenticationParameters {
+                method: EntraMethod::DeviceCodeFlow,
+                authority: format!("http://127.0.0.1:{port}/contoso"),
+                resource: String::from("https://database.example.com/"),
+                user_id: None,
+                password: None,
+                server: String::new(),
+                database: None,
+            };
+            assert_eq!(provider.acquire(&parameters).await.unwrap().token, "t");
+            server.await.unwrap();
+        }
     }
 }

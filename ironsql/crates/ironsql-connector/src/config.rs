@@ -283,7 +283,7 @@ pub struct Config {
     /// that each packet fits in a TLS record ([`ironsql_pdu::packet::max_packet_size`]).
     pub packet_size: u32,
     pub application_intent: ApplicationIntent,
-    /// Maximum time to establish the connection.
+    /// Maximum time to establish the connection; zero for no limit, as in SqlClient (`Connect Timeout=0`).
     pub connect_timeout: Duration,
     /// Maximum number of routing redirections followed (Azure SQL gateway, Always On read-only routing).
     pub max_redirections: u8,
@@ -369,7 +369,8 @@ impl Config {
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
     /// `MultipleActiveResultSets`/`MARS Connection`, `ConnectRetryCount` (0 to 255), `ConnectRetryInterval`
     /// (seconds, 1 to 60), `MultiSubnetFailover`.
-    /// Unknown keys are ignored.
+    /// Unknown keys are ignored. The last value of a key wins, whichever of its names is used, and an empty one
+    /// (`Encrypt=;`) stands for the default, except for `Server Certificate SHA256`, where it is an error.
     pub fn from_connection_string(s: &str) -> ConnectorResult<Self> {
         let mut config = Self::default();
         let mut username = None;
@@ -386,12 +387,7 @@ impl Config {
         let mut access_token = None;
 
         for (key, value) in parse_pairs(s)? {
-            let normalized = key
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            match normalized.as_str() {
+            match canonical_key(&key).as_str() {
                 "server" | "datasource" | "address" | "addr" | "networkaddress" => config.set_server(&value)?,
                 "database" | "initialcatalog" => config.database = Some(value),
                 "userid" | "uid" | "user" | "username" => username = Some(value),
@@ -580,15 +576,46 @@ fn parse_bool(key: &str, value: &str, sspi_allowed: bool) -> ConnectorResult<boo
     }
 }
 
-/// Splits `key=value;key2="quoted;value"` pairs.
-/// Splits a connection string into its key/value pairs (`key=value;...`, values optionally quoted or braced), for
-/// keys that other layers handle, such as pooling options.
+/// A key without its spaces and case, and the same for all its names.
+fn canonical_key(key: &str) -> String {
+    let normalized = key
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let canonical = match normalized.as_str() {
+        "datasource" | "address" | "addr" | "networkaddress" => "server",
+        "initialcatalog" => "database",
+        "uid" | "user" | "username" => "userid",
+        "pwd" => "password",
+        "trusted_connection" => "integratedsecurity",
+        "kdcurl" | "kdcproxy" | "kdcproxyurl" => "kdc",
+        "spn" => "serverspn",
+        "sspibackend" | "sspiprovider" => "sspilibrary",
+        "marsconnection" | "mars" => "multipleactiveresultsets",
+        "servercertificatethumbprint" => "servercertificatesha256",
+        "app" => "applicationname",
+        "wsid" => "workstationid",
+        "language" => "currentlanguage",
+        "connectiontimeout" | "timeout" => "connecttimeout",
+        "loadbalancetimeout" => "connectionlifetime",
+        _ => return normalized,
+    };
+    canonical.to_owned()
+}
+
+/// Splits a connection string into its key/value pairs (`key=value;...`, values optionally quoted), for keys that
+/// other layers handle, such as pooling options.
+///
+/// A key whose last value is empty is left out, as if it was not given: it has its default, as in SqlClient.
 pub fn connection_string_pairs(s: &str) -> ConnectorResult<Vec<(String, String)>> {
     parse_pairs(s)
 }
 
 fn parse_pairs(s: &str) -> ConnectorResult<Vec<(String, String)>> {
-    let mut pairs = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    // Errors do not quote the string: what they would show may be a piece of a password.
+    let no_value = || ConnectorError::config("malformed connection string: a key without `=` and a value");
     let mut chars = s.chars().peekable();
 
     loop {
@@ -602,15 +629,13 @@ fn parse_pairs(s: &str) -> ConnectorResult<Vec<(String, String)>> {
                 }
                 Some('=') => break,
                 Some(';') if key.trim().is_empty() => key.clear(),
+                Some(';') => return Err(no_value()),
                 Some(c) => key.push(c),
                 None => {
                     if key.trim().is_empty() {
                         return Ok(pairs);
                     }
-                    return Err(ConnectorError::config(format!(
-                        "missing value for key `{}`",
-                        key.trim()
-                    )));
+                    return Err(no_value());
                 }
             }
         }
@@ -634,10 +659,12 @@ fn parse_pairs(s: &str) -> ConnectorResult<Vec<(String, String)>> {
                         None => return Err(ConnectorError::config("unterminated quoted value")),
                     }
                 }
-                // Skip to the next separator.
-                for c in chars.by_ref() {
-                    if c == ';' {
-                        break;
+                match chars.by_ref().find(|c| !c.is_whitespace()) {
+                    None | Some(';') => {}
+                    Some(_) => {
+                        return Err(ConnectorError::config(
+                            "malformed connection string: text after a closing quote (double the quotes inside a value)",
+                        ));
                     }
                 }
             }
@@ -652,7 +679,17 @@ fn parse_pairs(s: &str) -> ConnectorResult<Vec<(String, String)>> {
             }
         }
 
-        pairs.push((key.trim().to_owned(), value));
+        let key = key.trim().to_owned();
+        let canonical = canonical_key(&key);
+        if value.is_empty() {
+            if canonical == "servercertificatesha256" {
+                // Without the pin asked for, the connection would be less protected than its author thinks.
+                return Err(ConnectorError::config(format!("{key} is empty")));
+            }
+            pairs.retain(|(given, _)| canonical_key(given) != canonical);
+        } else {
+            pairs.push((key, value));
+        }
     }
 }
 
@@ -718,6 +755,58 @@ mod tests {
             }
             other => panic!("unexpected credentials {other:?}"),
         }
+    }
+
+    #[test]
+    fn empty_values_are_defaults() {
+        let config = Config::from_connection_string(
+            "Server=db;User Id=sa;Password=x;HostNameInCertificate=;ServerCertificate= ;Encrypt=;Packet Size=;\
+             Connect Timeout=\"\";Authentication=;TrustServerCertificate=;Application Name=;MultipleActiveResultSets=",
+        )
+        .unwrap();
+        let default = Config::default();
+        assert_eq!(config.tls_server_name(), "db");
+        assert_eq!(config.server_certificate, None);
+        assert_eq!(config.encryption, EncryptionMode::On);
+        assert_eq!(config.packet_size, default.packet_size);
+        assert_eq!(config.connect_timeout, default.connect_timeout);
+        assert_eq!(config.application_name, default.application_name);
+        assert!(matches!(config.credentials, Credentials::SqlServer { .. }));
+
+        // The last value wins, whichever name it is given under.
+        let config = Config::from_connection_string(
+            "Database=a;Initial Catalog=;TrustServerCertificate=true;TrustServerCertificate=",
+        )
+        .unwrap();
+        assert_eq!(config.database, None);
+        assert!(!config.trust_server_certificate);
+        let config = Config::from_connection_string("Database=a;Initial Catalog=b").unwrap();
+        assert_eq!(config.database.as_deref(), Some("b"));
+
+        // Not a pin that is silently not checked.
+        assert!(Config::from_connection_string("Server=db;Server Certificate SHA256=").is_err());
+    }
+
+    #[test]
+    fn malformed_strings_are_refused_without_quoting_them() {
+        for s in [
+            // The password would have been cut at the second quote.
+            "Server=db;Password=\"hunter\"2;Encrypt=Strict",
+            "Server=db;Password='hunter'2",
+            // A password with a semicolon, not quoted: what follows it was taken for a key, `Server=` with it.
+            "Password=a;hunter2;Server=db",
+            "Server=db;Password=a;hunter2",
+            "Server=db;Password=\"hunter2",
+        ] {
+            let error = Config::from_connection_string(s).unwrap_err().to_string();
+            assert!(!error.contains("hunter"), "{error}");
+        }
+        let config = Config::from_connection_string("Password=\"a\"\"b\" ; Server=db;;").unwrap();
+        assert_eq!(config.host, "db");
+        let Credentials::SqlServer { password, .. } = config.credentials else {
+            panic!("expected a SQL Server login");
+        };
+        assert_eq!(password, "a\"b");
     }
 
     #[test]
