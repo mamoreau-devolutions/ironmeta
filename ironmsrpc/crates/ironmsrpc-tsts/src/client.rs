@@ -1,4 +1,6 @@
-//! Session enumeration on an `ironmsrpc-tokio` connection.
+//! The sessions of a server, their clients and processes on an `ironmsrpc-tokio` connection.
+
+use std::net::SocketAddr;
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::ContextHandle;
@@ -6,12 +8,22 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
+use crate::rcm::{
+    OPNUM_GET_CLIENT_DATA, OPNUM_GET_LAST_INPUT_TIME, OPNUM_GET_REMOTE_ADDRESS, RCM_PUBLIC, SessionClient,
+    get_client_data_response, get_last_input_time_response, get_remote_address_response,
+};
 use crate::stubs::{
-    LsmSessionInformation, OPNUM_CLOSE_ENUM, OPNUM_CLOSE_SESSION, OPNUM_GET_ENUM_RESULT, OPNUM_GET_SESSION_INFORMATION,
-    OPNUM_GET_SESSION_TYPE, OPNUM_GET_STATE, OPNUM_IS_SESSION_DESKTOP_LOCKED, OPNUM_OPEN_ENUM, OPNUM_OPEN_SESSION,
-    Session, TERMSRV_ENUMERATION, TERMSRV_SESSION, get_enum_result_response, get_enum_result_stub,
-    get_session_information_response, get_session_information_stub, handle_response, handle_stub, hresult_response,
-    number_response, open_enum_stub, session_handle_response, session_handle_stub, session_id_stub,
+    LsmSessionInformation, MessageBox, OPNUM_CLOSE_ENUM, OPNUM_CLOSE_SESSION, OPNUM_DISCONNECT, OPNUM_GET_ENUM_RESULT,
+    OPNUM_GET_SESSION_INFORMATION, OPNUM_GET_SESSION_TYPE, OPNUM_GET_STATE, OPNUM_IS_SESSION_DESKTOP_LOCKED,
+    OPNUM_LOGOFF, OPNUM_OPEN_ENUM, OPNUM_OPEN_SESSION, OPNUM_SHOW_MESSAGE_BOX, Session, TERMSRV_ENUMERATION,
+    TERMSRV_SESSION, get_enum_result_response, get_enum_result_stub, get_session_information_response,
+    get_session_information_stub, handle_response, handle_stub, hresult_response, number_response, open_enum_stub,
+    session_handle_response, session_handle_stub, session_id_stub, show_message_box_stub,
+};
+use crate::winstation::{
+    MAX_PROCESSES, OPNUM_CLOSE_SERVER, OPNUM_GET_ALL_PROCESSES, OPNUM_OPEN_SERVER, OPNUM_SHUTDOWN_SYSTEM,
+    OPNUM_TERMINATE_PROCESS, ServerProcess, WINSTATION, boolean_response, get_all_processes_response,
+    open_server_response, open_server_stub, server_stub,
 };
 
 /// A session with its user, from `RpcGetSessionInformation`.
@@ -135,6 +147,37 @@ impl<T: Transport> TerminalServicesClient<T> {
         Ok(hresult_response(syntax, &stub)? == 0)
     }
 
+    /// `RpcLogoff`: logs off the session. The server does it after it answered, and what the user did not save is
+    /// lost: [`RemoteConnectionClient::session_client`] tells whose session it is.
+    pub async fn logoff(&self, session: &ContextHandle) -> Result<()> {
+        self.act("RpcLogoff", OPNUM_LOGOFF, session).await
+    }
+
+    /// `RpcDisconnect`: disconnects the client of the session, which goes on.
+    pub async fn disconnect(&self, session: &ContextHandle) -> Result<()> {
+        self.act("RpcDisconnect", OPNUM_DISCONNECT, session).await
+    }
+
+    async fn act(&self, operation: &'static str, opnum: u16, session: &ContextHandle) -> Result<()> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, opnum, |s| session_handle_stub(s, session))
+            .await?;
+        check(operation, hresult_response(syntax, &stub)?)
+    }
+
+    /// `RpcShowMessageBox`: shows a message box in the session. The button (`IDOK`, ...), `IDTIMEOUT` (32000), or
+    /// `IDASYNC` (32001) when the call does not wait.
+    pub async fn show_message_box(&self, session: &ContextHandle, message_box: &MessageBox<'_>) -> Result<u32> {
+        let (syntax, stub) = self
+            .call(&TERMSRV_SESSION, OPNUM_SHOW_MESSAGE_BOX, |s| {
+                show_message_box_stub(s, session, message_box)
+            })
+            .await?;
+        let (response, status) = number_response(syntax, &stub)?;
+        check("RpcShowMessageBox", status)?;
+        Ok(response)
+    }
+
     /// `RpcGetSessionType`: the [`session_type`](crate::session_type) of a session.
     pub async fn session_type(&self, session_id: i32) -> Result<u32> {
         let (syntax, stub) = self
@@ -176,5 +219,129 @@ impl<T: Transport> TerminalServicesClient<T> {
             }
         }
         Ok(details)
+    }
+}
+
+/// The clients of the sessions of a server, on a connection bound to [`RCM_PUBLIC`].
+#[derive(Debug)]
+pub struct RemoteConnectionClient<T: Transport> {
+    rpc: RpcClient<T>,
+}
+
+impl<T: Transport> RemoteConnectionClient<T> {
+    pub fn new(rpc: RpcClient<T>) -> Self {
+        Self { rpc }
+    }
+
+    pub fn rpc(&self) -> &RpcClient<T> {
+        &self.rpc
+    }
+
+    pub fn into_rpc(self) -> RpcClient<T> {
+        self.rpc
+    }
+
+    async fn call(&self, opnum: u16, session_id: i32) -> Result<(NdrSyntax, Vec<u8>)> {
+        let syntax = self.rpc.context(&RCM_PUBLIC)?.syntax;
+        let stub = session_id_stub(syntax, session_id)?;
+        Ok((syntax, self.rpc.call(&RCM_PUBLIC, opnum, None, &stub).await?))
+    }
+
+    /// `RpcGetClientData`: the client connected to a session, with the name of its computer. A disconnected
+    /// session keeps those of its last client.
+    pub async fn session_client(&self, session_id: i32) -> Result<SessionClient> {
+        let (syntax, stub) = self.call(OPNUM_GET_CLIENT_DATA, session_id).await?;
+        let (buffer, status) = get_client_data_response(syntax, &stub)?;
+        check("RpcGetClientData", status)?;
+        Ok(SessionClient::from_bytes(&buffer)?)
+    }
+
+    /// `RpcGetLastInputTime`: when the user of a session last typed or moved the mouse, as a FILETIME.
+    pub async fn last_input_time(&self, session_id: i32) -> Result<i64> {
+        let (syntax, stub) = self.call(OPNUM_GET_LAST_INPUT_TIME, session_id).await?;
+        let (time, status) = get_last_input_time_response(syntax, &stub)?;
+        check("RpcGetLastInputTime", status)?;
+        Ok(time)
+    }
+
+    /// `RpcGetRemoteAddress`: the address from which the client of a session is connected, as the server sees it.
+    ///
+    /// For a session without a remote client, Windows fails to marshal an address of no family: that is
+    /// [`Error::Fault`] with `nca_s_fault_invalid_tag` (0x1C000006).
+    pub async fn remote_address(&self, session_id: i32) -> Result<SocketAddr> {
+        let (syntax, stub) = self.call(OPNUM_GET_REMOTE_ADDRESS, session_id).await?;
+        let (address, status) = get_remote_address_response(syntax, &stub)?;
+        check("RpcGetRemoteAddress", status)?;
+        Ok(address)
+    }
+}
+
+/// The processes of a server, and its shutdown, on a connection bound to [`WINSTATION`]. Each call opens a handle
+/// to the server and closes it.
+#[derive(Debug)]
+pub struct WinStationClient<T: Transport> {
+    rpc: RpcClient<T>,
+}
+
+fn check_boolean(operation: &'static str, status: u32, succeeded: bool) -> Result<()> {
+    if succeeded {
+        Ok(())
+    } else {
+        Err(Error::Status { operation, status })
+    }
+}
+
+impl<T: Transport> WinStationClient<T> {
+    pub fn new(rpc: RpcClient<T>) -> Self {
+        Self { rpc }
+    }
+
+    pub fn rpc(&self) -> &RpcClient<T> {
+        &self.rpc
+    }
+
+    pub fn into_rpc(self) -> RpcClient<T> {
+        self.rpc
+    }
+
+    /// Calls an operation with a handle to the server and two numbers.
+    async fn call(&self, opnum: u16, first: u32, second: u32) -> Result<(NdrSyntax, Vec<u8>)> {
+        let syntax = self.rpc.context(&WINSTATION)?.syntax;
+        let stub = self
+            .rpc
+            .call(&WINSTATION, OPNUM_OPEN_SERVER, None, &open_server_stub(syntax)?)
+            .await?;
+        let (status, server, succeeded) = open_server_response(syntax, &stub)?;
+        check_boolean("RpcWinStationOpenServer", status, succeeded)?;
+        let stub = server_stub(syntax, &server, first, second)?;
+        let result = self.rpc.call(&WINSTATION, opnum, None, &stub).await;
+        let close = handle_stub(syntax, &server)?;
+        // The answer of the operation matters more; a server that shuts down may not answer this one.
+        let _closed = self.rpc.call(&WINSTATION, OPNUM_CLOSE_SERVER, None, &close).await;
+        Ok((syntax, result?))
+    }
+
+    /// `RpcWinStationGetAllProcesses_NT6`: the processes of all the sessions, as far as the caller may see them.
+    pub async fn processes(&self) -> Result<Vec<ServerProcess>> {
+        let (syntax, stub) = self.call(OPNUM_GET_ALL_PROCESSES, 0, MAX_PROCESSES).await?;
+        let (status, processes, succeeded) = get_all_processes_response(syntax, &stub)?;
+        check_boolean("RpcWinStationGetAllProcesses_NT6", status, succeeded)?;
+        Ok(processes)
+    }
+
+    /// `RpcWinStationTerminateProcess`.
+    pub async fn terminate_process(&self, process_id: u32, exit_code: u32) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_TERMINATE_PROCESS, process_id, exit_code).await?;
+        let (status, succeeded) = boolean_response(syntax, &stub)?;
+        check_boolean("RpcWinStationTerminateProcess", status, succeeded)
+    }
+
+    /// `RpcWinStationShutdownSystem`: shuts down or restarts the server at once, by its
+    /// [`shutdown`](crate::shutdown) flags.
+    pub async fn shutdown(&self, flags: u32) -> Result<()> {
+        // LOGONID_CURRENT: no session of the server is the caller's.
+        let (syntax, stub) = self.call(OPNUM_SHUTDOWN_SYSTEM, u32::MAX, flags).await?;
+        let (status, succeeded) = boolean_response(syntax, &stub)?;
+        check_boolean("RpcWinStationShutdownSystem", status, succeeded)
     }
 }

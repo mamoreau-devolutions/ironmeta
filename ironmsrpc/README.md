@@ -155,7 +155,7 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
-| `ironmsrpc-tsts` | [MS-TSTS] LSM session enumeration: the sessions of a server, their states, types and users, desktop lock |
+| `ironmsrpc-tsts` | [MS-TSTS] the sessions of a server, their states, types, users and clients, desktop lock, idle time, log-off, disconnection and messages; its processes and shutdown |
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, list, start and abort jobs |
 | `ironmsrpc` | meta crate |
 

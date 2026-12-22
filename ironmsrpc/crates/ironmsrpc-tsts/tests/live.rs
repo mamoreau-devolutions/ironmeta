@@ -1,11 +1,14 @@
-//! Live, read-only tests against a Windows server over the `LSM_API_service` named pipe. They do nothing unless
+//! Live, read-only tests against a Windows server over the named pipes of terminal services. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
-use ironmsrpc_tokio::{RpcClient, smb, sspi_binder};
-use ironmsrpc_tsts::{PIPE, TERMSRV_ENUMERATION, TERMSRV_SESSION, TerminalServicesClient, session_type, state};
+use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
+use ironmsrpc_tsts::{
+    PIPE, RCM_PIPE, RCM_PUBLIC, RemoteConnectionClient, TERMSRV_ENUMERATION, TERMSRV_SESSION, TerminalServicesClient,
+    WINSTATION, WINSTATION_PIPE, WinStationClient, session_type, state,
+};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -28,11 +31,12 @@ async fn sessions() {
         .await
         .expect("SMB session");
     let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let (credentials, spn) = (Credentials::new(user, password), format!("host/{server}"));
     // Windows refuses LSM calls on an unauthenticated binding (fault 5), even over an authenticated pipe.
     let binder = sspi_binder(
         BindConfig::new(vec![TERMSRV_ENUMERATION, TERMSRV_SESSION]),
-        &Credentials::new(user, password),
-        &format!("host/{server}"),
+        &credentials,
+        &spn,
     )
     .unwrap();
     let ts = TerminalServicesClient::new(RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind LSM"));
@@ -65,8 +69,49 @@ async fn sessions() {
         ts.session_type(0).await.expect("RpcGetSessionType"),
         session_type::SERVICES
     );
-    for details in ts.user_sessions().await.expect("user sessions") {
+    let users = ts.user_sessions().await.expect("user sessions");
+    for details in &users {
         assert!(details.information.logon_time > 0, "{details:?}");
     }
     ts.into_rpc().close().await.unwrap();
+
+    let binder = sspi_binder(BindConfig::new(vec![RCM_PUBLIC]), &credentials, &spn).unwrap();
+    let rcm = RemoteConnectionClient::new(RpcClient::connect_pipe(&ipc, RCM_PIPE, binder).await.expect("bind RCM"));
+    for details in &users {
+        let id = details.session.session_id;
+        let client = rcm.session_client(id).await.expect("RpcGetClientData");
+        rcm.last_input_time(id).await.expect("RpcGetLastInputTime");
+        if details.session.state == state::ACTIVE && client.protocol_type == 2 {
+            assert!(!client.computer_name.is_empty());
+            let address = rcm.remote_address(id).await.expect("RpcGetRemoteAddress");
+            assert_ne!(address.port(), 0);
+        }
+    }
+    // The services session has no client. An address of no family is a fault, not a status.
+    assert!(matches!(rcm.session_client(0).await, Err(Error::Status { .. })));
+    assert!(matches!(
+        rcm.remote_address(0).await,
+        Err(Error::Fault {
+            status: 0x1C00_0006,
+            ..
+        })
+    ));
+    rcm.into_rpc().close().await.unwrap();
+
+    let binder = sspi_binder(BindConfig::new(vec![WINSTATION]), &credentials, &spn).unwrap();
+    let rpc = RpcClient::connect_pipe(&ipc, WINSTATION_PIPE, binder).await;
+    let server = WinStationClient::new(rpc.expect("bind IcaApi"));
+    let processes = server.processes().await.expect("RpcWinStationGetAllProcesses_NT6");
+    assert!(processes.iter().any(|p| {
+        p.information
+            .as_ref()
+            .and_then(|i| i.name())
+            .is_some_and(|name| name.eq_ignore_ascii_case("lsass.exe"))
+    }));
+    assert!(
+        processes
+            .iter()
+            .any(|p| p.sid.as_ref().is_some_and(|sid| sid.len() >= 12))
+    );
+    server.into_rpc().close().await.unwrap();
 }

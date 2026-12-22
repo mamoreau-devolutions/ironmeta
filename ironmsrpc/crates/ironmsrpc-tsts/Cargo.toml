@@ -2,7 +2,7 @@
 name = "ironmsrpc-tsts"
 version = "0.1.0"
 readme = "README.md"
-description = "MS-TSTS (terminal services) session enumeration: the sessions of a server, their users and states on top of IronMSRPC"
+description = "MS-TSTS (terminal services): the sessions of a server, their users, clients and processes, log-off and messages on top of IronMSRPC"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true

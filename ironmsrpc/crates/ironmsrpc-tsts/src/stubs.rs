@@ -1,4 +1,4 @@
-//! The stubs of the `TermSrvEnumeration` and `TermSrvSession` methods that read ([MS-TSTS] 3.3.4).
+//! The stubs of the `TermSrvEnumeration` and `TermSrvSession` methods ([MS-TSTS] 3.3.4).
 
 use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
@@ -33,12 +33,15 @@ pub const PIPE: &str = "LSM_API_service";
 pub const OPNUM_OPEN_ENUM: u16 = 0;
 pub const OPNUM_CLOSE_ENUM: u16 = 1;
 pub const OPNUM_GET_ENUM_RESULT: u16 = 5;
-/// `TermSrvSession` opnum.
-pub const OPNUM_GET_SESSION_INFORMATION: u16 = 12;
+/// `TermSrvSession` opnums.
 pub const OPNUM_OPEN_SESSION: u16 = 0;
 pub const OPNUM_CLOSE_SESSION: u16 = 1;
+pub const OPNUM_DISCONNECT: u16 = 3;
+pub const OPNUM_LOGOFF: u16 = 4;
 pub const OPNUM_GET_STATE: u16 = 7;
 pub const OPNUM_IS_SESSION_DESKTOP_LOCKED: u16 = 8;
+pub const OPNUM_SHOW_MESSAGE_BOX: u16 = 9;
+pub const OPNUM_GET_SESSION_INFORMATION: u16 = 12;
 pub const OPNUM_GET_SESSION_TYPE: u16 = 16;
 
 /// `SESSIONTYPE` values.
@@ -147,7 +150,7 @@ pub struct Session {
     pub name: String,
 }
 
-fn utf16z(units: &[u16]) -> String {
+pub(crate) fn utf16z(units: &[u16]) -> String {
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     String::from_utf16_lossy(units.get(..end).unwrap_or_default())
 }
@@ -257,8 +260,8 @@ pub fn session_id_stub(syntax: NdrSyntax, session_id: i32) -> EncodeResult<Vec<u
     Ok(e.into_inner())
 }
 
-/// A request whose only parameter is a session handle (`RpcCloseSession`, `RpcGetState`,
-/// `RpcIsSessionDesktopLocked`).
+/// A request whose only parameter is a session handle (`RpcCloseSession`, `RpcDisconnect`, `RpcLogoff`,
+/// `RpcGetState`, `RpcIsSessionDesktopLocked`).
 pub fn session_handle_stub(syntax: NdrSyntax, session: &ContextHandle) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(session)?;
@@ -271,14 +274,45 @@ pub fn session_handle_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(
     Ok((d.read_value()?, d.read_value()?))
 }
 
-/// A response with a 32-bit value, then the HRESULT (`RpcGetState`, `RpcGetSessionType`).
+/// A response with a 32-bit value, then the HRESULT (`RpcGetState`, `RpcGetSessionType`, `RpcShowMessageBox`).
 pub fn number_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(u32, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
 }
 
-/// The response of a method that returns only an HRESULT (`RpcIsSessionDesktopLocked`).
+/// The response of a method that returns only an HRESULT (`RpcDisconnect`, `RpcLogoff`,
+/// `RpcIsSessionDesktopLocked`).
 pub fn hresult_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()
+}
+
+/// A message box to show in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MessageBox<'a> {
+    pub title: &'a str,
+    pub message: &'a str,
+    /// The `MB_*` buttons and icon of `MessageBox`.
+    pub style: u32,
+    /// The seconds that the box stays; 0 for ever.
+    pub timeout: u32,
+    /// Waits for the user's answer, or for the timeout.
+    pub wait: bool,
+}
+
+/// `RpcShowMessageBox` request.
+pub fn show_message_box_stub(
+    syntax: NdrSyntax,
+    session: &ContextHandle,
+    message_box: &MessageBox<'_>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(session)?;
+    e.write_value(&WideString::from(message_box.title))?;
+    e.write_value(&WideString::from(message_box.message))?;
+    e.write_value(&message_box.style)?;
+    e.write_value(&message_box.timeout)?;
+    // bDoNotWait
+    e.write_value(&u32::from(!message_box.wait))?;
+    Ok(e.into_inner())
 }
