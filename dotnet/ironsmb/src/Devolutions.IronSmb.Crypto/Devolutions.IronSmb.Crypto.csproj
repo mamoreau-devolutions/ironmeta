@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>SMB2 and SMB3 signing, encryption, key derivation and preauthentication integrity ([MS-SMB2] 3.1.4).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Devolutions.IronSmb.Pdu/Devolutions.IronSmb.Pdu.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSmb.Tests" />
+  </ItemGroup>
+</Project>

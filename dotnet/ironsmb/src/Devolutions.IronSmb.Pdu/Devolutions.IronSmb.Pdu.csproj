@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>SMB2 and SMB3 messages, information classes, DFS referrals and compression ([MS-SMB2], [MS-FSCC], [MS-DFSC], [MS-XCA]).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../common/src/Devolutions.IronMeta.Core/Devolutions.IronMeta.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSmb.Tests" />
+  </ItemGroup>
+</Project>
