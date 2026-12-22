@@ -9,13 +9,29 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
 | `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
+| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution. Next: DCOM, RPC over HTTP, named pipes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the client, DCOM, the interfaces, the test server, the proxy.
+Not started: the interfaces, the test server, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
 ```
+
+Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
+`IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`.
+
+## Calling a server
+
+```csharp
+var options = new RpcConnectionOptions { Credential = new NetworkCredential(user, password, domain) };
+await using var rpc = await RpcConnection.ConnectAsync("server.example.com", syntax, options, cancellationToken);
+var count = await rpc.CallAsync(
+    syntax, opnum: 3, e => e.WriteValue(NdrType.U32, 42u), d => d.ReadValue(NdrType.U32));
+```
+
+One connection serves any number of calls at once. `RpcConnectionOptions.Connector` opens the connections, to go through a
+tunnel or Devolutions Gateway, and `TargetName` is the SPN when the host connected to is not the name of the server.
 
 ## Describing an interface
 
@@ -61,3 +77,5 @@ A static field is initialized in the order of the source: describe a type after 
 - The security provider is `ISecurityContext`, shared by every project, so the connector has no KDC client of its own.
 - After a fault whose signature is wrong, Rust goes on; here the security context is of no more use, and the next protected
   message ends the connection.
+- There is one client, where Rust has one for Tokio and one for any runtime. It authenticates with SPNEGO by default, and
+  the Rust one with NTLM.

@@ -1,0 +1,159 @@
+using System.Net;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Pdu;
+
+namespace Devolutions.IronMsrpc;
+
+/// <summary>How to connect to a server and authenticate to it.</summary>
+public sealed record RpcConnectionOptions
+{
+    /// <summary>
+    /// The account: the user name with its domain, or <c>DOMAIN\user</c>, or a UPN. Null for a bind without authentication.
+    /// </summary>
+    public NetworkCredential? Credential { get; init; }
+
+    public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
+
+    /// <summary>
+    /// The service principal name of the server. By default <c>host/</c> and the host connected to, which most servers
+    /// accept: set it when that is an address, or not the server's name.
+    /// </summary>
+    public string? TargetName { get; init; }
+
+    /// <summary>
+    /// The KDC or KDC proxy: <c>tcp://</c>, <c>udp://</c> or an <c>https://</c> MS-KKDCP URL. Null to find the KDC through
+    /// DNS.
+    /// </summary>
+    public Uri? KdcUrl { get; init; }
+
+    /// <summary>Opens the connections: directly over TCP by default.</summary>
+    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+
+    /// <summary>
+    /// The settings of the bind. Its interfaces, if any, are bound along with the one the connection is for, when the server
+    /// has them (<see cref="RpcClient.IsBound"/>).
+    /// </summary>
+    public BindConfig Bind { get; init; } = new();
+
+    /// <summary>
+    /// Creates the security context for a target name, instead of one from <see cref="Credential"/> and
+    /// <see cref="Package"/>; <see cref="Package"/> still says what it is.
+    /// </summary>
+    public Func<string, ISecurityContext>? SecurityContextFactory { get; init; }
+
+    /// <summary>A binder of <paramref name="syntax"/> for a server.</summary>
+    public Binder CreateBinder(string host, SyntaxId syntax)
+    {
+        var config = Bind with { Interfaces = [syntax, .. Bind.Interfaces] };
+        var target = TargetName ?? $"host/{host}";
+        var context = SecurityContextFactory?.Invoke(target);
+        if (context is null && Credential is not null && Bind.AuthLevel != AuthLevel.None)
+        {
+            context = SecurityContext.CreateClient(new ClientSecurityOptions
+            {
+                Credential = Credential,
+                Package = Package,
+                TargetName = target,
+                KdcUrl = KdcUrl,
+                DceStyle = true,
+            });
+        }
+
+        try
+        {
+            return context is null ? new Binder(config) : new Binder(config, context, BindConfig.AuthTypeOf(Package));
+        }
+        catch
+        {
+            context?.Dispose();
+            throw;
+        }
+    }
+}
+
+/// <summary>Connections to the TCP endpoints of a server.</summary>
+public static class RpcConnection
+{
+    /// <summary>
+    /// Connects to <paramref name="host"/> on <paramref name="port"/> and binds <paramref name="syntax"/>.
+    /// </summary>
+    public static async Task<RpcClient> ConnectAsync(
+        string host,
+        int port,
+        SyntaxId syntax,
+        RpcConnectionOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var connected = await options.Connector.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+        Binder binder;
+        try
+        {
+            binder = options.CreateBinder(host, syntax);
+        }
+        catch
+        {
+            await connected.Stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        return await RpcClient.BindAsync(new StreamTransport(connected.Stream), binder, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asks the endpoint mapper of <paramref name="host"/> for the port of <paramref name="syntax"/>, then connects to it and
+    /// binds.
+    /// </summary>
+    public static async Task<RpcClient> ConnectAsync(
+        string host, SyntaxId syntax, RpcConnectionOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var port = await MapTcpAsync(host, syntax, options.Connector, cancellationToken).ConfigureAwait(false);
+        return await ConnectAsync(host, port, syntax, options, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The TCP port of <paramref name="syntax"/> on <paramref name="host"/>, from an unauthenticated <c>ept_map</c>.
+    /// </summary>
+    public static async Task<int> MapTcpAsync(
+        string host,
+        SyntaxId syntax,
+        IStreamConnector? connector = null,
+        CancellationToken cancellationToken = default)
+    {
+        var options = new RpcConnectionOptions { Connector = connector ?? TcpStreamConnector.Instance };
+        var mapper = await ConnectAsync(host, Epm.Port, Epm.Interface, options, cancellationToken).ConfigureAwait(false);
+        await using (mapper.ConfigureAwait(false))
+        {
+            return await MapTcpAsync(mapper, syntax, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The TCP port of <paramref name="syntax"/>, through a connection to an endpoint mapper.</summary>
+    public static async Task<int> MapTcpAsync(
+        RpcClient mapper, SyntaxId syntax, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mapper);
+        var transferSyntax = mapper.Context(Epm.Interface).Syntax;
+        var stub = new EptMapRequest(Tower.OverTcp(syntax)).Encode(transferSyntax);
+        var response = EptMapResponse.Decode(
+            transferSyntax,
+            await mapper.CallAsync(Epm.Interface, Epm.OpnumMap, stub, null, cancellationToken).ConfigureAwait(false));
+        if (response.Status != Epm.NotRegistered)
+        {
+            RpcException.ThrowIfFailed("ept_map", response.Status);
+            foreach (var tower in response.Towers)
+            {
+                if (tower.TcpPort is { } port and not 0 && (tower.Interface is null || tower.Interface?.Uuid == syntax.Uuid))
+                {
+                    return port;
+                }
+            }
+        }
+
+        throw new RpcException(RpcError.EndpointNotFound, $"the endpoint mapper knows no endpoint for {syntax}");
+    }
+}
