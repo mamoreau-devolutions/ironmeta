@@ -13,7 +13,7 @@ namespace Devolutions.IronLdap.Tests.Client;
 /// <c>IRONLDAP_TEST_USER</c> (DOMAIN\user) and <c>IRONLDAP_TEST_PASSWORD</c> are set, as for the Rust tests;
 /// <c>IRONLDAP_TEST_LDAPS_PORT</c> and <c>IRONLDAP_TEST_KDC_PROXY</c> are optional.
 /// </summary>
-public class LiveTests
+public partial class LiveTests
 {
     private static readonly string? Server = Variable("IRONLDAP_TEST_SERVER");
     private static readonly string User = Variable("IRONLDAP_TEST_USER") ?? "";
@@ -308,8 +308,10 @@ public class LiveTests
         try
         {
             Assert.Single((await client.SearchAsync(read)).Entries);
-            Assert.Equal(2000u, await client.RefreshTtlAsync(dn, 2000));
-            Assert.Equal(900u, await client.RefreshTtlAsync(dn, 10));
+
+            // The clock may tick before the server answers.
+            Assert.InRange(await client.RefreshTtlAsync(dn, 2000), 1990u, 2000u);
+            Assert.InRange(await client.RefreshTtlAsync(dn, 10), 890u, 900u);
         }
         finally
         {

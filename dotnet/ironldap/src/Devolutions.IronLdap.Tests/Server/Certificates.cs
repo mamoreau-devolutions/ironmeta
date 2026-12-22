@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -32,7 +33,15 @@ internal sealed class Certificates : IDisposable
         if (dnsName is not null)
         {
             var names = new SubjectAlternativeNameBuilder();
-            names.AddDnsName(dnsName);
+            if (IPAddress.TryParse(dnsName, out var address))
+            {
+                names.AddIpAddress(address);
+            }
+            else
+            {
+                names.AddDnsName(dnsName);
+            }
+
             request.CertificateExtensions.Add(names.Build());
         }
 
@@ -40,7 +49,10 @@ internal sealed class Certificates : IDisposable
         using var withKey = issued.CopyWithPrivateKey(key);
 
         // Schannel needs a key that is not ephemeral.
-        return X509CertificateLoader.LoadPkcs12(withKey.Export(X509ContentType.Pfx), null);
+        return X509CertificateLoader.LoadPkcs12(
+            withKey.Export(X509ContentType.Pfx),
+            null,
+            X509KeyStorageFlags.Exportable);
     }
 
     public SslStreamCertificateContext IssueServer(string name = "localhost") =>

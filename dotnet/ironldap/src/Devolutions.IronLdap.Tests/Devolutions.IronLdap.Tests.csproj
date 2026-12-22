@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronLdap\Devolutions.IronLdap.csproj" />
+    <ProjectReference Include="..\Devolutions.IronLdap.Cli\Devolutions.IronLdap.Cli.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Pdu\Devolutions.IronLdap.Pdu.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Proxy\Devolutions.IronLdap.Proxy.csproj" />

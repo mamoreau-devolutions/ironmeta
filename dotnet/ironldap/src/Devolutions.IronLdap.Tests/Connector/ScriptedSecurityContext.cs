@@ -142,7 +142,7 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
             throw Invalid("not a challenge");
         }
 
-        var credential = _client!.Credential;
+        var credential = _client!.Credential!;
         _key = Key(credential.Password, challenge[12..]);
         IsComplete = true;
         var message = new byte[64];

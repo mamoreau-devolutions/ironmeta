@@ -11,9 +11,8 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | `Devolutions.IronLdap` | `ironldap-tokio` | done: the client, over TCP or any `Stream`, and the referral follower |
 | `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, and a KDC proxy |
 | `Devolutions.IronLdap.Proxy` | `ironldap-tokio` (`proxy`) | done: a proxy that relays binds, or ends them and binds with credentials of its own |
-| `Devolutions.IronLdap.Tests` | the tests of every crate | follows |
-
-Not started: the command-line tool.
+| `Devolutions.IronLdap.Cli` | `ironldap-cli` | done: `ironldap`, the same commands and options but for those below |
+| `Devolutions.IronLdap.Tests` | the tests of every crate | done, with each implementation against the other |
 
 ```sh
 dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap
@@ -21,6 +20,15 @@ dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet
 
 The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 `IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users.
+
+The interop tests run the same commands with the C# and Rust tools, on the C# and Rust servers and through both proxies, and
+compare what they print. They need the Rust programs:
+
+```sh
+cargo build -p ironldap-cli -p ironldap-server --example ldap_test_server --bin ironldap
+export IRONLDAP_TEST_RUST_CLI=$PWD/target/debug/ironldap
+export IRONLDAP_TEST_RUST_SERVER=$PWD/target/debug/examples/ldap_test_server
+```
 
 ## Client
 
@@ -75,8 +83,10 @@ var proxy = new LdapProxy(new LdapProxyOptions
     Upstream = upstreamOptions,         // the server, and the credentials for it
     Certificate = certificate,          // for StartTLS and LDAPS clients
 });
-var policy = new Policy { IsReadOnly = true };
-await proxy.ListenAsync(listener, (client, token) => proxy.TerminateAsync(client, authenticator, policy, cancellationToken: token));
+var policy = new Policy { ReadOnly = true };
+await proxy.ListenAsync(
+    listener,
+    (client, token) => proxy.TerminateAsync(client, authenticator, policy, cancellationToken: token));
 ```
 
 - `RelayAsync` passes the client's binds to the server, and shows each message to an `IMessageFilter`. A SASL security layer
@@ -86,6 +96,12 @@ await proxy.ListenAsync(listener, (client, token) => proxy.TerminateAsync(client
   picks the credentials for the server by the client's identity. The filter sees every message.
 - Both take any stream for the client, and one already open to the server. The proxy opens its own connection on the
   first request that needs one, and again when the server closed it.
+
+## Command-line tool
+
+`dotnet run --project ironldap/src/Devolutions.IronLdap.Cli -- --help` lists the commands: those of the
+[Rust tool](../../ironldap/crates/ironldap-cli/README.md), with the same output. It has no `--sspi` nor `--kdc-ca`, needs
+`--user` for every bind but the anonymous one, and `-v` only logs the messages of the proxy.
 
 ## BER
 
@@ -118,6 +134,8 @@ one.
   list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a `userPassword`, in any domain.
 - The relay reads each side while it writes to the other. The Rust one does not, and stops for good when a client and a
   server both wait for their data to be read.
+- `ironldap search --page` also prints that an attribute scoped query was partial, and a wrong option or a missing argument
+  always exits with 2.
 - The followed searches keep what a server found before its referral.
 
 ## Left out
