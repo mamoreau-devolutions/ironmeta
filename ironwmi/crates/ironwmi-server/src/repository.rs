@@ -359,6 +359,16 @@ impl Repository {
             .find(|i| is_of(i, class) && matches(i, selectors))
     }
 
+    /// How many instances of `class` match all `selectors`.
+    pub(crate) fn matching(&self, namespace: &str, class: &str, selectors: &[(String, String)]) -> usize {
+        self.instances.get(&normalize(namespace)).map_or(0, |instances| {
+            instances
+                .iter()
+                .filter(|i| is_of(i, class) && matches(i, selectors))
+                .count()
+        })
+    }
+
     /// The instance of `class` whose properties match all `selectors` (by text, ASCII case-insensitive).
     pub(crate) fn find_mut(
         &mut self,

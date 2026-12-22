@@ -746,8 +746,8 @@ fn random_guid() -> Result<ironwmi_async::pdu::Uuid, JsValue> {
 
 /// The class name of an object path (`\\server\root\cimv2:Win32_Service.Name="WinRM"` → `Win32_Service`).
 fn class_of(path: &str) -> &str {
-    let path = path.rsplit_once(':').map_or(path, |(_, rest)| rest);
-    path.split(['.', '=']).next().unwrap_or(path)
+    // Key values hold colons too (`DeviceID="C:"`): the namespace ends before the keys.
+    ironwmi_wmio::path_class(path).unwrap_or(path)
 }
 
 /// The own enumerable properties of `object`, as loose values.

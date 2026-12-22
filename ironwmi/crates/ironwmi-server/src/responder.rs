@@ -110,6 +110,25 @@ fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fa
     }
 }
 
+/// Selectors must name one instance: those matching several (none, or properties that are not keys) used to
+/// pick the first of them for a Get, a Put or a method call, and all of them for a Delete.
+fn one_instance(
+    repository: &Repository,
+    namespace: &str,
+    class: &str,
+    selectors: &[(String, String)],
+) -> Result<(), Fault> {
+    if repository.matching(namespace, class, selectors) > 1 {
+        return Err(fault(
+            "s:Sender",
+            "w:InvalidSelectors",
+            "the selectors match more than one instance",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// The enumerations, and the subscriptions, a connection may keep open at once.
 const MAX_OPEN_OPERATIONS: usize = 256;
 
@@ -281,6 +300,7 @@ impl Responder {
             action::GET => {
                 let (namespace, class) = split_resource_uri(&header.resource_uri)?;
                 let mut repository = self.repository();
+                one_instance(&repository, &namespace, &class, &header.selectors)?;
                 let instance = repository
                     .find_mut(&namespace, &class, &header.selectors)
                     .ok_or_else(|| not_found(&class))?;
@@ -297,6 +317,7 @@ impl Responder {
                         None,
                     ));
                 }
+                one_instance(&self.repository(), &namespace, &class, &header.selectors)?;
                 if self.repository().remove(&namespace, &class, &header.selectors) {
                     Ok(String::new())
                 } else {
@@ -311,6 +332,7 @@ impl Responder {
                     .map(Instance::from_element)
                     .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "empty Put", None))?;
                 let mut repository = self.repository();
+                one_instance(&repository, &namespace, &class, &header.selectors)?;
                 let instance = repository
                     .find_mut(&namespace, &class, &header.selectors)
                     .ok_or_else(|| not_found(&class))?;
@@ -341,7 +363,16 @@ impl Responder {
                     .iter()
                     .filter(|(n, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(n)))
                     .filter_map(|(n, v)| crate::repository::value_text(v).map(|t| (n.clone(), t.to_owned())))
-                    .collect();
+                    .collect::<Vec<_>>();
+                // Two instances with the same keys: a Get would see the first only, and a Delete remove both.
+                if !selectors.is_empty() && repository.matching(&namespace, &class, &selectors) > 0 {
+                    return Err(fault(
+                        "s:Sender",
+                        "w:AlreadyExists",
+                        "an instance with these keys exists",
+                        None,
+                    ));
+                }
                 repository.add(&namespace, instance);
                 let reference = Reference {
                     address: ns::ANONYMOUS.to_owned(),
@@ -605,6 +636,17 @@ impl Responder {
         let subscribe = body
             .child("Subscribe")
             .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no e:Subscribe", None))?;
+        // Only pull mode is served: a push subscriber (events sent to its NotifyTo) used to get a pull
+        // subscription and wait for events that never came (WS-Eventing 4.1).
+        let mode = subscribe.child("Delivery").and_then(|d| d.attribute("Mode"));
+        if mode.is_some_and(|mode| mode != ironwmi_wsman::request::PULL_DELIVERY) {
+            return Err(fault(
+                "s:Sender",
+                "e:DeliveryModeRequestedUnavailable",
+                "only pull delivery is supported",
+                None,
+            ));
+        }
         let (namespace, _) = split_resource_uri(&header.resource_uri)?;
         let filter = subscribe
             .child("Filter")
@@ -669,6 +711,7 @@ impl Responder {
         let target = if header.selectors.is_empty() {
             None
         } else {
+            one_instance(&repository, &namespace, &class, &header.selectors)?;
             let target = repository
                 .instances(&namespace, &class)
                 .find(|i| crate::repository::matches(i, &header.selectors))
@@ -1001,6 +1044,62 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(page.items.len(), 3);
+    }
+
+    // A push subscription used to be taken for a pull one.
+    #[test]
+    fn push_delivery_is_refused() {
+        let mut r = responder();
+        let pull = request::subscribe_wql("root\\cimv2", "SELECT * FROM __InstanceCreationEvent WITHIN 1");
+        let mut push = pull.clone();
+        push.body = push.body.replace(
+            request::PULL_DELIVERY,
+            "http://schemas.xmlsoap.org/ws/2004/08/eventing/DeliveryModes/Push",
+        );
+        assert_ne!(push.body, pull.body);
+        let answer = send(&mut r, &push);
+        assert!(answer.contains("DeliveryModeRequestedUnavailable"), "{answer}");
+        assert!(r.subscriptions.is_empty());
+        assert!(!send(&mut r, &pull).contains("Fault"));
+    }
+
+    // Selectors that match several instances picked the first for a Put, and deleted all of them.
+    #[test]
+    fn selectors_must_name_one_instance() {
+        let mut r = responder();
+        let uri = wmi_resource_uri("root\\cimv2", "Win32_Process");
+        let renamed = ironwmi_wsman::instance_xml("Win32_Process", &uri, &[("Name", Value::Text("renamed".into()))]);
+        let answer = send(&mut r, &request::put(&uri, &[], renamed));
+        assert!(answer.contains("InvalidSelectors"), "{answer}");
+        r.repository().add(
+            "root\\cimv2",
+            Instance::new("Win32_Process", "")
+                .with("Name", Value::Text("cmd.exe".into()))
+                .with("Handle", Value::Text("300".into())),
+        );
+        let answer = send(&mut r, &request::delete(&uri, &[("Name", "cmd.exe")]));
+        assert!(answer.contains("InvalidSelectors"), "{answer}");
+        let page = EnumerationPage::decode(&send(
+            &mut r,
+            &request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 10),
+        ))
+        .unwrap();
+        assert_eq!(page.items.len(), 4, "nothing renamed or deleted");
+        assert!(page.items.iter().all(|i| i.text("Name") != Some("renamed")));
+        // A Create of the keys of an instance that exists is refused.
+        let process = ironwmi_wsman::instance_xml(
+            "Win32_Process",
+            &uri,
+            &[
+                ("Name", Value::Text("again".into())),
+                ("Handle", Value::Text("4".into())),
+            ],
+        );
+        r.repository().set_keys("root\\cimv2", "Win32_Process", &["Handle"]);
+        let answer = send(&mut r, &request::create(&uri, process));
+        assert!(answer.contains("AlreadyExists"), "{answer}");
+        // Naming one is fine.
+        assert!(!send(&mut r, &request::delete(&uri, &[("Handle", "300")])).contains("Fault"));
     }
 
     #[test]

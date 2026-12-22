@@ -270,7 +270,11 @@ fn context_guid() -> ironwmi::pdu::Uuid {
 
 /// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
 fn parse_path(path: &str) -> Result<(String, Vec<(String, String)>), String> {
-    let path = path.rsplit_once(':').map_or(path, |(_, relative)| relative);
+    // A namespace path ends at the last colon before the keys: key values hold colons too (`DeviceID="C:"`).
+    let (head, keys) = path.split_at(path.find('=').unwrap_or(path.len()));
+    let head = head.rsplit_once(':').map_or(head, |(_, class)| class);
+    let relative = format!("{head}{keys}");
+    let path = relative.as_str();
     if let Some(class) = path.strip_suffix("=@") {
         return Ok((class.to_owned(), Vec::new()));
     }
@@ -957,6 +961,21 @@ mod tests {
             "Win32_Process"
         );
         assert!(parse_path(r#"X.Name="open"#).is_err());
+        // Colons in key values: these named class `"` and `\Windows"`.
+        assert_eq!(
+            parse_path(r#"Win32_LogicalDisk.DeviceID="C:""#).unwrap(),
+            (
+                "Win32_LogicalDisk".to_owned(),
+                vec![("DeviceID".to_owned(), "C:".to_owned())]
+            )
+        );
+        assert_eq!(
+            parse_path(r#"\\.\root\cimv2:Win32_Directory.Name="C:\\Windows""#).unwrap(),
+            (
+                "Win32_Directory".to_owned(),
+                vec![("Name".to_owned(), "C:\\Windows".to_owned())]
+            )
+        );
     }
 
     #[test]

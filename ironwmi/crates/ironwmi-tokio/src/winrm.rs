@@ -1087,12 +1087,8 @@ impl Connector {
     }
 }
 
-fn split_host(host: &str, default_port: u16) -> (&str, u16) {
-    match host.rsplit_once(':') {
-        Some((server, port)) => port.parse().map_or((host, default_port), |port| (server, port)),
-        None => (host, default_port),
-    }
-}
+/// The runtime-agnostic client's: a bare IPv6 address (`::1`) is a host, not `:` and port 1.
+use ironwmi_winrm::split_host;
 
 /// A pull-mode event subscription of a [`WinRmClient`].
 #[derive(Debug, Clone)]
@@ -1317,6 +1313,24 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A bare IPv6 address used to be split at its last colon: `::1` was host `:`, port 1.
+    #[test]
+    fn hosts_and_ports() {
+        let connector = |host: &str| {
+            let c = Connector::new(
+                host,
+                HTTP_PORT,
+                Credentials::new("a".to_owned(), "b".to_owned()),
+                Transport::Http,
+            );
+            (c.server, c.port)
+        };
+        assert_eq!(connector("::1"), ("::1".to_owned(), HTTP_PORT));
+        assert_eq!(connector("2001:db8::5"), ("2001:db8::5".to_owned(), HTTP_PORT));
+        assert_eq!(connector("[::1]:5986"), ("[::1]".to_owned(), 5986));
+        assert_eq!(connector("server:8080"), ("server".to_owned(), 8080));
+    }
 
     #[test]
     fn base64() {
