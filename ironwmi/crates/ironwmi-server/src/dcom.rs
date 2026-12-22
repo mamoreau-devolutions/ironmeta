@@ -243,7 +243,7 @@ struct Context {
     dcom: Weak<DcomServer>,
     repository: Arc<Mutex<Repository>>,
     /// The remote refreshers, by refresher id (`m_guidRefresherId`).
-    refreshers: Arc<Mutex<HashMap<Uuid, Arc<RemoteRefresher>>>>,
+    refreshers: Arc<Mutex<Refreshers>>,
     /// The asynchronous operations in progress, by the IPID of their sink: whether they were cancelled.
     operations: Arc<Mutex<HashMap<Uuid, bool>>>,
     admin: Arc<Mutex<Admin>>,
@@ -1015,7 +1015,10 @@ impl Services {
                 let _flags = params.read_i32().map_err(bad)?;
                 let _context: Option<MInterfacePointer> = params.read_value().map_err(bad)?;
                 let _version = params.read_u32().map_err(bad)?;
-                let (info, result) = match self.add_to_refresher(&id, target) {
+                let (info, result) = match self
+                    .add_to_refresher(&id, target)
+                    .and_then(|added| self.describe(&added))
+                {
                     Ok(info) => (info, 0),
                     Err(error) => (RefreshInfo::invalid(WbemStatus(error)), error),
                 };
@@ -1052,8 +1055,8 @@ impl Services {
                             Target::Object(path)
                         };
                         match self.add_to_refresher(&id, target) {
-                            Ok(info) => ReconnectResult {
-                                id: info.cancel_id,
+                            Ok(added) => ReconnectResult {
+                                id: added.cancel_id,
                                 status: 0,
                             },
                             Err(error) => ReconnectResult { id: 0, status: error },
@@ -1069,23 +1072,35 @@ impl Services {
         Ok(())
     }
 
-    /// The remote refresher of `id`, created on first use.
+    /// The remote refresher of `id` in this namespace, created on first use.
     fn remote_refresher(&self, id: &RefresherId) -> Arc<RemoteRefresher> {
         let mut refreshers = self.context.refreshers.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = refreshers.len();
-        Arc::clone(refreshers.entry(id.refresher_id).or_insert_with(|| {
+        let known = refreshers
+            .used
+            .iter()
+            .position(|(known, refresher)| *known == id.refresher_id && refresher.namespace == self.namespace);
+        let refresher = if let Some(index) = known {
+            refreshers.used.remove(index).1
+        } else {
+            if refreshers.used.len() >= MAX_REFRESHERS {
+                refreshers.used.remove(0);
+            }
+            let guid = generated_guid(refreshers.created);
+            refreshers.created = refreshers.created.wrapping_add(1);
             Arc::new(RemoteRefresher {
                 context: self.context.clone(),
                 namespace: self.namespace.clone(),
-                guid: generated_guid(count),
+                guid,
                 entries: Mutex::default(),
             })
-        }))
+        };
+        refreshers.used.push((id.refresher_id, Arc::clone(&refresher)));
+        refresher
     }
 
     /// Adds `target` to the refresher of `id`: refreshed remotely when the repository defines its class,
     /// `WBEM_REFRESH_TYPE_NON_HIPERF` otherwise.
-    fn add_to_refresher(&self, id: &RefresherId, target: Target) -> WbemResult<RefreshInfo> {
+    fn add_to_refresher(&self, id: &RefresherId, target: Target) -> WbemResult<Added> {
         let (target, class) = {
             let repository = self.context.repository();
             match target {
@@ -1123,21 +1138,55 @@ impl Services {
         let unit = self.decorate(ObjectBlock::instance(template.clone()));
         drop(repository);
         let refresher = self.remote_refresher(id);
-        let cancel_id = refresher.add(target, template.class, hiperf);
-        if hiperf {
-            let pointer = refresher.export(&self.context)?;
+        let cancel_id = refresher
+            .add(target, template.class, hiperf)
+            .ok_or(wbem(WbemStatus::WBEM_E_QUOTA_VIOLATION))?;
+        Ok(Added {
+            refresher,
+            cancel_id,
+            template: unit,
+            remote: hiperf,
+        })
+    }
+
+    /// What the client gets for `added`, with a new reference to its remote refresher.
+    fn describe(&self, added: &Added) -> WbemResult<RefreshInfo> {
+        if added.remote {
+            let pointer = added.refresher.export(&self.context)?;
             let objref = pointer.objref().map_err(bad)?;
-            RefreshInfo::remote(&objref, &unit, refresher.guid, cancel_id).map_err(bad)
+            RefreshInfo::remote(&objref, &added.template, added.refresher.guid, added.cancel_id).map_err(bad)
         } else {
-            RefreshInfo::non_hiperf(&self.namespace.replace('/', "\\"), &unit, cancel_id).map_err(bad)
+            RefreshInfo::non_hiperf(&self.namespace.replace('/', "\\"), &added.template, added.cancel_id).map_err(bad)
         }
     }
 }
 
+/// The remote refreshers kept: the one not used for the longest is dropped beyond.
+const MAX_REFRESHERS: usize = 64;
+
+/// The objects and enumerations of a refresher.
+const MAX_REFRESHER_ENTRIES: usize = 256;
+
+/// The remote refreshers of a server.
+#[derive(Default)]
+struct Refreshers {
+    /// By refresher id, the last used at the end.
+    used: Vec<(Uuid, Arc<RemoteRefresher>)>,
+    /// How many were made.
+    created: u32,
+}
+
+/// An entry just added to a refresher.
+struct Added {
+    refresher: Arc<RemoteRefresher>,
+    cancel_id: i32,
+    template: EncodingUnit,
+    remote: bool,
+}
+
 /// A refresher id the server makes: `count`, then `IRONWMI` and a NUL.
-fn generated_guid(count: usize) -> Uuid {
-    let low = u32::try_from(count).unwrap_or(u32::MAX);
-    Uuid::new(low, 0x1F00, 0x4E1D, *b"IRONWMI\0")
+fn generated_guid(count: u32) -> Uuid {
+    Uuid::new(count, 0x1F00, 0x4E1D, *b"IRONWMI\0")
 }
 
 /// The path of a repository instance, from the keys of its class (or all its properties).
@@ -1163,7 +1212,7 @@ fn path_of(repository: &Repository, namespace: &str, instance: &Instance) -> Wbe
             Some(format!(
                 "{name}=\"{}\"",
                 match value {
-                    Value::Text(text) | Value::DateTime(text) => Some(text.as_str()),
+                    Value::Text(text) | Value::DateTime(text) => Some(text.replace('\\', r"\\").replace('"', r#"\""#)),
                     _ => None,
                 }?
             ))
@@ -1208,8 +1257,12 @@ impl RemoteRefresher {
         context.export(Arc::clone(self) as Arc<dyn ComObject>, IID_IWBEM_REMOTE_REFRESHER)
     }
 
-    fn add(&self, target: Refreshed, class: ClassPart, remote: bool) -> i32 {
+    /// The number of the new entry; `None` when there are too many.
+    fn add(&self, target: Refreshed, class: ClassPart, remote: bool) -> Option<i32> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.1.len() >= MAX_REFRESHER_ENTRIES {
+            return None;
+        }
         entries.0 += 1;
         let id = entries.0;
         entries.1.push(RefresherEntry {
@@ -1218,7 +1271,7 @@ impl RemoteRefresher {
             class,
             remote,
         });
-        id
+        Some(id)
     }
 
     /// The current value of one entry.
@@ -1763,6 +1816,22 @@ fn ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> 
 /// the declared superclass if it defines none) and, as [MS-WMIO] encodes a class, the properties and methods
 /// it inherits from them, root class first; the parent part is the superclass.
 fn class_with_ancestors(repository: &Repository, namespace: &str, schema: &ClassSchema) -> ClassType {
+    let mut class = class_without_parent(repository, namespace, schema);
+    if let Some(parent) = class
+        .current
+        .class
+        .derivation
+        .first()
+        .and_then(|name| repository.class(namespace, name))
+        .and_then(schema_of)
+    {
+        class.parent = class_without_parent(repository, namespace, &parent).current;
+    }
+    class
+}
+
+/// [`class_with_ancestors`] without the parent part.
+fn class_without_parent(repository: &Repository, namespace: &str, schema: &ClassSchema) -> ClassType {
     let mut class = class_from_schema(schema);
     let chain = ancestors(repository, namespace, schema);
     if chain.is_empty() {
@@ -1834,10 +1903,6 @@ fn class_with_ancestors(repository: &Repository, namespace: &str, schema: &Class
     class.current.class.sort_properties();
     class.current.class.derivation = chain;
     class.current.methods = methods;
-    let superclass = class.current.class.derivation[0].clone();
-    if let Some(parent) = repository.class(namespace, &superclass).and_then(schema_of) {
-        class.parent = class_with_ancestors(repository, namespace, &parent).current;
-    }
     class
 }
 

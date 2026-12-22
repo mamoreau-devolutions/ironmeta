@@ -387,14 +387,15 @@ pub(crate) fn parse_association(text: &str) -> Option<AssociationQuery> {
         .and_then(|_| rest.get(2..))?;
     let rest = rest.trim_start().strip_prefix('{')?;
     // The path ends at the first `}` outside a quoted value.
-    let mut quoted = false;
+    let mut quote = None;
     let mut escaped = false;
     let end = rest.char_indices().find_map(|(i, c)| {
         match c {
             _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            '}' if !quoted => return Some(i),
+            '\\' if quote.is_some() => escaped = true,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            '}' if quote.is_none() => return Some(i),
             _ => {}
         }
         None
@@ -431,7 +432,7 @@ pub(crate) fn parse_association(text: &str) -> Option<AssociationQuery> {
 }
 
 /// Reads a WMI object path: `[\\server\namespace:]Class.Key="value",Key2=2`, `Class="value"` (a single
-/// unnamed key, returned with an empty name) or `Class=@`.
+/// unnamed key, returned with an empty name) or `Class=@`. Single quotes do as well.
 pub(crate) fn parse_object_path(path: &str) -> Option<(String, Vec<(String, String)>)> {
     let path = path.trim();
     // A namespace prefix (`\\server\namespace:` or `namespace:`) ends at the first `:` before any key.
@@ -460,14 +461,15 @@ pub(crate) fn parse_object_path(path: &str) -> Option<(String, Vec<(String, Stri
             keys = rest;
             name.trim().to_owned()
         };
-        let value = if let Some(rest) = keys.strip_prefix('"') {
+        let quote = keys.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let value = if let Some((quote, rest)) = quote.and_then(|q| Some((q, keys.strip_prefix(q)?))) {
             let mut value = String::new();
             let mut chars = rest.char_indices();
             let mut end = None;
             while let Some((i, c)) = chars.next() {
                 match c {
                     '\\' => value.push(chars.next()?.1),
-                    '"' => {
+                    c if c == quote => {
                         end = Some(i + 1);
                         break;
                     }
@@ -875,6 +877,12 @@ mod tests {
             q.selectors,
             [("Id".to_owned(), "C:\\".to_owned()), ("N".to_owned(), "2".to_owned())]
         );
+        let q = parse_association(r#"REFERENCES OF {Disk.Id='a } \' "',N='2'} WHERE Role = A"#).unwrap();
+        assert_eq!(
+            q.selectors,
+            [("Id".into(), r#"a } ' ""#.into()), ("N".into(), "2".into())]
+        );
+        assert_eq!(q.role.as_deref(), Some("A"));
         assert_eq!(parse_association("ASSOCIATORS OF {Os=@}").unwrap().selectors, []);
         assert!(parse_association("REFERENCES OF {X=@} WHERE ResultRole = A").is_none());
         assert!(parse_association("SELECT * FROM X").is_none());

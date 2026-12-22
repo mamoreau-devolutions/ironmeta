@@ -606,6 +606,29 @@ async fn put_and_delete_classes() {
     assert!(client.get_class("Test_Link").await.is_ok());
 }
 
+/// Classes that name each other as their superclass: the server answers, and goes on.
+#[tokio::test]
+async fn cyclic_classes() {
+    let server = server().await;
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    let link = client.get_class("Test_Link").await.expect("class");
+    for (name, superclass) in [("Test_A", "Test_B"), ("Test_B", "Test_A"), ("Test_Self", "Test_Self")] {
+        let class = PutClass::new(renamed(&link, name, Some(superclass)));
+        client.put_class(&class).await.expect("class");
+    }
+    for name in ["Test_A", "Test_B", "Test_Self"] {
+        let class = client.get_class(name).await.expect("class");
+        assert_eq!(class.name(), Some(name));
+    }
+    assert!(client.instances("Test_A").await.expect("instances").is_empty());
+    client.delete_class("Test_A").await.expect("delete");
+    let error = client
+        .get_class("Test_B")
+        .await
+        .expect_err("deleted with its superclass");
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+}
+
 /// Class and instance enumerations over a class hierarchy, deep by default and shallow with
 /// `WBEM_FLAG_SHALLOW`; queries select the instances of subclasses.
 #[tokio::test]
@@ -775,9 +798,29 @@ async fn refresher() {
     let ids: Vec<u32> = refreshed.iter().map(|r| r.id).collect();
     assert_eq!(ids, [one, by_template]);
 
+    // A key value with the characters that a path escapes.
+    let odd = r#"C:\a "b""#;
+    server.repository().lock().unwrap().add(NAMESPACE, counter(odd, 4));
+    let template = client
+        .get_object(r#"Test_Counter.Name="C:\\a \"b\"""#)
+        .await
+        .expect("odd");
+    let by_odd_template = refresher.add_template(template).await.expect("template");
+    let refreshed = refresher.refresh().await.expect("refresh");
+    assert_eq!(values(&refreshed, by_odd_template), [(odd.to_owned(), 4)]);
+    refresher.remove(by_odd_template).await.expect("stop");
+
     // The same remote refresher is found again: nothing to reconnect.
     assert!(refresher.reconnect().await.expect("reconnect").is_empty());
     assert_eq!(refresher.refresh().await.expect("refresh").len(), 2);
+
+    // A refresher holds so many entries.
+    let error = loop {
+        if let Err(error) = refresher.add_enum("Test_Loose").await {
+            break error;
+        }
+    };
+    assert_eq!(error.status(), Some(WbemStatus::WBEM_E_QUOTA_VIOLATION));
     refresher.close().await.expect("close");
 }
 
