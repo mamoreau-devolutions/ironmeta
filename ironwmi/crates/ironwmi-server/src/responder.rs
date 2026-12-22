@@ -972,12 +972,24 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
 /// `__cimnamespace` selector (`root/cimv2` without it).
 const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
 
+/// The resource of a query, whose text names the class, in the same terms.
+const CIM_ALL_CLASSES: &str = "http://schemas.dmtf.org/wbem/wscim/1/*";
+
 /// Makes a DMTF CIM resource URI the WMI one of the same class, as WinRM treats them alike.
 fn cim_to_wmi(header: &mut Header) {
-    let Some(class) = header.resource_uri.strip_prefix(CIM_RESOURCE_PREFIX) else {
+    let class = if header.resource_uri == CIM_ALL_CLASSES {
+        "*".to_owned()
+    } else if let Some(class) = header.resource_uri.strip_prefix(CIM_RESOURCE_PREFIX) {
+        class.to_owned()
+    } else {
+        if header.resource_uri.starts_with(WMI_RESOURCE_PREFIX) {
+            // The CIM cmdlets send the selector with these URIs too, which have the namespace already.
+            header
+                .selectors
+                .retain(|(n, _)| !n.eq_ignore_ascii_case("__cimnamespace"));
+        }
         return;
     };
-    let class = class.to_owned();
     let namespace = header
         .selectors
         .iter()
@@ -1041,6 +1053,13 @@ mod tests {
             header.resource_uri,
             format!("{WMI_RESOURCE_PREFIX}root/cimv2/Win32_Service")
         );
+        header.resource_uri = CIM_ALL_CLASSES.to_owned();
+        cim_to_wmi(&mut header);
+        assert_eq!(header.resource_uri, format!("{WMI_RESOURCE_PREFIX}root/cimv2/*"));
+        header.selectors.push(("__CimNamespace".to_owned(), "root".to_owned()));
+        cim_to_wmi(&mut header);
+        assert_eq!(header.resource_uri, format!("{WMI_RESOURCE_PREFIX}root/cimv2/*"));
+        assert_eq!(header.selectors, [("Handle".to_owned(), "4".to_owned())]);
     }
 
     fn settings() -> Settings {

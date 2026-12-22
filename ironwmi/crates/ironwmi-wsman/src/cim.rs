@@ -362,7 +362,7 @@ fn write_value(x: &mut String, prefix: &str, depth: usize, name: &str, value: &V
             let _ = write!(x, "<{prefix}:{name}>{}</{prefix}:{name}>", reference.epr_xml());
         }
         Value::Instance(instance) => {
-            let class = instance.class_name.as_deref().unwrap_or(name);
+            let class = escape(instance.class_name.as_deref().unwrap_or(name));
             // DSP0230: the properties of an embedded instance are in the namespace of its class.
             let inner = match &instance.resource_uri {
                 Some(uri) => {
@@ -570,6 +570,20 @@ mod tests {
         assert_eq!(instance.text("CommandLine"), Some("a<b"));
         assert_eq!(instance.text("Flags"), Some("3"));
         assert_eq!(instance.get("Nothing"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn the_class_of_an_embedded_instance_is_escaped() {
+        for uri in ["", "http://r/X"] {
+            let mut instance = Instance::new(r#"X"><p:Injected/><p:Y a=""#, uri);
+            if uri.is_empty() {
+                instance.resource_uri = None;
+            }
+            let xml = properties_xml("M_INPUT", "http://r/M", &[("In", Value::Instance(instance))]);
+            let element = parse(&xml).expect("well-formed");
+            assert_eq!(element.children.len(), 1, "{xml}");
+            assert!(element.children[0].children.is_empty(), "{xml}");
+        }
     }
 
     #[test]
