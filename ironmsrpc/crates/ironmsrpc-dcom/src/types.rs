@@ -154,6 +154,11 @@ impl StdObjRef {
     /// The client is asked not to ping the object.
     pub const SORF_NOPING: u32 = 0x0000_1000;
     pub const SIZE: usize = 40;
+
+    /// Whether the client keeps the object alive with pings ([MS-DCOM] 3.2.6.1).
+    pub const fn is_pinged(&self) -> bool {
+        self.flags & Self::SORF_NOPING == 0
+    }
 }
 
 ndr_struct! {

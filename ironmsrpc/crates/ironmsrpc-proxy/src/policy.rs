@@ -101,7 +101,7 @@ impl Policy {
         self
     }
 
-    /// Denies the associations that authenticate below `level`, or not at all.
+    /// Denies the associations that authenticate below `level`, or not at all, and their calls.
     #[must_use]
     pub fn require_auth_level(mut self, level: AuthLevel) -> Self {
         self.min_auth_level = Some(level);
@@ -147,6 +147,10 @@ impl Policy {
         let Some(interface) = request.interface else {
             return false;
         };
+        // Checked for each call too: a proxy that terminates the association asks nothing about the bind.
+        if self.min_auth_level.is_some_and(|min| request.auth_level < min) {
+            return false;
+        }
         if !self
             .interfaces
             .get(&interface)

@@ -74,7 +74,9 @@ impl<T: Transport> SrvsClient<T> {
             shares.extend(response.shares);
             match response.error {
                 error::SUCCESS => return Ok(shares),
-                error::MORE_DATA if progressed => resume = response.resume_handle,
+                error::MORE_DATA if progressed && moves_on(resume, response.resume_handle) => {
+                    resume = response.resume_handle;
+                }
                 status => {
                     return Err(Error::Status {
                         operation: "NetrShareEnum",
@@ -102,7 +104,7 @@ impl<T: Transport> SrvsClient<T> {
             entries.extend(page.entries);
             match page.error {
                 error::SUCCESS => return Ok(entries),
-                error::MORE_DATA if progressed => resume = page.resume_handle,
+                error::MORE_DATA if progressed && moves_on(resume, page.resume_handle) => resume = page.resume_handle,
                 status => return Err(Error::Status { operation, status }),
             }
         }
@@ -196,4 +198,10 @@ impl<T: Transport> SrvsClient<T> {
         check("NetrRemoteTOD", status)?;
         tod.ok_or_else(|| missing("NetrRemoteTOD"))
     }
+}
+
+/// Whether an enumeration goes on from `next`: without a new resume handle, the server would send the same page for
+/// ever.
+fn moves_on(resume: Option<u32>, next: Option<u32>) -> bool {
+    next.is_some() && next != resume
 }

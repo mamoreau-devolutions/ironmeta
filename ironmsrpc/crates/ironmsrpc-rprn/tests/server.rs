@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -125,6 +125,8 @@ struct State {
 struct Spooler {
     state: Mutex<State>,
     next_handle: AtomicU32,
+    /// `RpcEnumPorts` asks for a buffer of 4 GiB.
+    greedy: AtomicBool,
 }
 
 /// A flat buffer of fixed-size structures whose strings follow them, at offsets from their structure.
@@ -233,6 +235,7 @@ impl Spooler {
                 next_job: 6,
             }),
             next_handle: AtomicU32::new(1),
+            greedy: AtomicBool::new(false),
         }
     }
 
@@ -347,7 +350,13 @@ impl Spooler {
                 let level: u32 = d.read_value()?;
                 let _buffer: Option<Vec<u8>> = d.read_value()?;
                 let offered: u32 = d.read_value()?;
-                if level == 1 {
+                if self.greedy.load(Ordering::Relaxed) {
+                    assert_eq!(offered, 0, "the client sent the buffer");
+                    e.write_value(&None::<Vec<u8>>).unwrap();
+                    e.write_value(&u32::MAX).unwrap();
+                    e.write_value(&0u32).unwrap();
+                    e.write_value(&error::INSUFFICIENT_BUFFER).unwrap();
+                } else if level == 1 {
                     let mut flat = Flat::new(PORTS.len(), 4);
                     for (i, port) in PORTS.iter().enumerate() {
                         flat.string(i, 0, Some(port));
@@ -626,6 +635,10 @@ async fn exercise<T: Transport>(client: &PrintClient<T>, spooler: &Spooler) {
     assert_eq!(status_of(arm.unwrap_err()), INVALID_ENVIRONMENT);
 
     assert_eq!(client.enum_ports().await.unwrap(), PORTS);
+    // The client would send a buffer of the size a server asks for: 4 GiB here.
+    spooler.greedy.store(true, Ordering::Relaxed);
+    assert!(matches!(client.enum_ports().await, Err(Error::Protocol(_))));
+    spooler.greedy.store(false, Ordering::Relaxed);
 
     // The print server, then printers by full and short names.
     let server = client

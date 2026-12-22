@@ -106,7 +106,8 @@ impl<T: Transport> SamClient<T> {
             entries.extend(response.entries);
             match response.status {
                 status::SUCCESS => return Ok(entries),
-                status::MORE_ENTRIES if progressed => context = response.context,
+                // Without a new context, the server would send the same page for ever.
+                status::MORE_ENTRIES if progressed && response.context != context => context = response.context,
                 status => return Err(Error::Status { operation, status }),
             }
         }

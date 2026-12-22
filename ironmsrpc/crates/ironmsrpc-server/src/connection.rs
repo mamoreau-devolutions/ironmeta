@@ -304,7 +304,9 @@ impl ServerConnection {
                     }
                     PduBody::AlterContext(alter) => self.alter_context(call_id, &alter, pdu.auth),
                     PduBody::Auth3 => self.auth3(pdu.auth),
-                    PduBody::CoCancel | PduBody::Orphaned => {
+                    // The client asks for the call to end early, and waits for its answer: it goes on.
+                    PduBody::CoCancel => Ok(Vec::new()),
+                    PduBody::Orphaned => {
                         // The call is abandoned; its fragments so far are dropped.
                         let partial = self.partial.remove(&call_id);
                         Ok(if partial.is_some_and(|p| p.streaming) {

@@ -462,12 +462,29 @@ impl DcomServer {
                     };
                     return response.to_stub(syntax).map_err(bad);
                 }
+                // An unknown OID fails the ping of a set that exists; a new set leaves it out.
+                let (known, unknown): (Vec<u64>, Vec<u64>) = request
+                    .add_to_set
+                    .iter()
+                    .partition(|oid| state.objects.contains_key(oid));
+                if request.set_id != 0 && !unknown.is_empty() {
+                    if let Some(set) = state.sets.get_mut(&set_id) {
+                        set.oids.extend(known);
+                    }
+                    drop(state);
+                    let response = ComplexPingResponse {
+                        set_id,
+                        ping_backoff_factor: 0,
+                        status: 1911,
+                    };
+                    return response.to_stub(syntax).map_err(bad);
+                }
                 let set = state.sets.entry(set_id).or_insert_with(|| PingSet {
                     oids: BTreeSet::new(),
                     pinged: Instant::now(),
                 });
                 set.pinged = Instant::now();
-                set.oids.extend(&request.add_to_set);
+                set.oids.extend(known);
                 for oid in &request.del_from_set {
                     set.oids.remove(oid);
                 }

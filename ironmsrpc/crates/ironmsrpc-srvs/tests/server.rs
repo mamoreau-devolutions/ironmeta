@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -34,6 +34,8 @@ fn text(s: Option<WideString>) -> String {
 struct Srvsvc {
     shares: Mutex<Vec<ShareInfo2>>,
     enum_calls: AtomicUsize,
+    /// `NetrShareEnum` gives its first page again and again.
+    stuck: AtomicBool,
 }
 
 impl Srvsvc {
@@ -67,6 +69,7 @@ impl Srvsvc {
                 share("print", share_type::PRINTQ, "Printer", ""),
             ]),
             enum_calls: AtomicUsize::new(0),
+            stuck: AtomicBool::new(false),
         }
     }
 
@@ -88,10 +91,17 @@ impl Srvsvc {
         let _server: Option<WideString> = d.read_value()?;
         let request: ShareEnumStruct = d.read_value()?;
         let _max_length: u32 = d.read_value()?;
-        let resume: Option<u32> = d.read_value()?;
+        let mut resume: Option<u32> = d.read_value()?;
+        let stuck = self.stuck.load(Ordering::SeqCst);
+        if stuck {
+            resume = Some(0);
+        }
         let shares = self.shares.lock().unwrap().clone();
         let total = u32::try_from(shares.len()).unwrap();
-        let (page, next, result) = Self::page(&shares, resume);
+        let (page, mut next, result) = Self::page(&shares, resume);
+        if stuck {
+            next = Some(0);
+        }
         let count = u32::try_from(page.len()).unwrap();
         let share_info = match request.share_info {
             ShareEnumUnion::Level2(_) => ShareEnumUnion::Level2(Some(ShareInfo2Container {
@@ -382,6 +392,15 @@ async fn srvsvc_against_the_test_server() {
         let shares = client.enum_shares(2).await.unwrap();
         assert_eq!(shares[3].path.as_deref(), Some("D:\\data"));
         assert_eq!(shares[3].current_uses, Some(1));
+
+        // A server that never moves on: the client asked for ever, and kept every page.
+        srvsvc.stuck.store(true, Ordering::SeqCst);
+        let stuck = tokio::time::timeout(std::time::Duration::from_secs(10), client.enum_shares(1)).await;
+        srvsvc.stuck.store(false, Ordering::SeqCst);
+        match stuck.expect("the enumeration ends") {
+            Err(Error::Status { status, .. }) => assert_eq!(status, error::MORE_DATA),
+            other => panic!("an enumeration that repeats its page: {other:?}"),
+        }
 
         let data = client.share_info("DATA", 2).await.unwrap();
         assert_eq!((data.name.as_str(), data.remark.as_str()), ("data", "Team data"));

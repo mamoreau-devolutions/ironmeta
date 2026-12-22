@@ -72,7 +72,9 @@ impl<T: Transport> WkstClient<T> {
             users.extend(response.users);
             match response.error {
                 error::SUCCESS => return Ok(users),
-                error::MORE_DATA if progressed => resume = response.resume_handle,
+                error::MORE_DATA if progressed && moves_on(resume, response.resume_handle) => {
+                    resume = response.resume_handle;
+                }
                 status => {
                     return Err(Error::Status {
                         operation: "NetrWkstaUserEnum",
@@ -112,7 +114,7 @@ impl<T: Transport> WkstClient<T> {
             transports.extend(page);
             match status {
                 error::SUCCESS => return Ok(transports),
-                error::MORE_DATA if progressed => resume = next,
+                error::MORE_DATA if progressed && moves_on(resume, next) => resume = next,
                 status => {
                     return Err(Error::Status {
                         operation: "NetrWkstaTransportEnum",
@@ -140,4 +142,10 @@ impl<T: Transport> WkstClient<T> {
         }
         Ok(names)
     }
+}
+
+/// Whether an enumeration goes on from `next`: without a new resume handle, the server would send the same page for
+/// ever.
+fn moves_on(resume: Option<u32>, next: Option<u32>) -> bool {
+    next.is_some() && next != resume
 }

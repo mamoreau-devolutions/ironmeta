@@ -87,7 +87,10 @@ enum CallState {
     /// Forwarded: the server's answer is followed.
     Forwarded {
         info: RequestInfo,
+        /// The response so far, when it is reassembled for the filter.
         response: Option<Vec<u8>>,
+        /// The response was too long to keep.
+        too_long: bool,
     },
     /// Denied: the remaining fragments are dropped; `close` once the last one is in.
     Dropped { close: bool },
@@ -97,7 +100,9 @@ enum CallState {
 #[derive(Debug)]
 struct Offer {
     contexts: Vec<ContextElement>,
-    /// The security context an alter_context asks for, with its `auth_context_id`.
+    /// Whether it is a bind.
+    bind: bool,
+    /// The security context it asks for, with its `auth_context_id`.
     auth: Option<(u32, AuthType, AuthLevel)>,
 }
 
@@ -107,13 +112,15 @@ pub struct Relay<F: Filter> {
     contexts: HashMap<u16, Context>,
     /// The contexts offered by each bind or alter_context in flight.
     offers: HashMap<u32, Offer>,
-    /// What the client bound with.
+    /// What the client bound with, once the server accepted it.
     auth: Option<(AuthType, AuthLevel)>,
-    /// The security contexts by `auth_context_id`: the bind's, and those of the alter_contexts the server
-    /// accepted. One it refused does not count, or a client could pass clear stubs off as sealed ones.
+    /// The security contexts by `auth_context_id`: those of the bind and alter_contexts the server accepted. One
+    /// that it or the filter refused does not count, or a client could pass clear stubs off as sealed ones.
     auth_contexts: HashMap<u32, (AuthType, AuthLevel)>,
     /// The bytes of the PDUs in [`CallState::Holding`].
     held: usize,
+    /// The bytes of the responses being reassembled.
+    kept: usize,
     /// Largest fragment the server receives.
     max_server_recv: u16,
     calls: HashMap<u32, CallState>,
@@ -140,6 +147,7 @@ impl<F: Filter> Relay<F> {
             auth: None,
             auth_contexts: HashMap::new(),
             held: 0,
+            kept: 0,
             max_server_recv: DEFAULT_MAX_FRAG,
             calls: HashMap::new(),
             reassemble_responses: false,
@@ -162,7 +170,7 @@ impl<F: Filter> Relay<F> {
         &mut self.filter
     }
 
-    /// The security package and level of the association, once the client bound with one.
+    /// The security package and level of the association, once the server accepted a bind with one.
     pub fn auth(&self) -> Option<(AuthType, AuthLevel)> {
         self.auth
     }
@@ -179,10 +187,43 @@ impl<F: Filter> Relay<F> {
     /// Forgets a call, and what is held of it.
     fn forget(&mut self, call_id: u32) -> Option<CallState> {
         let call = self.calls.remove(&call_id);
-        if let Some(CallState::Holding { fragments, .. }) = &call {
-            self.held = self.held.saturating_sub(fragments.iter().map(Vec::len).sum());
+        match &call {
+            Some(CallState::Holding { fragments, .. }) => {
+                self.held = self.held.saturating_sub(fragments.iter().map(Vec::len).sum());
+            }
+            Some(CallState::Forwarded {
+                response: Some(response),
+                ..
+            }) => self.kept = self.kept.saturating_sub(response.len()),
+            _ => {}
         }
         call
+    }
+
+    /// Refuses the binds and alter_contexts that could make the relay and the server disagree about a context, and
+    /// calls of one interface pass for those of another: a call ID that is in use, whose answer could be taken for
+    /// another's, and a context ID with another interface than the one it has, or is being given.
+    fn check_offer(&self, call_id: u32, offered: &[ContextElement]) -> RelayResult<()> {
+        if self.offers.contains_key(&call_id) || self.calls.contains_key(&call_id) {
+            return Err(RelayError::Protocol(format!("call ID {call_id} is in use")));
+        }
+        for (index, element) in offered.iter().enumerate() {
+            let same_id = self
+                .offers
+                .values()
+                .flat_map(|offer| &offer.contexts)
+                .chain(offered.iter().take(index))
+                .filter(|other| other.context_id == element.context_id)
+                .map(|other| other.abstract_syntax);
+            let current = self.contexts.get(&element.context_id).map(|c| c.interface);
+            if same_id.chain(current).any(|other| other != element.abstract_syntax) {
+                return Err(RelayError::Protocol(format!(
+                    "context {} is given another interface",
+                    element.context_id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// A PDU from the client.
@@ -192,13 +233,7 @@ impl<F: Filter> Relay<F> {
         match decoded.body {
             PduBody::Bind(ref bind) | PduBody::AlterContext(ref bind) => {
                 let alter_context = matches!(decoded.body, PduBody::AlterContext(_));
-                if let Some(auth) = &decoded.auth
-                    && !alter_context
-                {
-                    self.auth = Some((auth.auth_type, auth.auth_level));
-                    self.auth_contexts
-                        .insert(auth.context_id, (auth.auth_type, auth.auth_level));
-                }
+                self.check_offer(call_id, &bind.contexts)?;
                 // Each interface once, though it is offered in one context per transfer syntax.
                 let mut interfaces: Vec<SyntaxId> = Vec::new();
                 for context in &bind.contexts {
@@ -234,15 +269,12 @@ impl<F: Filter> Relay<F> {
                         close: false,
                     });
                 }
-                let auth = decoded
-                    .auth
-                    .as_ref()
-                    .filter(|_| alter_context)
-                    .map(|a| (a.context_id, a.auth_type, a.auth_level));
+                let auth = decoded.auth.as_ref().map(|a| (a.context_id, a.auth_type, a.auth_level));
                 self.offers.insert(
                     call_id,
                     Offer {
                         contexts: bind.contexts.clone(),
+                        bind: !alter_context,
                         auth,
                     },
                 );
@@ -254,12 +286,36 @@ impl<F: Filter> Relay<F> {
             }
             PduBody::Request(ref request) => self.request(pdu, &decoded, request),
             PduBody::CoCancel | PduBody::Orphaned => {
+                let orphaned = matches!(decoded.body, PduBody::Orphaned);
                 // A held or dropped call never reached the server.
-                match self.calls.get(&call_id) {
-                    Some(CallState::Holding { .. } | CallState::Dropped { .. }) => {
+                match self.calls.get_mut(&call_id) {
+                    Some(CallState::Holding { info, .. }) if orphaned => {
+                        // The server misses protected PDUs: it would reject the next one.
+                        let close = info.visibility != StubVisibility::Clear;
                         self.forget(call_id);
+                        Ok(Output {
+                            close,
+                            ..Output::default()
+                        })
+                    }
+                    Some(CallState::Dropped { close }) if orphaned => {
+                        let close = *close;
+                        self.forget(call_id);
+                        Ok(Output {
+                            close,
+                            ..Output::default()
+                        })
+                    }
+                    // A cancel asks for the call to end early: it goes on, and is answered.
+                    Some(CallState::Holding { fragments, .. }) => {
+                        if self.held + pdu.len() > MAX_HELD {
+                            return Err(RelayError::Protocol(String::from("too many requests to hold")));
+                        }
+                        self.held += pdu.len();
+                        fragments.push(pdu.to_vec());
                         Ok(Output::default())
                     }
+                    Some(CallState::Dropped { .. }) => Ok(Output::default()),
                     _ => Ok(Output {
                         to_server: vec![pdu.to_vec()],
                         to_client: Vec::new(),
@@ -283,6 +339,10 @@ impl<F: Filter> Relay<F> {
                     "call {call_id} starts again before its last fragment"
                 )));
             }
+            if self.offers.contains_key(&call_id) {
+                return Err(RelayError::Protocol(format!("call ID {call_id} is in use")));
+            }
+            self.forget(call_id);
             let context = self.contexts.get(&request.context_id).copied();
             let level = self.level(pdu);
             let info = RequestInfo {
@@ -386,8 +446,7 @@ impl<F: Filter> Relay<F> {
         };
         match verdict {
             Verdict::Allow => {
-                self.calls
-                    .insert(call_id, CallState::Forwarded { info, response: None });
+                self.forwarded(info);
                 Ok(held.map(|fragments| Output {
                     to_server: fragments,
                     to_client: Vec::new(),
@@ -412,8 +471,7 @@ impl<F: Filter> Relay<F> {
             }
             Verdict::Rewrite(stub) => {
                 let fragments = self.fragments(&info, &stub)?;
-                self.calls
-                    .insert(call_id, CallState::Forwarded { info, response: None });
+                self.forwarded(info);
                 Ok(Some(Output {
                     to_server: fragments,
                     to_client: Vec::new(),
@@ -421,6 +479,16 @@ impl<F: Filter> Relay<F> {
                 }))
             }
         }
+    }
+
+    fn forwarded(&mut self, info: RequestInfo) {
+        let call_id = info.call_id;
+        let state = CallState::Forwarded {
+            info,
+            response: None,
+            too_long: false,
+        };
+        self.calls.insert(call_id, state);
     }
 
     /// The fragments of an unprotected request.
@@ -462,6 +530,10 @@ impl<F: Filter> Relay<F> {
                     self.max_server_recv = ack.max_recv_frag;
                 }
                 if let Some(offered) = self.offers.remove(&call_id) {
+                    if offered.bind {
+                        self.auth = offered.auth.map(|(_, auth_type, auth_level)| (auth_type, auth_level));
+                        self.auth_contexts.clear();
+                    }
                     if let Some((context_id, auth_type, auth_level)) = offered.auth {
                         // A further leg of a context's exchange does not change its level.
                         self.auth_contexts.entry(context_id).or_insert((auth_type, auth_level));
@@ -485,14 +557,22 @@ impl<F: Filter> Relay<F> {
             PduBody::Response(_) => {
                 let reassemble = self.reassemble_responses;
                 let sealed = StubVisibility::of(self.level(&decoded)) == StubVisibility::Sealed;
-                if let Some(CallState::Forwarded { response, .. }) = self.calls.get_mut(&call_id) {
-                    if reassemble && !sealed {
-                        response
-                            .get_or_insert_with(Vec::new)
-                            .extend_from_slice(decoded.stub_data().unwrap_or_default());
+                if let Some(CallState::Forwarded { response, too_long, .. }) = self.calls.get_mut(&call_id) {
+                    if reassemble && !sealed && !*too_long {
+                        let data = decoded.stub_data().unwrap_or_default();
+                        let kept = response.get_or_insert_with(Vec::new);
+                        if kept.len() + data.len() > MAX_HELD_STUB || self.kept + data.len() > MAX_HELD {
+                            tracing::warn!(call_id, "a response too long to give to the filter");
+                            self.kept = self.kept.saturating_sub(kept.len());
+                            *response = None;
+                            *too_long = true;
+                        } else {
+                            self.kept += data.len();
+                            kept.extend_from_slice(data);
+                        }
                     }
                     if decoded.is_last_frag()
-                        && let Some(CallState::Forwarded { info, response }) = self.calls.remove(&call_id)
+                        && let Some(CallState::Forwarded { info, response, .. }) = self.forget(call_id)
                     {
                         self.filter.on_response(&info, Ok(response.as_deref()));
                     }
@@ -501,7 +581,7 @@ impl<F: Filter> Relay<F> {
             PduBody::Fault(fault) => {
                 // An alter_context may be answered by a fault.
                 self.offers.remove(&call_id);
-                if let Some(CallState::Forwarded { info, .. }) = self.calls.remove(&call_id) {
+                if let Some(CallState::Forwarded { info, .. }) = self.forget(call_id) {
                     self.filter.on_response(&info, Err(fault.status));
                 }
             }
@@ -718,6 +798,154 @@ mod tests {
             }
             assert_eq!(seen[1], (AuthLevel::NONE, Some(b"clear".to_vec())));
         }
+    }
+
+    const A: SyntaxId = SyntaxId::new(ironmsrpc_core::Uuid::new(0xA, 0, 0, [0; 8]), 1, 0);
+    const B: SyntaxId = SyntaxId::new(ironmsrpc_core::Uuid::new(0xB, 0, 0, [0; 8]), 1, 0);
+
+    fn offer(contexts: &[(u16, SyntaxId)]) -> ironmsrpc_pdu::Bind {
+        ironmsrpc_pdu::Bind {
+            max_xmit_frag: 4280,
+            max_recv_frag: 4280,
+            assoc_group_id: 0,
+            contexts: contexts
+                .iter()
+                .map(|(context_id, interface)| ContextElement {
+                    context_id: *context_id,
+                    abstract_syntax: *interface,
+                    transfer_syntaxes: vec![ironmsrpc_pdu::NDR20],
+                })
+                .collect(),
+        }
+    }
+
+    fn bind_pdu(call_id: u32, contexts: &[(u16, SyntaxId)]) -> Vec<u8> {
+        encode_vec(&Pdu::new(call_id, PduBody::Bind(offer(contexts)))).unwrap()
+    }
+
+    fn alter_pdu(call_id: u32, contexts: &[(u16, SyntaxId)]) -> Vec<u8> {
+        encode_vec(&Pdu::new(call_id, PduBody::AlterContext(offer(contexts)))).unwrap()
+    }
+
+    fn ack(call_id: u32, accepted: usize) -> Vec<u8> {
+        let ack = ironmsrpc_pdu::BindAck {
+            max_xmit_frag: 4280,
+            max_recv_frag: 4280,
+            assoc_group_id: 1,
+            secondary_address: String::new(),
+            results: vec![ironmsrpc_pdu::ContextResult::accepted(ironmsrpc_pdu::NDR20); accepted],
+        };
+        encode_vec(&Pdu::new(call_id, PduBody::BindAck(ack))).unwrap()
+    }
+
+    /// The server's answer to one alter_context was read with the contexts of the next one, sent with the same call
+    /// ID: a context of a forbidden interface passed for one of the interface allowed.
+    #[test]
+    fn a_context_cannot_pass_for_another_interface() {
+        let bound = || {
+            let mut relay = Relay::new(crate::Policy::new().allow_interface(A));
+            relay.from_client(&bind_pdu(1, &[(0, A)])).unwrap();
+            relay.from_server(&ack(1, 1)).unwrap();
+            relay
+        };
+        // The same call ID twice.
+        let mut relay = bound();
+        relay.from_client(&alter_pdu(5, &[(10, B), (11, A)])).unwrap();
+        assert!(relay.from_client(&alter_pdu(5, &[(10, A)])).is_err());
+        assert!(relay.from_client(&pdu(5, b"")).is_err());
+        // The same context, in another call: in flight, bound, and twice in one offer.
+        assert!(relay.from_client(&alter_pdu(6, &[(10, A)])).is_err());
+        assert!(bound().from_client(&alter_pdu(5, &[(0, B), (1, A)])).is_err());
+        assert!(bound().from_client(&alter_pdu(5, &[(1, B), (1, A)])).is_err());
+        // Offered again as it is, as each leg of an authentication does.
+        let mut relay = bound();
+        relay.from_client(&alter_pdu(5, &[(0, A)])).unwrap();
+        relay.from_server(&ack(5, 1)).unwrap();
+        relay.from_client(&alter_pdu(5, &[(0, A), (1, A)])).unwrap();
+    }
+
+    /// The level of a bind that was refused does not hide the stubs of the next one.
+    #[test]
+    fn a_refused_bind_leaves_no_authentication() {
+        struct OnlyA(Seen);
+        impl Filter for OnlyA {
+            fn on_bind(&mut self, bind: &BindInfo) -> bool {
+                bind.interfaces.contains(&A)
+            }
+
+            fn wants_stub(&mut self, info: &RequestInfo) -> bool {
+                self.0.wants_stub(info)
+            }
+
+            fn on_request(&mut self, info: &RequestInfo, stub: Option<&[u8]>) -> Verdict {
+                self.0.on_request(info, stub)
+            }
+        }
+        let mut relay = Relay::new(OnlyA(Seen::default()));
+        let sealed = with_auth(Pdu::new(1, PduBody::Bind(offer(&[(0, B)]))), AuthLevel::PKT_PRIVACY, 0);
+        assert!(relay.from_client(&sealed).unwrap().to_server.is_empty());
+        relay.from_client(&bind_pdu(2, &[(0, A)])).unwrap();
+        relay.from_server(&ack(2, 1)).unwrap();
+        relay.from_client(&pdu(3, b"clear")).unwrap();
+        assert_eq!(relay.filter().0.0, [(AuthLevel::NONE, Some(b"clear".to_vec()))]);
+    }
+
+    fn fragment(call_id: u32, flags: PfcFlags, stub: &[u8]) -> Vec<u8> {
+        let request = Request {
+            alloc_hint: 0,
+            context_id: 0,
+            opnum: 1,
+            object: None,
+            stub_data: stub.to_vec(),
+        };
+        encode_vec(&Pdu::new(call_id, PduBody::Request(request)).with_flags(flags)).unwrap()
+    }
+
+    /// A cancel leaves a held call as it is, and follows it; an orphaned one is dropped, and ends a connection whose
+    /// packets are numbered.
+    #[test]
+    fn held_calls_cancelled_and_orphaned() {
+        let mut relay = Relay::new(Seen::default());
+        let cancel = encode_vec(&Pdu::new(1, PduBody::CoCancel)).unwrap();
+        relay.from_client(&fragment(1, PfcFlags::FIRST_FRAG, b"ab")).unwrap();
+        assert_eq!(relay.from_client(&cancel).unwrap(), Output::default());
+        let output = relay.from_client(&fragment(1, PfcFlags::LAST_FRAG, b"cd")).unwrap();
+        assert_eq!(output.to_server.len(), 3);
+        assert_eq!(relay.filter().0, [(AuthLevel::NONE, Some(b"abcd".to_vec()))]);
+        assert_eq!(relay.held, 0);
+
+        let orphaned = encode_vec(&Pdu::new(2, PduBody::Orphaned)).unwrap();
+        for (level, close) in [(None, false), (Some(AuthLevel::PKT_INTEGRITY), true)] {
+            let mut relay = Relay::new(Seen::default());
+            relay.auth = level.map(|level| (AuthType::WINNT, level));
+            relay.from_client(&fragment(2, PfcFlags::FIRST_FRAG, b"ab")).unwrap();
+            let output = relay.from_client(&orphaned).unwrap();
+            assert_eq!((output.close, output.to_server.len()), (close, 0));
+            assert_eq!(relay.held, 0);
+        }
+    }
+
+    /// A response that never ends was kept whole for the filter.
+    #[test]
+    fn responses_kept_for_the_filter_are_bounded() {
+        let mut relay = Relay::new(crate::AllowAll).with_response_stubs();
+        relay.from_client(&pdu(1, b"")).unwrap();
+        let response = ironmsrpc_pdu::Response {
+            alloc_hint: 0,
+            context_id: 0,
+            cancel_count: 0,
+            stub_data: vec![0; 60_000],
+        };
+        let part = |flags| encode_vec(&Pdu::new(1, PduBody::Response(response.clone())).with_flags(flags)).unwrap();
+        let middle = part(PfcFlags::empty());
+        relay.from_server(&part(PfcFlags::FIRST_FRAG)).unwrap();
+        for _ in 0..MAX_HELD_STUB / 60_000 + 2 {
+            assert_eq!(relay.from_server(&middle).unwrap().to_client.len(), 1);
+            assert!(relay.kept <= MAX_HELD_STUB);
+        }
+        assert_eq!(relay.kept, 0);
+        relay.from_server(&part(PfcFlags::LAST_FRAG)).unwrap();
+        assert!(relay.calls.is_empty());
     }
 
     #[test]

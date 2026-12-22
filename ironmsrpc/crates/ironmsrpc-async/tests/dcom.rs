@@ -14,7 +14,9 @@ use common::Compat;
 use ironmsrpc_async::Error;
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, LocalBoxFuture, SspiProvider};
 use ironmsrpc_async::dcom::{Connect, DcomClient, orpc_this};
-use ironmsrpc_async::dcom_pdu::{DualStringArray, IID_IUNKNOWN, ObjRef, ObjRefKind, OrpcResponse, orpc_request};
+use ironmsrpc_async::dcom_pdu::{
+    DualStringArray, IID_IUNKNOWN, ObjRef, ObjRefKind, OrpcResponse, StdObjRef, orpc_request,
+};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -273,6 +275,60 @@ async fn dcom_through_a_policy() {
 /// Connections are shared as a Windows client shares them: one object resolver connection for the activations,
 /// OXID resolutions and pings, one connection per object exporter for all its objects. In a browser each connection
 /// is a JMUX channel and, with Kerberos, a logon through the KDC proxy.
+/// An object that is gone does not cost the others a ping.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_that_is_gone_costs_no_ping() {
+    let (address, server) = start_server().await;
+    let (dcom, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
+    let kept = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
+    assert!(dcom.ping().await.unwrap());
+
+    // The set exists when a second object joins it, whose references another client gave back.
+    let gone = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
+    let (other, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
+    other
+        .unmarshal(&objref_of(&gone, 0))
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    assert_eq!(server.live_objects(), 1);
+    assert!(dcom.ping().await.expect("a ping of the objects that remain"));
+    assert!(server.pinged_oids().contains(&kept.oid()));
+    drop(gone);
+}
+
+fn objref_of(object: &ironmsrpc_async::dcom::ComObject<TestConnect>, flags: u32) -> ObjRef {
+    ObjRef {
+        iid: IID_IADDER,
+        kind: ObjRefKind::Standard {
+            std: StdObjRef {
+                flags,
+                ..*object.std_objref()
+            },
+            resolver_address: DualStringArray::default(),
+        },
+    }
+}
+
+/// An object marked `SORF_NOPING` is not pinged.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_may_ask_for_no_ping() {
+    let (address, _server) = start_server().await;
+    let (dcom, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
+    let object = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
+    let (quiet, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
+    let unpinged = quiet
+        .unmarshal(&objref_of(&object, StdObjRef::SORF_NOPING))
+        .await
+        .unwrap();
+    assert_eq!(quiet.live_oids(), 0);
+    assert!(!quiet.ping().await.unwrap());
+    drop(unpinged);
+    drop(object);
+}
+
 /// Connections to the test server that the test can cut.
 struct Cuttable {
     address: SocketAddr,

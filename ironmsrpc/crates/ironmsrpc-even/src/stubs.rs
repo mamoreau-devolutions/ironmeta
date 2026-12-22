@@ -1,6 +1,6 @@
 //! The stubs of the eventlog methods this crate implements ([MS-EVEN] 3.1.4).
 
-use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, Uuid};
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, Uuid};
 use ironmsrpc_ndr::{
     ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, ndr_struct,
 };
@@ -71,18 +71,20 @@ ndr_struct! {
 }
 
 impl LogName {
-    fn new(name: &str) -> Self {
+    fn new(name: &str) -> EncodeResult<Self> {
         let units: Vec<u16> = name.encode_utf16().collect();
-        let length = u16::try_from(units.len() * 2).unwrap_or(u16::MAX - 1);
-        Self {
-            length,
-            maximum_length: length + 2,
+        // With its terminator, a counted string takes 65534 bytes at most.
+        let maximum_length = u16::try_from((units.len() + 1) * 2)
+            .map_err(|_| EncodeError::invalid_field("RPC_UNICODE_STRING", "Length", "longer than 32766 characters"))?;
+        Ok(Self {
+            length: maximum_length - 2,
+            maximum_length,
             buffer: Some(ConformantVaryingArray {
                 max_count: units.len() + 1,
                 offset: 0,
                 items: units,
             }),
-        }
+        })
     }
 }
 
@@ -90,7 +92,7 @@ impl LogName {
 pub fn open_elw_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(&None::<u16>)?;
-    e.write_value(&LogName::new(name))?;
+    e.write_value(&LogName::new(name)?)?;
     e.write_value(&RpcUnicodeString(None))?;
     e.write_value(&1u32)?;
     e.write_value(&1u32)?;
@@ -362,7 +364,7 @@ pub fn encode_record(record: &EventLogRecord) -> Vec<u8> {
 pub fn register_event_source_stub(syntax: NdrSyntax, source: &str) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(&None::<u16>)?;
-    e.write_value(&LogName::new(source))?;
+    e.write_value(&LogName::new(source)?)?;
     e.write_value(&RpcUnicodeString(None))?;
     e.write_value(&1u32)?;
     e.write_value(&1u32)?;
@@ -404,18 +406,18 @@ pub fn report_event_stub(syntax: NdrSyntax, handle: &ContextHandle, event: &NewE
     e.write_value(&event.event_id)?;
     e.write_value(&u16::try_from(event.strings.len()).unwrap_or(u16::MAX))?;
     e.write_value(&u32::try_from(event.data.len()).unwrap_or(u32::MAX))?;
-    e.write_value(&LogName::new(event.computer_name))?;
+    e.write_value(&LogName::new(event.computer_name)?)?;
     e.write_value(&None::<RpcSid>)?;
-    let strings: Option<Vec<InsertionString>> = (!event.strings.is_empty()).then(|| {
-        event
-            .strings
-            .iter()
-            .map(|s| InsertionString {
-                string: Some(LogName::new(s)),
+    let strings = event
+        .strings
+        .iter()
+        .map(|s| {
+            Ok(InsertionString {
+                string: Some(LogName::new(s)?),
             })
-            .collect()
-    });
-    e.write_value(&strings)?;
+        })
+        .collect::<EncodeResult<Vec<InsertionString>>>()?;
+    e.write_value(&(!strings.is_empty()).then_some(strings))?;
     e.write_value(&(!event.data.is_empty()).then(|| event.data.to_vec()))?;
     e.write_value(&0u16)?;
     e.write_value(&Some(0u32))?;

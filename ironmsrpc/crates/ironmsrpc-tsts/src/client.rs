@@ -147,14 +147,30 @@ impl<T: Transport> TerminalServicesClient<T> {
         Ok(session_type)
     }
 
-    /// The sessions with a user (not the listeners and services session), with their information.
+    /// The sessions with a user (not the listeners and services session), with their information. Sessions that end
+    /// in the meantime are left out.
     pub async fn user_sessions(&self) -> Result<Vec<SessionDetails>> {
         let mut details = Vec::new();
         for session in self.sessions().await? {
             if session.state == crate::state::LISTEN {
                 continue;
             }
-            let information = self.session_information(session.session_id).await?;
+            let information = match self.session_information(session.session_id).await {
+                Ok(information) => information,
+                Err(error @ Error::Status { .. }) => {
+                    // It may have ended since it was listed.
+                    let still_there = self
+                        .sessions()
+                        .await?
+                        .iter()
+                        .any(|s| s.session_id == session.session_id);
+                    if still_there {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if information.user_name.as_ref().is_some_and(|u| !u.0.is_empty()) {
                 details.push(SessionDetails { session, information });
             }

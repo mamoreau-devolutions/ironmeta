@@ -365,6 +365,9 @@ const DEFAULT_KDC_PORT: u16 = 88;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KdcClient;
 
+/// The longest KDC reply over TCP: tickets take some tens of kilobytes, with many groups.
+const MAX_KDC_REPLY: usize = 1024 * 1024;
+
 impl KdcClient {
     fn address(request: &NetworkRequest) -> sspi::Result<String> {
         let host = request
@@ -388,7 +391,10 @@ impl KdcClient {
         stream.write_all(&request.data).map_err(kdc_error)?;
         let mut len = [0u8; 4];
         stream.read_exact(&mut len).map_err(kdc_error)?;
-        let body_len = usize::try_from(u32::from_be_bytes(len)).map_err(|_| kdc_error_message("KDC reply too long"))?;
+        let body_len = usize::try_from(u32::from_be_bytes(len))
+            .ok()
+            .filter(|&len| len <= MAX_KDC_REPLY)
+            .ok_or_else(|| kdc_error_message("KDC reply too long"))?;
         let mut reply = vec![0u8; 4 + body_len];
         reply[..4].copy_from_slice(&len);
         stream.read_exact(&mut reply[4..]).map_err(kdc_error)?;

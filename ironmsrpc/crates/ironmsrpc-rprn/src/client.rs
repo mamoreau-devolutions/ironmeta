@@ -18,6 +18,18 @@ pub struct PrintClient<T: Transport> {
     rpc: RpcClient<T>,
 }
 
+/// The largest buffer a server may ask for: the request carries one of that size.
+const MAX_BUFFER: u32 = 64 * 1024 * 1024;
+
+fn buffer_size(operation: &str, needed: u32) -> Result<u32> {
+    if needed > MAX_BUFFER {
+        return Err(Error::Protocol(format!(
+            "{operation} asks for a buffer of {needed} bytes"
+        )));
+    }
+    Ok(needed)
+}
+
 fn check(operation: &'static str, status: u32) -> Result<()> {
     if status == error::SUCCESS {
         Ok(())
@@ -61,7 +73,7 @@ impl<T: Transport> PrintClient<T> {
             let (syntax, bytes) = self.call(opnum, |s| stub(s, size)).await?;
             let (buffer, needed, count, status) = enum_response(syntax, &bytes)?;
             match status {
-                error::INSUFFICIENT_BUFFER if needed > size => size = needed,
+                error::INSUFFICIENT_BUFFER if needed > size => size = buffer_size(operation, needed)?,
                 _ => {
                     check(operation, status)?;
                     return Ok((buffer, count));
@@ -128,7 +140,7 @@ impl<T: Transport> PrintClient<T> {
                 .await?;
             let (buffer, needed, status) = get_printer_response(syntax, &stub)?;
             match status {
-                error::INSUFFICIENT_BUFFER if needed > size => size = needed,
+                error::INSUFFICIENT_BUFFER if needed > size => size = buffer_size("RpcGetPrinter", needed)?,
                 _ => {
                     check("RpcGetPrinter", status)?;
                     return Ok(buffer);

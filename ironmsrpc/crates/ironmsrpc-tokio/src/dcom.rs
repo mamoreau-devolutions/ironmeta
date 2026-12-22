@@ -39,6 +39,10 @@ use crate::transport::TcpTransport;
 use crate::{Error, Result};
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
 
+/// `ComplexPing`'s answer when an OID added to a set that exists is unknown; a new set ignores those ([MS-DCOM]
+/// 3.1.2.5.1.3).
+const OR_INVALID_OID: u32 = 1911;
+
 /// How often the pinger pings by default: objects are collected after three missed periods of 120 s.
 pub const PING_PERIOD: Duration = Duration::from_secs(120);
 
@@ -333,7 +337,9 @@ impl DcomClient {
     }
 
     fn object(&self, exporter: Arc<Exporter>, iid: Uuid, std: StdObjRef) -> ComObject {
-        self.pinger.add(std.oid);
+        if std.is_pinged() {
+            self.pinger.add(std.oid);
+        }
         ComObject {
             dcom: self.clone(),
             exporter,
@@ -540,10 +546,16 @@ impl ComObject {
         self.exporter.ensure_context(iid).await;
     }
 
+    fn stop_pinging(&self) {
+        if self.std.is_pinged() {
+            self.dcom.pinger.remove(self.std.oid);
+        }
+    }
+
     /// Releases the references (`RemRelease`) and stops pinging the object.
     pub async fn release(mut self) -> Result<()> {
         self.released = true;
-        self.dcom.pinger.remove(self.std.oid);
+        self.stop_pinging();
         let refs = [RemInterfaceRef {
             ipid: self.std.ipid,
             public_refs: self.std.public_refs,
@@ -574,7 +586,7 @@ impl ComObject {
 impl Drop for ComObject {
     fn drop(&mut self) {
         if !self.released {
-            self.dcom.pinger.remove(self.std.oid);
+            self.stop_pinging();
         }
     }
 }
@@ -693,7 +705,13 @@ impl PingState {
                     None => return,
                 },
                 _ = interval.tick() => {
-                    match self.ping().await {
+                    let mut result = self.ping().await;
+                    if self.set_id != 0 && matches!(result, Err(Error::Status { status: OR_INVALID_OID, .. })) {
+                        // An object is gone. A new set takes the others, without waiting for the next period.
+                        self.restart_set();
+                        result = self.ping().await;
+                    }
+                    match result {
                         Ok(true) => {
                             self.successes.fetch_add(1, Ordering::Relaxed);
                         }
@@ -702,14 +720,19 @@ impl PingState {
                             tracing::warn!(%error, "DCOM ping failed");
                             // Reconnect next time, and send the whole set again in a new ping set.
                             self.client = None;
-                            self.set_id = 0;
-                            self.added = self.oids.keys().copied().collect();
-                            self.removed.clear();
+                            self.restart_set();
                         }
                     }
                 }
             }
         }
+    }
+
+    /// The next ping creates a new set, with every OID.
+    fn restart_set(&mut self) {
+        self.set_id = 0;
+        self.added = self.oids.keys().copied().collect();
+        self.removed.clear();
     }
 
     /// Pings the set; returns `false` when there is nothing to ping.

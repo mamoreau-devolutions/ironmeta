@@ -24,7 +24,7 @@ use ironmsrpc_tokio::{
     Error, RpcClient, StreamTransport, StreamingResponse, Transport, TransportReader, TransportWriter,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::filter::{ClientIdentity, Filter, RequestInfo, StubVisibility, Verdict};
 use crate::relay::{MAX_HELD_STUB, Output, Relay};
@@ -340,31 +340,29 @@ where
     let mut connection = ServerConnection::new(Arc::new(inbound), 0x5150);
     // Every request comes fragment by fragment: one whose stub the filter does not want streams to the server.
     connection.set_streaming(Arc::new(|_, _| true));
-    let (mut reader, mut writer) = client.split();
-    let mut pending = VecDeque::new();
+    let (client_reader, mut writer) = client.split();
+    // Read on a task of its own, so that the client is heard while the server is waited for.
+    let (pdus, reader) = mpsc::channel(READ_AHEAD);
+    let _reading = AbortOnDrop(tokio::spawn(read_pdus(client_reader, pdus)));
     // The verified client and the filter's answer about it, from the first call on.
     let mut client_checked: Option<(Option<ClientIdentity>, bool)> = None;
     let mut inbound = Inbound {
         connection: &mut connection,
-        reader: &mut reader,
-        pending: &mut pending,
+        reader,
+        pending: VecDeque::new(),
+        waiting: 0,
+        searched: 0,
     };
     loop {
-        let event = match inbound.pending.pop_front() {
+        let event = match inbound.pop() {
             Some(event) => event,
-            None => {
-                let pdu = match inbound.reader.receive().await {
-                    Ok(pdu) => pdu,
-                    Err(Error::Closed) => return Ok(()),
-                    Err(error) => return Err(error.into()),
-                };
-                let events = inbound
-                    .connection
-                    .receive(&pdu)
-                    .map_err(|e| ProxyError::Protocol(e.to_string()))?;
-                inbound.pending.extend(events);
-                continue;
-            }
+            None => match inbound.read().await? {
+                Some(pdu) => {
+                    inbound.take(&pdu)?;
+                    continue;
+                }
+                None => return Ok(()),
+            },
         };
         let (call, stub, streamed) = match event {
             Event::Send(pdu) => {
@@ -438,12 +436,16 @@ where
                 Verdict::Deny(status) => Err(status),
             };
             let result = match stub {
-                Ok(stub) => match outbound.association(identity.as_ref(), &interfaces).await {
-                    Ok(association) => {
+                Ok(stub) => {
+                    let forwarded = inbound.attend(async {
+                        let association = outbound.association(identity.as_ref(), &interfaces).await?;
                         forward(association, &call.context.interface, call.context.syntax, &info, &stub).await
+                    });
+                    match forwarded.await? {
+                        Some(result) => result,
+                        None => return Ok(()),
                     }
-                    Err(status) => Err(status),
-                },
+                }
                 Err(status) => Err(status),
             };
             filter.on_response(&info, result.as_ref().map(|s| Some(s.as_slice())).map_err(|s| *s));
@@ -465,7 +467,13 @@ where
             }
         };
         let association = match denied {
-            None => outbound.association(identity.as_ref(), &interfaces).await,
+            None => match inbound
+                .attend(outbound.association(identity.as_ref(), &interfaces))
+                .await?
+            {
+                Some(association) => association,
+                None => return Ok(()),
+            },
             Some(status) => Err(status),
         };
         let result = match association {
@@ -492,12 +500,51 @@ where
     }
 }
 
+/// The PDUs read ahead of their handling.
+const READ_AHEAD: usize = 8;
+
+/// The most that waits for the end of a call, in bytes.
+const MAX_WAITING: usize = MAX_HELD_STUB;
+
+/// What an event that waits takes.
+fn waiting_size(event: &Event) -> usize {
+    let data = match event {
+        Event::Send(data) | Event::StreamPart { stub: data, .. } => data.len(),
+        Event::Call(call) | Event::StreamStart { call, .. } => call.stub.len(),
+        Event::StreamAborted { .. } | Event::Close => 0,
+    };
+    data + size_of::<Event>()
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads PDUs until the connection fails or nobody wants them.
+async fn read_pdus<R: TransportReader>(mut reader: R, pdus: mpsc::Sender<ironmsrpc_tokio::Result<Vec<u8>>>) {
+    loop {
+        let pdu = reader.receive().await;
+        let ended = pdu.is_err();
+        if pdus.send(pdu).await.is_err() || ended {
+            return;
+        }
+    }
+}
+
 /// What the proxy reads of the client's side of a terminated association.
-struct Inbound<'a, R> {
+struct Inbound<'a> {
     connection: &'a mut ServerConnection,
-    reader: &'a mut R,
-    /// Events read, not handled yet (those of other calls, while one streams).
-    pending: &'a mut VecDeque<Event>,
+    reader: mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>,
+    /// Events read, not handled yet (those of other calls, while one goes on).
+    pending: VecDeque<Event>,
+    /// What `pending` takes ([`waiting_size`]).
+    waiting: usize,
+    /// How many of the first events of `pending` are known not to be of the call being streamed.
+    searched: usize,
 }
 
 /// The next piece of a streamed request.
@@ -510,7 +557,55 @@ enum Part {
     Closed,
 }
 
-impl<R: TransportReader> Inbound<'_, R> {
+impl Inbound<'_> {
+    /// The next event to handle.
+    fn pop(&mut self) -> Option<Event> {
+        self.searched = 0;
+        let event = self.pending.pop_front()?;
+        self.waiting = self.waiting.saturating_sub(waiting_size(&event));
+        Some(event)
+    }
+
+    /// The client's next PDU; `None` once it closed the connection.
+    async fn read(&mut self) -> Result<Option<Vec<u8>>, ProxyError> {
+        match self.reader.recv().await {
+            Some(Ok(pdu)) => Ok(Some(pdu)),
+            None | Some(Err(Error::Closed)) => Ok(None),
+            Some(Err(error)) => Err(error.into()),
+        }
+    }
+
+    /// Adds the events of a PDU to those pending.
+    fn take(&mut self, pdu: &[u8]) -> Result<(), ProxyError> {
+        let events = self
+            .connection
+            .receive(pdu)
+            .map_err(|e| ProxyError::Protocol(e.to_string()))?;
+        for event in events {
+            self.waiting += waiting_size(&event);
+            self.pending.push_back(event);
+        }
+        Ok(())
+    }
+
+    /// Waits for the server while reading the client: `None` if the client closes the connection first, which
+    /// abandons what the server was asked for.
+    async fn attend<T>(&mut self, server: impl Future<Output = T>) -> Result<Option<T>, ProxyError> {
+        let mut server = core::pin::pin!(server);
+        loop {
+            // A client that sends too much ahead waits.
+            let listen = self.waiting <= MAX_WAITING;
+            tokio::select! {
+                biased;
+                answer = &mut server => return Ok(Some(answer)),
+                pdu = self.read(), if listen => match pdu? {
+                    Some(pdu) => self.take(&pdu)?,
+                    None => return Ok(None),
+                },
+            }
+        }
+    }
+
     /// The client the terminated association authenticated, if it did.
     fn identity(&self) -> Option<ClientIdentity> {
         Some(ClientIdentity {
@@ -534,36 +629,33 @@ impl<R: TransportReader> Inbound<'_, R> {
         }
     }
 
-    /// Reads the client until the next piece of call `call_id`, keeping the events of the others for later.
+    /// The next piece of call `call_id`: one read while another call went on, or else from the client, keeping the
+    /// events of the other calls for later.
     async fn next_part(&mut self, call_id: u32) -> Result<Part, ProxyError> {
         loop {
-            let pdu = match self.reader.receive().await {
-                Ok(pdu) => pdu,
-                Err(Error::Closed) => return Ok(Part::Closed),
-                Err(error) => return Err(error.into()),
-            };
-            let events = self
-                .connection
-                .receive(&pdu)
-                .map_err(|e| ProxyError::Protocol(e.to_string()))?;
-            let mut part = None;
-            for event in events {
-                match event {
-                    Event::StreamPart {
-                        call_id: id,
-                        stub,
-                        last,
-                    } if id == call_id && part.is_none() => {
-                        part = Some(Part::Data(stub, last));
-                    }
-                    Event::StreamAborted { call_id: id } if id == call_id && part.is_none() => {
-                        part = Some(Part::Aborted);
-                    }
-                    other => self.pending.push_back(other),
-                }
+            let found = self.pending.iter().skip(self.searched).position(|event| {
+                matches!(event, Event::StreamPart { call_id: id, .. } | Event::StreamAborted { call_id: id }
+                    if *id == call_id)
+            });
+            if let Some(event) = found.and_then(|index| {
+                self.searched += index;
+                self.pending.remove(self.searched)
+            }) {
+                self.waiting = self.waiting.saturating_sub(waiting_size(&event));
+                return Ok(match event {
+                    Event::StreamPart { stub, last, .. } => Part::Data(stub, last),
+                    _ => Part::Aborted,
+                });
             }
-            if let Some(part) = part {
-                return Ok(part);
+            self.searched = self.pending.len();
+            if self.waiting > MAX_WAITING {
+                return Err(ProxyError::Protocol(
+                    "too many calls sent before the end of a request".to_owned(),
+                ));
+            }
+            match self.read().await? {
+                Some(pdu) => self.take(&pdu)?,
+                None => return Ok(Part::Closed),
             }
         }
     }
@@ -588,22 +680,32 @@ impl<R: TransportReader> Inbound<'_, R> {
         writer: &mut W,
     ) -> Result<Option<Result<(), u32>>, ProxyError> {
         let interface = call.context.interface;
-        let status = match outbound_context(outbound, &interface, call.context.syntax).await {
-            Ok(()) => match outbound.start_call(&interface, call.opnum, call.object).await {
+        let gone = || ProxyError::Transport(Error::Closed);
+        // Whether the client's request was read to its end.
+        let mut done = last;
+        let context = self
+            .attend(outbound_context(outbound, &interface, call.context.syntax))
+            .await?
+            .ok_or_else(gone)?;
+        let status = match context {
+            Ok(()) => match self
+                .attend(outbound.start_call(&interface, call.opnum, call.object))
+                .await?
+                .ok_or_else(gone)?
+            {
                 Ok(mut request) => {
-                    let mut sent = request.send(&call.stub).await;
-                    let mut done = last;
+                    let mut sent = self.attend(request.send(&call.stub)).await?.ok_or_else(gone)?;
                     while !done {
                         match self.next_part(call.call_id).await? {
                             Part::Data(stub, l) => {
                                 done = l;
                                 if sent.is_ok() {
-                                    sent = request.send(&stub).await;
+                                    sent = self.attend(request.send(&stub)).await?.ok_or_else(gone)?;
                                 }
                             }
                             // Dropped, the outbound call is abandoned too.
                             Part::Aborted => return Ok(None),
-                            Part::Closed => return Err(ProxyError::Transport(Error::Closed)),
+                            Part::Closed => return Err(gone()),
                         }
                     }
                     match sent.and_then(|()| request.finish(&[])) {
@@ -615,9 +717,9 @@ impl<R: TransportReader> Inbound<'_, R> {
             },
             Err(status) => status,
         };
-        match self.skip(call.call_id, last).await? {
+        match self.skip(call.call_id, done).await? {
             Part::Aborted => return Ok(None),
-            Part::Closed => return Err(ProxyError::Transport(Error::Closed)),
+            Part::Closed => return Err(gone()),
             Part::Data(..) => {}
         }
         let fragments = self
@@ -640,7 +742,11 @@ impl<R: TransportReader> Inbound<'_, R> {
         let protocol = |e: ironmsrpc_server::ServerError| ProxyError::Protocol(e.to_string());
         let mut stream = self.connection.start_response(call);
         let (fragments, result) = loop {
-            match response.next().await {
+            let part = self
+                .attend(response.next())
+                .await?
+                .ok_or(ProxyError::Transport(Error::Closed))?;
+            match part {
                 Ok(Some(part)) => {
                     for fragment in self.connection.response_part(&mut stream, &part).map_err(protocol)? {
                         writer.send(&fragment).await?;

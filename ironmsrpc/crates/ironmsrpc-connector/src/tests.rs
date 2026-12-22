@@ -992,3 +992,28 @@ fn abandoned_calls() {
         Received::Fragment { .. }
     ));
 }
+
+/// The length of a KDC's reply comes before anything is authenticated: 4 GiB used to be allocated for it.
+#[test]
+fn a_kdc_reply_has_a_limit() {
+    use std::io::{Read as _, Write as _};
+
+    use crate::sspi::network_client::NetworkClient as _;
+    use crate::sspi::{NetworkProtocol, NetworkRequest};
+
+    let kdc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = kdc.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = kdc.accept().unwrap();
+        stream.read_exact(&mut [0; 5]).unwrap();
+        stream.write_all(&u32::MAX.to_be_bytes()).unwrap();
+    });
+    let request = NetworkRequest {
+        protocol: NetworkProtocol::Tcp,
+        url: format!("tcp://127.0.0.1:{port}").parse().unwrap(),
+        data: vec![0, 0, 0, 1, 0],
+    };
+    let error = crate::KdcClient.send(&request).unwrap_err();
+    assert!(error.to_string().contains("too long"), "{error}");
+    server.join().unwrap();
+}

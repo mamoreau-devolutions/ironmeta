@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -95,6 +95,8 @@ enum Handle {
 struct Lsm {
     handles: Mutex<HashMap<Uuid, Handle>>,
     next: AtomicU32,
+    /// The next enumeration lists a session that ends right after.
+    ending: AtomicBool,
 }
 
 impl Lsm {
@@ -153,7 +155,7 @@ impl Enumeration {
                 if level != 1 {
                     return Ok(encode_enum_result(syntax, &[], E_INVALIDARG).unwrap());
                 }
-                let sessions: Vec<SessionEnumLevel1> = SESSIONS
+                let mut sessions: Vec<SessionEnumLevel1> = SESSIONS
                     .iter()
                     .map(|s| {
                         let mut name = [0u16; 33];
@@ -167,6 +169,16 @@ impl Enumeration {
                         }
                     })
                     .collect();
+                if self.0.ending.swap(false, Ordering::Relaxed) {
+                    sessions.insert(
+                        0,
+                        SessionEnumLevel1 {
+                            session_id: 9,
+                            state: state::ACTIVE,
+                            name: [0; 33],
+                        },
+                    );
+                }
                 return Ok(encode_enum_result(syntax, &sessions, 0).unwrap());
             }
             _ => return Err(status::NCA_S_OP_RNG_ERROR),
@@ -322,6 +334,8 @@ async fn exercise<T: Transport>(client: &TerminalServicesClient<T>, lsm: &Lsm) {
     // The enumeration handle is closed again.
     assert_eq!(lsm.open_handles(), 0);
 
+    // One of the sessions listed is gone when its information is asked: it hid the others.
+    lsm.ending.store(true, Ordering::Relaxed);
     let users = client.user_sessions().await.unwrap();
     let users: Vec<UserRow> = users
         .iter()

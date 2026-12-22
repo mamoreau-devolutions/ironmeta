@@ -70,6 +70,17 @@ fn open_request() {
     assert_eq!(&stub[36..], &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
 }
 
+/// A string that its 16-bit length cannot hold is refused, not cut or sent with a wrong length.
+#[test]
+fn strings_too_long_for_their_length() {
+    let longest = "a".repeat(32766);
+    open_elw_stub(NdrSyntax::Ndr20, &longest).unwrap();
+    for extra in [1, 2, 40_000] {
+        let name = format!("{longest}{}", "a".repeat(extra));
+        assert!(open_elw_stub(NdrSyntax::Ndr20, &name).is_err(), "{extra}");
+    }
+}
+
 #[test]
 fn report_event_request() {
     use crate::{NewEvent, report_event_stub};

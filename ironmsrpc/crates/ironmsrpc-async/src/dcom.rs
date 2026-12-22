@@ -67,6 +67,10 @@ pub fn orpc_this() -> Result<OrpcThis> {
     Ok(OrpcThis::new(new_cid()?))
 }
 
+/// `ComplexPing`'s answer when an OID added to a set that exists is unknown; a new set ignores those ([MS-DCOM]
+/// 3.1.2.5.1.3).
+const OR_INVALID_OID: u32 = 1911;
+
 /// The OIDs to ping, and what changed since the last ping.
 #[derive(Default)]
 struct PingSet {
@@ -79,6 +83,13 @@ struct PingSet {
 }
 
 impl PingSet {
+    /// The next ping creates a new set, with every OID.
+    fn restart(&mut self) {
+        self.set_id = 0;
+        self.added = self.oids.keys().copied().collect();
+        self.removed.clear();
+    }
+
     fn add(&mut self, oid: u64) {
         let count = self.oids.entry(oid).or_insert(0);
         *count += 1;
@@ -320,7 +331,9 @@ impl<C: Connect> DcomClient<C> {
     }
 
     fn object(&self, exporter: Arc<Exporter<C::Stream>>, iid: Uuid, std: StdObjRef) -> ComObject<C> {
-        self.pings().add(std.oid);
+        if std.is_pinged() {
+            self.pings().add(std.oid);
+        }
         ComObject {
             dcom: self.clone(),
             exporter,
@@ -376,13 +389,22 @@ impl<C: Connect> DcomClient<C> {
     /// failure the next ping reconnects and creates a new set.
     pub async fn ping(&self) -> Result<bool> {
         let mut resolver = self.inner.resolver.lock().await;
-        let result = self.ping_on(&mut resolver).await;
+        let mut result = self.ping_on(&mut resolver).await;
+        if matches!(
+            result,
+            Err(Error::Status {
+                status: OR_INVALID_OID,
+                ..
+            })
+        ) && self.pings().set_id != 0
+        {
+            // An object is gone. A new set takes the others, without waiting for the next ping.
+            self.pings().restart();
+            result = self.ping_on(&mut resolver).await;
+        }
         if result.is_err() {
             *resolver = None;
-            let mut pings = self.pings();
-            pings.set_id = 0;
-            pings.added = pings.oids.keys().copied().collect();
-            pings.removed.clear();
+            self.pings().restart();
         }
         result
     }
@@ -593,10 +615,16 @@ impl<C: Connect> ComObject<C> {
     async fn ensure_context(&self, iid: Uuid) {
         self.exporter.ensure_context(iid).await;
     }
+    fn stop_pinging(&self) {
+        if self.std.is_pinged() {
+            self.dcom.pings().remove(self.std.oid);
+        }
+    }
+
     /// Releases the references (`RemRelease`) and stops pinging the object.
     pub async fn release(mut self) -> Result<()> {
         self.released = true;
-        self.dcom.pings().remove(self.std.oid);
+        self.stop_pinging();
         let refs = [RemInterfaceRef {
             ipid: self.std.ipid,
             public_refs: self.std.public_refs,
@@ -621,7 +649,7 @@ impl<C: Connect> ComObject<C> {
 impl<C: Connect> Drop for ComObject<C> {
     fn drop(&mut self) {
         if !self.released {
-            self.dcom.pings().remove(self.std.oid);
+            self.stop_pinging();
         }
     }
 }
