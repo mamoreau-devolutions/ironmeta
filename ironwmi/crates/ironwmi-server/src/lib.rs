@@ -137,8 +137,7 @@ impl Service for RepositoryService {
 
 impl Session for Responder {
     fn respond<'a>(&'a mut self, envelope: &'a str) -> BoxFuture<'a, String> {
-        let response = Responder::respond(self, envelope);
-        Box::pin(async move { response })
+        Box::pin(Responder::respond_waiting(self, envelope))
     }
 }
 

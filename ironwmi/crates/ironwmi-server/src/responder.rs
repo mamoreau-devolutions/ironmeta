@@ -57,6 +57,14 @@ fn requested_lifetime(element: &Element) -> Result<Option<u32>, Fault> {
     Ok(Some(u32::try_from(ms.min(MAX_LIFETIME_MS)).unwrap_or(u32::MAX)))
 }
 
+/// The longest a subscription `Pull` waits for events, whatever its `n:MaxTime`.
+const MAX_PULL_WAIT_MS: u64 = 5 * 60 * 1000;
+/// The octets of a response envelope around its items (header, enumeration context aside), for
+/// `w:MaxEnvelopeSize`.
+const ENVELOPE_OVERHEAD: usize = 1536;
+/// How often a waiting subscription `Pull` looks for new events.
+const EVENT_POLL: Duration = Duration::from_millis(50);
+
 fn deadline(ms: u32) -> Instant {
     Instant::now() + Duration::from_millis(u64::from(ms))
 }
@@ -77,6 +85,11 @@ pub struct Responder {
     enumerations: HashMap<String, Enumeration>,
     subscriptions: HashMap<String, Subscription>,
     next_id: u64,
+    /// The `n:MaxTime` of the last request, a subscription `Pull` that found no event: how long the caller
+    /// may wait for one and ask again.
+    wait_for_events: Option<Duration>,
+    /// The `w:MaxEnvelopeSize` of the request being answered.
+    max_envelope_size: Option<usize>,
 }
 
 impl core::fmt::Debug for Responder {
@@ -98,6 +111,8 @@ struct Header {
     identifier: Option<String>,
     /// The options (`w:OptionSet`): name and value.
     options: Vec<(String, String)>,
+    /// The `w:MaxEnvelopeSize` of the response, in octets.
+    max_envelope_size: Option<usize>,
 }
 
 fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fault {
@@ -224,6 +239,26 @@ impl Responder {
             enumerations: HashMap::new(),
             subscriptions: HashMap::new(),
             next_id: 1,
+            wait_for_events: None,
+            max_envelope_size: None,
+        }
+    }
+
+    /// Answers `request` as [`respond`](Self::respond), but a subscription `Pull` that finds no event waits
+    /// for one up to its `n:MaxTime` (DSP0226 10.2.3) instead of timing out at once, which made clients ask
+    /// again in a tight loop.
+    pub async fn respond_waiting(&mut self, request: &str) -> String {
+        let start = tokio::time::Instant::now();
+        loop {
+            let response = self.respond(request);
+            let Some(max) = self.wait_for_events.take() else {
+                return response;
+            };
+            let left = max.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return response;
+            }
+            tokio::time::sleep(left.min(EVENT_POLL)).await;
         }
     }
 
@@ -235,6 +270,7 @@ impl Responder {
 
     /// The response envelope to the request envelope `request`: a result or a SOAP fault.
     pub fn respond(&mut self, request: &str) -> String {
+        self.wait_for_events = None;
         if let Some(response) = identify_response(request, true) {
             return response;
         }
@@ -282,6 +318,7 @@ impl Responder {
     }
 
     fn dispatch(&mut self, header: &Header, body: &Element) -> Result<String, Fault> {
+        self.max_envelope_size = header.max_envelope_size;
         match header.action.as_str() {
             action::GET if header.resource_uri == CIM_XML_SCHEMA_URI => {
                 let selector = |name: &str| {
@@ -518,7 +555,7 @@ impl Responder {
         self.enumerations.insert(context.clone(), Enumeration { items });
         if enumerate.child("OptimizeEnumeration").is_some() {
             let max = max_elements(enumerate);
-            let page = self.page(&context, max);
+            let page = self.page(&context, max)?;
             Ok(format!("<n:EnumerateResponse>{page}</n:EnumerateResponse>"))
         } else {
             Ok(format!(
@@ -567,12 +604,41 @@ impl Responder {
             .collect()
     }
 
-    /// The next `max` items of the enumeration `context`, with the context or the end of sequence.
-    fn page(&mut self, context: &str, max: usize) -> String {
+    /// The next `max` items of the enumeration `context`, with the context or the end of sequence: fewer when
+    /// they would not fit in the request's `w:MaxEnvelopeSize` (DSP0226 6.2, as WinRM: a smaller page, not a
+    /// fault), which used to be ignored. An item too large for an envelope of its own is a `w:EncodingLimit`
+    /// fault, and stays in the enumeration.
+    fn page(&mut self, context: &str, max: usize) -> Result<String, Fault> {
+        let budget = self
+            .max_envelope_size
+            .map(|size| size.saturating_sub(ENVELOPE_OVERHEAD + context.len()));
         let Some(enumeration) = self.enumerations.get_mut(context) else {
-            return String::new();
+            return Ok(String::new());
         };
-        let rest = enumeration.items.split_off(max.min(enumeration.items.len()));
+        let mut count = max.min(enumeration.items.len());
+        if let Some(budget) = budget {
+            let mut used = 0usize;
+            let fitting = enumeration
+                .items
+                .iter()
+                .take(count)
+                .take_while(|item| {
+                    used += item.len();
+                    used <= budget
+                })
+                .count();
+            if fitting == 0 && count > 0 {
+                return Err(fault(
+                    "s:Sender",
+                    "w:EncodingLimit",
+                    "The response that the WS-Management service computed exceeds the maximum envelope size in \
+                     the request.",
+                    None,
+                ));
+            }
+            count = fitting;
+        }
+        let rest = enumeration.items.split_off(count);
         let items = core::mem::replace(&mut enumeration.items, rest);
         let mut x = String::new();
         if enumeration.items.is_empty() {
@@ -585,7 +651,7 @@ impl Responder {
             x.extend(items);
             x.push_str("</w:Items>");
         }
-        x
+        Ok(x)
     }
 
     /// Ends the subscriptions whose lifetime is over.
@@ -615,6 +681,10 @@ impl Responder {
                 max,
             );
             if selected.is_empty() {
+                self.wait_for_events = pull
+                    .child("MaxTime")
+                    .and_then(|t| parse_duration(&t.text))
+                    .map(|ms| Duration::from_millis(ms.min(MAX_PULL_WAIT_MS)));
                 return Err(fault("s:Receiver", "w:TimedOut", "The operation timed out.", None));
             }
             let uri = wmi_resource_uri(&namespace, &query.class);
@@ -628,7 +698,7 @@ impl Responder {
         if !self.enumerations.contains_key(&context) {
             return Err(invalid_context());
         }
-        let page = self.page(&context, max);
+        let page = self.page(&context, max)?;
         Ok(format!("<n:PullResponse>{page}</n:PullResponse>"))
     }
 
@@ -892,6 +962,7 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
                     .collect()
             })
             .unwrap_or_default(),
+        max_envelope_size: text("MaxEnvelopeSize").and_then(|t| t.parse().ok()),
     };
     cim_to_wmi(&mut parsed);
     Ok((parsed, body))
@@ -956,6 +1027,7 @@ mod tests {
             ],
             identifier: None,
             options: Vec::new(),
+            max_envelope_size: None,
         };
         cim_to_wmi(&mut header);
         assert_eq!(
@@ -1044,6 +1116,81 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(page.items.len(), 3);
+    }
+
+    // A subscription Pull with no event timed out at once whatever its MaxTime, so clients asked in a loop.
+    #[tokio::test]
+    async fn a_pull_waits_for_events_up_to_its_max_time() {
+        let mut r = responder();
+        let answer = send(&mut r, &request::subscribe_wql("root\\cimv2", "SELECT * FROM Event"));
+        let context = answer
+            .split_once("<n:EnumerationContext>")
+            .and_then(|(_, rest)| rest.split_once('<'))
+            .map(|(context, _)| context.to_owned())
+            .expect(&answer);
+        let uri = wmi_resource_uri("root\\cimv2", "Event");
+        let settings = settings();
+
+        // No event within MaxTime: timed out, after MaxTime.
+        let start = Instant::now();
+        let pull = request::pull_events(&uri, &context, 10, 300).envelope(&settings, "uuid:2");
+        let answer = r.respond_waiting(&pull).await;
+        assert!(answer.contains("TimedOut"), "{answer}");
+        assert!(start.elapsed() >= Duration::from_millis(250), "{:?}", start.elapsed());
+
+        // An event raised while the Pull waits: delivered by that Pull.
+        let repository = Arc::clone(&r.repository);
+        let raise = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            repository.lock().unwrap().raise_event(
+                "root\\cimv2",
+                Instance::new("Event", "").with("N", Value::Text("1".into())),
+            );
+        });
+        let pull = request::pull_events(&uri, &context, 10, 10_000).envelope(&settings, "uuid:3");
+        let answer = r.respond_waiting(&pull).await;
+        raise.await.unwrap();
+        assert!(answer.contains("<w:Items>"), "{answer}");
+        assert!(!answer.contains("Fault"), "{answer}");
+    }
+
+    // MaxEnvelopeSize was ignored: an optimized enumeration or a Pull answered MaxElements items whatever
+    // their size.
+    #[test]
+    fn pages_fit_in_the_max_envelope_size() {
+        let mut r = responder();
+        for i in 0..20 {
+            r.repository().add(
+                "root\\cimv2",
+                Instance::new("Big", "")
+                    .with("N", Value::Text(i.to_string()))
+                    .with("Data", Value::Text("x".repeat(2000))),
+            );
+        }
+        let mut settings = settings();
+        settings.max_envelope_size = 8192;
+        let mut response =
+            r.respond(&request::enumerate_wql("root\\cimv2", "SELECT * FROM Big", 100).envelope(&settings, "uuid:1"));
+        let uri = wmi_resource_uri("root\\cimv2", "Big");
+        let mut seen = 0;
+        loop {
+            assert!(response.len() <= 8192, "{} octets", response.len());
+            let page = EnumerationPage::decode(&response).unwrap();
+            assert!(page.items.len() < 20);
+            seen += page.items.len();
+            let Some(context) = page.context else { break };
+            response = r.respond(&request::pull(&uri, &context, 100).envelope(&settings, "uuid:2"));
+        }
+        assert_eq!(seen, 20);
+
+        // An item larger than the envelope: a fault, not a truncated response.
+        r.repository().add(
+            "root\\cimv2",
+            Instance::new("Huge", "").with("Data", Value::Text("x".repeat(10_000))),
+        );
+        let response =
+            r.respond(&request::enumerate_wql("root\\cimv2", "SELECT * FROM Huge", 100).envelope(&settings, "uuid:3"));
+        assert!(response.contains("w:EncodingLimit"), "{response}");
     }
 
     // A push subscription used to be taken for a pull one.
