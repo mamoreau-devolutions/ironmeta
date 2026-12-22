@@ -8,6 +8,7 @@ the Rust crates layer by layer; see [the porting rules](../PORTING.md) and the R
 | --- | --- | --- |
 | `Devolutions.IronSsh.Pdu` | `ironssh-core`, `ironssh-pdu` | done: identification, packets, every message |
 | `Devolutions.IronSsh.Crypto` | `ironssh-crypto` | done with what .NET has: key exchange, keys, certificates, packet protection |
+| `Devolutions.IronSsh.Native` | `ironssh-crypto` | done: Ed25519, X25519, PuTTY keys and passphrases, from native libraries |
 | `Devolutions.IronSsh.Tests` | the tests of every crate | follows |
 
 Not started: the connector, the client, SFTP, the test server, the proxy, the command-line tool.
@@ -30,9 +31,17 @@ dotnet test ironssh/Devolutions.IronSsh.slnx --artifacts-path ../target/dotnet/i
 - ML-KEM needs .NET 10, and Windows 11 24H2 or OpenSSL 3.5.
 - X25519 comes from Windows; through OpenSSL, .NET does not offer it.
 
-What .NET lacks plugs in from outside, without a change here: derive from `KeyAgreement` (X25519), `KeyEncapsulation`
-(sntrup761), `KeyType` (Ed25519) or `CipherAlgorithm` (ChaCha20-Poly1305), or set `SshAlgorithms.BcryptPbkdf` for private
-keys with a passphrase, and list the result in an `SshAlgorithms`.
+`NativeAlgorithms.Default`, in `Devolutions.IronSsh.Native`, adds what .NET lacks, from `Devolutions.Crypto.Core` and
+`Devolutions.Picky`:
+
+- `ssh-ed25519`, first in the list: many servers have no other host key, so applications should use this set.
+- X25519 where the system has none.
+- OpenSSH private keys with a passphrase (`aes256-ctr` or `aes256-cbc`, `ssh-keygen`'s default), PuTTY keys of versions 2 and
+  3, and Ed25519 keys in PKCS#8. These need .NET 10, the only version Picky supports.
+
+It is a project of its own because of its native code: the others depend only on .NET. An algorithm that neither has plugs in
+the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `CipherAlgorithm`, and list the result in an
+`SshAlgorithms`.
 
 ## Differences from Rust
 
@@ -40,4 +49,5 @@ keys with a passphrase, and list the result in an `SshAlgorithms`.
   format.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are left out: .NET has only `BigInteger` for
   them, which is not constant-time.
+- `sntrup761x25519-sha512` and `chacha20-poly1305@openssh.com` are left out: neither .NET nor the libraries above have them.
 - RSA keys above 16384 bits are refused, as by OpenSSH; Rust accepts any size.

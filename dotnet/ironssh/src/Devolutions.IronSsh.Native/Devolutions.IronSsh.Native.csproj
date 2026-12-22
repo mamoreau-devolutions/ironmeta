@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The SSH algorithms and key files that .NET lacks, from Devolutions.Crypto and Devolutions.Picky: Ed25519, X25519, PuTTY keys and passphrases.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <PackageReference Include="Devolutions.Crypto.Core" Version="2026.9.14" />
+    <PackageReference Include="Devolutions.Picky" Version="2026.12.17" Condition="'$(TargetFramework)' == 'net10.0'" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Crypto\Devolutions.IronSsh.Crypto.csproj" />
+  </ItemGroup>
+
+</Project>

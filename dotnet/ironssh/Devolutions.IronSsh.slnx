@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/Devolutions.IronSsh.Pdu/Devolutions.IronSsh.Pdu.csproj" />
   <Project Path="src/Devolutions.IronSsh.Crypto/Devolutions.IronSsh.Crypto.csproj" />
+  <Project Path="src/Devolutions.IronSsh.Native/Devolutions.IronSsh.Native.csproj" />
   <Project Path="src/Devolutions.IronSsh.Tests/Devolutions.IronSsh.Tests.csproj" />
 </Solution>

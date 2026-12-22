@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Crypto;
+using Devolutions.IronSsh.Native;
 using Devolutions.IronSsh.Pdu;
 using Xunit;
 using static Devolutions.IronSsh.Tests.Crypto.KeyTests;
@@ -125,84 +125,50 @@ public class CertificateTests
         Assert.ThrowsAny<WireFormatException>(() => key.WithCertificate(line));
     }
 
-    /// <summary>
-    /// Keys and certificates of OpenSSH's <c>ssh-keygen</c>, whose path is in <c>IRONSSH_TEST_SSH_KEYGEN</c>.
-    /// </summary>
-    [SkippableFact]
-    public void SshKeygen()
+    /// <summary>Keys and certificates, both from OpenSSH and given to it.</summary>
+    [SkippableTheory]
+    [InlineData("rsa", "1024")]
+    [InlineData("rsa", "2049")]
+    [InlineData("rsa", "3072")]
+    [InlineData("ecdsa", "256")]
+    [InlineData("ecdsa", "384")]
+    [InlineData("ecdsa", "521")]
+    [InlineData("ed25519", "256")]
+    public void OpenSshKeygen(string type, string bits)
     {
-        var program = Environment.GetEnvironmentVariable("IRONSSH_TEST_SSH_KEYGEN");
-        Skip.If(string.IsNullOrEmpty(program), "IRONSSH_TEST_SSH_KEYGEN is not set");
-        var directory = Directory.CreateTempSubdirectory("ironssh-keys-");
-        try
+        using var keygen = new Keygen();
+        Skip.If(type == "ed25519" && !NativeAlgorithms.IsSupported, "no Ed25519 here");
+        var algorithms = NativeAlgorithms.Default;
+        keygen.Run("-q", "-t", type, "-b", bits, "-N", "", "-C", "it's a comment", "-f", "key");
+        using var key = UserKey.Parse(keygen.Read("key"), null, algorithms);
+        var publicKey = HostKey.Parse(key.PublicKeyBlob, algorithms);
+        Assert.Equal(keygen.Read("key.pub").Trim(), key.AuthorizedKeyLine);
+        Assert.Contains(key.Fingerprint, keygen.Run("-l", "-f", "key"));
+        foreach (var algorithm in key.KeyType.SignatureAlgorithms)
         {
-            string[][] types =
-            [
-                ["rsa", "1024"], ["rsa", "2048"], ["rsa", "2049"], ["rsa", "3072"], ["ecdsa", "256"], ["ecdsa", "384"],
-                ["ecdsa", "521"],
-            ];
-            using var authority = UserKey.Generate(KeyType.EcdsaNistP384);
-            File.WriteAllText(Path.Combine(directory.FullName, "ca.pub"), authority.AuthorizedKeyLine);
-            foreach (var type in types)
-            {
-                var name = string.Concat(type);
-                Run("-q", "-t", type[0], "-b", type[1], "-N", "", "-C", "it's a comment", "-f", name);
-                using var key = UserKey.Parse(Read(name));
-                Assert.Equal(Read(name + ".pub").Trim(), key.AuthorizedKeyLine);
-                Assert.Contains(key.Fingerprint, Run("-l", "-f", name));
-                foreach (var algorithm in key.KeyType.SignatureAlgorithms)
-                {
-                    HostKey.Parse(key.PublicKeyBlob).Verify(algorithm, "data"u8, key.Sign(algorithm, "data"u8));
-                }
-
-                // OpenSSH reads what this writes, in its own file, whose permissions it accepts.
-                File.WriteAllText(Path.Combine(directory.FullName, name), key.ExportOpenSsh());
-                Assert.Equal(key.AuthorizedKeyLine, Run("-y", "-f", name).Trim());
-
-                // Certificates, both ways: signed by an OpenSSH authority, and read by OpenSSH.
-                Run("-q", "-s", name, "-I", "id", "-n", "alice,bob", "-V", "-1h:+1h", "-O", "force-command=ls -l", name + ".pub");
-                var certified = key.WithCertificate(Read(name + "-cert.pub"));
-                var certificate = HostKey.Parse(certified.AuthenticationBlob).Certificate!;
-                Assert.Equal(["alice", "bob"], certificate.Principals);
-                Assert.Equal(Write(w => w.WriteSshString("ls -l")), certificate.CriticalOptions.Single().Data);
-                Assert.True(certificate.IsValidAt(DateTimeOffset.UtcNow));
-
-                var issued = authority.SignUserCertificate(
-                    HostKey.Parse(key.PublicKeyBlob),
-                    UserCertificateOptions.Create("my id", ["carol"], TimeSpan.FromHours(1)) with { SourceAddress = "10.0.0.1/32" });
-                File.WriteAllText(Path.Combine(directory.FullName, name + "i-cert.pub"), issued + "\n");
-                var shown = Run("-L", "-f", name + "i-cert.pub");
-                foreach (var expected in new[]
-                {
-                    authority.Fingerprint, "\"my id\"", "carol", "source-address 10.0.0.1/32", "permit-user-rc",
-                })
-                {
-                    Assert.Contains(expected, shown);
-                }
-            }
-        }
-        finally
-        {
-            directory.Delete(true);
+            publicKey.Verify(algorithm, "data"u8, key.Sign(algorithm, "data"u8));
         }
 
-        string Read(string name) => File.ReadAllText(Path.Combine(directory.FullName, name));
+        // OpenSSH reads what this writes, in its own file, whose permissions it accepts, and signs with it.
+        keygen.Write("key", key.ExportOpenSsh());
+        Assert.Equal(key.AuthorizedKeyLine, keygen.Run("-y", "-f", "key").Trim());
+        keygen.Run("-q", "-s", "key", "-I", "id", "-n", "alice,bob", "-V", "-1h:+1h", "-O", "force-command=ls -l", "key.pub");
+        var certified = key.WithCertificate(keygen.Read("key-cert.pub"), algorithms);
+        var certificate = HostKey.Parse(certified.AuthenticationBlob, algorithms).Certificate!;
+        Assert.Equal(["alice", "bob"], certificate.Principals);
+        Assert.Equal(Write(w => w.WriteSshString("ls -l")), certificate.CriticalOptions.Single().Data);
+        Assert.True(certificate.IsValidAt(DateTimeOffset.UtcNow));
 
-        string Run(params string[] arguments)
+        // And it reads a certificate that this key signed.
+        var options = UserCertificateOptions.Create("my id", ["carol"], TimeSpan.FromHours(1)) with
         {
-            using var process = Process.Start(new ProcessStartInfo(program!, arguments)
-            {
-                WorkingDirectory = directory.FullName,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                RedirectStandardInput = true,
-            })!;
-            process.StandardInput.Close();
-            var error = process.StandardError.ReadToEndAsync();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            Assert.True(process.ExitCode == 0, $"{string.Join(' ', arguments)}: {error.Result}");
-            return output;
+            SourceAddress = "10.0.0.1/32",
+        };
+        keygen.Write("issued-cert.pub", key.SignUserCertificate(publicKey, options) + "\n");
+        var shown = keygen.Run("-L", "-f", "issued-cert.pub");
+        foreach (var expected in new[] { key.Fingerprint, "\"my id\"", "carol", "source-address 10.0.0.1/32", "permit-user-rc" })
+        {
+            Assert.Contains(expected, shown);
         }
     }
 

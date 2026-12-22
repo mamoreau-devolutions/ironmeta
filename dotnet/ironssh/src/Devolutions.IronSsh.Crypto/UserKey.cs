@@ -86,7 +86,7 @@ public sealed class UserKey : IDisposable
     {
         get
         {
-            var line = $"{KeyType} {Convert.ToBase64String(PublicKeyBlob)}";
+            var line = $"{KeyType} {System.Convert.ToBase64String(PublicKeyBlob)}";
             var comment = Comment.Trim();
             return comment.Length == 0 || comment.Any(char.IsControl) ? line : $"{line} {comment}";
         }
@@ -97,7 +97,8 @@ public sealed class UserKey : IDisposable
         new((type ?? KeyType.EcdsaNistP256).Generate(), comment);
 
     /// <summary>
-    /// Reads a private key file: OpenSSH's format, or PKCS#8, PKCS#1 and SEC1 in PEM. Throws
+    /// Reads a private key file: OpenSSH's format, or PKCS#8, PKCS#1 and SEC1 in PEM, and what
+    /// <see cref="SshAlgorithms.PrivateKeyConverter"/> adds. Throws
     /// <see cref="SshCryptoException"/> when it cannot be read, or when the passphrase is missing or wrong.
     /// </summary>
     public static UserKey Parse(string text, string? passphrase = null, SshAlgorithms? algorithms = null)
@@ -105,7 +106,9 @@ public sealed class UserKey : IDisposable
         algorithms ??= SshAlgorithms.Default;
         if (!PemEncoding.TryFind(text, out var fields))
         {
-            throw Invalid("not a private key file");
+            return text.TrimStart().StartsWith("PuTTY-User-Key-File-", StringComparison.Ordinal)
+                ? Convert(text, passphrase, algorithms, "a PuTTY private key")
+                : throw Invalid("not a private key file");
         }
 
         var label = text[fields.Label];
@@ -114,9 +117,11 @@ public sealed class UserKey : IDisposable
             var pem = text.AsSpan()[fields.Location];
             return label switch
             {
-                OpenSshLabel => ParseOpenSsh(Convert.FromBase64String(text[fields.Base64Data]), passphrase, algorithms),
+                OpenSshLabel => ParseOpenSsh(text[fields.Location], System.Convert.FromBase64String(text[fields.Base64Data]), passphrase, algorithms),
                 "RSA PRIVATE KEY" => ImportRsa(pem, null, algorithms),
                 "EC PRIVATE KEY" => ImportEcdsa(pem, null, algorithms),
+                "PRIVATE KEY" when IsEd25519(System.Convert.FromBase64String(text[fields.Base64Data])) =>
+                    Convert(text, null, algorithms, "an Ed25519 key"),
                 "PRIVATE KEY" => ImportPkcs8(pem, null, algorithms),
                 "ENCRYPTED PRIVATE KEY" =>
                     ImportPkcs8(pem, passphrase ?? throw Invalid("the key needs a passphrase"), algorithms),
@@ -140,7 +145,7 @@ public sealed class UserKey : IDisposable
         byte[] blob;
         try
         {
-            blob = Convert.FromBase64String(fields.Length > 1 ? fields[1] : throw Invalid("not a certificate file"));
+            blob = System.Convert.FromBase64String(fields.Length > 1 ? fields[1] : throw Invalid("not a certificate file"));
         }
         catch (FormatException e)
         {
@@ -246,7 +251,7 @@ public sealed class UserKey : IDisposable
         writer.WriteSshBytes([]);
         writer.WriteSshBytes(PublicKeyBlob);
         writer.WriteSshBytes(Sign(KeyType.SignatureAlgorithms[0], writer.WrittenSpan));
-        return $"{name} {Convert.ToBase64String(writer.WrittenSpan)}";
+        return $"{name} {System.Convert.ToBase64String(writer.WrittenSpan)}";
 
         static byte[] Nested(Action<WireWriter> write)
         {
@@ -295,7 +300,7 @@ public sealed class UserKey : IDisposable
         }
     }
 
-    private static UserKey ParseOpenSsh(byte[] file, string? passphrase, SshAlgorithms algorithms)
+    private static UserKey ParseOpenSsh(string text, byte[] file, string? passphrase, SshAlgorithms algorithms)
     {
         if (!file.AsSpan().StartsWith(OpenSshMagic))
         {
@@ -317,13 +322,15 @@ public sealed class UserKey : IDisposable
         {
             if ((cipher, kdf) != ("none", "none"))
             {
-                Decrypt(secret, cipher, kdf, kdfOptions, passphrase, algorithms);
+                CheckEncryption(cipher, kdf, kdfOptions);
+                return Convert(
+                    text, passphrase ?? throw Invalid("the key needs a passphrase"), algorithms, "a key with a passphrase");
             }
 
             var fields = new WireReader(secret);
             if (fields.ReadUInt32BigEndian() != fields.ReadUInt32BigEndian())
             {
-                throw Invalid(cipher == "none" ? "the file is damaged" : "the passphrase is wrong");
+                throw Invalid("the file is damaged");
             }
 
             var name = fields.ReadSshString();
@@ -338,65 +345,34 @@ public sealed class UserKey : IDisposable
         }
     }
 
-    private static void Decrypt(
-        byte[] secret,
-        string cipher,
-        string kdf,
-        ReadOnlySpan<byte> kdfOptions,
-        string? passphrase,
-        SshAlgorithms algorithms)
+    /// <summary>
+    /// Checks how an OpenSSH file is encrypted before it goes to native code. Each round of the key derivation takes
+    /// milliseconds: a damaged count would never end.
+    /// </summary>
+    private static void CheckEncryption(string cipher, string kdf, ReadOnlySpan<byte> kdfOptions)
     {
-        if (cipher is not ("aes256-ctr" or "aes256-cbc") || kdf != "bcrypt" || algorithms.BcryptPbkdf is not { } derive)
+        if (cipher is not ("aes256-ctr" or "aes256-cbc") || kdf != "bcrypt")
         {
             throw SshCryptoException.Unsupported($"a private key encrypted with `{cipher}` ({kdf})");
         }
 
-        if (passphrase is null)
-        {
-            throw Invalid("the key needs a passphrase");
-        }
-
-        if (secret.Length % AesCtr.BlockSize != 0)
-        {
-            throw Invalid("the file is damaged");
-        }
-
         var options = new WireReader(kdfOptions);
-        var salt = options.ReadSshBytes();
-        var rounds = options.ReadUInt32BigEndian();
-        if (salt.IsEmpty || rounds is 0 or > 10_000)
+        if (options.ReadSshBytes().IsEmpty || options.ReadUInt32BigEndian() is 0 or > 10_000)
         {
-            // Each round takes milliseconds: a damaged count would never end.
             throw Invalid("the file is damaged");
-        }
-
-        var password = Encoding.UTF8.GetBytes(passphrase);
-        var material = new byte[32 + AesCtr.BlockSize];
-        var key = new byte[32];
-        try
-        {
-            derive(password, salt, (int)rounds, material);
-            material.AsSpan(0, 32).CopyTo(key);
-            var iv = material.AsSpan(32);
-            if (cipher == "aes256-ctr")
-            {
-                using var aes = new AesCtr(key, iv);
-                aes.Transform(secret);
-            }
-            else
-            {
-                using var aes = Aes.Create();
-                aes.Key = key;
-                aes.DecryptCbc(secret, iv, PaddingMode.None).CopyTo(secret, 0);
-            }
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(password);
-            CryptographicOperations.ZeroMemory(material);
-            CryptographicOperations.ZeroMemory(key);
         }
     }
+
+    private static UserKey Convert(string text, string? passphrase, SshAlgorithms algorithms, string what)
+    {
+        var convert = algorithms.PrivateKeyConverter ?? throw SshCryptoException.Unsupported(what);
+        var converted = convert(text, passphrase);
+        var key = Parse(converted.OpenSshText, null, algorithms with { PrivateKeyConverter = null });
+        return new UserKey(key._key, converted.Comment);
+    }
+
+    /// <summary>Whether a PKCS#8 key has the object identifier 1.3.101.112.</summary>
+    private static bool IsEd25519(ReadOnlySpan<byte> pkcs8) => pkcs8.Length < 128 && pkcs8.IndexOf((ReadOnlySpan<byte>)[6, 3, 0x2b, 0x65, 0x70]) >= 0;
 
     private static UserKey ImportPkcs8(ReadOnlySpan<char> pem, string? passphrase, SshAlgorithms algorithms)
     {

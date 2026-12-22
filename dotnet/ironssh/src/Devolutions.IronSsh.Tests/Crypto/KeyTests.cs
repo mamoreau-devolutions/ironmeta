@@ -234,7 +234,7 @@ public class KeyTests
         foreach (var cipher in new[] { "aes128-ctr", "aes128-cbc", "aes192-ctr", "aes256-gcm@openssh.com" })
         {
             var file = KeyFile(cipher, "bcrypt", KdfOptions(1), new byte[64]);
-            var error = Fails(SshCryptoError.Unsupported, () => UserKey.Parse(file, "secret", WithBcrypt));
+            var error = Fails(SshCryptoError.Unsupported, () => UserKey.Parse(file, "secret"));
             Assert.Contains(cipher, error.Message);
         }
 
@@ -268,72 +268,26 @@ public class KeyTests
             }
         }
 
+        // A round count that would never end.
+        foreach (var rounds in new uint[] { 0, uint.MaxValue })
+        {
+            var file = KeyFile("aes256-ctr", "bcrypt", KdfOptions(rounds), new byte[64]);
+            Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(file, "secret"));
+        }
+
         foreach (var text in new[] { "", "ssh-rsa AAAA", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----" })
         {
             Assert.ThrowsAny<SshCryptoException>(() => UserKey.Parse(text));
         }
     }
 
-    /// <summary>
-    /// The encrypted files, around a stand-in for the key derivation that .NET lacks.
-    /// </summary>
-    [Theory]
-    [InlineData("aes256-ctr")]
-    [InlineData("aes256-cbc")]
-    public void EncryptedPrivateKeyFiles(string cipher)
-    {
-        using var key = Generate("ecdsa-sha2-nistp256");
-        var plain = Convert.FromBase64String(string.Concat(key.ExportOpenSsh().Split('\n')[1..^2]));
-        var reader = new WireReader(plain.AsSpan(15));
-        reader.ReadSshBytes();
-        reader.ReadSshBytes();
-        reader.ReadSshBytes();
-        reader.ReadUInt32BigEndian();
-        reader.ReadSshBytes();
-        var secret = reader.ReadSshBytes().ToArray();
-        for (byte padding = (byte)(secret[^1] < 8 ? secret[^1] + 1 : 1); secret.Length % 16 != 0; padding++)
-        {
-            secret = [.. secret, padding];
-        }
-
-        var material = new byte[48];
-        StandInBcrypt("secret"u8, [7, 7], 3, material);
-        if (cipher == "aes256-ctr")
-        {
-            using var ctr = new AesCtr(material[..32], material.AsSpan(32));
-            ctr.Transform(secret);
-        }
-        else
-        {
-            using var aes = Aes.Create();
-            aes.Key = material[..32];
-            secret = aes.EncryptCbc(secret, material.AsSpan(32), PaddingMode.None);
-        }
-
-        var file = KeyFile(cipher, "bcrypt", KdfOptions(3), secret);
-        using var read = UserKey.Parse(file, "secret", WithBcrypt);
-        Assert.Equal(key.PublicKeyBlob, read.PublicKeyBlob);
-        Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(file, "wrong", WithBcrypt));
-        Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(file, null, WithBcrypt));
-
-        // Without the key derivation; and with a round count that would never end.
-        Fails(SshCryptoError.Unsupported, () => UserKey.Parse(file, "secret"));
-        var endless = KeyFile(cipher, "bcrypt", KdfOptions(uint.MaxValue), secret);
-        Fails(SshCryptoError.InvalidUserKey, () => UserKey.Parse(endless, "secret", WithBcrypt));
-    }
-
-    private static SshAlgorithms WithBcrypt => SshAlgorithms.Default with { BcryptPbkdf = StandInBcrypt };
-
-    private static void StandInBcrypt(ReadOnlySpan<byte> passphrase, ReadOnlySpan<byte> salt, int rounds, Span<byte> key) =>
-        Rfc2898DeriveBytes.Pbkdf2(passphrase, salt, key, rounds, HashAlgorithmName.SHA512);
-
-    private static byte[] KdfOptions(uint rounds) => Write(w =>
+    internal static byte[] KdfOptions(uint rounds) => Write(w =>
     {
         w.WriteSshBytes([7, 7]);
         w.WriteUInt32BigEndian(rounds);
     });
 
-    private static string KeyFile(string cipher, string kdf, byte[] kdfOptions, byte[] secret) =>
+    internal static string KeyFile(string cipher, string kdf, byte[] kdfOptions, byte[] secret) =>
         PemEncoding.WriteString("OPENSSH PRIVATE KEY", Write(w =>
         {
             w.WriteBytes([.. "openssh-key-v1"u8, 0]);
