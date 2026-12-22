@@ -9,7 +9,8 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
 | `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
-| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution. Next: DCOM, RPC over HTTP, named pipes |
+| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution. Next: RPC over HTTP, named pipes |
+| `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
 Not started: the interfaces, the test server, the proxy.
@@ -32,6 +33,16 @@ var count = await rpc.CallAsync(
 
 One connection serves any number of calls at once. `RpcConnectionOptions.Connector` opens the connections, to go through a
 tunnel or Devolutions Gateway, and `TargetName` is the SPN when the host connected to is not the name of the server.
+
+## DCOM
+
+```csharp
+await using var dcom = new DcomClient("server.example.com", options);
+await using var login = await dcom.ActivateAsync(clsid, iid, cancellationToken);
+var hresult = await login.CallAsync(opnum: 3, e => e.WriteValue(NdrType.U32, 1u), d => d.ReadValue(NdrType.U32));
+```
+
+`QueryInterfaceAsync` and `UnmarshalAsync` give other interfaces and objects. Disposing a `ComObject` releases it.
 
 ## Describing an interface
 
@@ -79,3 +90,6 @@ A static field is initialized in the order of the source: describe a type after 
   message ends the connection.
 - There is one client, where Rust has one for Tokio and one for any runtime. It authenticates with SPNEGO by default, and
   the Rust one with NTLM.
+- Disposing a `ComObject` releases its references on the server; dropping one in Rust only stops its pings.
+- `DcomClient` takes the same `RpcConnectionOptions` as any connection. An unauthenticated client is one without a
+  credential.
