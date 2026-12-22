@@ -66,6 +66,17 @@ pub use crate::{DeniedClasses, ReadOnly};
 
 impl WmiPolicy for DeniedClasses {
     fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
+        // A write of an object the proxy could not read (its class unknown) may be of a denied class: refused,
+        // as the filter refuses calls it cannot decode.
+        if matches!(
+            call,
+            WmiCall::PutClass { class: None }
+                | WmiCall::PutInstance { class: None }
+                | WmiCall::AddTemplateToRefresher { class: None }
+        ) {
+            tracing::debug!("WMI write of an object whose class is unknown");
+            return Err(ACCESS_DENIED);
+        }
         match self.denied(&call.classes()) {
             Some(class) => {
                 tracing::debug!(class, "WMI call on a denied class");
@@ -165,6 +176,20 @@ mod tests {
     use ironwmi_pdu::{IID_IWBEM_LEVEL1_LOGIN, IID_IWBEM_REFRESHING_SERVICES, IID_IWBEM_SERVICES, Uuid};
 
     use super::*;
+
+    // A write whose object the proxy could not read named no class, so a class policy let it through.
+    #[test]
+    fn a_write_of_an_unreadable_object_is_denied() {
+        let mut policy = DeniedClasses::new(["Win32_Process"]);
+        assert_eq!(policy.call(&WmiCall::PutInstance { class: None }), Err(ACCESS_DENIED));
+        assert_eq!(policy.call(&WmiCall::PutClass { class: None }), Err(ACCESS_DENIED));
+        assert_eq!(
+            policy.call(&WmiCall::PutInstance {
+                class: Some("Win32_Share".into())
+            }),
+            Ok(())
+        );
+    }
 
     fn request(interface: Uuid, opnum: u16, level: AuthLevel) -> RequestInfo {
         RequestInfo {
