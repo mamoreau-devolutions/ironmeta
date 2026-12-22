@@ -172,8 +172,9 @@ public class ServerTests
     [Fact]
     public async Task ClearRequestsAfterASealedBind()
     {
-        var failures = new List<Exception>();
-        await using var server = Start(new LdapServerOptions { OnConnectionFailed = failures.Add });
+        // Called once the connection is closed: the client can see that first.
+        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = Start(new LdapServerOptions { OnConnectionFailed = failure.SetResult });
         using var tcp = new TcpClient();
         await tcp.ConnectAsync(IPAddress.Loopback, server.Port);
         var peer = new ScriptedServer(tcp.GetStream());
@@ -186,7 +187,7 @@ public class ServerTests
         Assert.True(((BindResponse)(await peer.ReceiveAsync()).ProtocolOp).Result.IsSuccess);
         Assert.Equal(0, await tcp.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(ScriptedServer.Patience));
         Assert.NotNull(server.Entry(User(1)));
-        Assert.IsType<LdapProtocolException>(Assert.Single(failures));
+        Assert.IsType<LdapProtocolException>(await failure.Task.WaitAsync(ScriptedServer.Patience));
     }
 
     /// <summary>

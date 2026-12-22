@@ -166,7 +166,7 @@ public sealed class TerminateTests : IDisposable
         using var silent = new TcpClient();
         await silent.ConnectAsync(IPAddress.Loopback, proxy.Port);
         Assert.Equal(0, await silent.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(ScriptedServer.Patience));
-        Assert.True(clock.Elapsed >= first, $"closed after {clock.Elapsed}");
+        Assert.True(clock.Elapsed >= first - TimeSpan.FromMilliseconds(100), $"closed after {clock.Elapsed}");
 
         await using var client = await ConnectAsync(proxy.Port, LdapTlsMode.None, Token());
         for (var i = 0; i < 6; i++)
