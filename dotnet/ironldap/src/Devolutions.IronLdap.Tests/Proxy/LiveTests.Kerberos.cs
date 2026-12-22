@@ -114,6 +114,7 @@ public partial class LiveTests
         {
             Upstream = Options with { Authentication = Ntlm() },
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            ClientAccounts = [new NetworkCredential(Account, "not the domain's")],
             KerberosKey = key,
             Certificate = certificates.IssueServer(),
             ClientChannelBinding = ChannelBindingCheck.Always,

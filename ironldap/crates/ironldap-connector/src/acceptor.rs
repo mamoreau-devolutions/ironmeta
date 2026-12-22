@@ -68,6 +68,10 @@ pub enum AuthStep {
     Continue(Vec<u8>),
     /// The client is authenticated as `account` of `domain` (the NTLM domain it sent, or the Kerberos realm of
     /// its ticket; empty when it sent none) with `package`: send the (possibly empty) token with success.
+    ///
+    /// A Kerberos `account` is no account of the server by itself: the KDC also gives tickets to the users of the
+    /// realms it trusts, where someone else has the same name. Compare the realm too, as
+    /// [`KerberosService::is_client`] does.
     Done {
         token: Vec<u8>,
         account: String,
@@ -418,7 +422,13 @@ impl Acceptor {
         match status {
             SecurityStatus::ContinueNeeded => Ok(AuthStep::Continue(token)),
             SecurityStatus::Ok => {
-                let names = with_provider!(self, (provider, _h) => provider.query_context_names()?);
+                // Not the context's names for Kerberos: of `alice/admin` they keep `alice`, and of a name of the
+                // enterprise type the realm that the name gives, not that of the ticket.
+                let principal = match &self.inner {
+                    Inner::Kerberos(kerberos, _) => kerberos.client_principal(),
+                    Inner::Negotiate(negotiate, _) => negotiate.client_principal(),
+                    Inner::Ntlm(..) => None,
+                };
                 let package = match &self.inner {
                     Inner::Kerberos(..) => AuthPackage::Kerberos,
                     Inner::Negotiate(negotiate, _)
@@ -428,6 +438,20 @@ impl Acceptor {
                     }
                     Inner::Negotiate(..) | Inner::Ntlm(..) => AuthPackage::Ntlm,
                 };
+                if package == AuthPackage::Kerberos {
+                    let principal = principal.ok_or_else(|| {
+                        sspi::Error::new(sspi::ErrorKind::InternalError, "a Kerberos client without a principal")
+                    })?;
+                    // A separator within a name has a backslash: the realm follows the last `@`.
+                    let name = principal.to_string();
+                    return Ok(AuthStep::Done {
+                        token,
+                        account: name.rsplit_once('@').map_or("", |(account, _)| account).to_owned(),
+                        domain: principal.realm().to_owned(),
+                        package,
+                    });
+                }
+                let names = with_provider!(self, (provider, _h) => provider.query_context_names()?);
                 Ok(AuthStep::Done {
                     token,
                     account: names.username.account_name().to_owned(),
@@ -719,12 +743,16 @@ pub fn authenticate_user(message: &[u8]) -> Option<(String, String)> {
     Some((text(field(36)?)?, text(field(28)?)?))
 }
 
-/// A service principal and its key: an [`Acceptor`] accepts Kerberos tickets for it, issued by a real KDC. The
-/// client is the account named by the first component of the ticket's client name.
+/// A service principal and its key: an [`Acceptor`] accepts Kerberos tickets for it, issued by a real KDC.
+///
+/// A ticket proves who the client is, not that it may come in: any user of the realm can get one, and so can those of
+/// every realm that it trusts. See [`KerberosService::is_client`].
 #[derive(Clone)]
 pub struct KerberosService {
     /// The service principal name without the realm, such as `ldap/dc.example.com`.
     pub(crate) principal: String,
+    /// The realm of the service.
+    pub(crate) realm: String,
     /// The principal's AES256-CTS-HMAC-SHA1-96 key.
     pub(crate) key: Vec<u8>,
     /// The replay cache of the authenticators, shared by every connection.
@@ -732,14 +760,30 @@ pub struct KerberosService {
 }
 
 impl KerberosService {
-    /// The service `principal` (without the realm, such as `ldap/dc.example.com`) and its AES256-CTS-HMAC-SHA1-96
-    /// key, as [`KerberosService::aes256_key`] derives it.
-    pub fn new(principal: impl Into<String>, key: Vec<u8>) -> Self {
+    /// The service `principal` (without the realm, such as `ldap/dc.example.com`), its `realm` (`EXAMPLE.COM`) and its
+    /// AES256-CTS-HMAC-SHA1-96 key, as [`KerberosService::aes256_key`] derives it.
+    pub fn new(principal: impl Into<String>, realm: impl Into<String>, key: Vec<u8>) -> Self {
         Self {
             principal: principal.into(),
+            realm: realm.into(),
             key,
             authenticators: Arc::default(),
         }
+    }
+
+    /// Whether a realm is the service's own.
+    pub fn is_own_realm(&self, realm: &str) -> bool {
+        !realm.is_empty() && self.realm.eq_ignore_ascii_case(realm)
+    }
+
+    /// Whether the client that a ticket names, `account` of `realm` ([`AuthStep::Done`]), is `user`: `alice` for the
+    /// service's own realm, or `alice@OTHER.COM` for one that it trusts. Case does not matter, as in Active Directory.
+    pub fn is_client(&self, user: &str, account: &str, realm: &str) -> bool {
+        let (name, is_same_realm) = match user.rsplit_once('@') {
+            Some((name, user_realm)) => (name, !realm.is_empty() && user_realm.eq_ignore_ascii_case(realm)),
+            None => (user, self.is_own_realm(realm)),
+        };
+        is_same_realm && !name.is_empty() && name.eq_ignore_ascii_case(account)
     }
 
     /// The Kerberos acceptor's settings for this service.
@@ -781,6 +825,7 @@ impl core::fmt::Debug for KerberosService {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KerberosService")
             .field("principal", &self.principal)
+            .field("realm", &self.realm)
             .finish_non_exhaustive()
     }
 }
@@ -805,10 +850,38 @@ mod tests {
         message
     }
 
+    #[test]
+    fn clients_of_a_service() {
+        let service = KerberosService::new("ldap/dc.example.com", "EXAMPLE.COM", vec![7; 32]);
+        for (user, account, realm, expected) in [
+            ("alice", "alice", "EXAMPLE.COM", true),
+            ("ALICE", "alice", "example.com", true),
+            ("alice@example.com", "alice", "EXAMPLE.COM", true),
+            ("alice@OTHER.COM", "alice", "OTHER.COM", true),
+            ("alice", "alice", "OTHER.COM", false),
+            ("alice@EXAMPLE.COM", "alice", "OTHER.COM", false),
+            ("alice@OTHER.COM", "alice", "EXAMPLE.COM", false),
+            ("alice", "alice", "EXAMPLE", false),
+            ("alice", "alice/admin", "EXAMPLE.COM", false),
+            ("alice", "alice", "", false),
+            ("alice@", "alice", "", false),
+            ("", "", "EXAMPLE.COM", false),
+            ("bob", "alice", "EXAMPLE.COM", false),
+        ] {
+            assert_eq!(
+                service.is_client(user, account, realm),
+                expected,
+                "{user}, {account}@{realm}"
+            );
+        }
+        let nowhere = KerberosService::new("ldap/dc.example.com", "", vec![7; 32]);
+        assert!(!nowhere.is_client("alice", "alice", ""));
+    }
+
     /// A `GSS-SPNEGO` bind may carry the messages of one mechanism, without SPNEGO.
     #[test]
     fn mechanism_of_the_first_token() {
-        let service = KerberosService::new("ldap/dc.example.com", vec![7; 32]);
+        let service = KerberosService::new("ldap/dc.example.com", "EXAMPLE.COM", vec![7; 32]);
         let kerberos = [&[0x60, 0x0D][..], KRB5_OIDS[0], &[1, 0]].concat();
         let long = [&[0x60, 0x82, 0x00, 0x0D][..], KRB5_OIDS[0], &[1, 0]].concat();
         let spnego = [0x60, 0x08, 0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];

@@ -50,8 +50,8 @@ public sealed record LdapProxyOptions
     public int MaxPreAuthMessageLength { get; init; } = 256 * 1024;
 
     /// <summary>
-    /// The accounts that clients may bind to the proxy with, by <c>GSS-SPNEGO</c> or Sicily NTLM. Null for simple binds
-    /// (and certificates) only. Needs a <see cref="SecurityContextFactory"/>.
+    /// The accounts that clients may bind to the proxy with, by NTLM (<c>GSS-SPNEGO</c> or Sicily) or, with a
+    /// <see cref="KerberosKey"/>, Kerberos. Null for simple binds (and certificates) only. Needs a <see cref="SecurityContextFactory"/>.
     /// <see cref="LdapProxyAuthenticator.AuthenticateAccountAsync"/> has the last word.
     /// </summary>
     public IReadOnlyList<NetworkCredential>? ClientAccounts { get; init; }
@@ -65,11 +65,13 @@ public sealed record LdapProxyOptions
 
     /// <summary>
     /// The service whose Kerberos tickets the proxy accepts, in <c>GSS-SPNEGO</c> and <c>GSSAPI</c> binds; null for none.
-    /// Needs a <see cref="SecurityContextFactory"/>.
+    /// Needs a <see cref="SecurityContextFactory"/> and <see cref="ClientAccounts"/>.
     /// </summary>
     /// <remarks>
-    /// Anyone in the domain, or in one it trusts, can get such a ticket:
-    /// <see cref="LdapProxyAuthenticator.AuthenticateAccountAsync"/> decides who may use the proxy.
+    /// Anyone in the domain, or in one it trusts, can get such a ticket: the client must also be one of the
+    /// <see cref="ClientAccounts"/>. One without a domain is of this key's realm only; its domain is a realm, or
+    /// <see cref="NetBiosDomainName"/> for this key's. Kerberos does not check the account's password, but NTLM lets in
+    /// whoever knows it: never leave it empty or easy to guess.
     /// </remarks>
     public KerberosServiceKey? KerberosKey { get; init; }
 

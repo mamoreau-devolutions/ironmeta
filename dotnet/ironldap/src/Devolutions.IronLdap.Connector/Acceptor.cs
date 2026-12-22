@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Formats.Asn1;
+using System.Net;
 using System.Security.Authentication;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
@@ -8,6 +9,10 @@ using Devolutions.IronMeta.Security;
 namespace Devolutions.IronLdap.Connector;
 
 /// <summary>The client an <see cref="Acceptor"/> authenticated.</summary>
+/// <remarks>
+/// The names alone do not say which account it is: see <see cref="Acceptor.ClientAccount"/>. A Kerberos client of a
+/// trusted realm is someone else than the one of that name in the server's own.
+/// </remarks>
 /// <param name="Account">The account name.</param>
 /// <param name="Domain">The NTLM domain it sent, or its Kerberos realm; empty when it sent none.</param>
 /// <param name="PackageName"><c>NTLM</c> or <c>Kerberos</c>.</param>
@@ -59,6 +64,7 @@ public sealed class Acceptor : IDisposable
     }
 
     private const string KerberosOid = "1.2.840.113554.1.2.2";
+    private const string KerberosPackage = "Kerberos";
 
     private enum Mechanism
     {
@@ -166,6 +172,12 @@ public sealed class Acceptor : IDisposable
         return layer;
     }
 
+    /// <summary>
+    /// Which of <see cref="ServerSecurityOptions.Accounts"/> the client is, once it is authenticated; null for a
+    /// Kerberos client that is none of them, though its ticket is valid: see <see cref="ClientAccounts"/>.
+    /// </summary>
+    public NetworkCredential? ClientAccount { get; private set; }
+
     public void Dispose()
     {
         _isDone = true;
@@ -192,6 +204,7 @@ public sealed class Acceptor : IDisposable
         // Either is enough for a layer. Unknown stays unknown.
         _protected = _context.IsSigningRequested | _context.IsEncryptionRequested;
         _client = ParseClient(_context.ClientName, _context.PackageName);
+        ClientAccount = ClientAccounts.Find(_context, _options);
         if (_mechanism != Mechanism.Gssapi)
         {
             return new AcceptStep(step.Token.ToArray(), _client);
@@ -264,7 +277,9 @@ public sealed class Acceptor : IDisposable
     private static AcceptedClient ParseClient(string? name, string packageName)
     {
         name ??= "";
-        if (name.IndexOf('\\') is >= 0 and var backslash)
+
+        // A user name of Kerberos may have a backslash; what follows its last '@' is the realm of the ticket.
+        if (packageName != KerberosPackage && name.IndexOf('\\') is >= 0 and var backslash)
         {
             return new AcceptedClient(name[(backslash + 1)..], name[..backslash], packageName);
         }

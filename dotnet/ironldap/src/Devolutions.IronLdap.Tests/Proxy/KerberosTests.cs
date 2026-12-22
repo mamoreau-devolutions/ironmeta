@@ -3,8 +3,10 @@ using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Proxy;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Connector;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
@@ -60,15 +62,94 @@ public class KerberosTests
             },
             authenticator: authenticator);
         await using var client = await LdapClient.ConnectAsync(
-            server.Options(Kerberos("viewer", "viewer-secret", "GATEWAY")) with
+            server.Options(Kerberos("viewer", "viewer-secret")) with
             {
                 Port = proxy.Port,
                 SaslMechanism = SaslMechanism.Gssapi,
             });
         Assert.Equal($"dn:{TestProxy.Reader}", await client.WhoAmIAsync());
         var identity = Assert.Single(authenticator.Identities);
-        Assert.Equal(new ClientIdentity(ClientAuthenticationMethod.Kerberos, "viewer", "GATEWAY"), identity);
+        Assert.Equal(new ClientIdentity(ClientAuthenticationMethod.Kerberos, "viewer", "EXAMPLE.COM"), identity);
         AssertPassedOn(factory);
+    }
+
+    /// <summary>The user of a trusted realm is not the entry of that name.</summary>
+    [Theory]
+    [InlineData("admin", "EXAMPLE.COM", true)]
+    [InlineData("ADMIN", "example.com", true)]
+    [InlineData("admin", "OTHER.COM", false)]
+    [InlineData("admin", "EXAMPLE", false)]
+    [InlineData("admin", "EXAMPLE.COM.OTHER.COM", false)]
+    [InlineData("admin@EXAMPLE.COM", "OTHER.COM", false)]
+    [InlineData("nobody", "EXAMPLE.COM", false)]
+    public async Task RealmsAtTheServer(string user, string realm, bool isAccepted)
+    {
+        await using var server = TestServer.Start(new LdapServerOptions
+        {
+            SecurityContextFactory = new TicketFactory($"{user}@{realm}"),
+            KerberosKey = Key,
+            NetBiosDomainName = "EXAMPLE",
+        });
+        var connecting = LdapClient.ConnectAsync(
+            server.Options(Kerberos("any", "ticket")) with { SaslMechanism = SaslMechanism.Gssapi });
+        if (isAccepted)
+        {
+            await using var client = await connecting;
+            Assert.Equal($"dn:{TestServer.Admin}", await client.WhoAmIAsync());
+        }
+        else
+        {
+            await connecting.AssertFailsAsync(ResultCode.InvalidCredentials);
+        }
+    }
+
+    /// <summary>
+    /// Nor is it the account of that name at the proxy, which then neither asks the authenticator nor reaches the
+    /// server.
+    /// </summary>
+    [Theory]
+    [InlineData("alice@EXAMPLE.COM", "alice", "", true)]
+    [InlineData("alice@EXAMPLE.COM", "alice", "EXAMPLE", true)]
+    [InlineData("alice@EXAMPLE.COM", "ALICE@example.com", "", true)]
+    [InlineData("alice@OTHER.COM", "alice", "OTHER.COM", true)]
+    [InlineData("alice@OTHER.COM", "alice", "", false)]
+    [InlineData("alice@OTHER.COM", "alice", "EXAMPLE", false)]
+    [InlineData("alice@OTHER.COM", "alice", "EXAMPLE.COM", false)]
+    [InlineData("alice@EXAMPLE.COM", "alice", "OTHER.COM", false)]
+    [InlineData("alice@EXAMPLE.COM@OTHER.COM", "alice", "", false)]
+    [InlineData("EXAMPLE.COM\\alice@OTHER.COM", "alice", "", false)]
+    [InlineData("alice", "alice", "", false)]
+    [InlineData("bob@EXAMPLE.COM", "alice", "", false)]
+    public async Task RealmsAtTheProxy(string principal, string user, string domain, bool isAccepted)
+    {
+        await using var server = TestServer.Start();
+        var connector = new CuttingConnector(server);
+        var authenticator = new Anyone();
+        var proxy = new LdapProxy(new LdapProxyOptions
+        {
+            Upstream = server.Options(TestServer.Simple) with { Connector = connector },
+            ClientAccounts = [new NetworkCredential(user, "unrelated", domain)],
+            SecurityContextFactory = new TicketFactory(principal),
+            KerberosKey = Key,
+            NetBiosDomainName = "EXAMPLE",
+        });
+        var (stream, end) = Duplex.Create();
+        _ = proxy.TerminateAsync(end, authenticator);
+        var connecting = LdapClient.ConnectAsync(
+            new ConnectedStream(stream),
+            server.Options(Kerberos("any", "ticket")) with { SaslMechanism = SaslMechanism.Gssapi });
+        if (isAccepted)
+        {
+            await using var client = await connecting;
+            Assert.Equal($"dn:{TestServer.Admin}", await client.WhoAmIAsync());
+            Assert.Equal(principal, $"{authenticator.Client!.Name}@{authenticator.Client.Domain}");
+        }
+        else
+        {
+            await connecting.AssertFailsAsync(ResultCode.InvalidCredentials);
+            Assert.Null(authenticator.Client);
+            Assert.Equal(0, connector.Connections);
+        }
     }
 
     [Fact]
@@ -80,6 +161,12 @@ public class KerberosTests
             .AssertFailsAsync(ResultCode.AuthMethodNotSupported);
         Assert.Throws<ArgumentException>(
             () => new LdapProxy(new LdapProxyOptions { Upstream = server.Options(), KerberosKey = Key }));
+        Assert.Throws<ArgumentException>(() => new LdapProxy(new LdapProxyOptions
+        {
+            Upstream = server.Options(),
+            KerberosKey = Key,
+            SecurityContextFactory = new ScriptedFactory(),
+        }));
     }
 
     /// <summary>A GSS-SPNEGO bind may carry the messages of one mechanism, without SPNEGO.</summary>
@@ -106,11 +193,12 @@ public class KerberosTests
         Assert.Equal(expected, factory.Accepting!.Package);
     }
 
-    private static LdapAuthentication Kerberos(string user, string password, string domain = "EXAMPLE") =>
+    private static LdapAuthentication Kerberos(string user, string password, string domain = "EXAMPLE.COM") =>
         LdapAuthentication.Sasl(new LdapCredentials
         {
             Credential = new NetworkCredential(user, password, domain),
             Package = SecurityPackage.Kerberos,
+            ServicePrincipalName = Key.ServicePrincipalName,
             SecurityContextFactory = ScriptedFactory.Instance,
         });
 
@@ -120,5 +208,34 @@ public class KerberosTests
         Assert.Same(Key, options.KerberosKey);
         Assert.Equal(("EXAMPLE", "DC"), (options.NetBiosDomainName, options.NetBiosComputerName));
         Assert.Equal(("example.com", "dc.example.com"), (options.DnsDomainName, options.DnsComputerName));
+    }
+
+    /// <summary>Accepts whoever the proxy does, as the default does.</summary>
+    private sealed class Anyone : LdapProxyAuthenticator
+    {
+        public ClientIdentity? Client { get; private set; }
+
+        public override ValueTask AuthenticateAsync(
+            string name,
+            ReadOnlyMemory<byte> password,
+            CancellationToken cancellationToken) => throw Refuse(ResultCode.InvalidCredentials, "Kerberos only");
+
+        public override ValueTask AuthenticateAccountAsync(
+            ClientIdentity identity,
+            CancellationToken cancellationToken)
+        {
+            Client = identity;
+            return default;
+        }
+    }
+
+    /// <summary>Accepts the client "any", whose ticket names this principal.</summary>
+    private sealed class TicketFactory(string principal) : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) => throw new NotSupportedException();
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => ScriptedSecurityContext.Server(
+            new ServerSecurityOptions { Package = options.Package, Accounts = [new NetworkCredential("any", "ticket")] },
+            principal);
     }
 }

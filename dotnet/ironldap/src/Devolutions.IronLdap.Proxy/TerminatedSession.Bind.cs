@@ -314,6 +314,12 @@ internal sealed partial class TerminatedSession
                 };
             }
 
+            // A ticket proves who the client is, not that it may come in.
+            if (acceptor.ClientAccount is null)
+            {
+                throw Refuse(ResultCode.InvalidCredentials, "the client has no account at the proxy");
+            }
+
             var identity = new ClientIdentity(
                 client.PackageName.Equals("Kerberos", StringComparison.OrdinalIgnoreCase)
                     ? ClientAuthenticationMethod.Kerberos

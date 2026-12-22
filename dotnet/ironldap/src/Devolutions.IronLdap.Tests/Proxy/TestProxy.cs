@@ -173,7 +173,7 @@ internal class Authenticator : LdapProxyAuthenticator
     public override ValueTask AuthenticateAccountAsync(ClientIdentity identity, CancellationToken cancellationToken) =>
         identity switch
         {
-            { Domain: not "GATEWAY" } => throw Refuse(ResultCode.InvalidCredentials, "unknown domain"),
+            { Method: ClientAuthenticationMethod.Ntlm, Domain: not "GATEWAY" } => throw Refuse(ResultCode.InvalidCredentials, "unknown domain"),
             { Name: "barred" } => throw Refuse(ResultCode.UnwillingToPerform, "barred"),
             _ => default,
         };

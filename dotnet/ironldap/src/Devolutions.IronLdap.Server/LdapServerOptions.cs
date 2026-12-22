@@ -87,7 +87,8 @@ public sealed record LdapServerOptions
 
     /// <summary>
     /// The service whose Kerberos tickets the server accepts, in <c>GSS-SPNEGO</c> and <c>GSSAPI</c> binds; null for NTLM
-    /// only. The client is the entry with the account name of its ticket, whatever the realm.
+    /// only. The client is the entry with the account name of its ticket, which must be of the key's realm: the user of
+    /// that name in a trusted realm is someone else.
     /// </summary>
     public KerberosServiceKey? KerberosKey { get; init; }
 

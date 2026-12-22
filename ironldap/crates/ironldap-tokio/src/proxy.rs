@@ -107,8 +107,9 @@ pub struct ProxyConfig {
 }
 
 /// The proxy credentials a client may bind with in [`terminate`], besides simple binds: `GSS-SPNEGO` (NTLM for
-/// `users`, Kerberos tickets for `kerberos`), `GSSAPI` (Kerberos tickets for `kerberos`) and Sicily NTLM. The security layer the bind negotiates protects the
-/// client's connection to the proxy; [`Authenticator::authenticate_account`] has the last word.
+/// `users`, Kerberos tickets for `kerberos`), `GSSAPI` (Kerberos tickets for `kerberos`) and Sicily NTLM. The security
+/// layer the bind negotiates protects the client's connection to the proxy; among these users,
+/// [`Authenticator::authenticate_account`] has the last word.
 #[derive(Debug, Clone)]
 pub struct ClientSasl {
     /// The proxy's NetBIOS name, in NTLM challenges.
@@ -116,7 +117,11 @@ pub struct ClientSasl {
     /// The NetBIOS domain of `users` (`DOMAIN\user`; a bare `user` matches too).
     pub domain: String,
     pub users: Vec<NtlmUser>,
+    /// The service that Kerberos clients ask for.
     pub kerberos: Option<KerberosService>,
+    /// Who may come in with a ticket for `kerberos`: `alice` in the service's own realm, `alice@OTHER.COM` in one that it
+    /// trusts, whose `alice` is someone else. `users` do not count here, nor do these for NTLM.
+    pub kerberos_users: Vec<String>,
 }
 
 impl ClientSasl {
@@ -126,11 +131,18 @@ impl ClientSasl {
             domain: domain.into(),
             users,
             kerberos: None,
+            kerberos_users: Vec::new(),
         }
     }
 
-    pub fn with_kerberos(mut self, service: KerberosService) -> Self {
+    /// Accepts Kerberos tickets for `service` from these [`users`](Self::kerberos_users).
+    pub fn with_kerberos<U: Into<String>>(
+        mut self,
+        service: KerberosService,
+        users: impl IntoIterator<Item = U>,
+    ) -> Self {
         self.kerberos = Some(service);
+        self.kerberos_users = users.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -415,7 +427,8 @@ pub enum ClientAuthMethod {
     Simple,
     /// NTLM, in a `GSS-SPNEGO` or Sicily bind, for one of [`ClientSasl::users`].
     Ntlm,
-    /// A Kerberos ticket for [`ClientSasl::kerberos`], in a `GSS-SPNEGO` or `GSSAPI` bind.
+    /// A Kerberos ticket for [`ClientSasl::kerberos`], in a `GSS-SPNEGO` or `GSSAPI` bind, of one of
+    /// [`ClientSasl::kerberos_users`].
     Kerberos,
     /// A TLS client certificate in a SASL `EXTERNAL` bind, which [`Authenticator::authenticate_certificate`]
     /// accepted.
@@ -445,8 +458,8 @@ pub trait Authenticator: Send {
 
     /// Accepts a client that a `GSS-SPNEGO`, `GSSAPI` or Sicily bind authenticated (with
     /// [`ProxyConfig::client_sasl`]); every one is accepted by default. An account name says who it is only with
-    /// [`ClientIdentity::domain`]: a Kerberos ticket may come from any realm the service's domain trusts, whose
-    /// `administrator` is someone else.
+    /// [`ClientIdentity::domain`]: with users of several realms in [`ClientSasl::kerberos_users`], the `administrator`
+    /// of each is someone else.
     fn authenticate_account(&mut self, identity: &ClientIdentity) -> core::result::Result<(), LdapResult> {
         let _ = identity;
         Ok(())
@@ -1071,6 +1084,24 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         self.negotiation = Some((mechanism, acceptor));
                         creds = Some(token);
                         LdapResult::new(ResultCode::SASL_BIND_IN_PROGRESS, "")
+                    }
+                    Ok((
+                        _,
+                        AuthStep::Done {
+                            account,
+                            domain,
+                            package,
+                            ..
+                        },
+                    )) if package == AuthPackage::Kerberos
+                        && !sasl.kerberos.as_ref().is_some_and(|service| {
+                            let mut users = sasl.kerberos_users.iter();
+                            users.any(|user| service.is_client(user, &account, &domain))
+                        }) =>
+                    {
+                        // A ticket proves who the client is, not that it may come in.
+                        tracing::debug!(account, domain, "a Kerberos client that is no user of the proxy");
+                        failed("the client is no user of the proxy")
                     }
                     Ok((
                         acceptor,

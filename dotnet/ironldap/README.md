@@ -119,7 +119,7 @@ await server.ListenAsync(listener, cancellationToken: cancellationToken);
 It is for tests, not production: it keeps passwords, has no access control but "bind before you write", and no schema. It
 has Active Directory's extensions: ranged values, DirSync, change notifications, deleted objects, batches, dynamic objects
 and passwords through `unicodePwd`, and LDAP pings with `LdapServerOptions.Netlogon`. With `LdapServerOptions.KerberosKey`, the name and password of an account that has the
-server's service principal name, it accepts the Kerberos tickets of a real domain, in SPNEGO or not. `LdapServerOptions`
+server's service principal name, it accepts the Kerberos tickets of a real domain, in SPNEGO or not, for users of the key's realm. `LdapServerOptions`
 also has the limits, the certificate and the channel binding check;
 `LdapServer.Access` reads or changes the directory while it runs; `ServeAsync` serves any stream.
 
@@ -140,8 +140,9 @@ await proxy.ListenAsync(
 - `RelayAsync` passes the client's binds to the server, and shows each message to an `IMessageFilter`. A SASL security layer
   hides what follows the bind from it: with a filter that must hold, set `AllowSaslLayer` to false.
 - `TerminateAsync` ends the client's binds and binds to the server itself: credential injection. The
-  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, certificates, NTLM through `ClientAccounts`, and
-  Kerberos with `LdapProxyOptions.KerberosKey`; the last two need a `SecurityContextFactory`) and picks the credentials for
+  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, certificates, and the `ClientAccounts` with
+  NTLM or, given `LdapProxyOptions.KerberosKey`, Kerberos, which both need a `SecurityContextFactory`; for Kerberos, an
+  account without a domain is of the key's realm only) and picks the credentials for
   the server by the client's identity. The filter sees every message.
 - Both take any stream for the client, and one already open to the server. The proxy opens its own connection on the
   first request that needs one, and again when the server closed it.

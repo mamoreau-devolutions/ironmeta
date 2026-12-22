@@ -211,6 +211,7 @@ pub fn server(data: &[u8]) {
             max_value_range: 2,
             kerberos: Some(ironldap_server::KerberosService::new(
                 "ldap/dc.example.com",
+                "EXAMPLE.COM",
                 vec![0x11; 32],
             )),
             ..ironldap_server::ServerConfig::default()

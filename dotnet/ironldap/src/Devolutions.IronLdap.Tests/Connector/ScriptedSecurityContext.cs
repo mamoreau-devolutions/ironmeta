@@ -39,6 +39,9 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
 
     public string? ClientName { get; private set; }
 
+    /// <summary>Whom the client's ticket names, at a server; null for the client's own name.</summary>
+    public string? Principal { get; init; }
+
     public bool? IsChannelBound { get; private set; }
 
     public bool? IsSigningRequested { get; private set; }
@@ -49,7 +52,8 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
 
     public static ISecurityContext Client(ClientSecurityOptions options) => new ScriptedSecurityContext(options, null);
 
-    public static ISecurityContext Server(ServerSecurityOptions options) => new ScriptedSecurityContext(null, options);
+    public static ISecurityContext Server(ServerSecurityOptions options, string? principal = null) =>
+        new ScriptedSecurityContext(null, options) { Principal = principal };
 
     public ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default)
     {
@@ -202,7 +206,7 @@ internal sealed class ScriptedSecurityContext : ISecurityContext
             IsEncryptionRequested = (flags & 0x20) != 0;
         }
 
-        ClientName = name;
+        ClientName = PackageName == "Kerberos" ? Principal ?? string.Join('@', name.Split('\\').Reverse()) : name;
         IsComplete = true;
         return [];
     }

@@ -304,7 +304,10 @@ refuses, the VLV offset of 0), a live test against a domain controller pins it d
 A `GSS-SPNEGO` bind runs an sspi-rs SPNEGO acceptor: NTLM built from the entries with an account name and a
 password, and Kerberos when the configuration gives a service principal and its key (the acceptor decrypts the
 ticket with that key and needs no KDC of its own, so the tests take tickets from a real domain controller); the
-bind maps the authenticated account back to its entry. `GSS-SPNEGO` does not negotiate the security layer:
+bind maps the authenticated account back to its entry. A Kerberos client must be of the service's own realm: the KDC
+also gives tickets to the users of the realms it trusts, where someone else may have the name of an entry. Its name and
+realm are those of the ticket (`client_principal`), not the context's names, which take the realm of an enterprise name
+from the name itself. The proxy does the same with `ClientSasl::kerberos_users`. `GSS-SPNEGO` does not negotiate the security layer:
 the client seals or not. The server finds out from the client's first bytes after the bind (a SASL buffer
 starts with its 4-byte length, an LDAP message with `0x30`) and answers the same way. The layer in effect
 stays for the steps of a bind and is replaced after its last response: by the context of a successful

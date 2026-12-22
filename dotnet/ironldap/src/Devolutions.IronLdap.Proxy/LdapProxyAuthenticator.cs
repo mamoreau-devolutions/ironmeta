@@ -49,7 +49,8 @@ public abstract class LdapProxyAuthenticator
         CancellationToken cancellationToken);
 
     /// <summary>
-    /// Accepts a client that NTLM or Kerberos authenticated; any by default. An account name says who it is only with
+    /// Accepts a client that NTLM or Kerberos authenticated and that is one of
+    /// <see cref="LdapProxyOptions.ClientAccounts"/>; any by default. An account name says who it is only with
     /// its <see cref="ClientIdentity.Domain"/>: the <c>administrator</c> of another domain is someone else.
     /// </summary>
     public virtual ValueTask AuthenticateAccountAsync(ClientIdentity identity, CancellationToken cancellationToken) =>

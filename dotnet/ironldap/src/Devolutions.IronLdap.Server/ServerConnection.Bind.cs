@@ -164,6 +164,13 @@ internal sealed partial class ServerConnection
                 return new BindResponse(new LdapResult(ResultCode.SaslBindInProgress), step.Token);
             }
 
+            // Its user of that name is someone else.
+            if (step.Client.PackageName == "Kerberos"
+                && !step.Client.Domain.Equals(Options.KerberosKey?.Realm, StringComparison.OrdinalIgnoreCase))
+            {
+                throw Failure(ResultCode.InvalidCredentials, "the client is of another realm");
+            }
+
             var account = Utf8(step.Client.Account);
             _user = _server.Access(directory => directory.Subtree("")
                 .Select(e => e.Value)

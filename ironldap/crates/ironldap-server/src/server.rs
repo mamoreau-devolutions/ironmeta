@@ -47,7 +47,7 @@ use crate::directory::{Directory, Entry, LINKED_ATTRIBUTES, TIME_TO_DIE_ATTRIBUT
 use crate::{dn, matching};
 use ironldap_connector::ReceiveBuffer;
 use ironldap_connector::acceptor::{
-    Acceptor, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
+    Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
 };
 
 /// The attribute that holds a user's password, for simple and NTLM binds; never returned by searches.
@@ -79,7 +79,9 @@ pub struct ServerConfig {
     /// The NetBIOS names NTLM uses in its challenge: the server's and the domain's.
     pub computer_name: String,
     pub netbios_domain: String,
-    /// A Kerberos service whose tickets `GSS-SPNEGO` binds accept, next to NTLM; `None` for NTLM only.
+    /// A Kerberos service whose tickets `GSS-SPNEGO` binds accept, next to NTLM; `None` for NTLM only. The client is the
+    /// entry with the account name of its ticket, which must be of the service's realm: the user of that name in a trusted
+    /// realm is someone else.
     pub kerberos: Option<KerberosService>,
     /// The password history (`pwdHistoryLength`), counting the current password: a user's change to one of
     /// these passwords fails, and so does an administrator's reset with `LDAP_SERVER_POLICY_HINTS_OID`. 0, the
@@ -1297,8 +1299,17 @@ impl Connection<'_> {
                     server_sasl_creds: Some(token),
                 }
             }
-            Ok(AuthStep::Done { token, account, .. }) => {
-                self.bound = self.server.read(|d| {
+            Ok(AuthStep::Done {
+                token,
+                account,
+                domain,
+                package,
+            }) => {
+                let service = self.server.config.kerberos.as_ref();
+                if package == AuthPackage::Kerberos && !service.is_some_and(|service| service.is_own_realm(&domain)) {
+                    return failed(String::from("the client is of another realm"));
+                }
+                let user = self.server.read(|d| {
                     d.subtree("")
                         .map(|(_, entry)| entry)
                         .find(|entry| {
@@ -1309,6 +1320,10 @@ impl Connection<'_> {
                         })
                         .map(|entry| entry.dn.clone())
                 });
+                if user.is_none() {
+                    return failed(String::from("the account has no entry"));
+                }
+                self.bound = user;
                 self.next_layer = Some(Some(acceptor));
                 BindResponse {
                     result: LdapResult::success(),

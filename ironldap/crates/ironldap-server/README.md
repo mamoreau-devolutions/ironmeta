@@ -11,11 +11,11 @@ access control beyond "bind to write" and no persistence.
   security layer when the client wraps its messages. SASL `EXTERNAL` on TLS, for the entry whose
   `userCertificate` holds the client's certificate (with an optional `dn:` authorization identity naming that
   entry). Sicily NTLM binds ([MS-ADTS] 5.1.1.1.3), with the challenge in the matchedDN and the same sealing
-  layer. With `ServerConfig::kerberos` (a service principal and its AES256 key, which
+  layer. With `ServerConfig::kerberos` (a service principal, its realm and its AES256 key, which
   `KerberosService::aes256_key` derives from the account's password), `GSS-SPNEGO` also accepts Kerberos
   tickets a real KDC issued for that principal, and SASL `GSSAPI` (RFC 4752: raw Kerberos, then the security
   layer negotiation, sealing or none): the client is the entry whose `sAMAccountName` is the ticket's client
-  name. On TLS, NTLM and Kerberos binds must carry the `tls-server-end-point` channel binding of the server's
+  name, of that realm only: the user of that name in a trusted realm is refused. On TLS, NTLM and Kerberos binds must carry the `tls-server-end-point` channel binding of the server's
   certificate as `ServerConfig::channel_binding` says (Active Directory's `LdapEnforceChannelBinding`: a wrong
   binding is refused with `invalidCredentials`, data `80090346`; a missing one only under `Always`). Other SASL mechanisms get `authMethodNotSupported`.
   Anonymous clients may search (`ServerConfig::anonymous_search`); writes need a bind.

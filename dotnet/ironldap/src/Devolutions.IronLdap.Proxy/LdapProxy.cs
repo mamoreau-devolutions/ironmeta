@@ -41,6 +41,11 @@ public sealed class LdapProxy
                 nameof(options));
         }
 
+        if (options.KerberosKey is not null && options.ClientAccounts is null)
+        {
+            throw new ArgumentException("KerberosKey needs ClientAccounts: who may come in", nameof(options));
+        }
+
         Options = options;
         var certificate = options.ClientTlsCertificate
             ?? (options.ClientTransportIsTls ? null : options.Certificate?.TargetCertificate);

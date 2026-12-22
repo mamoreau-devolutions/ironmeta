@@ -204,7 +204,7 @@ async fn kerberos_bind() {
         // The test server knows the service key and an entry for the test user.
         let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
         let config = ServerConfig {
-            kerberos: Some(KerberosService::new(&spn, key)),
+            kerberos: Some(KerberosService::new(&spn, &realm, key)),
             ..ServerConfig::default()
         };
         let user_dn = format!("CN=Test User,{BASE}");
@@ -220,7 +220,7 @@ async fn kerberos_bind() {
             );
         let wrong_key = KerberosService::aes256_key("not-the-password", &format!("{realm}{service_account}")).unwrap();
         let wrong = ServerConfig {
-            kerberos: Some(KerberosService::new(&spn, wrong_key)),
+            kerberos: Some(KerberosService::new(&spn, &realm, wrong_key)),
             ..ServerConfig::default()
         };
         let start = |directory: Directory, config: ServerConfig| async move {
@@ -274,7 +274,7 @@ async fn kerberos_bind() {
 
         // A GSSAPI server that accepts only small SASL buffers (Cyrus SASL takes 64 KB): a longer message spans several.
         let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
-        let service = KerberosService::new(&spn, key);
+        let service = KerberosService::new(&spn, &realm, key);
         let credentials = Credentials::new(format!("{account}@{realm}"), &password)
             .with_package(SspiPackage::Kerberos)
             .with_kdc_url(format!("tcp://{host}:88"))
@@ -307,8 +307,10 @@ async fn kerberos_bind() {
             .unwrap();
         proxy_config.client_channel_binding = ChannelBindingCheck::Always;
         let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
-        proxy_config.client_sasl =
-            Some(proxy::ClientSasl::new("PROXY", "PROXY", Vec::new()).with_kerberos(KerberosService::new(&spn, key)));
+        proxy_config.client_sasl = Some(
+            proxy::ClientSasl::new("PROXY", "PROXY", Vec::new())
+                .with_kerberos(KerberosService::new(&spn, &realm, key), [account]),
+        );
         let accounts = Accounts::default();
         let serve = |config: ProxyConfig| {
             let seen = accounts.clone();
