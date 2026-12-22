@@ -35,6 +35,16 @@ public sealed class ClientSecurityOptions
     /// </remarks>
     public bool UseCurrentUser { get; init; }
 
+    /// <summary>
+    /// Lets the server log in elsewhere as the user (<c>ISC_REQ_DELEGATE</c>), as linked servers of SQL Server do. Only with
+    /// <see cref="UseCurrentUser"/>. The server gets the user's identity for the whole network: ask for it only when it is needed.
+    /// </summary>
+    /// <remarks>
+    /// Kerberos does it only when the domain trusts the service's account for delegation, and NTLM never. The authentication
+    /// succeeds all the same without it.
+    /// </remarks>
+    public bool Delegate { get; init; }
+
     /// <summary>The service principal name, such as <c>ldap/dc.example.com</c>.</summary>
     public required string TargetName { get; init; }
 
@@ -80,6 +90,7 @@ public sealed class ClientSecurityOptions
         Package = Package,
         Credential = connection.Credential ?? Credential,
         UseCurrentUser = UseCurrentUser && connection.Credential is null,
+        Delegate = Delegate && connection.Credential is null,
         TargetName = TargetName,
         KdcUrl = connection.KdcUrl ?? KdcUrl,
         KdcCertificateAuthorities = KdcCertificateAuthorities,

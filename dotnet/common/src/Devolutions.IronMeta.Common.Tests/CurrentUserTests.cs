@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
@@ -116,6 +117,53 @@ public sealed class CurrentUserTests
             });
     }
 
+    /// <summary>Asking for delegation is no obstacle where there is none, nor does it ask for protection.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task AsksForDelegation(SecurityPackage package)
+    {
+        using var server = Server(package, bound: false);
+        using var client = CreateAs(s_alice, Options(package, sign: false, encrypt: false, delegates: true));
+        await AuthenticateAsync(client, server);
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+        Assert.False(server.IsSigningRequested);
+        Assert.False(server.IsEncryptionRequested);
+    }
+
+    [Fact]
+    public void DelegatesOnlyTheCurrentUser()
+    {
+        var options = new ClientSecurityOptions
+        {
+            Credential = s_alice,
+            TargetName = "host/server.example.com",
+            Delegate = true,
+        };
+        Assert.Throws<NotSupportedException>(() => SecurityContext.CreateClient(options));
+
+        var current = Options(SecurityPackage.Negotiate, delegates: true);
+        Assert.True(current.For(new ConnectedStream(Stream.Null)).Delegate);
+        Assert.False(current.For(new ConnectedStream(Stream.Null) { Credential = s_alice }).Delegate);
+    }
+
+    /// <summary>With a real KDC, in both cases the name is what decides.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    public async Task DelegationKeepsTheErrorOfAnUnknownTarget(SecurityPackage package, bool delegates)
+    {
+        var live = LiveServer.Get();
+        using var good = CreateAs(
+            Account(live), Options(package, $"ldap/{live.Host}", sign: false, encrypt: false, delegates: delegates));
+        Assert.False((await good.StepAsync(default)).Token.IsEmpty);
+
+        using var wrong = CreateAs(
+            Account(live), Options(package, $"nothing/{live.Host}", sign: false, encrypt: false, delegates: delegates));
+        var error = await Assert.ThrowsAsync<SecurityContextException>(async () => await wrong.StepAsync(default));
+        Assert.Equal(SecurityError.UnknownTarget, error.Error);
+    }
+
     [SkippableTheory]
     [InlineData(SecurityPackage.Negotiate, "Kerberos")]
     [InlineData(SecurityPackage.Kerberos, "Kerberos")]
@@ -220,12 +268,14 @@ public sealed class CurrentUserTests
         byte[]? binding = null,
         bool sign = true,
         bool encrypt = true,
-        bool dceStyle = false) =>
+        bool dceStyle = false,
+        bool delegates = false) =>
         new()
         {
             Package = package,
             Credential = null,
             UseCurrentUser = true,
+            Delegate = delegates,
             TargetName = target,
             ChannelBinding = binding,
             Sign = sign,

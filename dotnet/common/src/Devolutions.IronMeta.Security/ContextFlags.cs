@@ -11,6 +11,7 @@ internal static class ContextFlags
     /// </summary>
     internal const uint NoIntegrity = 0x800000;
 
+    private const uint Delegate = 0x1;
     private const uint MutualAuth = 0x2;
     private const uint ReplayDetect = 0x4;
     private const uint SequenceDetect = 0x8;
@@ -20,6 +21,11 @@ internal static class ContextFlags
     internal static uint Of(ClientSecurityOptions options)
     {
         var flags = AllocateMemory | MutualAuth;
+        if (options.Delegate)
+        {
+            flags |= Delegate;
+        }
+
         if (options.Sign || options.Encrypt)
         {
             flags |= Integrity | ReplayDetect | SequenceDetect;

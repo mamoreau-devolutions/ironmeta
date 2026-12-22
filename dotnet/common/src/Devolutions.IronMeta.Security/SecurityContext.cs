@@ -7,11 +7,19 @@ public static class SecurityContext
     /// <exception cref="PlatformNotSupportedException">
     /// <see cref="ClientSecurityOptions.UseCurrentUser"/> is set, but this is not Windows.
     /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// <see cref="ClientSecurityOptions.Delegate"/> is set without <see cref="ClientSecurityOptions.UseCurrentUser"/>.
+    /// </exception>
     public static ISecurityContext CreateClient(ClientSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (!options.UseCurrentUser)
         {
+            if (options.Delegate)
+            {
+                throw new NotSupportedException("only the current user can be delegated");
+            }
+
             return new ClientSspiContext(options);
         }
 
