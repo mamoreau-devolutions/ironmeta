@@ -1,0 +1,476 @@
+using System.Diagnostics;
+using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Pdu;
+using Devolutions.IronSsh.Server;
+using Devolutions.IronSsh.Tests.Client;
+using Xunit;
+
+namespace Devolutions.IronSsh.Tests.Proxy;
+
+/// <summary>The proxy between peers that answer at awkward moments: the port of <c>tests/scripted.rs</c>.</summary>
+public class ScriptedProxyTests
+{
+    /// <summary>A proxy in front of a server that gives its events to the test.</summary>
+    private static ProxyFixture Before(
+        Func<ServerConnector, ServerEvent, Task> handle, ServerConfig? config = null, int capacity = 256 * 1024) => new()
+        {
+            Upstream = () => ProxyFixture.Inject(ScriptedServer.Start(
+                async (server, received) =>
+                {
+                    await handle(server, received);
+                    return true;
+                },
+                config,
+                capacity).Client),
+        };
+
+    /// <summary>The same, with a server that takes every login and channel.</summary>
+    private static ProxyFixture BeforeDelegate(Action<ServerConnector, ServerEvent> handle) => Before(
+        (server, received) =>
+        {
+            switch (received)
+            {
+                case ServerEvent.AuthRequest:
+                    server.AcceptAuth();
+                    break;
+                case ServerEvent.ChannelOpenRequest request:
+                    server.AcceptChannel(request.Channel);
+                    break;
+                default:
+                    handle(server, received);
+                    break;
+            }
+
+            return Task.CompletedTask;
+        },
+        ClientFixture.ServerConfig() with { Delegate = true });
+
+    /// <summary>A client driven by hand: it reads and answers only when the test lets it.</summary>
+    private sealed class SlowClient(Stream stream, ClientConfig config) : IDisposable
+    {
+        private readonly byte[] _buffer = new byte[64 * 1024];
+
+        public ClientConnector Connector { get; } = new(config);
+
+        public static async Task<SlowClient> LogInAsync(ProxyFixture proxy, ClientConfig? config = null)
+        {
+            var client = new SlowClient(proxy.Serve(), config ?? ProxyFixture.Alice().Config);
+            await client.WaitAsync<ClientEvent.Authenticated>();
+            return client;
+        }
+
+        public Task SendAsync() => SendAsync(ClientFixture.Limit);
+
+        public Task SendAsync(TimeSpan patience) => stream.WriteAsync(Connector.TakeOutput()).AsTask().WaitAsync(patience);
+
+        public async Task<T> WaitAsync<T>(Func<T, bool>? fits = null)
+            where T : ClientEvent
+        {
+            while (true)
+            {
+                while (Connector.TryGetEvent(out var received))
+                {
+                    if (received is T fitting && fits?.Invoke(fitting) != false)
+                    {
+                        return fitting;
+                    }
+                }
+
+                await SendAsync();
+                var count = await stream.ReadAsync(_buffer).AsTask().WaitAsync(ClientFixture.Limit);
+                Assert.True(count != 0, "the proxy ended the connection");
+                Connector.Receive(_buffer.AsSpan(0, count));
+            }
+        }
+
+        public async Task<ChannelId> OpenSessionAsync()
+        {
+            var channel = Connector.OpenChannel(new ChannelType.Session());
+            await WaitAsync<ClientEvent.ChannelOpened>(opened => opened.Channel == channel);
+            return channel;
+        }
+
+        public void Dispose()
+        {
+            Connector.Dispose();
+            stream.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Rust, round 7: output of the server for a channel that the client had just closed ended the connection, or went to a newer
+    /// channel with the number of the closed one.
+    /// </summary>
+    [Fact]
+    public async Task LateOutputOfAClosedChannel()
+    {
+        var asked = new TaskCompletionSource();
+        var isClosed = new TaskCompletionSource();
+        using var client = await SlowClient.LogInAsync(Before(async (server, received) =>
+        {
+            if (received is ServerEvent.ChannelRequest request)
+            {
+                asked.SetResult();
+                await isClosed.Task;
+                server.SendData(request.Channel, "late"u8);
+                server.SendChannelRequest(request.Channel, new ChannelRequestKind.ExitStatus(0));
+            }
+        }));
+        var first = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(first, new ChannelRequestKind.Exec("slow"), true);
+        await client.SendAsync();
+        await asked.Task.WaitAsync(ClientFixture.Limit);
+        client.Connector.CloseChannel(first);
+        var second = client.Connector.OpenChannel(new ChannelType.Session());
+        await client.SendAsync();
+        await Task.Delay(100);
+        isClosed.SetResult();
+        var next = await client.WaitAsync<ClientEvent>(
+            received => received is ClientEvent.ChannelData or ClientEvent.ExitStatus or ClientEvent.ChannelOpened);
+        Assert.Equal(new ClientEvent.ChannelOpened(second), next);
+
+        // Nothing comes before the answer to a later request either.
+        client.Connector.SendKeepalive();
+        await client.WaitAsync<ClientEvent>(received =>
+        {
+            Assert.False(received is ClientEvent.ChannelData or ClientEvent.ExitStatus);
+            return received is ClientEvent.GlobalRequestResult;
+        });
+    }
+
+    /// <summary>Rust, round 7: a request that crossed the close of its channel by the server ended the connection.</summary>
+    [Fact]
+    public async Task ARequestCrossingTheClose()
+    {
+        using var client = await SlowClient.LogInAsync(Before((server, received) =>
+        {
+            if (received is ServerEvent.ChannelRequest { Request: ChannelRequestKind.Exec } request)
+            {
+                server.CloseChannel(request.Channel);
+            }
+
+            return Task.CompletedTask;
+        }));
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("brief"), true);
+        await client.SendAsync();
+
+        // The close is on its way here, unread.
+        await Task.Delay(200);
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.WindowChange(100, 40), false);
+        client.Connector.SendData(channel, "more"u8);
+        client.Connector.SendEof(channel);
+        await client.OpenSessionAsync();
+    }
+
+    /// <summary>
+    /// Rust, round 7: the filter never heard of the end of a channel that the server closed before the client refused it.
+    /// </summary>
+    [Fact]
+    public async Task ARefusedChannelThatTheServerClosed()
+    {
+        var proxy = Before((server, received) =>
+        {
+            if (received is ServerEvent.GlobalRequest)
+            {
+                server.CloseChannel(server.OpenForwarded("127.0.0.1", 8022, "198.51.100.7", 5555));
+            }
+
+            return Task.CompletedTask;
+        });
+
+        // The client refuses every channel of the server.
+        using var client = await SlowClient.LogInAsync(proxy, ProxyFixture.Alice().Config with { MaxChannels = 0 });
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.TcpipForward("127.0.0.1", 8022), true);
+        await client.SendAsync();
+        await proxy.ExpectAsync("opened forwarded-tcpip");
+        await Task.Delay(200);
+        Assert.Equal(0, proxy.Count("closed"));
+        await client.WaitAsync<ClientEvent.GlobalRequestResult>();
+        await client.SendAsync();
+        client.Connector.SendKeepalive();
+        await client.WaitAsync<ClientEvent.GlobalRequestResult>();
+        await proxy.ExpectAsync("closed");
+    }
+
+    /// <summary>
+    /// Rust, round 8: once the client had asked for the <c>sftp</c> subsystem, the channel was read as SFTP even when the server
+    /// had refused it, and closed as soon as something else ran on it.
+    /// </summary>
+    [Fact]
+    public async Task ARefusedSftpLeavesTheChannelUsable()
+    {
+        using var client = await SlowClient.LogInAsync(BeforeDelegate((server, received) =>
+        {
+            if (received is ServerEvent.ChannelRequest request)
+            {
+                server.ReplyToRequest(request.Channel, request.Request is ChannelRequestKind.Exec);
+            }
+            else if (received is ServerEvent.ChannelData data)
+            {
+                server.SendData(data.Channel, data.Data.Span);
+            }
+        }));
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Subsystem("sftp"), true);
+        Assert.False((await client.WaitAsync<ClientEvent.ChannelRequestResult>()).Success);
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("cat"), true);
+        client.Connector.SendData(channel, "plain text, no SFTP"u8);
+        var data = await client.WaitAsync<ClientEvent>(
+            received => received is ClientEvent.ChannelData or ClientEvent.ChannelClosed);
+        Assert.Equal("plain text, no SFTP"u8.ToArray(), Assert.IsType<ClientEvent.ChannelData>(data).Data.ToArray());
+    }
+
+    /// <summary>
+    /// Rust, round 8: the connections of a remote forwarding were refused when the server reported another form of the address
+    /// than the client had asked for, or when the client had not asked for an answer.
+    /// </summary>
+    [Theory]
+    [InlineData("", "0.0.0.0", true)]
+    [InlineData("127.0.0.1", "127.0.0.1", false)]
+    public async Task AForwardingThatIsReportedInAnotherWay(string asked, string reported, bool wantsReply)
+    {
+        using var client = await SlowClient.LogInAsync(BeforeDelegate((server, received) =>
+        {
+            if (received is ServerEvent.GlobalRequest { Request: GlobalRequestKind.TcpipForward forward } request)
+            {
+                if (request.WantReply)
+                {
+                    server.ReplyToGlobalRequest([]);
+                }
+
+                server.AddForward(reported, forward.Port);
+                server.OpenForwarded(reported, forward.Port, "198.51.100.7", 5555);
+            }
+        }));
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.TcpipForward(asked, 8022), wantsReply);
+        await client.WaitAsync<ClientEvent.ServerChannelOpened>();
+    }
+
+    /// <summary>
+    /// Rust, round 9: what a client wrote right before it closed a channel was lost when the window of the server was used up.
+    /// </summary>
+    [Fact]
+    public async Task DataBeforeACloseGoesThrough()
+    {
+        const int Length = 5 << 20;
+        var received = 0;
+        var closed = new TaskCompletionSource<int>();
+        using var client = await SlowClient.LogInAsync(Before(async (_, sent) =>
+        {
+            if (sent is ServerEvent.ChannelData data)
+            {
+                received += data.Data.Length;
+                if (received % (1 << 18) < data.Data.Length)
+                {
+                    await Task.Delay(1);
+                }
+            }
+            else if (sent is ServerEvent.ChannelClosed)
+            {
+                closed.SetResult(received);
+            }
+        }));
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("sink"), true);
+        client.Connector.SendData(channel, new byte[Length]);
+        client.Connector.CloseChannel(channel);
+        await client.WaitAsync<ClientEvent.ChannelClosed>();
+        Assert.Equal(Length, await closed.Task.WaitAsync(ClientFixture.Limit));
+    }
+
+    /// <summary>Rust, round 4: what the server sent right before it left was lost.</summary>
+    [Fact]
+    public async Task TheOutputBeforeADisconnectGoesThrough()
+    {
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(ScriptedServer.Start((server, received) =>
+            {
+                if (received is not ServerEvent.ChannelRequest request)
+                {
+                    return Task.FromResult(true);
+                }
+
+                server.SendData(request.Channel, "last words\n"u8);
+                server.SendChannelRequest(request.Channel, new ChannelRequestKind.ExitStatus(3));
+                server.CloseChannel(request.Channel);
+                server.Disconnect(DisconnectReason.ByApplication, "bye");
+                return Task.FromResult(false);
+            }).Client),
+        };
+        await using var client = await proxy.ConnectAsync();
+        Assert.Equal(("last words\n", 3u), await client.RunAsync("anything"));
+        await proxy.Ended.WaitAsync(ClientFixture.Limit);
+    }
+
+    /// <summary>The same when a write to the server fails before its last output is read.</summary>
+    [Fact]
+    public async Task TheOutputBeforeAFailedWriteGoesThrough()
+    {
+        var isGone = false;
+        var stream = ScriptedServer.Start(async (server, received) =>
+        {
+            if (received is not ServerEvent.ChannelRequest request)
+            {
+                return true;
+            }
+
+            Volatile.Write(ref isGone, true);
+            await Task.Delay(300);
+            server.SendData(request.Channel, "last words\n"u8);
+            server.SendChannelRequest(request.Channel, new ChannelRequestKind.ExitStatus(3));
+            server.CloseChannel(request.Channel);
+            return false;
+        }).Client;
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(new LateFailureStream(stream, () => Volatile.Read(ref isGone))),
+        };
+        await using var client = await proxy.ConnectAsync();
+        Assert.Equal(("last words\n", 3u), await client.RunAsync("anything"));
+        await proxy.Ended.WaitAsync(ClientFixture.Limit);
+    }
+
+    /// <summary>
+    /// Rust, round 5: the proxy wrote to a side without reading it, so with a server that writes before it reads again, each
+    /// waited for the other for good.
+    /// </summary>
+    [Fact]
+    public async Task TheProxyReadsWhileItWrites()
+    {
+        const int Length = 1 << 20;
+
+        // Less than what goes each way at once.
+        var proxy = Before(
+            (server, received) =>
+            {
+                if (received is ServerEvent.ChannelData data)
+                {
+                    server.SendData(data.Channel, data.Data.Span);
+                }
+                else if (received is ServerEvent.ChannelEof eof)
+                {
+                    server.CloseChannel(eof.Channel);
+                }
+
+                return Task.CompletedTask;
+            },
+            capacity: 4096);
+        await using var client = await proxy.ConnectAsync();
+        using var channel = await client.StartAsync("echo everything");
+        var writing = channel.StandardInput.WriteAsync(new byte[Length]).AsTask();
+        await channel.StandardOutput.ReadBytesAsync(Length);
+        await writing;
+    }
+
+    /// <summary>
+    /// Rust, round 7: a flush cut short by something else was never taken up again. Both streams keep what is written until a
+    /// flush ends, which takes a while, and requests without an answer keep the proxy busy.
+    /// </summary>
+    [Fact]
+    public async Task BufferedStreamsAreFlushed()
+    {
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(new BufferedDuplex(ClientFixture.Serve())),
+        };
+        await using var client = await SshClient.ConnectAsync(
+            proxy.Serve(stream => new BufferedDuplex(stream)), ProxyFixture.Alice()).WaitAsync(ClientFixture.Limit);
+        using var busy = await client.OpenSessionAsync();
+        using var source = new CancellationTokenSource();
+        var noise = Task.Run(async () =>
+        {
+            while (!source.IsCancellationRequested)
+            {
+                busy.Resize(80, 24);
+                await Task.Delay(1);
+            }
+        });
+        Assert.Equal(("flushed\n", 0u), await client.RunAsync("echo flushed"));
+        await source.CancelAsync();
+        await noise;
+    }
+
+    /// <summary>
+    /// The end does not wait for a client that reads no more, and tells the filter that the channels are closed.
+    /// </summary>
+    [Fact]
+    public async Task AClientThatStopsReadingDoesNotHoldTheEnd()
+    {
+        var leave = new TaskCompletionSource();
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(ScriptedServer.Start(async (server, received) =>
+            {
+                if (received is not ServerEvent.ChannelRequest request)
+                {
+                    return true;
+                }
+
+                server.SendData(request.Channel, new byte[1 << 20]);
+                await leave.Task;
+                return false;
+            }).Client),
+        };
+        using var client = await SlowClient.LogInAsync(proxy);
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("flood"), true);
+        await client.SendAsync();
+        leave.SetResult();
+        var start = Stopwatch.GetTimestamp();
+        await proxy.Ended.WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.True(Stopwatch.GetElapsedTime(start) > TimeSpan.FromSeconds(4), "the client had no time to read");
+        await proxy.ExpectAsync("closed");
+    }
+
+    /// <summary>
+    /// A client that asks without reading the answers does not fill the memory: the proxy stops reading from it.
+    /// </summary>
+    [Fact]
+    public async Task AnswersThatNobodyReadsAreBounded()
+    {
+        var proxy = new ProxyFixture();
+        using var client = await SlowClient.LogInAsync(proxy);
+        var request = new GlobalRequestKind.TcpipForward("127.0.0.1", 7777);
+        var sent = 0;
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+        {
+            // About 60 MB of answers.
+            for (; sent < 1500; sent++)
+            {
+                for (var i = 0; i < 1000; i++)
+                {
+                    client.Connector.SendGlobalRequest(request, true);
+                }
+
+                await client.SendAsync(TimeSpan.FromSeconds(2));
+            }
+        });
+        Assert.InRange(sent, 50, 1400);
+    }
+
+    /// <summary>
+    /// Rust, round 6: the opening of a channel, or a request, of a known type with malformed fields ended the connection. It is
+    /// refused, and not passed on as an unknown one, whatever the policy says of these.
+    /// </summary>
+    [Fact]
+    public async Task MalformedRequestsAreRefused()
+    {
+        byte[] path = [0, 0, 0, 5, .. "/caf"u8, 0xe9];
+        var proxy = new ProxyFixture();
+        using var client = await SlowClient.LogInAsync(proxy);
+        client.Connector.OpenChannel(
+            new ChannelType.Other(ChannelType.DirectStreamlocalName, [.. path, 0, 0, 0, 0, 0, 0, 0, 0]));
+        Assert.Equal("refused by the proxy", (await client.WaitAsync<ClientEvent.ChannelOpenFailed>()).Description);
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.Other(GlobalRequestKind.StreamlocalForwardName, path), true);
+        Assert.False((await client.WaitAsync<ClientEvent.GlobalRequestResult>()).Success);
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Other(ChannelRequestKind.ExecName, path), true);
+        Assert.False((await client.WaitAsync<ClientEvent.ChannelRequestResult>()).Success);
+
+        // The filter was not asked.
+        Assert.Equal(["login password", "channel Session", "opened session"], proxy.Journal.Select(
+            line => line.StartsWith("channel Session", StringComparison.Ordinal) ? "channel Session" : line));
+    }
+}

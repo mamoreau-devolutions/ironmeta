@@ -1,0 +1,122 @@
+using System.Net;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Crypto;
+using Devolutions.IronSsh.Native;
+using Devolutions.IronSsh.Pdu;
+
+namespace Devolutions.IronSsh;
+
+/// <summary>A host key for the application to decide on.</summary>
+/// <param name="Host">The name of the server, from the <see cref="HostKeyPolicy.Ask"/>.</param>
+/// <param name="Port">The port of the server.</param>
+/// <param name="Key">The key, which the server proved to hold.</param>
+/// <param name="Status">What the known hosts say of it.</param>
+public sealed record HostKeyQuestion(string Host, int Port, HostKey Key, KnownHostStatus Status);
+
+/// <summary>The questions of the server, <c>keyboard-interactive</c>.</summary>
+/// <param name="Name">A title, often empty.</param>
+/// <param name="Instruction">A text to show, often empty.</param>
+/// <param name="Prompts">The questions, possibly none; an answer to one without echo is to be hidden.</param>
+public sealed record PromptQuestion(string Name, string Instruction, IReadOnlyList<Prompt> Prompts);
+
+/// <summary>
+/// How a client connects: the configuration of the protocol, and what the client does around it. The callbacks are awaited;
+/// the connection timeout does not run in the meantime, so they may ask the user. An exception from one ends the connection
+/// attempt and reaches the caller.
+/// </summary>
+/// <param name="Config">
+/// The credentials, how to check the host key, and the algorithms. Set <see cref="ClientConfig.Algorithms"/> to
+/// <see cref="NativeAlgorithms.Default"/>, as the other constructor does, for Ed25519.
+/// </param>
+public sealed record SshClientOptions(ClientConfig Config)
+{
+    /// <summary>The options with every algorithm available on this system.</summary>
+    public SshClientOptions(ClientCredentials credentials, HostKeyPolicy hostKeyPolicy)
+        : this(new ClientConfig(credentials, hostKeyPolicy) { Algorithms = NativeAlgorithms.Default })
+    {
+    }
+
+    /// <summary>
+    /// How long connecting and logging in may take, without the time spent in the callbacks;
+    /// <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Opens the connection when only a host is given, directly by default.</summary>
+    public IStreamConnector StreamConnector { get; init; } = TcpStreamConnector.Instance;
+
+    /// <summary>
+    /// Decides on the server's host key, before any credential is sent. Required by <see cref="HostKeyPolicy.Ask"/>, the
+    /// only policy that uses it.
+    /// </summary>
+    public Func<HostKeyQuestion, CancellationToken, ValueTask<bool>>? HostKeyCallback { get; init; }
+
+    /// <summary>
+    /// Asks for the password when there is none, or when the server refused it, with the number of the attempt, from 1. Null
+    /// gives the method up.
+    /// </summary>
+    public Func<int, CancellationToken, ValueTask<string?>>? PasswordCallback { get; init; }
+
+    /// <summary>
+    /// Answers the questions of <c>keyboard-interactive</c>, in order. Null gives the method up. Without it, the hidden
+    /// prompts get the password, and the others the user name.
+    /// </summary>
+    public Func<PromptQuestion, CancellationToken, ValueTask<IReadOnlyList<string>?>>? PromptCallback { get; init; }
+
+    /// <summary>Gets each message that the server has for the user before the login.</summary>
+    public Action<string>? BannerCallback { get; init; }
+
+    /// <summary>
+    /// The account for <see cref="AuthMethodKind.GssapiWithMic"/>, which <see cref="ClientConfig.AuthMethods"/> must list.
+    /// </summary>
+    public SshKerberosOptions? Kerberos { get; init; }
+
+    /// <summary>
+    /// An SSH agent, whose keys are tried for <c>publickey</c> after those of <see cref="ClientCredentials.PrivateKeys"/>. The
+    /// caller disposes of it, once connected.
+    /// </summary>
+    public ISshAgent? Agent { get; init; }
+}
+
+/// <summary>A Kerberos login. Printing it shows no secret.</summary>
+/// <param name="Credential">The account, whose user name may be a UPN with an empty domain.</param>
+/// <param name="ServiceHost">The name of the server in its service principal, <c>host/&lt;name&gt;</c>.</param>
+public sealed record SshKerberosOptions(NetworkCredential Credential, string ServiceHost)
+{
+    /// <summary>
+    /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP). Null finds the KDC through DNS.
+    /// </summary>
+    public Uri? KdcUrl { get; init; }
+
+    /// <summary>What implements Kerberos: sspi-rs by default.</summary>
+    public ISecurityContextFactory ContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+
+    /// <summary>
+    /// Creates the client side of an exchange, for what logs in without an <see cref="SshClient"/>, such as a proxy.
+    /// </summary>
+    public ISecurityContext CreateContext() => ContextFactory.CreateClient(new ClientSecurityOptions
+    {
+        Package = SecurityPackage.Kerberos,
+        Credential = Credential,
+        TargetName = $"host/{ServiceHost}",
+        KdcUrl = KdcUrl,
+        Encrypt = false,
+    });
+
+    /// <summary>
+    /// Leaves the path of the URL out: that of a KDC proxy of Devolutions Gateway holds a token, and a URL may hold a password.
+    /// </summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append("ServiceHost = ").Append(ServiceHost);
+        if (KdcUrl is not null)
+        {
+            builder.Append(", KdcUrl = ").Append(KdcUrl.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));
+        }
+
+        return true;
+    }
+}

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The SSH File Transfer Protocol, version 3 with OpenSSH's extensions: packets, and the server side.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Pdu\Devolutions.IronSsh.Pdu.csproj" />
+  </ItemGroup>
+
+</Project>

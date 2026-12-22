@@ -1,0 +1,179 @@
+using System.Runtime.ExceptionServices;
+
+namespace Devolutions.IronSsh.Proxy;
+
+/// <summary>
+/// One connection of a proxy. Its reads and writes go on while the relay does something else; the relay looks at the tasks when
+/// they complete, so that nothing here needs a lock.
+/// </summary>
+internal sealed class RelaySide(Stream stream) : IDisposable
+{
+    /// <summary>
+    /// What may wait for this side to read it before the relay stops reading from it: far more than the windows of the channels
+    /// let through, so only a side that asks without reading the answers gets there.
+    /// </summary>
+    private const int MaxUnread = 16 << 20;
+
+    /// <summary>How long a side that is about to end may take for what is left, to write or to read.</summary>
+    public static readonly TimeSpan TimeToFinish = TimeSpan.FromSeconds(5);
+
+    private readonly byte[] _buffer = new byte[64 * 1024];
+
+    /// <summary>What to write next. A write that goes on has its own list.</summary>
+    private List<byte[]> _output = [];
+    private long _queued;
+    private long _inFlight;
+
+    private Task<int>? _reading;
+    private Task? _writing;
+
+    /// <summary>
+    /// A write failed: this side takes nothing more, but what it sent before it left can still be read, until this ends.
+    /// </summary>
+    private (ExceptionDispatchInfo Error, Task Deadline)? _failure;
+
+    private bool IsFull => _queued + _inFlight >= MaxUnread;
+
+    public void Send(byte[] output)
+    {
+        if (output.Length != 0 && _failure is null)
+        {
+            _output.Add(output);
+            _queued += output.Length;
+        }
+    }
+
+    /// <summary>Starts what can be, and adds to <paramref name="tasks"/> what to wait for.</summary>
+    public void Start(List<Task> tasks)
+    {
+        if (_writing is null && _output.Count != 0)
+        {
+            _writing = WriteQueuedAsync();
+        }
+
+        if (_writing is not null)
+        {
+            tasks.Add(_writing);
+        }
+
+        if (_failure is { } failure)
+        {
+            tasks.Add(failure.Deadline);
+        }
+
+        if (!IsFull)
+        {
+            _reading ??= stream.ReadAsync(_buffer).AsTask();
+            tasks.Add(_reading);
+        }
+    }
+
+    /// <summary>Ends a write that is done. Fails as it did, once there was time to read what is left.</summary>
+    public async ValueTask FinishWriteAsync()
+    {
+        if (_writing is { IsCompleted: true } writing)
+        {
+            _writing = null;
+            _inFlight = 0;
+            try
+            {
+                await writing.ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                (_output, _queued) = ([], 0);
+                _failure = (ExceptionDispatchInfo.Capture(e), Task.Delay(TimeToFinish));
+            }
+        }
+
+        if (_failure is { Deadline.IsCompleted: true, Error: var error })
+        {
+            error.Throw();
+        }
+    }
+
+    /// <summary>Takes what a read gave, empty at the end of the stream; null when there is none. Fails as the read did.</summary>
+    public async ValueTask<ReadOnlyMemory<byte>?> TakeReadAsync()
+    {
+        if (IsFull || _reading is not { IsCompleted: true } reading)
+        {
+            return null;
+        }
+
+        _reading = null;
+        return _buffer.AsMemory(0, await reading.ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Writes what is queued, and drops what comes meanwhile: the peer may write before it reads again. Does not fail.
+    /// </summary>
+    public async Task FinishAsync()
+    {
+        _ = DrainAsync();
+        try
+        {
+            if (_writing is not null)
+            {
+                await _writing.ConfigureAwait(false);
+            }
+
+            await WriteQueuedAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // It is over, whatever a stream reports for it.
+        }
+
+        Dispose();
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            stream.Dispose();
+        }
+        catch (Exception e) when (e is IOException or InvalidOperationException)
+        {
+            // It is over all the same.
+        }
+
+        // No one waits for these any more.
+        _ = _reading?.ContinueWith(
+            static task => _ = task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        _ = _writing?.ContinueWith(
+            static task => _ = task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+    }
+
+    private Task WriteQueuedAsync()
+    {
+        var output = _output;
+        (_output, _inFlight, _queued) = ([], _queued, 0);
+        return WriteAsync(output);
+    }
+
+    private async Task WriteAsync(List<byte[]> output)
+    {
+        foreach (var data in output)
+        {
+            await stream.WriteAsync(data).ConfigureAwait(false);
+        }
+
+        await stream.FlushAsync().ConfigureAwait(false);
+    }
+
+    private async Task DrainAsync()
+    {
+        try
+        {
+            while (await (_reading ?? stream.ReadAsync(_buffer).AsTask()).ConfigureAwait(false) != 0)
+            {
+                _reading = null;
+            }
+        }
+        catch (Exception)
+        {
+            // As above.
+        }
+    }
+}

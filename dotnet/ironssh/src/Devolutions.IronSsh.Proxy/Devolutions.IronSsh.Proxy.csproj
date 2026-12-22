@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>An SSH proxy that logs in with credentials of its own, filters what goes through, and records sessions.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Connector\Devolutions.IronSsh.Connector.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Sftp\Devolutions.IronSsh.Sftp.csproj" />
+  </ItemGroup>
+
+</Project>

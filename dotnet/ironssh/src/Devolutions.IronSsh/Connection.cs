@@ -1,0 +1,789 @@
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Pdu;
+
+namespace Devolutions.IronSsh;
+
+/// <summary>
+/// Drives a <see cref="ClientConnector"/> over a stream: logs in, then reads and writes at the same time until the connection
+/// ends. A server that writes before it reads again, and so waits to be read, cannot block it.
+/// </summary>
+/// <remarks>
+/// One lock, <see cref="Gate"/>, guards the connector and everything that hangs from it, the buffers of the channels
+/// included. Nothing waits, calls the application or does I/O while holding it, and the tasks it completes run their
+/// continuations elsewhere.
+/// </remarks>
+internal sealed class Connection
+{
+    /// <summary>How long the end of the connection waits for the server to take what is still queued.</summary>
+    internal static readonly TimeSpan LastWrites = TimeSpan.FromSeconds(5);
+
+    /// <summary>The bytes queued on a channel, for lack of window, above which writers wait.</summary>
+    internal const int WriteHighWater = 256 * 1024;
+
+    private readonly SshClientOptions _options;
+    private readonly Stream _stream;
+    private readonly ClientConnector _connector;
+    private readonly List<string> _banners = [];
+    private readonly Queue<ClientEvent> _questions = [];
+    private readonly Dictionary<ChannelId, PendingChannel> _opening = [];
+    private readonly Dictionary<ChannelId, SshChannel> _channels = [];
+    private readonly Queue<PendingRequest> _globalRequests = [];
+    private readonly RemoteForwards<RemoteListener> _portForwards = new();
+    private readonly Dictionary<string, RemoteListener> _socketForwards = [];
+    private readonly TaskCompletionSource<SshException?> _ended = CreateSource<SshException?>();
+    private readonly TaskCompletionSource<IReadOnlyList<byte[]>?> _hostKeys = CreateSource<IReadOnlyList<byte[]>?>();
+    private readonly CancellationTokenSource _stopping = new();
+    private TaskCompletionSource _outputReady = CreateSource();
+    private Task _finished = Task.CompletedTask;
+    private Task _closing = Task.CompletedTask;
+    private bool _isRunning;
+    private bool _isWritingBroken;
+    private bool _answered;
+    private SshException? _error;
+    private byte[]? _lastOutput;
+    private long _lastActivity = Stopwatch.GetTimestamp();
+    private uint _unansweredKeepalives;
+
+    private Connection(Stream stream, SshClientOptions options)
+    {
+        _options = options;
+        _stream = stream;
+
+        // The window follows what the application reads.
+        _connector = new ClientConnector(options.Config with
+        {
+            AutoWindowAdjust = false,
+            AskUser = options.Config.AskUser || options.PasswordCallback is not null || options.PromptCallback is not null,
+        });
+    }
+
+    public object Gate { get; } = new();
+
+    public ClientConnector Connector => _connector;
+
+    public IReadOnlyList<string> Banners => _banners;
+
+    /// <summary>Completes when the connection ends, with the error that ended it, or null when this side did.</summary>
+    public Task<SshException?> Ended => _ended.Task;
+
+    /// <summary>The host keys that the server proved to hold; null when the connection ends first.</summary>
+    public Task<IReadOnlyList<byte[]>?> HostKeys => _hostKeys.Task;
+
+    /// <summary>Takes the channels that the server opens to the forwarded agent.</summary>
+    public Action<SshChannel>? AgentHandler { get; set; }
+
+    /// <summary>Takes the channels that the server opens to the forwarded X display.</summary>
+    public Action<SshChannel>? X11Handler { get; set; }
+
+    /// <summary>A task to complete under the lock: its continuations run elsewhere.</summary>
+    public static TaskCompletionSource<T> CreateSource<T>() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public static TaskCompletionSource CreateSource() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Logs in over a stream, which it owns from then on.</summary>
+    public static async Task<Connection> OpenAsync(Stream stream, SshClientOptions options, LoginTimer timer)
+    {
+        Connection? connection = null;
+        try
+        {
+            connection = new Connection(stream, options);
+            await connection.LogInAsync(timer).ConfigureAwait(false);
+        }
+        catch
+        {
+            connection?._connector.Dispose();
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        connection.Start();
+        return connection;
+    }
+
+    // ---- Login ----
+
+    private async Task LogInAsync(LoginTimer timer)
+    {
+        using var kerberos = new GssapiInitiator(_options.Kerberos is { } account ? account.CreateContext : null);
+        var buffer = new byte[32 * 1024];
+        try
+        {
+            while (true)
+            {
+                Dispatch();
+                await FlushLoginAsync(timer).ConfigureAwait(false);
+                if (!_isWritingBroken && _questions.TryDequeue(out var question))
+                {
+                    await AnswerAsync(question, kerberos, timer).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (_connector.IsAuthenticated)
+                {
+                    return;
+                }
+
+                var count = await timer.RunAsync(token => _stream.ReadAsync(buffer, token)).ConfigureAwait(false);
+                if (count == 0)
+                {
+                    throw new SshException(SshError.Disconnected, "the server closed the connection before the login");
+                }
+
+                try
+                {
+                    _connector.Receive(buffer.AsSpan(0, count));
+                }
+                finally
+                {
+                    // Also the banner that says why the server disconnects.
+                    Dispatch();
+                }
+            }
+        }
+        catch (SshConnectionException e) when (e.Error == SshConnectionError.AuthenticationFailed && kerberos.Error is not null)
+        {
+            // The error of the Kerberos context says more.
+            throw new SshException(SshError.AuthenticationFailed, $"Kerberos: {kerberos.Error} ({e.Message})", e);
+        }
+        catch (WireFormatException e)
+        {
+            throw SshException.From(e);
+        }
+    }
+
+    private async ValueTask FlushLoginAsync(LoginTimer timer)
+    {
+        if (_connector.HasOutput && !_isWritingBroken)
+        {
+            var output = _connector.TakeOutput();
+            try
+            {
+                await timer.RunAsync(async token =>
+                {
+                    await _stream.WriteAsync(output, token).ConfigureAwait(false);
+                    await _stream.FlushAsync(token).ConfigureAwait(false);
+                    return 0;
+                }).ConfigureAwait(false);
+            }
+            catch (IOException)
+            {
+                // What the server sent before it left says more: the reading ends with it, or fails too.
+                _isWritingBroken = true;
+            }
+        }
+    }
+
+    private async ValueTask AnswerAsync(ClientEvent question, GssapiInitiator kerberos, LoginTimer timer)
+    {
+        switch (question)
+        {
+            case ClientEvent.HostKeyReceived received:
+                var policy = (HostKeyPolicy.Ask)_options.Config.HostKeyPolicy;
+                var accepted = await timer.AskAsync(token => _options.HostKeyCallback!(
+                    new HostKeyQuestion(policy.Host, policy.Port, received.Key, received.Status), token)).ConfigureAwait(false);
+                if (accepted)
+                {
+                    _connector.AcceptHostKey();
+                    break;
+                }
+
+                var refused = _connector.RejectHostKey();
+                await FlushLoginAsync(timer).ConfigureAwait(false);
+                throw refused;
+            case ClientEvent.PasswordRequest request:
+                _connector.ProvidePassword(_options.PasswordCallback is { } askPassword
+                    ? await timer.AskAsync(token => askPassword(request.Attempt, token)).ConfigureAwait(false)
+                    : null);
+                break;
+            case ClientEvent.PromptRequest request:
+                _connector.AnswerPrompts(_options.PromptCallback is { } ask
+                    ? await timer.AskAsync(token => ask(
+                        new PromptQuestion(request.Name, request.Instruction, request.Prompts), token)).ConfigureAwait(false)
+                    : AnswerAutomatically(request.Prompts));
+                break;
+            case ClientEvent.GssapiStep step:
+                if (await timer.RunAsync(token => kerberos.StepAsync(step.ServerToken, _connector.GetGssapiMicData(), token))
+                        .ConfigureAwait(false) is { } output)
+                {
+                    _connector.GssapiStep(output.Token, output.Mic);
+                }
+                else
+                {
+                    _connector.GssapiFailed();
+                }
+
+                break;
+            case ClientEvent.SignRequest request:
+                // An agent may ask the user to confirm. One that refuses leaves the other keys to try.
+                if (await timer.AskAsync(token => SignAsync(request, token)).ConfigureAwait(false) is { } signature)
+                {
+                    _connector.ProvideSignature(signature);
+                }
+                else
+                {
+                    _connector.SignatureFailed();
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The hidden prompts get the password, and the others the user name. Asked again, the server refused them.
+    /// </summary>
+    private string[]? AnswerAutomatically(IReadOnlyList<Prompt> prompts)
+    {
+        var credentials = _options.Config.Credentials;
+        if (prompts.Count != 0 && (credentials.Password is null || _answered))
+        {
+            return null;
+        }
+
+        _answered = prompts.Count != 0;
+        return [.. prompts.Select(prompt => prompt.Echo ? credentials.UserName : credentials.Password!)];
+    }
+
+    private async ValueTask<byte[]?> SignAsync(ClientEvent.SignRequest request, CancellationToken cancellationToken)
+    {
+        if (_options.Agent is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _options.Agent.SignAsync(request.PublicKey, request.Data, request.Algorithm, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (SshException)
+        {
+            return null;
+        }
+    }
+
+    // ---- Session ----
+
+    private void Start()
+    {
+        // What followed the login in the same packets, and has no one waiting for it yet.
+        lock (Gate)
+        {
+            _isRunning = true;
+            _lastActivity = Stopwatch.GetTimestamp();
+            AfterChange();
+        }
+
+        _finished = Task.WhenAll(
+            Task.Run(ReadAsync),
+            Task.Run(WriteAsync),
+            Task.Run(WatchAsync));
+    }
+
+    private async Task ReadAsync()
+    {
+        var buffer = new byte[64 * 1024];
+        try
+        {
+            while (true)
+            {
+                var count = await _stream.ReadAsync(buffer).ConfigureAwait(false);
+                if (count == 0)
+                {
+                    throw new SshException(SshError.Disconnected, "the server closed the connection");
+                }
+
+                lock (Gate)
+                {
+                    if (_error is not null)
+                    {
+                        // The end: what still arrives is dropped, as the server may write before it reads again.
+                        continue;
+                    }
+
+                    _lastActivity = Stopwatch.GetTimestamp();
+                    _unansweredKeepalives = 0;
+                    try
+                    {
+                        _connector.Receive(buffer.AsSpan(0, count));
+                    }
+                    finally
+                    {
+                        // Also what arrived right before a disconnect.
+                        Dispatch();
+                    }
+
+                    ReleaseWriters();
+                    AfterChange();
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            End(e);
+        }
+    }
+
+    private async Task WriteAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                byte[] output;
+                Task ready;
+                bool isLast;
+                lock (Gate)
+                {
+                    isLast = _error is not null;
+                    output = isLast ? Interlocked.Exchange(ref _lastOutput, null) ?? [] : _connector.TakeOutput();
+                    if (_outputReady.Task.IsCompleted)
+                    {
+                        _outputReady = CreateSource();
+                    }
+
+                    ready = _outputReady.Task;
+                }
+
+                if (output.Length != 0)
+                {
+                    await _stream.WriteAsync(output).ConfigureAwait(false);
+                    await _stream.FlushAsync().ConfigureAwait(false);
+                }
+                else if (isLast)
+                {
+                    break;
+                }
+                else
+                {
+                    await ready.ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            // What the server sent before it left can still be read, and may say why.
+            await Task.WhenAny(_ended.Task, Task.Delay(LastWrites)).ConfigureAwait(false);
+            End(e);
+        }
+
+        // Ends the reading too.
+        await DisposeStreamAsync().ConfigureAwait(false);
+    }
+
+    private async Task DisposeStreamAsync()
+    {
+        try
+        {
+            await _stream.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // The connection is over all the same.
+        }
+    }
+
+    /// <summary>Asks the server for a sign of life whenever it is silent for the interval.</summary>
+    private async Task WatchAsync()
+    {
+        if (_options.Config.KeepaliveInterval is not { } interval)
+        {
+            return;
+        }
+
+        try
+        {
+            while (true)
+            {
+                TimeSpan wait;
+                lock (Gate)
+                {
+                    if (_error is not null)
+                    {
+                        return;
+                    }
+
+                    wait = interval - Stopwatch.GetElapsedTime(_lastActivity);
+                    if (wait <= TimeSpan.Zero)
+                    {
+                        if (_unansweredKeepalives >= _options.Config.KeepaliveCountMax)
+                        {
+                            throw new SshException(
+                                SshError.Timeout, $"no answer from the server to {_unansweredKeepalives} keepalives");
+                        }
+
+                        _unansweredKeepalives++;
+                        _lastActivity = Stopwatch.GetTimestamp();
+                        wait = interval;
+                        SendKeepalive(CreateSource<bool>());
+                    }
+                }
+
+                // Rounded up, as the delay itself is not: a wait of less than a millisecond would spin.
+                await Task.Delay(wait + TimeSpan.FromMilliseconds(1), _stopping.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            End(e);
+        }
+    }
+
+    /// <summary>
+    /// Ends the connection for this side: everything that waits on it fails now, and what is queued still goes out for a while.
+    /// </summary>
+    public Task CloseAsync()
+    {
+        End(new SshException(SshError.Closed, "the connection was closed by this side"));
+        return _closing;
+    }
+
+    /// <summary>Fails everything that waits, once, and lets the stream close.</summary>
+    private void End(Exception exception)
+    {
+        lock (Gate)
+        {
+            if (_error is not null)
+            {
+                return;
+            }
+
+            _error = SshException.From(exception);
+            var isOurs = _error.Error == SshError.Closed;
+            if (isOurs)
+            {
+                _connector.Disconnect("disconnected by the client");
+                _lastOutput = _connector.TakeOutput();
+            }
+
+            foreach (var pending in _opening.Values)
+            {
+                pending.Result.TrySetException(_error.Copy());
+            }
+
+            foreach (var channel in _channels.Values)
+            {
+                channel.OnConnectionEnded(_error);
+            }
+
+            foreach (var request in _globalRequests)
+            {
+                request.Fail(_error.Copy());
+            }
+
+            foreach (var listener in _portForwards.Targets.Concat(_socketForwards.Values))
+            {
+                listener.OnEnded();
+            }
+
+            _opening.Clear();
+            _channels.Clear();
+            _globalRequests.Clear();
+            _connector.Dispose();
+            _hostKeys.TrySetResult(null);
+            _outputReady.TrySetResult();
+            _ended.TrySetResult(isOurs ? null : _error);
+            _closing = Task.Run(() => CloseStreamAsync(isOurs));
+        }
+
+        _stopping.Cancel();
+    }
+
+    /// <summary>A server that takes nothing any more does not hold the stream open.</summary>
+    private async Task CloseStreamAsync(bool hasLastWrites)
+    {
+        if (hasLastWrites)
+        {
+            await Task.WhenAny(_finished, Task.Delay(LastWrites)).ConfigureAwait(false);
+        }
+
+        await DisposeStreamAsync().ConfigureAwait(false);
+    }
+
+    // ---- What channels and clients call, under the lock ----
+
+    /// <summary>The error that ended the connection, for this caller, if it ended.</summary>
+    public void ThrowIfEnded()
+    {
+        if (_error is not null)
+        {
+            throw _error.Copy();
+        }
+    }
+
+    /// <summary>Wakes the writer up when there is something to send. To call after each use of the connector.</summary>
+    public void AfterChange()
+    {
+        if (_error is null && _connector.HasOutput)
+        {
+            _outputReady.TrySetResult();
+        }
+    }
+
+    public async Task<SshChannel> OpenChannelAsync(ChannelType type, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = CreateSource<SshChannel>();
+        lock (Gate)
+        {
+            ThrowIfEnded();
+            _opening.Add(_connector.OpenChannel(type), new PendingChannel(result));
+            AfterChange();
+        }
+
+        return await WaitAsync(result, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Waits for a result that needs cleaning up. The cancellation competes for the same task, so either the caller gets the
+    /// result, or the one who sets it learns that no one takes it.
+    /// </summary>
+    private static async Task<T> WaitAsync<T>(TaskCompletionSource<T> result, CancellationToken cancellationToken)
+    {
+        using var registration = cancellationToken.UnsafeRegister(
+            (state, token) => ((TaskCompletionSource<T>)state!).TrySetCanceled(token), result);
+        return await result.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>Asks for a remote forwarding. The listener is told of its port.</summary>
+    public async Task ForwardAsync(RemoteListener listener, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = CreateSource<bool>();
+        lock (Gate)
+        {
+            ThrowIfEnded();
+            _connector.SendGlobalRequest(
+                listener.SocketPath is null
+                    ? new GlobalRequestKind.TcpipForward(listener.Address, listener.Port)
+                    : new GlobalRequestKind.StreamlocalForward(listener.SocketPath),
+                true);
+            _globalRequests.Enqueue(new PendingRequest(result, listener));
+            AfterChange();
+        }
+
+        if (!await WaitAsync(result, cancellationToken).ConfigureAwait(false))
+        {
+            throw new SshException(SshError.RequestRefused, "the server refused the forwarding");
+        }
+    }
+
+    public void CancelForward(RemoteListener listener)
+    {
+        lock (Gate)
+        {
+            if (_error is not null)
+            {
+                return;
+            }
+
+            if (listener.SocketPath is { } path)
+            {
+                _socketForwards.Remove(path);
+                _connector.SendGlobalRequest(new GlobalRequestKind.CancelStreamlocalForward(path), false);
+            }
+            else
+            {
+                _portForwards.Remove(listener.Address, listener.Port);
+                _connector.SendGlobalRequest(
+                    new GlobalRequestKind.CancelTcpipForward(listener.Address, listener.Port), false);
+            }
+
+            AfterChange();
+        }
+    }
+
+    public async Task CheckAliveAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = CreateSource<bool>();
+        lock (Gate)
+        {
+            ThrowIfEnded();
+            SendKeepalive(result);
+        }
+
+        await result.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private void SendKeepalive(TaskCompletionSource<bool> result)
+    {
+        _connector.SendKeepalive();
+        _globalRequests.Enqueue(new PendingRequest(result, null));
+        AfterChange();
+    }
+
+    /// <summary>Forgets a channel, and closes it if the server has not.</summary>
+    public void Abandon(ChannelId id)
+    {
+        _channels.Remove(id);
+        if (_error is null && _connector.IsOpen(id))
+        {
+            _connector.CloseChannel(id);
+            AfterChange();
+        }
+    }
+
+    // ---- Events ----
+
+    /// <summary>Lets the writers of the channels that sent enough go on.</summary>
+    private void ReleaseWriters()
+    {
+        foreach (var channel in _channels.Values)
+        {
+            channel.ReleaseWriters();
+        }
+    }
+
+    /// <summary>Hands the events of the connector out.</summary>
+    private void Dispatch()
+    {
+        while (_connector.TryGetEvent(out var received))
+        {
+            switch (received)
+            {
+                case ClientEvent.HostKeyReceived or ClientEvent.PasswordRequest or ClientEvent.PromptRequest
+                    or ClientEvent.GssapiStep or ClientEvent.SignRequest:
+                    _questions.Enqueue(received);
+                    break;
+                case ClientEvent.Banner banner when !_isRunning:
+                    _banners.Add(banner.Text);
+                    _options.BannerCallback?.Invoke(banner.Text);
+                    break;
+                case ClientEvent.HostKeys keys:
+                    _hostKeys.TrySetResult(keys.Keys);
+                    break;
+                case ClientEvent.ChannelOpened opened when _opening.Remove(opened.Channel, out var pending):
+                    var channel = AddChannel(opened.Channel);
+                    if (!pending.Result.TrySetResult(channel))
+                    {
+                        // The caller gave up.
+                        Abandon(opened.Channel);
+                    }
+
+                    break;
+                case ClientEvent.ChannelOpenFailed failed when _opening.Remove(failed.Channel, out var pending):
+                    pending.Result.TrySetException(new SshException(
+                        SshError.ChannelRefused,
+                        $"the server refused the channel ({failed.Reason}): {failed.Description}")
+                    {
+                        ChannelOpenFailureReason = failed.Reason,
+                    });
+                    break;
+                case ClientEvent.ServerChannelOpened opened:
+                    HandleServerChannel(opened);
+                    break;
+                case ClientEvent.GlobalRequestResult result when _globalRequests.TryDequeue(out var request):
+                    HandleGlobalResult(request, result);
+                    break;
+                case ClientEvent.ChannelData data when TryGet(data.Channel, out var target):
+                    target.OnData(data.Data);
+                    break;
+                case ClientEvent.ChannelExtendedData data when TryGet(data.Channel, out var target):
+                    target.OnExtendedData(data.DataType, data.Data);
+                    break;
+                case ClientEvent.ChannelEof eof when TryGet(eof.Channel, out var target):
+                    target.OnEof();
+                    break;
+                case ClientEvent.ChannelRequestResult result when TryGet(result.Channel, out var target):
+                    target.OnRequestResult(result.Success);
+                    break;
+                case ClientEvent.ExitStatus exit when TryGet(exit.Channel, out var target):
+                    target.OnExit(new SshExit(exit.Status));
+                    break;
+                case ClientEvent.ExitSignal exit when TryGet(exit.Channel, out var target):
+                    target.OnExit(new SshExit(null, exit.Signal, exit.CoreDumped, exit.Message));
+                    break;
+                case ClientEvent.ChannelClosed closed when _channels.Remove(closed.Channel, out var target):
+                    target.OnClosed();
+                    break;
+            }
+        }
+    }
+
+    private bool TryGet(ChannelId id, [NotNullWhen(true)] out SshChannel? channel) => _channels.TryGetValue(id, out channel);
+
+    private SshChannel AddChannel(ChannelId id)
+    {
+        var channel = new SshChannel(this, id);
+        _channels.Add(id, channel);
+        return channel;
+    }
+
+    private void HandleServerChannel(ClientEvent.ServerChannelOpened opened)
+    {
+        var channel = AddChannel(opened.Channel);
+        var isTaken = false;
+        switch (opened.Type)
+        {
+            case ChannelType.ForwardedTcpip type when _portForwards.TryGet(type.ConnectedAddress, type.ConnectedPort, out var listener):
+                isTaken = listener.OnConnection(new RemoteConnection(channel, type.OriginatorAddress, type.OriginatorPort));
+                break;
+            case ChannelType.ForwardedStreamlocal type when _socketForwards.TryGetValue(type.SocketPath, out var listener):
+                isTaken = listener.OnConnection(new RemoteConnection(channel, "", 0));
+                break;
+            case ChannelType.X11 when X11Handler is { } handler:
+                handler(channel);
+                isTaken = true;
+                break;
+            case { Name: ClientConnector.AgentChannel } when AgentHandler is { } handler:
+                handler(channel);
+                isTaken = true;
+                break;
+        }
+
+        if (!isTaken)
+        {
+            Abandon(opened.Channel);
+        }
+    }
+
+    private void HandleGlobalResult(PendingRequest request, ClientEvent.GlobalRequestResult result)
+    {
+        if (request.Listener is not { } listener)
+        {
+            // Servers answer a keepalive with a failure: any answer will do.
+            request.Result.TrySetResult(true);
+            return;
+        }
+
+        if (result.Success)
+        {
+            if (listener.SocketPath is { } path)
+            {
+                _socketForwards[path] = listener;
+            }
+            else
+            {
+                listener.SetPort(result.Data);
+                _portForwards.Set(listener.Address, listener.Port, listener);
+            }
+        }
+
+        if (!request.Result.TrySetResult(result.Success) && result.Success)
+        {
+            // The caller gave up.
+            listener.Dispose();
+        }
+    }
+
+    private sealed record PendingChannel(TaskCompletionSource<SshChannel> Result);
+
+    /// <param name="Result">Whether the server did it.</param>
+    /// <param name="Listener">For a forwarding; null for a keepalive.</param>
+    private sealed record PendingRequest(TaskCompletionSource<bool> Result, RemoteListener? Listener)
+    {
+        public void Fail(SshException error)
+        {
+            Result.TrySetException(error);
+
+            // No one may be waiting for a keepalive.
+            _ = Result.Task.Exception;
+        }
+    }
+}

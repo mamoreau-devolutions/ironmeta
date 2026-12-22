@@ -30,6 +30,21 @@ public sealed class HostKey
     /// <summary>The size of an RSA modulus in bits.</summary>
     public int? RsaBits => _key.RsaBits;
 
+    /// <summary>The size of the plain key in bits, as <c>ssh-keygen -l</c> shows it.</summary>
+    public int Bits => RsaBits ?? KeyType.Name switch
+    {
+        "ecdsa-sha2-nistp384" => 384,
+        "ecdsa-sha2-nistp521" => 521,
+        _ => 256,
+    };
+
+    /// <summary>
+    /// The old form of the fingerprint, <c>MD5:</c> and hexadecimal, to compare with a list that has only that one. MD5 is
+    /// broken: do not decide on it alone.
+    /// </summary>
+    public string Md5Fingerprint =>
+        "MD5:" + BitConverter.ToString(System.Security.Cryptography.MD5.HashData(PublicKeyBlob)).Replace('-', ':').ToLowerInvariant();
+
     /// <summary>
     /// The fingerprint of the plain key as OpenSSH shows it, <c>SHA256:</c> and unpadded base64.
     /// </summary>

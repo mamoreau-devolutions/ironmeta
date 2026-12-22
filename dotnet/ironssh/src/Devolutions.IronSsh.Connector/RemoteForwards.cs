@@ -5,6 +5,9 @@ public sealed class RemoteForwards<T>
 {
     private readonly List<(string Address, uint Port, T Target)> _forwards = [];
 
+    /// <summary>Where the channels of every forwarding go.</summary>
+    public IEnumerable<T> Targets => _forwards.Select(forward => forward.Target);
+
     /// <summary>Adds a forwarding (with the bound port, when the server chose it), replacing the same one.</summary>
     public void Set(string address, uint port, T target)
     {

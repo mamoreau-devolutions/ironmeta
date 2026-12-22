@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>An asynchronous SSH client over any stream: commands, shells, SFTP and forwarding.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Connector\Devolutions.IronSsh.Connector.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Sftp\Devolutions.IronSsh.Sftp.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Native\Devolutions.IronSsh.Native.csproj" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+  </ItemGroup>
+
+</Project>

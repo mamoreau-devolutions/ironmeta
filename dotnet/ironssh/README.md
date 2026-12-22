@@ -10,9 +10,25 @@ the Rust crates layer by layer; see [the porting rules](../PORTING.md) and the R
 | `Devolutions.IronSsh.Crypto` | `ironssh-crypto` | done with what .NET has: key exchange, keys, certificates, packet protection |
 | `Devolutions.IronSsh.Native` | `ironssh-crypto` | done: Ed25519, X25519, PuTTY keys and passphrases, from native libraries |
 | `Devolutions.IronSsh.Connector` | `ironssh-connector` | done: both sides' state machines, without I/O; known hosts, certificates, `ssh_config` |
+| `Devolutions.IronSsh.Sftp` | `ironssh-sftp` | done: SFTP 3 messages, and a server over any file system |
+| `Devolutions.IronSsh` | `ironssh-async`, `ironssh-tokio` | done: the client over any `Stream`, SFTP, forwardings, agents |
+| `Devolutions.IronSsh.Server` | the test server | done: for tests, with commands of its own and no real shell |
+| `Devolutions.IronSsh.Proxy` | `ironssh-tokio::proxy` | done: logins of its own, filters, policies, recordings |
 | `Devolutions.IronSsh.Tests` | the tests of every crate | follows |
 
-Not started: the client, SFTP, the test server, the proxy, the command-line tool.
+Not started: the command-line tool.
+
+```csharp
+var options = new SshClientOptions(
+    new ClientCredentials("user") { Password = password }, new HostKeyPolicy.Ask(knownHosts, "host", 22))
+{
+    HostKeyCallback = (question, token) => AskTheUserAsync(question, token),
+};
+await using var client = await SshClient.ConnectAsync("host", 22, options);
+var result = await client.ExecuteAsync("uname -a");
+using var channel = await client.StartAsync("tar x"); // StandardInput, StandardOutput, StandardError
+await using var sftp = await client.OpenSftpAsync();
+```
 
 ```sh
 dotnet test ironssh/Devolutions.IronSsh.slnx --artifacts-path ../target/dotnet/ironssh
@@ -52,8 +68,20 @@ It is a project of its own because of its native code: the others depend only on
 the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `CipherAlgorithm`, and list the result in an
 `SshAlgorithms`.
 
+## Proxy
+
+`SshProxy.ServeAsync(stream, filter)` serves one client. The filter judges its login and answers with the server and the
+credentials to use there, which the client never learns; it then sees each channel, request, SFTP operation and piece of data,
+and may refuse. `PolicyFilter` puts a `ProxyPolicy` in front of a filter: commands, subsystems, forwardings, SFTP paths.
+`AsciicastRecorder` records sessions.
+
+A server or proxy accepts Kerberos logins with the `ISecurityContext` that its `KerberosAcceptor` creates.
+`Devolutions.IronMeta.Security` has none for that side yet, only for the client's.
+
 ## Differences from Rust
 
+- When a write fails because the peer left, what it sent before is still read: its last output, or the reason of a refused
+  login. Rust drops it.
 - Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted PKCS#8 included, and can be written in OpenSSH's
   format.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are left out: .NET has only `BigInteger` for
@@ -64,3 +92,9 @@ the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `Ciph
   last token and its signature together.
 - `HostConfig.Apply` returns a new `ClientConfig`. Algorithm lists of an `ssh_config` choose among the algorithms of the
   configuration, or of a set given to it.
+- The errors of the client derive from `SshException`, an `IOException`; `Error` says which kind it is.
+- The file systems of an SFTP server fail with exceptions, and their open files are objects. `LocalFileSystem` has no hard
+  links, and refuses the names that Windows rewrites. Truncating a file of `MemoryFileSystem` frees its memory.
+- `copy-data` copies at most what the source holds when it starts, so that a file copied into itself ends.
+- The proxy's grace time is a property of `SshProxy`, and an expired one a `TimeoutException`.
+- `AsciicastRecorder` writes to a `Stream`, where Rust returns the writer.
