@@ -33,10 +33,14 @@ internal static class ClientFixture
 
     /// <summary>The client's end of a connection to a test server.</summary>
     public static DuplexStream Serve(
-        ServerConfig? config = null, Func<string, Stream, bool>? subsystems = null, int capacity = 256 * 1024)
+        ServerConfig? config = null,
+        Func<string, Stream, bool>? subsystems = null,
+        int capacity = 256 * 1024,
+        Func<ServerConfig, SshServer>? server = null)
     {
-        var (client, server) = DuplexStream.Create(capacity);
-        _ = Task.Run(() => new SshServer(config ?? ServerConfig(), subsystems).ServeAsync(server));
+        var (client, stream) = DuplexStream.Create(capacity);
+        config ??= ServerConfig();
+        _ = Task.Run(() => (server?.Invoke(config) ?? new SshServer(config, subsystems)).ServeAsync(stream));
         return client;
     }
 

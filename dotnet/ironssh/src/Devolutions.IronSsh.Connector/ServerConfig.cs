@@ -126,10 +126,17 @@ public sealed record ServerConfig(UserKey HostKey)
     public int MaxChannels { get; init; } = 256;
 
     /// <summary>
-    /// The failed logins that end the connection, OpenSSH's <c>MaxAuthTries</c>. <c>none</c> does not count; a query for a
-    /// refused key does.
+    /// The failed logins that end the connection, OpenSSH's <c>MaxAuthTries</c>. A first <c>none</c>, which asks for the
+    /// methods, does not count; a query for a refused key does. Whatever becomes of them, there are no more than 1024
+    /// requests.
     /// </summary>
     public int MaxAuthTries { get; init; } = 6;
+
+    /// <summary>
+    /// Limits the connections that are not logged in yet, those of all the connectors with this configuration or a copy of it
+    /// together: past it, a new connector fails. Give several configurations the same one to count them together.
+    /// </summary>
+    public LoginSlots LoginSlots { get; init; } = new();
 
     /// <summary>The most remote forwardings at once.</summary>
     public int MaxForwards { get; init; } = 64;

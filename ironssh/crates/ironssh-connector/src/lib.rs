@@ -8,6 +8,7 @@ mod forwards;
 mod hostkeys;
 mod kerberos;
 mod known_hosts;
+mod login_slots;
 mod negotiate;
 mod packet;
 mod server;
@@ -26,6 +27,7 @@ pub use kerberos::{
     LocalBoxFuture, kerberos_key_from_password, url_origin,
 };
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
+pub use login_slots::LoginSlots;
 pub use negotiate::NegotiatedAlgorithms;
 pub use server::{AuthAttempt, ServerConfig, ServerConnector, ServerEvent};
 pub use ssh_config::{HostConfig, MatchContext, SshConfig, SshConfigWarning};

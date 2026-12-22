@@ -2,8 +2,8 @@
 //! both sides, in memory.
 
 use ironssh_connector::{
-    AuthMethodKind, ChannelId, ClientConnector, Config, Credentials, Event, HostKeyPolicy, ServerConfig,
-    ServerConnector, ServerEvent, UserKey,
+    AuthMethodKind, ChannelId, ClientConnector, Config, ConnectorError, Credentials, Event, HostKeyPolicy, LoginSlots,
+    ServerConfig, ServerConnector, ServerEvent, UserKey,
 };
 use picky::ssh::SshPrivateKey;
 
@@ -56,10 +56,7 @@ fn pump(client: &mut ClientConnector, server: &mut ServerConnector) -> Vec<Event
 }
 
 /// [`pump`], returning the client's error.
-fn try_pump(
-    client: &mut ClientConnector,
-    server: &mut ServerConnector,
-) -> Result<Vec<Event>, ironssh_connector::ConnectorError> {
+fn try_pump(client: &mut ClientConnector, server: &mut ServerConnector) -> Result<Vec<Event>, ConnectorError> {
     let mut events = Vec::new();
     let mut cats = CATS.with(|cats| core::mem::take(&mut *cats.borrow_mut()));
     loop {
@@ -569,7 +566,7 @@ fn channel_limits() {
 
     let mut server_config = ServerConfig::new(ed25519());
     server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
-    server_config.max_channels = 2;
+    server_config.max_channels = 4;
     server_config.allow_tcpip_forward = true;
     let mut server = ServerConnector::new(server_config).expect("test harness");
     let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
@@ -578,15 +575,9 @@ fn channel_limits() {
     let mut client = ClientConnector::new(config).expect("test harness");
     assert!(pump(&mut client, &mut server).contains(&Event::Authenticated));
 
-    let channels: Vec<_> = (0..3).map(|_| client.open_session().expect("open")).collect();
-    let events = pump(&mut client, &mut server);
-    assert!(events.contains(&Event::ChannelOpened(channels[0])));
-    assert!(events.contains(&Event::ChannelOpened(channels[1])));
-    assert!(events.iter().any(|event| matches!(
-        event,
-        Event::ChannelOpenFailed { channel, reason, .. }
-            if *channel == channels[2] && *reason == ChannelOpenFailureReason::RESOURCE_SHORTAGE
-    )));
+    client.open_session().expect("open");
+    client.open_session().expect("open");
+    pump(&mut client, &mut server);
 
     // The client holds two channels and one forwarded connection fills it; the next is refused.
     client.tcpip_forward("localhost", 7000).expect("forward");
@@ -611,6 +602,16 @@ fn channel_limits() {
     }
     assert_eq!(confirmed, [first]);
     assert_eq!(refused, [second]);
+
+    // The server has three, and the client's next one fills it.
+    let channels: Vec<_> = (0..2).map(|_| client.open_session().expect("open")).collect();
+    let events = pump(&mut client, &mut server);
+    assert!(events.contains(&Event::ChannelOpened(channels[0])));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ChannelOpenFailed { channel, reason, .. }
+            if *channel == channels[1] && *reason == ChannelOpenFailureReason::RESOURCE_SHORTAGE
+    )));
 }
 
 /// After [`ServerConfig::max_auth_tries`] failed requests (the client's `none` probe not counted), the server
@@ -640,7 +641,7 @@ fn too_many_authentication_failures() {
         assert_eq!(server_error.is_some(), disconnected, "{server_error:?}");
         let by_server = matches!(
             error,
-            ironssh_connector::ConnectorError::Disconnected { reason, .. }
+            ConnectorError::Disconnected { reason, .. }
                 if reason == DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE
         );
         assert_eq!(by_server, disconnected, "{error}");
@@ -1181,10 +1182,7 @@ fn malformed_opens_and_global_requests_are_refused() {
 }
 
 /// [`try_pump`], returning the server's error too.
-fn try_pump_both(
-    client: &mut ClientConnector,
-    server: &mut ServerConnector,
-) -> Result<Vec<Event>, ironssh_connector::ConnectorError> {
+fn try_pump_both(client: &mut ClientConnector, server: &mut ServerConnector) -> Result<Vec<Event>, ConnectorError> {
     server.receive(&client.take_output())?;
     try_pump(client, server)
 }
@@ -1212,10 +1210,7 @@ fn channel_numbers_are_not_reused() {
         server.send_eof(ChannelId(0)),
         server.close(ChannelId(0)),
     ] {
-        assert!(
-            matches!(result, Err(ironssh_connector::ConnectorError::InvalidState { .. })),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(ConnectorError::InvalidState { .. })), "{result:?}");
     }
 }
 
@@ -1430,10 +1425,7 @@ fn before_login(configure: impl FnOnce(&mut ServerConfig)) -> (ClientConnector, 
     config.auth_methods = Vec::new();
     let mut client = ClientConnector::new(config).expect("test harness");
     let error = try_pump(&mut client, &mut server).expect_err("no method");
-    assert!(
-        matches!(error, ironssh_connector::ConnectorError::AuthenticationFailed { .. }),
-        "{error}"
-    );
+    assert!(matches!(error, ConnectorError::AuthenticationFailed { .. }), "{error}");
     (client, server)
 }
 
@@ -1553,7 +1545,7 @@ fn key_queries_with_algorithms_the_server_cannot_check() {
             client.send_raw_payload(&query).expect("send");
             server.receive(&client.take_output()).expect("server");
             let error = client.receive(&server.take_output()).expect_err("no query of its own");
-            let refused = matches!(error, ironssh_connector::ConnectorError::AuthenticationFailed { .. });
+            let refused = matches!(error, ConnectorError::AuthenticationFailed { .. });
             assert_eq!(refused, !accepted, "{algorithm}: {error}");
         }
     }
@@ -1745,7 +1737,7 @@ fn keepalive_request() -> ironssh_pdu::Message {
 /// (RFC 4253 section 7.1 allows the message then).
 #[test]
 fn a_disconnect_does_not_wait_for_the_key_exchange() {
-    use ironssh_connector::ConnectorError;
+    use ConnectorError;
     use ironssh_pdu::DisconnectReason;
 
     let expect_reason = |result: Result<(), ConnectorError>, expected: &str| match result {
@@ -1983,4 +1975,59 @@ fn many_channels_through_constant_rekeys() {
         }
     }
     assert!(rekeys > 20, "{rekeys} key exchanges");
+}
+
+fn password_config() -> Config {
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config
+}
+
+/// The channels that the server opens count too: a client that never answers them, and asks for more, made them pile
+/// up.
+#[test]
+fn channels_of_the_server_are_bounded() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.allow_tcpip_forward = true;
+    server_config.max_channels = 2;
+    let mut server = ServerConnector::new(server_config).unwrap();
+    let mut client = ClientConnector::new(password_config()).unwrap();
+    while !matches!(server.poll_event(), Some(ServerEvent::TcpipForward { .. })) {
+        client.receive(&server.take_output()).unwrap();
+        while let Some(event) = client.poll_event() {
+            if event == Event::Authenticated {
+                client.tcpip_forward("localhost", 8080).unwrap();
+            }
+        }
+        server.receive(&client.take_output()).unwrap();
+    }
+    for opened in [true, true, false] {
+        assert_eq!(
+            server.open_forwarded("localhost", 8080, "198.51.100.7", 5555).is_ok(),
+            opened
+        );
+    }
+}
+
+/// The connections that are not logged in yet are counted together; the others are not.
+#[test]
+fn connections_before_the_login_are_bounded() {
+    let mut config = ServerConfig::new(ed25519());
+    config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    config.login_slots = LoginSlots::new(2);
+    let first = ServerConnector::new(config.clone()).unwrap();
+    let mut second = ServerConnector::new(config.clone()).unwrap();
+    assert!(matches!(
+        ServerConnector::new(config.clone()),
+        Err(ConnectorError::TooManyLogins)
+    ));
+    let mut client = ClientConnector::new(password_config()).unwrap();
+    while !second.is_authenticated() {
+        client.receive(&second.take_output()).unwrap();
+        second.receive(&client.take_output()).unwrap();
+    }
+    assert_eq!(config.login_slots.used(), 1);
+    drop(first);
+    assert_eq!(config.login_slots.used(), 0);
 }

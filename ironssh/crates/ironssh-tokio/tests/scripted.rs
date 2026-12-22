@@ -895,3 +895,92 @@ async fn answers_a_server_does_not_read_are_bounded() {
     let taken = server.await.unwrap();
     assert!(taken < MOST, "the client took {taken} bytes");
 }
+
+/// The limit of forwards, which the configuration has, did nothing in the proxy. Those that wait for the server count.
+#[tokio::test]
+async fn forwards_have_a_limit() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(common::ProxyLog::default()));
+    let filter = common::TestFilter {
+        log,
+        alice_key: None,
+        upstream: Box::new(|| {
+            Some(Upstream::new(
+                Box::new(scripted(server_config(), |_, _| Duration::ZERO)),
+                common::injected_config(),
+            ))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let mut config = common::proxy_config();
+    config.max_forwards = 2;
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, config, filter));
+    let mut client = SlowClient::login(client_end, alice()).await;
+    let forward = |port| GlobalRequestKind::TcpipForward {
+        address_to_bind: "localhost".to_owned(),
+        port_to_bind: port,
+    };
+    let cancel = GlobalRequestKind::CancelTcpipForward {
+        address_to_bind: "localhost".to_owned(),
+        port_to_bind: 8001,
+    };
+    for (request, expected) in [
+        (
+            vec![forward(8001), forward(8002), forward(8003)],
+            vec![true, true, false],
+        ),
+        (vec![cancel], vec![true]),
+        (vec![forward(8004)], vec![true]),
+    ] {
+        for request in request {
+            client.connector.global_request(request, true).unwrap();
+        }
+        for expected in expected {
+            let answer = client
+                .wait(|event| matches!(event, Event::GlobalRequestResult { .. }))
+                .await;
+            assert!(
+                matches!(answer, Event::GlobalRequestResult { success, .. } if success == expected),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+/// The proxy remembers each request until the server answers it: with a server that reads and never answers, a client
+/// could fill the memory.
+#[tokio::test]
+async fn requests_without_an_answer_have_a_limit() {
+    for on_channel in [false, true] {
+        let mut client = SlowClient::login(proxied_to_delegate(|_, _| {}), alice()).await;
+        let channel = client.open_session().await;
+        for _ in 0..2000 {
+            if on_channel {
+                let request = ChannelRequestKind::Env {
+                    name: "NAME".to_owned(),
+                    value: "value".to_owned(),
+                };
+                client.connector.channel_request(channel, request, true).unwrap();
+            } else {
+                let request = GlobalRequestKind::Other {
+                    name: "ask@example.com".to_owned(),
+                    data: Vec::new(),
+                };
+                client.connector.global_request(request, true).unwrap();
+            }
+        }
+        client.send().await;
+        let mut buf = vec![0u8; 64 * 1024];
+        let error = loop {
+            let n = tokio::time::timeout(Duration::from_secs(60), client.stream.read(&mut buf))
+                .await
+                .expect("an answer")
+                .unwrap();
+            assert_ne!(n, 0, "no reason was given");
+            if let Err(e) = client.connector.receive(&buf[..n]) {
+                break e;
+            }
+        };
+        assert!(error.to_string().contains("too many requests"), "{error}");
+    }
+}

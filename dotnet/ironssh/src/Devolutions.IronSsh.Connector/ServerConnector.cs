@@ -20,6 +20,9 @@ public sealed class ServerConnector : IDisposable
 
     private const uint FirstForwardPort = 40000;
 
+    /// <summary>The most login requests on a connection, those that never fail included, as in OpenSSH.</summary>
+    private const int MaxAuthRequests = 1024;
+
     private readonly Identification _identification;
     private readonly NameList _hostKeyAlgorithms;
     private readonly List<UserKey> _hostKeys;
@@ -68,12 +71,17 @@ public sealed class ServerConnector : IDisposable
     private string? _promptedUser;
     private Gssapi? _gssapi;
     private int _authFailures;
+    private int _authRequests;
+
+    /// <summary>Whether this connection counts among <see cref="ServerConfig.LoginSlots"/>.</summary>
+    private bool _hasLoginSlot;
     private bool _doesFailureCount;
 
     private uint _nextForwardPort = FirstForwardPort;
     private uint _nextChannel;
 
     /// <summary>Starts a connection: the identification and the first <c>KEXINIT</c> are ready to send.</summary>
+    /// <exception cref="SshConnectionException">Too many connections are not logged in yet: close this one.</exception>
     public ServerConnector(ServerConfig config)
     {
         Config = config;
@@ -87,7 +95,21 @@ public sealed class ServerConnector : IDisposable
 
         _identification = new Identification(config.SoftwareVersion);
         _output.Append(_identification.ToArray());
-        StartKex();
+        if (!config.LoginSlots.TryTake())
+        {
+            throw new SshConnectionException(SshConnectionError.TooManyLogins, "too many connections are not logged in yet");
+        }
+
+        _hasLoginSlot = true;
+        try
+        {
+            StartKex();
+        }
+        catch
+        {
+            ReleaseLoginSlot();
+            throw;
+        }
     }
 
     private enum GssapiPhase
@@ -184,9 +206,19 @@ public sealed class ServerConnector : IDisposable
 
     public void Dispose()
     {
+        ReleaseLoginSlot();
         _packets.Dispose();
         (_kex as Kex.AwaitNewKeys)?.Incoming.Dispose();
         _kex = null;
+    }
+
+    private void ReleaseLoginSlot()
+    {
+        if (_hasLoginSlot)
+        {
+            _hasLoginSlot = false;
+            Config.LoginSlots.Release();
+        }
     }
 
     private void Send(Message message) => SendRaw(message.ToArray());
@@ -492,10 +524,17 @@ public sealed class ServerConnector : IDisposable
             return;
         }
 
-        // A new request abandons the exchange of the last one.
+        // Not all of them fail: a new request abandons the exchange of the last one.
+        if (++_authRequests > MaxAuthRequests)
+        {
+            EndLogin("too many authentication requests");
+        }
+
         _promptedUser = null;
         _gssapi = null;
-        _doesFailureCount = request.Method is not AuthMethod.None;
+
+        // The first request may be `none`, to learn the methods.
+        _doesFailureCount = _authRequests > 1 || request.Method is not AuthMethod.None;
         if (!OfferedMethods.Contains(request.Method.Name))
         {
             FailAuth();
@@ -736,6 +775,7 @@ public sealed class ServerConnector : IDisposable
         }
 
         IsAuthenticated = true;
+        ReleaseLoginSlot();
         _queuedAuth.Clear();
         var payload = new UserauthSuccess().ToArray();
         if (_kex is not null)
@@ -768,18 +808,24 @@ public sealed class ServerConnector : IDisposable
             _doesFailureCount = false;
             if (++_authFailures >= Config.MaxAuthTries)
             {
-                const string Reason = "too many authentication failures";
-                Disconnect(DisconnectReason.NoMoreAuthMethodsAvailable, Reason);
-                throw SshConnectionException.Protocol(Reason);
+                EndLogin("too many authentication failures");
             }
         }
 
         Send(new UserauthFailure(OfferedMethods));
     }
 
+    [DoesNotReturn]
+    private void EndLogin(string reason)
+    {
+        Disconnect(DisconnectReason.NoMoreAuthMethodsAvailable, reason);
+        throw SshConnectionException.Protocol(reason);
+    }
+
     // ---- Global requests ----
 
-    private int ForwardCount => _forwards.Count + _socketForwards.Count;
+    /// <summary>The remote forwardings of the client.</summary>
+    public int ForwardCount => _forwards.Count + _socketForwards.Count;
 
     private void HandleGlobalRequest(GlobalRequest request)
     {
@@ -1039,6 +1085,12 @@ public sealed class ServerConnector : IDisposable
 
     private ChannelId OpenChannel(ChannelType type)
     {
+        // A proxy has as many as the server behind it opens, which its own client limits.
+        if (!Config.Delegate && _channels.Count >= Config.MaxChannels)
+        {
+            throw new InvalidOperationException("Too many channels are open.");
+        }
+
         var id = NewChannelId();
         _channels.Add(id, new Channel());
         Send(new ChannelOpen(type, id, LocalWindow, LocalMaxPacket));

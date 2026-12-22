@@ -31,6 +31,8 @@ pub enum ConnectorError {
         reason: DisconnectReason,
         description: String,
     },
+    /// Too many connections are not logged in yet ([`ServerConfig::login_slots`](crate::ServerConfig::login_slots)).
+    TooManyLogins,
     /// The GSS-API (Kerberos) context failed.
     Gssapi {
         reason: String,
@@ -66,6 +68,7 @@ impl fmt::Display for ConnectorError {
             Self::Disconnected { reason, description } => {
                 write!(f, "disconnected by the server ({reason:?}): {description}")
             }
+            Self::TooManyLogins => f.write_str("too many connections are not logged in yet"),
             Self::InvalidState { reason } => write!(f, "invalid state: {reason}"),
             Self::Gssapi { reason } => write!(f, "GSS-API: {reason}"),
         }

@@ -57,11 +57,15 @@ mod policy;
 
 pub use asciicast::AsciicastRecorder;
 /// The connector types of this API.
-pub use ironssh_connector::{AuthAttempt, ServerConfig};
+pub use ironssh_connector::{AuthAttempt, LoginSlots, ServerConfig};
 pub use policy::{Allow, PolicyFilter, ProxyPolicy, SftpPolicy};
 
 /// Data queued towards one side above which the other side's data is no longer credited.
 const MAX_QUEUED: usize = 1 << 20;
+/// The client's requests that may wait for the server's answers, those of the connection and those of each
+/// channel: a client that asks more of a server that does not answer is disconnected.
+const MAX_UNANSWERED: usize = 1024;
+
 /// Output waiting for one side to read it above which nothing more is read from that side: far more than the
 /// channel windows let through, so only a side that asks without reading the answers gets there. Nor from the client
 /// when it is the server's: what the client asks for waits there, and needs no window.
@@ -371,6 +375,13 @@ where
     let _ = tokio::time::timeout(crate::driver::LAST_WRITES, last_writes).await;
     relay.close_remaining();
     result
+}
+
+fn is_forward(request: &GlobalRequestKind) -> bool {
+    matches!(
+        request,
+        GlobalRequestKind::TcpipForward { .. } | GlobalRequestKind::StreamlocalForward { .. }
+    )
 }
 
 /// Sleeps until `deadline`, or forever without one.
@@ -687,7 +698,11 @@ impl<F: ProxyFilter> Relay<F> {
                 request,
                 want_reply,
             } => {
-                let up = self.link_by_down(channel).map(|link| link.up);
+                let link = self.link_by_down(channel);
+                if want_reply && link.as_ref().is_some_and(|link| link.requests.len() >= MAX_UNANSWERED) {
+                    return Err(self.too_many_unanswered());
+                }
+                let up = link.map(|link| link.up);
                 match up {
                     // A malformed request of a known type (an `exec` command that is not UTF-8) would look
                     // like an unknown one to the filter: always refused.
@@ -726,7 +741,13 @@ impl<F: ProxyFilter> Relay<F> {
                 }
             }
             ServerEvent::GlobalRequest { request, want_reply } => {
-                if !request.is_malformed() && self.filter.global_request(&request) {
+                if want_reply && self.globals.len() >= MAX_UNANSWERED {
+                    return Err(self.too_many_unanswered());
+                }
+                if !request.is_malformed()
+                    && self.filter.global_request(&request)
+                    && !self.is_one_forward_too_many(&request)
+                {
                     if !want_reply {
                         // OpenSSH's client cancels its forwards without asking for a reply.
                         self.track_forward(&request, &[]);
@@ -1028,6 +1049,26 @@ impl<F: ProxyFilter> Relay<F> {
             sftp_accepted: false,
             requests: VecDeque::new(),
         });
+    }
+
+    /// Whether `request` asks for a forward past the limit, with those that the server did not answer yet.
+    fn is_one_forward_too_many(&self, request: &GlobalRequestKind) -> bool {
+        let pending = self
+            .globals
+            .iter()
+            .filter(|pending| matches!(pending, PendingGlobal::Client(Some(request)) if is_forward(request)));
+        is_forward(request) && self.server.forward_count() + pending.count() >= self.server.config().max_forwards
+    }
+
+    /// The client asks more of a server that does not answer: tells it, and gives the session's error.
+    fn too_many_unanswered(&mut self) -> TokioError {
+        let reason = "too many requests without an answer";
+        match self.server.disconnect(DisconnectReason::PROTOCOL_ERROR, reason) {
+            Ok(()) => TokioError::Closed {
+                reason: Some(reason.to_owned()),
+            },
+            Err(e) => e.into(),
+        }
     }
 
     /// Keeps the server side's list of forwards after `request`, whose successful reply held `reply`.

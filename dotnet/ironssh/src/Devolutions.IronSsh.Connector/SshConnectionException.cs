@@ -19,6 +19,9 @@ public enum SshConnectionError
     /// <summary>Every authentication method the client could try failed.</summary>
     AuthenticationFailed,
 
+    /// <summary>Too many connections are not logged in yet: see <see cref="ServerConfig.LoginSlots"/>.</summary>
+    TooManyLogins,
+
     /// <summary>The peer disconnected: see <see cref="SshConnectionException.DisconnectReason"/>.</summary>
     Disconnected,
 }

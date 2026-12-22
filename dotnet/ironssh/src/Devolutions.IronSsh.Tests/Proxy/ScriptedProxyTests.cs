@@ -563,6 +563,68 @@ public class ScriptedProxyTests
     }
 
     /// <summary>
+    /// The limit of forwardings, which the configuration has, did nothing in the proxy. Those that wait for the server count.
+    /// </summary>
+    [Fact]
+    public async Task ForwardingsHaveALimit()
+    {
+        var proxy = new ProxyFixture();
+        proxy = new ProxyFixture { Config = proxy.Config with { MaxForwards = 2 } };
+        using var client = await SlowClient.LogInAsync(proxy);
+        for (var port = 8001u; port <= 8003; port++)
+        {
+            client.Connector.SendGlobalRequest(new GlobalRequestKind.TcpipForward("localhost", port), true);
+        }
+
+        Assert.Equal("yes yes no", await ReadAsync(3));
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.CancelTcpipForward("localhost", 8001), true);
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.StreamlocalForward("/run/a.sock"), true);
+        Assert.Equal("yes no", await ReadAsync(2));
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.StreamlocalForward("/run/a.sock"), true);
+        Assert.Equal("yes", await ReadAsync(1));
+
+        async Task<string> ReadAsync(int count)
+        {
+            var results = new string[count];
+            for (var i = 0; i < count; i++)
+            {
+                results[i] = (await client.WaitAsync<ClientEvent.GlobalRequestResult>()).Success ? "yes" : "no";
+            }
+
+            return string.Join(' ', results);
+        }
+    }
+
+    /// <summary>
+    /// The proxy remembers each request until the server answers it: with a server that reads and never answers, a client could
+    /// fill the memory.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RequestsWithoutAnAnswerHaveALimit(bool onChannel)
+    {
+        using var client = await SlowClient.LogInAsync(BeforeDelegate((server, received) =>
+        {
+        }));
+        var channel = await client.OpenSessionAsync();
+        for (var i = 0; i < 2000; i++)
+        {
+            if (onChannel)
+            {
+                client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Env("NAME", "value"), true);
+            }
+            else
+            {
+                client.Connector.SendGlobalRequest(new GlobalRequestKind.Other("ask@example.com", []), true);
+            }
+        }
+
+        var error = await Assert.ThrowsAsync<SshConnectionException>(() => client.WaitAsync<ClientEvent.ChannelClosed>());
+        Assert.Contains("too many requests", error.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Rust, round 6: the opening of a channel, or a request, of a known type with malformed fields ended the connection. It is
     /// refused, and not passed on as an unknown one, whatever the policy says of these.
     /// </summary>

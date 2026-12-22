@@ -41,7 +41,8 @@ public sealed class SshProxy(ServerConfig config)
     /// <exception cref="IOException">A connection failed, or the server does not answer any more.</exception>
     /// <exception cref="TimeoutException">The client did not log in within <see cref="LoginGraceTime"/>.</exception>
     /// <exception cref="WireFormatException">
-    /// A side broke the protocol, or failed to log in too often: see <see cref="SshConnectionException"/>.
+    /// A side broke the protocol, or failed to log in too often, or too many clients are not logged in yet
+    /// (<see cref="ServerConfig.LoginSlots"/>): see <see cref="SshConnectionException"/>.
     /// </exception>
     public async Task ServeAsync(Stream client, ProxyFilter filter, CancellationToken cancellationToken = default)
     {

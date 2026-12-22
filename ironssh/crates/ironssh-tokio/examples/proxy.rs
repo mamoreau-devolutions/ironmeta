@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use ironssh_tokio::proxy::{
-    AsciicastRecorder, AuthAttempt, ChannelExit, DataStream, Direction, ProxyFilter, ServerConfig, Upstream, relay,
+    AsciicastRecorder, AuthAttempt, ChannelExit, DataStream, Direction, LoginSlots, ProxyFilter, ServerConfig,
+    Upstream, relay,
 };
 use ironssh_tokio::{ChannelId, Config, Credentials, HostKeyPolicy, UserKey};
 
@@ -165,6 +166,7 @@ async fn run() -> Result<(), String> {
     let host_key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).map_err(|e| e.to_string())?;
     let host_key = UserKey::from_picky(host_key).map_err(|e| e.to_string())?;
     let _ = writeln!(std::io::stderr(), "listening on {listen}");
+    let login_slots = LoginSlots::default();
     for connection in 0.. {
         let (socket, peer) = listener.accept().await.map_err(|e| e.to_string())?;
         log(connection, format_args!("connection from {peer}"));
@@ -175,6 +177,7 @@ async fn run() -> Result<(), String> {
         };
         let mut config = ServerConfig::new(host_key.clone());
         config.auth_methods = vec!["password".to_owned()];
+        config.login_slots = login_slots.clone();
         tokio::spawn(async move {
             let result = relay(socket, config, filter).await;
             log(

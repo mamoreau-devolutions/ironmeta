@@ -459,13 +459,10 @@ public class ServerPairTests
     public void ChannelLimits()
     {
         using var pair = Pair.LoggedIn(
-            c => c with { MaxChannels = 3 }, s => s with { MaxChannels = 2, AllowTcpipForward = true });
-        var channels = Enumerable.Range(0, 3).Select(_ => pair.Client.OpenChannel(new ChannelType.Session())).ToList();
-        var events = pair.Pump();
-        Assert.Contains(new ClientEvent.ChannelOpened(channels[0]), events);
-        Assert.Contains(new ClientEvent.ChannelOpened(channels[1]), events);
-        Assert.Contains(events, e => e is ClientEvent.ChannelOpenFailed f
-            && f.Channel == channels[2] && f.Reason == ChannelOpenFailureReason.ResourceShortage);
+            c => c with { MaxChannels = 3 }, s => s with { MaxChannels = 4, AllowTcpipForward = true });
+        pair.Client.OpenChannel(new ChannelType.Session());
+        pair.Client.OpenChannel(new ChannelType.Session());
+        pair.Pump();
 
         // The client holds two channels, and one forwarded connection fills it.
         pair.Forward("localhost", 7000);
@@ -476,6 +473,13 @@ public class ServerPairTests
         pair.Pump();
         Assert.Equal(
             [new ServerEvent.ChannelConfirmed(first), new ServerEvent.ChannelRefused(second)], pair.ServerEvents);
+
+        // The server has three, and the client's next one fills it.
+        var channels = Enumerable.Range(0, 2).Select(_ => pair.Client.OpenChannel(new ChannelType.Session())).ToList();
+        var events = pair.Pump();
+        Assert.Contains(new ClientEvent.ChannelOpened(channels[0]), events);
+        Assert.Contains(events, e => e is ClientEvent.ChannelOpenFailed f
+            && f.Channel == channels[1] && f.Reason == ChannelOpenFailureReason.ResourceShortage);
     }
 
     /// <summary>The server disconnects after too many failures; the client's <c>none</c> is not one.</summary>
@@ -1159,6 +1163,50 @@ public class ServerPairTests
         var output = new ByteQueue();
         packets.Send(payload, output);
         return output.Take(output.Length);
+    }
+
+    /// <summary>
+    /// The channels that the server opens count too: a client that never answers them, and asks for more, made them pile up.
+    /// </summary>
+    [Fact]
+    public void ChannelsOfTheServerAreBounded()
+    {
+        using var pair = Pair.LoggedIn(server: config => config with { AllowTcpipForward = true, MaxChannels = 2 });
+        pair.Client.SendGlobalRequest(new GlobalRequestKind.TcpipForward("localhost", 8080), true);
+        pair.Pump();
+        pair.Server.OpenForwarded("localhost", 8080, "198.51.100.7", 5555);
+        pair.Server.OpenForwarded("localhost", 8080, "198.51.100.7", 5555);
+        Assert.Throws<InvalidOperationException>(
+            () => pair.Server.OpenForwarded("localhost", 8080, "198.51.100.7", 5555));
+    }
+
+    /// <summary>
+    /// <c>none</c> did not count as a failure, so that a client went on for ever with it; only the first is free. Nor did the
+    /// requests that never end, such as the prompts that nobody answers.
+    /// </summary>
+    [Fact]
+    public void EndlessLoginsAreBounded()
+    {
+        Assert.InRange(Ask(new AuthMethod.None()), 2, 7);
+        Assert.InRange(Ask(new AuthMethod.KeyboardInteractive()), 1000, 1025);
+
+        static int Ask(AuthMethod method)
+        {
+            using var pair = Pair.BeforeLogin(
+                config => config with { KeyboardInteractive = [new Prompt("Password: ", false)] });
+            var request = new UserauthRequest("user", "ssh-connection", method).ToArray();
+            var sent = 0;
+            Assert.Throws<SshConnectionException>(() =>
+            {
+                for (; sent < 5000; sent++)
+                {
+                    pair.Client.SendRaw(request);
+                    pair.Server.Receive(pair.Client.TakeOutput());
+                    pair.Server.TakeOutput();
+                }
+            });
+            return sent;
+        }
     }
 
     private static readonly GlobalRequestKind.Other KeepaliveRequest = new("keepalive@openssh.com", []);

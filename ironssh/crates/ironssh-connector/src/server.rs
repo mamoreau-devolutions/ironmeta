@@ -30,6 +30,7 @@ use ironssh_pdu::{
 };
 
 use crate::hostkeys;
+use crate::login_slots::{LoginSlot, LoginSlots};
 use crate::negotiate::{NegotiatedAlgorithms, negotiate};
 use crate::packet::{Deferred, PacketLayer, take_front};
 use crate::{
@@ -83,6 +84,9 @@ fn can_verify(algorithm: &str, public_key: &[u8]) -> bool {
                 && key.certificate().is_some() == base.is_some()
         })
 }
+
+/// The most login requests on a connection, those that never fail included, as in OpenSSH.
+const MAX_AUTH_REQUESTS: u32 = 1024;
 
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
@@ -162,10 +166,15 @@ pub struct ServerConfig {
     /// application's answer, and those the server opened); past it, the client's `SSH_MSG_CHANNEL_OPEN` is
     /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`. Default: 256.
     pub max_channels: usize,
-    /// The most failed authentication requests (OpenSSH's `MaxAuthTries`; `none` requests do not count, and
-    /// a public key the server does not accept counts even when only queried). On reaching it the server
+    /// The most failed authentication requests (OpenSSH's `MaxAuthTries`; a first `none`, which asks for the
+    /// methods, does not count, and a public key the server does not accept counts even when only queried).
+    /// Whatever becomes of them, there are no more than 1024 requests. On reaching it the server
     /// sends `SSH_MSG_DISCONNECT` (`SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE`) and fails. Default: 6.
     pub max_auth_tries: u32,
+    /// Limits the connections that are not logged in yet, those of all the connectors with this configuration
+    /// or a clone of it together: past it, [`ServerConnector::new`] fails. Give several configurations a clone
+    /// of the same one to count them together.
+    pub login_slots: LoginSlots,
     /// The most `tcpip-forward` and `streamlocal-forward@openssh.com` forwards held at once; requests past
     /// it fail. Default: 64.
     pub max_forwards: usize,
@@ -209,6 +218,7 @@ impl ServerConfig {
             host_certificates: Vec::new(),
             max_channels: 256,
             max_auth_tries: 6,
+            login_slots: LoginSlots::default(),
             max_forwards: 64,
             login_grace_time: Some(core::time::Duration::from_secs(120)),
             rekey_after_bytes: Some(1 << 30),
@@ -460,6 +470,9 @@ pub struct ServerConnector {
     pending_opens: BTreeMap<u32, ChannelOpen>,
     /// Failed authentication requests so far, and whether a failure of the current one counts.
     auth_failures: u32,
+    auth_requests: u32,
+    /// Until the login.
+    login_slot: Option<LoginSlot>,
     auth_failure_counts: bool,
     /// Sessions that asked for agent forwarding.
     agent_sessions: BTreeSet<u32>,
@@ -492,6 +505,7 @@ impl ServerConnector {
                 reason: "no key exchange method or host key algorithm to offer",
             });
         }
+        let login_slot = config.login_slots.take().ok_or(ConnectorError::TooManyLogins)?;
         let identification = Identification::new(config.software_version.clone());
         let mut server = Self {
             config,
@@ -523,6 +537,8 @@ impl ServerConnector {
             gssapi: None,
             pending_opens: BTreeMap::new(),
             auth_failures: 0,
+            auth_requests: 0,
+            login_slot: Some(login_slot),
             auth_failure_counts: false,
             next_forward_port: 40000,
             next_channel: 0,
@@ -760,6 +776,12 @@ impl ServerConnector {
     }
 
     fn open_channel(&mut self, channel_type: ChannelType) -> ConnectorResult<ChannelId> {
+        // A proxy has as many as the server behind it opens, which its own client limits.
+        if !self.config.delegate && self.channels.len() >= self.config.max_channels {
+            return Err(ConnectorError::InvalidState {
+                reason: "too many channels are open",
+            });
+        }
         let id = self.new_channel_id()?;
         self.channels.insert(
             id,
@@ -1538,9 +1560,14 @@ impl ServerConnector {
             self.queued_auth.push_back(request);
             return Ok(());
         }
+        // Not all of them fail: a new request abandons the exchange of the last one.
+        self.auth_requests += 1;
+        if self.auth_requests > MAX_AUTH_REQUESTS {
+            return self.end_login("too many authentication requests");
+        }
         self.keyboard_interactive_user = None;
-        self.auth_failure_counts = !matches!(request.method, AuthMethod::None);
-        // A new request abandons a `gssapi-with-mic` exchange under way.
+        // The first request may be `none`, to learn the methods.
+        self.auth_failure_counts = self.auth_requests > 1 || !matches!(request.method, AuthMethod::None);
         self.gssapi = None;
         if !self.offered_methods().contains(&request.method.name()) {
             return self.auth_failure();
@@ -1837,17 +1864,21 @@ impl ServerConnector {
         None
     }
 
-    fn forward_count(&self) -> usize {
+    /// The remote forwards of the client.
+    pub fn forward_count(&self) -> usize {
         self.forwards.len() + self.socket_forwards.len()
+    }
+
+    fn end_login(&mut self, reason: &str) -> ConnectorResult<()> {
+        self.disconnect(DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE, reason)?;
+        Err(ConnectorError::protocol(reason))
     }
 
     fn auth_failure(&mut self) -> ConnectorResult<()> {
         if core::mem::take(&mut self.auth_failure_counts) {
             self.auth_failures += 1;
             if self.auth_failures >= self.config.max_auth_tries {
-                let reason = "too many authentication failures";
-                self.disconnect(DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE, reason)?;
-                return Err(ConnectorError::protocol(reason));
+                return self.end_login("too many authentication failures");
             }
         }
         let methods: NameList = self.offered_methods().into_iter().collect();
@@ -1882,6 +1913,7 @@ impl ServerConnector {
     /// Sends `SSH_MSG_USERAUTH_SUCCESS`, after which delayed compression starts in both directions.
     fn send_auth_success(&mut self) -> ConnectorResult<()> {
         self.authenticated = true;
+        self.login_slot = None;
         self.queued_auth.clear();
         let payload = encode_vec(&Message::UserauthSuccess)?;
         if self.kex_in_progress() {
@@ -2170,6 +2202,56 @@ impl ServerConnector {
                     data,
                 }))?;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironssh_pdu::UserauthRequest;
+
+    use super::*;
+    use crate::{AuthMethodKind, ClientConnector, Config, Credentials, HostKeyPolicy};
+
+    /// `none` did not count as a failure, so that a client went on for ever with it; only the first is free. Nor did the
+    /// requests that never end, such as the prompts that nobody answers.
+    #[test]
+    fn endless_logins_are_bounded() {
+        let keyboard_interactive = AuthMethod::KeyboardInteractive {
+            language_tag: String::new(),
+            submethods: String::new(),
+        };
+        for (method, range) in [(AuthMethod::None, 2..=7), (keyboard_interactive, 1000..=1025)] {
+            let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).unwrap();
+            let mut server_config = ServerConfig::new(UserKey::from_picky(key).unwrap());
+            server_config.keyboard_interactive = vec![("Password: ".to_owned(), false)];
+            server_config.delegate = true;
+            let mut server = ServerConnector::new(server_config).unwrap();
+            let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+            config.auth_methods = vec![AuthMethodKind::Password];
+            let mut client = ClientConnector::new(config).unwrap();
+            // The client's own attempt stays without an answer until the key exchange is over.
+            while !matches!(server.poll_event(), Some(ServerEvent::AuthRequest { .. })) {
+                server.receive(&client.take_output()).unwrap();
+                client.receive(&server.take_output()).unwrap();
+            }
+            server.reject_auth().unwrap();
+            let request = encode_vec(&Message::UserauthRequest(UserauthRequest {
+                user_name: "user".to_owned(),
+                service_name: "ssh-connection".to_owned(),
+                method,
+            }))
+            .unwrap();
+            let mut sent = 0;
+            while sent < 5000 {
+                client.send_payload(request.clone()).unwrap();
+                if server.receive(&client.take_output()).is_err() {
+                    break;
+                }
+                server.take_output();
+                sent += 1;
+            }
+            assert!(range.contains(&sent), "{sent} requests");
         }
     }
 }

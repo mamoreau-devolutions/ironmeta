@@ -37,6 +37,11 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
     public Func<ISecurityContext>? KerberosAcceptor { get; init; }
 
     /// <summary>
+    /// How long a client may take to log in; <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan LoginGraceTime { get; init; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
     /// Serves one connection until the client or <paramref name="cancellationToken"/> ends it, and disposes of the stream.
     /// Whatever the client does, it does not fail. As a harsh test for clients, it reads nothing while it writes.
     /// </summary>
@@ -44,9 +49,9 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
     {
         await using (stream.ConfigureAwait(false))
         {
-            using var session = new Session(config, subsystems, KerberosAcceptor);
             try
             {
+                using var session = new Session(config, subsystems, KerberosAcceptor, LoginGraceTime);
                 await session.RunAsync(stream, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException
@@ -74,8 +79,23 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
     private sealed record Subsystem(DuplexStream Stream, ChannelWriter<ReadOnlyMemory<byte>> Input, Task Writing);
 
     private sealed class Session(
-        ServerConfig config, Func<string, Stream, bool>? subsystems, Func<ISecurityContext>? kerberos) : IDisposable
+        ServerConfig config, Func<string, Stream, bool>? subsystems, Func<ISecurityContext>? kerberos, TimeSpan graceTime)
+        : IDisposable
     {
+        /// <summary>
+        /// The output that may wait on a channel for the client's window: above, nothing more is taken of what makes it.
+        /// </summary>
+        private const int MaxQueued = 1 << 20;
+
+        /// <summary>The longest names and values of the variables of a session, together. Others are ignored.</summary>
+        private const int MaxEnvironment = 4096;
+
+        /// <summary>The longest line of a shell: a longer one ends it.</summary>
+        private const int MaxLine = 64 * 1024;
+
+        /// <summary>The longest answer of an agent, as in OpenSSH.</summary>
+        private const int MaxAgentReply = 256 * 1024;
+
         private readonly ServerConnector _server = new(config with { AutoWindowAdjust = false });
         private readonly GssapiAcceptor _gssapi = new(kerberos);
         private readonly HashSet<ChannelId> _cats = [];
@@ -89,14 +109,28 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
         private readonly Dictionary<ChannelId, X11Cookie> _cookies = [];
         private readonly Dictionary<ChannelId, Subsystem> _subsystems = [];
 
+        /// <summary>The input whose window is not open again yet, and the channel where its output goes.</summary>
+        private readonly Dictionary<ChannelId, (ChannelId Output, int Count)> _owed = [];
+
+        /// <summary>The bytes that the <c>flood</c> commands still have to print.</summary>
+        private readonly Dictionary<ChannelId, uint> _floods = [];
+
+        /// <summary>The subsystems that wait until the client takes their output.</summary>
+        private readonly Dictionary<ChannelId, TaskCompletionSource> _held = [];
+
         /// <summary>What to do next, in order: with what was read, or with the output of a subsystem.</summary>
         private readonly Channel<Action> _work = Channel.CreateBounded<Action>(1);
         private CancellationToken _stopping;
+
+        /// <summary>Ends the connection, also when the login takes too long.</summary>
+        private CancellationTokenSource? _login;
 
         public async Task RunAsync(Stream stream, CancellationToken cancellationToken)
         {
             using var stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             _stopping = stopping.Token;
+            stopping.CancelAfter(graceTime);
+            _login = stopping;
             var reading = Task.Run(() => ReadAsync(stream, stopping.Token), CancellationToken.None);
             try
             {
@@ -107,13 +141,14 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                         await HandleAsync(received, stopping.Token).ConfigureAwait(false);
                     }
 
+                    var hasMore = Continue();
                     if (_server.HasOutput)
                     {
                         await stream.WriteAsync(_server.TakeOutput(), stopping.Token).ConfigureAwait(false);
                         await stream.FlushAsync(stopping.Token).ConfigureAwait(false);
                     }
 
-                    if (!await _work.Reader.WaitToReadAsync(stopping.Token).ConfigureAwait(false))
+                    if (!hasMore && !await _work.Reader.WaitToReadAsync(stopping.Token).ConfigureAwait(false))
                     {
                         return;
                     }
@@ -187,6 +222,10 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                 case ServerEvent.GssapiMic mic:
                     _gssapi.Verify(_server, mic);
                     break;
+                case ServerEvent.Authenticated:
+                    // No limit from here on.
+                    _login?.CancelAfter(Timeout.InfiniteTimeSpan);
+                    break;
                 case ServerEvent.ChannelData data when _subsystems.TryGetValue(data.Channel, out var subsystem):
                     subsystem.Input.TryWrite(data.Data);
                     break;
@@ -202,18 +241,76 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                         TaskScheduler.Default);
                     break;
                 default:
-                    Handle(received);
                     if (received is ServerEvent.ChannelData { Channel: var channel, Data.Length: var length })
                     {
-                        Consume(channel, length);
+                        _owed.TryGetValue(channel, out var owed);
+                        _owed[channel] = (_displays.GetValueOrDefault(channel, channel), owed.Count + length);
                     }
-                    else if (received is ServerEvent.ChannelExtendedData extended)
+
+                    try
+                    {
+                        Handle(received);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // About a channel or a forwarding that the client ended right after.
+                    }
+
+                    if (received is ServerEvent.ChannelExtendedData extended)
                     {
                         Consume(extended.Channel, extended.Data.Length);
                     }
 
                     break;
             }
+        }
+
+        /// <summary>
+        /// Goes on with what waited for the client to take the output so far, and tells whether there is more to do at once.
+        /// </summary>
+        private bool Continue()
+        {
+            foreach (var (channel, (output, count)) in _owed.ToArray())
+            {
+                if (_server.GetPendingLength(output) < MaxQueued)
+                {
+                    _owed.Remove(channel);
+                    Consume(channel, count);
+                }
+            }
+
+            foreach (var (channel, taken) in _held.ToArray())
+            {
+                if (_server.GetPendingLength(channel) < MaxQueued)
+                {
+                    _held.Remove(channel);
+                    taken.SetResult();
+                }
+            }
+
+            var hasMore = false;
+            foreach (var (channel, left) in _floods.ToArray())
+            {
+                if (!_server.IsOpen(channel))
+                {
+                    _floods.Remove(channel);
+                }
+                else if (_server.GetPendingLength(channel) < MaxQueued)
+                {
+                    var flood = new byte[Math.Min(left, MaxQueued)];
+                    flood.AsSpan().Fill((byte)'f');
+                    _server.SendData(channel, flood);
+                    _floods[channel] = left - (uint)flood.Length;
+                    hasMore = true;
+                    if (left == flood.Length)
+                    {
+                        _floods.Remove(channel);
+                        Exit(channel, 0);
+                    }
+                }
+            }
+
+            return hasMore;
         }
 
         /// <summary>Lets the client send as much again, unless the configuration leaves that out.</summary>
@@ -320,7 +417,13 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
 
                     break;
                 case ChannelRequestKind.Env env:
-                    GetShell(channel).Environment[env.Variable] = env.Value;
+                    var variables = GetShell(channel).Environment;
+                    if (variables.Sum(pair => pair.Key.Length + pair.Value.Length) + env.Variable.Length + env.Value.Length
+                        <= MaxEnvironment)
+                    {
+                        variables[env.Variable] = env.Value;
+                    }
+
                     break;
                 case ChannelRequestKind.Pty pty:
                     GetShell(channel).Terminal = (pty.Term, pty.WidthChars, pty.HeightRows);
@@ -356,12 +459,7 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                     Exit(channel, 0);
                     break;
                 case "flood":
-                    var flood = new byte[Math.Min(ParseNumber(argument, 0), 1u << 30)];
-                    flood.AsSpan().Fill((byte)'f');
-                    _server.SendData(channel, flood);
-
-                    // The exit status may pass the queued data; the end and the close wait for it.
-                    Exit(channel, 0);
+                    _floods.Add(channel, ParseNumber(argument, 0));
                     break;
                 case "cat":
                     _cats.Add(channel);
@@ -438,12 +536,20 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                         // Of this turn of the loop: the work runs later.
                         var buffer = new byte[64 * 1024];
                         var count = await ours.ReadAsync(buffer, _stopping).ConfigureAwait(false);
-                        await _work.Writer.WriteAsync(() => HandleOutput(channel, buffer.AsSpan(0, count)), _stopping)
-                            .ConfigureAwait(false);
+                        var taken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        await _work.Writer.WriteAsync(
+                            () =>
+                            {
+                                HandleOutput(channel, buffer.AsSpan(0, count));
+                                _held.Add(channel, taken);
+                            },
+                            _stopping).ConfigureAwait(false);
                         if (count == 0)
                         {
                             break;
                         }
+
+                        await taken.Task.WaitAsync(_stopping).ConfigureAwait(false);
                     }
                 }
                 catch (Exception e) when (e is ObjectDisposedException or OperationCanceledException or ChannelClosedException)
@@ -516,6 +622,13 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
             else if (_agents.TryGetValue(channel, out var agent))
             {
                 agent.Reply.AddRange(data.Span);
+                if (agent.Reply.Count > MaxAgentReply)
+                {
+                    Close(channel);
+                    HandleClosed(channel);
+                    return;
+                }
+
                 if (ReadComments(agent.Reply.ToArray()) is { } comments)
                 {
                     _agents.Remove(channel);
@@ -533,6 +646,13 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                     var line = Encoding.UTF8.GetString(shell.Line.Take(end).ToArray()).TrimEnd();
                     shell.Line.RemoveRange(0, end + 1);
                     RunLine(channel, shell, line);
+                }
+
+                if (shell.IsRunning && shell.Line.Count > MaxLine)
+                {
+                    _shells.Remove(channel);
+                    Print(channel, "line too long\n");
+                    Exit(channel, 1);
                 }
             }
         }

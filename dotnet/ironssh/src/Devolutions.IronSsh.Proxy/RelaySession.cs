@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
@@ -21,6 +22,12 @@ internal sealed class RelaySession(
     /// back, and does not fill the memory of the proxy.
     /// </summary>
     private const int MaxQueued = 1 << 20;
+
+    /// <summary>
+    /// The requests of the client that may wait for the server's answers, those of the connection and those of each channel: a
+    /// client that asks more of a server that does not answer is disconnected.
+    /// </summary>
+    private const int MaxUnanswered = 1024;
 
     private readonly GssapiAcceptor _acceptor = new(kerberosAcceptor);
     private readonly CancellationTokenSource _ending = new();
@@ -513,6 +520,10 @@ internal sealed class RelaySession(
     {
         var (channel, request, wantReply) = received;
         _byDown.TryGetValue(channel, out var link);
+        if (wantReply && link is { Requests.Count: >= MaxUnanswered })
+        {
+            EndForUnansweredRequests();
+        }
 
         // To the filter, a malformed request of a known type (a command that is not UTF-8) would look like an unknown one.
         if (link is null || request.IsMalformed || !filter.AllowChannelRequest(channel, request))
@@ -556,7 +567,12 @@ internal sealed class RelaySession(
     private void ForwardGlobalRequest(ServerEvent.GlobalRequest received)
     {
         var (request, wantReply) = received;
-        if (!request.IsMalformed && filter.AllowGlobalRequest(request))
+        if (wantReply && _globals.Count >= MaxUnanswered)
+        {
+            EndForUnansweredRequests();
+        }
+
+        if (!request.IsMalformed && filter.AllowGlobalRequest(request) && !IsOneForwardTooMany(request))
         {
             if (wantReply)
             {
@@ -578,6 +594,22 @@ internal sealed class RelaySession(
         {
             server.ReplyToGlobalRequest(null);
         }
+    }
+
+    /// <summary>Whether this asks for a forwarding past the limit, with those that the server did not answer yet.</summary>
+    private bool IsOneForwardTooMany(GlobalRequestKind request) =>
+        IsForward(request)
+        && server.ForwardCount + _globals.Count(pending => IsForward(pending.Request)) >= server.Config.MaxForwards;
+
+    private static bool IsForward(GlobalRequestKind? request) =>
+        request is GlobalRequestKind.TcpipForward or GlobalRequestKind.StreamlocalForward;
+
+    [DoesNotReturn]
+    private void EndForUnansweredRequests()
+    {
+        const string Reason = "too many requests without an answer";
+        server.Disconnect(DisconnectReason.ProtocolError, Reason);
+        throw new SshConnectionException(SshConnectionError.Protocol, Reason);
     }
 
     private void PassToServer(Link link, ReadOnlyMemory<byte> data)

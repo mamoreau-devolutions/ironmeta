@@ -545,7 +545,7 @@ impl ClientConnector {
         self.send_payload(encode_vec(message)?)
     }
 
-    fn send_payload(&mut self, payload: Vec<u8>) -> ConnectorResult<()> {
+    pub(crate) fn send_payload(&mut self, payload: Vec<u8>) -> ConnectorResult<()> {
         let number = payload.first().copied().unwrap_or_default();
         if !matches!(self.kex, KexState::Idle) && !is_kex_message(number) {
             return self.deferred.push(payload);
