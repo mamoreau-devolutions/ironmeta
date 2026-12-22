@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -110,6 +110,8 @@ impl State {
 struct Scheduler {
     state: Mutex<State>,
     next_run: AtomicU32,
+    /// Enumerations give their first page again and again.
+    stuck: AtomicBool,
 }
 
 impl Scheduler {
@@ -139,6 +141,7 @@ impl Scheduler {
         Self {
             state: Mutex::new(state),
             next_run: AtomicU32::new(1),
+            stuck: AtomicBool::new(false),
         }
     }
 
@@ -162,7 +165,12 @@ impl Scheduler {
             .take(PAGE)
             .map(|n| Some(WideString::from(n.as_str())))
             .collect();
-        let next = start + u32::try_from(page.len()).unwrap();
+        let stuck = self.stuck.load(Ordering::SeqCst);
+        let next = if stuck {
+            start
+        } else {
+            start + u32::try_from(page.len()).unwrap()
+        };
         let result = if (next as usize) < names.len() {
             hresult::S_FALSE
         } else {
@@ -439,6 +447,27 @@ async fn task_scheduler_against_the_test_server() {
         assert!(tsch.tasks("\\Microsoft\\Windows", 0).await.unwrap().is_empty());
         let missing = tsch.tasks("\\Nope", 0).await.unwrap_err();
         assert_eq!(status_of(missing), hresult::FILE_NOT_FOUND);
+
+        // A server that never moves on: the client asked for ever, and kept every page.
+        scheduler.stuck.store(true, Ordering::SeqCst);
+        let stuck = tokio::time::timeout(std::time::Duration::from_secs(10), tsch.tasks("\\", 0)).await;
+        scheduler.stuck.store(false, Ordering::SeqCst);
+        assert_eq!(
+            status_of(stuck.expect("the enumeration ends").unwrap_err()),
+            hresult::S_FALSE
+        );
+
+        // Validated only: the server returns no path, which was reported as a failure.
+        let validated = tsch
+            .register_task(
+                Some("\\Checked"),
+                "<Task/>",
+                register_flags::CREATE | register_flags::VALIDATE_ONLY,
+                logon_type::INTERACTIVE_TOKEN,
+            )
+            .await;
+        assert_eq!(validated.unwrap(), "\\Checked");
+        assert!(tsch.task_xml("\\Checked").await.is_err());
 
         // Registered, with a reservation: it was reported as a failure.
         let registered = tsch

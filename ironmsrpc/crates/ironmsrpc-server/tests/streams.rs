@@ -1,6 +1,12 @@
 //! Streaming calls whose fragments interleave, as raw PDUs: this workspace's client sends one request at a time.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unused_crate_dependencies)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    unused_crate_dependencies
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -165,4 +171,67 @@ fn what_waits_for_a_streaming_call_is_bounded() {
         pipe.write(&plain);
     }
     assert!(pipe.is_closed(), "180 MB wait for the streaming call");
+}
+
+/// A client that never reads its answers is cut off, instead of filling the server's memory.
+#[test]
+fn answers_left_unread_are_bounded() {
+    let mut pipe = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new())).open();
+    pipe.write(&bind());
+    let plain = request(3, OP_PLAIN, PfcFlags::SINGLE_FRAG, &[0; 60_000]);
+    for _ in 0..3000 {
+        pipe.write(&plain);
+    }
+    assert!(pipe.is_closed(), "180 MB wait for the client to read");
+}
+
+/// Streams until the client leaves, then says so.
+struct Endless(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
+impl Service for Endless {
+    fn interface(&self) -> SyntaxId {
+        INTERFACE
+    }
+
+    fn call(&self, _: &CallInfo<'_>, _: u16, _: &[u8]) -> Result<Vec<u8>, u32> {
+        Ok(Vec::new())
+    }
+
+    fn streams(&self, _: u16) -> bool {
+        true
+    }
+
+    fn call_streaming(&self, _: &CallInfo<'_>, _: u16, _: &mut StubInput, output: &mut StubOutput) -> Result<(), u32> {
+        for _ in 0..3000 {
+            if !output.send(vec![0; 8]) {
+                self.0.lock().unwrap().send(()).unwrap();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+/// A streaming call went on when its client closed the pipe, or broke the protocol.
+#[test]
+fn a_streaming_call_learns_that_the_client_left() {
+    for closes in [true, false] {
+        let (left, told) = std::sync::mpsc::channel();
+        let endless = Endless(std::sync::Mutex::new(left));
+        let services = Services::new(vec![Arc::new(endless)]);
+        let mut pipe = PipeEndpoint::new(services, ConnectionConfig::new(Vec::new())).open();
+        pipe.write(&bind());
+        pipe.write(&request(2, OP_STREAM, PfcFlags::FIRST_FRAG, b"first..."));
+        if closes {
+            drop(pipe);
+        } else {
+            // A whole PDU of 16 bytes, of version 255.
+            let mut malformed = [0xFF; 16];
+            malformed[8..10].copy_from_slice(&16u16.to_le_bytes());
+            pipe.write(&malformed);
+            assert!(pipe.is_closed());
+        }
+        told.recv_timeout(Duration::from_secs(5)).expect("the call is told");
+    }
 }

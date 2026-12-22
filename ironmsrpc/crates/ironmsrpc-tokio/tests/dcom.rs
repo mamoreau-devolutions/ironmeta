@@ -451,3 +451,39 @@ async fn a_failed_exporter_connection_is_not_reused() {
     drop(old);
     forwarder.abort();
 }
+
+/// The object resolver closes a connection that is idle: the next activation opens another one, instead of failing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolver_connection_closed_while_idle() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let services = Services::new(server.services());
+    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    // The resolver behind a relay that ends its first connection when told.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (end, mut ended) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                _ = ended.recv() => {}
+            }
+        }
+    });
+    let dcom = DcomClient::unauthenticated("127.0.0.1").with_resolver_port(port);
+    let first = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
+    end.send(()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = dcom
+        .activate(CLSID_ADDER, IID_IADDER)
+        .await
+        .expect("another connection");
+    second.release().await.unwrap();
+    first.release().await.unwrap();
+}

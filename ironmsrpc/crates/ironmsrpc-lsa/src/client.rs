@@ -197,7 +197,8 @@ impl<T: Transport> LsaClient<T> {
                 .call(opnum, |s| enumerate_stub(s, policy, context, 0x1_0000))
                 .await?;
             let (next, page, status) = response(syntax, &stub)?;
-            let progressed = !page.is_empty();
+            // A server that repeats a page would be asked for ever.
+            let progressed = !page.is_empty() && next != context;
             entries.extend(page);
             match status {
                 status::NO_MORE_ENTRIES => return Ok(entries),

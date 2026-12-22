@@ -100,6 +100,11 @@ fn driver_and_port_info() {
     buffer[4..8].copy_from_slice(&second.to_le_bytes());
     buffer.extend(utf16z("PORTPROMPT:"));
     assert_eq!(parse_port_info_1(&buffer, 2).unwrap(), ["LPT1:", "PORTPROMPT:"]);
+
+    // Every structure points to the same long string: 4 KiB made 1 MiB, and 1 MiB would make 64 GiB.
+    let mut buffer: Vec<u8> = (0..512u32).flat_map(|i| (2048 - 4 * i).to_le_bytes()).collect();
+    buffer.resize(4096, 0x41);
+    assert!(parse_port_info_1(&buffer, 512).is_err());
 }
 
 #[test]

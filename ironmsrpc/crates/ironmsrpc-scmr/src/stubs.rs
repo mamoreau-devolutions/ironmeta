@@ -332,19 +332,23 @@ pub struct EnumServicesStatusResponse {
 
 const ENTRY_SIZE: usize = 36;
 
-/// Reads a null-terminated UTF-16 string at `offset` of the enumeration buffer.
-fn buffer_string(buffer: &[u8], offset: u32) -> DecodeResult<String> {
+/// Reads a null-terminated UTF-16 string at `offset` of the enumeration buffer, within the `left` bytes that the
+/// strings may still hold: several may share one, but not so that a small buffer makes gigabytes.
+fn buffer_string(buffer: &[u8], offset: u32, left: &mut usize) -> DecodeResult<String> {
     let start = offset as usize;
     let tail = buffer
         .get(start..)
         .ok_or_else(|| DecodeError::invalid_field("ENUM_SERVICE_STATUSW", "string offset", format!("{offset}")))?;
-    let units: Vec<u16> = tail
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&u| u != 0)
-        .collect();
+    let (units, _) = tail.as_chunks::<2>();
+    let len = units.iter().position(|u| *u == [0, 0]).unwrap_or(units.len());
+    *left = left.checked_sub(2 * len).ok_or_else(|| {
+        DecodeError::invalid_field(
+            "ENUM_SERVICE_STATUSW",
+            "string offset",
+            "strings larger than their buffer",
+        )
+    })?;
+    let units: Vec<u16> = units.iter().take(len).map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16(&units).map_err(|e| DecodeError::invalid_field("ENUM_SERVICE_STATUSW", "string", e.to_string()))
 }
 
@@ -358,12 +362,13 @@ pub fn parse_enum_buffer(buffer: &[u8], count: u32) -> DecodeResult<Vec<EnumServ
     };
     // `count` is the server's: the buffer bounds it, entry by entry.
     let mut services = Vec::new();
+    let mut left = buffer.len().saturating_mul(4);
     for i in 0..count as usize {
         let at = i * ENTRY_SIZE;
         let field = |n: usize| u32_at(at + 8 + 4 * n);
         services.push(EnumServiceStatus {
-            service_name: buffer_string(buffer, u32_at(at)?)?,
-            display_name: buffer_string(buffer, u32_at(at + 4)?)?,
+            service_name: buffer_string(buffer, u32_at(at)?, &mut left)?,
+            display_name: buffer_string(buffer, u32_at(at + 4)?, &mut left)?,
             status: ServiceStatus {
                 service_type: field(0)?,
                 current_state: field(1)?,

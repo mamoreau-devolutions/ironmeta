@@ -52,6 +52,35 @@ impl PipeEndpoint {
     }
 }
 
+/// What the client may leave unread when it writes more: a large answer, and as much again.
+const MAX_UNREAD: usize = 2 * ironmsrpc_connector::MAX_STUB_SIZE;
+
+/// The messages the client has not read yet.
+#[derive(Default)]
+struct Output {
+    messages: VecDeque<Vec<u8>>,
+    size: usize,
+}
+
+impl Output {
+    fn push(&mut self, message: Vec<u8>) {
+        self.size += message.len();
+        self.messages.push_back(message);
+    }
+
+    fn extend(&mut self, messages: impl IntoIterator<Item = Vec<u8>>) {
+        for message in messages {
+            self.push(message);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let message = self.messages.pop_front()?;
+        self.size -= message.len();
+        Some(message)
+    }
+}
+
 /// One open of an RPC named pipe, serving `services` on its own association.
 ///
 /// [`PipeServer::write`] takes the bytes of a WRITE (or the input of `FSCTL_PIPE_TRANSCEIVE`), which may hold part
@@ -68,7 +97,7 @@ pub struct PipeServer {
     connection: ServerConnection,
     services: Services,
     input: Vec<u8>,
-    output: VecDeque<Vec<u8>>,
+    output: Output,
     closed: bool,
     #[cfg(feature = "tokio")]
     stream: Option<PipeStream>,
@@ -95,7 +124,7 @@ impl core::fmt::Debug for PipeServer {
         f.debug_struct("PipeServer")
             .field("services", &self.services)
             .field("buffered", &self.input.len())
-            .field("pending", &self.output.len())
+            .field("pending", &self.output.messages.len())
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
@@ -107,7 +136,7 @@ impl PipeServer {
             connection: ServerConnection::new(config, assoc_group_id),
             services,
             input: Vec::new(),
-            output: VecDeque::new(),
+            output: Output::default(),
             closed: false,
             #[cfg(feature = "tokio")]
             stream: None,
@@ -147,8 +176,7 @@ impl PipeServer {
         while let Some(pdu) = self.next_pdu() {
             if let Err(error) = self.handle(&pdu) {
                 tracing::debug!(%error, "named pipe association ended");
-                self.closed = true;
-                self.input.clear();
+                self.end();
                 return;
             }
         }
@@ -157,13 +185,20 @@ impl PipeServer {
     /// The next PDU for the client, if one is ready.
     pub fn next_message(&mut self) -> Option<Vec<u8>> {
         #[cfg(feature = "tokio")]
-        if self.output.is_empty()
+        if self.output.messages.is_empty()
             && let Err(error) = self.drain_stream()
         {
             tracing::debug!(%error, "named pipe association ended");
-            self.closed = true;
+            self.end();
         }
-        self.output.pop_front()
+        self.output.pop()
+    }
+
+    fn end(&mut self) {
+        self.closed = true;
+        self.input.clear();
+        #[cfg(feature = "tokio")]
+        self.abort_stream();
     }
 
     fn next_pdu(&mut self) -> Option<Vec<u8>> {
@@ -180,6 +215,11 @@ impl PipeServer {
     }
 
     fn handle(&mut self, pdu: &[u8]) -> crate::ServerResult<()> {
+        if self.output.size > MAX_UNREAD {
+            return Err(crate::ServerError::protocol(
+                "the client writes without reading its answers",
+            ));
+        }
         let events = self.connection.receive(pdu)?;
         #[cfg(feature = "tokio")]
         {
@@ -254,9 +294,9 @@ impl PipeServer {
     fn run(&mut self, events: Vec<Event>) -> crate::ServerResult<()> {
         for event in events {
             match event {
-                Event::Send(pdu) => self.output.push_back(pdu),
+                Event::Send(pdu) => self.output.push(pdu),
                 Event::Close => {
-                    self.closed = true;
+                    self.end();
                     return Ok(());
                 }
                 Event::Call(call) => {
@@ -279,6 +319,14 @@ impl PipeServer {
             }
         }
         Ok(())
+    }
+}
+
+/// The client closed the pipe: its streaming call learns so, as over the other transports.
+#[cfg(feature = "tokio")]
+impl Drop for PipeServer {
+    fn drop(&mut self) {
+        self.abort_stream();
     }
 }
 
@@ -401,7 +449,7 @@ impl PipeServer {
         Ok(())
     }
 
-    /// The client orphaned the streaming call: its thread ends on its own, unanswered.
+    /// The client orphaned the streaming call, or left: its thread ends on its own, unanswered.
     fn abort_stream(&mut self) {
         if let Some(stream) = self.stream.take() {
             stream

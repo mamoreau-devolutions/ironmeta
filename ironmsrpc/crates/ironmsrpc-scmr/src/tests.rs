@@ -172,3 +172,16 @@ fn object_security_requests() {
             .unwrap();
     assert_eq!(&stub[24..], &[4, 0, 0, 0, 1, 0, 4, 0x80, 4, 0, 0, 0]);
 }
+
+/// Every entry points to the same long string: a buffer of 1 MiB made gigabytes.
+#[test]
+fn enumerated_strings_share_a_limit() {
+    let mut buffer = vec![0u8; 36 * 56];
+    for entry in buffer.as_chunks_mut::<36>().0 {
+        entry[..4].copy_from_slice(&2048u32.to_le_bytes());
+        entry[4..8].copy_from_slice(&2048u32.to_le_bytes());
+    }
+    buffer.resize(4096, 0x41);
+    assert!(parse_enum_buffer(&buffer, 1).is_ok());
+    assert!(parse_enum_buffer(&buffer, 56).is_err());
+}

@@ -26,7 +26,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::flow::{ReceiveWindow, SendWindow, acknowledge_sent, channel_cookie, receive_window};
 use crate::http_auth::{ChannelBinding, HttpAcceptor, HttpAuthenticator, HttpHead, base64, tls_server_end_point};
-use crate::http_server::{BoxRead, BoxWrite, drain};
+use crate::http_server::{AbortOnDrop, BoxRead, BoxWrite, drain};
 use crate::pending::{PENDING_TIMEOUT, Pending};
 use crate::transport::{Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
@@ -98,6 +98,27 @@ struct Successor {
 struct OutChannel {
     writer: BoxWrite,
     sent: u64,
+    /// Reads the connection to its end ([`watch_out`]).
+    watch: Option<AbortOnDrop>,
+}
+
+/// Reads the client's side of an OUT channel, on which it sends nothing more, to its end: that of the virtual
+/// connection ([MS-RPCH] 3.2.4.5.14, 3.2.5.5.13), unless a successor replaced the channel and this task.
+fn watch_out(
+    reader: BoxRead,
+    out: &Arc<AsyncMutex<OutChannel>>,
+    window: Arc<SendWindow>,
+    items: mpsc::UnboundedSender<Result<InItem>>,
+) -> AbortOnDrop {
+    let out = Arc::downgrade(out);
+    AbortOnDrop(tokio::spawn(async move {
+        drain(reader).await;
+        let Some(out) = out.upgrade() else { return };
+        // Not during the switch to a successor, which ends this task: the window is the successor's too.
+        let _current = out.lock().await;
+        window.close();
+        let _ = items.send(Err(Error::Closed));
+    }))
 }
 
 impl OutChannel {
@@ -538,15 +559,17 @@ impl RpcProxyChannels {
         );
         out_writer.write_all(&response).await?;
         out_writer.flush().await?;
-        // The OUT channel's request body is complete: the client sends nothing more on it.
-        tokio::spawn(drain(out_reader));
         tracing::debug!(%connection, %server, port, "RPC over HTTP virtual connection through the proxy");
         let out = Arc::new(AsyncMutex::new(OutChannel {
             writer: out_writer,
             sent: 0,
+            watch: None,
         }));
         // The client acknowledges the OUT channel through the IN channel.
         let out_window = Arc::new(SendWindow::new(out_cookie, out_window.unwrap_or(RECEIVE_WINDOW)));
+        let (items, incoming) = mpsc::unbounded_channel();
+        let watch = watch_out(out_reader, &out, Arc::clone(&out_window), items.clone());
+        out.lock().await.watch = Some(watch);
         let (in_successors, in_receiver) = mpsc::unbounded_channel();
         let (out_successors, out_receiver) = mpsc::unbounded_channel();
         self.live.lock().unwrap_or_else(PoisonError::into_inner).insert(
@@ -565,14 +588,13 @@ impl RpcProxyChannels {
                 incoming: {
                     // Read on a task of its own, so that the client's acknowledgments of the OUT channel are taken
                     // even while the server does not read: it may be waiting for them to send.
-                    let (items, incoming) = mpsc::unbounded_channel();
                     let queued = Arc::new(AtomicUsize::new(0));
                     let task = tokio::spawn(read_in(
                         in_half.reader,
                         in_half.writer,
                         in_receiver,
                         Arc::clone(&out_window),
-                        items,
+                        items.clone(),
                         Arc::clone(&queued),
                         self.recycle_timeout.unwrap_or(RECYCLE_TIMEOUT),
                     ));
@@ -591,6 +613,7 @@ impl RpcProxyChannels {
                 out,
                 out_window,
                 successors: out_receiver,
+                items,
                 lifetime: self.out_lifetime,
                 recycling: self.recycling,
                 recycle_timeout: self.recycle_timeout.unwrap_or(RECYCLE_TIMEOUT),
@@ -664,14 +687,6 @@ enum InItem {
     Pdu(Vec<u8>),
     /// The IN channel was recycled: what follows comes on the channel of this cookie.
     Recycled(Uuid),
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 impl core::fmt::Debug for ProxyServerReader {
@@ -769,6 +784,8 @@ pub struct ProxyServerWriter {
     out: Arc<AsyncMutex<OutChannel>>,
     out_window: Arc<SendWindow>,
     successors: mpsc::UnboundedReceiver<Successor>,
+    /// To the reader, for the end of the OUT channel.
+    items: mpsc::UnboundedSender<Result<InItem>>,
     lifetime: Option<u64>,
     recycling: ChannelRecycling,
     recycle_timeout: Duration,
@@ -790,6 +807,9 @@ impl ProxyServerWriter {
             .map_err(|_| Error::protocol("the client did not open the successor OUT channel"))?
             .ok_or_else(|| Error::protocol("the client did not open the successor OUT channel"))?;
         let mut out = self.out.lock().await;
+        // From here on, the client may close the predecessor: on OUT_R1/A10 or OUT_R2/B3, before the successor's
+        // response ([MS-RPCH] 3.2.2.5.8, 3.2.2.5.10). Its task waits for the lock at most, and goes no further.
+        drop(out.watch.take());
         match self.recycling {
             ChannelRecycling::OtherProxy => {
                 out.write(&RtsPdu::out_r1_a6(rts::RTS_VERSION, CONNECTION_TIMEOUT).encode())
@@ -816,9 +836,15 @@ impl ProxyServerWriter {
         let mut predecessor = core::mem::replace(&mut out.writer, successor.writer);
         out.sent = 0;
         self.out_window.reset(successor.cookie, None);
+        let watch = watch_out(
+            successor.reader,
+            &self.out,
+            Arc::clone(&self.out_window),
+            self.items.clone(),
+        );
+        out.watch = Some(watch);
         drop(out);
         let _ = predecessor.shutdown().await;
-        tokio::spawn(drain(successor.reader));
         tracing::debug!(cookie = %successor.cookie, "OUT channel recycled");
         Ok(())
     }
@@ -834,6 +860,8 @@ impl TransportWriter for ProxyServerWriter {
                 // The OUT channel is spent: close it, or a client still waiting for the recycling would wait on it
                 // forever (the reader half keeps it open).
                 let _ = self.out.lock().await.writer.shutdown().await;
+                self.out_window.close();
+                let _ = self.items.send(Err(Error::Closed));
                 return Err(error);
             }
         }
@@ -894,6 +922,117 @@ mod tests {
         };
         assert!(bytes <= MAX_QUEUED, "{bytes} bytes queued");
         assert!(error.to_string().contains("receive window"), "{error}");
+    }
+
+    /// The client closes its OUT channel only: the server waited on the IN channel for ever.
+    #[tokio::test]
+    async fn the_end_of_the_out_channel_ends_the_virtual_connection() {
+        use crate::http::{HttpTransport, ProxyOptions};
+
+        let (in_client, in_proxy) = tokio::io::duplex(1 << 16);
+        let (out_client, out_proxy) = tokio::io::duplex(1 << 16);
+        let channels = RpcProxyChannels::default();
+        let options = ProxyOptions::new("proxy", "server", 593);
+        let (client, first, second) = tokio::join!(
+            HttpTransport::through_proxy(in_client, out_client, &options),
+            channels.offer(in_proxy),
+            channels.offer(out_proxy),
+        );
+        let (reader, _writer) = client.unwrap().split();
+        let connection = first.unwrap().or_else(|| second.unwrap()).unwrap();
+        let (mut server, _server_writer) = connection.transport.split();
+        drop(reader);
+        let ended = tokio::time::timeout(Duration::from_secs(10), server.receive()).await;
+        assert!(
+            ended
+                .expect("the virtual connection ends with its OUT channel")
+                .is_err()
+        );
+    }
+
+    /// Reads the PDUs of an OUT channel up to an RTS PDU like `wanted`.
+    async fn read_to(stream: &mut (impl AsyncRead + Unpin), wanted: &RtsPdu) {
+        while read_pdu(stream).await.unwrap() != wanted.encode() {}
+    }
+
+    async fn skip_head(stream: &mut (impl AsyncRead + Unpin)) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+    }
+
+    /// The client closes the predecessor OUT channel as soon as it may, while the proxy still writes the response of
+    /// the successor: the virtual connection goes on.
+    #[tokio::test]
+    async fn a_predecessor_closed_early_does_not_end_the_virtual_connection() {
+        for recycling in [ChannelRecycling::SameProxy, ChannelRecycling::OtherProxy] {
+            let id = |n| Uuid::new(n, 0, 0, [7; 8]);
+            let (connection, out_cookie, successor_cookie) = (id(1), id(2), id(3));
+            let request = |method: &str, pdu: RtsPdu| {
+                let mut request =
+                    format!("{method} /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n")
+                        .into_bytes();
+                request.extend_from_slice(&pdu.encode());
+                request
+            };
+            let channels = RpcProxyChannels::default()
+                .with_out_channel_lifetime(1000)
+                .with_recycling(recycling);
+            let (mut in_client, in_proxy) = tokio::io::duplex(1 << 16);
+            let (mut out_client, out_proxy) = tokio::io::duplex(1 << 16);
+            let b1 = RtsPdu::conn_b1(connection, id(4), 1_000_000, 0, id(5));
+            in_client.write_all(&request("RPC_IN_DATA", b1)).await.unwrap();
+            let a1 = RtsPdu::conn_a1(connection, out_cookie, RECEIVE_WINDOW);
+            out_client.write_all(&request("RPC_OUT_DATA", a1)).await.unwrap();
+            let (first, second) = tokio::join!(channels.offer(in_proxy), channels.offer(out_proxy));
+            let opened = first.unwrap().or_else(|| second.unwrap()).unwrap();
+            let (mut reader, mut writer) = opened.transport.split();
+
+            let mut data = vec![5, 0, 2, 3, 0x10, 0, 0, 0, 0x58, 2, 0, 0, 1, 0, 0, 0];
+            data.resize(600, 0);
+            let sent = data.clone();
+            let sending = tokio::spawn(async move {
+                for _ in 0..2 {
+                    writer.send(&sent).await.unwrap();
+                }
+                writer
+            });
+            skip_head(&mut out_client).await;
+            read_to(&mut out_client, &RtsPdu::out_r1_a2()).await;
+            // The response of the successor does not fit: the proxy waits in the middle of it.
+            let (client, proxy) = tokio::io::duplex(16);
+            let (mut read, mut write) = tokio::io::split(client);
+            let offer = tokio::spawn(async move { channels.offer(proxy).await.map(|c| c.is_none()) });
+            let a3 = RtsPdu::out_r1_a3(connection, out_cookie, successor_cookie, RECEIVE_WINDOW);
+            write.write_all(&request("RPC_OUT_DATA", a3)).await.unwrap();
+            assert!(offer.await.unwrap().unwrap());
+            match recycling {
+                ChannelRecycling::SameProxy => {
+                    read_to(&mut out_client, &RtsPdu::out_r2_a6()).await;
+                    write.write_all(&RtsPdu::out_r2_c1().encode()).await.unwrap();
+                    read_to(&mut out_client, &RtsPdu::out_r2_b3()).await;
+                }
+                ChannelRecycling::OtherProxy => {
+                    read_to(&mut out_client, &RtsPdu::out_r1_a10()).await;
+                    write.write_all(&RtsPdu::out_r1_a10().encode()).await.unwrap();
+                }
+            }
+            drop(out_client);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            skip_head(&mut read).await;
+            let received = tokio::time::timeout(Duration::from_secs(10), read_pdu(&mut read)).await;
+            assert_eq!(received.expect("the PDU that waited for the successor").unwrap(), data);
+            let mut writer = sending.await.unwrap();
+            // Both ways.
+            in_client.write_all(&data).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(10), reader.receive()).await;
+            assert_eq!(received.unwrap().unwrap(), data);
+            writer.lifetime = None;
+            let (written, read) = tokio::join!(writer.send(&data), read_pdu(&mut read));
+            written.unwrap();
+            assert_eq!(read.unwrap(), data);
+        }
     }
 
     #[test]

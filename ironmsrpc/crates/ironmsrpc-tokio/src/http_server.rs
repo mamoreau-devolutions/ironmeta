@@ -15,6 +15,7 @@ use std::time::Duration;
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::rts::{self, RtsCommand, RtsPdu};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::watch;
 
 use crate::flow::{ReceiveWindow, SendWindow, channel_cookie, read_acks, receive_window};
 use crate::pending::{PENDING_TIMEOUT, Pending};
@@ -195,19 +196,35 @@ impl HttpChannels {
         in_writer.flush().await?;
         // The client sends only flow control acknowledgments on the OUT connection: they open its window.
         let out_window = Arc::new(SendWindow::new(out_cookie, out_window));
-        tokio::spawn(read_acks(out_reader, Arc::clone(&out_window)));
+        // Its end is the virtual connection's ([MS-RPCH] 3.2.5.5.13), which the reader of the IN channel learns so.
+        let (open, out_ended) = watch::channel(());
+        let acknowledged = Arc::clone(&out_window);
+        tokio::spawn(async move {
+            read_acks(out_reader, acknowledged).await;
+            drop(open);
+        });
         tracing::debug!(%connection, "ncacn_http virtual connection established");
         Ok(Some(HttpServerTransport {
             reader: HttpServerReader {
                 in_channel: in_reader,
                 acks: in_writer,
                 window: ReceiveWindow::new(in_cookie, RECEIVE_WINDOW),
+                out_ended,
             },
             writer: HttpServerWriter {
                 out_channel: out_writer,
                 window: out_window,
             },
         }))
+    }
+}
+
+/// Ends a task with what holds it.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -247,6 +264,8 @@ pub struct HttpServerReader {
     /// The IN connection's other direction: the acknowledgments of what the server received.
     acks: BoxWrite,
     window: ReceiveWindow,
+    /// Its sender goes away when the client closes the OUT channel.
+    out_ended: watch::Receiver<()>,
 }
 
 impl core::fmt::Debug for HttpServerReader {
@@ -258,7 +277,11 @@ impl core::fmt::Debug for HttpServerReader {
 impl TransportReader for HttpServerReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
         loop {
-            let pdu = read_pdu(&mut self.in_channel).await?;
+            let pdu = tokio::select! {
+                biased;
+                pdu = read_pdu(&mut self.in_channel) => pdu?,
+                _ = self.out_ended.changed() => return Err(Error::Closed),
+            };
             if !RtsPdu::is_rts(&pdu) {
                 if let Some(ack) = self.window.consumed(pdu.len()) {
                     self.acks.write_all(&RtsPdu::flow_control_ack(ack).encode()).await?;
@@ -305,7 +328,7 @@ impl TransportWriter for HttpServerWriter {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use tokio::net::TcpListener;
 
@@ -346,6 +369,15 @@ mod tests {
         }
         client_writer.send(&request).await.unwrap();
         assert_eq!(server_reader.receive().await.unwrap(), request);
+
+        // The client closes its OUT channel only: the server waited on the IN channel for ever.
+        drop(client_reader);
+        let ended = tokio::time::timeout(Duration::from_secs(10), server_reader.receive()).await;
+        assert!(
+            ended
+                .expect("the virtual connection ends with its OUT channel")
+                .is_err()
+        );
     }
 
     #[tokio::test]

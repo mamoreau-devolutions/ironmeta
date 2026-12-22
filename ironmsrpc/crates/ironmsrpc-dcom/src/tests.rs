@@ -220,6 +220,24 @@ fn type_serialization() {
     assert!(deserialize::<ComVersion>(&bytes[..20]).is_err());
 }
 
+/// The last of two classes won: a filter could see another one than the server.
+#[test]
+fn an_activation_names_one_class() {
+    let blob = |clsid| ActivationRequest::new(clsid, vec![IID]).properties_blob().unwrap();
+    let (first, second) = (blob(CLSID), blob(IID));
+    let mut properties = parse_blob(&first).unwrap();
+    properties.push(parse_blob(&second).unwrap()[0]);
+    let properties: Vec<_> = properties.into_iter().map(|(id, data)| (id, data.to_vec())).collect();
+    let objref = ObjRef {
+        iid: IID_IACTIVATION_PROPERTIES_IN,
+        kind: ObjRefKind::Custom {
+            clsid: CLSID_ACTIVATION_PROPERTIES_IN,
+            object_data: build_blob(&properties).unwrap(),
+        },
+    };
+    assert!(ActivationRequest::from_objref(&objref).is_err());
+}
+
 #[test]
 fn activation_properties_in() {
     let request = ActivationRequest::new(CLSID, vec![IID]);

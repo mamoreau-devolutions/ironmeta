@@ -78,7 +78,8 @@ impl<T: Transport> TaskSchedulerClient<T> {
                 .call(opnum, |s| enum_stub(s, path, flags, start, REQUESTED))
                 .await?;
             let response = EnumResponse::from_stub(syntax, &stub)?;
-            let progressed = !response.names.is_empty();
+            // A server that repeats a page would be asked for ever.
+            let progressed = !response.names.is_empty() && response.start_index != start;
             names.extend(response.names);
             match response.hresult {
                 hresult::S_OK => return Ok(names),
@@ -145,6 +146,10 @@ impl<T: Transport> TaskSchedulerClient<T> {
         }
         if failed {
             check("SchRpcRegisterTask", status)?;
+        }
+        // Only validated, the task has no path yet: the server may return none ([MS-TSCH] 3.2.5.4.2).
+        if actual_path.is_none() && flags & crate::register_flags::VALIDATE_ONLY != 0 {
+            return Ok(path.unwrap_or_default().to_owned());
         }
         actual_path.ok_or_else(|| Error::Protocol(String::from("SchRpcRegisterTask returned no path")))
     }

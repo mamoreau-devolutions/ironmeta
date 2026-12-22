@@ -198,7 +198,9 @@ impl<T: Transport> ScmClient<T> {
                 })
                 .await?;
             let response = EnumServicesStatusResponse::from_stub(syntax, &stub)?;
-            let progressed = !response.services.is_empty();
+            // A server that repeats a page would be asked for ever.
+            let progressed =
+                !response.services.is_empty() && response.resume_index.is_some() && response.resume_index != resume;
             services.extend(response.services);
             match response.error {
                 error::SUCCESS => return Ok(services),

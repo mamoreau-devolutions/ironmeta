@@ -45,6 +45,7 @@ pub use crate::http_auth::{
 pub use crate::http_proxy::{
     ChannelRecycling, ProxiedConnection, ProxyServerReader, ProxyServerTransport, ProxyServerWriter, RpcProxyChannels,
 };
+use crate::http_server::{AbortOnDrop, drain};
 pub use crate::http_server::{HttpChannels, HttpServerReader, HttpServerTransport, HttpServerWriter, accept_v1};
 use crate::transport::{StreamTransport, TcpTransport, Transport, TransportReader, TransportWriter, read_pdu};
 use crate::{Error, Result};
@@ -79,6 +80,8 @@ struct InChannel {
     remaining: Option<u64>,
     /// The latest acknowledgment, kept for the successor while the channel recycles for want of room.
     deferred_ack: Option<Vec<u8>>,
+    /// Read what the proxy answers on the connection, and on its predecessor's: these stay open with their reading.
+    readings: Vec<AbortOnDrop>,
 }
 
 impl InChannel {
@@ -503,13 +506,14 @@ impl HttpTransport {
             receive_window(&c2).unwrap_or(RECEIVE_WINDOW),
         ));
         // The proxy answers the IN channel only on errors: drain it so that it does not fill up.
-        tokio::spawn(drain(Box::new(in_read)));
+        let reading = AbortOnDrop(tokio::spawn(drain(Box::new(in_read))));
         // The OUT channel's request body is complete: nothing else is written on it.
         drop(out_write);
         let in_channel = Arc::new(Mutex::new(InChannel {
             writer: Box::new(in_write),
             remaining: Some(u64::from(lifetime) - b1.len() as u64),
             deferred_ack: None,
+            readings: vec![reading],
         }));
         let recycler = connector.map(|connector| {
             Arc::new(Recycler {
@@ -612,6 +616,7 @@ impl HttpTransport {
                     writer: Box::new(in_write),
                     remaining: None,
                     deferred_ack: None,
+                    readings: Vec::new(),
                 })),
                 in_window,
                 in_recycling: None,
@@ -621,15 +626,6 @@ impl HttpTransport {
 }
 
 /// Reads and drops what a channel sends back.
-async fn drain(mut stream: BoxRead) {
-    let mut buffer = [0; 1024];
-    while let Ok(n) = stream.read(&mut buffer).await {
-        if n == 0 {
-            break;
-        }
-    }
-}
-
 /// The OUT channel.
 pub struct HttpReader {
     out: BoxRead,
@@ -960,7 +956,7 @@ impl InRecycling {
         tracing::debug!(%successor, "recycling the IN channel");
         write.write_all(&request).await?;
         write.flush().await?;
-        tokio::spawn(drain(Box::new(read)));
+        let reading = AbortOnDrop(tokio::spawn(drain(Box::new(read))));
         let window = tokio::time::timeout(recycler.options.recycle_timeout, answer)
             .await
             .map_err(|_| Error::protocol("the proxy did not answer the IN channel recycling"))?
@@ -969,6 +965,9 @@ impl InRecycling {
         in_channel.write(&RtsPdu::in_r1_a5(successor).encode()).await?;
         // The predecessor's connection closes once the proxy closes it (its reading half is drained).
         in_channel.writer = Box::new(write);
+        let older = in_channel.readings.len().saturating_sub(1);
+        in_channel.readings.drain(..older);
+        in_channel.readings.push(reading);
         in_channel.remaining = Some(u64::from(lifetime) - a1.len() as u64);
         if let Some(ack) = in_channel.deferred_ack.take() {
             in_channel.write(&ack).await?;
@@ -1041,6 +1040,38 @@ mod tests {
         pdu[4] = 0x10;
         pdu[8..10].copy_from_slice(&len.to_le_bytes());
         pdu
+    }
+
+    /// Dropped without `close`, a client left its IN connection open, and a task reading it, until the proxy closed
+    /// it.
+    #[tokio::test]
+    async fn a_dropped_client_closes_its_in_channel() {
+        let (in_client, in_proxy) = tokio::io::duplex(1 << 16);
+        let (out_client, out_proxy) = tokio::io::duplex(1 << 16);
+        let proxy = tokio::spawn(async move {
+            let mut out = BufReader::new(out_proxy);
+            read_request(&mut out).await;
+            read_pdu(&mut out).await.unwrap();
+            let mut in_channel = BufReader::new(in_proxy);
+            read_request(&mut in_channel).await;
+            read_pdu(&mut in_channel).await.unwrap();
+            let mut response = b"HTTP/1.1 200 Success\r\nContent-Length: 1073741824\r\n\r\n".to_vec();
+            let timeout = RtsCommand::ConnectionTimeout(120_000);
+            response.extend_from_slice(&RtsPdu::new(rts::flags::NONE, vec![timeout.clone()]).encode());
+            let c2 = vec![RtsCommand::Version(1), RtsCommand::ReceiveWindowSize(0x1_0000), timeout];
+            response.extend_from_slice(&RtsPdu::new(rts::flags::NONE, c2).encode());
+            out.write_all(&response).await.unwrap();
+            (in_channel, out)
+        });
+        let options = ProxyOptions::new("proxy", "server", 593);
+        let transport = HttpTransport::through_proxy(in_client, out_client, &options)
+            .await
+            .unwrap();
+        let (mut in_channel, _out) = proxy.await.unwrap();
+        drop(transport);
+        let mut rest = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(10), in_channel.read_to_end(&mut rest)).await;
+        assert!(ended.is_ok(), "the IN connection stays open");
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -95,6 +95,8 @@ impl State {
 struct Svcctl {
     state: Mutex<State>,
     next_handle: AtomicU32,
+    /// Enumerations give their first page again and again.
+    stuck: AtomicBool,
 }
 
 fn wide(s: &str) -> Option<WideString> {
@@ -168,6 +170,7 @@ impl Svcctl {
                 handles: HashMap::new(),
             }),
             next_handle: AtomicU32::new(1),
+            stuck: AtomicBool::new(false),
         }
     }
 
@@ -540,9 +543,10 @@ impl Svcctl {
                     })
                     .cloned()
                     .collect();
-                let start = resume.unwrap_or(0) as usize;
+                let stuck = self.stuck.load(Ordering::SeqCst);
+                let start = if stuck { 0 } else { resume.unwrap_or(0) as usize };
                 let page: Vec<Svc> = matching.iter().skip(start).take(ENUM_PAGE).cloned().collect();
-                let next = start + page.len();
+                let next = if stuck { 0 } else { start + page.len() };
                 let more = next < matching.len();
                 let mut buffer = enum_buffer(&page);
                 buffer.resize(size as usize, 0);
@@ -681,6 +685,16 @@ async fn svcctl_against_the_test_server() {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+
+        // A server that never moves on: the client asked for ever, and kept every page.
+        svcctl.stuck.store(true, Ordering::SeqCst);
+        let all = scm.enum_services(&manager, service_type::WIN32, service_state::ALL);
+        let stuck = tokio::time::timeout(std::time::Duration::from_secs(10), all).await;
+        svcctl.stuck.store(false, Ordering::SeqCst);
+        assert_eq!(
+            status_of(stuck.expect("the enumeration ends").unwrap_err()),
+            error::MORE_DATA
         );
 
         assert_eq!(scm.display_name(&manager, "spooler").await.unwrap(), "Print Spooler");

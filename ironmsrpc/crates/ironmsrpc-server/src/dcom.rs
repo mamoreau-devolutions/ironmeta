@@ -377,12 +377,12 @@ impl DcomServer {
         let Some(class) = self.classes.iter().find(|c| c.clsid == request.clsid) else {
             return encoded(activation_failure_stub(REGDB_E_CLASSNOTREG));
         };
+        // Before the state is locked: the class may use this server, to export another object for instance.
+        let object = (class.create)();
         let mut state = self.state();
         state.stats.activations += 1;
         let oid = state.next();
-        state
-            .objects
-            .insert(oid, Object::new(class.iids.clone(), (class.create)()));
+        state.objects.insert(oid, Object::new(class.iids.clone(), object));
         let interfaces: Vec<ActivatedInterface> = request
             .iids
             .iter()

@@ -237,6 +237,12 @@ impl ActivationRequest {
         let mut instantiation = None;
         let mut scm_request = None;
         for (clsid, data) in parse_blob(object_data)? {
+            // Which of two a server takes is its business: a filter must not choose another.
+            if (clsid == CLSID_INSTANTIATION_INFO && instantiation.is_some())
+                || (clsid == CLSID_SCM_REQUEST_INFO && scm_request.is_some())
+            {
+                return Err(DecodeError::invalid_field(CTX, "pclsid", "a property given twice"));
+            }
             if clsid == CLSID_INSTANTIATION_INFO {
                 instantiation = Some(deserialize::<InstantiationInfoData>(data)?.0);
             } else if clsid == CLSID_SCM_REQUEST_INFO {

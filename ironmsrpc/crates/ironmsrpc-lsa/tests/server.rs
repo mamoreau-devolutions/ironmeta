@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
@@ -252,6 +252,8 @@ struct Lsa {
     domains: Vec<Domain>,
     state: Mutex<State>,
     next: AtomicU32,
+    /// Enumerations give their first page again and again.
+    stuck: AtomicBool,
 }
 
 struct Trust {
@@ -359,6 +361,7 @@ impl Lsa {
                 handles: Vec::new(),
             }),
             next: AtomicU32::new(0),
+            stuck: AtomicBool::new(false),
         }
     }
 
@@ -721,7 +724,11 @@ impl Lsa {
                     trusts().len()
                 };
                 let range = start.min(total)..(start + PAGE).min(total);
-                let next = u32::try_from(range.end).unwrap();
+                let next = if self.stuck.load(Ordering::SeqCst) {
+                    context
+                } else {
+                    u32::try_from(range.end).unwrap()
+                };
                 let status = match allowed {
                     Err(status) => status,
                     Ok(()) if range.is_empty() => status::NO_MORE_ENTRIES,
@@ -1246,6 +1253,11 @@ async fn account_rights<T: Transport>(client: &LsaClient<T>, lsa: &Lsa) {
             backup_operators.clone()
         ]
     );
+    // A server that never moves on: the client asked for ever, and kept every page.
+    lsa.stuck.store(true, Ordering::SeqCst);
+    let stuck = tokio::time::timeout(std::time::Duration::from_secs(10), client.accounts(&policy)).await;
+    lsa.stuck.store(false, Ordering::SeqCst);
+    assert!(!stuck.expect("the enumeration ends").unwrap().is_empty());
     let holders = client.accounts_with_right(&policy, "SeBackupPrivilege").await.unwrap();
     assert_eq!(holders, [administrators.clone(), backup_operators.clone()]);
     let holders = client

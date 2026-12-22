@@ -288,6 +288,10 @@ impl DcomClient {
         stub: impl FnOnce(NdrSyntax) -> Result<Vec<u8>>,
     ) -> Result<(NdrSyntax, Vec<u8>)> {
         let mut resolver = self.connections.resolver.lock().await;
+        // Closed while it was idle: opened again, instead of failing this call.
+        if resolver.as_ref().is_some_and(RpcClient::is_closed) {
+            *resolver = None;
+        }
         let result = async {
             let client = match &mut *resolver {
                 Some(client) => client,
