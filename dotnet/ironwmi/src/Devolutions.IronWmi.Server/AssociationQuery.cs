@@ -106,7 +106,7 @@ internal sealed record AssociationQuery
 
     /// <summary>
     /// Reads an object path: <c>[\\server\namespace:]Class.Key="value",Key2=2</c>, <c>Class="value"</c> (a key without its
-    /// name, given with an empty one), <c>Class=@</c> or <c>Class</c>. Null when invalid.
+    /// name, given with an empty one), <c>Class=@</c> or <c>Class</c>. Single quotes do as well. Null when invalid.
     /// </summary>
     public static (string Class, List<(string Name, string Value)> Selectors)? ParseObjectPath(string path)
     {
@@ -159,7 +159,7 @@ internal sealed record AssociationQuery
             }
 
             position++;
-            if (position < path.Length && path[position] == '"')
+            if (position < path.Length && path[position] is '"' or '\'')
             {
                 if (ReadQuoted(path, ref position) is not { } value)
                 {
@@ -257,18 +257,21 @@ internal sealed record AssociationQuery
     /// <summary>The index of the first <c>}</c> outside a quoted value.</summary>
     private static int? PathEnd(string text)
     {
-        var isQuoted = false;
+        char? quote = null;
         for (var i = 1; i < text.Length; i++)
         {
             switch (text[i])
             {
-                case '\\' when isQuoted:
+                case '\\' when quote is not null:
                     i++;
                     break;
-                case '"':
-                    isQuoted = !isQuoted;
+                case '"' or '\'' when quote is null:
+                    quote = text[i];
                     break;
-                case '}' when !isQuoted:
+                case var c when c == quote:
+                    quote = null;
+                    break;
+                case '}' when quote is null:
                     return i;
                 default:
                     break;
@@ -281,10 +284,11 @@ internal sealed record AssociationQuery
     /// <summary>Reads a quoted value, with its escapes, and moves past it.</summary>
     private static string? ReadQuoted(string text, ref int position)
     {
+        var quote = text[position];
         var value = new StringBuilder();
         for (var i = position + 1; i < text.Length; i++)
         {
-            if (text[i] == '"')
+            if (text[i] == quote)
             {
                 position = i + 1;
                 return value.ToString();

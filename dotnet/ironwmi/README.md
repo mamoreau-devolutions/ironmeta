@@ -9,8 +9,8 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | `ironwmi-wsman` | `Devolutions.IronWmi.WsMan` (any resource), `.WsCim` (WMI) | done |
 | `ironwmi-winrm`, `ironwmi-tokio` (WinRM) | `Devolutions.IronWmi.WinRm` (the transport), `Devolutions.IronWmi` | done, except CredSSP |
 | `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
-| `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | WinRM done; DCOM to do |
-| `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | WinRM done; DCOM to do |
+| `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | done, except CredSSP and calls to sinks |
+| `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | done |
 | `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done, except CredSSP |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 
@@ -71,6 +71,9 @@ var proxy = new WinRmProxy(
 var server = new WinRmServer(serverOptions, proxy);
 await server.ServeAsync(stream, tls, channelBinding, cancellationToken);
 ```
+
+`WmiDcomProxy` does the same for DCOM. Its clients open several connections, to port 135 and to the ports that the server
+announces, so `ServeAsync` takes the port that each was for.
 
 ## Commands
 
@@ -144,6 +147,22 @@ WinRM server:
 - A client that closes its side of the connection cancels its request.
 - Waiting pulls are told of events, instead of looking for them every 50 ms, and pages of events respect `MaxEnvelopeSize`.
 - Method handlers are asynchronous and do not hold the repository.
+
+DCOM server:
+
+- Asynchronous calls, which deliver their results to a sink of the client, answer `WBEM_E_NOT_SUPPORTED`.
+- Requests that cannot be read get an RPC fault, not `WBEM_E_INVALID_PARAMETER`.
+- A path that matches several instances is refused, with `WBEM_E_INVALID_OBJECT_PATH`.
+- `MaxObjects` limits the objects alive, to 10,000 by default.
+- Inherited properties keep their declaration order; Rust sorts them by name.
+
+DCOM proxy:
+
+- Only WMI goes through: its two classes, the known operations of its interfaces, and what DCOM needs. Rust lets the other
+  interfaces through unless its RPC policy says otherwise.
+- Clients must authenticate, and sign their calls at least.
+- Every refusal is an access denied fault; `OnDenied` gets the reason.
+- `DeniedClassesPolicy` also refuses class names written as paths, and calls whose class cannot be read.
 
 WinRM proxy:
 

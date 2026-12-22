@@ -14,10 +14,13 @@ public abstract record Decision
     /// <summary>Forwards the request as it is.</summary>
     public static Decision Allow { get; } = new Allowed();
 
-    /// <summary>Answers with a <c>w:AccessDenied</c> fault that gives this reason. Nothing reaches the server.</summary>
+    /// <summary>
+    /// Refuses the request, and nothing reaches the server: with a <c>w:AccessDenied</c> fault that gives this reason over
+    /// WinRM, and an RPC fault, access denied, over DCOM.
+    /// </summary>
     public static Decision Deny(string reason) => new Denied(reason);
 
-    /// <summary>Forwards this envelope instead: see <see cref="Inspect.ReplaceText"/>.</summary>
+    /// <summary>Forwards this envelope instead: see <see cref="Inspect.ReplaceText"/>. Over WinRM only.</summary>
     public static Decision Rewrite(string envelope) => new Rewritten(envelope);
 
     public sealed record Allowed : Decision;
@@ -41,7 +44,7 @@ public interface IWinRmPolicy
 }
 
 /// <summary>Forwards everything.</summary>
-public sealed class AllowAll : IWinRmPolicy
+public sealed partial class AllowAll : IWinRmPolicy
 {
     public Decision Decide(ClientIdentity client, RequestInfo request, string envelope) => Decision.Allow;
 }
@@ -88,7 +91,7 @@ public sealed class PolicyChain(params IWinRmPolicy[] policies) : IWinRmPolicy
 }
 
 /// <summary>Lets only reads through: gets, enumerations and queries. No write, method call or event subscription.</summary>
-public sealed class ReadOnlyPolicy : IWinRmPolicy
+public sealed partial class ReadOnlyPolicy : IWinRmPolicy
 {
     public Decision Decide(ClientIdentity client, RequestInfo request, string envelope)
     {
@@ -107,7 +110,7 @@ public sealed class ReadOnlyPolicy : IWinRmPolicy
 /// Those that continue an operation already judged, and <c>Identify</c>, name none and go through. With no class denied,
 /// everything goes through. A class is judged by its name only: a query on its superclass still gives its instances.
 /// </remarks>
-public sealed class DeniedClassesPolicy(params string[] classes) : IWinRmPolicy
+public sealed partial class DeniedClassesPolicy(params string[] classes) : IWinRmPolicy
 {
     /// <summary>The action of the message that ends an operation of Windows' client.</summary>
     internal const string EndAction = "http://schemas.microsoft.com/wbem/wsman/1/wsman/End";

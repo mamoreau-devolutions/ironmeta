@@ -136,6 +136,10 @@ public class WqlTests
         Assert.Equal("Disk", query.Class);
         Assert.Equal([("Id", "C:\\"), ("N", "2")], query.Selectors);
 
+        query = AssociationQuery.Parse("REFERENCES OF {Disk.Id='a } \\' \"',N='2'} WHERE Role = A")!;
+        Assert.Equal([("Id", "a } ' \""), ("N", "2")], query.Selectors);
+        Assert.Equal("A", query.Role);
+
         Assert.Empty(AssociationQuery.Parse("ASSOCIATORS OF {Os=@}")!.Selectors);
         foreach (var invalid in new[]
         {

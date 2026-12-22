@@ -3,11 +3,14 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
-    <Description>An in-memory WMI server for tests, over WinRM: instances, WQL queries, associations, methods, class definitions and events.</Description>
+    <Description>An in-memory WMI server for tests, over WinRM and DCOM: instances, WQL queries, associations, methods, class definitions and events.</Description>
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Pdu\Devolutions.IronWmi.Pdu.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WinRm.Server\Devolutions.IronWmi.WinRm.Server.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WsCim\Devolutions.IronWmi.WsCim.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
   </ItemGroup>
