@@ -4,10 +4,13 @@ use std::time::Duration;
 
 use ironsmb_server::{Cipher, Dialect, Share, SigningAlgorithm, User};
 use ironsmb_tokio::pdu::fscc::{
-    AccessMask, CreateDisposition, FileAllInformation, FileAttributes, FileBasicInformation, FileInformationClass,
-    FileTime, InfoType, ShareAccess,
+    AccessMask, CreateDisposition, DirectoryEntry, FileAllInformation, FileAttributes, FileBasicInformation,
+    FileInformationClass, FileTime, InfoType, ShareAccess,
 };
-use ironsmb_tokio::pdu::{CompletionFilter, NtStatus, ReadCursor, WriteBuf};
+use ironsmb_tokio::pdu::{
+    CompletionFilter, HeaderFlags, NtStatus, QueryDirectoryFlags, QueryDirectoryRequest, ReadCursor, RequestBody,
+    ResponseBody, WriteBuf,
+};
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, File, OpenOptions, Tree};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -967,4 +970,49 @@ async fn times_are_set_and_checked() {
     set_basic(&directory, automatic).await.expect("accepted");
     let on_disk = std::fs::metadata(fixture.path("dated")).expect("metadata");
     assert_eq!(FileTime::from(on_disk.modified().expect("time")), time);
+}
+
+/// [MS-FSA] 2.1.5.6.3: a listing keeps its pattern until it restarts with another one, and only the first request
+/// tells that no file matches.
+#[tokio::test]
+async fn listings_keep_their_pattern() {
+    let fixture = Fixture::start().await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    for name in ["a.txt", "b.txt", "c.log"] {
+        tree.write_file(name, b"x").await.expect("write");
+    }
+    let options = OpenOptions::new().read(true).directory(true);
+    let handle = tree.open("", &options).await.expect("open");
+    let list = async |pattern: &str, flags: QueryDirectoryFlags| {
+        let body = RequestBody::QueryDirectory(QueryDirectoryRequest {
+            file_information_class: FileInformationClass::NAMES,
+            flags,
+            file_id: handle.file_id(),
+            pattern: pattern.to_owned(),
+            output_buffer_length: 65536,
+            ..QueryDirectoryRequest::default()
+        });
+        let answer = session
+            .request_raw(body, tree.tree_id(), false, HeaderFlags::empty())
+            .await
+            .expect("query");
+        let names = match answer.body {
+            ResponseBody::QueryDirectory(listing) => {
+                DirectoryEntry::decode_list(FileInformationClass::NAMES, &listing.buffer)
+                    .expect("entries")
+                    .into_iter()
+                    .map(|entry| entry.file_name)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        (answer.header.status, names)
+    };
+    let (go_on, restart) = (QueryDirectoryFlags::empty(), QueryDirectoryFlags::RESTART_SCANS);
+    let texts = vec![String::from("a.txt"), String::from("b.txt")];
+    assert_eq!(list("*.txt", go_on).await, (NtStatus::SUCCESS, texts.clone()));
+    assert_eq!(list("*.log", go_on).await, (NtStatus::NO_MORE_FILES, Vec::new()));
+    assert_eq!(list("", restart).await, (NtStatus::SUCCESS, texts));
+    assert_eq!(list("*.none", restart).await, (NtStatus::NO_MORE_FILES, Vec::new()));
 }

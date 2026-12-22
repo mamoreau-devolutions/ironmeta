@@ -1725,6 +1725,7 @@ impl Connection {
         request: &ChangeNotifyRequest,
     ) -> HandlerResult {
         let in_compound = self.in_compound;
+        let oplocks = Arc::clone(&self.oplocks);
         let seq = self.changes.seq();
         let open = self.open(header.session_id, header.tree_id, request.file_id)?;
         if !open.is_dir || open.pipe.is_some() {
@@ -1734,11 +1735,14 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
         let recursive = request.flags.contains(ChangeNotifyFlags::WATCH_TREE);
+        let delete_pending = open.delete_on_close || oplocks.is_delete_pending(&open.path);
         let watch = open
             .watch
             .get_or_insert_with(|| Watch::new(open.path.clone(), recursive, request.completion_filter).since(seq));
-        watch.recursive = recursive;
-        watch.filter = request.completion_filter;
+        // [MS-FSA] 2.1.5.11: the first request on the handle says what it watches, the later ones do not change it.
+        if delete_pending {
+            return Err(NtStatus::DELETE_PENDING.into());
+        }
         if watch.has_news() {
             let (status, body) = notify_response(watch, request.output_buffer_length);
             return Ok(Reply::with_status(status, body));
@@ -2005,20 +2009,17 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
 
-        let pattern = if request.pattern.is_empty() {
-            "*".to_owned()
-        } else {
-            request.pattern.clone()
-        };
+        // [MS-FSA] 2.1.5.6.3: the pattern stays that of the first request, but for a restart with another one.
         let restart = request
             .flags
-            .intersects(QueryDirectoryFlags::RESTART_SCANS | QueryDirectoryFlags::REOPEN)
-            || open
-                .search
-                .as_ref()
-                .is_none_or(|s| s.pattern != pattern && !request.pattern.is_empty());
-        let first = restart;
-        if restart {
+            .intersects(QueryDirectoryFlags::RESTART_SCANS | QueryDirectoryFlags::REOPEN);
+        let first = open.search.is_none();
+        if first || restart {
+            let pattern = match &open.search {
+                Some(search) if request.pattern.is_empty() => search.pattern.clone(),
+                None if request.pattern.is_empty() => "*".to_owned(),
+                _ => request.pattern.clone(),
+            };
             let entries = list_directory(open, &pattern)?;
             open.search = Some(Search {
                 pattern,
@@ -2287,6 +2288,9 @@ impl Connection {
                     open.delete_on_close = delete;
                     if oplocks.set_delete_pending(&open.path, delete) {
                         open.delete_on_close = false;
+                    }
+                    if delete && open.is_dir {
+                        changes.marked_deleted(&open.path);
                     }
                     return Ok(Reply::ok(ResponseBody::SetInfo));
                 }

@@ -1,7 +1,7 @@
 //! Byte-range locks shared by every connection of a server ([MS-SMB2] 3.3.5.14).
 //!
-//! The semantics follow Windows `LockFileEx`: an exclusive lock cannot overlap any locked range, a shared lock
-//! can overlap shared locks only, whichever open holds them. Reads conflict with exclusive locks of other
+//! The semantics follow [MS-FSA] 2.1.4.10: an exclusive lock cannot overlap any locked range, a shared lock can
+//! overlap shared locks, and the exclusive locks of its own open. Reads conflict with exclusive locks of other
 //! opens; writes conflict with every lock but the writer's own exclusive locks.
 
 use std::collections::HashMap;
@@ -35,6 +35,17 @@ fn overlaps(a_offset: u64, a_length: u64, b_offset: u64, b_length: u64) -> bool 
     let a_end = u128::from(a_offset) + u128::from(a_length);
     let b_end = u128::from(b_offset) + u128::from(b_length);
     u128::from(a_offset) < b_end && u128::from(b_offset) < a_end
+}
+
+/// Whether a range to lock overlaps a locked one ([MS-FSA] 2.1.4.10). An empty one does inside another, not at its
+/// ends; one at offset 0 never does.
+fn ranges_conflict(lock: &Lock, range: &Range) -> bool {
+    if (lock.offset, lock.length) == (0, 0) || (range.offset, range.length) == (0, 0) {
+        return false;
+    }
+    let last = |offset: u64, length: u64| i128::from(offset) + i128::from(length) - 1;
+    i128::from(range.offset) <= last(lock.offset, lock.length)
+        && last(range.offset, range.length) >= i128::from(lock.offset)
 }
 
 /// `Open.LockSequenceArray` ([MS-SMB2] 3.3.1.10): the last LOCK that succeeded in each of the 64 buckets, so that one
@@ -100,7 +111,7 @@ impl LockTable {
         let held = locks.len();
         for range in ranges {
             let conflict = locks.iter().any(|lock| {
-                (range.exclusive || lock.exclusive) && overlaps(lock.offset, lock.length, range.offset, range.length)
+                (range.exclusive || (lock.exclusive && lock.owner != owner)) && ranges_conflict(lock, range)
             });
             if conflict {
                 locks.truncate(held);
@@ -226,6 +237,29 @@ mod tests {
         assert!(!table.unlock(path, B, 0, 100));
         assert!(table.unlock(path, A, 0, 100));
         assert!(table.try_lock(path, B, &[range(50, 10, false)]));
+    }
+
+    /// [MS-FSA] 2.1.4.10: exclusive locks are for the others.
+    #[test]
+    fn an_open_shares_what_it_locked() {
+        let table = LockTable::default();
+        let path = Path::new("f");
+        assert!(table.try_lock(path, A, &[range(0, 100, true)]));
+        assert!(table.try_lock(path, A, &[range(10, 5, false)]));
+        assert!(!table.try_lock(path, A, &[range(20, 5, true)]));
+        assert!(!table.try_lock(path, B, &[range(10, 5, false)]));
+    }
+
+    /// [MS-FSA] 2.1.4.10: an empty range conflicts inside a locked one.
+    #[test]
+    fn empty_ranges_conflict_inside_others() {
+        let table = LockTable::default();
+        let path = Path::new("f");
+        assert!(table.try_lock(path, A, &[range(10, 10, true)]));
+        for (offset, free) in [(0, true), (10, true), (11, false), (19, false), (20, true)] {
+            assert_eq!(table.try_lock(path, B, &[range(offset, 0, true)]), free, "at {offset}");
+        }
+        assert!(!table.try_lock(path, B, &[range(15, 0, false)]));
     }
 
     #[test]

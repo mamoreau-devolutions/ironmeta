@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
-use ironsmb_tokio::pdu::CompletionFilter;
 use ironsmb_tokio::pdu::fscc::{FileAction, FileNotifyInformation};
-use ironsmb_tokio::{ClientConfig, EncryptionMode, Watcher};
+use ironsmb_tokio::pdu::{
+    ChangeNotifyFlags, ChangeNotifyRequest, CompletionFilter, HeaderFlags, NtStatus, RequestBody,
+};
+use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions, Watcher};
 
 use crate::common::Fixture;
 
@@ -121,7 +123,7 @@ async fn filter_selects_changes() {
     tree.write_file("other.txt", b"").await.expect("create, not reported");
     tree.remove_file("other.txt").await.expect("delete, not reported");
     let file = tree
-        .open("sized.txt", &ironsmb_tokio::OpenOptions::new().write(true))
+        .open("sized.txt", &OpenOptions::new().write(true))
         .await
         .expect("open");
     file.write_at(0, b"grow").await.expect("write");
@@ -282,4 +284,76 @@ async fn a_replaced_file_is_reported() {
             change(FileAction::MODIFIED, "old.txt"),
         ]
     );
+}
+
+/// [MS-FSA] 2.1.5.11: a handle watches what its first request named.
+#[tokio::test]
+async fn the_first_request_says_what_is_watched() {
+    let fixture = Fixture::start().await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let tree = session.tree_connect(crate::common::SHARE).await.expect("tree connect");
+    tree.create_directory("dir").await.expect("mkdir");
+    let options = OpenOptions::new().read(true).directory(true);
+    let handle = tree.open("dir", &options).await.expect("open");
+    let notify = |filter| {
+        let body = RequestBody::ChangeNotify(ChangeNotifyRequest {
+            flags: ChangeNotifyFlags::empty(),
+            output_buffer_length: 4096,
+            file_id: handle.file_id(),
+            completion_filter: filter,
+        });
+        session.request_raw(body, tree.tree_id(), false, HeaderFlags::empty())
+    };
+    let early = tokio::time::timeout(Duration::from_millis(100), notify(NAMES)).await;
+    assert!(early.is_err(), "nothing yet");
+    let early = tokio::time::timeout(Duration::from_millis(100), notify(CompletionFilter::SECURITY)).await;
+    assert!(early.is_err(), "nothing yet");
+    tree.write_file(r"dir\new.txt", b"x").await.expect("write");
+    let answer = tokio::time::timeout(crate::common::PATIENCE, notify(CompletionFilter::SECURITY))
+        .await
+        .expect("a name was added")
+        .expect("notify");
+    assert_eq!(answer.header.status, NtStatus::SUCCESS);
+}
+
+/// [MS-FSA] 2.1.5.11: nothing more is to come of a directory that goes with its handle.
+#[tokio::test]
+async fn a_directory_to_be_deleted_is_not_watched() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions::new()
+        .read(true)
+        .create(true)
+        .directory(true)
+        .delete_on_close(true);
+    let handle = tree.open("gone", &options).await.expect("open");
+    let error = tokio::time::timeout(crate::common::PATIENCE, handle.change_notify(NAMES, false))
+        .await
+        .expect("an answer")
+        .expect_err("to be deleted");
+    assert_eq!(error.status(), Some(NtStatus::DELETE_PENDING), "{error}");
+}
+
+/// [MS-FSA] 2.1.5.15.3: who waits for changes of a directory learns that another client deletes it.
+#[tokio::test]
+async fn watchers_learn_of_the_deletion() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let other = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("gone").await.expect("mkdir");
+    let watcher = tree.watch("gone", NAMES, false).await.expect("watch");
+    let waiting = tokio::spawn(async move { watcher.next().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "nothing yet");
+    let handle = other
+        .open("gone", &OpenOptions::new().directory(true).delete(true))
+        .await;
+    let handle = handle.expect("open by another client");
+    handle.set_delete_on_close(true).await.expect("delete");
+    let error = tokio::time::timeout(crate::common::PATIENCE, waiting)
+        .await
+        .expect("an answer")
+        .expect("task")
+        .expect_err("deleted");
+    assert_eq!(error.status(), Some(NtStatus::DELETE_PENDING), "{error}");
 }

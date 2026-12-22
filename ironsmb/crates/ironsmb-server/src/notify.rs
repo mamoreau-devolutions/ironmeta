@@ -19,6 +19,8 @@ const HUB_CAPACITY: usize = 4096;
 pub(crate) struct Change {
     pub(crate) entries: Vec<(PathBuf, FileAction)>,
     pub(crate) filter: CompletionFilter,
+    /// A directory that goes when its handles are closed: those who watch it learn it.
+    pub(crate) marked_deleted: Option<PathBuf>,
     /// Increases with each change: every connection receives every change, and a watch records each once.
     pub(crate) seq: u64,
 }
@@ -44,7 +46,16 @@ impl ChangeHub {
         self.sender.subscribe()
     }
 
+    /// The directory `path` is to be deleted ([MS-FSA] 2.1.5.15.3).
+    pub(crate) fn marked_deleted(&self, path: &Path) {
+        self.publish(CompletionFilter::empty(), Vec::new(), Some(path.to_path_buf()));
+    }
+
     pub(crate) fn send(&self, filter: CompletionFilter, entries: Vec<(PathBuf, FileAction)>) {
+        self.publish(filter, entries, None);
+    }
+
+    fn publish(&self, filter: CompletionFilter, entries: Vec<(PathBuf, FileAction)>, marked_deleted: Option<PathBuf>) {
         // No receiver means no connection: nobody watches.
         // Numbered and sent in one step, so that changes arrive in order.
         let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
@@ -52,6 +63,7 @@ impl ChangeHub {
         let _ = self.sender.send(Arc::new(Change {
             entries,
             filter,
+            marked_deleted,
             seq: *seq,
         }));
     }
@@ -74,6 +86,8 @@ pub(crate) struct Watch {
     pub(crate) filter: CompletionFilter,
     pub(crate) buffered: Vec<FileNotifyInformation>,
     pub(crate) overflow: bool,
+    /// The directory is to be deleted: there is nothing more to wait for.
+    pub(crate) marked_deleted: bool,
     /// The last change recorded (or sent before the watch began).
     seq: u64,
     /// Where the directory was before a rename, for the changes up to its number still on their way.
@@ -105,6 +119,7 @@ impl Watch {
             filter,
             buffered: Vec::new(),
             overflow: false,
+            marked_deleted: false,
             seq: 0,
             before: Vec::new(),
         }
@@ -143,6 +158,11 @@ impl Watch {
         }
         self.seq = change.seq;
         self.before.retain(|(seq, _)| change.seq <= *seq);
+        if let Some(path) = &change.marked_deleted
+            && folded(path) == folded(self.before.first().map_or(&self.directory, |(_, directory)| directory))
+        {
+            self.marked_deleted = true;
+        }
         if !change.filter.intersects(self.filter) {
             return false;
         }
@@ -186,6 +206,7 @@ mod tests {
         Change {
             entries: vec![(PathBuf::from(path), action)],
             filter: CompletionFilter::FILE_NAME,
+            marked_deleted: None,
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }

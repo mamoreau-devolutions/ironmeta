@@ -776,6 +776,9 @@ impl Connection {
                     NtStatus::NOTIFY_CLEANUP,
                     ResponseBody::ChangeNotify(OutputBufferResponse::default()),
                 ),
+                Some(Some(watch)) if watch.marked_deleted => {
+                    (NtStatus::DELETE_PENDING, ResponseBody::Error(ErrorResponse::default()))
+                }
                 Some(Some(watch)) if watch.has_news() => crate::handlers::notify_response(watch, output),
                 Some(_) => {
                     index += 1;
