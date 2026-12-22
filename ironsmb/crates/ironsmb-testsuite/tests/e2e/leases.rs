@@ -1,16 +1,18 @@
 //! Oplocks and leases: grants, breaks and their acknowledgments ([MS-SMB2] 3.2.5.19, 3.3.4.6, 3.3.4.7,
 //! 3.3.5.22).
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use ironsmb_server::Dialect;
-use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::pdu::fscc::{AccessMask, OplockLevel, ShareAccess};
 use ironsmb_tokio::pdu::oplock::LeaseState;
+use ironsmb_tokio::pdu::{HEADER_SIZE, NtStatus};
 use ironsmb_tokio::{Break, Caching, Client, ClientConfig, EncryptionMode, File, OpenOptions, Tree};
 use tokio::sync::broadcast;
 
 use crate::common::{Fixture, SHARE, credentials};
+use crate::forger::altering_relay;
 
 async fn connect(fixture: &Fixture, config: ClientConfig) -> (Client, Tree) {
     let client = fixture.client(config).await;
@@ -485,4 +487,94 @@ async fn nobody_caches_beside_a_write_cache() {
             file.close().await.expect("close");
         }
     }
+}
+
+/// [MS-FSA] 2.1.4.12: renaming or deleting a file breaks the handle caching of the others.
+#[tokio::test]
+async fn renames_and_deletions_break_handle_caching() {
+    let fixture = Fixture::start().await;
+    let (holder_client, holder) = connect(&fixture, ClientConfig::default()).await;
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    for delete in [false, true] {
+        holder.write_file("moving.txt", b"x").await.expect("write");
+        let mut breaks = holder_client.breaks();
+        let cached = holder
+            .open("moving.txt", &rw().lease(LeaseState::RH))
+            .await
+            .expect("open");
+        let mover = other
+            .open("moving.txt", &OpenOptions::new().delete(true))
+            .await
+            .expect("open");
+        assert!(breaks.try_recv().is_err(), "nothing to break yet");
+        if delete {
+            mover.set_delete_on_close(true).await.expect("delete");
+        } else {
+            other.rename("moving.txt", "moved.txt", true).await.expect("rename");
+        }
+        assert!(matches!(
+            next_break(&mut breaks).await,
+            Break::Lease {
+                new: LeaseState::READ,
+                ..
+            }
+        ));
+        mover.close().await.expect("close");
+        cached.close().await.expect("close");
+    }
+}
+
+/// [MS-SMB2] 3.2.5.7.5: the opens of one lease share its state, whichever got it.
+#[tokio::test]
+async fn a_promoted_lease_is_seen_by_all_its_opens() {
+    let fixture = Fixture::start().await;
+    for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_1_1] {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let (_, tree) = connect(&fixture, config).await;
+        tree.write_file("promoted.txt", b"x").await.expect("write");
+        let key = [7; 16];
+        let first = tree
+            .open("promoted.txt", &rw().lease_with_key(key, LeaseState::READ))
+            .await
+            .expect("open");
+        assert_eq!(lease_state(&first), LeaseState::READ);
+        let second = tree
+            .open("promoted.txt", &rw().lease_with_key(key, LeaseState::RWH))
+            .await
+            .expect("open");
+        assert_eq!(lease_state(&second), LeaseState::RWH);
+        assert_eq!(lease_state(&first), LeaseState::RWH, "{dialect:?}");
+    }
+}
+
+/// [MS-SMB2] 3.2.5.19.2: a lease break whose epoch is not newer than the lease's changes nothing.
+#[tokio::test]
+async fn late_lease_breaks_are_ignored() {
+    let fixture = Fixture::start().await;
+    let (relay, forging) = altering_relay(fixture.addr(), |frame| {
+        // NewEpoch of a lease break notification ([MS-SMB2] 2.2.23.2): the epoch the lease was granted with.
+        if u16::from_le_bytes([frame[12], frame[13]]) == 18 && frame[HEADER_SIZE] == 44 {
+            frame[HEADER_SIZE + 2..HEADER_SIZE + 4].copy_from_slice(&1u16.to_le_bytes());
+        }
+    })
+    .await;
+    let client = Client::connect(relay, "localhost", ClientConfig::default())
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let holder = session.tree_connect(SHARE).await.expect("tree connect");
+    let (_, other) = connect(&fixture, ClientConfig::default()).await;
+    holder.write_file("late.txt", b"x").await.expect("write");
+    let cached = holder
+        .open("late.txt", &rw().lease(LeaseState::READ))
+        .await
+        .expect("open");
+    let mut breaks = client.breaks();
+    forging.store(true, Ordering::SeqCst);
+    let writer = other.open("late.txt", &rw()).await.expect("open");
+    writer.write_at(0, b"y").await.expect("write");
+    // The notification went out before the answer to the write: it comes before the answer to this.
+    holder.metadata("late.txt").await.expect("stat");
+    assert_eq!(lease_state(&cached), LeaseState::READ);
+    assert!(breaks.try_recv().is_err());
 }

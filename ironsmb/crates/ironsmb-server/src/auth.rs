@@ -5,7 +5,7 @@ use secrecy::ExposeSecret as _;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
     AuthIdentity, BufferType, CredentialUse, Credentials, DataRepresentation, Negotiate, NegotiateConfig,
-    SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl, Username,
+    SecurityBuffer, SecurityStatus, ServerRequestFlags, Sspi as _, SspiImpl, Username, UsernameParts,
 };
 
 use crate::config::ServerConfig;
@@ -19,10 +19,14 @@ pub enum AuthStep {
         token: Vec<u8>,
         user: String,
         session_key: Vec<u8>,
+        /// Domain of the account, when the configuration gives it one.
+        domain: Option<String>,
     },
 }
 
 pub struct Acceptor {
+    /// The accounts: user name and domain.
+    accounts: Vec<(String, Option<String>)>,
     negotiate: Negotiate,
     handle: <Negotiate as SspiImpl>::CredentialsHandle,
 }
@@ -66,7 +70,16 @@ impl Acceptor {
         }
         let handle = builder.execute(&mut negotiate)?.credentials_handle;
 
-        Ok(Self { negotiate, handle })
+        let accounts = config
+            .users
+            .iter()
+            .map(|user| (user.username.clone(), user.domain.clone()))
+            .collect();
+        Ok(Self {
+            accounts,
+            negotiate,
+            handle,
+        })
     }
 
     pub fn step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
@@ -108,12 +121,29 @@ impl Acceptor {
             SecurityStatus::Ok => {
                 let names = self.negotiate.query_context_names()?;
                 let user = names.username.account_name().to_owned();
+                // The domain the client gave picks one of the accounts with this name; without one, it is the first.
+                let given = match names.username.parts() {
+                    UsernameParts::DownLevelLogonName(name) => name.netbios_domain(),
+                    UsernameParts::UserPrincipalName(name) => Some(name.suffix()),
+                }
+                .filter(|domain| !domain.is_empty());
+                let domain = self
+                    .accounts
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(&user))
+                    .map(|(_, domain)| domain.clone())
+                    .find(|domain| match (given, domain) {
+                        (Some(given), Some(domain)) => given.eq_ignore_ascii_case(domain),
+                        _ => true,
+                    })
+                    .flatten();
                 let keys = self.negotiate.query_context_session_key()?;
                 let session_key = keys.session_key.expose_secret().to_vec();
                 Ok(AuthStep::Done {
                     token,
                     user,
                     session_key,
+                    domain,
                 })
             }
             other => Err(sspi::Error::new(

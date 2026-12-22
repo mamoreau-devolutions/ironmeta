@@ -18,7 +18,7 @@ use ironsmb_pdu::durable::{
 };
 use ironsmb_pdu::fscc::{
     AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAction, FileAllInformation,
-    FileAttributes, FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation,
+    FileAttributes, FileBasicInformation, FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation,
     FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
     FsInformationClass, InfoType, OplockLevel, ShareAccess, fsctl,
 };
@@ -351,9 +351,12 @@ impl Connection {
                 token,
                 user,
                 session_key,
+                domain,
             }) if reauthentication => {
+                let known = config.find_user(&user).is_some();
+                let user = identity(domain.as_deref(), user);
                 // The same user must reauthenticate; the keys stay those of the first authentication.
-                if !user.eq_ignore_ascii_case(&session.user) || config.find_user(&user).is_none() {
+                if !user.eq_ignore_ascii_case(&session.user) || !known {
                     debug!(user, session_user = session.user, "reauthentication rejected");
                     self.remove_session(session_id);
                     return Err(NtStatus::ACCESS_DENIED.into());
@@ -377,8 +380,10 @@ impl Connection {
                 token,
                 user,
                 session_key,
+                domain,
             }) => {
                 let known = config.find_user(&user).is_some();
+                let user = identity(domain.as_deref(), user);
                 let encrypt = config.encrypt_sessions && !transport_security;
                 if !known || (encrypt && cipher.is_none()) {
                     debug!(user, known, "session rejected");
@@ -515,7 +520,9 @@ impl Connection {
                 token,
                 user: bound_user,
                 session_key,
+                domain,
             }) => {
+                let bound_user = identity(domain.as_deref(), bound_user);
                 let binding = self.bindings.remove(&session_id).ok_or(NtStatus::INVALID_PARAMETER)?;
                 if !bound_user.eq_ignore_ascii_case(&user) {
                     debug!(bound_user, user, "session binding by another user");
@@ -772,7 +779,11 @@ impl Connection {
             Err(e) => return Err(status_from_io(&e).into()),
         };
 
-        // [MS-FSA] 2.1.5.1.2: a read-only file is not deleted.
+        // [MS-FSA] 2.1.5.1.1, 2.1.5.1.2: a read-only file is not deleted.
+        let read_only = request.file_attributes.contains(FileAttributes::READONLY);
+        if delete_on_close && read_only && existing.is_none() && !wants_dir {
+            return Err(NtStatus::CANNOT_DELETE.into());
+        }
         if delete_on_close
             && existing
                 .as_ref()
@@ -931,6 +942,13 @@ impl Connection {
                 .open(&path)
                 .map_err(|e| status_from_io(&e))?;
             Some(file)
+        };
+        // The open that creates a read-only file may write to it.
+        let metadata = if read_only && !is_dir && action != CreateAction::OPENED {
+            sfs::set_read_only(&path, &metadata, true).map_err(|e| status_from_io(&e))?;
+            fs::metadata(&path).map_err(|e| status_from_io(&e))?
+        } else {
+            metadata
         };
 
         let attributes = Attributes::from_metadata(&metadata, &relative);
@@ -1972,7 +1990,6 @@ impl Connection {
         tree_id: u32,
         request: &QueryDirectoryRequest,
     ) -> HandlerResult {
-        let max_io = self.negotiated()?.max_io;
         let class = request.file_information_class;
         if !DirectoryEntry::supports(class) {
             return Err(NtStatus::INVALID_INFO_CLASS.into());
@@ -2024,7 +2041,7 @@ impl Connection {
         } else {
             remaining
         };
-        let max_len = request.output_buffer_length.min(max_io) as usize;
+        let max_len = request.output_buffer_length as usize;
         let (buffer, count) = DirectoryEntry::encode_list(class, remaining, max_len).map_err(encode_failed)?;
         if count == 0 {
             return Err(NtStatus::INFO_LENGTH_MISMATCH.into());
@@ -2034,7 +2051,6 @@ impl Connection {
     }
 
     pub(crate) fn query_info(&mut self, session_id: u64, tree_id: u32, request: &QueryInfoRequest) -> HandlerResult {
-        let max_io = self.negotiated()?.max_io;
         let share_name = self
             .tree(session_id, tree_id)?
             .share
@@ -2079,7 +2095,7 @@ impl Connection {
                         let name = ironsmb_core::utf16le(&format!("\\{}", open.relative));
                         let mut out = u32::try_from(name.len()).unwrap_or(0).to_le_bytes().to_vec();
                         out.extend_from_slice(&name);
-                        return finish_query(out, true, request.output_buffer_length.min(max_io), 4);
+                        return finish_query(out, true, request.output_buffer_length, 4);
                     }
                     FileInformationClass::ALL => {
                         let all = FileAllInformation {
@@ -2094,7 +2110,7 @@ impl Connection {
                             name: format!("\\{}", open.relative),
                         };
                         let buffer = info_buffer(|b| all.encode(b).map_err(encode_failed))?;
-                        return finish_query(buffer, true, request.output_buffer_length.min(max_io), 100);
+                        return finish_query(buffer, true, request.output_buffer_length, 100);
                     }
                     _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
                 };
@@ -2163,10 +2179,11 @@ impl Connection {
             _ => return Err(NtStatus::NOT_SUPPORTED.into()),
         };
         let minimum = if variable { 0 } else { buffer.len() };
-        finish_query(buffer, variable, request.output_buffer_length.min(max_io), minimum)
+        finish_query(buffer, variable, request.output_buffer_length, minimum)
     }
 
     pub(crate) fn set_info(&mut self, session_id: u64, tree_id: u32, request: &SetInfoRequest) -> HandlerResult {
+        let break_timeout = self.config.oplock_break_timeout;
         let share = self
             .tree(session_id, tree_id)?
             .share
@@ -2190,19 +2207,17 @@ impl Connection {
                     if !open.access.contains(AccessMask::FILE_WRITE_ATTRIBUTES) {
                         return Err(NtStatus::ACCESS_DENIED.into());
                     }
-                    let info = ironsmb_pdu::fscc::FileBasicInformation::decode(&mut cursor)
-                        .map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
-                    set_times(open, info.last_access_time, info.last_write_time)?;
+                    let info = FileBasicInformation::decode(&mut cursor).map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
+                    let changed = set_basic(open, &info)?;
+                    if changed.is_empty() {
+                        return Ok(Reply::ok(ResponseBody::SetInfo));
+                    }
                     let owner = Owner {
                         connection: open.owner,
                         file: request.file_id.volatile,
                     };
                     oplocks.break_parent(&open.path, oplocks.actor(&open.path, owner));
-                    changes.one(
-                        &open.path,
-                        FileAction::MODIFIED,
-                        CompletionFilter::ATTRIBUTES | CompletionFilter::LAST_WRITE | CompletionFilter::LAST_ACCESS,
-                    );
+                    changes.one(&open.path, FileAction::MODIFIED, changed);
                     return Ok(Reply::ok(ResponseBody::SetInfo));
                 }
                 FileInformationClass::END_OF_FILE | FileInformationClass::ALLOCATION => {
@@ -2255,6 +2270,17 @@ impl Connection {
                     if delete && read_only {
                         return Err(NtStatus::CANNOT_DELETE.into());
                     }
+                    if delete {
+                        // [MS-FSA] 2.1.4.12: the others may keep the file open only to use it again.
+                        let owner = Owner {
+                            connection: open.owner,
+                            file: request.file_id.volatile,
+                        };
+                        if let Some(requester) = oplocks.requester(&open.path, owner) {
+                            oplocks.break_handles(&open.path, requester, break_timeout);
+                            close_lost_durable(&durable, &locks, &changes, &oplocks, &open.path);
+                        }
+                    }
                     open.delete_on_close = delete;
                     if oplocks.set_delete_pending(&open.path, delete) {
                         open.delete_on_close = false;
@@ -2293,10 +2319,16 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
         let same_file = source_relative.eq_ignore_ascii_case(&target_relative);
+        // Handles kept only to be used again go ([MS-FSA] 2.1.4.12); nothing waits for them here.
+        let requester = self.oplocks.requester(&source, owner);
         if !same_file && let Ok(existing) = fs::metadata(&target) {
             {
                 if !info.replace_if_exists {
                     return Err(NtStatus::OBJECT_NAME_COLLISION.into());
+                }
+                if let Some(requester) = requester {
+                    self.oplocks.break_handles(&target, requester, break_timeout);
+                    self.close_lost_durable(&target);
                 }
                 // [MS-FSA] 2.1.5.15.11: nor does a file that is open go.
                 if existing.is_dir() || self.oplocks.is_open(&target) {
@@ -2306,6 +2338,10 @@ impl Connection {
         }
         if !target.parent().is_some_and(|p| p.is_dir()) {
             return Err(NtStatus::OBJECT_PATH_NOT_FOUND.into());
+        }
+        if let Some(requester) = requester {
+            self.oplocks.break_handles(&source, requester, break_timeout);
+            self.close_lost_durable(&source);
         }
         let actor = self.oplocks.actor(&source, owner);
         fs::rename(&source, &target).map_err(|e| status_from_io(&e))?;
@@ -2391,40 +2427,73 @@ fn list_directory(open: &Open, pattern: &str) -> Result<Vec<DirectoryEntry>, Fai
     Ok(entries)
 }
 
-fn set_times(open: &Open, accessed: FileTime, modified: FileTime) -> Result<(), Fail> {
-    // Zero means "do not change"; -1 (all bits set) means "stop updating", which is not emulated.
+/// Changes the attributes and times of a file or directory ([MS-FSA] 2.1.5.15.2); returns what changed.
+fn set_basic(open: &Open, info: &FileBasicInformation) -> Result<CompletionFilter, Fail> {
+    // Zero leaves a time as it is; -1 and -2 stop and resume its automatic updates, which is not emulated.
+    let time = |time: FileTime| match time.0.cast_signed() {
+        -2..=0 => Ok(None),
+        ..-2 => Err(Fail::from(NtStatus::INVALID_PARAMETER)),
+        _ => time
+            .to_system_time()
+            .map(Some)
+            .ok_or_else(|| NtStatus::INVALID_PARAMETER.into()),
+    };
+    let created = time(info.creation_time)?;
+    let accessed = time(info.last_access_time)?;
+    let modified = time(info.last_write_time)?;
+    time(info.change_time)?;
+    let wrong = if open.is_dir {
+        FileAttributes::TEMPORARY
+    } else {
+        FileAttributes::DIRECTORY
+    };
+    if info.file_attributes.contains(wrong) {
+        return Err(NtStatus::INVALID_PARAMETER.into());
+    }
+
+    let mut changed = CompletionFilter::empty();
     let mut times = fs::FileTimes::new();
-    let mut any = false;
-    if let Some(time) = Some(accessed)
-        .filter(|t| t.0 != 0 && t.0 != u64::MAX)
-        .and_then(FileTime::to_system_time)
-    {
+    if let Some(time) = accessed {
         times = times.set_accessed(time);
-        any = true;
+        changed |= CompletionFilter::LAST_ACCESS;
     }
-    if let Some(time) = Some(modified)
-        .filter(|t| t.0 != 0 && t.0 != u64::MAX)
-        .and_then(FileTime::to_system_time)
-    {
+    if let Some(time) = modified {
         times = times.set_modified(time);
-        any = true;
+        changed |= CompletionFilter::LAST_WRITE;
     }
-    if !any {
-        return Ok(());
+    // Only Windows lets the creation time be changed.
+    if let Some(_time) = created {
+        #[cfg(windows)]
+        {
+            times = std::os::windows::fs::FileTimesExt::set_created(times, _time);
+            changed |= CompletionFilter::CREATION;
+        }
     }
-    if open.is_dir {
-        // Directory times are left alone.
-        return Ok(());
+    if !changed.is_empty() {
+        let file = sfs::open_for_attributes(&open.path).map_err(|e| status_from_io(&e))?;
+        file.set_times(times).map_err(|e| status_from_io(&e))?;
     }
-    // The open's own handle may lack the right to change attributes.
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&open.path)
-        .map_err(|e| status_from_io(&e))?;
-    file.set_times(times).map_err(|e| status_from_io(&e).into())
+    // Zero leaves the attributes as they are.
+    if !info.file_attributes.is_empty() && !open.is_dir {
+        let read_only = info.file_attributes.contains(FileAttributes::READONLY);
+        let metadata = fs::metadata(&open.path).map_err(|e| status_from_io(&e))?;
+        if metadata.permissions().readonly() != read_only {
+            sfs::set_read_only(&open.path, &metadata, read_only).map_err(|e| status_from_io(&e))?;
+            changed |= CompletionFilter::ATTRIBUTES;
+        }
+    }
+    Ok(changed)
 }
 
 /// Releases an open, deleting the file when it was marked for deletion.
+/// What tells the users of a server apart: accounts of two domains may have the same name.
+fn identity(domain: Option<&str>, user: String) -> String {
+    match domain {
+        Some(domain) => format!("{domain}\\{user}"),
+        None => user,
+    }
+}
+
 /// DFS name normalization ([MS-DFSC] 3.2.4.1): drops the `server\share` prefix of a DFS operation, and
 /// fails paths that a link covers with `STATUS_PATH_NOT_COVERED`.
 fn dfs_normalize(share: &Share, name: &str, dfs_operation: bool) -> Result<String, Fail> {

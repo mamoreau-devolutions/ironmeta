@@ -16,6 +16,7 @@ impl Authenticator for Ntlm {
                 token,
                 user,
                 session_key,
+                ..
             } => Ok(AuthStep::Done {
                 token,
                 user,

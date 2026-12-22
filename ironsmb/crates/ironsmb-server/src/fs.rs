@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fs::Metadata;
+use std::fs::{self, Metadata};
 use std::hash::{Hash as _, Hasher as _};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,37 @@ pub(crate) fn resolve(root: &Path, name: &str) -> Result<(PathBuf, String), NtSt
         path.push(part);
     }
     Ok((path, parts.join("\\")))
+}
+
+/// Opens a file or directory to change its times, which takes no right to its data.
+pub(crate) fn open_for_attributes(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(path)
+}
+
+/// Sets or clears FILE_ATTRIBUTE_READONLY: on Unix, whether anybody or just the owner may write.
+pub(crate) fn set_read_only(path: &Path, metadata: &Metadata, read_only: bool) -> io::Result<()> {
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = permissions.mode();
+        permissions.set_mode(if read_only { mode & !0o222 } else { mode | 0o200 });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions)
 }
 
 /// Maps an I/O error to the closest NTSTATUS.

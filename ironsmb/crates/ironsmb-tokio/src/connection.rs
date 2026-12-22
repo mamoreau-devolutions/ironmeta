@@ -324,6 +324,25 @@ impl Connection {
             let registry = self.registry();
             let mut state = registry.lock();
             state.opens.retain(|_, open| open.strong_count() > 0);
+            // The opens of one lease share its state, and the freshest one counts ([MS-SMB2] 3.2.5.7.5).
+            if let granted @ Caching::Lease { key, epoch, .. } = record.caching() {
+                for other in state.opens.values().filter_map(Weak::upgrade) {
+                    match other.caching() {
+                        current @ Caching::Lease {
+                            key: other_key,
+                            epoch: other_epoch,
+                            ..
+                        } if other_key == key => {
+                            if newer_epoch(other_epoch, epoch) {
+                                record.set_caching(current);
+                            } else {
+                                other.set_caching(granted);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             state.opens.insert(record.file_id, Arc::downgrade(record));
             std::mem::take(&mut state.early_breaks)
         };
@@ -385,6 +404,24 @@ impl Connection {
                     self.keep_early_break(notice);
                     return;
                 };
+                // 3.2.5.19.2: with epochs (SMB 3.x; they are zero before), a notification that comes late changes nothing.
+                let stale = match first.caching() {
+                    Caching::Lease { epoch, .. } => {
+                        (epoch, notification.new_epoch) != (0, 0) && !newer_epoch(notification.new_epoch, epoch)
+                    }
+                    _ => false,
+                };
+                if stale {
+                    tracing::debug!(epoch = notification.new_epoch, "late lease break");
+                    if notification.ack_required {
+                        let ack = OplockBreakRequest::Lease(LeaseBreakAck {
+                            lease_key: notification.lease_key,
+                            state: first.caching().lease_state(),
+                        });
+                        self.send_break_ack(ack, first);
+                    }
+                    return;
+                }
                 for record in &records {
                     record.set_caching(Caching::Lease {
                         key: notification.lease_key,
@@ -935,6 +972,11 @@ impl Inner {
             ));
         }
     }
+}
+
+/// Whether a lease epoch comes after another; epochs wrap around ([MS-SMB2] 3.2.5.19.2).
+fn newer_epoch(new: u16, old: u16) -> bool {
+    new != old && new.wrapping_sub(old) <= 32767
 }
 
 #[cfg(test)]

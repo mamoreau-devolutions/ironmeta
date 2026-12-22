@@ -536,3 +536,59 @@ async fn an_exclusive_durable_handle_gives_way_once_disconnected() {
     let error = other.reconnect(&handle).await.expect_err("closed");
     assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_NOT_FOUND), "{error}");
 }
+
+/// Accounts of two domains may have the same name: one does not get the opens of the other.
+#[tokio::test]
+async fn users_of_two_domains_are_not_the_same() {
+    let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        users: vec![
+            User::new(BOB, BOB_PASSWORD).with_domain("NORTH"),
+            User::new(BOB, "Mason-2026").with_domain("SOUTH"),
+        ],
+        ..config
+    })
+    .await;
+    let config = ClientConfig::default();
+    let (client, relay) = fixture.severable_client(config.clone()).await;
+    let north = tree_of(&client, Some(("NORTH\\bob", BOB_PASSWORD))).await;
+    let options = rw().create(true).lease(LeaseState::RWH).durable(true);
+    let file = north.open("mine.txt", &options).await.expect("open");
+    let handle = file.durable_handle().expect("durable");
+    relay.sever();
+
+    let client = fixture.client(config.clone()).await;
+    let south = tree_of(&client, Some(("SOUTH\\bob", "Mason-2026"))).await;
+    let error = reconnect(&south, &handle).await.expect_err("another user");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    let client = fixture.client(config).await;
+    let north = tree_of(&client, Some(("north\\BOB", BOB_PASSWORD))).await;
+    north.reconnect(&handle).await.expect("the owner reconnects");
+}
+
+/// [MS-FSA] 2.1.5.15.11: a handle only kept to be used again does not keep its file from being replaced.
+#[tokio::test]
+async fn a_disconnected_handle_does_not_keep_its_file() {
+    // The handle does not expire during the test.
+    let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        durable_handle_timeout: Duration::from_secs(3600),
+        ..config
+    })
+    .await;
+    let (tree, relay) = severable_tree(&fixture, ClientConfig::default()).await;
+    let options = rw().create(true).lease(LeaseState::RWH).durable(true);
+    let file = tree.open("replaced.txt", &options).await.expect("open");
+    let handle = file.durable_handle().expect("durable");
+    relay.sever();
+    let other = fixture.tree(ClientConfig::default()).await;
+    other.write_file("new.txt", b"new").await.expect("write");
+    // Until the server notices the lost connection, the file is open.
+    let deadline = Instant::now() + crate::common::PATIENCE;
+    while let Err(error) = other.rename("new.txt", "replaced.txt", true).await {
+        assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+        assert!(Instant::now() < deadline, "the holder is gone");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(other.read_file("replaced.txt").await.expect("read"), b"new");
+    let error = other.reconnect(&handle).await.expect_err("closed");
+    assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_NOT_FOUND), "{error}");
+}

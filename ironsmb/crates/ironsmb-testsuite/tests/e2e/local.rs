@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use ironsmb_server::{Cipher, Dialect, Share, SigningAlgorithm, User};
 use ironsmb_tokio::pdu::fscc::{
-    AccessMask, CreateDisposition, FileAllInformation, FileInformationClass, InfoType, ShareAccess,
+    AccessMask, CreateDisposition, FileAllInformation, FileAttributes, FileBasicInformation, FileInformationClass,
+    FileTime, InfoType, ShareAccess,
 };
-use ironsmb_tokio::pdu::{CompletionFilter, NtStatus, ReadCursor};
-use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, OpenOptions, Tree};
+use ironsmb_tokio::pdu::{CompletionFilter, NtStatus, ReadCursor, WriteBuf};
+use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, File, OpenOptions, Tree};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -855,4 +856,115 @@ async fn a_read_only_file_cannot_be_deleted() {
     file.close().await.expect("close");
     assert!(path.exists());
     std::fs::set_permissions(&path, writable).expect("writable");
+}
+
+async fn set_basic(file: &File, info: FileBasicInformation) -> ironsmb_tokio::Result<()> {
+    let mut buffer = WriteBuf::new();
+    info.encode(&mut buffer);
+    file.set_info(InfoType::FILE, FileInformationClass::BASIC.0, buffer.into_inner())
+        .await
+}
+
+fn for_attributes() -> OpenOptions {
+    OpenOptions {
+        access: AccessMask::FILE_READ_ATTRIBUTES | AccessMask::FILE_WRITE_ATTRIBUTES,
+        ..OpenOptions::new()
+    }
+}
+
+/// [MS-FSA] 2.1.5.15.2: the read-only attribute is set and cleared, and a file can be created with it.
+#[tokio::test]
+async fn files_are_made_read_only() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions {
+        attributes: FileAttributes::READONLY,
+        ..OpenOptions::new().write(true).create_new(true)
+    };
+    let created = tree.open("born.txt", &options).await.expect("create");
+    created.write_all_at(0, b"data").await.expect("its creator writes");
+    created.close().await.expect("close");
+    tree.write_file("made.txt", b"data").await.expect("write");
+    let file = tree.open("made.txt", &for_attributes()).await.expect("open");
+    let read_only = FileBasicInformation {
+        file_attributes: FileAttributes::READONLY,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&file, read_only).await.expect("read-only");
+    for name in ["born.txt", "made.txt"] {
+        let on_disk = std::fs::metadata(fixture.path(name)).expect("metadata");
+        assert!(on_disk.permissions().readonly(), "{name}");
+        let error = tree.remove_file(name).await.expect_err("read-only");
+        assert_eq!(error.status(), Some(NtStatus::CANNOT_DELETE), "{name}: {error}");
+    }
+
+    // The times of a read-only file can be changed.
+    let modified = FileTime(130_000_000_000_000_000);
+    let times = FileBasicInformation {
+        last_write_time: modified,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&file, times).await.expect("times");
+    let on_disk = std::fs::metadata(fixture.path("made.txt")).expect("metadata");
+    assert_eq!(FileTime::from(on_disk.modified().expect("time")), modified);
+
+    let normal = FileBasicInformation {
+        file_attributes: FileAttributes::NORMAL,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&file, normal).await.expect("writable");
+    file.close().await.expect("close");
+    tree.remove_file("made.txt").await.expect("remove");
+    let born = tree.open("born.txt", &for_attributes()).await.expect("open");
+    set_basic(&born, normal).await.expect("writable");
+}
+
+/// [MS-FSA] 2.1.5.15.2: the times of directories are set too, and values that mean nothing are refused.
+#[tokio::test]
+async fn times_are_set_and_checked() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dated").await.expect("mkdir");
+    let directory = tree.open("dated", &for_attributes()).await.expect("open");
+    let time = FileTime(130_000_000_000_000_000);
+    let info = FileBasicInformation {
+        creation_time: time,
+        last_write_time: time,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&directory, info).await.expect("times");
+    let on_disk = std::fs::metadata(fixture.path("dated")).expect("metadata");
+    assert_eq!(FileTime::from(on_disk.modified().expect("time")), time);
+    if cfg!(windows) {
+        assert_eq!(FileTime::from(on_disk.created().expect("time")), time);
+    }
+
+    let below = FileTime(u64::MAX - 2);
+    let refused = [
+        FileBasicInformation {
+            last_write_time: below,
+            ..FileBasicInformation::default()
+        },
+        FileBasicInformation {
+            change_time: below,
+            ..FileBasicInformation::default()
+        },
+        FileBasicInformation {
+            file_attributes: FileAttributes::TEMPORARY,
+            ..FileBasicInformation::default()
+        },
+    ];
+    for info in refused {
+        let error = set_basic(&directory, info).await.expect_err("invalid");
+        assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{info:?}: {error}");
+    }
+    // -1 and -2 are about the automatic updates.
+    let automatic = FileBasicInformation {
+        last_access_time: FileTime(u64::MAX - 1),
+        last_write_time: FileTime(u64::MAX),
+        ..FileBasicInformation::default()
+    };
+    set_basic(&directory, automatic).await.expect("accepted");
+    let on_disk = std::fs::metadata(fixture.path("dated")).expect("metadata");
+    assert_eq!(FileTime::from(on_disk.modified().expect("time")), time);
 }

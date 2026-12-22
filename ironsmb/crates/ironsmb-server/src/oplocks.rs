@@ -627,14 +627,16 @@ impl OplockTable {
             Requested::Lease(request) => {
                 let alone = !others(Some(request.key));
                 let wanted = valid_lease_state(request.state);
+                let possible = valid_lease_state(if alone { wanted } else { wanted - LeaseState::WRITE });
                 let existing = entry
                     .leases
                     .iter_mut()
                     .find(|l| l.key == request.key && l.client_guid == info.client_guid);
                 let lease = match existing {
                     Some(lease) => {
-                        if alone && lease.breaking_to.is_none() && !wanted.difference(lease.state).is_empty() {
-                            lease.state |= wanted;
+                        // [MS-SMB2] 3.3.5.9.8, 3.3.5.9.11: only a request for all the lease has, and more, promotes it.
+                        if lease.breaking_to.is_none() && possible.contains(lease.state) && possible != lease.state {
+                            lease.state = possible;
                             if lease.v2 {
                                 lease.epoch = lease.epoch.wrapping_add(1);
                             }
@@ -642,13 +644,12 @@ impl OplockTable {
                         lease
                     }
                     None => {
-                        let state = if alone { wanted } else { wanted - LeaseState::WRITE };
                         entry.leases.push(Lease {
                             client_guid: info.client_guid,
                             key: request.key,
-                            state: valid_lease_state(state),
+                            state: possible,
                             v2: request.v2,
-                            epoch: 1,
+                            epoch: request.epoch.wrapping_add(1),
                             breaking_to: None,
                             parent_key: parent_key.filter(|_| request.v2),
                         });
@@ -679,6 +680,20 @@ impl OplockTable {
             parent_key,
         });
         (level, context)
+    }
+
+    /// Who has an open, to spare its own caching.
+    pub(crate) fn requester(&self, path: &Path, owner: Owner) -> Option<Requester> {
+        let files = self.lock_files();
+        let entry = files.get(&file_key(path))?;
+        let open = entry.opens.iter().find(|o| o.info.owner == owner)?;
+        Some(Requester {
+            client_guid: open.info.client_guid,
+            lease_key: match open.caching {
+                OpenCaching::Lease(key) => Some(key),
+                _ => None,
+            },
+        })
     }
 
     /// The actor of changes made through an open.
@@ -1040,6 +1055,39 @@ mod tests {
             None,
             "the lease goes with its last open"
         );
+    }
+
+    /// [MS-SMB2] 3.3.5.9.11: a request that lacks some of what the lease has does not promote it.
+    #[test]
+    fn leases_are_promoted_by_supersets_only() {
+        let table = OplockTable::default();
+        let path = Path::new("/f");
+        table.grant(path, info(1, 1, GUID_A), lease(1, LeaseState::RW), false);
+        let (_, context) = table.grant(path, info(1, 2, GUID_A), lease(1, LeaseState::RH), false);
+        assert_eq!(context.expect("lease").state, LeaseState::RW);
+        let (_, context) = table.grant(path, info(1, 3, GUID_A), lease(1, LeaseState::RWH), false);
+        assert_eq!(context.expect("lease").state, LeaseState::RWH);
+        // Beside another open, a lease is still promoted to what it can have.
+        let path = Path::new("/g");
+        table.grant(path, info(1, 4, GUID_A), lease(3, LeaseState::READ), false);
+        table.grant(path, info(2, 1, GUID_B), lease(2, LeaseState::READ), false);
+        let (_, context) = table.grant(path, info(1, 5, GUID_A), lease(3, LeaseState::RWH), false);
+        assert_eq!(context.expect("lease").state, LeaseState::RH);
+    }
+
+    /// [MS-SMB2] 3.3.5.9.11: the epoch goes on from the one the client asks with.
+    #[test]
+    fn lease_epochs_start_at_the_clients() {
+        let table = OplockTable::default();
+        let request = Requested::Lease(LeaseContext {
+            key: [1; 16],
+            state: LeaseState::RWH,
+            v2: true,
+            epoch: 41,
+            ..LeaseContext::default()
+        });
+        let (_, context) = table.grant(Path::new("/f"), info(1, 1, GUID_A), request, false);
+        assert_eq!(context.expect("lease").epoch, 42);
     }
 
     #[test]
