@@ -5,13 +5,13 @@ namespace Devolutions.IronWmi.WinRm;
 /// <summary>
 /// Sends WS-Management envelopes to one WinRM server, whatever they are about: WMI, PowerShell remoting. It opens and
 /// authenticates connections as needed, up to <see cref="WinRmOptions.MaxConnections"/>, and replaces the ones that are
-/// lost. Safe for concurrent use.
+/// lost. Safe for concurrent use: requests beyond that number wait for their turn, in the order they came.
 /// </summary>
 public sealed class WinRmTransport : IAsyncDisposable, IDisposable
 {
     private readonly object _gate = new();
     private readonly Stack<Connection> _idle = new();
-    private readonly SemaphoreSlim _slots;
+    private readonly SlotQueue _slots;
     private readonly CancellationTokenSource _disposal = new();
     private bool _disposed;
 
@@ -22,7 +22,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         Options = options;
-        _slots = new SemaphoreSlim(options.MaxConnections);
+        _slots = new SlotQueue(options.MaxConnections);
     }
 
     public WinRmOptions Options { get; }
@@ -158,7 +158,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
 
         try
         {
-            await _slots.WaitAsync(linked.Token).ConfigureAwait(false);
+            await _slots.EnterAsync(linked.Token).ConfigureAwait(false);
             return linked;
         }
         catch (OperationCanceledException)
@@ -197,7 +197,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _slots.Release();
+            _slots.Leave();
         }
     }
 
