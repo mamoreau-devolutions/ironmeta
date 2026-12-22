@@ -189,6 +189,15 @@ impl SspiSession {
         self.channel_bindings = Some(sec_channel_bindings(b"tls-server-end-point:", certificate_hash));
     }
 
+    /// The user this is for, when it is the current one of Windows.
+    pub(crate) fn windows_user(&self) -> Option<crate::WindowsUser> {
+        match &self.provider {
+            #[cfg(windows)]
+            Provider::System(context) => context.user.clone(),
+            _ => None,
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
         self.complete
     }

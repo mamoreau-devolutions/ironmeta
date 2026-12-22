@@ -2300,6 +2300,94 @@ async fn integrated_authentication() {
     assert_eq!(error.code(), Some(18452), "{error}");
 }
 
+/// Accepts the first token of any Windows login: there is no password of the user who runs the tests to check.
+#[cfg(windows)]
+struct AnyWindowsUser;
+
+#[cfg(windows)]
+impl Authenticator for AnyWindowsUser {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
+        assert!(matches!(request.credentials, LoginCredentials::Sspi(_)));
+        LoginDecision::Accept
+    }
+}
+
+/// Runs the thread as the anonymous user until it is dropped.
+#[cfg(windows)]
+struct Anonymous;
+
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "impersonation")]
+mod impersonation {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ImpersonateAnonymousToken(thread: isize) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+
+    impl super::Anonymous {
+        pub(super) fn impersonate() -> Self {
+            const CURRENT_THREAD: isize = -2;
+            // SAFETY: the pseudo handle of this thread.
+            assert_ne!(unsafe { ImpersonateAnonymousToken(CURRENT_THREAD) }, 0);
+            Self
+        }
+    }
+
+    impl Drop for super::Anonymous {
+        fn drop(&mut self) {
+            // SAFETY: no arguments.
+            assert_ne!(unsafe { RevertToSelf() }, 0);
+        }
+    }
+}
+
+/// An application that impersonates its users: the connections of one do not go to another, from the pool or by
+/// recovering a session.
+#[cfg(windows)]
+#[tokio::test]
+async fn connections_of_the_current_user_stay_theirs() {
+    let mut handler = Mock::new(|session, _| vec![Reply::scalar("spid", i32::from(session.id()))]);
+    handler.authenticator = Some(Box::new(|| Box::new(AnyWindowsUser)));
+    let server = start(handler).await;
+    let mut config = config(&server, EncryptionMode::On);
+    config.credentials = Credentials::Sspi(SspiCredentials::default());
+    config.connect_retry_count = 1;
+    let pool = Pool::new(
+        config,
+        PoolOptions {
+            max_size: 1,
+            ..PoolOptions::default()
+        },
+    );
+
+    let mut client = pool.get().await.unwrap();
+    let spid = scalar_i32(&mut client, "SPID").await;
+    assert!(client.is_recoverable());
+    {
+        let _anonymous = Anonymous::impersonate();
+        assert!(!client.is_recoverable());
+    }
+    assert!(client.is_recoverable());
+    drop(client);
+
+    // The same user gets the same connection.
+    let mut client = pool.get().await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SPID").await, spid);
+    drop(client);
+
+    // Another user does not, whether they can log in or not, and it makes room for theirs.
+    {
+        let _anonymous = Anonymous::impersonate();
+        if let Ok(mut other) = pool.get().await {
+            assert_ne!(scalar_i32(&mut other, "SPID").await, spid);
+        }
+        assert!(pool.status().open <= 1);
+    }
+    let mut client = pool.get().await.unwrap();
+    assert_ne!(scalar_i32(&mut client, "SPID").await, spid);
+}
+
 /// A table-valued parameter reaches the server whole: its type name and schema, column types and flags, rows with
 /// NULLs; to `sp_executesql` and to a stored procedure.
 #[tokio::test]

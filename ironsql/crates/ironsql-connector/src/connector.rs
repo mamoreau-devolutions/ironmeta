@@ -17,7 +17,7 @@ use sspi::network_client::NetworkClient;
 
 use crate::config::{ApplicationIntent, Config, Credentials, EncryptionMode};
 use crate::sspi_auth::{KdcClient, SspiSession};
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, WindowsUser};
 
 /// A message to send to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,9 +97,17 @@ pub struct ConnectionResult {
     /// The server's TLS certificate (DER), when the driver reported it: its SHA-256 is what
     /// [`Config::server_certificate_sha256`](crate::Config::server_certificate_sha256) pins.
     pub server_certificate: Option<Vec<u8>>,
+    /// The Windows user who logged in, for a login as the current user.
+    pub windows_user: Option<WindowsUser>,
 }
 
 impl ConnectionResult {
+    /// `false` when the login was for the current Windows user, and the calling thread now runs as another one: the
+    /// connection is not theirs.
+    pub fn belongs_to_current_user(&self) -> bool {
+        self.windows_user.as_ref().is_none_or(WindowsUser::is_current)
+    }
+
     /// The acknowledgement data of a feature, if the server acknowledged it.
     pub fn feature(&self, id: u8) -> Option<&[u8]> {
         self.features.iter().find(|f| f.id == id).map(|f| f.data.as_slice())
@@ -783,6 +791,7 @@ impl ClientConnector {
             session_state: acc.session_state,
             mars,
             server_certificate: None,
+            windows_user: self.sspi.as_ref().and_then(SspiSession::windows_user),
         })
     }
 }

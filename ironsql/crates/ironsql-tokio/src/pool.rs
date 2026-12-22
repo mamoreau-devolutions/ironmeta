@@ -138,6 +138,9 @@ impl Inner {
 /// gone. So are the timeouts and the notification subscription the previous user set on the client. Broken connections
 /// are dropped instead of being returned.
 ///
+/// A connection that logged in as the current Windows user is only handed out to that user, so an application may
+/// impersonate its users while it takes connections.
+///
 /// ```no_run
 /// use ironsql_tokio::Pool;
 ///
@@ -246,12 +249,20 @@ impl Pool {
         loop {
             let idle = {
                 let mut state = inner.state();
-                let idle = state.idle.pop();
-                if idle.is_none() {
-                    // Reserved under the lock: with no idle connection and a permit held, open < max_size.
-                    state.open += 1;
+                let mine = |idle: &Idle| idle.client.connection_info().belongs_to_current_user();
+                match state.idle.iter().rposition(mine) {
+                    Some(index) => Some(state.idle.remove(index)),
+                    None => {
+                        if state.open >= inner.options.max_size.max(1) && !state.idle.is_empty() {
+                            // The others are of other Windows users: the oldest makes room.
+                            drop(state.idle.remove(0));
+                            state.open -= 1;
+                        }
+                        // Reserved under the lock: with a permit held, open < max_size.
+                        state.open += 1;
+                        None
+                    }
                 }
-                idle
             };
             let Some(Idle {
                 mut client,

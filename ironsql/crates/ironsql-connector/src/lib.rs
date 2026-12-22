@@ -15,6 +15,7 @@ pub mod sspi_auth;
 pub mod statement;
 #[cfg(windows)]
 mod system_sspi;
+mod windows_user;
 
 pub use config::{
     ApplicationIntent, Config, Credentials, EncryptionMode, Features, SqlTransport, SspiBackend, SspiCredentials,
@@ -25,6 +26,7 @@ pub use error::{ConnectorError, ConnectorResult};
 pub use ironsql_pdu as pdu;
 pub use recovery::SessionRecovery;
 pub use sspi;
+pub use windows_user::WindowsUser;
 
 #[cfg(test)]
 use expect_test as _;

@@ -3,8 +3,8 @@
 //! variables those tests read, one `NAME=value` per line, and serves for 600 seconds.
 //!
 //! ```sh
-//! cargo run -p ironsql-async --example gateway_standin                   # the test server
-//! cargo run -p ironsql-async --example gateway_standin -- sql.example.com:1433   # and a real server
+//! cargo run -p ironsql-async --example sql_gateway_standin                   # the test server
+//! cargo run -p ironsql-async --example sql_gateway_standin -- sql.example.com:1433   # and a real server
 //! ```
 //!
 //! The test server takes the SQL login `sa` / `Passw0rd` (or the Microsoft Entra ID access token `eyJ.page-token`,

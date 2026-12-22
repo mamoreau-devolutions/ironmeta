@@ -214,6 +214,7 @@ mod tests {
             session_state: None,
             mars: false,
             server_certificate: None,
+            windows_user: None,
         }
     }
 

@@ -3,7 +3,7 @@
 //! environment, then run:
 //!
 //! ```sh
-//! cargo run -p ironsql-async --example gateway_standin   # prints IRONSQL_WEB_TEST_TCP=... and IRONSQL_WEB_TEST_TLS=...
+//! cargo run -p ironsql-async --example sql_gateway_standin   # prints IRONSQL_WEB_TEST_TCP=..., _TLS=..., _CERTIFICATE_SHA256=...
 //! CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 //!     cargo test -p ironsql-web --target wasm32-unknown-unknown
 //! ```
@@ -448,6 +448,17 @@ async fn sleep(ms: u32) {
     wasm_bindgen_futures::JsFuture::from(promise).await.unwrap();
 }
 
+/// Waits until the page knows that the server closed the connection, which takes longer on a busy machine.
+async fn wait_until_closed(session: &SqlSession) {
+    for _ in 0..3000 {
+        if !session.connected() {
+            return;
+        }
+        sleep(10).await;
+    }
+    panic!("the connection is still open");
+}
+
 /// Session recovery: the stand-in's server drops every connection (`OUTAGE`, as a failover would), and the next
 /// call opens a new WebSocket, from the page's `reconnectUrl` or the first URL, and restores the session first.
 #[wasm_bindgen_test]
@@ -484,7 +495,7 @@ async fn recovers_the_session_on_a_new_websocket() {
             "{case}"
         );
         session.query("OUTAGE".to_owned(), None).await.unwrap();
-        sleep(300).await;
+        wait_until_closed(&session).await;
         let results = session.query("RECOVERED".to_owned(), None).await.expect("recovered");
         assert!(recovered(&results), "{case}");
         assert_eq!(session.reconnections(), 1, "{case}");
@@ -521,7 +532,7 @@ async fn real_server_recovers_a_killed_session() {
         let killer = connect().await.unwrap();
         killer.query(format!("KILL {spid}"), None).await.unwrap();
         killer.close().await.unwrap();
-        sleep(500).await;
+        wait_until_closed(&session).await;
 
         let database = session
             .query("SELECT DB_NAME()".to_owned(), None)

@@ -149,8 +149,6 @@ impl Client {
         Self::connect_over_with_token_provider(stream, config, no_token_provider).await
     }
 
-    /// [`Client::connect_over`] with a Microsoft Entra ID token provider (see
-    /// [`Client::connect_with_token_provider`]).
     /// Connects with `Authentication=ActiveDirectory...` credentials, acquiring the token the server asks for
     /// through `authenticator` (which caches it). Other credentials connect as [`Client::connect`] does.
     pub async fn connect_with_entra(config: Config, authenticator: &crate::EntraAuthenticator) -> Result<Self> {
@@ -161,6 +159,8 @@ impl Client {
         Self::connect_with_token_provider(config, token_provider).await
     }
 
+    /// [`Client::connect_over`] with a Microsoft Entra ID token provider (see
+    /// [`Client::connect_with_token_provider`]).
     pub async fn connect_over_with_token_provider<S, F, Fut>(
         stream: S,
         mut config: Config,
@@ -233,7 +233,8 @@ impl Client {
 
     /// `true` when a dead connection would be replaced before the next request, with its session restored:
     /// reconnection is on (`ConnectRetryCount`), the server supports session recovery and marked the session
-    /// state recoverable, and no transaction is open. MARS connections are not recovered.
+    /// state recoverable, and no transaction is open. MARS connections are not recovered, nor those of a Windows
+    /// user who is no longer the current one.
     pub fn is_recoverable(&self) -> bool {
         self.mux.is_none()
             && self.config.connect_retry_count > 0
@@ -241,6 +242,8 @@ impl Client {
             // The token callback is not kept.
             && self.config.credentials.fed_auth_workflow().is_none()
             && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
+            // An application may impersonate its users: another one must not get this session.
+            && self.info.belongs_to_current_user()
     }
 
     /// Before a request: when the connection was closed while idle, opens a new one and restores the session
@@ -291,6 +294,9 @@ impl Client {
                     continue;
                 }
             };
+            if info.windows_user != self.info.windows_user {
+                return Err(Error::Closed);
+            }
             if info.tds_version() != self.info.tds_version() {
                 // [MS-TDS] 2.2.6.4: the recovered connection must keep the TDS version.
                 return Err(Error::Protocol(String::from(

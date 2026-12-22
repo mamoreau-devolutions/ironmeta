@@ -391,6 +391,18 @@ impl SqlSession {
         self.shared.info().reconnections
     }
 
+    /// `false` once the connection is closed or broken: by this page, or by the server or the gateway while it was idle,
+    /// in which case the next call opens another one if it can (see `SqlOptions.reconnectUrl`). `true` during a call.
+    /// MARS connections are not checked while idle.
+    #[wasm_bindgen(getter)]
+    pub fn connected(&self) -> bool {
+        // Busy when it cannot be leased, unless it is closed.
+        match self.shared.lease() {
+            Ok(mut lease) => lease.client().check_alive(),
+            Err(_) => !self.shared.closed.get(),
+        }
+    }
+
     /// `true` when the connection runs MARS (`MultipleActiveResultSets=true` in the connection string, and the
     /// server agreed).
     #[wasm_bindgen(getter)]

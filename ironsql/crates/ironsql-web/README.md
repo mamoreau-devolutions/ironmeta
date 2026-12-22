@@ -49,7 +49,8 @@ first row.
 
 When the server closes an idle connection (a restart, a failover, a killed session, an idle timeout on the way), the
 next call opens a new WebSocket and restores the session first ([MS-TDS] 2.2.6.4: database, language, SET options),
-up to `ConnectRetryCount` times (1 by default, 0 turns it off); `session.reconnections` counts it. Gateway
+up to `ConnectRetryCount` times (1 by default, 0 turns it off); `session.reconnections` counts it, and
+`session.connected` tells whether the connection still works. Gateway
 association tokens may be single-use: give `new SqlOptions().reconnectUrl(() => fetchNewUrl())`, a function that
 returns a URL with a fresh token (or a promise of one); without it, the first URL is opened again. A call that fails
 once sent is not repeated, and a session with an open transaction or on MARS is not recovered.
@@ -104,7 +105,7 @@ Values come back as `null`, booleans, numbers, `BigInt`s (bigint), strings (deci
 supplies the missing `CloseEvent`) through ironsql-async's stand-in for the gateway's `/jet/fwd` routes:
 
 ```sh
-cargo run -p ironsql-async --example gateway_standin     # prints IRONSQL_WEB_TEST_TCP=... and IRONSQL_WEB_TEST_TLS=...
+cargo run -p ironsql-async --example sql_gateway_standin     # prints IRONSQL_WEB_TEST_TCP=..., _TLS=... and _CERTIFICATE_SHA256=...
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
     cargo test -p ironsql-web --target wasm32-unknown-unknown
 ```

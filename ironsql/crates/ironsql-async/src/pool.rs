@@ -247,6 +247,9 @@ impl Drop for Slot {
 /// (`RESETCONNECTION`) before its next request: temporary tables, `SET` options, open transactions and prepared
 /// statements of the previous user are gone, and so is a notification subscription no request took. Broken connections are dropped instead of being returned. A
 /// response the previous user did not read to its end is cancelled before the connection is handed out again.
+///
+/// A connection that logged in as the current Windows user is only handed out to that user, so an application may
+/// impersonate its users while it takes connections.
 #[derive(Clone)]
 pub struct Pool {
     inner: Rc<Inner>,
@@ -340,12 +343,20 @@ impl Pool {
         loop {
             let idle = {
                 let mut state = inner.state.borrow_mut();
-                let idle = state.idle.pop();
-                if idle.is_none() {
-                    // With no idle connection and a slot held, open < max_size: reserved under the borrow.
-                    state.open += 1;
+                let mine = |idle: &Idle| idle.client.connection_info().belongs_to_current_user();
+                match state.idle.iter().rposition(mine) {
+                    Some(index) => Some(state.idle.remove(index)),
+                    None => {
+                        if state.open >= inner.options.max_size.max(1) && !state.idle.is_empty() {
+                            // The others are of other Windows users: the oldest makes room.
+                            drop(state.idle.remove(0));
+                            state.open -= 1;
+                        }
+                        // Reserved under the borrow: with a slot held, open < max_size.
+                        state.open += 1;
+                        None
+                    }
                 }
-                idle
             };
             let Some(Idle {
                 mut client,

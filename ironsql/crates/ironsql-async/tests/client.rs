@@ -45,6 +45,7 @@ impl Handler for Echo {
                 "subscribed",
                 i64::from(session.query_notification().is_some()),
             )],
+            "SPID" => vec![Reply::scalar("spid", session.id().to_string())],
             "RESETS" => vec![Reply::scalar("resets", i64::from(session.resets()))],
             "CLOSE" => vec![Reply::Close],
             "SELECT TOP 0 * FROM people" => {
@@ -1206,6 +1207,61 @@ async fn endless_login_response_is_refused() {
         .expect("the client gives up before the timeout")
         .unwrap_err();
     assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+}
+
+/// An application that impersonates its users: the connections of one do not go to another, from the pool or by
+/// recovering a session.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "impersonation")]
+#[tokio::test]
+async fn connections_of_the_current_user_stay_theirs() {
+    use ironsql_async::connector::SspiCredentials;
+    use ironsql_async::{Pool, PoolOptions};
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ImpersonateAnonymousToken(thread: isize) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+    const CURRENT_THREAD: isize = -2;
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let (address, mut config) = (handle.local_addr(), config_for(&handle));
+    config.credentials = Credentials::Sspi(SspiCredentials::default());
+    let options = PoolOptions {
+        max_size: 1,
+        ..PoolOptions::default()
+    };
+    let pool = Pool::new(options, move || {
+        let config = config.clone();
+        async move {
+            let stream = TcpStream::connect(address).await.map_err(Error::Io)?.compat();
+            Client::connect(stream, config, ConnectOptions::default()).await
+        }
+    });
+    let mut client = pool.get().await.unwrap();
+    let spid = scalar(&mut client, "SPID").await;
+    assert!(client.is_recoverable());
+    drop(client);
+    let mut client = pool.get().await.unwrap();
+    assert_eq!(scalar(&mut client, "SPID").await, spid);
+
+    // SAFETY: the pseudo handle of this thread, which runs the whole test.
+    assert_ne!(unsafe { ImpersonateAnonymousToken(CURRENT_THREAD) }, 0);
+    let recoverable = client.is_recoverable();
+    drop(client);
+    let other = match pool.get().await {
+        Ok(mut other) => Some(scalar(&mut other, "SPID").await),
+        // Windows may have no credentials for them.
+        Err(_) => None,
+    };
+    // SAFETY: no arguments.
+    assert_ne!(unsafe { RevertToSelf() }, 0);
+
+    assert!(!recoverable);
+    assert_ne!(other.as_ref(), Some(&spid));
+    let mut client = pool.get().await.unwrap();
+    assert_ne!(scalar(&mut client, "SPID").await, spid);
 }
 
 /// A caller that gives up while an idle connection is tested gives the connection's count back.
