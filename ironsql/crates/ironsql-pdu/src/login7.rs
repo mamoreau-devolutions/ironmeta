@@ -427,9 +427,21 @@ impl Encode for Login7 {
         } else {
             dst.write_u16(to_u16(sspi_len, "cbSSPI")?);
         }
-        dst.write_u16(to_u16(attach_offset, "ibAtchDBFile")?);
+        // Behind an SSPI token of 64 KB or more, the offset of a field may not fit: it does not matter for an empty one.
+        let offset_after_sspi = |offset: usize, field: &VarField, name: &'static str| {
+            if field.len == 0 {
+                Ok(u16::try_from(offset).unwrap_or(u16::MAX))
+            } else {
+                to_u16(offset, name)
+            }
+        };
+        dst.write_u16(offset_after_sspi(attach_offset, &attach_db_file, "ibAtchDBFile")?);
         dst.write_u16(to_u16(attach_db_file.len, "cchAtchDBFile")?);
-        dst.write_u16(to_u16(change_password_offset, "ibChangePassword")?);
+        dst.write_u16(offset_after_sspi(
+            change_password_offset,
+            &change_password,
+            "ibChangePassword",
+        )?);
         dst.write_u16(to_u16(change_password.len, "cchChangePassword")?);
         let sspi_long = if sspi_len >= usize::from(u16::MAX) {
             u32::try_from(sspi_len).map_err(|_| EncodeError::invalid_field(Self::NAME, "cbSSPILong", "too long"))?
@@ -611,6 +623,16 @@ mod tests {
         assert_eq!(bytes, [0xB3, 0xA5]);
         deobfuscate_password(&mut bytes);
         assert_eq!(bytes, utf16_bytes("a"));
+    }
+
+    #[test]
+    fn long_sspi_token() {
+        let login = Login7 {
+            sspi: vec![7; 70_000],
+            ..Login7::default()
+        };
+        let decoded: Login7 = decode_exact(&encode_vec(&login).unwrap()).unwrap();
+        assert_eq!(decoded.sspi, login.sspi);
     }
 
     #[test]
