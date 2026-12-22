@@ -9,9 +9,10 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
 | `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
-| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy). Next: named pipes |
+| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | done: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy) |
+| `Devolutions.IronMsrpc.NamedPipes` | `ironmsrpc-async`, `ironmsrpc-tokio` (feature `smb`) | done: calls over the named pipes of [ironsmb](../ironsmb/README.md) |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`) |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `Printing` (`ironmsrpc-rprn`) |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
@@ -36,7 +37,15 @@ var count = await rpc.CallAsync(
 ```
 
 One connection serves any number of calls at once. `RpcConnectionOptions.Connector` opens the connections, to go through a
-tunnel or Devolutions Gateway, and `TargetName` is the SPN when the host connected to is not the name of the server.
+tunnel or Devolutions Gateway, which may give the credential and the KDC of each connection. `TargetName` is the SPN when the
+host connected to is not the name of the server. `UseCurrentUser` authenticates as the current Windows user, without a password.
+
+Some services answer on a named pipe only. `PipeConnection` opens the SMB session, or uses one that is open:
+
+```csharp
+await using var rpc = await PipeConnection.ConnectAsync("server.example.com", "winreg", RemoteRegistry.Interface, options);
+var registry = new RegistryClient(rpc);
+```
 
 ## DCOM
 
@@ -148,8 +157,7 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - `DcomClient` takes the same `RpcConnectionOptions` as any connection. An unauthenticated client is one without a
   credential.
 - `TerminalServices` also logs off and disconnects sessions, shows messages, and gives their client, its address, the last
-  input time, the processes and the shutdown of the server, which the Rust crate does not. These calls are served on named
-  pipes only, so they are not tested against Windows yet.
+  input time, the processes and the shutdown of the server, which the Rust crate does not.
 - `HttpTransport` opens its connections itself, through an `IStreamConnector`, and always recycles its channels through a
   proxy; Rust can also take two open streams, and then does not recycle. Basic authentication needs an `https` URL.
 - `HttpProxyChannels` takes accounts and an `ISecurityContextFactory` where Rust has `HttpAuthenticator` and
@@ -164,6 +172,9 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
   of the server; Rust documents it as UTC. No password can be given for the account of a task.
 - `Registry` keeps every character of a string, where Rust stops at the first null, and at least doubles the room for a value
   each time that the server asks for more. `Shares` also closes open files and sessions.
+- `EventLog` ignores the offset of data that has no length, as MS-EVEN asks, and refuses records out of order. `EventLog` and
+  `Printing` stop asking when a server wants a larger buffer each time.
+- `PipeConnection` cannot open the SMB session as the current Windows user yet: open the session, and bind on it.
 - `RpcProxy.TerminateAsync` stands for the three `reoriginate` functions: it always connects at the first call, and its
   clients use NDR 2.0 only. It runs on `RpcServer`, passes the answer of an operation on before the end of its request, and
   asks the filter about the client before it holds a request. A request too large to hold fails, and the connection goes on.

@@ -4,6 +4,7 @@
   <Project Path="src/Devolutions.IronMsrpc.Interfaces/Devolutions.IronMsrpc.Interfaces.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Dcom/Devolutions.IronMsrpc.Dcom.csproj" />
   <Project Path="src/Devolutions.IronMsrpc/Devolutions.IronMsrpc.csproj" />
+  <Project Path="src/Devolutions.IronMsrpc.NamedPipes/Devolutions.IronMsrpc.NamedPipes.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Connector/Devolutions.IronMsrpc.Connector.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Ndr/Devolutions.IronMsrpc.Ndr.csproj" />
   <Project Path="src/Devolutions.IronMsrpc.Pdu/Devolutions.IronMsrpc.Pdu.csproj" />

@@ -29,7 +29,7 @@ public sealed record ProcessInformation
         .Field(WindowsTypes.FileTime, p => p.StartTime, (p, v) => p.StartTime = v)
         .Field(TimeSpanNdr, p => p.UserTime, (p, v) => p.UserTime = v)
         .Field(TimeSpanNdr, p => p.KernelTime, (p, v) => p.KernelTime = v)
-        .Field(UnicodeString, p => p.ImageName, (p, v) => p.ImageName = v)
+        .Field(UnicodeString, p => p.ImageName, (p, v) => p.ImageName = v?.TrimEnd('\0'))
         .Field(I32, p => p.BasePriority, (p, v) => p.BasePriority = v)
         .Field(U32, p => p.ProcessId, (p, v) => p.ProcessId = v)
         .Field(U32, p => p.ParentProcessId, (p, v) => p.ParentProcessId = v)
@@ -46,7 +46,9 @@ public sealed record ProcessInformation
         .Field(WindowsTypes.UIntPtr, p => p.PeakPageFileUsage, (p, v) => p.PeakPageFileUsage = v)
         .Field(WindowsTypes.UIntPtr, p => p.PrivatePageCount, (p, v) => p.PrivatePageCount = v);
 
-    /// <summary>The name of its image, without a path; null for the idle process.</summary>
+    /// <summary>
+    /// The name of its image, without a path; null for the idle process. Windows counts the NUL that ends it, which is not kept.
+    /// </summary>
     public string? ImageName { get; set; }
 
     public uint ProcessId { get; set; }

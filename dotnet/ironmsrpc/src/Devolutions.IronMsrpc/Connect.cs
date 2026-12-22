@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
@@ -13,6 +14,12 @@ public sealed record RpcConnectionOptions
     /// The account: the user name with its domain, or <c>DOMAIN\user</c>, or a UPN. Null for a bind without authentication.
     /// </summary>
     public NetworkCredential? Credential { get; init; }
+
+    /// <summary>
+    /// Authenticates as the current Windows user, instead of <see cref="Credential"/>, which must be null: see
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/>. Other systems throw <see cref="PlatformNotSupportedException"/>.
+    /// </summary>
+    public bool UseCurrentUser { get; init; }
 
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
@@ -49,17 +56,31 @@ public sealed record RpcConnectionOptions
     /// </summary>
     public Func<string, ISecurityContext>? SecurityContextFactory { get; init; }
 
+    /// <summary>
+    /// These options for one connection: with the <see cref="ConnectedStream.Credential"/> and the
+    /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
+    /// <see cref="UseCurrentUser"/> and <see cref="SecurityContextFactory"/>.
+    /// </summary>
+    public RpcConnectionOptions For(ConnectedStream connection) => this with
+    {
+        Credential = connection.Credential ?? Credential,
+        UseCurrentUser = UseCurrentUser && connection.Credential is null,
+        KdcUrl = connection.KdcUrl ?? KdcUrl,
+        SecurityContextFactory = connection.Credential is null ? SecurityContextFactory : null,
+    };
+
     /// <summary>A binder of <paramref name="syntax"/> for a server.</summary>
     public Binder CreateBinder(string host, SyntaxId syntax)
     {
         var config = Bind with { Interfaces = [syntax, .. Bind.Interfaces] };
         var target = TargetName ?? $"host/{host}";
         var context = SecurityContextFactory?.Invoke(target);
-        if (context is null && Credential is not null && Bind.AuthLevel != AuthLevel.None)
+        if (context is null && (Credential is not null || UseCurrentUser) && Bind.AuthLevel != AuthLevel.None)
         {
             context = SecurityContext.CreateClient(new ClientSecurityOptions
             {
                 Credential = Credential,
+                UseCurrentUser = UseCurrentUser,
                 Package = Package,
                 TargetName = target,
                 KdcUrl = KdcUrl,
@@ -76,6 +97,13 @@ public sealed record RpcConnectionOptions
             context?.Dispose();
             throw;
         }
+    }
+
+    /// <summary>What <see cref="object.ToString"/> shows: the URL of a KDC proxy can have a token in it.</summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"{nameof(Package)} = {Package}, {nameof(TargetName)} = {TargetName}, {nameof(Bind)} = {Bind}");
+        return true;
     }
 }
 
@@ -97,7 +125,7 @@ public static class RpcConnection
         Binder binder;
         try
         {
-            binder = options.CreateBinder(host, syntax);
+            binder = options.For(connected).CreateBinder(host, syntax);
         }
         catch
         {
@@ -137,7 +165,12 @@ public static class RpcConnection
         Guid objectId = default,
         CancellationToken cancellationToken = default)
     {
-        var options = new RpcConnectionOptions { Connector = connector ?? TcpStreamConnector.Instance };
+        // Without authentication, also when the connector has a credential for the connection.
+        var options = new RpcConnectionOptions
+        {
+            Connector = connector ?? TcpStreamConnector.Instance,
+            Bind = new BindConfig { AuthLevel = AuthLevel.None },
+        };
         var mapper = await ConnectAsync(host, Epm.Port, Epm.Interface, options, cancellationToken).ConfigureAwait(false);
         await using (mapper.ConfigureAwait(false))
         {

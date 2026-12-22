@@ -16,7 +16,9 @@
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
     <ProjectReference Include="..\Devolutions.IronMsrpc.Interfaces\Devolutions.IronMsrpc.Interfaces.csproj" />
+    <ProjectReference Include="..\Devolutions.IronMsrpc.NamedPipes\Devolutions.IronMsrpc.NamedPipes.csproj" />
     <ProjectReference Include="..\Devolutions.IronMsrpc.Proxy\Devolutions.IronMsrpc.Proxy.csproj" />
+    <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb.Server\Devolutions.IronSmb.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
   </ItemGroup>
 

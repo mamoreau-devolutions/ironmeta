@@ -43,6 +43,12 @@ public sealed record HttpProxyOptions
     /// <summary>The account for the proxy; null if it takes anonymous clients.</summary>
     public NetworkCredential? Credential { get; init; }
 
+    /// <summary>
+    /// Authenticates as the current Windows user, instead of <see cref="Credential"/>, which must be null: see
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/>. Other systems throw <see cref="PlatformNotSupportedException"/>.
+    /// </summary>
+    public bool UseCurrentUser { get; init; }
+
     public HttpProxyAuthentication Authentication { get; init; } = HttpProxyAuthentication.Negotiate;
 
     /// <summary>The service principal name of the proxy: <c>HTTP/</c> and its host by default.</summary>
@@ -102,10 +108,16 @@ public sealed record HttpProxyOptions
     /// <summary>
     /// Opens a connection to the proxy and authenticates it, unless with Basic, which goes with each request.
     /// </summary>
-    internal async Task<Stream> OpenAsync(string method, CancellationToken cancellationToken)
+    internal async Task<ProxyChannel> OpenAsync(string method, CancellationToken cancellationToken)
     {
         var connected = await Connector.ConnectAsync(Proxy.IdnHost, Proxy.Port, cancellationToken).ConfigureAwait(false);
         var stream = connected.Stream;
+        var options = this with
+        {
+            Credential = connected.Credential ?? Credential,
+            UseCurrentUser = UseCurrentUser && connected.Credential is null,
+            KdcUrl = connected.KdcUrl ?? KdcUrl,
+        };
         try
         {
             byte[]? binding = null;
@@ -127,19 +139,23 @@ public sealed record HttpProxyOptions
                     tls.RemoteCertificate?.GetRawCertData() ?? throw new IOException("the RPC proxy sent no certificate"));
             }
 
-            if (Credential is not null)
+            if (options.Credential is not null || options.UseCurrentUser)
             {
                 if (Authentication != HttpProxyAuthentication.Basic)
                 {
-                    await AuthenticateAsync(stream, method, binding, cancellationToken).ConfigureAwait(false);
+                    await options.AuthenticateAsync(stream, method, binding, cancellationToken).ConfigureAwait(false);
                 }
                 else if (!IsHttps)
                 {
                     throw new InvalidOperationException("Basic authentication to the RPC proxy needs an https URL");
                 }
+                else if (options.UseCurrentUser)
+                {
+                    throw new InvalidOperationException("Basic authentication needs a password, not the current user");
+                }
             }
 
-            return stream;
+            return new ProxyChannel(stream, options);
         }
         catch
         {
@@ -173,7 +189,8 @@ public sealed record HttpProxyOptions
         var scheme = Authentication == HttpProxyAuthentication.Ntlm ? "NTLM" : "Negotiate";
         using var context = SecurityContextFactory.CreateClient(new ClientSecurityOptions
         {
-            Credential = Credential!,
+            Credential = Credential,
+            UseCurrentUser = UseCurrentUser,
             Package = Authentication switch
             {
                 HttpProxyAuthentication.Ntlm => SecurityPackage.Ntlm,
@@ -225,6 +242,13 @@ public sealed record HttpProxyOptions
         throw new HttpRequestException("the authentication to the RPC proxy does not complete");
     }
 
+    /// <summary>What <see cref="object.ToString"/> shows: the URL of a KDC proxy can have a token in it.</summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"{nameof(Proxy)} = {Proxy}, {nameof(Server)} = {Server}, {nameof(Port)} = {Port}");
+        return true;
+    }
+
     private byte[] Head(string method, uint contentLength, string? authorization)
     {
         var path = Proxy.AbsolutePath == "/" ? DefaultPath : Proxy.AbsolutePath;
@@ -241,3 +265,8 @@ public sealed record HttpProxyOptions
         return Encoding.ASCII.GetBytes(head.Append("\r\n").ToString());
     }
 }
+
+/// <summary>An open connection to an RPC proxy.</summary>
+/// <param name="Stream">The connection, authenticated.</param>
+/// <param name="Options">The options, with what its connector gave for this connection.</param>
+internal readonly record struct ProxyChannel(Stream Stream, HttpProxyOptions Options);

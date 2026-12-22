@@ -131,7 +131,7 @@ public class TerminalServicesTests
             {
                 Information = new ProcessInformation
                 {
-                    ImageName = "notepad.exe",
+                    ImageName = "notepad.exe\0",
                     ProcessId = 1234,
                     ParentProcessId = 5,
                     SessionId = 2,
@@ -156,7 +156,7 @@ public class TerminalServicesTests
         // Records compare arrays by reference.
         var quotas = new ulong[4];
         Assert.Equal(
-            processes[1].Information! with { PoolQuotas = quotas },
+            processes[1].Information! with { ImageName = "notepad.exe", PoolQuotas = quotas },
             response.Processes[1].Information! with { PoolQuotas = quotas });
     }
 }

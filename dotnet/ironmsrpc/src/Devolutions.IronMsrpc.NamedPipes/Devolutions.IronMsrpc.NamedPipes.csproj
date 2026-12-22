@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>MS-RPC over SMB named pipes (ncacn_np), such as lsarpc or srvsvc.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronMsrpc\Devolutions.IronMsrpc.csproj" />
+    <ProjectReference Include="..\..\..\ironsmb\src\Devolutions.IronSmb\Devolutions.IronSmb.csproj" />
+  </ItemGroup>
+
+</Project>

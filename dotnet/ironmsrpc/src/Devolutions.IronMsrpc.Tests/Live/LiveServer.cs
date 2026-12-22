@@ -1,5 +1,8 @@
 using System.Net;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.NamedPipes;
+using Devolutions.IronMsrpc.Pdu;
 
 namespace Devolutions.IronMsrpc.Tests.Live;
 
@@ -24,6 +27,18 @@ internal static class LiveServer
         Package = package,
         KdcUrl = package == SecurityPackage.Ntlm ? null : new Uri(Require("IRONMSRPC_TEST_KDC")),
     };
+
+    /// <summary>
+    /// Connects to a named pipe, whose SMB session authenticates with <paramref name="package"/>; RPC does too, unless
+    /// <paramref name="level"/> is <see cref="AuthLevel.None"/>.
+    /// </summary>
+    public static Task<RpcClient> ConnectPipeAsync(
+        string pipe,
+        SyntaxId syntax,
+        AuthLevel level = AuthLevel.None,
+        SecurityPackage package = SecurityPackage.Ntlm,
+        params SyntaxId[] others) => PipeConnection.ConnectAsync(
+        Host, pipe, syntax, OptionsFor(package) with { Bind = new BindConfig(others) { AuthLevel = level } });
 
     /// <summary>The value of an environment variable; skips the test without it.</summary>
     public static string Require(string name)

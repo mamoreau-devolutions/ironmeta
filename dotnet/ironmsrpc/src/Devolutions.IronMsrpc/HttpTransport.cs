@@ -249,17 +249,17 @@ public sealed class HttpTransport : IRpcTransport
         Stream? outChannel = null, inChannel = null;
         try
         {
-            outChannel = await options.OpenAsync("RPC_OUT_DATA", cancellationToken).ConfigureAwait(false);
-            inChannel = await options.OpenAsync("RPC_IN_DATA", cancellationToken).ConfigureAwait(false);
+            (outChannel, var outOptions) = await options.OpenAsync("RPC_OUT_DATA", cancellationToken).ConfigureAwait(false);
+            (inChannel, var inOptions) = await options.OpenAsync("RPC_IN_DATA", cancellationToken).ConfigureAwait(false);
             var a1 = RtsPdu.ConnA1(connection, outCookie, ReceiveWindowSize).Encode();
             await SendAsync(
                 outChannel,
-                (byte[])[.. options.Request("RPC_OUT_DATA", (uint)a1.Length), .. a1],
+                (byte[])[.. outOptions.Request("RPC_OUT_DATA", (uint)a1.Length), .. a1],
                 cancellationToken).ConfigureAwait(false);
             var b1 = RtsPdu.ConnB1(connection, inCookie, options.ChannelLifetime, Keepalive, Guid.NewGuid()).Encode();
             await SendAsync(
                 inChannel,
-                (byte[])[.. options.Request("RPC_IN_DATA", options.ChannelLifetime), .. b1],
+                (byte[])[.. inOptions.Request("RPC_IN_DATA", options.ChannelLifetime), .. b1],
                 cancellationToken).ConfigureAwait(false);
 
             await ReadResponseAsync(outChannel, cancellationToken).ConfigureAwait(false);
@@ -521,12 +521,12 @@ public sealed class HttpTransport : IRpcTransport
         }
 
         var cookie = Guid.NewGuid();
-        var stream = await OpenChannelAsync("RPC_OUT_DATA", cancellationToken).ConfigureAwait(false);
+        var (stream, options) = await OpenChannelAsync("RPC_OUT_DATA", cancellationToken).ConfigureAwait(false);
 
         // The body of the request is OUT_R1/A3, then OUT_R1/A11 or OUT_R2/C1, of the same length.
         var a3 = RtsPdu.OutR1A3(_connection, _outWindow.Cookie, cookie, ReceiveWindowSize).Encode();
         var length = a3.Length + RtsPdu.OutR1A10().Encode().Length;
-        await SendAsync(stream, (byte[])[.. _proxy.Request("RPC_OUT_DATA", (uint)length), .. a3], cancellationToken)
+        await SendAsync(stream, (byte[])[.. options.Request("RPC_OUT_DATA", (uint)length), .. a3], cancellationToken)
             .ConfigureAwait(false);
         _successor = new OutSuccessor(cookie, stream);
     }
@@ -598,7 +598,7 @@ public sealed class HttpTransport : IRpcTransport
     {
         var proxy = _proxy!;
         var cookie = Guid.NewGuid();
-        var stream = await OpenChannelAsync("RPC_IN_DATA", cancellationToken).ConfigureAwait(false);
+        var (stream, options) = await OpenChannelAsync("RPC_IN_DATA", cancellationToken).ConfigureAwait(false);
         var answer = new TaskCompletionSource<uint?>(TaskCreationOptions.RunContinuationsAsynchronously);
         Volatile.Write(ref _inAnswer, answer);
         if (_inWindow.IsClosed)
@@ -608,7 +608,7 @@ public sealed class HttpTransport : IRpcTransport
         }
 
         var a1 = RtsPdu.InR1A1(_connection, _inCookie, cookie).Encode();
-        await SendAsync(stream, (byte[])[.. proxy.Request("RPC_IN_DATA", proxy.ChannelLifetime), .. a1], cancellationToken)
+        await SendAsync(stream, (byte[])[.. options.Request("RPC_IN_DATA", proxy.ChannelLifetime), .. a1], cancellationToken)
             .ConfigureAwait(false);
         _ = DrainAsync(stream);
         var window = await WithTimeoutAsync(
@@ -676,10 +676,10 @@ public sealed class HttpTransport : IRpcTransport
     }
 
     /// <summary>Opens a connection for the successor of a channel.</summary>
-    private async Task<Stream> OpenChannelAsync(string method, CancellationToken cancellationToken)
+    private async Task<ProxyChannel> OpenChannelAsync(string method, CancellationToken cancellationToken)
     {
         using var closing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
-        var stream = await WithTimeoutAsync(
+        var channel = await WithTimeoutAsync(
             token => _proxy!.OpenAsync(method, token),
             _proxy!.RecycleTimeout,
             "the successor of a channel to the RPC proxy did not open in time",
@@ -690,17 +690,17 @@ public sealed class HttpTransport : IRpcTransport
             closed = _closing.IsCancellationRequested;
             if (!closed)
             {
-                _connections.Add(stream);
+                _connections.Add(channel.Stream);
             }
         }
 
         if (closed)
         {
-            await CloseAsync(stream).ConfigureAwait(false);
+            await CloseAsync(channel.Stream).ConfigureAwait(false);
             throw new ObjectDisposedException(nameof(HttpTransport));
         }
 
-        return stream;
+        return channel;
     }
 
     private async Task ForgetAsync(Stream stream)
