@@ -194,6 +194,7 @@ pub struct KerberosService {
     pub(crate) source: KerberosSource,
     /// Reaches the KDC when the acceptor needs a ticket of its own (Kerberos user-to-user).
     pub(crate) kdc_client: Option<Arc<dyn sspi::network_client::NetworkClient>>,
+    realm: Option<String>,
 }
 
 #[derive(Clone)]
@@ -246,7 +247,21 @@ impl KerberosService {
         }
     }
 
-    /// The service `service` (`["HTTP", "host.example.com"]`) with the long-term key `key`.
+    /// The realm of the service: a client of another one is a user only if the account names that realm.
+    pub(crate) fn realm(&self) -> Option<&str> {
+        self.realm.as_deref()
+    }
+
+    /// The realm of the service (its account's domain). Accounts without a domain, or with a NetBIOS one, are those
+    /// of this realm: until it is known, only accounts with a realm (`user@REALM`) are accepted.
+    #[must_use]
+    pub fn with_realm(mut self, realm: &str) -> Self {
+        self.realm = Some(realm.to_owned());
+        self
+    }
+
+    /// The service `service` (`["HTTP", "host.example.com"]`) with the long-term key `key`. Give its realm too, with
+    /// [`KerberosService::with_realm`].
     pub fn new(service: &[&str], key: Vec<u8>) -> Self {
         Self {
             source: KerberosSource::Key {
@@ -256,17 +271,26 @@ impl KerberosService {
                 cache: Arc::default(),
             },
             kdc_client: None,
+            realm: None,
         }
     }
 
     /// The acceptor of an sspi-rs server configuration as it is (its service names and keys, KDC settings,
     /// authenticators cache, clock skew), such as the one Devolutions Gateway makes for a session whose
     /// client gets its tickets from the Gateway's synthetic KDC. Each connection's context starts from a
-    /// clone. The client principal must still be one of the [`ServerConfig::users`].
+    /// clone. The client principal must still be one of the [`ServerConfig::users`]. The realm is the domain of the
+    /// account of the configuration (`ServerProperties::user`); without one, see [`KerberosService::with_realm`].
     pub fn from_config(config: sspi::KerberosServerConfig) -> Self {
+        let realm = match &config.server_properties.user {
+            Some(sspi::CredentialsBuffers::AuthIdentity(account)) if !account.domain.is_empty() => {
+                Some(account.domain.to_string())
+            }
+            _ => None,
+        };
         Self {
             source: KerberosSource::Config(Box::new(config)),
             kdc_client: None,
+            realm,
         }
     }
 

@@ -167,6 +167,8 @@ pub(crate) struct Acceptor {
     context: Context,
     users: Vec<User>,
     domain: String,
+    /// That of the [`KerberosService`], when it is known.
+    service_realm: Option<String>,
     /// The client, once known: from the AUTHENTICATE message (NTLM), from the ticket (Kerberos).
     identity: Option<ClientIdentity>,
 }
@@ -342,24 +344,43 @@ pub(crate) fn server_config(service: &KerberosService, computer_name: &str) -> s
     })
 }
 
-/// Authorizes the Kerberos client `components@realm`: one of `users`, named `user`, `user@REALM` or
-/// `DOMAIN\user` (`domain` or the realm's first label). Returns its name (the components joined by `/`).
+/// Authorizes the Kerberos client `components@realm`: one of `users`, named `user`, `user@DOMAIN` or `DOMAIN\user`.
+/// Returns its name (the components joined by `/`).
+///
+/// The domain of an account is the client's realm. For the clients of `service_realm`, it may also be left out, be
+/// `domain`, or be the first label of the realm. Those are not enough for a client of another realm, which a trust
+/// lets have a ticket: the user of the same name there is someone else.
 pub(crate) fn authorize_principal(
     users: &[User],
     domain: &str,
+    service_realm: Option<&str>,
     components: &[String],
     realm: &str,
 ) -> sspi::Result<String> {
     let name = components.join("/");
     let label = realm.split('.').next().unwrap_or(realm);
-    let known = users.iter().any(|u| {
-        let user = u.username.as_str();
-        user.eq_ignore_ascii_case(&name)
-            || user.eq_ignore_ascii_case(&format!("{name}@{realm}"))
-            || user.split_once('\\').is_some_and(|(d, n)| {
-                n.eq_ignore_ascii_case(&name) && (d.eq_ignore_ascii_case(label) || d.eq_ignore_ascii_case(domain))
-            })
-    });
+    let is_own_realm = !realm.is_empty() && service_realm.is_some_and(|own| own.eq_ignore_ascii_case(realm));
+    let known = !name.is_empty()
+        && users.iter().any(|account| {
+            let account = account.username.as_str();
+            let (account_domain, user) = match account.split_once('\\') {
+                Some((domain, user)) => (Some(domain), user),
+                None => match account.rsplit_once('@') {
+                    Some((user, domain)) => (Some(domain), user),
+                    None => (None, account),
+                },
+            };
+            user.eq_ignore_ascii_case(&name)
+                && match account_domain {
+                    None => is_own_realm,
+                    Some("") => false,
+                    Some(given) => {
+                        (!realm.is_empty() && given.eq_ignore_ascii_case(realm))
+                            || (is_own_realm
+                                && (given.eq_ignore_ascii_case(label) || given.eq_ignore_ascii_case(domain)))
+                    }
+                }
+        });
     if known {
         Ok(name)
     } else {
@@ -414,6 +435,7 @@ impl Acceptor {
                 context,
                 users: users.to_vec(),
                 domain: domain.to_owned(),
+                service_realm: service.realm().map(str::to_owned),
                 identity: None,
             });
         }
@@ -433,6 +455,7 @@ impl Acceptor {
                 context: Context::Ntlm(Box::new(ntlm), handle),
                 users: users.to_vec(),
                 domain: domain.to_owned(),
+                service_realm: None,
                 identity: None,
             });
         }
@@ -455,6 +478,7 @@ impl Acceptor {
             context: Context::Negotiate(Box::new(negotiate), handle),
             users: users.to_vec(),
             domain: domain.to_owned(),
+            service_realm: None,
             identity: None,
         })
     }
@@ -531,7 +555,13 @@ impl Acceptor {
 
     /// Authorizes the Kerberos client `components@realm` (see [`authorize_principal`]).
     fn authorize(&mut self, components: &[String], realm: &str) -> sspi::Result<()> {
-        let name = authorize_principal(&self.users, &self.domain, components, realm)?;
+        let name = authorize_principal(
+            &self.users,
+            &self.domain,
+            self.service_realm.as_deref(),
+            components,
+            realm,
+        )?;
         self.identity = Some(ClientIdentity {
             user: name,
             domain: Some(realm.to_owned()),
@@ -568,6 +598,88 @@ impl Acceptor {
             }
             Context::Kerberos(context, _) => unseal(&mut **context, signature, sealed),
         }
+    }
+}
+
+#[cfg(test)]
+mod principal_tests {
+    use super::authorize_principal;
+    use crate::User;
+
+    fn is_accepted(account: &str, service_realm: Option<&str>, components: &[&str], realm: &str) -> bool {
+        let users = [User {
+            username: account.to_owned(),
+            password: String::new(),
+        }];
+        let components: Vec<String> = components.iter().map(|c| (*c).to_owned()).collect();
+        authorize_principal(&users, "CORP", service_realm, &components, realm).is_ok()
+    }
+
+    #[test]
+    fn clients_of_the_service_realm() {
+        for account in [
+            "alice",
+            "ALICE",
+            "alice@example.com",
+            "EXAMPLE\\alice",
+            "corp\\alice",
+            "example.com\\alice",
+        ] {
+            assert!(
+                is_accepted(account, Some("example.com"), &["alice"], "EXAMPLE.COM"),
+                "{account}"
+            );
+        }
+        for account in ["bob", "OTHER\\alice", "alice@other.com", "", "@", "\\alice"] {
+            assert!(
+                !is_accepted(account, Some("EXAMPLE.COM"), &["alice"], "EXAMPLE.COM"),
+                "{account}"
+            );
+        }
+        assert!(is_accepted(
+            "host/a",
+            Some("EXAMPLE.COM"),
+            &["host", "a"],
+            "EXAMPLE.COM"
+        ));
+        assert!(!is_accepted("", Some("EXAMPLE.COM"), &[], "EXAMPLE.COM"));
+        assert!(!is_accepted("alice", Some(""), &["alice"], ""));
+    }
+
+    /// The user of that name in a trusted realm is someone else.
+    #[test]
+    fn clients_of_another_realm() {
+        for service_realm in [Some("EXAMPLE.COM"), None] {
+            for account in ["alice", "CORP\\alice", "EXAMPLE\\alice", "alice@EXAMPLE.COM"] {
+                assert!(
+                    !is_accepted(account, service_realm, &["alice"], "EXAMPLE.ORG"),
+                    "{account}"
+                );
+            }
+            for account in ["alice@example.org", "EXAMPLE.ORG\\alice"] {
+                assert!(
+                    is_accepted(account, service_realm, &["alice"], "EXAMPLE.ORG"),
+                    "{account}"
+                );
+            }
+        }
+    }
+
+    /// A name that looks like that of an account with its realm.
+    #[test]
+    fn names_with_a_realm_in_them() {
+        assert!(!is_accepted(
+            "alice@EXAMPLE.COM",
+            Some("EXAMPLE.COM"),
+            &["alice@EXAMPLE.COM"],
+            "OTHER.COM"
+        ));
+        assert!(!is_accepted(
+            "CORP\\alice",
+            Some("EXAMPLE.COM"),
+            &["CORP\\alice"],
+            "OTHER.COM"
+        ));
     }
 }
 

@@ -222,6 +222,7 @@ impl CredSspAcceptor {
                         let user = crate::auth::authorize_principal(
                             &config.users,
                             &config.domain,
+                            self.kerberos.as_ref().and_then(crate::KerberosService::realm),
                             principal.components(),
                             realm,
                         )

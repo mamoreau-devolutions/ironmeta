@@ -112,8 +112,11 @@ async fn kerberos_client_through_the_proxy() {
     });
     let netbios = realm.split('.').next().unwrap().to_uppercase();
     let services = [
-        (KerberosService::new(&["HTTP", &host], key.clone()), false),
-        (from_config, false),
+        (
+            KerberosService::new(&["HTTP", &host], key.clone()).with_realm(&realm),
+            false,
+        ),
+        (from_config.with_realm(&realm), false),
         (gateway, true),
     ];
     for (service, gateway_style) in services {

@@ -324,7 +324,9 @@ Client-side authentication is ironwmi-server's acceptor: NTLM against the accoun
 Kerberos with a `KerberosService` (the service principal's name and long-term key, the way the gateway's
 synthetic KDC or a domain account with the SPN issues tickets): a raw Kerberos token (`Kerberos` scheme,
 `HTTP-Kerberos-session-encrypted` bodies) or SPNEGO offering Kerberos, authorized from the ticket's client
-principal against the configured users, with one replay cache for all connections. The `kdc` crate of sspi-rs
+principal against the configured users, with one replay cache for all connections. A user without a domain, or with a
+NetBIOS one, is a client of the service's own realm (`KerberosService::with_realm`, or the account of the sspi-rs
+configuration): the same name in a trusted realm is someone else. The `kdc` crate of sspi-rs
 issues only `TERMSRV/<host>` tickets, so a synthetic KDC for WinRM's `HTTP/<host>` needs a change there; the
 tests use a domain account with the SPN.
 
