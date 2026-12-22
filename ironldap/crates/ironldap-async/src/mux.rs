@@ -161,6 +161,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         }
     }
 
+    /// Takes no more requests, for this reason; those in progress fail.
+    pub(crate) fn close(&mut self, reason: &str) {
+        self.fail(reason.to_owned());
+    }
+
     fn fail(&mut self, reason: String) -> Error {
         self.closed.get_or_insert_with(|| reason.clone());
         for route in self.routes.values_mut() {

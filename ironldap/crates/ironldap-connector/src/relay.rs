@@ -454,6 +454,27 @@ pub fn response_to(request: &ProtocolOp, result: LdapResult) -> Option<ProtocolO
     })
 }
 
+/// Why a client cannot send `op` as an ordinary request and wait for its response: it has none, or it changes the
+/// connection itself (a bind, StartTLS). `None` for the requests it can.
+pub fn request_refusal(op: &ProtocolOp) -> Option<&'static str> {
+    match op {
+        ProtocolOp::BindRequest(_) => Some("a bind is not an ordinary request: use the client's bind"),
+        ProtocolOp::UnbindRequest => Some("an unbind has no response: use the client's unbind"),
+        ProtocolOp::AbandonRequest(_) => Some("an abandon has no response: use the client's abandon"),
+        ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
+            Some("StartTLS is not an ordinary request: it runs when the connection opens")
+        }
+        ProtocolOp::SearchRequest(_)
+        | ProtocolOp::ModifyRequest(_)
+        | ProtocolOp::AddRequest(_)
+        | ProtocolOp::DelRequest(_)
+        | ProtocolOp::ModifyDnRequest(_)
+        | ProtocolOp::CompareRequest(_)
+        | ProtocolOp::ExtendedRequest(_) => None,
+        _ => Some("not a request"),
+    }
+}
+
 /// The result of a response that has one (every final response), to change it.
 pub fn result_mut(op: &mut ProtocolOp) -> Option<&mut LdapResult> {
     match op {

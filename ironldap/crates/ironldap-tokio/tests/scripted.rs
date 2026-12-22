@@ -460,3 +460,128 @@ fn debug_output_has_no_password() {
     let debug = format!("{config:?}");
     assert!(debug.contains("CN=Admin") && !debug.contains("hunter2"), "{debug}");
 }
+
+/// A search that times out goes on: its next result is still read, and it does not pass for a search that ended.
+/// Dropped, it is abandoned.
+#[tokio::test]
+async fn search_goes_on_after_a_timeout() {
+    use std::time::Duration;
+
+    let (client, mut server) = connect().await;
+    let mut search = client.search(search_request(), Vec::new()).await.unwrap();
+    search.set_timeout(Some(Duration::from_millis(50)));
+    let id = server.recv().await.message_id;
+    assert!(matches!(search.next().await, Err(Error::Timeout)));
+    assert!(matches!(search.next().await, Err(Error::Timeout)));
+    search.set_timeout(Some(Duration::from_secs(20)));
+    server.send(id, entry("late"), Vec::new()).await;
+    assert!(matches!(search.next().await, Ok(Some(SearchItem::Entry(_)))));
+    drop(search);
+    let abandon = server.recv().await;
+    assert_eq!(
+        abandon.protocol_op,
+        ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id })
+    );
+}
+
+/// The intermediate responses of an operation (RFC 4511 4.13) come before its response, not instead of it.
+#[tokio::test]
+async fn intermediate_responses_before_the_response() {
+    let (client, mut server) = connect().await;
+    let serve = async {
+        let id = server.recv().await.message_id;
+        let progress = ironldap_pdu::IntermediateResponse {
+            response_name: Some(String::from("1.2.3")),
+            response_value: None,
+        };
+        server
+            .send(id, ProtocolOp::IntermediateResponse(progress), Vec::new())
+            .await;
+        let response = ExtendedResponse {
+            result: LdapResult::success(),
+            response_name: None,
+            response_value: Some(b"u:admin".to_vec()),
+        };
+        server
+            .send(id, ProtocolOp::ExtendedResponse(response), Vec::new())
+            .await;
+    };
+    let (identity, ()) = tokio::join!(client.who_am_i(), serve);
+    assert_eq!(identity.unwrap(), "u:admin");
+}
+
+/// A request given up (here by the operation timeout) is abandoned.
+#[tokio::test]
+async fn timed_out_requests_are_abandoned() {
+    let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    config.operation_timeout = Some(std::time::Duration::from_millis(50));
+    let (client, mut server) = connect_with(config).await;
+    assert!(matches!(client.who_am_i().await, Err(Error::Timeout)));
+    let id = server.recv().await.message_id;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(20), server.recv()).await;
+    assert_eq!(
+        next.expect("no abandon").protocol_op,
+        ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id })
+    );
+}
+
+/// An unbind or StartTLS as a plain request would leave the client and the server in different states.
+#[tokio::test]
+async fn requests_that_change_the_connection_are_refused() {
+    let (client, _server) = connect().await;
+    for op in [
+        ProtocolOp::UnbindRequest,
+        ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: 1 }),
+        ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()),
+        done(),
+    ] {
+        let error = client.request(op, Vec::new()).await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)), "{error}");
+    }
+}
+
+/// A rebind given up before the server's answer closes the connection: nobody knows which identity, and which
+/// security layer, it has.
+#[tokio::test]
+async fn rebind_given_up() {
+    let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+    config.allow_cleartext_password = true;
+    let (client, mut server) = connect_with(config).await;
+    let admin = Auth::Simple {
+        name: String::from("cn=admin,dc=example,dc=com"),
+        password: String::from("secret"),
+    };
+    let given_up = tokio::time::timeout(std::time::Duration::from_millis(50), client.rebind(admin)).await;
+    assert!(given_up.is_err());
+    // The bind takes effect all the same.
+    let id = server.recv().await.message_id;
+    let response = BindResponse {
+        result: LdapResult::success(),
+        server_sasl_creds: None,
+    };
+    let bytes = encode_vec(&LdapMessage::new(id, ProtocolOp::BindResponse(response))).unwrap();
+    let _ = server.stream.write_all(&bytes).await;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), client.who_am_i()).await;
+    assert!(matches!(error, Ok(Err(Error::Closed(_)))), "{error:?}");
+}
+
+/// Values that do not go on where the last ones ended would be missing or there twice.
+#[tokio::test]
+async fn ranges_that_do_not_follow() {
+    for second in ["member;range=0-*", "member;range=5-*"] {
+        let (client, mut server) = connect().await;
+        let serve = async {
+            for returned in ["member;range=0-1", second] {
+                let id = server.recv().await.message_id;
+                let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: String::from("CN=g,DC=example,DC=com"),
+                    attributes: vec![PartialAttribute::new(returned, ["CN=a", "CN=b"])],
+                });
+                server.send(id, entry, Vec::new()).await;
+                server.send(id, done(), Vec::new()).await;
+            }
+        };
+        let (values, ()) = tokio::join!(client.read_all_values("CN=g,DC=example,DC=com", "member", None), serve);
+        assert!(matches!(values, Err(Error::Protocol(_))), "{values:?}");
+    }
+}

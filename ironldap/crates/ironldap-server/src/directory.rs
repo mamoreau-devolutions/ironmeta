@@ -333,12 +333,12 @@ impl Directory {
         self.usn
     }
 
-    /// The attributes of the entry at `key` that changed after `usn` (lowercase names).
     /// The USN at which `attribute` of the entry at `key` last changed.
     pub(crate) fn changed_at(&self, key: &str, attribute: &str) -> Option<u64> {
         self.changes.get(key)?.get(attribute).copied()
     }
 
+    /// The attributes of the entry at `key` that changed after `usn` (lowercase names).
     pub(crate) fn changed_attributes(&self, key: &str, usn: u64) -> Vec<&str> {
         self.changes
             .get(key)
@@ -357,7 +357,6 @@ impl Directory {
         self.tombstones.iter().filter(move |t| t.usn > usn)
     }
 
-    /// The naming contexts, as the rootDSE lists them.
     /// The nearest referral object at the normalized DN `key` or above it: its key and its URLs.
     pub(crate) fn referral_above(&self, key: &str) -> Option<(&str, Vec<String>)> {
         let mut current = Some(key);
@@ -372,11 +371,11 @@ impl Directory {
         None
     }
 
+    /// The naming contexts, as the rootDSE lists them.
     pub fn naming_contexts(&self) -> &[String] {
         &self.naming_contexts
     }
 
-    /// The entry `dn`, if it exists.
     /// Whether `password` is the entry's password or one of its `length - 1` previous ones: the password
     /// history of Active Directory, which counts the current password.
     pub(crate) fn in_password_history(&self, dn: &str, password: &[u8], length: usize) -> bool {
@@ -409,6 +408,7 @@ impl Directory {
         }
     }
 
+    /// The entry `dn`, if it exists.
     pub fn get(&self, dn: &str) -> Option<&Entry> {
         self.entries.get(&dn::normalize(dn)?)
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use ironldap_connector::{Bind, BindStep, RootDse};
+use ironldap_connector::{Bind, BindStep, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
@@ -166,7 +166,9 @@ impl Client {
     /// Binds again on this connection, as `auth` says, with the TLS and SASL settings of the connection's
     /// configuration; a SASL bind replaces the security layer. The other operations should wait for the end of
     /// the rebind ([RFC 4511] 4.2.1): those sent meanwhile run with either identity. When the server refuses the
-    /// bind, the connection is anonymous and, as Active Directory does, without security layer.
+    /// bind, the connection is anonymous and, as Active Directory does, without security layer. A rebind given up
+    /// before the server's answer (the operation timeout, or this future dropped) closes the connection, whose
+    /// identity nobody knows.
     ///
     /// Active Directory accepts a new SASL bind on a connection with a security layer only when its rootDSE
     /// lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID`.
@@ -197,12 +199,15 @@ impl Client {
         let mut guard = EndBindGuard {
             client: self,
             armed: true,
+            waiting: false,
             server_ended: false,
         };
         let (mut bind, request) = blocking(bind, Bind::start).await?;
         let mut request = request?;
         loop {
+            guard.waiting = true;
             let response = self.bind_step(request).await?;
+            guard.waiting = false;
             guard.server_ended = bind.is_final_response(&response);
             let (returned, step) = blocking(bind, |b: &mut Bind| b.handle_response(response)).await?;
             bind = returned;
@@ -285,27 +290,7 @@ impl Client {
     /// and StartTLS are refused, since they change the connection itself. Each response must come within the
     /// operation timeout; for a long-lived search, such as a change notification, see [`Exchange::set_timeout`].
     pub fn send(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<Exchange> {
-        let refused = match &op {
-            ProtocolOp::BindRequest(_) => Some("a bind goes through Client::rebind"),
-            ProtocolOp::UnbindRequest => Some("an unbind goes through Client::unbind"),
-            ProtocolOp::AbandonRequest(_) => Some("an abandon goes through Client::abandon"),
-            ProtocolOp::ExtendedRequest(request) if request.request_name == ironldap_pdu::extended::START_TLS_OID => {
-                Some("StartTLS runs when the connection opens (TlsMode::StartTls)")
-            }
-            ProtocolOp::BindResponse(_)
-            | ProtocolOp::SearchResultEntry(_)
-            | ProtocolOp::SearchResultDone(_)
-            | ProtocolOp::SearchResultReference(_)
-            | ProtocolOp::ModifyResponse(_)
-            | ProtocolOp::AddResponse(_)
-            | ProtocolOp::DelResponse(_)
-            | ProtocolOp::ModifyDnResponse(_)
-            | ProtocolOp::CompareResponse(_)
-            | ProtocolOp::ExtendedResponse(_)
-            | ProtocolOp::IntermediateResponse(_) => Some("not a request"),
-            _ => None,
-        };
-        if let Some(reason) = refused {
+        if let Some(reason) = request_refusal(&op) {
             return Err(Error::Config(reason.to_owned()));
         }
         Ok(Exchange {
@@ -314,9 +299,21 @@ impl Client {
         })
     }
 
-    /// Sends a request that has a single response and waits for it.
+    /// Sends a request and waits for its final response; what comes before it (intermediate responses, the results
+    /// of a search) is dropped. Given up, by the operation timeout or because this future is dropped, the request is
+    /// abandoned: the server may have run it all the same. Refuses what [`Client::send`] refuses, but for a bind
+    /// made by hand, whose response is returned: one that negotiates a security layer needs [`Client::rebind`].
     pub async fn request(&self, op: ProtocolOp, controls: Vec<Control>) -> Result<LdapMessage> {
-        self.submit(op, controls)?.recv().await
+        if matches!(op, ProtocolOp::BindRequest(_)) {
+            return self.submit(op, controls)?.recv().await;
+        }
+        let mut exchange = self.send(op, controls)?;
+        while let Some(message) = exchange.next().await? {
+            if is_final(&message.protocol_op) {
+                return Ok(message);
+            }
+        }
+        Err(Error::Protocol(String::from("a request without a response")))
     }
 
     async fn result_of(&self, operation: &'static str, op: ProtocolOp, controls: Vec<Control>) -> Result<Response> {
@@ -444,9 +441,6 @@ impl Client {
         Ok((response, controls))
     }
 
-    /// The authorization identity of the connection ("Who am I?", [RFC 4532]), such as `u:DOMAIN\user`.
-    ///
-    /// [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
     /// Puts the connection in Active Directory's fast concurrent bind mode ([MS-ADTS] 3.1.1.3.4.2.1), before any
     /// bind: then [`Client::rebind`] with [`Auth::Simple`] checks a name and password without building a
     /// security context, and the connection stays anonymous whatever the binds. Other binds are refused. For
@@ -480,6 +474,9 @@ impl Client {
         BatchResponse::decode(&response).map_err(Error::Decode)
     }
 
+    /// The authorization identity of the connection ("Who am I?", [RFC 4532]), such as `u:DOMAIN\user`.
+    ///
+    /// [RFC 4532]: https://www.rfc-editor.org/rfc/rfc4532
     pub async fn who_am_i(&self) -> Result<String> {
         let (response, _) = self.extended(ExtendedRequest::who_am_i(), Vec::new()).await?;
         Ok(response.who_am_i()?)
@@ -511,15 +508,17 @@ impl Client {
                 // No value in this range: the attribute is empty, or the last range ended at the last value.
                 return Ok(values);
             };
+            let follows =
+                returned.low == low && returned.high.is_none_or(|high| high >= low && !found.values.is_empty());
+            if !follows {
+                return Err(Error::Protocol(format!(
+                    "the range {returned} of {attribute} does not go on from {low}"
+                )));
+            }
             values.extend(found.values.iter().cloned());
             match returned.high {
                 None => return Ok(values),
-                Some(high) if high >= low && !found.values.is_empty() => low = high.saturating_add(1),
-                Some(_) => {
-                    return Err(Error::Protocol(format!(
-                        "the range {returned} of {attribute} does not go on from {low}"
-                    )));
-                }
+                Some(high) => low = high.saturating_add(1),
             }
         }
     }
@@ -587,16 +586,25 @@ impl Client {
 }
 
 /// Lets the I/O task read again after a failed rebind, unless disarmed. A bind the server ended (refused)
-/// leaves the connection without security layer; one the client gave up keeps it.
+/// leaves the connection without security layer; one the client gave up keeps it, unless the server's answer was
+/// still to come: whether the identity and the layer changed is then unknown, and the connection closes.
 struct EndBindGuard<'a> {
     client: &'a Client,
     armed: bool,
+    /// A bind request was sent and not answered.
+    waiting: bool,
     server_ended: bool,
 }
 
 impl Drop for EndBindGuard<'_> {
     fn drop(&mut self) {
         if !self.armed {
+            return;
+        }
+        if self.waiting {
+            let _ = self.client.command(Command::Close {
+                reason: "a bind was given up before the server answered it",
+            });
             return;
         }
         let layer = if self.server_ended {
@@ -712,13 +720,15 @@ impl Search {
     }
 
     /// The next entry or reference; `None` once the search is done. Fails when the search ends with a result
-    /// other than success.
+    /// other than success. After [`Error::Timeout`] the search is still in progress: call this again to go on
+    /// waiting, or drop the search to abandon it.
     pub async fn next(&mut self) -> Result<Option<SearchItem>> {
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
         let message = match pending.recv().await {
             Ok(message) => message,
+            Err(Error::Timeout) => return Err(Error::Timeout),
             Err(e) => {
                 self.pending = None;
                 return Err(e);

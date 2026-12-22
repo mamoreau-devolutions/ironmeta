@@ -24,8 +24,8 @@ pub use error::{ConnectorError, ConnectorResult};
 pub use network::{AsyncNetworkClient, LocalBoxFuture};
 pub use policy::{LINKED_ATTRIBUTES, Operation, Policy};
 pub use relay::{
-    DEFAULT_MAX_MESSAGE_LEN, Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict, response_to,
-    result_mut,
+    DEFAULT_MAX_MESSAGE_LEN, Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict,
+    request_refusal, response_to, result_mut,
 };
 pub use root_dse::RootDse;
 pub use sasl::{DEFAULT_MAX_BUFFER, SASL_HEADER_LEN, SaslLayer, sasl_buffer_len};

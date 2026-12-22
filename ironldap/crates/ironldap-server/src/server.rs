@@ -2245,7 +2245,6 @@ fn cut(attribute: &PartialAttribute, range: ValueRange, max: u32, types_only: bo
     })
 }
 
-/// The certificate the client sent in the TLS handshake, if any.
 /// The next connection of `listener`. Errors that concern one connection (aborted or reset before it was
 /// accepted, which a loaded Windows machine reports) or a passing shortage (no socket or file handle left, retried
 /// after a pause) do not end the listener; others do.
@@ -2294,6 +2293,7 @@ fn certificate_hash(der: &[u8]) -> Vec<u8> {
     hash.digest(der)
 }
 
+/// The certificate the client sent in the TLS handshake, if any.
 fn client_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
     let (_, connection) = stream.get_ref();
     connection

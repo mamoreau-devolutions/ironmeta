@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use ironldap_connector::sspi::{self, NetworkRequest};
-use ironldap_connector::{AsyncNetworkClient, Bind, BindStep, LocalBoxFuture, RootDse};
+use ironldap_connector::{AsyncNetworkClient, Bind, BindStep, LocalBoxFuture, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
@@ -62,18 +62,33 @@ pub struct Client<S> {
 struct RouteGuard<'a, S: AsyncRead + AsyncWrite + Unpin> {
     mux: &'a RefCell<Mux<S>>,
     id: u32,
-    /// Whether to abandon the request: the final response has not come, and it is neither a bind nor StartTLS.
-    abandon: bool,
+    dropped: OnDrop,
+}
+
+/// What dropping an exchange does.
+#[derive(Clone, Copy)]
+enum OnDrop {
+    /// The final response came.
+    Finish,
+    /// Nothing: the request goes on without this guard.
+    Keep,
+    /// It has not: ask the server to stop.
+    Abandon,
+    /// A bind or StartTLS without its answer, which cannot be abandoned (RFC 4511 4.11): the identity and the
+    /// protection of the connection are unknown, so it takes no more requests.
+    Close,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Drop for RouteGuard<'_, S> {
     fn drop(&mut self) {
         if let Ok(mut mux) = self.mux.try_borrow_mut() {
-            if self.abandon {
-                mux.abandon(self.id);
-            } else {
-                mux.finish(self.id);
+            match self.dropped {
+                OnDrop::Finish => {}
+                OnDrop::Keep => return,
+                OnDrop::Abandon => return mux.abandon(self.id),
+                OnDrop::Close => mux.close("a bind or StartTLS was given up before the server answered it"),
             }
+            mux.finish(self.id);
         }
     }
 }
@@ -137,7 +152,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// through `network` (a KDC proxy client in a browser; [`NoNetwork`] when none is needed). A security layer
     /// the bind negotiates protects every message after it. A bind on a bound connection (a rebind) replaces its
     /// identity and layer; when the server refuses it, the connection is anonymous and, as Active Directory does,
-    /// without security layer.
+    /// without security layer. A bind given up before the server's answer (this future dropped) closes the client,
+    /// for every handle: nobody knows the connection's identity.
     pub async fn bind(&mut self, mut bind: Bind, network: &dyn AsyncNetworkClient) -> Result<LdapResult> {
         let mut request = bind.start_async(network).await?;
         loop {
@@ -177,8 +193,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         self.bind(Bind::simple(name, password.as_bytes())?, &NoNetwork).await
     }
 
-    /// Sends a request and returns every message answering it, the final response last.
+    /// Sends a request and returns every message answering it, the final response last. Refuses what has no
+    /// response (unbind, abandon) and what changes the connection (a bind, StartTLS): those have their methods.
     pub async fn request(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+        if let Some(reason) = request_refusal(&op) {
+            return Err(Error::Protocol(reason.to_owned()));
+        }
         self.exchange(op, controls).await
     }
 
@@ -270,7 +290,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// An extended operation; its response, which succeeded.
     pub async fn extended(&mut self, request: ExtendedRequest, controls: Vec<Control>) -> Result<ExtendedResponse> {
-        let messages = self.exchange(ProtocolOp::ExtendedRequest(request), controls).await?;
+        let messages = self.request(ProtocolOp::ExtendedRequest(request), controls).await?;
         match messages.into_iter().last() {
             Some(LdapMessage {
                 protocol_op: ProtocolOp::ExtendedResponse(response),
@@ -402,15 +422,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             let Some((found, returned)) = entry.ranged_attribute(attribute) else {
                 return Ok(values);
             };
+            let follows =
+                returned.low == low && returned.high.is_none_or(|high| high >= low && !found.values.is_empty());
+            if !follows {
+                return Err(Error::Protocol(format!(
+                    "the range {returned} of {attribute} does not go on from {low}"
+                )));
+            }
             values.extend(found.values.iter().cloned());
             match returned.high {
                 None => return Ok(values),
-                Some(high) if high >= low && !found.values.is_empty() => low = high.saturating_add(1),
-                Some(_) => {
-                    return Err(Error::Protocol(format!(
-                        "the range {returned} of {attribute} does not go on from {low}"
-                    )));
-                }
+                Some(high) => low = high.saturating_add(1),
             }
         }
     }
@@ -562,10 +584,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             .mux
             .borrow_mut()
             .enqueue(ProtocolOp::SearchRequest(request), controls, true)?;
-        if let Err(error) = self.flush().await {
-            self.mux.borrow_mut().finish(id);
-            return Err(error);
-        }
+        // Given up while it is being sent, the search is abandoned: the caller does not have its ID.
+        let mut guard = RouteGuard {
+            mux: &self.mux,
+            id,
+            dropped: OnDrop::Abandon,
+        };
+        self.flush().await?;
+        guard.dropped = OnDrop::Keep;
         Ok(id)
     }
 
@@ -598,16 +624,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// Sends a request and reads messages until the final response to it.
     async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
         let searching = matches!(op, ProtocolOp::SearchRequest(_));
-        let abandon = match &op {
-            ProtocolOp::BindRequest(_) => false,
-            ProtocolOp::ExtendedRequest(request) => request.request_name != ironldap_pdu::extended::START_TLS_OID,
-            _ => true,
+        let dropped = match &op {
+            ProtocolOp::BindRequest(_) => OnDrop::Close,
+            ProtocolOp::ExtendedRequest(request) if request.request_name == ironldap_pdu::extended::START_TLS_OID => {
+                OnDrop::Close
+            }
+            _ => OnDrop::Abandon,
         };
         let id = self.mux.borrow_mut().enqueue(op, controls, true)?;
         let mut guard = RouteGuard {
             mux: &self.mux,
             id,
-            abandon,
+            dropped,
         };
         let mut messages = Vec::new();
         loop {
@@ -621,7 +649,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             };
             messages.push(message);
             if last {
-                guard.abandon = false;
+                guard.dropped = OnDrop::Finish;
                 return Ok(messages);
             }
         }

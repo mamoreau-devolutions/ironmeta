@@ -432,6 +432,8 @@ pub(crate) enum Command {
     Abandon { id: u32, message_id: u32 },
     /// Sends an unbind request and closes the connection.
     Unbind { message_id: u32 },
+    /// Closes the connection at once, for this reason.
+    Close { reason: &'static str },
 }
 
 /// The time the last requests and the unbind request get to leave when the connection closes.
@@ -577,6 +579,7 @@ pub(crate) async fn run<S>(
                 outgoing.finish(&mut framer, &mut writer, message_id).await;
                 break String::from("unbound");
             }
+            Event::Command(Some(Command::Close { reason })) => break String::from(reason),
             Event::Read(Ok(0)) => break String::from("the server closed the connection"),
             Event::Read(Err(e)) => break format!("read failed: {e}"),
             Event::Written(Err(e)) => break format!("write failed: {e}"),
