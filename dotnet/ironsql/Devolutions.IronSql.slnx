@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/Devolutions.IronSql.Pdu/Devolutions.IronSql.Pdu.csproj" />
+  <Project Path="src/Devolutions.IronSql.Tests/Devolutions.IronSql.Tests.csproj" />
+</Solution>

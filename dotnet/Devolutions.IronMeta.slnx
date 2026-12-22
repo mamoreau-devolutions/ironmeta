@@ -8,6 +8,10 @@
     <Project Path="ironldap/src/Devolutions.IronLdap.Pdu/Devolutions.IronLdap.Pdu.csproj" />
     <Project Path="ironldap/src/Devolutions.IronLdap.Tests/Devolutions.IronLdap.Tests.csproj" />
   </Folder>
+  <Folder Name="/ironsql/">
+    <Project Path="ironsql/src/Devolutions.IronSql.Pdu/Devolutions.IronSql.Pdu.csproj" />
+    <Project Path="ironsql/src/Devolutions.IronSql.Tests/Devolutions.IronSql.Tests.csproj" />
+  </Folder>
   <Folder Name="/ironssh/">
     <Project Path="ironssh/src/Devolutions.IronSsh.Pdu/Devolutions.IronSsh.Pdu.csproj" />
     <Project Path="ironssh/src/Devolutions.IronSsh.Crypto/Devolutions.IronSsh.Crypto.csproj" />
