@@ -12,10 +12,10 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy). Next: named pipes |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
 | `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only) |
-| `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | in progress: the server and RPC proxy ends of RPC over HTTP |
+| `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done but for DCOM: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the other interfaces, the dispatch of the test server, the proxy.
+Not started: the other interfaces, the server's side of DCOM, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
@@ -93,6 +93,20 @@ var (state, status) = await rpc.CallAsync(GetState, session, cancellationToken);
 
 `Parameters` takes up to eight types and gives a tuple; `ParametersOf<T>().With(...)` gives a class, for longer lists.
 
+## Serving an interface
+
+`RpcServer` serves these same operations, for tests and for the proxy:
+
+```csharp
+var service = new RpcService(SessionInterface)
+    .Serve(GetState, (call, session) => (State: 4, Status: 0u));
+var server = new RpcServer([service], new RpcServerOptions { Accounts = [new NetworkCredential(user, password, domain)] });
+await server.ListenAsync(listener, cancellationToken);
+```
+
+A service throws `RpcException.Fault` to fail a call. `OpenPipe` gives the server end of a named pipe, for an SMB server to
+join to its own.
+
 ## Differences from Rust
 
 - Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
@@ -114,3 +128,6 @@ var (state, status) = await rpc.CallAsync(GetState, session, cancellationToken);
 - `HttpProxyChannels` takes accounts and an `ISecurityContextFactory` where Rust has `HttpAuthenticator` and
   `HttpAcceptor`.
 - `Accounts` returns a result for every name or RID looked up, however many, and changes no password yet.
+- A service of `RpcServer` is asynchronous, and a named pipe takes the same path as the other connections. A streaming service
+  learns that its client left on every transport; in Rust, on named pipes only. The server authenticates clients with NTLM,
+  alone or in SPNEGO, and not with Kerberos yet.

@@ -1,0 +1,55 @@
+using System.Net;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Ndr;
+using Devolutions.IronMsrpc.Pdu;
+
+namespace Devolutions.IronMsrpc.Server;
+
+/// <summary>What the server offers on its connections.</summary>
+public sealed record RpcServerOptions
+{
+    /// <summary>The transfer syntaxes accepted.</summary>
+    public IReadOnlyList<NdrSyntax> Syntaxes { get; init; } = [NdrSyntax.Ndr20, NdrSyntax.Ndr64];
+
+    /// <summary>
+    /// Accepts a presentation context for any interface: for a proxy that ends the association and leaves the answer to the
+    /// server behind it.
+    /// </summary>
+    public bool AcceptAnyInterface { get; init; }
+
+    /// <summary>
+    /// The bind time features supported. Not security context multiplexing (MS-RPCE 3.3.1.5.2.2): an association has one
+    /// security context, and a second one fails it.
+    /// </summary>
+    public BindTimeFeatures BindTimeFeatures { get; init; } = BindTimeFeatures.KeepConnectionOnOrphan;
+
+    /// <summary>The largest fragment the server sends or receives, <see cref="Bind.MinMaxFragment"/> at least.</summary>
+    public ushort MaxFragment { get; init; } = Bind.DefaultMaxFragment;
+
+    /// <summary>
+    /// The endpoint that the server names in its answer to a bind: a port or a pipe. When null, the port of the listener.
+    /// </summary>
+    public string? SecondaryAddress { get; init; }
+
+    /// <summary>The accounts that may authenticate, with their passwords. Null refuses authenticated binds.</summary>
+    public IReadOnlyList<NetworkCredential>? Accounts { get; init; }
+
+    /// <summary>Creates the security contexts that authenticate clients.</summary>
+    public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+
+    /// <summary>Calls on an association below this level fail with <see cref="RpcStatus.ErrorAccessDenied"/>.</summary>
+    public AuthLevel MinimumAuthLevel { get; init; } = AuthLevel.None;
+
+    /// <summary>
+    /// Hears why a connection ended, when it did not end well, and of the exceptions of the services that are not faults. It
+    /// must not throw.
+    /// </summary>
+    public Action<Exception>? OnFailure { get; init; }
+
+    /// <summary>
+    /// What a client may have the server keep, in bytes, by sending calls during a streaming call. A named pipe may also hold
+    /// that much of its requests, and twice that of its answers.
+    /// </summary>
+    internal int MaxBuffered { get; init; } = Association.MaxStubSize;
+}

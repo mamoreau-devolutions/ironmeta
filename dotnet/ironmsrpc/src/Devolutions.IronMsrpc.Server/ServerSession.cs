@@ -1,0 +1,377 @@
+using System.Threading.Channels;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Pdu;
+
+namespace Devolutions.IronMsrpc.Server;
+
+/// <summary>Serves one connection.</summary>
+internal sealed class ServerSession(RpcServer server, ServerConnection connection, IRpcTransport transport)
+{
+    /// <summary>How many PDUs, or parts of a streaming call, wait for the one that takes them.</summary>
+    private const int BufferLength = 8;
+
+    /// <summary>What an event takes, besides its data.</summary>
+    private const int EventSize = 128;
+
+    private readonly Channel<byte[]> _incoming = Channel.CreateBounded<byte[]>(BufferLength);
+
+    /// <summary>What came and is not handled yet, in order.</summary>
+    private readonly Queue<ServerEvent> _pending = new();
+
+    /// <summary>The wait for the next PDU, which outlives the streaming call that started it.</summary>
+    private Task<bool>? _arrival;
+
+    /// <summary>Serves the connection until its end, then closes the transport.</summary>
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+        // A task of its own reads, so that the end of the connection shows during a streaming call.
+        var reading = ReadAsync(stop.Token);
+        try
+        {
+            await ServeAsync(stop.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(false);
+            await transport.DisposeAsync().ConfigureAwait(false);
+            await reading.ConfigureAwait(false);
+        }
+    }
+
+    private async Task ReadAsync(CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        try
+        {
+            while (await transport.ReceiveAsync(cancellationToken).ConfigureAwait(false) is { } pdu)
+            {
+                await _incoming.Writer.WriteAsync(pdu, cancellationToken).ConfigureAwait(false);
+            }
+
+            _incoming.Writer.TryComplete();
+        }
+        catch (Exception e)
+        {
+            _incoming.Writer.TryComplete(e);
+        }
+    }
+
+    private async Task ServeAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            if (!_pending.TryDequeue(out var next))
+            {
+                if (await ReceiveAsync(cancellationToken).ConfigureAwait(false) is not { } pdu)
+                {
+                    return;
+                }
+
+                foreach (var received in await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false))
+                {
+                    _pending.Enqueue(received);
+                }
+
+                continue;
+            }
+
+            switch (next)
+            {
+                case ServerEvent.Send send:
+                    await transport.SendAsync(send.Pdu, cancellationToken).ConfigureAwait(false);
+                    break;
+                case ServerEvent.Refuse refuse:
+                    var refusal = connection.Refuse(refuse.CallId, refuse.ContextId, refuse.Status);
+                    await transport.SendAsync(refusal, cancellationToken).ConfigureAwait(false);
+                    break;
+                case ServerEvent.Close:
+                    return;
+                case ServerEvent.Call call:
+                    await CallAsync(call.Incoming, cancellationToken).ConfigureAwait(false);
+                    break;
+                case ServerEvent.StreamStart start:
+                    if (!await StreamAsync(start.Incoming, start.IsLast, cancellationToken).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    break;
+                default:
+                    // A part of a call that ended.
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The next PDU; null when the client closed the connection.</summary>
+    private async ValueTask<byte[]?> ReceiveAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            if (_incoming.Reader.TryRead(out var pdu))
+            {
+                return pdu;
+            }
+
+            _arrival ??= _incoming.Reader.WaitToReadAsync(cancellationToken).AsTask();
+            var isOpen = await _arrival.ConfigureAwait(false);
+            _arrival = null;
+            if (!isOpen)
+            {
+                return null;
+            }
+        }
+    }
+
+    private async Task CallAsync(IncomingCall call, CancellationToken cancellationToken)
+    {
+        byte[]? response = null;
+        var status = await RunAsync(
+            call,
+            async service => response = await service
+                .CallAsync(Describe(call), call.Stub, cancellationToken).ConfigureAwait(false),
+            cancellationToken).ConfigureAwait(false);
+        await SendAsync(
+            status is null ? connection.Respond(call, response) : [Fault(call, status.Value)],
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs a call on another thread, as a service may block, which holds up its own connection only. Returns the status of the
+    /// fault when it fails.
+    /// </summary>
+    private Task<uint?> RunAsync(IncomingCall call, Func<IRpcService, Task> run, CancellationToken cancellationToken) =>
+        Task.Run(
+            async () =>
+            {
+                if (server.Find(call.Context.Interface) is not { } service)
+                {
+                    return RpcStatus.NcaSUnkIf;
+                }
+
+                try
+                {
+                    await run(service).ConfigureAwait(false);
+                    return (uint?)null;
+                }
+                catch (RpcException e) when (e.Status != 0)
+                {
+                    return e.Status;
+                }
+                catch (WireFormatException)
+                {
+                    return RpcStatus.RpcXBadStubData;
+                }
+                catch (Exception e)
+                {
+                    if (!cancellationToken.IsCancellationRequested)
+                    {
+                        server.Options.OnFailure?.Invoke(e);
+                    }
+
+                    return RpcStatus.NcaSFaultUnspec;
+                }
+            },
+            CancellationToken.None);
+
+    /// <summary>Runs a streaming call to its end. False when the connection ended meanwhile.</summary>
+    private async Task<bool> StreamAsync(IncomingCall call, bool isLast, CancellationToken cancellationToken)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var input = Channel.CreateBounded<byte[]>(BufferLength);
+        var output = Channel.CreateBounded<byte[]>(BufferLength);
+        var stubInput = new StubInput(input.Reader);
+        var stopped = stop.Token;
+        var worker = RunStreamingAsync();
+        try
+        {
+            // Parts that the service has not taken yet: they go to it while its output is sent, so that a service that writes
+            // before it read everything never waits for the driver while the driver waits for it.
+            var backlog = new Queue<byte[]>();
+            backlog.Enqueue(call.Stub);
+            var isRequestDone = isLast;
+            var isOpen = true;
+            var response = connection.StartResponse(call);
+
+            // What came of this call while another one was streaming.
+            var others = _pending.ToArray();
+            _pending.Clear();
+            var waiting = 0L;
+            if (Handle(others))
+            {
+                await AbandonAsync().ConfigureAwait(false);
+            }
+
+            Task<bool>? room = null;
+            Task<bool>? produced = null;
+            while (true)
+            {
+                while (backlog.TryPeek(out var part) && input.Writer.TryWrite(part))
+                {
+                    backlog.Dequeue();
+                }
+
+                if (isRequestDone && backlog.Count == 0)
+                {
+                    stubInput.IsComplete = true;
+                    input.Writer.TryComplete();
+                }
+
+                room = backlog.Count == 0 ? null : room ?? input.Writer.WaitToWriteAsync(cancellationToken).AsTask();
+                produced ??= output.Reader.WaitToReadAsync(cancellationToken).AsTask();
+
+                // Once this call has its whole request, the client can wait for it to end.
+                var reads = isOpen && backlog.Count < BufferLength
+                    && !(isRequestDone && waiting > server.Options.MaxBuffered);
+                if (reads)
+                {
+                    _arrival ??= _incoming.Reader.WaitToReadAsync(cancellationToken).AsTask();
+                }
+
+                await Task.WhenAny(new[] { produced, room, reads ? _arrival : null }.OfType<Task>()).ConfigureAwait(false);
+                if (room is { IsCompleted: true })
+                {
+                    room = null;
+                }
+
+                if (produced.IsCompleted)
+                {
+                    if (!await produced.ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    produced = null;
+                    if (output.Reader.TryRead(out var part) && response is not null)
+                    {
+                        await SendAsync(connection.ResponsePart(response, part), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (!reads || _arrival is not { IsCompleted: true })
+                {
+                    continue;
+                }
+
+                isOpen = await _arrival.ConfigureAwait(false);
+                _arrival = null;
+                if (!isOpen)
+                {
+                    await AbandonAsync().ConfigureAwait(false);
+                }
+                else if (_incoming.Reader.TryRead(out var pdu))
+                {
+                    if (Handle(await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false)))
+                    {
+                        await AbandonAsync().ConfigureAwait(false);
+                    }
+
+                    if (waiting > server.Options.MaxBuffered && !isRequestDone)
+                    {
+                        throw new WireFormatException("too many calls sent during a streaming call");
+                    }
+                }
+            }
+
+            var status = await worker.ConfigureAwait(false);
+            if (response is not null)
+            {
+                await SendAsync(
+                    status is null ? connection.FinishResponse(response, default) : [Fault(call, status.Value)],
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return isOpen;
+
+            // Takes the parts of this call, and keeps the rest for later. True when the client gave up the call.
+            bool Handle(IReadOnlyList<ServerEvent> events)
+            {
+                var isAborted = false;
+                foreach (var received in events)
+                {
+                    switch (received)
+                    {
+                        case ServerEvent.StreamPart part when part.CallId == call.CallId && !isRequestDone:
+                            backlog.Enqueue(part.Stub);
+                            isRequestDone = part.IsLast;
+                            break;
+                        case ServerEvent.StreamAborted aborted when aborted.CallId == call.CallId && !isRequestDone:
+                            isAborted = isRequestDone = true;
+                            break;
+                        default:
+                            waiting += SizeOf(received);
+                            _pending.Enqueue(received);
+                            break;
+                    }
+                }
+
+                return isAborted;
+            }
+
+            async Task AbandonAsync()
+            {
+                response = null;
+                isRequestDone = true;
+                backlog.Clear();
+                output.Writer.TryComplete();
+                await stop.CancelAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            // After a failure, the service learns that nobody listens.
+            await stop.CancelAsync().ConfigureAwait(false);
+            input.Writer.TryComplete();
+            output.Writer.TryComplete();
+        }
+
+        async Task<uint?> RunStreamingAsync()
+        {
+            try
+            {
+                return await RunAsync(
+                    call,
+                    service => service.CallStreamingAsync(Describe(call), stubInput, new StubOutput(output.Writer), stopped),
+                    stopped).ConfigureAwait(false);
+            }
+            finally
+            {
+                output.Writer.TryComplete();
+            }
+        }
+    }
+
+    private static int SizeOf(ServerEvent received) => EventSize + received switch
+    {
+        ServerEvent.Send send => send.Pdu.Length,
+        ServerEvent.StreamPart part => part.Stub.Length,
+        ServerEvent.Call call => call.Incoming.Stub.Length,
+        ServerEvent.StreamStart start => start.Incoming.Stub.Length,
+        _ => 0,
+    };
+
+    private RpcCall Describe(IncomingCall call) => new()
+    {
+        Interface = call.Context.Interface,
+        Opnum = call.Opnum,
+        CallId = call.CallId,
+        Syntax = call.Context.Syntax,
+        Object = call.Object,
+        Client = connection.ClientName,
+        AuthLevel = connection.AuthLevel,
+        IsVerified = call.Verification is not null,
+    };
+
+    private byte[] Fault(IncomingCall call, uint status) => connection.Fault(call.CallId, call.Context.ContextId, status);
+
+    private async Task SendAsync(IReadOnlyList<byte[]> pdus, CancellationToken cancellationToken)
+    {
+        foreach (var pdu in pdus)
+        {
+            await transport.SendAsync(pdu, cancellationToken).ConfigureAwait(false);
+        }
+    }
+}

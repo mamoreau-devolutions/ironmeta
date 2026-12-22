@@ -210,6 +210,20 @@ public sealed class EptMapRequest
 
     public uint MaxTowers { get; init; } = 4;
 
+    /// <summary>What a server receives.</summary>
+    public static EptMapRequest Decode(NdrSyntax syntax, ReadOnlyMemory<byte> stub)
+    {
+        var decoder = new NdrDecoder(syntax, stub);
+        var objectId = decoder.ReadValue(FullValue(Uuid));
+        var tower = decoder.ReadValue(Full(Tower.Ndr)) ?? throw new WireFormatException("ept_map without a tower");
+        return new EptMapRequest(Tower.Decode(tower))
+        {
+            Object = objectId ?? Guid.Empty,
+            EntryHandle = decoder.ReadValue(ContextHandle.Ndr),
+            MaxTowers = decoder.ReadValue(U32),
+        };
+    }
+
     /// <summary>The stub data, each parameter marshaled in turn.</summary>
     public byte[] Encode(NdrSyntax syntax)
     {
@@ -249,5 +263,19 @@ public sealed class EptMapResponse
                 Towers = [.. towers.Items.OfType<byte[]>().Select(octets => Tower.Decode(octets))],
                 Status = status,
             };
+    }
+
+    /// <summary>What a server answers a request for <paramref name="maxTowers"/> with.</summary>
+    public byte[] Encode(NdrSyntax syntax, uint maxTowers)
+    {
+        var encoder = new NdrEncoder(syntax);
+        byte[]?[] towers = [.. Towers.Select(tower => tower.Encode())];
+        encoder.WriteValue(ContextHandle.Ndr, EntryHandle);
+        encoder.WriteValue(U32, (uint)towers.Length);
+        encoder.WriteValue(
+            ConformantVarying(Full(Tower.Ndr)),
+            new ConformantVaryingArray<byte[]?>(towers, Math.Max(maxTowers, (uint)towers.Length)));
+        encoder.WriteValue(U32, Status);
+        return encoder.ToArray();
     }
 }
