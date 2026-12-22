@@ -215,6 +215,54 @@ async fn run_with(args: Vec<String>, password: &str, new_password: &str) -> Outp
     .unwrap()
 }
 
+/// A reader that closes the pipe early, such as `| head -1`: a search stops quietly, and an LDIF file still applies
+/// to its end.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_output() {
+    let port = start().await;
+    let run_closed = |args: Vec<String>| {
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_ironldap"))
+                .args(args)
+                .env("IRONLDAP_PASSWORD", PASSWORD)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stdout.take());
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success() && !stderr.contains("panicked"), "{stderr}");
+        })
+    };
+    let admin = ["-u", "EXAMPLE\\admin", "--auth", "ntlm"];
+    let mut search = args(&["search", &format!("ldap://127.0.0.1:{port}/{BASE}??sub")]);
+    search.extend(args(&admin));
+    run_closed(search).await.unwrap();
+
+    let file = std::env::temp_dir().join(format!("ironldap-closed-{}-{port}.ldif", std::process::id()));
+    std::fs::write(
+        &file,
+        format!("dn: CN=User0,{BASE}\nchangetype: delete\n\ndn: CN=User1,{BASE}\nchangetype: delete\n"),
+    )
+    .unwrap();
+    let mut modify = args(&["modify", &format!("ldap://127.0.0.1:{port}/"), file.to_str().unwrap()]);
+    modify.extend(args(&admin));
+    let applied = run_closed(modify).await;
+    std::fs::remove_file(&file).unwrap();
+    applied.unwrap();
+    let mut search = args(&[
+        "search",
+        &format!("ldap://127.0.0.1:{port}/{BASE}??sub?(objectClass=user)"),
+    ]);
+    search.extend(args(&admin));
+    let left = stdout(&run(search).await);
+    assert!(
+        !left.contains("CN=User0") && !left.contains("CN=User1") && left.contains("CN=User2"),
+        "{left}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn passwd() {
     let port = start().await;
@@ -224,9 +272,22 @@ async fn passwd() {
         command.extend(args(extra));
         command
     };
-    // Without the sealing layer the server refuses.
+    // Without the sealing layer the password does not leave.
     let output = run_with(ntlm(&["--plain"]), PASSWORD, "N3w-pass!").await;
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("in clear"), "{stderr}");
+    // Nor after a simple bind in clear, which the user asked for.
+    let name = format!("CN=Admin,{BASE}");
+    let output = run_with(
+        args(&["passwd", &url, "-u", &name, "--auth", "simple"]),
+        PASSWORD,
+        "N3w-pass!",
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("new password in clear"), "{stderr}");
     let output = run_with(ntlm(&[]), PASSWORD, "N3w-pass!").await;
     assert_eq!(stdout(&output), format!("changed the password of CN=Admin,{BASE}\n"));
     // The old password no longer binds; the new one resets it back.

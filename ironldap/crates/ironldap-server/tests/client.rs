@@ -1567,6 +1567,176 @@ async fn fast_bind() {
     bound.unbind().unwrap();
 }
 
+/// What comes in clear with the response of a bind that set up a security layer is not from the server: it must not
+/// become part of what the layer then decrypts. Someone on the network appends a truncated response, whose
+/// missing end the next one from the server would supply.
+#[tokio::test]
+async fn clear_bytes_after_a_sealed_bind() {
+    use ironldap_pdu::{ExtendedResponse, LdapMessage, LdapResult, ProtocolOp, decode_exact, encode_vec, message_len};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let through = listener.local_addr().unwrap().port();
+    let who_am_i = |id: u32, identity: Vec<u8>| {
+        let response = ExtendedResponse {
+            result: LdapResult::success(),
+            response_name: None,
+            response_value: Some(identity),
+        };
+        encode_vec(&LdapMessage::new(id, ProtocolOp::ExtendedResponse(response))).unwrap()
+    };
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+        let mut buffer = Vec::new();
+        loop {
+            if from_server.read_buf(&mut buffer).await.unwrap() == 0 {
+                return;
+            }
+            let mut bound = None;
+            let mut at = 0;
+            while let Ok(len) = message_len(&buffer[at..])
+                && buffer.len() - at >= len
+            {
+                let message = decode_exact::<LdapMessage>(&buffer[at..at + len]).unwrap();
+                if matches!(&message.protocol_op, ProtocolOp::BindResponse(r) if r.result.is_success()) {
+                    bound = Some(message.message_id);
+                }
+                at += len;
+            }
+            if let Some(id) = bound {
+                // As long as the response to come, which is then the end of the identity.
+                let missing = who_am_i(id + 1, format!("dn:{ADMIN}").into_bytes()).len();
+                let forged = who_am_i(id + 1, [b"dn:CN=Forged,".to_vec(), vec![b'x'; missing]].concat());
+                buffer.extend_from_slice(&forged[..forged.len() - missing]);
+                to_client.write_all(&buffer).await.unwrap();
+                let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                return;
+            }
+            to_client.write_all(&buffer[..at]).await.unwrap();
+            buffer.drain(..at);
+        }
+    });
+    let ntlm = Auth::Sasl(Credentials::new("EXAMPLE\\Admin", PASSWORD).with_package(SspiPackage::Ntlm));
+    let client = connect(through, ntlm).await.unwrap();
+    assert!(client.has_sasl_layer());
+    let response = client
+        .extended(ironldap_pdu::ExtendedRequest::who_am_i(), Vec::new())
+        .await;
+    assert!(response.is_err(), "{response:?}");
+}
+
+/// Passwords set with other things, as on a domain controller: in an add, in a modify that also changes another
+/// attribute, in a batch and in the restore of a deleted account, over a sealed connection; none reads back, and
+/// a failed modify leaves the password history alone.
+#[tokio::test]
+async fn passwords_with_other_changes() {
+    use ironldap_pdu::ad::{ShowDeleted, UNICODE_PWD, encode_unicode_pwd};
+    use ironldap_pdu::{AddRequest, Control, ProtocolOp};
+
+    let (server, port) = start(ServerConfig {
+        password_history: 2,
+        ..ServerConfig::default()
+    })
+    .await;
+    let ntlm = |user: &str, password: &str| {
+        Auth::Sasl(Credentials::new(format!("EXAMPLE\\{user}"), password).with_package(SspiPackage::Ntlm))
+    };
+    let client = connect(port, ntlm("Admin", PASSWORD)).await.unwrap();
+    let dn = format!("CN=New,CN=Users,{BASE}");
+    let pwd = |password: &str| PartialAttribute::new(UNICODE_PWD, [encode_unicode_pwd(password)]);
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["user"]),
+            PartialAttribute::new("sAMAccountName", ["new"]),
+            pwd("First-1"),
+        ],
+    };
+    let modify = |password: &str, change: Change| ModifyRequest {
+        object: dn.clone(),
+        changes: vec![Change::new(ModifyOperation::Replace, pwd(password)), change],
+    };
+    let describe = |text: &str| Change::new(ModifyOperation::Replace, PartialAttribute::new("description", [text]));
+    let hidden = |step: &str| {
+        let (step, dn) = (step.to_owned(), dn.clone());
+        let search = client.search(
+            SearchRequest::new(dn, SearchScope::BaseObject, Filter::default()),
+            Vec::new(),
+        );
+        async move {
+            let (entries, _) = search.await.unwrap().collect().await.unwrap();
+            assert!(entries[0].attribute(UNICODE_PWD).is_none(), "{step}");
+        }
+    };
+    // Not in clear.
+    let plain = connect(port, admin()).await.unwrap();
+    let error = plain.add(add.clone(), Vec::new()).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM));
+    client.add(add, Vec::new()).await.unwrap();
+    hidden("add").await;
+    connect(port, ntlm("new", "First-1")).await.unwrap();
+
+    client
+        .modify(modify("Second-1", describe("a")), Vec::new())
+        .await
+        .unwrap();
+    hidden("modify").await;
+    connect(port, ntlm("new", "Second-1")).await.unwrap();
+    // The other change fails: the password stays.
+    let missing = Change::new(ModifyOperation::Delete, PartialAttribute::new("title", ["none"]));
+    client.modify(modify("Third-1", missing), Vec::new()).await.unwrap_err();
+    connect(port, ntlm("new", "Second-1")).await.unwrap();
+
+    // The history is still the current password and the one before.
+    let error = client.change_password(&dn, "Second-1", "First-1").await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::CONSTRAINT_VIOLATION), "{error}");
+
+    let request = ProtocolOp::ModifyRequest(modify("Third-1", describe("b")));
+    let batch = client.batch(vec![(request, Vec::new())]).await.unwrap();
+    assert!(batch.failure().is_none(), "{:?}", batch.messages);
+    hidden("batch").await;
+    connect(port, ntlm("new", "Third-1")).await.unwrap();
+    let entry = server.with_directory(|d| d.get(&dn).cloned()).unwrap();
+    assert_eq!(entry.values("description"), [b"b"]);
+
+    client.delete(&dn, Vec::new()).await.unwrap();
+    let show = || Control::from_value(&ShowDeleted, true).unwrap();
+    let request = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::parse("(isDeleted=TRUE)").unwrap(),
+    );
+    let (deleted, _) = client
+        .search(request, vec![show()])
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let restore = ModifyRequest {
+        object: deleted[0].object_name.clone(),
+        changes: vec![
+            Change::new(
+                ModifyOperation::Delete,
+                PartialAttribute::new("isDeleted", Vec::<String>::new()),
+            ),
+            Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("distinguishedName", [dn.as_str()]),
+            ),
+            Change::new(ModifyOperation::Replace, pwd("Fourth-1")),
+        ],
+    };
+    client.modify(restore, vec![show()]).await.unwrap();
+    hidden("restore").await;
+    connect(port, ntlm("new", "Fourth-1")).await.unwrap();
+}
+
 /// Dynamic objects ([RFC 2589]), as on a domain controller: added with `dynamicObject` and an `entryTTL`, the
 /// object reads back with the time to live left (asked for by name); a TTL refresh grants what it asks, at
 /// least 900 seconds; a refresh of an object that is not dynamic fails with `objectClassViolation`.
@@ -1608,6 +1778,20 @@ async fn dynamic_objects() {
     assert_eq!(client.ttl_refresh(&dn, 2000).await.unwrap(), 2000);
     assert!((1990..=2000).contains(&ttl(&read(&["entryTTL"]).await)));
     assert_eq!(client.ttl_refresh(&dn, 10).await.unwrap(), 900);
+    // A modify of entryTTL refreshes too, with the same least value.
+    for (asked, granted) in [("3000", 2990..=3000), ("10", 890..=900)] {
+        let modify = ModifyRequest {
+            object: dn.clone(),
+            changes: vec![Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("entryTTL", [asked]),
+            )],
+        };
+        client.modify(modify, Vec::new()).await.unwrap();
+        let entry = read(&["entryTTL"]).await;
+        assert!(granted.contains(&ttl(&entry)), "{asked}: {}", ttl(&entry));
+        assert!(read(&[]).await.attribute("entryTTL").is_none());
+    }
     let refused = client.ttl_refresh(&format!("CN=Users,{BASE}"), 1000).await.unwrap_err();
     assert_eq!(refused.result_code(), Some(ResultCode::OBJECT_CLASS_VIOLATION));
     client.unbind().unwrap();

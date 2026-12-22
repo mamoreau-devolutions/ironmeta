@@ -759,6 +759,63 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
 }
 
+/// A server closes connections (Active Directory, after 15 idle minutes): the proxy opens and binds another one for the
+/// client's next request or bind. On a connection the caller gave, there is no other: the client's bind fails.
+#[tokio::test]
+async fn credential_injection_after_the_server_closed() {
+    use std::time::Duration;
+
+    let (server, _) = start_server(None).await;
+    // Forwards to the server, each connection until told to cut it.
+    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forwarded = forwarder.local_addr().unwrap().port();
+    let cut = Arc::new(tokio::sync::Notify::new());
+    let cutting = Arc::clone(&cut);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = forwarder.accept().await else {
+                continue;
+            };
+            let cut = Arc::clone(&cutting);
+            tokio::spawn(async move {
+                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    () = cut.notified() => {}
+                }
+            });
+        }
+    });
+    let close = || async {
+        cut.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    };
+    let upstream = client_config(forwarded, TlsMode::None, None, simple());
+    let (port, _) = start_terminating_proxy(ProxyConfig::new(upstream.clone())).await;
+    let to_proxy = client_config(port, TlsMode::None, None, gateway("token"));
+    let client = common::connect(&to_proxy).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+        close().await;
+    }
+    client.rebind(gateway("token")).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", forwarded)).await.unwrap();
+    let (client_side, proxy_side) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let config = ProxyConfig::new(upstream);
+        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        proxy::terminate_streams(proxy_side, stream, &config, accept, forward).await
+    });
+    let client = Client::connect_with_stream(client_side, &to_proxy).await.unwrap();
+    assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
+    close().await;
+    let error = client.rebind(gateway("token")).await.unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
+}
+
 /// Credential injection has at most `max_requests_in_flight` requests of a client at the server; the next ones
 /// wait their turn, and an abandon makes room.
 #[tokio::test]
@@ -880,6 +937,15 @@ impl proxy::Authenticator for Mapper {
         }
     }
 
+    /// Not the `operator` of another domain, nor `barred`.
+    fn authenticate_account(&mut self, identity: &proxy::ClientIdentity) -> Result<(), LdapResult> {
+        match (identity.domain.as_str(), identity.name.as_str()) {
+            ("GATEWAY", "barred") => Err(LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "barred")),
+            ("GATEWAY", _) => Ok(()),
+            _ => Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "unknown domain")),
+        }
+    }
+
     fn upstream_auth(&mut self, identity: &proxy::ClientIdentity) -> Result<Option<Auth>, LdapResult> {
         self.0.lock().unwrap().push(identity.clone());
         match identity.name.as_str() {
@@ -926,6 +992,7 @@ async fn credential_injection_by_identity() {
             NtlmUser::new("operator", "operator-secret"),
             NtlmUser::new("viewer", "viewer-secret"),
             NtlmUser::new("intruder", "intruder-secret"),
+            NtlmUser::new("barred", "barred-secret"),
         ],
     ));
     let config = Arc::new(config);
@@ -982,6 +1049,21 @@ async fn credential_injection_by_identity() {
         assert_eq!(client.who_am_i().await.unwrap(), admin, "{tls:?}");
         client.unbind().unwrap();
     }
+
+    // The same account name and password in another domain is another account, with either NTLM bind.
+    let elsewhere = Credentials::new("OTHER\\operator", "operator-secret").with_package(SspiPackage::Ntlm);
+    for auth in [Auth::Sasl(elsewhere.clone()), Auth::Sicily(elsewhere)] {
+        let error = common::connect(&client_config(plain, TlsMode::None, None, auth))
+            .await
+            .unwrap_err();
+        assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
+    }
+
+    // An account the authenticator refuses, though its password is right.
+    let error = common::connect(&client_config(plain, TlsMode::None, None, ntlm("barred")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM), "{error}");
 
     // A verified client without server credentials is refused, and the server never sees it.
     let error = common::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))

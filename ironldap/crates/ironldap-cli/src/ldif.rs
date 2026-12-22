@@ -24,8 +24,10 @@ impl Record {
     }
 }
 
-/// Parses the change records of an LDIF file. Records without a `changetype` are additions.
+/// Parses the change records of an LDIF file. Records without a `changetype` are additions. A byte order mark,
+/// which Windows editors and PowerShell write, is skipped.
 pub(crate) fn parse(text: &str) -> Result<Vec<Record>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = Vec::new();
     for (number, lines) in records_of(text) {
         let record = parse_record(&lines).map_err(|e| format!("record at line {number}: {e}"))?;
@@ -235,6 +237,12 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_order_mark() {
+        let records = parse("\u{feff}dn: CN=Bob,DC=x\nchangetype: delete\n").unwrap();
+        assert!(matches!(records.as_slice(), [Record::Delete(dn)] if dn == "CN=Bob,DC=x"));
+    }
 
     #[test]
     fn records() {

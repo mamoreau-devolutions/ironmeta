@@ -35,11 +35,11 @@ impl Authenticator for Accounts {
         Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "Kerberos only"))
     }
 
-    fn authenticate_account(&mut self, account: &str) -> Result<(), LdapResult> {
+    fn authenticate_account(&mut self, identity: &proxy::ClientIdentity) -> Result<(), LdapResult> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(account.to_owned());
+            .push(identity.name.clone());
         Ok(())
     }
 

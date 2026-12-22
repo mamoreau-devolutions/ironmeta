@@ -223,7 +223,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
             match step? {
                 BindStep::Send(next) => request = next,
                 BindStep::Done(bound) => {
-                    self.framer.layer = bound.security_layer;
+                    // Bytes already received after the response go through the layer: taken as clear LDAP, they would
+                    // let anyone on the network put a message, or the start of one, before what it decrypts.
+                    self.framer.replace_layer(bound.security_layer);
                     return Ok(());
                 }
             }

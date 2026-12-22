@@ -500,6 +500,81 @@ async fn passwords() {
     outcome.unwrap();
 }
 
+/// Passwords set with other things on a domain controller: in the add of an enabled account, in a modify that also
+/// changes another attribute, and in a batch, over a sealed NTLM connection; none reads back.
+#[tokio::test]
+async fn passwords_with_other_changes() {
+    use ironldap_pdu::ad::{UNICODE_PWD, encode_unicode_pwd};
+    use ironldap_pdu::{AddRequest, Change, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    let admin = Client::connect(&config).await.unwrap();
+    let base = admin.root_dse().await.unwrap().default_naming_context.unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let account = format!("ildpa{}", stamp % 1_000_000_000);
+    let dn = format!("CN={account},CN=Users,{base}");
+    let domain = lab.user.split_once('\\').map_or("", |(domain, _)| domain).to_owned();
+    let password = |n: u32| format!("Ir0n-{stamp:x}-{n}!");
+    let pwd = |n: u32| PartialAttribute::new(UNICODE_PWD, [encode_unicode_pwd(&password(n))]);
+    let add = AddRequest {
+        entry: dn.clone(),
+        attributes: vec![
+            PartialAttribute::new("objectClass", ["user"]),
+            PartialAttribute::new("sAMAccountName", [account.as_str()]),
+            PartialAttribute::new("userAccountControl", ["512"]),
+            pwd(1),
+        ],
+    };
+    let modify = |n: u32| ModifyRequest {
+        object: dn.clone(),
+        changes: vec![
+            Change::new(ModifyOperation::Replace, pwd(n)),
+            Change::new(
+                ModifyOperation::Replace,
+                PartialAttribute::new("description", [n.to_string()]),
+            ),
+        ],
+    };
+    admin.add(add, Vec::new()).await.unwrap();
+    let outcome = async {
+        let binds = |n: u32| {
+            let credentials =
+                Credentials::new(format!("{domain}\\{account}"), password(n)).with_package(SspiPackage::Ntlm);
+            let config = ClientConfig::new(&lab.host)
+                .with_port(lab.port)
+                .with_auth(Auth::Sasl(credentials));
+            async move { Client::connect(&config).await?.unbind() }
+        };
+        binds(1).await?;
+        admin.modify(modify(2), Vec::new()).await?;
+        binds(2).await?;
+        let batch = admin
+            .batch(vec![(ProtocolOp::ModifyRequest(modify(3)), Vec::new())])
+            .await?;
+        let failure = batch.failure().map(|(_, result)| result.clone());
+        assert!(failure.is_none(), "{failure:?}");
+        binds(3).await?;
+        let request = SearchRequest::new(&dn, SearchScope::BaseObject, Filter::default())
+            .with_attributes(["description", UNICODE_PWD]);
+        admin.search(request, Vec::new()).await?.collect().await
+    }
+    .await;
+    admin.delete(&dn, Vec::new()).await.unwrap();
+    admin.unbind().unwrap();
+    let (entries, _) = outcome.unwrap();
+    assert_eq!(
+        entries[0].attribute("description").unwrap().first_value(),
+        Some(&b"3"[..])
+    );
+    assert!(entries[0].attribute(UNICODE_PWD).is_none());
+}
+
 /// DirSync on a domain controller, against a user the test creates and deletes: after a synchronization, the
 /// creation, a change of one attribute and the deletion each come back, the change as that attribute only and
 /// the deletion as a tombstone. Every check runs after the user is deleted.
@@ -1743,19 +1818,37 @@ async fn dynamic_objects() {
             .await
             .err()
             .and_then(|e| e.result_code());
-        ironldap_tokio::Result::Ok((created, granted, refreshed, raised, not_dynamic))
+        // A modify of entryTTL refreshes too, with the same least value.
+        let modify = |dn: &str, ttl: &'static str| {
+            let modify = ironldap_pdu::ModifyRequest {
+                object: dn.to_owned(),
+                changes: vec![ironldap_pdu::Change::new(
+                    ironldap_pdu::ModifyOperation::Replace,
+                    PartialAttribute::new("entryTTL", [ttl]),
+                )],
+            };
+            client.modify(modify, Vec::new())
+        };
+        modify(&dn, "3000").await?;
+        let modified = ttl().await?;
+        modify(&dn, "10").await?;
+        let modified = (modified, ttl().await?);
+        ironldap_tokio::Result::Ok((created, granted, refreshed, raised, not_dynamic, modified))
     }
     .await;
     client.delete(&dn, Vec::new()).await.unwrap();
     client.unbind().unwrap();
 
-    let (created, granted, refreshed, raised, not_dynamic) = outcome.unwrap();
+    let (created, granted, refreshed, raised, not_dynamic, modified) = outcome.unwrap();
     assert_eq!(not_dynamic, Some(ironldap_pdu::ResultCode::OBJECT_CLASS_VIOLATION));
     let created = created.expect("entryTTL");
     assert!((990..=1000).contains(&created), "{created}");
     assert_eq!(granted, 2000);
     assert!(refreshed.is_some_and(|t| (1990..=2000).contains(&t)), "{refreshed:?}");
     assert_eq!(raised, 900);
+    let (longer, least) = modified;
+    assert!(longer.is_some_and(|t| (2990..=3000).contains(&t)), "{longer:?}");
+    assert!(least.is_some_and(|t| (890..=900).contains(&t)), "{least:?}");
 }
 
 /// `LDAP_SERVER_SD_FLAGS_OID` on a domain controller: a search for `nTSecurityDescriptor` returns the parts of

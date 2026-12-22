@@ -323,6 +323,17 @@ impl LdapSession {
         Ok(())
     }
 
+    /// Active Directory refuses a password on a connection in clear, but only once it has it.
+    fn check_encrypted(&self) -> Result<(), JsValue> {
+        if self.tls || self.has_security_layer() {
+            Ok(())
+        } else {
+            Err(js_error(
+                "without TLS or a security layer, the password would go in clear",
+            ))
+        }
+    }
+
     /// A handle of this call's own on the connection.
     fn client(&self) -> Result<Handle, JsValue> {
         let own = self.client.borrow();
@@ -472,6 +483,7 @@ impl LdapSession {
     /// (TLS, or a sealing SASL bind).
     #[wasm_bindgen(js_name = changePassword)]
     pub async fn change_password(&self, dn: String, old_password: String, new_password: String) -> Result<(), JsValue> {
+        self.check_encrypted()?;
         self.client()?
             .change_password(&dn, &old_password, &new_password)
             .await
@@ -482,6 +494,7 @@ impl LdapSession {
     /// password history applies as to a change (`LDAP_SERVER_POLICY_HINTS_OID`).
     #[wasm_bindgen(js_name = resetPassword)]
     pub async fn reset_password(&self, dn: String, new_password: String, enforce_history: bool) -> Result<(), JsValue> {
+        self.check_encrypted()?;
         let controls = if enforce_history {
             vec![
                 Control::from_value(

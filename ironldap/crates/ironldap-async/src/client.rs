@@ -354,7 +354,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 
     /// Changes a password in Active Directory, knowing the old one ([`ModifyRequest::change_password`]). The
-    /// connection must be encrypted: TLS, or a SASL layer that seals.
+    /// connection must be encrypted, which this client cannot check: a stream over TLS, or a SASL layer that seals
+    /// ([`Client::has_sasl_layer`]). Otherwise the passwords go in clear, whatever the server answers.
     pub async fn change_password(&mut self, dn: &str, old_password: &str, new_password: &str) -> Result<()> {
         let request = ModifyRequest::change_password(dn, old_password, new_password);
         self.modify(request, Vec::new()).await.map(drop)
@@ -362,7 +363,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Resets a password in Active Directory ([`ModifyRequest::reset_password`]), which needs the "Reset
     /// Password" right on the account; `controls` may carry `LDAP_SERVER_POLICY_HINTS` to enforce the password
-    /// history. The connection must be encrypted.
+    /// history. The connection must be encrypted, as for [`Client::change_password`].
     pub async fn reset_password(&mut self, dn: &str, new_password: &str, controls: Vec<Control>) -> Result<()> {
         let request = ModifyRequest::reset_password(dn, new_password);
         self.modify(request, controls).await.map(drop)

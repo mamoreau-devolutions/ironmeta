@@ -44,6 +44,29 @@ fn first(entry: &JsValue, attribute: &str) -> Option<String> {
     Array::from(&values).get(0).as_string()
 }
 
+/// Without TLS nor a security layer, a password is not sent for the server to refuse.
+#[wasm_bindgen_test]
+async fn passwords_are_not_sent_in_clear() {
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    let session = LdapSession::connect(url, LdapOptions::new()).await.expect("bind");
+    assert!(!session.has_security_layer());
+    let clear = |error: JsValue| {
+        let message = get(&error, "message").as_string().unwrap();
+        assert!(message.contains("in clear"), "{message}");
+    };
+    clear(
+        session
+            .reset_password(ADMIN.to_owned(), "New-p@ss1".to_owned(), false)
+            .await
+            .unwrap_err(),
+    );
+    let change = session.change_password(ADMIN.to_owned(), "Old-p@ss1".to_owned(), "New-p@ss1".to_owned());
+    clear(change.await.unwrap_err());
+    session.close().await.unwrap();
+}
+
 /// Sealed NTLM sessions (`GSS-SPNEGO` and Sicily) against the test server: who am I, a paged search, a modify
 /// read back, an add and a delete.
 #[wasm_bindgen_test]

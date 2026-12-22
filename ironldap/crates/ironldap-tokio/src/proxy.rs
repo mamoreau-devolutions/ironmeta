@@ -352,7 +352,8 @@ pub enum ClientAuthMethod {
     Certificate,
 }
 
-/// A client the proxy authenticated in [`terminate`]: given to [`Authenticator::upstream_auth`].
+/// A client the proxy authenticated in [`terminate`]: given to [`Authenticator::authenticate_account`] and
+/// [`Authenticator::upstream_auth`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub method: ClientAuthMethod,
@@ -372,17 +373,15 @@ pub trait Authenticator: Send {
     /// with [`ProxyConfig::client_sasl`].
     fn authenticate(&mut self, request: &BindRequest) -> core::result::Result<(), LdapResult>;
 
-    /// Accepts a client that a `GSS-SPNEGO` or Sicily bind authenticated as `account` (with
-    /// [`ProxyConfig::client_sasl`]); every account is accepted by default.
-    fn authenticate_account(&mut self, account: &str) -> core::result::Result<(), LdapResult> {
-        let _ = account;
+    /// Accepts a client that a `GSS-SPNEGO`, `GSSAPI` or Sicily bind authenticated (with
+    /// [`ProxyConfig::client_sasl`]); every one is accepted by default. An account name says who it is only with
+    /// [`ClientIdentity::domain`]: a Kerberos ticket may come from any realm the service's domain trusts, whose
+    /// `administrator` is someone else.
+    fn authenticate_account(&mut self, identity: &ClientIdentity) -> core::result::Result<(), LdapResult> {
+        let _ = identity;
         Ok(())
     }
 
-    /// The credentials the proxy binds to the server with for a client it authenticated (after
-    /// [`authenticate`](Self::authenticate) or [`authenticate_account`](Self::authenticate_account) accepted it):
-    /// `None` for [`ProxyConfig::upstream`]'s `auth` (the default), or an error that refuses the client's bind.
-    /// When a client binds again as someone with other credentials, the proxy binds its server connection again.
     /// Accepts a client that binds with SASL `EXTERNAL` and the TLS client certificate `certificate` (DER; the
     /// proxy's TLS verified it, see [`server_tls_config_with_client_ca`](crate::server_tls_config_with_client_ca)),
     /// asking to act as `authorization_id` (empty for the certificate's own identity): returns the client's name
@@ -399,6 +398,10 @@ pub trait Authenticator: Send {
         ))
     }
 
+    /// The credentials the proxy binds to the server with for a client it authenticated (after
+    /// [`authenticate`](Self::authenticate) or [`authenticate_account`](Self::authenticate_account) accepted it):
+    /// `None` for [`ProxyConfig::upstream`]'s `auth` (the default), or an error that refuses the client's bind.
+    /// When a client binds again as someone with other credentials, the proxy binds its server connection again.
     fn upstream_auth(&mut self, identity: &ClientIdentity) -> core::result::Result<Option<Auth>, LdapResult> {
         let _ = identity;
         Ok(None)
@@ -416,7 +419,8 @@ impl<F: FnMut(&BindRequest) -> core::result::Result<(), LdapResult> + Send> Auth
 ///
 /// Until the client binds, it may only read the rootDSE and run StartTLS (answered by the proxy, with
 /// [`ProxyConfig::tls`]). Every request and response goes through `filter`; the responses keep the client's
-/// message ids. When the server connection fails, the requests in flight get `unavailable`.
+/// message ids. When the server connection fails, the requests in flight get `unavailable`; the next request or
+/// bind opens another one, unless the caller gave the connection ([`terminate_streams`]).
 ///
 /// The proxy reaches the server only when it needs to, so that a client that never binds never makes it
 /// authenticate: a rootDSE read before the bind opens the server connection without binding, and a client's
@@ -552,6 +556,8 @@ struct Terminated<'a, A, F> {
     authenticator: A,
     filter: F,
     upstream: Upstream,
+    /// Whether the proxy dials the server, and so can open another connection when one closed.
+    dials: bool,
     /// The credentials [`Authenticator::upstream_auth`] picked for the client, if not `config.upstream.auth`.
     upstream_auth: Option<Auth>,
     /// Whether a bound server connection must bind again, with other credentials, before the client's next use.
@@ -575,7 +581,6 @@ struct Terminated<'a, A, F> {
     /// Bytes from the client as received, and LDAP bytes once the client's security layer unwrapped them.
     raw: Vec<u8>,
     buffer: ReceiveBuffer,
-    /// A client `GSS-SPNEGO` or Sicily bind in progress.
     /// A bind in progress, with its mechanism (`GSS-SPNEGO`, `GSSAPI` or Sicily's package name): a step of
     /// another mechanism starts a new exchange instead of continuing this one.
     negotiation: Option<(String, Acceptor)>,
@@ -592,6 +597,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             config,
             authenticator,
             filter,
+            dials: matches!(upstream, Upstream::Unconnected(None)),
             upstream,
             upstream_auth: None,
             rebind_upstream: false,
@@ -620,6 +626,15 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             .clone()
             .unwrap_or_else(|| self.config.upstream.auth.clone());
         let anonymous_server = matches!(auth, Auth::None);
+        // Servers close idle connections. Kept, the closed one would fail every request from now on.
+        if self.upstream.client().is_some_and(Client::is_closed) {
+            tracing::debug!(self.dials, "the server closed the connection");
+            self.upstream = if self.dials {
+                Upstream::Unconnected(None)
+            } else {
+                Upstream::Failed
+            };
+        }
         match core::mem::replace(&mut self.upstream, Upstream::Failed) {
             Upstream::Unconnected(stream) => {
                 let mut config = self.config.upstream.clone();
@@ -872,7 +887,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         // go out under the old identity, and in clear if the bind sets up a security layer.
         let outstanding: Vec<InFlight> = self.in_flight.drain().map(|(_, request)| request).collect();
         for request in &outstanding {
-            self.abandon(request)?;
+            self.abandon(request);
         }
         self.bound = false;
         let mut next_layer = Some(None);
@@ -975,18 +990,18 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                         },
                     )) => {
                         creds = (!token.is_empty()).then_some(token);
-                        match self.authenticator.authenticate_account(&account) {
+                        let client = ClientIdentity {
+                            method: match package {
+                                AuthPackage::Kerberos => ClientAuthMethod::Kerberos,
+                                AuthPackage::Ntlm => ClientAuthMethod::Ntlm,
+                            },
+                            name: account,
+                            domain,
+                        };
+                        match self.authenticator.authenticate_account(&client) {
                             Ok(()) => {
                                 next_layer = Some(Some(acceptor));
-                                let method = match package {
-                                    AuthPackage::Kerberos => ClientAuthMethod::Kerberos,
-                                    AuthPackage::Ntlm => ClientAuthMethod::Ntlm,
-                                };
-                                identity = Some(ClientIdentity {
-                                    method,
-                                    name: account,
-                                    domain,
-                                });
+                                identity = Some(client);
                                 LdapResult::success()
                             }
                             Err(result) => result,
@@ -1018,18 +1033,21 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
             (Authentication::SicilyResponse(token), Some(sasl)) => {
                 match self.sicily_authenticate(sasl.clone(), token) {
-                    Ok((acceptor, account, domain)) => match self.authenticator.authenticate_account(&account) {
-                        Ok(()) => {
-                            next_layer = Some(Some(acceptor));
-                            identity = Some(ClientIdentity {
-                                method: ClientAuthMethod::Ntlm,
-                                name: account,
-                                domain,
-                            });
-                            LdapResult::success()
+                    Ok((acceptor, account, domain)) => {
+                        let client = ClientIdentity {
+                            method: ClientAuthMethod::Ntlm,
+                            name: account,
+                            domain,
+                        };
+                        match self.authenticator.authenticate_account(&client) {
+                            Ok(()) => {
+                                next_layer = Some(Some(acceptor));
+                                identity = Some(client);
+                                LdapResult::success()
+                            }
+                            Err(result) => result,
                         }
-                        Err(result) => result,
-                    },
+                    }
                     Err(message) => failed(&message),
                 }
             }
@@ -1174,7 +1192,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             ProtocolOp::AbandonRequest(request) => {
                 // The client expects nothing more for it ([RFC 4511] 4.11): it no longer takes room.
                 if let Some(abandoned) = self.in_flight.remove(&request.message_id) {
-                    self.abandon(&abandoned)?;
+                    self.abandon(&abandoned);
                 }
             }
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
@@ -1274,12 +1292,12 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
     }
 
     /// Stops relaying the responses to a request, and abandons it at the server.
-    fn abandon(&mut self, request: &InFlight) -> Result<()> {
+    fn abandon(&mut self, request: &InFlight) {
         request.task.abort();
         if let (Some(upstream), Some(client)) = (request.upstream, self.upstream.client()) {
-            client.abandon(upstream)?;
+            // It fails on a closed connection, where there is nothing left to abandon.
+            let _ = client.abandon(upstream);
         }
-        Ok(())
     }
 
     /// Sends a response from the server to the client, under the client's message id.

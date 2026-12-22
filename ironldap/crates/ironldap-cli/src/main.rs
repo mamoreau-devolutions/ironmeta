@@ -1,9 +1,10 @@
 //! `ironldap`: a small LDAP command-line client.
 
-#![expect(clippy::print_stdout, clippy::print_stderr, reason = "command-line tool")]
+#![expect(clippy::print_stderr, reason = "command-line tool")]
 
 mod ldif;
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 use ironldap::connector::{Credentials, SaslMechanism, SspiBackend, SspiPackage};
@@ -19,6 +20,34 @@ use ironldap::pdu::{
 };
 use ironldap::tokio::{ClientCertificate, ReferralFollower, SearchItem};
 use ironldap::{Auth, Client, ClientConfig, TlsMode};
+
+/// Prints a line of results. Nothing is left to do when nobody reads them: a closed pipe (`| head`) ends the program
+/// quietly, and another failure (a full disk) with an error.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        if let Err(error) = print_line(format_args!($($arg)*)) {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+            eprintln!("error: standard output: {error}");
+            std::process::exit(1);
+        }
+    };
+}
+
+/// Prints a line about something done, whose outcome does not depend on whether anybody reads it.
+macro_rules! report {
+    ($($arg:tt)*) => {
+        let _ = print_line(format_args!($($arg)*));
+    };
+}
+
+/// As `println!`, which panics when it fails.
+fn print_line(line: core::fmt::Arguments<'_>) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()
+}
 
 const USAGE: &str = "\
 Usage: ironldap <command> <ldap-url> [attribute | file] [options]
@@ -433,11 +462,11 @@ async fn check(args: &Args) -> Result<(), String> {
         };
         match client.rebind(auth).await {
             Ok(()) => {
-                println!("valid");
+                report!("valid");
                 Ok(())
             }
             Err(error) if error.result_code() == Some(ResultCode::INVALID_CREDENTIALS) => {
-                println!("invalid");
+                report!("invalid");
                 Err(String::from("invalid credentials"))
             }
             Err(error) => Err(error.to_string()),
@@ -450,7 +479,6 @@ async fn check(args: &Args) -> Result<(), String> {
 
 /// `proxy`: an LDAP proxy in front of the URL's server, until interrupted.
 async fn proxy(args: &Args) -> Result<(), String> {
-    use std::io::Write as _;
     use std::sync::Arc;
 
     use ironldap::connector::{Direction, Verdict};
@@ -484,8 +512,7 @@ async fn proxy(args: &Args) -> Result<(), String> {
         .await
         .map_err(|e| format!("{listen}: {e}"))?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("listening on {address}");
-    let _ = std::io::stdout().flush();
+    report!("listening on {address}");
 
     // Traffic under a SASL security layer passes the relay unseen, rules or not: with rules, refuse it. Clients
     // then bind over TLS, or without a layer (`--plain`). Credential injection terminates binds and sees all.
@@ -571,7 +598,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
         }
         "whoami" => {
             let identity = client.who_am_i().await.map_err(error)?;
-            println!(
+            out!(
                 "{}",
                 if identity.is_empty() {
                     "anonymous"
@@ -664,10 +691,10 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     print_entry(entry);
                 }
                 for url in &followed.followed {
-                    println!("# followed: {url}");
+                    out!("# followed: {url}");
                 }
                 for (urls, error) in &followed.failed {
-                    println!("# not followed: {} ({error})", urls.join(" "));
+                    out!("# not followed: {} ({error})", urls.join(" "));
                 }
                 eprintln!("{} entries", followed.entries.len());
                 return Ok(());
@@ -709,25 +736,25 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     let done = search.done();
                     let view = done.map(|done| find_control::<VlvResponse>(&done.controls));
                     if let Some(Ok(Some(view))) = view {
-                        println!("# view: entry {} of {}", view.target_position, view.content_count);
+                        out!("# view: entry {} of {}", view.target_position, view.content_count);
                     }
                     // An attribute scoped query that could not see every entry says so in its response.
                     let asq = done.map(|done| find_control::<AsqResponse>(&done.controls));
                     if let Some(Ok(Some(asq))) = asq
                         && asq.result != ResultCode::SUCCESS
                     {
-                        println!("# asq: {}", asq.result);
+                        out!("# asq: {}", asq.result);
                     }
                     if args.stats {
                         match done.map(|done| find_control::<GetStatsResponse>(&done.controls)) {
                             Some(Ok(Some(stats))) => print_stats(&stats),
-                            _ => println!("# stats: none returned"),
+                            _ => out!("# stats: none returned"),
                         }
                     }
                 }
             }
             for uris in references {
-                println!("# reference: {}", uris.join(" "));
+                out!("# reference: {}", uris.join(" "));
             }
             eprintln!("{count} entries");
         }
@@ -753,7 +780,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                 return Err(String::from("refresh needs the DN of the dynamic object in the URL"));
             }
             let granted = client.ttl_refresh(dn, ttl).await.map_err(error)?;
-            println!("{granted}");
+            report!("{granted}");
         }
         "passwd" => {
             let new_password = std::env::var("IRONLDAP_NEW_PASSWORD")
@@ -761,6 +788,11 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
             let dn = args.url.dn.as_str();
             if dn.is_empty() {
                 return Err(String::from("passwd needs the DN of the account in the URL"));
+            }
+            if !client.is_tls() && !client.has_sasl_layer() {
+                return Err(String::from(
+                    "passwd would send the new password in clear: use ldaps://, --starttls or a sealed bind",
+                ));
             }
             if args.reset {
                 let request = ModifyRequest::reset_password(dn, &new_password);
@@ -772,13 +804,13 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     controls.push(Control::from_value(&hints, true).map_err(|e| format!("--policy-hints: {e}"))?);
                 }
                 client.modify(request, controls).await.map_err(error)?;
-                println!("reset the password of {dn}");
+                report!("reset the password of {dn}");
             } else {
                 client
                     .change_password(dn, &args.password, &new_password)
                     .await
                     .map_err(error)?;
-                println!("changed the password of {dn}");
+                report!("changed the password of {dn}");
             }
         }
         "modify" => {
@@ -837,7 +869,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                         .ok()
                         .and_then(|id| names.get(id.wrapping_sub(1)))
                         .map_or("?", String::as_str);
-                    println!("{done} {dn}");
+                    report!("{done} {dn}");
                 }
                 return Ok(());
             }
@@ -852,7 +884,7 @@ async fn command(client: &Client, args: &Args) -> Result<(), String> {
                     ldif::Record::ModifyDn(request) => client.modify_dn(request, Vec::new()).await.map(|_| "renamed"),
                 };
                 let done = done.map_err(|e| format!("{dn}: {e}"))?;
-                println!("{done} {dn}");
+                report!("{done} {dn}");
             }
         }
         other => return Err(format!("unknown command {other}")),
@@ -902,7 +934,7 @@ fn print_stats(stats: &GetStatsResponse) {
                 .trim_matches(|c: char| c == '\0' || c.is_whitespace())
                 .to_owned(),
         };
-        println!("# stats: {name}: {value}");
+        out!("# stats: {name}: {value}");
     }
 }
 
@@ -923,7 +955,7 @@ fn print_entry(entry: &SearchResultEntry) {
             print_value(attr_type, value);
         }
     }
-    println!();
+    out!("");
 }
 
 /// Whether `--decode` was given: values are printed by [`print_value`], far from the arguments.
@@ -976,12 +1008,12 @@ fn decoded(attribute: &str, value: &[u8]) -> Option<String> {
 fn print_value(attribute: &str, value: &[u8]) {
     let decode = DECODE.load(core::sync::atomic::Ordering::Relaxed);
     if decode && let Some(text) = decoded(attribute, value) {
-        println!("{attribute}: {text}");
+        out!("{attribute}: {text}");
         return;
     }
     match printable(value, decode) {
-        Some(text) => println!("{attribute}: {text}"),
-        None => println!("{attribute}:: {}", base64(value)),
+        Some(text) => out!("{attribute}: {text}"),
+        None => out!("{attribute}:: {}", base64(value)),
     }
 }
 

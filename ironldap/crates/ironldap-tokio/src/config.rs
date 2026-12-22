@@ -122,7 +122,9 @@ pub struct ClientConfig {
     pub security_layer: SecurityLayer,
     /// Send the `tls-server-end-point` channel binding with SASL binds on TLS connections.
     pub channel_binding: bool,
-    /// Allow a simple bind on a connection without TLS, which sends the password in clear.
+    /// Allow what sends a password in clear on a connection without TLS: a simple bind, and
+    /// [`Client::change_password`](crate::Client::change_password) and
+    /// [`Client::reset_password`](crate::Client::reset_password) without a SASL security layer.
     pub allow_cleartext_password: bool,
     /// Time allowed to open the connection, run the TLS handshake and bind.
     pub connect_timeout: Duration,

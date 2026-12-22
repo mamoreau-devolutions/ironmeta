@@ -432,7 +432,6 @@ impl<'a> Connection<'a> {
 }
 
 impl Connection<'_> {
-    /// Moves the LDAP bytes of `raw` to `plain`, unwrapping complete SASL buffers when the layer is in use.
     /// The largest request the client may send now: more once it is bound.
     fn max_receive(&self) -> usize {
         let config = &self.server.config;
@@ -443,6 +442,7 @@ impl Connection<'_> {
         }
     }
 
+    /// Moves the LDAP bytes of `raw` to `plain`, unwrapping complete SASL buffers when the layer is in use.
     fn unwrap_layer(&mut self, raw: &mut Vec<u8>, plain: &mut ReceiveBuffer) -> io::Result<()> {
         let max = self.max_receive();
         let Some(layer) = self.layer.as_mut() else {
@@ -745,14 +745,15 @@ impl Connection<'_> {
             ProtocolOp::SearchRequest(request) => self.search(id, &request, &controls),
             ProtocolOp::AddRequest(mut request) => {
                 // LDAP_SERVER_SET_OWNER_OID: the owner of the new object's security descriptor.
-                let result = match set_owner(&mut request.attributes, &controls) {
+                let prepared = set_owner(&mut request.attributes, &controls)
+                    .and_then(|()| self.added_password(&mut request.attributes));
+                let result = match prepared {
                     Ok(()) => self.write(|d| d.add(&request.entry, request.attributes)),
                     Err(result) => result,
                 };
                 reply(id, ProtocolOp::AddResponse(result))
             }
             ProtocolOp::DelRequest(request) => {
-                // The tree delete control removes the entry's subtree with it.
                 // The tree delete control removes the entry's subtree with it; the extended one at most so many
                 // objects at a time ([MS-ADTS] 3.1.1.3.4.1.31: between 2 and 16384).
                 let tree = controls.iter().any(|c| c.control_type == LDAP_SERVER_TREE_DELETE_OID);
@@ -772,7 +773,10 @@ impl Connection<'_> {
                 if shows_deleted(&controls) && undelete_request(&request.changes).is_some() =>
             {
                 let result = match undelete_request(&request.changes) {
-                    Some((dn, changes)) => self.write(|d| d.undelete(&request.object, &dn, &changes)),
+                    Some((dn, changes)) => match self.password_changes(&request.object, changes, &controls) {
+                        Ok(changes) => self.write(|d| d.undelete(&request.object, &dn, &changes)),
+                        Err(result) => result,
+                    },
                     None => LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "not a restore"),
                 };
                 reply(id, ProtocolOp::ModifyResponse(result))
@@ -787,10 +791,15 @@ impl Connection<'_> {
                     .any(|c| c.modification.attr_type.eq_ignore_ascii_case(UNICODE_PWD));
                 let result = match self.password_changes(&request.object, request.changes, &controls) {
                     Ok(changes) => self.write(|d| {
-                        if sets_password {
-                            d.remember_password(&request.object);
+                        let replaced = d
+                            .get(&request.object)
+                            .and_then(|entry| entry.values(PASSWORD_ATTRIBUTE).first().cloned())
+                            .filter(|_| sets_password);
+                        d.modify_permissive(&request.object, &changes, permissive)?;
+                        if let Some(replaced) = replaced {
+                            d.remember_password(&request.object, replaced);
                         }
-                        d.modify_permissive(&request.object, &changes, permissive)
+                        Ok(())
                     }),
                     Err(result) => result,
                 };
@@ -881,7 +890,8 @@ impl Connection<'_> {
 
     /// Turns the `unicodePwd` changes of a modify into changes of [`PASSWORD_ATTRIBUTE`], as Active Directory
     /// does ([MS-ADTS] 3.1.1.3.1.5.1): a delete of the old password followed by an add of the new one changes it
-    /// (the old one must match), a replace resets it. Either needs an encrypted connection.
+    /// (the old one must match), a replace resets it. Either needs an encrypted connection, and may come with
+    /// changes of other attributes, which stay as they are.
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     fn password_changes(
@@ -894,30 +904,13 @@ impl Connection<'_> {
         if !changes.iter().any(is_password) {
             return Ok(changes);
         }
-        if !self.tls && !(self.layer.is_some() && self.sealed == Some(true)) {
-            return Err(LdapResult::new(
-                ResultCode::UNWILLING_TO_PERFORM,
-                "0000001F: SvcErr: DSID-031A126C, problem 5003 (WILL_NOT_PERFORM): unicodePwd needs an encrypted \
-                 connection",
-            ));
+        if !self.is_encrypted() {
+            return Err(password_in_clear());
         }
-        let value = |change: &Change| -> Result<String, LdapResult> {
-            match change.modification.values.as_slice() {
-                [value] => decode_unicode_pwd(value)
-                    .ok_or_else(|| LdapResult::new(ResultCode::CONSTRAINT_VIOLATION, "the password is not in quotes")),
-                _ => Err(LdapResult::new(
-                    ResultCode::CONSTRAINT_VIOLATION,
-                    "one password value is needed",
-                )),
-            }
-        };
-        let new_password = match changes.as_slice() {
-            [delete, add]
-                if is_password(delete)
-                    && is_password(add)
-                    && delete.operation == ModifyOperation::Delete
-                    && add.operation == ModifyOperation::Add =>
-            {
+        let (passwords, mut changes): (Vec<Change>, Vec<Change>) = changes.into_iter().partition(is_password);
+        let value = |change: &Change| password_value(&change.modification);
+        let new_password = match passwords.as_slice() {
+            [delete, add] if delete.operation == ModifyOperation::Delete && add.operation == ModifyOperation::Add => {
                 let old_password = value(delete)?;
                 let current = self.server.read(|d| {
                     d.get(dn)
@@ -970,10 +963,29 @@ impl Connection<'_> {
                 ));
             }
         };
-        Ok(vec![Change::new(
+        changes.push(Change::new(
             ModifyOperation::Replace,
             PartialAttribute::new(PASSWORD_ATTRIBUTE, [new_password]),
-        )])
+        ));
+        Ok(changes)
+    }
+
+    /// Turns the `unicodePwd` of an add into [`PASSWORD_ATTRIBUTE`]; it needs an encrypted connection too.
+    fn added_password(&self, attributes: &mut [PartialAttribute]) -> Result<(), LdapResult> {
+        for attribute in attributes {
+            if attribute.attr_type.eq_ignore_ascii_case(UNICODE_PWD) {
+                if !self.is_encrypted() {
+                    return Err(password_in_clear());
+                }
+                *attribute = PartialAttribute::new(PASSWORD_ATTRIBUTE, [password_value(attribute)?]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether TLS or a security layer in use encrypts the connection.
+    fn is_encrypted(&self) -> bool {
+        self.tls || (self.layer.is_some() && self.sealed == Some(true))
     }
 
     /// Whether `password` is in the entry's password history, as long as the configuration keeps.
@@ -1403,7 +1415,8 @@ impl Connection<'_> {
             ..self.server.clone()
         };
         let mut batch = Connection::new(&copy);
-        batch.tls = self.tls;
+        // The batch came through the connection's security layer, if any.
+        batch.tls = self.is_encrypted();
         batch.bound.clone_from(&self.bound);
         let mut messages = Vec::new();
         let mut rolled_back = false;
@@ -2533,6 +2546,25 @@ fn failed_bind(message: &str) -> BindResponse {
 
 fn insufficient_access() -> LdapResult {
     LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, "bind first")
+}
+
+fn password_in_clear() -> LdapResult {
+    LdapResult::new(
+        ResultCode::UNWILLING_TO_PERFORM,
+        "0000001F: SvcErr: DSID-031A126C, problem 5003 (WILL_NOT_PERFORM): unicodePwd needs an encrypted connection",
+    )
+}
+
+/// The password of a `unicodePwd` attribute.
+fn password_value(attribute: &PartialAttribute) -> Result<String, LdapResult> {
+    match attribute.values.as_slice() {
+        [value] => decode_unicode_pwd(value)
+            .ok_or_else(|| LdapResult::new(ResultCode::CONSTRAINT_VIOLATION, "the password is not in quotes")),
+        _ => Err(LdapResult::new(
+            ResultCode::CONSTRAINT_VIOLATION,
+            "one password value is needed",
+        )),
+    }
 }
 
 /// Applies `LDAP_SERVER_SET_OWNER_OID` ([MS-ADTS] 3.1.1.3.4.1.34) to the attributes of an add: the owner of

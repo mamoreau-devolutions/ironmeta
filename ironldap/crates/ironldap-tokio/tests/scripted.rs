@@ -211,6 +211,21 @@ async fn cleartext_simple_bind_is_refused() {
     assert!(matches!(error, Error::Config(_)), "{error}");
 }
 
+/// A password is not sent in clear for the server to refuse: nothing goes out.
+#[tokio::test]
+async fn cleartext_password_change_is_refused() {
+    let (client, mut server) = connect().await;
+    let change = client.change_password("CN=a", "old", "new");
+    let change = tokio::time::timeout(std::time::Duration::from_secs(5), change).await;
+    assert!(matches!(change, Ok(Err(Error::Config(_)))), "{change:?}");
+    let reset = client.reset_password("CN=a", "new");
+    let reset = tokio::time::timeout(std::time::Duration::from_secs(5), reset).await;
+    assert!(matches!(reset, Ok(Err(Error::Config(_)))), "{reset:?}");
+    let search = client.search(search_request(), Vec::new()).await.unwrap();
+    assert!(matches!(server.recv().await.protocol_op, ProtocolOp::SearchRequest(_)));
+    drop(search);
+}
+
 /// A rebind pauses reading after the bind response and resumes once the client has handled it: a response
 /// in the same read still reaches its request. A refused rebind is an error and the connection goes on.
 #[tokio::test]

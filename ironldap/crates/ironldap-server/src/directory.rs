@@ -167,6 +167,33 @@ fn is_dynamic(entry: &Entry) -> bool {
         .any(|class| class.eq_ignore_ascii_case(b"dynamicObject"))
 }
 
+/// Applies the `entryTTL` a client wrote to `entry`, or `default` when it wrote none, at least `min`. A dynamic
+/// object keeps when it expires in place of its `entryTTL`, which searches construct.
+fn set_ttl(entry: &mut Entry, min: u32, default: Option<u32>) -> Result<(), LdapResult> {
+    let written = entry
+        .values("entryTTL")
+        .first()
+        .map(|v| String::from_utf8_lossy(v).parse::<u32>());
+    if written.is_some() && !is_dynamic(entry) {
+        return Err(error(
+            ResultCode::OBJECT_CLASS_VIOLATION,
+            "entryTTL needs the dynamicObject class",
+        ));
+    }
+    let ttl = match written {
+        Some(Ok(ttl)) => ttl.max(min),
+        Some(Err(_)) => return Err(error(ResultCode::INVALID_ATTRIBUTE_SYNTAX, "entryTTL is not a number")),
+        None => match default.filter(|_| is_dynamic(entry)) {
+            Some(ttl) => ttl,
+            None => return Ok(()),
+        },
+    };
+    entry.remove_attribute("entryTTL");
+    entry.remove_attribute(TIME_TO_DIE_ATTRIBUTE);
+    entry.add_value(TIME_TO_DIE_ATTRIBUTE, (now() + u64::from(ttl)).to_string().as_bytes());
+    Ok(())
+}
+
 /// The time to live left to a dynamic object, in seconds, for its constructed `entryTTL`.
 pub(crate) fn entry_ttl(entry: &Entry) -> Option<u64> {
     let dies = entry.values(TIME_TO_DIE_ATTRIBUTE).first()?.clone();
@@ -394,17 +421,10 @@ impl Directory {
             .any(|old| old == password)
     }
 
-    /// Keeps the entry's current password in its history, before a change replaces it.
-    pub(crate) fn remember_password(&mut self, dn: &str) {
-        let Some(key) = dn::normalize(dn) else {
-            return;
-        };
-        if let Some(current) = self
-            .entries
-            .get(&key)
-            .and_then(|e| e.values(PASSWORD_ATTRIBUTE).first().cloned())
-        {
-            self.password_history.entry(key).or_default().push(current);
+    /// Keeps `password`, which a change replaced, in the entry's history.
+    pub(crate) fn remember_password(&mut self, dn: &str, password: Vec<u8>) {
+        if let Some(key) = dn::normalize(dn) {
+            self.password_history.entry(key).or_default().push(password);
         }
     }
 
@@ -490,27 +510,7 @@ impl Directory {
         if let Some((attr, value)) = dn::rdns(dn).first().and_then(|rdn| rdn_value(rdn)) {
             entry.add_value(&attr, value.as_bytes());
         }
-        // A dynamic object keeps when it expires in place of its entryTTL, which searches construct.
-        let ttl = entry
-            .values("entryTTL")
-            .first()
-            .map(|v| String::from_utf8_lossy(v).parse::<u32>());
-        if is_dynamic(&entry) {
-            let ttl = match ttl {
-                None => DEFAULT_TTL,
-                Some(Ok(ttl)) => ttl.max(self.min_ttl()),
-                Some(Err(_)) => return Err(error(ResultCode::INVALID_ATTRIBUTE_SYNTAX, "entryTTL is not a number")),
-            };
-            entry
-                .attributes
-                .retain(|a| !a.attr_type.eq_ignore_ascii_case("entryTTL"));
-            entry.add_value(TIME_TO_DIE_ATTRIBUTE, (now() + u64::from(ttl)).to_string().as_bytes());
-        } else if ttl.is_some() {
-            return Err(error(
-                ResultCode::OBJECT_CLASS_VIOLATION,
-                "entryTTL needs the dynamicObject class",
-            ));
-        }
+        set_ttl(&mut entry, self.min_ttl(), Some(DEFAULT_TTL))?;
         self.touch_all(&key, &entry);
         self.entries.insert(key, entry);
         Ok(())
@@ -799,6 +799,7 @@ impl Directory {
                 }
             }
         }
+        set_ttl(&mut entry, self.min_ttl(), None)?;
         // The modify must not remove the RDN's value (an entry built in code may never have had it).
         let had_rdn = self
             .entries
@@ -995,7 +996,7 @@ mod tests {
     #[test]
     fn password_history_follows_the_entry() {
         let mut directory = directory();
-        directory.remember_password("CN=Bob,DC=x");
+        directory.remember_password("CN=Bob,DC=x", b"old".to_vec());
         let new = change(ModifyOperation::Replace, PASSWORD_ATTRIBUTE, "new");
         directory.modify("CN=Bob,DC=x", &[new]).unwrap();
         directory.modify_dn("CN=Bob,DC=x", "CN=Rob", true, None).unwrap();

@@ -38,6 +38,7 @@ struct Inner {
     next_id: AtomicU32,
     operation_timeout: Option<Duration>,
     tls: bool,
+    allow_cleartext_password: bool,
     sasl_layer: AtomicBool,
     /// What a rebind needs; the lock also keeps rebinds one at a time.
     rebind: tokio::sync::Mutex<RebindContext>,
@@ -144,6 +145,7 @@ impl Client {
                 next_id: AtomicU32::new(next_id),
                 operation_timeout: config.operation_timeout,
                 tls: config.tls.is_tls(),
+                allow_cleartext_password: config.allow_cleartext_password,
                 sasl_layer: AtomicBool::new(sasl_layer),
                 rebind: tokio::sync::Mutex::new(RebindContext {
                     config: config.clone(),
@@ -342,17 +344,30 @@ impl Client {
     }
 
     /// Changes a password in Active Directory, knowing the old one ([`ModifyRequest::change_password`]). The
-    /// connection must be encrypted: TLS, or a SASL layer that seals.
+    /// connection must be encrypted, by TLS or a SASL layer that seals: otherwise this is an error, unless
+    /// [`ClientConfig::allow_cleartext_password`] is set, and nothing is sent.
     pub async fn change_password(&self, dn: impl Into<String>, old_password: &str, new_password: &str) -> Result<()> {
+        self.check_encrypted()?;
         let request = ModifyRequest::change_password(dn, old_password, new_password);
         self.modify(request, Vec::new()).await.map(drop)
     }
 
     /// Resets a password in Active Directory ([`ModifyRequest::reset_password`]), which needs the "Reset
-    /// Password" right on the account. The connection must be encrypted.
+    /// Password" right on the account. The connection must be encrypted, as for [`Client::change_password`].
     pub async fn reset_password(&self, dn: impl Into<String>, new_password: &str) -> Result<()> {
+        self.check_encrypted()?;
         let request = ModifyRequest::reset_password(dn, new_password);
         self.modify(request, Vec::new()).await.map(drop)
+    }
+
+    /// Active Directory refuses a password on a connection in clear, but only once it has it.
+    fn check_encrypted(&self) -> Result<()> {
+        if self.is_tls() || self.has_sasl_layer() || self.inner.allow_cleartext_password {
+            return Ok(());
+        }
+        Err(Error::Config(String::from(
+            "without TLS or a SASL layer the new password would go in clear (allow_cleartext_password)",
+        )))
     }
 
     /// A DirSync search of Active Directory ([MS-ADTS] 3.1.1.3.4.1.3): what changed under `request`'s base (a
