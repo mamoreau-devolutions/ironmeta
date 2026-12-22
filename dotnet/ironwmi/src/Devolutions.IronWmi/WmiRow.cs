@@ -59,11 +59,17 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 
     /// <summary>
     /// A CIM date (<c>20261220084529.557429-300</c>: the offset is in minutes) as a <see cref="DateTimeOffset"/>, or an
-    /// interval (<c>00000001020304.000005:000</c>) as a <see cref="TimeSpan"/>; null when it is neither.
+    /// interval (<c>00000001020304.000005:000</c>, or <c>P1DT2H3M4.000005S</c> as WinRM writes it) as a <see cref="TimeSpan"/>;
+    /// null when it is neither.
     /// </summary>
     public static object? ParseDate(string value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        if (value.StartsWith('P'))
+        {
+            return ParseDuration(value.AsSpan(1));
+        }
+
         if (value.Length != 25 || value[14] != '.' || !Digits(value, 0, 14, out _) || !Digits(value, 15, 6, out var micros)
             || !Digits(value, 22, 3, out var offset))
         {
@@ -154,6 +160,63 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 
     private static bool IsNumber(Type type) => Type.GetTypeCode(type) is >= TypeCode.SByte and <= TypeCode.Decimal
         && !type.IsEnum;
+
+    /// <summary>
+    /// What follows the <c>P</c> of an <c>xs:duration</c>; null when it is not valid, too long, or has years or months, whose
+    /// length varies.
+    /// </summary>
+    private static TimeSpan? ParseDuration(ReadOnlySpan<char> text)
+    {
+        // The parts in order, those before the T first.
+        const string units = "YMDHMS";
+        var (next, isTime, ticks) = (0, false, 0m);
+        if (text.IsEmpty)
+        {
+            return null;
+        }
+
+        while (!text.IsEmpty)
+        {
+            if (text[0] == 'T' && !isTime && text.Length > 1)
+            {
+                (next, isTime) = (3, true);
+                text = text[1..];
+                continue;
+            }
+
+            var length = text.IndexOfAnyExcept("0123456789.");
+            var unit = length < 1 ? -1 : units.AsSpan(0, isTime ? 6 : 3)[next..].IndexOf(text[length]);
+
+            // 15 digits are more than the days, or the ticks of a second, can have.
+            if (unit < 0 || length > 15 || !decimal.TryParse(
+                text[..length],
+                next + unit == 5 ? NumberStyles.AllowDecimalPoint : NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var count))
+            {
+                return null;
+            }
+
+            unit += next;
+            if (unit < 2 && count != 0)
+            {
+                return null;
+            }
+
+            ticks += decimal.Truncate(count * unit switch
+            {
+                2 => TimeSpan.TicksPerDay,
+                3 => TimeSpan.TicksPerHour,
+                4 => TimeSpan.TicksPerMinute,
+                5 => TimeSpan.TicksPerSecond,
+                _ => 0,
+            });
+            next = unit + 1;
+            text = text[(length + 1)..];
+        }
+
+        return ticks <= TimeSpan.MaxValue.Ticks ? new TimeSpan((long)ticks) : null;
+    }
 
     private static bool Digits(string text, int start, int length, out long value)
     {

@@ -20,7 +20,11 @@ public static class ClassObject
             WmiId.IidWbemClassObject, WmiId.ClsidWbemClassObjectUnmarshaler, value.Encode()));
     }
 
-    public static EncodingUnit FromInterface(MInterfacePointer pointer)
+    public static EncodingUnit FromInterface(MInterfacePointer pointer) => FromInterface(pointer, null);
+
+    /// <param name="pointer">The reference.</param>
+    /// <param name="page">What all the objects of the message may decode to.</param>
+    internal static EncodingUnit FromInterface(MInterfacePointer pointer, DecodeBudget? page)
     {
         ArgumentNullException.ThrowIfNull(pointer);
         if (pointer.ToObjRef() is not ObjRef.Custom custom)
@@ -29,7 +33,7 @@ public static class ClassObject
         }
 
         var src = new WireReader(custom.Data);
-        return EncodingUnit.Decode(ref src);
+        return EncodingUnit.Decode(ref src, page);
     }
 
     /// <summary>The class of an instance, or the name of a class.</summary>

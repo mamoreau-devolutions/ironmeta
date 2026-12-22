@@ -292,6 +292,8 @@ internal static class Cim
                 throw DecodeException.InvalidField(Ctx, "ArrayCount", $"{count} elements do not fit in the heap");
             }
 
+            // References can share one array: count each.
+            heap.Budget.Spend(Ctx, count * Math.Max(elementSize, 4));
             var values = new List<CimValue>((int)count);
             for (var i = 0L; i < count; i++)
             {

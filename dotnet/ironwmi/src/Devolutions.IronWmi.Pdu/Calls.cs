@@ -160,7 +160,12 @@ public sealed record EnumNextResponse(IReadOnlyList<EncodingUnit> Objects, WbemS
         return new(ClassObjects(pointers), status);
     }
 
-    internal static EncodingUnit[] ClassObjects(MInterfacePointer?[] pointers) => Array.ConvertAll(
-        pointers,
-        pointer => ClassObject.FromInterface(pointer ?? throw new WireFormatException("a null object among the results")));
+    internal static EncodingUnit[] ClassObjects(MInterfacePointer?[] pointers)
+    {
+        var page = DecodeBudget.ForPage(pointers.Sum(pointer => (long)(pointer?.Data.Length ?? 0)));
+        return Array.ConvertAll(
+            pointers,
+            pointer => ClassObject.FromInterface(
+                pointer ?? throw new WireFormatException("a null object among the results"), page));
+    }
 }

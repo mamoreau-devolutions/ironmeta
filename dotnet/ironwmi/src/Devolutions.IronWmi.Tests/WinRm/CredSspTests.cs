@@ -14,7 +14,7 @@ using Xunit;
 namespace Devolutions.IronWmi.Tests.WinRm;
 
 /// <summary>CredSSP against a server that may cheat: the password is only for the one that proved who it is.</summary>
-public class CredSspTests
+public partial class CredSspTests
 {
     private static readonly NetworkCredential Account = new("alice", "s3cret!", "TEST");
 

@@ -403,10 +403,17 @@ public static class Schema
 
     internal static List<(string Name, CimValue? Value)> TypeValues(IEnumerable<PropertySchema> schema, Instance instance)
     {
+        // As Instance.Get finds them: the first, whatever the case.
+        var properties = new Dictionary<string, Value>(StringComparer.Ordinal);
+        foreach (var (name, value) in instance.Properties)
+        {
+            properties.TryAdd(AsciiCase.ToLower(name), value);
+        }
+
         var values = new List<(string Name, CimValue? Value)>();
         foreach (var p in schema)
         {
-            if (instance.Get(p.Name) is not { } value)
+            if (!properties.TryGetValue(AsciiCase.ToLower(p.Name), out var value))
             {
                 continue;
             }

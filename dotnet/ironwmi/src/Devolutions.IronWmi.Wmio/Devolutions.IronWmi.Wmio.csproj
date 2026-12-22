@@ -11,6 +11,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Pdu" />
     <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
   </ItemGroup>
 

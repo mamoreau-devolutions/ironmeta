@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
@@ -41,6 +42,9 @@ internal sealed class CredSspSession : IDisposable
 
     private readonly RecordStream _records = new();
     private readonly SslStream _tls;
+
+    /// <summary>What a record holds besides its data and header.</summary>
+    private int _overhead;
 
     public CredSspSession() => _tls = new SslStream(_records, leaveInnerStreamOpen: false);
 
@@ -129,9 +133,10 @@ internal sealed class CredSspSession : IDisposable
         using var message = new MemoryStream();
         foreach (var part in Encryption.DecodeAll(body))
         {
-            if (part.PlainLength > part.Sealed.Length)
+            // The length is not protected, unlike the records: what a lower one leaves would start the next response.
+            if (part.PlainLength != DataLength([.. part.Signature.Span, .. part.Sealed.Span]))
             {
-                throw WinRmException.Protocol("CredSSP: a part is shorter than it says");
+                throw WinRmException.Protocol("CredSSP: a part does not have the length that it says");
             }
 
             _records.Feed(part.Signature.Span);
@@ -149,6 +154,32 @@ internal sealed class CredSspSession : IDisposable
         // First: the handshake may be waiting for records.
         _records.Dispose();
         _tls.Dispose();
+    }
+
+    /// <summary>The length of the data in whole records; -1 when they are something else.</summary>
+    private long DataLength(ReadOnlySpan<byte> records)
+    {
+        const int header = 5;
+        const byte applicationData = 23;
+        long length = 0;
+        while (!records.IsEmpty)
+        {
+            if (records.Length < header || records[0] != applicationData)
+            {
+                return -1;
+            }
+
+            var size = BinaryPrimitives.ReadUInt16BigEndian(records[3..]);
+            if (size < _overhead || records.Length < header + size)
+            {
+                return -1;
+            }
+
+            length += size - _overhead;
+            records = records[(header + size)..];
+        }
+
+        return length;
     }
 
     private static byte[] Proof(byte[] magic, byte[] nonce, byte[] publicKey) =>
@@ -223,10 +254,11 @@ internal sealed class CredSspSession : IDisposable
 
         await handshake.ConfigureAwait(false);
         var suite = _tls.NegotiatedCipherSuite.ToString();
-        if (!suite.Contains("_GCM_", StringComparison.Ordinal) && !suite.Contains("POLY1305", StringComparison.Ordinal))
-        {
-            throw WinRmException.Protocol($"CredSSP: the server chose {suite}, which is not supported");
-        }
+
+        // The tag, after a part of the nonce for GCM.
+        _overhead = suite.Contains("_GCM_", StringComparison.Ordinal) ? 24
+            : suite.Contains("POLY1305", StringComparison.Ordinal) ? 16
+            : throw WinRmException.Protocol($"CredSSP: the server chose {suite}, which is not supported");
     }
 
     private async ValueTask DelegateAsync(

@@ -42,6 +42,7 @@ public sealed class RefreshEntry
         FallbackNamespace = (info as RefreshInfo.NonHiperf)?.Namespace;
         Template = template;
         CancelId = info.CancelId;
+        RefresherId = (info as RefreshInfo.Remote)?.Id;
     }
 
     /// <summary>The number that the client gave it.</summary>
@@ -65,6 +66,9 @@ public sealed class RefreshEntry
 
     /// <summary>The number that the server gave it.</summary>
     internal int CancelId { get; set; }
+
+    /// <summary>The remote refresher that gave it: another one gives the same numbers to other entries.</summary>
+    internal Guid? RefresherId { get; set; }
 }
 
 /// <summary>The current instances of an entry of a refresher.</summary>
@@ -156,7 +160,7 @@ public sealed class RefresherState
 
     /// <summary>
     /// The current instances of the remote entries, on <c>IWbemRemoteRefresher</c>. An object that is not one of them, such as
-    /// one removed since, is passed over.
+    /// one removed since, is passed over. Entries that the server lost have none until <see cref="Reconnect"/>.
     /// </summary>
     public WmiOperation<IReadOnlyList<Refreshed>> Refresh() => new(
         RefreshName,
@@ -169,7 +173,7 @@ public sealed class RefresherState
             var refreshed = new List<Refreshed>();
             foreach (var obj in response.Objects)
             {
-                if (_entries.Find(e => e.IsRemote && e.CancelId == obj.RequestId) is { } entry)
+                if (_entries.Find(e => IsCurrent(e) && e.CancelId == obj.RequestId) is { } entry)
                 {
                     var classPart = entry.Template.Class;
                     refreshed.Add(new Refreshed(
@@ -182,14 +186,15 @@ public sealed class RefresherState
         });
 
     /// <summary>
-    /// Forgets an entry; for a remote one, returns the operation that tells the server, on <c>IWbemRemoteRefresher</c>.
+    /// Forgets an entry; for a remote one that the server has, returns the operation that tells it, on
+    /// <c>IWbemRemoteRefresher</c>.
     /// </summary>
     /// <exception cref="ArgumentException">There is no such entry.</exception>
     public WmiOperation<WbemStatus>? Remove(int id)
     {
         var entry = Entry(id) ?? throw new ArgumentException($"the refresher has no entry {id}", nameof(id));
         _entries.Remove(entry);
-        return entry.IsRemote
+        return IsCurrent(entry)
             ? Operations.Status(
                 "IWbemRemoteRefresher::StopRefreshing",
                 RemoteRefresherOpnum.StopRefreshing,
@@ -212,8 +217,13 @@ public sealed class RefresherState
             var refresher = Operations.Required(GetRemoteName, response.Refresher);
             var isNew = _remoteId != response.Id;
             _remoteId = response.Id;
-            return (refresher, isNew);
+
+            // Also when an earlier reconnection did not add them back.
+            return (refresher, isNew || _entries.Exists(e => e.IsRemote && !IsCurrent(e)));
         });
+
+    /// <summary>Whether the current remote refresher has the entry.</summary>
+    private bool IsCurrent(RefreshEntry entry) => entry.IsRemote && entry.RefresherId == _remoteId;
 
     /// <summary>
     /// Adds the remote entries back, on <c>IWbemRefreshingServices</c>. It returns those that the server refused, with why;
@@ -247,6 +257,7 @@ public sealed class RefresherState
                     else
                     {
                         entry.CancelId = result.CancelId;
+                        entry.RefresherId = _remoteId;
                     }
                 }
 

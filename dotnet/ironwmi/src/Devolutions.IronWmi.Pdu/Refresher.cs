@@ -472,6 +472,9 @@ public sealed class RefreshedObject
     private readonly int _blobType;
     private readonly byte[]? _blob;
 
+    /// <summary>What all the objects of the response may decode to; null once this one was counted.</summary>
+    private DecodeBudget? _page;
+
     private RefreshedObject(int requestId, int blobType, byte[]? blob)
     {
         RequestId = requestId;
@@ -481,6 +484,16 @@ public sealed class RefreshedObject
 
     /// <summary>The <see cref="RefreshInfo.CancelId"/> of the object or enumeration.</summary>
     public int RequestId { get; }
+
+    /// <summary>Gives the objects of one response a common bound.</summary>
+    internal static void Limit(RefreshedObject[] objects)
+    {
+        var page = DecodeBudget.ForPage(objects.Sum(o => (long)(o._blob?.Length ?? 0)));
+        foreach (var obj in objects)
+        {
+            obj._page = page;
+        }
+    }
 
     /// <summary>One refreshed instance of <paramref name="classPart"/>.</summary>
     public static RefreshedObject Single(int requestId, InstancePart instance, ClassPart classPart)
@@ -513,12 +526,14 @@ public sealed class RefreshedObject
     public IReadOnlyList<InstancePart> Instances(ClassPart classPart)
     {
         ArgumentNullException.ThrowIfNull(classPart);
+        var page = _page ?? DecodeBudget.ForPage(_blob?.Length ?? 0);
+        _page = null;
         switch (_blobType)
         {
             case BlobError:
                 return [];
             case BlobAll:
-                return [InstancePart.DecodeRefreshed(_blob, classPart)];
+                return [InstancePart.DecodeRefreshed(_blob, classPart, page)];
             case BlobEnum:
                 var src = new WireReader(_blob);
                 var version = src.ReadUInt32LittleEndian();
@@ -536,7 +551,7 @@ public sealed class RefreshedObject
                         throw new WireFormatException($"WBEM_INSTANCE_BLOB: {size} bytes announced, {src.Remaining} left");
                     }
 
-                    instances.Add(InstancePart.DecodeRefreshed(src.ReadBytes((int)size), classPart));
+                    instances.Add(InstancePart.DecodeRefreshed(src.ReadBytes((int)size), classPart, page));
                 }
 
                 return instances;
@@ -573,6 +588,7 @@ public sealed record RemoteRefreshResponse(IReadOnlyList<RefreshedObject> Object
         var count = d.ReadInt32();
         var objects = d.ReadValue(Unique(RefreshedObject.Ndr)) ?? [];
         var status = d.ReadStatus();
+        RefreshedObject.Limit(objects);
         return count == objects.Length
             ? new(objects, status)
             : throw new WireFormatException(

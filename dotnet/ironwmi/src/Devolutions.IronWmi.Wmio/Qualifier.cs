@@ -101,6 +101,9 @@ public sealed class Qualifier : IEquatable<Qualifier>
         }
 
         var body = src.Split(length - 4);
+
+        // References can share one set: count each.
+        heap.Budget.Spend(Ctx, length);
         var qualifiers = new List<Qualifier>();
         while (!body.IsEmpty)
         {

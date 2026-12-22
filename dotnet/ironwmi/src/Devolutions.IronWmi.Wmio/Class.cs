@@ -192,6 +192,7 @@ public sealed class ClassPart : IEquatable<ClassPart>
     internal static ClassPart DecodeWithLayout(ref ReadCursor src, int depth, DecodeBudget budget, out ValueLayout layout)
     {
         var start = src.Remaining;
+        var spent = budget.Spent;
         long length = src.ReadUInt32();
         if (length < 4)
         {
@@ -287,7 +288,8 @@ public sealed class ClassPart : IEquatable<ClassPart>
             Properties = properties,
         };
         layout = new ValueLayout(offsets, valueTable.Length);
-        classPart.Encoded = new EncodedClassPart(bytes.ToArray(), layout, classPart.Clone());
+        classPart.Encoded = new EncodedClassPart(
+            bytes.ToArray(), layout, classPart.Clone(), bytes.Length + budget.Spent - spent);
         return classPart;
     }
 
@@ -443,8 +445,9 @@ public sealed class ClassPart : IEquatable<ClassPart>
 /// <summary>The original encoding of a decoded <see cref="ClassPart"/>.</summary>
 public sealed class EncodedClassPart
 {
-    internal EncodedClassPart(byte[] bytes, ValueLayout layout, ClassPart decoded)
+    internal EncodedClassPart(byte[] bytes, ValueLayout layout, ClassPart decoded, long decodedLength)
     {
+        DecodedLength = decodedLength;
         Bytes = bytes;
         Layout = layout;
         Decoded = decoded;
@@ -454,6 +457,9 @@ public sealed class EncodedClassPart
     public ReadOnlyMemory<byte> Bytes { get; }
 
     internal ValueLayout Layout { get; }
+
+    /// <summary>What a copy of the class costs: its octets, and what it spent of the <see cref="DecodeBudget"/>.</summary>
+    internal long DecodedLength { get; }
 
     /// <summary>The class as decoded, to detect changes.</summary>
     internal ClassPart Decoded { get; }

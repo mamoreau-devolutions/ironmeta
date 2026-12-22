@@ -166,7 +166,7 @@ public sealed partial class InstanceType : Encoding, IEquatable<InstanceType>
 
     /// <summary>The properties of the instance, in property order, with their effective values (as <see cref="Get"/>).</summary>
     public IEnumerable<(string Name, CimValue? Value)> Properties() =>
-        Class.Properties.Select(property => (property.Name, Get(property.Name)));
+        Class.Properties.Select((property, index) => (property.Name, ValueAt(index)));
 
     /// <summary>The name of the class of the instance.</summary>
     public string ClassName => Instance.ClassName;
@@ -201,9 +201,11 @@ public sealed partial class InstanceType : Encoding, IEquatable<InstanceType>
     /// The effective value of the property <paramref name="name"/>: the class default for a property flagged
     /// <see cref="NdFlags.Default"/>, <c>null</c> for a NULL or unknown property.
     /// </summary>
-    public CimValue? Get(string name)
+    public CimValue? Get(string name) => Class.Position(name) is { } index ? ValueAt(index) : null;
+
+    private CimValue? ValueAt(int index)
     {
-        if (Class.Position(name) is not { } index || index >= Instance.Values.Count)
+        if (index >= Instance.Values.Count)
         {
             return null;
         }
@@ -311,10 +313,12 @@ public sealed class ObjectBlock : IEquatable<ObjectBlock>
 
     /// <summary>Decodes an ObjectBlock from <paramref name="src"/>, advancing it past the object.</summary>
     /// <exception cref="DecodeException">The bytes are not a valid object.</exception>
-    public static ObjectBlock Decode(ref WireReader src)
+    public static ObjectBlock Decode(ref WireReader src) => Decode(ref src, null);
+
+    internal static ObjectBlock Decode(ref WireReader src, DecodeBudget? page)
     {
         var cursor = new ReadCursor(src.RemainingSpan);
-        var value = DecodeDepth(ref cursor, 0, new DecodeBudget());
+        var value = DecodeDepth(ref cursor, 0, new DecodeBudget(page));
         src.Skip(cursor.Position);
         return value;
     }
@@ -445,10 +449,12 @@ public sealed class EncodingUnit : IEquatable<EncodingUnit>
 
     /// <summary>Decodes an EncodingUnit; octets after the object block, within <c>ObjectEncodingLength</c>, are ignored.</summary>
     /// <exception cref="DecodeException">The bytes are not a valid encoding unit.</exception>
-    public static EncodingUnit Decode(ref WireReader src)
+    public static EncodingUnit Decode(ref WireReader src) => Decode(ref src, null);
+
+    internal static EncodingUnit Decode(ref WireReader src, DecodeBudget? page)
     {
         var cursor = new ReadCursor(src.RemainingSpan);
-        var value = Decode(ref cursor);
+        var value = Decode(ref cursor, page);
         src.Skip(cursor.Position);
         return value;
     }
@@ -458,12 +464,12 @@ public sealed class EncodingUnit : IEquatable<EncodingUnit>
     public static EncodingUnit DecodeExact(ReadOnlySpan<byte> bytes)
     {
         var cursor = new ReadCursor(bytes);
-        var value = Decode(ref cursor);
+        var value = Decode(ref cursor, null);
         ObjectBlock.EnsureEnd(cursor);
         return value;
     }
 
-    private static EncodingUnit Decode(ref ReadCursor src)
+    private static EncodingUnit Decode(ref ReadCursor src, DecodeBudget? page)
     {
         var signature = src.ReadUInt32();
         if (signature != Signature)
@@ -473,7 +479,7 @@ public sealed class EncodingUnit : IEquatable<EncodingUnit>
 
         long length = src.ReadUInt32();
         var body = src.Split(length);
-        return new EncodingUnit(ObjectBlock.DecodeDepth(ref body, 0, new DecodeBudget()));
+        return new EncodingUnit(ObjectBlock.DecodeDepth(ref body, 0, new DecodeBudget(page)));
     }
 
     /// <summary>Appends the encoding unit to <paramref name="dst"/>.</summary>
@@ -528,10 +534,12 @@ public sealed class InstanceNoClass : IEquatable<InstanceNoClass>
     /// in declaration order).
     /// </summary>
     /// <exception cref="DecodeException">The bytes are not a valid instance of the class.</exception>
-    public static InstanceNoClass Decode(ref WireReader src, ClassPart classPart)
+    public static InstanceNoClass Decode(ref WireReader src, ClassPart classPart) => Decode(ref src, classPart, null);
+
+    internal static InstanceNoClass Decode(ref WireReader src, ClassPart classPart, DecodeBudget? page)
     {
         var cursor = new ReadCursor(src.RemainingSpan);
-        var budget = new DecodeBudget();
+        var budget = new DecodeBudget(page);
         var flags = (ObjectFlags)cursor.ReadByte();
         if (flags.HasFlag(ObjectFlags.Class))
         {

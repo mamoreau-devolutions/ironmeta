@@ -59,6 +59,14 @@ public abstract partial record Value
             return Null;
         }
 
+        // The type of an embedded instance is `<class>_Type`. Its properties can have any name, those of the elements of dates and
+        // references too (`Interval` of MSFT_TaskRepetitionPattern).
+        var type = element.Attribute("type");
+        if (type?.EndsWith("_Type", StringComparison.Ordinal) == true && element.Children.Count > 0)
+        {
+            return Embedded(element, type);
+        }
+
         if (element.Child("Datetime") is { } datetime)
         {
             return new DateTimeValue(datetime.Text.Trim());
@@ -79,8 +87,13 @@ public abstract partial record Value
             return new TextValue(element.Text);
         }
 
+        return Embedded(element, type);
+    }
+
+    private static InstanceValue Embedded(Element element, string? type)
+    {
         var instance = Instance.FromElement(element);
-        instance.ClassName = element.Attribute("type") is { } type ? TypeClass(type) : null;
+        instance.ClassName = type is null ? null : TypeClass(type);
         return new InstanceValue(instance);
     }
 
@@ -88,13 +101,13 @@ public abstract partial record Value
     private static string TypeClass(string type)
     {
         var colon = type.LastIndexOf(':');
-        var name = colon < 0 ? type : type[(colon + 1)..];
+        var name = type.AsSpan(colon + 1);
         while (name.EndsWith("_Type", StringComparison.Ordinal))
         {
             name = name[..^"_Type".Length];
         }
 
-        return name;
+        return name.ToString();
     }
 }
 
@@ -228,7 +241,9 @@ public sealed record Reference
 
     /// <summary>Reads an endpoint reference: the element that holds <c>a:Address</c> and
     /// <c>a:ReferenceParameters</c>.</summary>
-    public static Reference? FromElement(Element element)
+    public static Reference? FromElement(Element element) => FromElement(element, 0);
+
+    private static Reference? FromElement(Element element, int depth)
     {
         var parameters = element.Child("ReferenceParameters");
         var resourceUri = parameters?.Child("ResourceURI");
@@ -241,25 +256,49 @@ public sealed record Reference
         {
             Address = element.Child("Address")?.Text.Trim() ?? "",
             ResourceUri = resourceUri.Text.Trim(),
-            Selectors = ReadSelectors(parameters.Child("SelectorSet")),
+            Selectors = ReadSelectors(parameters.Child("SelectorSet"), depth),
         };
     }
 
+    /// <summary>
+    /// How deep references are read within references, as paths within paths: the key of an association can refer to another one.
+    /// Each level doubles the escapes of the levels below.
+    /// </summary>
+    private const int MaxNesting = 4;
+
+    /// <summary>The longest path of a reference within a reference, in characters.</summary>
+    private const int MaxNestedPath = 1024 * 1024;
+
     /// <summary>The selectors of a <c>w:SelectorSet</c>: a reference-valued key holds an endpoint reference (DSP0226
     /// 5.1.2.2), kept as the object path of the instance it refers to.</summary>
-    internal static List<(string Name, string Value)> ReadSelectors(Element? set)
+    /// <exception cref="WsManException">References are nested too deep, or too long.</exception>
+    internal static List<(string Name, string Value)> ReadSelectors(Element? set) => ReadSelectors(set, 0);
+
+    private static List<(string Name, string Value)> ReadSelectors(Element? set, int depth)
     {
         if (set is null)
         {
             return [];
         }
 
-        // Recursion through FromElement bounded by Xml.MaxDepth.
         return set.ChildrenNamed("Selector")
             .Select(s =>
             {
-                var reference = s.Child("EndpointReference") is { } epr ? FromElement(epr) : null;
-                return (s.Attribute("Name") ?? "", reference?.ToPath() ?? s.Text);
+                var name = s.Attribute("Name") ?? "";
+                if (s.Child("EndpointReference") is not { } epr)
+                {
+                    return (name, s.Text);
+                }
+
+                if (depth >= MaxNesting)
+                {
+                    throw WsManException.Protocol($"references nested deeper than {MaxNesting}");
+                }
+
+                var path = FromElement(epr, depth + 1)?.ToPath();
+                return path?.Length > MaxNestedPath
+                    ? throw WsManException.Protocol($"a nested reference longer than {MaxNestedPath} characters")
+                    : (name, path ?? s.Text);
             })
             .ToList();
     }

@@ -315,9 +315,12 @@ public sealed class InstancePart : IEquatable<InstancePart>
     /// <c>HeapLength</c>. There is no class name: it is that of <paramref name="classPart"/>.
     /// </summary>
     /// <exception cref="DecodeException">The bytes are not a valid instance of the class.</exception>
-    public static InstancePart DecodeRefreshed(ReadOnlySpan<byte> bytes, ClassPart classPart)
+    public static InstancePart DecodeRefreshed(ReadOnlySpan<byte> bytes, ClassPart classPart) =>
+        DecodeRefreshed(bytes, classPart, null);
+
+    internal static InstancePart DecodeRefreshed(ReadOnlySpan<byte> bytes, ClassPart classPart, DecodeBudget? page)
     {
-        var budget = new DecodeBudget();
+        var budget = new DecodeBudget(page);
         var count = classPart.Properties.Count;
         ValueLayout layout;
         try

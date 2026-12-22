@@ -9,7 +9,7 @@ using Xunit;
 namespace Devolutions.IronWmi.Tests.WinRm;
 
 /// <summary>How the transport shares its connections, with a server in memory that the tests answer for.</summary>
-public class TransportTests
+public partial class TransportTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(60);
 

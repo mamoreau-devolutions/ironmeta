@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Dcom;
 using Devolutions.IronWmi.Connector;
@@ -80,7 +81,7 @@ public sealed class WmiQueryResults : IAsyncDisposable
     /// The server had none within <see cref="WmiClientOptions.RequestTimeout"/>, or did not answer.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// An earlier call was canceled or not answered: its results are lost, so run the query again.
+    /// An earlier call was canceled, not answered, or its answer could not be read: its results are lost, so run the query again.
     /// </exception>
     public async Task<IReadOnlyList<EncodingUnit>> NextPageAsync(CancellationToken cancellationToken = default)
     {
@@ -102,7 +103,7 @@ public sealed class WmiQueryResults : IAsyncDisposable
                 _paging.Next(_connection.ServerWait, _connection.Options.BatchSize),
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is OperationCanceledException or TimeoutException)
+        catch (Exception e) when (e is OperationCanceledException or TimeoutException or WireFormatException)
         {
             _isPageLost = true;
             throw;

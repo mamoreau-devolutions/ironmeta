@@ -22,6 +22,9 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
     /// <summary>What a request waits for on top of the operation timeout that the server applies.</summary>
     private static readonly TimeSpan TimeoutMargin = TimeSpan.FromSeconds(30);
 
+    /// <summary>What the end of an enumeration or subscription waits for: the server ends it by itself later.</summary>
+    internal static readonly TimeSpan ReleaseTimeout = TimeSpan.FromSeconds(10);
+
     private readonly WinRmTransport _transport;
     private readonly bool _ownsTransport;
     private readonly ConcurrentDictionary<string, ClassSchema> _classes = new(StringComparer.OrdinalIgnoreCase);
@@ -243,7 +246,9 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
             {
                 try
                 {
-                    await SendAsync(Request.Release(enumerate.ResourceUri, rest), cancellationToken).ConfigureAwait(false);
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    limit.CancelAfter(ReleaseTimeout);
+                    await SendAsync(Request.Release(enumerate.ResourceUri, rest), limit.Token).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -444,7 +449,8 @@ public sealed class WinRmSubscription : IAsyncDisposable
         _ended = true;
         try
         {
-            await UnsubscribeAsync().ConfigureAwait(false);
+            using var limit = new CancellationTokenSource(WinRmClient.ReleaseTimeout);
+            await UnsubscribeAsync(limit.Token).ConfigureAwait(false);
         }
         catch (Exception)
         {

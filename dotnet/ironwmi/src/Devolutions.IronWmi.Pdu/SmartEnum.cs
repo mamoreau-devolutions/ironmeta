@@ -112,13 +112,14 @@ public sealed class ObjectArrayDecoder
 
         var objects = new List<EncodingUnit>();
         long classCopies = 0;
+        var page = DecodeBudget.ForPage(buffer.Length);
         for (; count > 0; count--)
         {
             header = src.ReadUInt32LittleEndian();
             var size = src.ReadUInt32LittleEndian();
             var kind = src.ReadByte();
             Skip(ref src, header, 9);
-            objects.Add(DecodeObject(kind, new WireReader(Split(ref src, size)), ref classCopies));
+            objects.Add(DecodeObject(kind, new WireReader(Split(ref src, size)), ref classCopies, page));
         }
 
         return objects;
@@ -139,8 +140,9 @@ public sealed class ObjectArrayDecoder
 
     /// <param name="kind">The type of the object.</param>
     /// <param name="src">Its packet.</param>
-    /// <param name="classCopies">The bytes of the classes given to instances sent without theirs.</param>
-    private EncodingUnit DecodeObject(byte kind, WireReader src, ref long classCopies)
+    /// <param name="classCopies">What the classes given to instances sent without theirs decoded to.</param>
+    /// <param name="page">What all the objects of the array may decode to.</param>
+    private EncodingUnit DecodeObject(byte kind, WireReader src, ref long classCopies, DecodeBudget page)
     {
         var header = src.ReadUInt32LittleEndian();
         var size = src.ReadUInt32LittleEndian();
@@ -150,10 +152,10 @@ public sealed class ObjectArrayDecoder
         switch (kind)
         {
             case ObjectArray.Class:
-                return ObjectBlock.Decode(ref data);
+                return ObjectBlock.Decode(ref data, page);
 
             case ObjectArray.Instance:
-                var block = ObjectBlock.Decode(ref data);
+                var block = ObjectBlock.Decode(ref data, page);
                 if (block.AsInstance() is { } instance)
                 {
                     _classes[classId] = instance.Class.Clone();
@@ -168,15 +170,19 @@ public sealed class ObjectArrayDecoder
                 }
 
                 // Each instance gets a copy of its class: one large class and many small instances would otherwise decode to an
-                // unbounded amount.
-                classCopies += classPart.Encoded?.Bytes.Length ?? 0;
+                // unbounded amount. Ordinary classes decode to at most four times their length; more counts as a longer one.
+                if (classPart.Encoded is { } encoded)
+                {
+                    classCopies += Math.Max(encoded.Bytes.Length, encoded.DecodedLength / 4);
+                }
+
                 if (classCopies > Budget.MaxDecodedBytes)
                 {
                     throw new WireFormatException(
                         $"ObjectArray: instances whose classes add up to more than {Budget.MaxDecodedBytes} bytes");
                 }
 
-                var bare = InstanceNoClass.Decode(ref data, classPart);
+                var bare = InstanceNoClass.Decode(ref data, classPart, page);
                 return new ObjectBlock(
                     bare.Flags,
                     bare.Decoration,
