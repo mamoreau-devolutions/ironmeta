@@ -10,6 +10,9 @@ const BUFFER_SIZE: usize = 16 * 1024;
 
 /// Relays one client connection to the server at `host:port` (dialed here) through `filter`, until either side
 /// closes. Returns the filter.
+///
+/// Set `TCP_NODELAY` on `client` if it is a TCP socket (it is set here on the connection to the server): messages are
+/// written as they come, and Nagle's algorithm would hold small ones back.
 pub async fn relay<S, F>(client: S, host: &str, port: u16, options: RelayOptions, filter: F) -> Result<F>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -26,6 +29,8 @@ where
 ///
 /// The relay terminates nothing: what the filter sees depends on the encryption the two ends negotiate (see
 /// [`Relay`]). Once the traffic is opaque, the bytes are copied as they are.
+///
+/// Set `TCP_NODELAY` on both streams if they are TCP sockets, as for [`relay`].
 ///
 /// Neither stream may be a TLS stream the caller runs: writes do not follow packet boundaries, and SQL Server reads
 /// one TDS packet per TLS record. [`terminate_streams`](crate::terminate_streams) is for that.

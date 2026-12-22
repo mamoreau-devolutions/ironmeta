@@ -156,7 +156,8 @@ pub struct Client {
 /// SqlClient: a request that finds the connection closed while idle gets a new one, with the session restored.
 pub trait Reconnector {
     /// Opens a stream to the same server, or through the same gateway route (a new WebSocket, say). It may wait
-    /// first: between attempts, [`Config::connect_retry_interval`] is what the connection string asked for.
+    /// first: between attempts, [`Config::connect_retry_interval`] is what the connection string asked for. A TCP socket
+    /// should have `TCP_NODELAY` set (see [`Client::connect`]).
     fn open(&self) -> LocalBoxFuture<'_, io::Result<BoxStream>>;
 
     /// The options of the handshake on that stream.
@@ -189,6 +190,9 @@ impl Client {
     /// Logs in over `stream`, which the caller connected to the server (or to a gateway that forwards to it).
     /// `config.host` and `config.port` name the server for TLS and SPNs. Routing is not followed: it is
     /// [`Error::Routed`] (see [`Client::connect_following`]).
+    ///
+    /// Each TDS packet is a write of its own. On a TCP socket, set `TCP_NODELAY`: with Nagle's algorithm, the packets of a
+    /// request wait for the server's delayed acknowledgements.
     pub async fn connect<S: Stream + 'static>(stream: S, config: Config, options: ConnectOptions<'_>) -> Result<Self> {
         let (mut io, info) = handshake(Box::new(stream), &config, options, None).await?;
         let decoder = decoder_for(&info);
@@ -345,7 +349,8 @@ async fn handshake(
 impl Client {
     /// Connects with `open`, which opens a stream to the server `config` names (its host and port), and follows the
     /// server's routing redirections, up to `config.max_redirections`: each opens a stream to the server routed to.
-    /// Through a gateway, `open` gets the gateway's route to that server.
+    /// Through a gateway, `open` gets the gateway's route to that server. It should set `TCP_NODELAY` on a TCP socket (see
+    /// [`Client::connect`]).
     pub async fn connect_following<S, F, Fut>(
         mut config: Config,
         options: ConnectOptions<'_>,

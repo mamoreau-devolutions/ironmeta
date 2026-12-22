@@ -75,6 +75,9 @@ strict on `/jet/fwd/tls`.
 TLS in the page runs on rustls with the pure-Rust [`rustls-rustcrypto`](https://crates.io/crates/rustls-rustcrypto)
 provider (never `ring`; `aws-lc-rs` does not build for `wasm32-unknown-unknown`). A page has no store of root
 certificates: give the server's CA with `SqlOptions.caCertificate`, or set `TrustServerCertificate=true` (insecure).
+With `Encrypt=Strict` the page prefers the post-quantum key exchange `X25519MLKEM768`, added to that provider here (on
+the `ml-kem` crate), and falls back to X25519 in the same round trip; TDS 7.x is TLS 1.2, which has none. Over
+`/jet/fwd/tls` it is up to the gateway.
 `rustls-rustcrypto` is a pre-release that has not been audited; `/jet/fwd/tls` leaves TLS to the gateway.
 
 ## Authentication

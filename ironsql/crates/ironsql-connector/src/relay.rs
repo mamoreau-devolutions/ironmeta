@@ -1014,6 +1014,33 @@ mod tests {
         assert!(relay.from_client(&hello).is_err());
     }
 
+    /// A post-quantum ClientHello takes more than one TCP segment: its first byte tells TDS 8.0, and every byte goes
+    /// through, in order.
+    #[test]
+    fn strict_client_hello_in_pieces() {
+        let mut hello = vec![0x16, 3, 1, 0x07, 0x00];
+        hello.extend((0..0x0700_u32).map(|n| n.to_le_bytes()[0]));
+        for size in [1, 100, 1_460] {
+            let mut relay = Relay::new(ForwardAll, RelayOptions::default());
+            let (first, rest) = hello.split_at(1);
+            assert_eq!(
+                relay.from_client(first).unwrap(),
+                [Output::Opaque, Output::ToServer(first.to_vec())]
+            );
+            let mut sent = first.to_vec();
+            for piece in rest.chunks(size) {
+                sent.extend(concat(&relay.from_client(piece).unwrap(), true));
+            }
+            assert_eq!(sent, hello, "{size}");
+        }
+
+        let options = RelayOptions {
+            allow_opaque: false,
+            ..RelayOptions::default()
+        };
+        assert!(Relay::new(ForwardAll, options).from_client(&hello[..1]).is_err());
+    }
+
     #[test]
     fn denied_requests_are_answered_locally() {
         let mut relay = Relay::new(

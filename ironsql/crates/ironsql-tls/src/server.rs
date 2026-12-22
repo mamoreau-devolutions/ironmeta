@@ -61,6 +61,13 @@ impl ServerTlsConfig {
     }
 }
 
+#[cfg(test)]
+impl ServerTlsConfig {
+    pub(crate) fn strict(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.strict)
+    }
+}
+
 /// Runs the server side of the TLS handshake over `stream`: carried in PRELOGIN packets with `prelogin_wrapped`
 /// (TDS 7.x), or on the raw transport (TDS 8.0 strict).
 pub async fn accept<S>(stream: S, config: &ServerTlsConfig, prelogin_wrapped: bool) -> io::Result<ServerTlsStream<S>>

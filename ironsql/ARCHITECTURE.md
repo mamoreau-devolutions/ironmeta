@@ -89,9 +89,16 @@ split at the packet size of the login response.
   transparent, and for login-only encryption the transport can be taken back out of the TLS stream.
 - The TDS 7.x handshake is limited to TLS 1.2: SQL Server keeps wrapping TLS 1.3 post-handshake messages in
   PRELOGIN packets. TLS 1.3 is offered with TDS 8.0.
-- rustls (0.23.48 or newer, aws-lc-rs provider with post-quantum `X25519MLKEM768` key exchange first, no
-  `ring`) or native-tls backends, `tls-server-end-point` channel binding hash
-  (certificate parsing and hashing with [picky], which sspi-rs already uses).
+- rustls (0.23.48 or newer, aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel
+  binding hash (certificate parsing and hashing with [picky], which sspi-rs already uses).
+- Post-quantum key exchange (`X25519MLKEM768`) needs `Encrypt=Strict`: it exists in TLS 1.3 only, so in TDS 8.0 and
+  never in TDS 7.x. rustls prefers it, in the clients, the test server and both sides of the terminating proxy.
+  `ironsql-tls` puts X25519 right after it, before rustls's P-384, so that its share is in the first flight too: a server
+  with only X25519 needs no second round trip (HelloRetryRequest).
+  With native-tls the system decides ([its README](crates/ironsql-tls/README.md) says which ones have it).
+  `ironsql-proxy/tests/key_exchange.rs` reads the negotiated group from the ServerHello on the wire.
+- Such a ClientHello is longer than a TCP segment. Whoever tells TDS 8.0 from TDS 7.x (server, terminating proxy, relay)
+  goes by its first byte, 0x16, and leaves the rest to TLS.
 
 `certificate` pins server certificates: `Config::server_certificate_sha256` replaces chain and host name
 validation with the certificate's SHA-256, and `PinnedVerifier` (feature `rustls`, shared by `ironsql-tls` and
@@ -237,7 +244,7 @@ SQL Server.
 
 - `SqlSession.connect(url, connectionString, options)` opens a gloo-net WebSocket and logs in with
   ironsql-async: rustls on `rustls-rustcrypto` (pure Rust; never `ring`, and `aws-lc-rs` does not build for
-  `wasm32-unknown-unknown`), Kerberos through `FetchNetworkClient` (a KDC proxy, with `fetch`).
+  `wasm32-unknown-unknown`), to which `key_exchange.rs` adds `X25519MLKEM768` on the `ml-kem` crate, Kerberos through `FetchNetworkClient` (a KDC proxy, with `fetch`).
 - The WebSocket is wrapped so that it is never dropped before its close event (gloo-net throws otherwise): dropping
   it closes it and reads it to its end in a `spawn_local` task.
 - getrandom's `wasm_js` backends (0.3 and 0.4) and pki-types' `web` time are enabled here, as `ironrdp-web` does.

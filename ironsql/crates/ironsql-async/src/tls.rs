@@ -76,6 +76,11 @@ mod rustls_backend {
 
     /// TLS with rustls on the given crypto provider: `rustls-rustcrypto` (pure Rust) in a browser, or any other.
     ///
+    /// The order of the provider's `kx_groups` matters in TDS 8.0: the first flight has a key share of the first
+    /// post-quantum group and of the first classical one, and a server that has neither costs a second round trip.
+    /// `aws-lc-rs` has P-384 before X25519: move X25519 up for a server that has only that one. `rustls-rustcrypto`
+    /// starts with X25519 and has no post-quantum group (`ironsql-web` adds one).
+    ///
     /// Certificates are checked against [`TlsOptions::ca_certificate`] and the `roots` given here (a browser has
     /// no system store to read), unless [`TlsOptions::trust_server_certificate`] is set.
     #[derive(Debug, Clone)]

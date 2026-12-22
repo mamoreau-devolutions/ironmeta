@@ -49,7 +49,7 @@ mod backend {
     use rustls::crypto::{CryptoProvider, aws_lc_rs};
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-    use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+    use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, RootCertStore, SignatureScheme};
     use tokio::io::{AsyncRead, AsyncWrite};
 
     use ironsql_connector::certificate::PinnedVerifier;
@@ -79,8 +79,18 @@ mod backend {
         connection.peer_certificates()?.first().map(|c| c.as_ref().to_vec())
     }
 
+    /// aws-lc-rs with X25519 right after X25519MLKEM768, and rustls's other groups after them. The first flight has a
+    /// share of the first post-quantum group and of the first classical one. rustls's own order has P-384 there, which
+    /// costs a second round trip with a server that has only X25519, as SQL Server may; X25519's share is a part of the
+    /// hybrid's.
     pub(crate) fn provider() -> Arc<CryptoProvider> {
-        Arc::new(aws_lc_rs::default_provider())
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups.sort_by_key(|group| match group.name() {
+            NamedGroup::X25519MLKEM768 => 0,
+            NamedGroup::X25519 => 1,
+            _ => 2,
+        });
+        Arc::new(provider)
     }
 
     pub(crate) fn client_config(options: &TlsOptions, prelogin_wrapped: bool) -> io::Result<ClientConfig> {
@@ -209,6 +219,8 @@ mod native_backend {
         // The default since native-tls 0.2.18, and a requirement here: with TLS 1.0 and a CBC cipher, OpenSSL sends an
         // empty record before each one, and SQL Server reads one TDS packet per record.
         builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
+        // Without a maximum, TLS 1.3 is negotiated where the system has it. The groups cannot be set through native-tls:
+        // the system's own settings decide on a post-quantum one.
         if framed.is_wrapping() {
             // TLS 1.3 is only used with TDS 8.0 (see the rustls backend).
             builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
@@ -398,19 +410,102 @@ mod tests {
     #[cfg(all(feature = "server", feature = "native-tls"))]
     one_record_per_write!(native_backend, native_tls_writes_one_record_at_a_time);
 
-    /// Post-quantum key exchange comes first (rustls 0.23.48+ with aws-lc-rs), in both TDS 7.x and 8.0 handshakes.
+    /// What `$backend` negotiates with the project's server, as the server sees it: TLS 1.3 only in TDS 8.0, and the
+    /// post-quantum X25519MLKEM768 whenever the client offers it.
+    #[cfg(feature = "server")]
+    macro_rules! negotiates {
+        ($backend:ident, $name:ident, $expected:expr) => {
+            #[tokio::test]
+            async fn $name() {
+                use rustls::{NamedGroup, ProtocolVersion};
+
+                let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
+                let der = certificate(&key, SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256));
+                let config = server::ServerTlsConfig::new(vec![der], key.to_pkcs8().unwrap()).unwrap();
+                let options = |alpn_tds8| TlsOptions {
+                    server_name: String::from("localhost"),
+                    trust_server_certificate: true,
+                    alpn_tds8,
+                    ..TlsOptions::default()
+                };
+
+                // TDS 7.x: TLS 1.2, which has no post-quantum key exchange.
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let options_7 = options(false);
+                let (client, server) = tokio::join!(
+                    $backend::connect(PreloginFramed::new(client, true), &options_7),
+                    server::accept(server, &config, true)
+                );
+                let (_client, server) = (client.unwrap(), server.unwrap());
+                let connection = server.get_ref().1;
+                assert_eq!(connection.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+                let group = connection.negotiated_key_exchange_group().unwrap().name();
+                assert_ne!(group, NamedGroup::X25519MLKEM768);
+
+                // TDS 8.0.
+                let (client, server) = tokio::io::duplex(64 * 1024);
+                let options_8 = options(true);
+                let accept = async {
+                    let hello = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), server)
+                        .await
+                        .unwrap();
+                    let offered = hello.client_hello().named_groups().unwrap_or_default().to_vec();
+                    (hello.into_stream(config.strict()).await.unwrap(), offered)
+                };
+                let connect = $backend::connect(PreloginFramed::new(client, false), &options_8);
+                let (client, (server, offered)) = tokio::join!(connect, accept);
+                let _client = client.unwrap();
+                let connection = server.get_ref().1;
+                let version = connection.protocol_version().unwrap();
+                let group = connection.negotiated_key_exchange_group().unwrap().name();
+                eprintln!("TDS 8.0: {version:?}, {group:?}, offered {offered:?}");
+                assert_eq!(connection.alpn_protocol(), Some(TDS8_ALPN));
+                let expected: (ProtocolVersion, Option<NamedGroup>) = $expected;
+                assert_eq!(version, expected.0);
+                match expected.1 {
+                    Some(expected) => assert_eq!(group, expected),
+                    // Up to the system: the hybrid whenever it lists it, as the server prefers it.
+                    None => assert_eq!(
+                        group == NamedGroup::X25519MLKEM768,
+                        offered.contains(&NamedGroup::X25519MLKEM768),
+                        "{group:?} of {offered:?}"
+                    ),
+                }
+            }
+        };
+    }
+    #[cfg(feature = "server")]
+    negotiates!(
+        backend,
+        rustls_negotiates_post_quantum_in_tds8,
+        (ProtocolVersion::TLSv1_3, Some(NamedGroup::X25519MLKEM768))
+    );
+    // Secure Transport, native-tls's backend on Apple systems, has no TLS 1.3.
+    #[cfg(all(feature = "server", feature = "native-tls"))]
+    negotiates!(
+        native_backend,
+        native_tls_negotiates_tls13_in_tds8,
+        if cfg!(target_vendor = "apple") {
+            (ProtocolVersion::TLSv1_2, None)
+        } else {
+            (ProtocolVersion::TLSv1_3, None)
+        }
+    );
+
+    /// The client's order of groups: every one of rustls's defaults is still offered.
     #[cfg(feature = "rustls")]
     #[test]
-    fn prefers_post_quantum_key_exchange() {
-        for prelogin_wrapped in [false, true] {
-            let options = TlsOptions {
-                server_name: String::from("localhost"),
-                ..TlsOptions::default()
-            };
-            let config = backend::client_config(&options, prelogin_wrapped).unwrap();
-            let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
-            assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
-        }
+    fn offers_every_default_group() {
+        use rustls::NamedGroup;
+
+        let names = |provider: &rustls::crypto::CryptoProvider| -> Vec<_> {
+            provider.kx_groups.iter().map(|group| group.name()).collect()
+        };
+        let ours = names(&backend::provider());
+        assert_eq!(ours[..2], [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
+        let defaults = names(&rustls::crypto::aws_lc_rs::default_provider());
+        assert_eq!(ours.len(), defaults.len());
+        assert!(defaults.iter().all(|group| ours.contains(group)), "{ours:?}");
     }
 
     /// A pinned certificate is accepted only with a handshake signature made with its key.

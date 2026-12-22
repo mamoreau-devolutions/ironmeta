@@ -1911,6 +1911,7 @@ dependencies = [
  "picky",
  "rustls",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
 ]
@@ -1979,18 +1980,26 @@ dependencies = [
 name = "ironsql-web"
 version = "0.1.0"
 dependencies = [
+ "futures-rustls",
  "futures-util",
  "getrandom 0.3.4",
  "getrandom 0.4.4",
  "gloo-net",
  "ironsql-async",
+ "ironsql-server",
  "js-sys",
+ "ml-kem",
+ "picky",
+ "rustls",
  "rustls-pki-types",
  "rustls-rustcrypto",
+ "tokio",
+ "tokio-util",
  "tracing",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
+ "zeroize",
 ]
 
 [[package]]

@@ -120,6 +120,9 @@ pub use ironsql_server::Authenticator;
 
 /// Serves one client: authenticates it with `authenticator`, logs in to `config.upstream` (dialed here) with the
 /// configured credentials, then relays its requests through `filter`. Returns the filter.
+///
+/// Set `TCP_NODELAY` on `client` if it is a TCP socket (it is set here on the connection to the server): each TDS packet
+/// is a write of its own, and Nagle's algorithm would hold it back until the client acknowledges the one before.
 pub async fn terminate<S, A, F>(client: S, config: &TerminateConfig, authenticator: A, filter: F) -> Result<F>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -135,7 +138,7 @@ where
 }
 
 /// As [`terminate`], with the connection to the server opened by the caller (it is not dialed); the login to the
-/// server runs over it.
+/// server runs over it. Set `TCP_NODELAY` on both streams if they are TCP sockets, as for [`terminate`].
 pub async fn terminate_streams<S, U, A, F>(
     client: S,
     upstream: U,

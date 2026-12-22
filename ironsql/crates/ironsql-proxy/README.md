@@ -2,7 +2,8 @@
 
 Building blocks for a SQL Server ([MS-TDS]) proxy on Tokio, such as the protocol-aware routes of a gateway.
 Both take the client's stream from the caller (a TCP socket, a gateway's WebSocket...), and the server's too
-when the caller connected it.
+when the caller connected it. Set `TCP_NODELAY` on the TCP sockets you pass: TDS packets are written one at a time, and
+Nagle's algorithm would hold them back.
 
 - **Relay** ([`relay`], [`relay_streams`]): the Tokio driver of the sans-I/O
   [`Relay`](ironsql_connector::relay::Relay) of `ironsql-connector`. A byte pipe that understands TDS: it frames

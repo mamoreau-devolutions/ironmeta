@@ -301,7 +301,7 @@ impl SqlSession {
                 "over /jet/fwd/tls the gateway runs TLS before any TDS message: use Encrypt=Strict (TDS 8.0)",
             ));
         }
-        let tls = RustlsConnector::new(Arc::new(rustls_rustcrypto::provider()));
+        let tls = RustlsConnector::new(Arc::new(crate::tls_provider()));
         let token_source = options.token_provider.map(PageTokenSource);
         let connect_options = ConnectOptions {
             tls: Some(&tls),

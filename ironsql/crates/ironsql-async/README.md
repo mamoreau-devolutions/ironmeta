@@ -5,11 +5,15 @@ transport: a socket, a Devolutions Gateway WebSocket in a browser (see `ironsql-
 same sans-I/O connector as `ironsql-tokio`, and spawns nothing and sets no timers: wrap calls in the caller's
 timeouts. It builds for `wasm32-unknown-unknown`.
 
+On a TCP socket, set `TCP_NODELAY` before `Client::connect`: each TDS packet is a write of its own, and Nagle's
+algorithm would hold it back until the server acknowledges the one before.
+
 - **Login**: SQL Server logins, NTLM, Kerberos and Negotiate with sspi-rs (Kerberos requests to the KDC go through
   an [`AsyncNetworkClient`] when given: `fetch` to a KDC proxy in a browser), access tokens.
 - **Encryption**: TLS from a [`TlsConnector`]. With the `rustls` feature, [`RustlsConnector`] runs rustls on a crypto
   provider the caller chooses: a pure-Rust one (`rustls-rustcrypto`) in WebAssembly, where neither `ring` nor
-  `aws-lc-rs` is used. TDS 7.x carries the handshake inside PRELOGIN packets ([`PreloginFramed`]), limited to
+  `aws-lc-rs` is used. With `aws-lc-rs` elsewhere, put X25519 before P-384 in its `kx_groups`: it saves a round trip
+  with a server that has only X25519. TDS 7.x carries the handshake inside PRELOGIN packets ([`PreloginFramed`]), limited to
   TLS 1.2; TDS 8.0 (`Encrypt=Strict`) starts with TLS, and can also run on a transport that already is TLS to the
   server (`ConnectOptions::transport_is_tls`, a gateway's `/jet/fwd/tls` route). Login-only encryption drops TLS
   after LOGIN7.

@@ -14,8 +14,12 @@ sans-I/O, and the I/O layer is a thin driver on top.
   validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`, or a
   pinned certificate (`Server Certificate SHA256=<thumbprint>`: only that certificate, from a server holding its
   key, as a gateway logging in for its client checks the target; `connection_info().server_certificate` gives it)
-- **TLS backends**: [rustls] 0.23.48 or newer with the `aws-lc-rs` provider (default, no `ring`), which prefers
-  the post-quantum `X25519MLKEM768` key exchange, or `native-tls` (SChannel on Windows)
+- **TLS backends**: [rustls] 0.23.48 or newer with the `aws-lc-rs` provider (default, no `ring`), or `native-tls`
+  (SChannel on Windows, OpenSSL on Linux)
+- **Post-quantum key exchange**: `X25519MLKEM768` is preferred by default with `Encrypt=Strict` (TDS 8.0), in the
+  browser too, and a classical group is used with a server that does not have it. TDS 7.x is limited to TLS 1.2, which
+  has no post-quantum key exchange. With `native-tls`, it depends on the system (see
+  [ironsql-tls](crates/ironsql-tls))
 - **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional
   TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
