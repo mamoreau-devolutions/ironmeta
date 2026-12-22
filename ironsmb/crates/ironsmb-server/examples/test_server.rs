@@ -1,7 +1,8 @@
 //! The test server as a program, for the tests of the C# implementation (`dotnet/ironsmb`).
 //!
 //! It listens on a free port of the loopback interface, prints `listening on <address>`, and takes commands on its
-//! standard input, one per line, until that ends: `expire` (the sessions) and `close` (the connections).
+//! standard input, one per line, until that ends: `expire` (the sessions) and `close` (the connections). It prints
+//! `done` after each.
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -18,9 +19,16 @@ const USAGE: &str = "options:
   --cipher ID, --signing ID    may be repeated, most preferred first
   --session-lifetime MILLISECONDS
   --break-timeout MILLISECONDS
+  --quic CERTIFICATE,KEY       DER files; also listens on QUIC, and prints `QUIC on <address>` (`quic` feature)
   --require-signing, --encrypt-sessions, --no-large-mtu, --no-leasing, --no-multichannel, --no-compression";
 
 type Error = Box<dyn core::error::Error>;
+
+struct Options {
+    config: ServerConfig,
+    /// The files of the certificate and its key, to listen on QUIC.
+    quic: Option<(String, String)>,
+}
 
 fn split<'a>(text: &'a str, separator: &str) -> Result<(&'a str, &'a str), Error> {
     Ok(text
@@ -49,7 +57,8 @@ fn parse_share(text: &str) -> Result<Share, Error> {
     Ok(share)
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<ServerConfig, Error> {
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
+    let mut quic = None;
     let mut config = ServerConfig::default().with_pipe("echo", Arc::new(|| Box::new(EchoPipe::default())));
     let (mut ciphers, mut signing) = (Vec::new(), Vec::new());
     while let Some(option) = args.next() {
@@ -99,6 +108,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<ServerConfig, Error> 
                         config.session_lifetime = Some(Duration::from_millis(value.parse()?));
                     }
                     "--break-timeout" => config.oplock_break_timeout = Duration::from_millis(value.parse()?),
+                    "--quic" => {
+                        let (certificate, key) = split(&value, ",")?;
+                        quic = Some((certificate.to_owned(), key.to_owned()));
+                    }
                     _ => return Err(format!("unknown option `{option}`\n{USAGE}").into()),
                 }
             }
@@ -110,17 +123,40 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<ServerConfig, Error> 
     if !signing.is_empty() {
         config.signing_algorithms = signing;
     }
-    Ok(config)
+    Ok(Options { config, quic })
+}
+
+#[cfg(feature = "quic")]
+fn listen_on_quic(server: Server, certificate: &str, key: &str) -> Result<Server, Error> {
+    let (certificate, key) = (std::fs::read(certificate)?, std::fs::read(key)?);
+    Ok(server.with_quic("127.0.0.1:0".parse()?, vec![certificate], key)?)
+}
+
+#[cfg(not(feature = "quic"))]
+fn listen_on_quic(_: Server, _: &str, _: &str) -> Result<Server, Error> {
+    Err("built without the `quic` feature".into())
+}
+
+fn say(line: &str) -> std::io::Result<()> {
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{line}")?;
+    output.flush()
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    let config = parse(std::env::args().skip(1))?;
-    let server = Server::bind("127.0.0.1:0", config).await?.spawn();
-    {
-        let mut output = std::io::stdout().lock();
-        writeln!(output, "listening on {}", server.local_addr())?;
-        output.flush()?;
+    let options = parse(std::env::args().skip(1))?;
+    let mut server = Server::bind("127.0.0.1:0", options.config).await?;
+    if let Some((certificate, key)) = &options.quic {
+        server = listen_on_quic(server, certificate, key)?;
+    }
+    #[cfg(feature = "quic")]
+    let quic = server.quic_addr();
+    let server = server.spawn();
+    say(&format!("listening on {}", server.local_addr()))?;
+    #[cfg(feature = "quic")]
+    if let Some(quic) = quic {
+        say(&format!("QUIC on {quic}"))?;
     }
     let mut commands = BufReader::new(tokio::io::stdin()).lines();
     while let Some(command) = commands.next_line().await? {
@@ -129,6 +165,7 @@ async fn main() -> Result<(), Error> {
             "close" => server.close_connections(),
             other => return Err(format!("unknown command `{other}`").into()),
         }
+        say("done")?;
     }
     server.shutdown().await;
     Ok(())

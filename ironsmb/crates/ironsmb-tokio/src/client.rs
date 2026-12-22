@@ -773,9 +773,7 @@ impl Session {
         {
             return false;
         }
-        if !channel.state.lost.swap(true, Ordering::Relaxed) {
-            self.shared.channel_sequence.fetch_add(1, Ordering::Relaxed);
-        }
+        self.count_loss(channel);
         let replayable = match body {
             RequestBody::Create(create) => {
                 find_create_context(&create.contexts, CreateContext::DURABLE_HANDLE_REQUEST_V2).is_some()
@@ -832,6 +830,13 @@ impl Session {
         }
     }
 
+    /// Counts a lost channel once in `ChannelSequence` ([MS-SMB2] 3.2.7.1).
+    fn count_loss(&self, channel: &Channel) {
+        if !channel.state.lost.swap(true, Ordering::Relaxed) {
+            self.shared.channel_sequence.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// The channel for the next request: of the open channels, the one with the fewest requests in flight for
     /// its link speed; channels that tie take turns.
     fn next_channel(&self) -> Channel {
@@ -840,10 +845,13 @@ impl Session {
             return self.primary();
         }
         let primary = self.primary();
-        let open: Vec<&Channel> = core::iter::once(&primary)
+        let (open, lost): (Vec<&Channel>, Vec<&Channel>) = core::iter::once(&primary)
             .chain(channels.iter())
-            .filter(|c| !c.client.connection.is_closed())
-            .collect();
+            .partition(|c| !c.client.connection.is_closed());
+        // Lost with no request on them, perhaps: nothing else tells of it.
+        for channel in lost {
+            self.count_loss(channel);
+        }
         if open.is_empty() {
             return primary;
         }

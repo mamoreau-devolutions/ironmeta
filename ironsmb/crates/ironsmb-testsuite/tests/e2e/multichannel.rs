@@ -234,6 +234,20 @@ async fn breaks_reach_the_session_on_any_channel() {
     }
 }
 
+/// A channel lost while nothing was sent on it counts in ChannelSequence like any other ([MS-SMB2] 3.2.7.1).
+#[tokio::test]
+async fn an_idle_channel_that_is_lost_is_counted() {
+    let fixture = Fixture::start().await;
+    let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
+    let session = primary.authenticate(&credentials()).await.expect("authenticate");
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    relay.sever();
+    wait_for_channels(&session, 1).await;
+    tree.create_directory_all("later").await.expect("create a directory");
+    assert_eq!(session.channel_sequence(), 1);
+}
+
 /// Requests lost with their channel go again on another one, marked as replays, with the session's
 /// ChannelSequence counting the loss ([MS-SMB2] 3.2.7.1, 3.3.5.2.10).
 #[tokio::test]
