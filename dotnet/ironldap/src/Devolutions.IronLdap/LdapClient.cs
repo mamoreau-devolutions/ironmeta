@@ -14,17 +14,17 @@ public sealed class LdapClient : IAsyncDisposable
 {
     private readonly LdapClientOptions _options;
     private readonly Connection _connection;
-    private readonly byte[]? _certificateHash;
+    private readonly byte[]? _channelBinding;
 
     /// <summary>Keeps binds one at a time.</summary>
     private readonly SemaphoreSlim _binding = new(1, 1);
 
-    private LdapClient(LdapClientOptions options, Connection connection, bool isTls, byte[]? certificateHash)
+    private LdapClient(LdapClientOptions options, Connection connection, bool isTls, byte[]? channelBinding)
     {
         _options = options;
         _connection = connection;
         IsTls = isTls;
-        _certificateHash = certificateHash;
+        _channelBinding = channelBinding;
     }
 
     /// <summary>Whether TLS protects the connection, here or by whoever opened it.</summary>
@@ -445,7 +445,7 @@ public sealed class LdapClient : IAsyncDisposable
 
             // Some streams do not cancel their reads.
             await using var closing = timeout.Token.Register(transport.Dispose).ConfigureAwait(false);
-            byte[]? certificateHash = null;
+            byte[]? channelBinding = null;
             var nextId = 1;
             if (options.Tls != LdapTlsMode.None && !isTls)
             {
@@ -458,13 +458,13 @@ public sealed class LdapClient : IAsyncDisposable
                     .ConfigureAwait(false);
                 stream = tls;
                 isTls = true;
-                certificateHash = tls.RemoteCertificate is { } certificate
-                    ? Tls.CertificateHash(certificate.GetRawCertData())
+                channelBinding = tls.RemoteCertificate is { } certificate
+                    ? TlsChannelBinding.ServerEndPoint(certificate)
                     : null;
             }
 
             var connection = new Connection(stream, nextId, options.MaxUnreadBytes);
-            client = new LdapClient(options, connection, isTls, certificateHash);
+            client = new LdapClient(options, connection, isTls, channelBinding);
             if (options.Authentication is { } authentication)
             {
                 await client.BindAsync(authentication, timeout.Token).ConfigureAwait(false);
@@ -570,7 +570,7 @@ public sealed class LdapClient : IAsyncDisposable
 
                 return Bind.Simple(simple.Name, simple.Password);
             case LdapAuthentication.ExternalBind external:
-                if (_certificateHash is null || _options.TlsOptions.ClientCertificate is null)
+                if (_channelBinding is null || _options.TlsOptions.ClientCertificate is null)
                 {
                     throw new InvalidOperationException(
                         "a SASL EXTERNAL bind needs TLS and a client certificate (LdapTlsOptions.ClientCertificate)");
@@ -593,9 +593,7 @@ public sealed class LdapClient : IAsyncDisposable
     {
         Mechanism = _options.SaslMechanism,
         SecurityLayer = IsTls ? SecurityLayer.None : _options.SecurityLayer,
-        ChannelBinding = _options.ChannelBinding && _certificateHash is { } hash
-            ? TlsChannelBinding.ServerEndPoint(hash)
-            : null,
+        ChannelBinding = _options.ChannelBinding ? _channelBinding : null,
     };
 
     /// <summary>

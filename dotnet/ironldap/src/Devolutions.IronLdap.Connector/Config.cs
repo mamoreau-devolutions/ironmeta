@@ -97,14 +97,3 @@ public sealed record SaslOptions
         ChannelBinding = certificateHash is null ? null : TlsChannelBinding.ServerEndPoint(certificateHash),
     };
 }
-
-/// <summary>Channel binding data.</summary>
-public static class TlsChannelBinding
-{
-    /// <summary>
-    /// The <c>tls-server-end-point</c> data (RFC 5929 section 4) of a certificate, given the hash of its DER encoding:
-    /// with the hash algorithm of its signature, or SHA-256 when that is MD5 or SHA-1.
-    /// </summary>
-    public static byte[] ServerEndPoint(ReadOnlySpan<byte> certificateHash) =>
-        [.. Encoding.ASCII.GetBytes("tls-server-end-point:"), .. certificateHash];
-}

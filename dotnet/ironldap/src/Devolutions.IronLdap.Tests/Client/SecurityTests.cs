@@ -319,9 +319,9 @@ public class SecurityTests
     public void CertificateHashes()
     {
         var (authority, server) = Certificates();
-        Assert.Equal(SHA256.HashData(authority.RawData), Tls.CertificateHash(authority.RawData));
-        Assert.Equal(SHA384.HashData(server.RawData), Tls.CertificateHash(server.RawData));
-        Assert.Equal(SHA256.HashData([1, 2]), Tls.CertificateHash([1, 2]));
+        Assert.Equal(SHA256.HashData(authority.RawData), TlsChannelBinding.Hash(authority.RawData));
+        Assert.Equal(SHA384.HashData(server.RawData), TlsChannelBinding.Hash(server.RawData));
+        Assert.Equal(SHA256.HashData([1, 2]), TlsChannelBinding.Hash([1, 2]));
         using var key = RSA.Create(2048);
         foreach (var (hash, length) in new[] { (HashAlgorithmName.SHA256, 32), (HashAlgorithmName.SHA512, 64) })
         {
@@ -329,7 +329,7 @@ public class SecurityTests
             {
                 using var signed = new CertificateRequest("CN=a", key, hash, padding)
                     .CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1));
-                Assert.Equal(length, Tls.CertificateHash(signed.RawData).Length);
+                Assert.Equal(length, TlsChannelBinding.Hash(signed.RawData).Length);
             }
         }
     }

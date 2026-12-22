@@ -1,0 +1,117 @@
+using System.Globalization;
+using Devolutions.IronLdap.Pdu;
+
+namespace Devolutions.IronLdap.Server;
+
+/// <summary>Filters over an entry, where an undefined comparison is false, and the order of a sort.</summary>
+internal static class Matching
+{
+    /// <summary><c>LDAP_MATCHING_RULE_BIT_AND</c> (MS-ADTS 3.1.1.3.4.4): every bit of the assertion is set.</summary>
+    private const string BitAnd = "1.2.840.113556.1.4.803";
+
+    /// <summary><c>LDAP_MATCHING_RULE_BIT_OR</c>: at least one bit of the assertion is set.</summary>
+    private const string BitOr = "1.2.840.113556.1.4.804";
+
+    /// <summary>
+    /// The values that a filter or a sort may look at: none for the password, which a search would otherwise find one
+    /// character at a time.
+    /// </summary>
+    public static IReadOnlyList<byte[]> Visible(LdapEntry entry, string attribute) =>
+        attribute.Equals(LdapServer.PasswordAttribute, StringComparison.OrdinalIgnoreCase)
+            ? []
+            : entry.Values(attribute);
+
+    public static bool Matches(this LdapEntry entry, Filter filter) => filter switch
+    {
+        Filter.And and => and.Filters.All(entry.Matches),
+        Filter.Or or => or.Filters.Any(entry.Matches),
+        Filter.Not not => !entry.Matches(not.Inner),
+        Filter.GreaterOrEqual ge => Visible(entry, ge.Attribute).Any(v => Compare(v, ge.Value) >= 0),
+        Filter.LessOrEqual le => Visible(entry, le.Attribute).Any(v => Compare(v, le.Value) <= 0),
+        Filter.Comparison equal => HasValue(entry, equal.Attribute, equal.Value),
+        Filter.Present present => present.Attribute.Equals("objectClass", StringComparison.OrdinalIgnoreCase)
+            || Visible(entry, present.Attribute).Count > 0,
+        Filter.Substrings substrings => Visible(entry, substrings.Attribute).Any(v => Matches(v, substrings)),
+        Filter.ExtensibleMatch { Attribute: { } attribute } match => match.MatchingRule switch
+        {
+            null => HasValue(entry, attribute, match.Value),
+            BitAnd => MatchesBits(entry, attribute, match.Value, (value, mask) => (value & mask) == mask),
+            BitOr => MatchesBits(entry, attribute, match.Value, (value, mask) => (value & mask) != 0),
+            _ => false,
+        },
+        _ => false,
+    };
+
+    public static bool TryParseInteger(ReadOnlySpan<byte> value, out long result) =>
+        long.TryParse(
+            value,
+            NumberStyles.AllowLeadingSign | NumberStyles.AllowLeadingWhite | NumberStyles.AllowTrailingWhite,
+            CultureInfo.InvariantCulture,
+            out result);
+
+    /// <summary>
+    /// Orders two entries by an attribute, as a server-side sort (RFC 2891): by the smallest value of each, an entry
+    /// without the attribute after all those with it.
+    /// </summary>
+    public static int CompareBy(LdapEntry x, LdapEntry y, string attribute) =>
+        (Smallest(x, attribute), Smallest(y, attribute)) switch
+        {
+            ({ } a, { } b) => CompareValues(a, b),
+            (null, null) => 0,
+            (null, _) => 1,
+            _ => -1,
+        };
+
+    public static byte[]? Smallest(LdapEntry entry, string attribute) =>
+        Visible(entry, attribute).Min(Comparer<byte[]>.Create(CompareValues));
+
+    /// <summary>
+    /// Orders two values: integers first, as numbers, then the others, without regard to case. Comparing an integer
+    /// with another value as text would not be a total order: <c>9 &lt; 10 &lt; 1a &lt; 9</c>.
+    /// </summary>
+    public static int CompareValues(byte[] x, byte[] y) =>
+        (TryParseInteger(x, out var a), TryParseInteger(y, out var b)) switch
+        {
+            (true, true) => a.CompareTo(b),
+            (true, false) => -1,
+            (false, true) => 1,
+            _ => ValueComparer.Instance.Compare(x, y),
+        };
+
+    /// <summary>Integers compare as numbers, other values as text.</summary>
+    private static int Compare(byte[] value, byte[] assertion) =>
+        TryParseInteger(value, out var a) && TryParseInteger(assertion, out var b)
+            ? a.CompareTo(b)
+            : ValueComparer.Instance.Compare(value, assertion);
+
+    private static bool HasValue(LdapEntry entry, string attribute, byte[] value) =>
+        Visible(entry, attribute).Contains(value, ValueComparer.Instance);
+
+    private static bool MatchesBits(LdapEntry entry, string attribute, byte[] assertion, Func<long, long, bool> test) =>
+        TryParseInteger(assertion, out var mask)
+            && Visible(entry, attribute).Any(v => TryParseInteger(v, out var value) && test(value, mask));
+
+    private static bool Matches(byte[] value, Filter.Substrings substrings)
+    {
+        ReadOnlySpan<byte> rest = ValueComparer.ToLower(value);
+        ReadOnlySpan<byte> initial = ValueComparer.ToLower(substrings.Initial ?? []);
+        if (!rest.StartsWith(initial))
+        {
+            return false;
+        }
+
+        rest = rest[initial.Length..];
+        foreach (var any in substrings.Any)
+        {
+            var at = rest.IndexOf(ValueComparer.ToLower(any));
+            if (at < 0)
+            {
+                return false;
+            }
+
+            rest = rest[(at + any.Length)..];
+        }
+
+        return rest.EndsWith(ValueComparer.ToLower(substrings.Final ?? []));
+    }
+}

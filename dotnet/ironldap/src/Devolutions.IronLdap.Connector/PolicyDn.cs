@@ -4,8 +4,8 @@ using System.Text;
 
 namespace Devolutions.IronLdap.Connector;
 
-/// <summary>Reads DNs (RFC 4514) to compare them.</summary>
-internal static class DistinguishedName
+/// <summary>Reads DNs (RFC 4514) for the policy: strictly, since what it misreads it would let through.</summary>
+internal static class PolicyDn
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly SearchValues<byte> Escapable = SearchValues.Create(" \"#+,;<=>\\"u8);

@@ -9,9 +9,10 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
 | `Devolutions.IronLdap` | `ironldap-tokio` | done: the client, over TCP or any `Stream`, and the referral follower |
+| `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, and a KDC proxy |
 | `Devolutions.IronLdap.Tests` | the tests of every crate | follows |
 
-Not started: the test server, the proxy, the command-line tool.
+Not started: the proxy, the command-line tool.
 
 ```sh
 dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap
@@ -46,6 +47,25 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - An operation with a result other than success throws `LdapResultException`: the code, the server's text and the controls.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it.
 
+## Test server
+
+```csharp
+var directory = new LdapDirectory()
+    .PutNamingContext("DC=example,DC=com", new PartialAttribute("objectClass", "domain"))
+    .Put(
+        "CN=Alice,DC=example,DC=com",
+        new("objectClass", "user"),
+        new("sAMAccountName", "alice"),
+        new("userPassword", password));
+var server = new LdapServer(directory);
+await server.ListenAsync(listener, cancellationToken: cancellationToken);
+```
+
+It is for tests, not production: it keeps passwords, has no access control but "bind before you write", and no schema. It
+has Active Directory's extensions: ranged values, DirSync, change notifications, deleted objects, batches, dynamic objects
+and passwords through `unicodePwd`. `LdapServerOptions` has the limits, the certificate and the channel binding check;
+`LdapServer.Access` reads or changes the directory while it runs; `ServeAsync` serves any stream.
+
 ## BER
 
 `System.Formats.Asn1` does not fit LDAP, so `BerReader` and `BerWriter` port the Rust layer. In its BER mode it accepts
@@ -73,12 +93,15 @@ one.
   *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`.
 - A bind that the server accepts and the client does not (the server failed to authenticate itself) closes the connection.
 - Data in clear behind a StartTLS response is an error; Rust drops it.
+- The test server refuses what follows a StartTLS request in clear, or a bind that asked for a security layer. It has no
+  list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a `userPassword`, in any domain.
 - The followed searches keep what a server found before its referral.
 
 ## Left out
 
 - Signing without encryption, in either direction: the security layer is sealed or absent.
-- Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO.
+- Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO. The test server takes the
+  contexts of `LdapServerOptions.SecurityContextFactory` instead, for `GSSAPI` too with `AcceptGssapi`.
 - The current Windows user: every bind but the anonymous one needs credentials.
 - A certificate authority of its own for an HTTPS KDC proxy: the system must trust it.
 - Finding a domain controller (DNS, sites) or trying another one.

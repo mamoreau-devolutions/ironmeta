@@ -1,0 +1,229 @@
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Client;
+using Xunit;
+using static Devolutions.IronLdap.Tests.Server.TestServer;
+
+namespace Devolutions.IronLdap.Tests.Server;
+
+/// <summary>StartTLS and LDAPS, with channel bindings and client certificates.</summary>
+public sealed class TlsTests : IDisposable
+{
+    private readonly Certificates _certificates = new();
+    private readonly X509Certificate2 _client;
+
+    public TlsTests() => _client = _certificates.Issue("Admin");
+
+    public void Dispose()
+    {
+        _client.Dispose();
+        _certificates.Dispose();
+    }
+
+    [Theory]
+    [InlineData(LdapTlsMode.StartTls)]
+    [InlineData(LdapTlsMode.Ldaps)]
+    public async Task Binds(LdapTlsMode mode)
+    {
+        await using var server = StartTls(ChannelBindingCheck.Always);
+        var port = mode == LdapTlsMode.Ldaps ? server.Listen(isLdaps: true) : server.Port;
+        foreach (var authentication in new[] { Simple, Ntlm(), LdapAuthentication.Sicily(Credentials()) })
+        {
+            await using var client = await LdapClient.ConnectAsync(Options(mode, port, authentication));
+
+            // TLS protects the connection.
+            Assert.True(client.IsTls && !client.HasSaslLayer);
+            Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+        }
+
+        // The server's certificate must chain to a trusted CA.
+        using var other = new Certificates();
+        var untrusting = Options(mode, port, Simple) with
+        {
+            TlsOptions = new LdapTlsOptions { CertificateAuthorities = [other.Authority] },
+        };
+        await Assert.ThrowsAsync<AuthenticationException>(() => LdapClient.ConnectAsync(untrusting));
+    }
+
+    /// <summary>
+    /// A bind without a channel binding passes where one is optional, a wrong one nowhere it is checked.
+    /// </summary>
+    [Fact]
+    public async Task ChannelBindings()
+    {
+        foreach (var (check, passes) in new[]
+        {
+            (ChannelBindingCheck.Never, true),
+            (ChannelBindingCheck.WhenSupported, true),
+            (ChannelBindingCheck.Always, false),
+        })
+        {
+            await using var server = StartTls(check);
+            var options = Options(LdapTlsMode.StartTls, server.Port, Ntlm()) with { ChannelBinding = false };
+            var connecting = LdapClient.ConnectAsync(options);
+            if (passes)
+            {
+                await (await connecting).DisposeAsync();
+            }
+            else
+            {
+                var error = await Assert.ThrowsAsync<LdapResultException>(() => connecting);
+                Assert.Equal(ResultCode.InvalidCredentials, error.ResultCode);
+                Assert.StartsWith("80090346", error.Result.DiagnosticMessage, StringComparison.Ordinal);
+            }
+
+            // The binding of another certificate.
+            using var bind = Bind.Sasl(
+                Credentials(),
+                "localhost",
+                new SaslOptions
+                {
+                    SecurityLayer = SecurityLayer.None,
+                    ChannelBinding = TlsChannelBinding.ServerEndPoint(_client),
+                });
+            Assert.Equal(
+                check == ChannelBindingCheck.Never ? ResultCode.Success : ResultCode.InvalidCredentials,
+                await BindOverTlsAsync(server, bind));
+        }
+    }
+
+    [Fact]
+    public async Task ExternalBinds()
+    {
+        await using var server = StartTls(ChannelBindingCheck.WhenSupported);
+        var ldaps = server.Listen(isLdaps: true);
+        foreach (var (mode, port) in new[] { (LdapTlsMode.StartTls, server.Port), (LdapTlsMode.Ldaps, ldaps) })
+        {
+            foreach (var identity in new[] { null, $"dn:{Admin}" })
+            {
+                await using var client = await ConnectAsync(mode, port, identity);
+                Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+            }
+        }
+
+        await ConnectAsync(LdapTlsMode.Ldaps, ldaps, "dn:CN=Other")
+            .AssertFailsAsync(ResultCode.InsufficientAccessRights);
+
+        // Without a certificate.
+        Assert.Equal(
+            ResultCode.InappropriateAuthentication,
+            await BindOverTlsAsync(server, Bind.External()));
+
+        Task<LdapClient> ConnectAsync(LdapTlsMode mode, int port, string? identity)
+        {
+            var options = Options(mode, port, LdapAuthentication.External(identity));
+            return LdapClient.ConnectAsync(
+                options with { TlsOptions = options.TlsOptions with { ClientCertificate = _client } });
+        }
+    }
+
+    /// <summary>StartTLS twice, without a certificate, or with a security layer in effect is an error.</summary>
+    [Fact]
+    public async Task StartTlsRefusals()
+    {
+        await using var server = StartTls(ChannelBindingCheck.WhenSupported);
+        await using var plain = Start();
+        using var overTls = new TcpClient();
+        await overTls.ConnectAsync("127.0.0.1", server.Listen(isLdaps: true));
+        await using var tls = new SslStream(overTls.GetStream(), false, (_, _, _, _) => true);
+        await tls.AuthenticateAsClientAsync("localhost");
+        using var overLayer = new TcpClient();
+        await overLayer.ConnectAsync("127.0.0.1", server.Port);
+        var sealedPeer = new ScriptedServer(overLayer.GetStream());
+        using var bind = Bind.Sasl(Credentials(), "localhost", new SaslOptions());
+        await sealedPeer.SendAsync(1, await bind.StartAsync());
+        while (sealedPeer.Layer is null)
+        {
+            switch (await bind.HandleResponseAsync((BindResponse)(await sealedPeer.ReceiveAsync()).ProtocolOp))
+            {
+                case BindStep.Send { Request: var next }:
+                    await sealedPeer.SendAsync(2, next);
+                    break;
+                case BindStep.Done { SecurityLayer: var layer }:
+                    sealedPeer.Layer = Assert.IsType<SaslLayer>(layer);
+                    break;
+            }
+        }
+
+        using var clear = new TcpClient();
+        await clear.ConnectAsync("127.0.0.1", plain.Port);
+        foreach (var peer in new[] { new ScriptedServer(tls), sealedPeer, new ScriptedServer(clear.GetStream()) })
+        {
+            // The connection goes on after a refusal.
+            for (var i = 3; i < 5; i++)
+            {
+                await peer.SendAsync(i, ExtendedRequest.StartTls());
+                var response = (ExtendedResponse)(await peer.ReceiveAsync()).ProtocolOp;
+                Assert.Equal(ResultCode.OperationsError, response.Result.ResultCode);
+                Assert.Equal(ExtendedOids.StartTls, response.ResponseName);
+            }
+        }
+    }
+
+    /// <summary>The certificate of the server a referral leads to must be for the host in the URL.</summary>
+    [Fact]
+    public async Task ReferralConnectionsAreCheckedByName()
+    {
+        await using var server = StartTls(ChannelBindingCheck.WhenSupported);
+        var ldaps = server.Listen(isLdaps: true);
+        await using var follower = new ReferralFollower(Options(LdapTlsMode.Ldaps, ldaps, Simple))
+        {
+            AddressMap = (_, _) => ("127.0.0.1", ldaps),
+        };
+        await (await follower.ConnectAsync(LdapUrl.Parse($"ldaps://localhost/{Base}"))).DisposeAsync();
+        await Assert.ThrowsAsync<AuthenticationException>(
+            () => follower.ConnectAsync(LdapUrl.Parse($"ldaps://other.example.com/{Base}")));
+    }
+
+    private TestServer StartTls(ChannelBindingCheck check) => Start(
+        new LdapServerOptions
+        {
+            Certificate = _certificates.IssueServer(),
+            ClientCertificateAuthorities = [_certificates.Authority],
+            ChannelBinding = check,
+        },
+        Directory().Put(
+            Admin,
+            new("objectClass", "user"),
+            new("sAMAccountName", "admin"),
+            new("userPassword", Password),
+            new("userCertificate", [_client.RawData])));
+
+    private LdapClientOptions Options(LdapTlsMode mode, int port, LdapAuthentication? authentication) => new()
+    {
+        ServerName = "localhost",
+        Host = "127.0.0.1",
+        Port = port,
+        Tls = mode,
+        TlsOptions = new LdapTlsOptions { CertificateAuthorities = [_certificates.Authority] },
+        Authentication = authentication,
+        ConnectTimeout = TimeSpan.FromSeconds(20),
+    };
+
+    /// <summary>Runs a bind that the client would not make, over LDAPS.</summary>
+    private static async Task<ResultCode> BindOverTlsAsync(TestServer server, Bind bind)
+    {
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync("127.0.0.1", server.Listen(isLdaps: true));
+        await using var tls = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+        await tls.AuthenticateAsClientAsync("localhost");
+        var peer = new ScriptedServer(tls);
+        var request = await bind.StartAsync();
+        while (true)
+        {
+            await peer.SendAsync(1, request);
+            var response = (BindResponse)(await peer.ReceiveAsync()).ProtocolOp;
+            if (response.Result.ResultCode != ResultCode.SaslBindInProgress)
+            {
+                return response.Result.ResultCode;
+            }
+
+            request = Assert.IsType<BindStep.Send>(await bind.HandleResponseAsync(response)).Request;
+        }
+    }
+}

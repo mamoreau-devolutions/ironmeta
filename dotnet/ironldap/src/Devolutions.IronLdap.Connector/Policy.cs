@@ -186,16 +186,16 @@ public sealed record Policy : IMessageFilter
     public bool IsInSubtrees(string dn)
     {
         // An extended DN, as entries carry it: its last part is the DN.
-        dn = DistinguishedName.WithoutExtension(dn);
+        dn = PolicyDn.WithoutExtension(dn);
 
         // RDN by RDN: a comma inside a value (`CN=a\,OU=Sales`) does not start a new one.
-        if (dn.StartsWith('<') || DistinguishedName.Parse(dn) is not { } rdns)
+        if (dn.StartsWith('<') || PolicyDn.Parse(dn) is not { } rdns)
         {
             return false;
         }
 
         return Subtrees.Any(subtree =>
-            DistinguishedName.Parse(subtree) is { Count: > 0 } suffix
+            PolicyDn.Parse(subtree) is { Count: > 0 } suffix
             && rdns.Count >= suffix.Count
             && rdns.Skip(rdns.Count - suffix.Count).SequenceEqual(suffix));
     }
@@ -345,7 +345,7 @@ public sealed record Policy : IMessageFilter
         {
             // A new RDN of several (`CN=a,OU=HR`) would name another place than the superior checked above, and its
             // attributes are written.
-            if (DistinguishedName.Parse(rename.NewRdn) is not [var newRdn])
+            if (PolicyDn.Parse(rename.NewRdn) is not [var newRdn])
             {
                 return Refused("the proxy cannot read the new name of this rename");
             }
@@ -600,7 +600,7 @@ public sealed record Policy : IMessageFilter
     /// <summary>
     /// Whether a value of <paramref name="attribute"/> in a response is a DN outside the subtrees. Active Directory
     /// does not say which attributes hold DNs, so a value counts as one when it reads as a DN of at least two RDNs
-    /// whose types are all naming attributes, in any of the forms of <see cref="DistinguishedName.InValue"/>. Link
+    /// whose types are all naming attributes, in any of the forms of <see cref="PolicyDn.InValue"/>. Link
     /// metadata counts whole: it names the other end of every link. <c>objectCategory</c> is spared: it names a class
     /// in the schema, which every client may read.
     /// </summary>
@@ -621,8 +621,8 @@ public sealed record Policy : IMessageFilter
             return false;
         }
 
-        var dn = DistinguishedName.InValue(Encoding.UTF8.GetString(value));
-        return DistinguishedName.Parse(dn) is { Count: >= 2 } rdns
+        var dn = PolicyDn.InValue(Encoding.UTF8.GetString(value));
+        return PolicyDn.Parse(dn) is { Count: >= 2 } rdns
             && rdns.TrueForAll(rdn =>
                 rdn.IndexOf('=') is >= 0 and var end && NamingAttributes.Contains(rdn[..end].Trim()))
             && !IsInSubtrees(dn);
