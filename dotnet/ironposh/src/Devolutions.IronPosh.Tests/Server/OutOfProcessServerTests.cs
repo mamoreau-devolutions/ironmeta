@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.Server;
+using Devolutions.IronPosh.WinRm;
 using Xunit;
 
 namespace Devolutions.IronPosh.Tests.Server;
@@ -41,6 +43,30 @@ public class OutOfProcessServerTests
         {
             await Exercise.CheckAsync(pool, host);
             await using var running = await pool.StartAsync(Exercise.Command("sleep"));
+            await pool.CloseAsync();
+        }
+
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(5)]
+    public async Task Session_may_be_on_a_server(int connections)
+    {
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
+        await using var shell = new WinRmShellTransport(server.Options(connections));
+        var host = new Exercise.Host();
+        var watch = Stopwatch.StartNew();
+        var (pool, serving) = await OpenAsync(shell, new() { Host = host, MaxRunspaces = 3 });
+        await using (pool)
+        {
+            // The transport is told that the session has something to say.
+            Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+            Assert.False(shell.ExpectsSessionData);
+            await Exercise.CheckAsync(pool, host);
+            Assert.False(shell.ExpectsSessionData);
             await pool.CloseAsync();
         }
 

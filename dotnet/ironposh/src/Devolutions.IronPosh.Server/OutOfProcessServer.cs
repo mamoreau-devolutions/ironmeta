@@ -42,6 +42,7 @@ public static class OutOfProcessServer
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly SemaphoreSlim _requests = new(MaxRequests, MaxRequests);
         private readonly ConcurrentDictionary<Task, bool> _running = new();
+        private readonly SessionAnswers _answers = new(shell);
 
         /// <summary>The commands announced, and whether they were created: their first fragments come after.</summary>
         private readonly ConcurrentDictionary<Guid, bool> _pipelines = new();
@@ -114,6 +115,7 @@ public static class OutOfProcessServer
                     case OutOfProcessPacketKind.Data when packet.Id == Guid.Empty && !_isOpen:
                         _isOpen = true;
                         _poolId = PoolIdOf(packet.Data.Span);
+                        _answers.Sending(packet.Data);
                         await shell.OpenAsync(_poolId, packet.Data, _ending.Token).ConfigureAwait(false);
                         await AnswerAsync(OutOfProcessPacketKind.DataAck).ConfigureAwait(false);
                         break;
@@ -175,6 +177,7 @@ public static class OutOfProcessServer
         {
             if (packet.Id == Guid.Empty)
             {
+                _answers.Sending(packet.Data);
                 await shell.SendAsync(packet.Id, packet.Stream, packet.Data, _ending.Token).ConfigureAwait(false);
                 return;
             }
@@ -215,6 +218,11 @@ public static class OutOfProcessServer
                     {
                         await FailAsync(block.PipelineId, failure).ConfigureAwait(false);
                         continue;
+                    }
+
+                    if (block.PipelineId == Guid.Empty)
+                    {
+                        _answers.Received(block.Data);
                     }
 
                     await WriteAsync(new OutOfProcessPacket(

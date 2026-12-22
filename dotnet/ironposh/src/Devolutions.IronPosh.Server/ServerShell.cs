@@ -13,6 +13,7 @@ internal sealed class ServerShell : IAsyncDisposable
 
     private readonly IPsrpTransport _transport;
     private readonly WinRmShellService _service;
+    private readonly SessionAnswers _answers;
     private readonly ConcurrentDictionary<Guid, Output> _outputs = new() { [Guid.Empty] = new Output() };
     private readonly CancellationTokenSource _closing = new();
     private readonly object _gate = new();
@@ -30,6 +31,7 @@ internal sealed class ServerShell : IAsyncDisposable
         Id = id;
         Owner = owner;
         _transport = transport;
+        _answers = new SessionAnswers(transport);
         _service = service;
         _idle = new Timer(_ => service.Forget(this, null));
     }
@@ -136,7 +138,7 @@ internal sealed class ServerShell : IAsyncDisposable
         _clientPoolId = MessageIds.Read(creation)?.Pool ?? poolId;
         MessageIds.Write(creation, poolId, Guid.Empty);
         _receiving = ReceiveAsync();
-        _transport.ExpectsSessionData = true;
+        _answers.Sending(creation);
         await _transport.OpenAsync(poolId, creation, cancellationToken).ConfigureAwait(false);
     }
 
@@ -163,6 +165,11 @@ internal sealed class ServerShell : IAsyncDisposable
     {
         _ = OutputOf(id);
         MessageIds.Write(data, _poolId, id);
+        if (id == Guid.Empty)
+        {
+            _answers.Sending(data);
+        }
+
         return _transport.SendAsync(id, stream, data, cancellationToken);
     }
 
@@ -258,6 +265,11 @@ internal sealed class ServerShell : IAsyncDisposable
             {
                 if (_outputs.TryGetValue(block.PipelineId, out var output))
                 {
+                    if (block.PipelineId == Guid.Empty)
+                    {
+                        _answers.Received(block.Data);
+                    }
+
                     // All are read, for the parts of a message that are in different blocks.
                     var isDone = block.Failure is not null;
                     foreach (var message in output.Messages.Add(block.Data))

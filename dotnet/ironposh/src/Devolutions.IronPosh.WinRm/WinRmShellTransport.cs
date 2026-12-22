@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Devolutions.IronPosh.Psrp;
@@ -15,6 +16,8 @@ namespace Devolutions.IronPosh.WinRm;
 /// connections, one is always left for requests that send. With only one, the client waits for output for a second at a
 /// time, and for that of the session only when it expects an answer.</para>
 /// <para>A request that waits for output is never canceled: that would lose its connection, and maybe the output.</para>
+/// <para>For the same reason the session ends when a connection is lost with a request on it. One that is lost while
+/// nothing uses it is replaced.</para>
 /// </remarks>
 public sealed class WinRmShellTransport : IPsrpTransport
 {
@@ -68,6 +71,9 @@ public sealed class WinRmShellTransport : IPsrpTransport
         public string CommandId { get; set; } = Shell.Format(id);
 
         public volatile bool IsClosed;
+
+        /// <summary>Whether a message said how it ended. Only used by its poll.</summary>
+        public bool HasEnded { get; set; }
     }
 
     /// <exception cref="ArgumentException">The options contradict each other.</exception>
@@ -342,8 +348,11 @@ public sealed class WinRmShellTransport : IPsrpTransport
             {
                 if (await PollAsync(pipeline).ConfigureAwait(false))
                 {
-                    // The messages before this one said how it ended, unless the server broke down.
-                    Fail(new RunspacePoolException("the server ended the pipeline without a word"));
+                    if (!pipeline.HasEnded)
+                    {
+                        Fail(new RunspacePoolException("the server ended the pipeline without a word"));
+                    }
+
                     return;
                 }
             }
@@ -424,6 +433,32 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
     }
 
+    /// <summary>Whether a message about the state of the pipeline starts in a block.</summary>
+    private static bool HasState(ReadOnlySpan<byte> block)
+    {
+        const int TypeOffset = 4;
+        while (block.Length >= Fragmenter.HeaderSize)
+        {
+            var isStart = (block[16] & 1) != 0;
+            var length = BinaryPrimitives.ReadUInt32BigEndian(block[17..]);
+            block = block[Fragmenter.HeaderSize..];
+            if (length > block.Length)
+            {
+                break;
+            }
+
+            if (isStart && length >= TypeOffset + 4
+                && BinaryPrimitives.ReadUInt32LittleEndian(block[TypeOffset..]) == (uint)PsrpMessageType.PipelineState)
+            {
+                return true;
+            }
+
+            block = block[(int)length..];
+        }
+
+        return false;
+    }
+
     private bool Read(Element body, Pipeline? pipeline)
     {
         var response = body.Child("ReceiveResponse")
@@ -442,6 +477,11 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
             if (data.Length > 0)
             {
+                if (pipeline is not null)
+                {
+                    pipeline.HasEnded |= HasState(data);
+                }
+
                 _received.Writer.TryWrite(new PsrpBlock(pipeline?.Id ?? Guid.Empty, data));
             }
         }

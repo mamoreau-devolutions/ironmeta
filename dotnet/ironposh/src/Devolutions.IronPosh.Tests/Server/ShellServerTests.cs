@@ -116,15 +116,29 @@ public class ShellServerTests
     }
 
     [Fact]
-    public async Task Session_survives_its_connections()
+    public async Task Idle_connections_are_replaced()
     {
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
+
+        // With one connection, nothing waits for output between the pipelines.
+        await using var pool = await OpenAsync(server, 1);
+        Assert.Equal(1, (await pool.InvokeAsync(Exercise.Command("echo", 1))).Output[0].AsInt32());
+        server.Cut();
+
+        // A request that crosses the end of its connection is lost, as with any HTTP client.
+        await Task.Delay(500);
+        Assert.Equal(2, (await pool.InvokeAsync(Exercise.Command("echo", 2))).Output[0].AsInt32());
+        Assert.Equal(2, server.ConnectionCount);
+    }
+
+    [Fact]
+    public async Task Loss_of_a_connection_in_use_ends_the_session()
+    {
+        // The server may have answered already: asking again would skip that output, and nobody would know.
         await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
         await using var pool = await OpenAsync(server, 4, new() { MaxRunspaces = 2 });
         await using var running = await pool.StartAsync(Exercise.Command("sleep"));
-        server.Cut();
-        Assert.Equal(1, (await pool.InvokeAsync(Exercise.Command("echo", 1))).Output[0].AsInt32());
-
-        server.IsDown = true;
+        await Task.Delay(200);
         server.Cut();
         await Assert.ThrowsAsync<RunspacePoolException>(async () => await running.ReadAllAsync().ToListAsync());
         await pool.Closed.WaitAsync(TimeSpan.FromSeconds(10));
@@ -199,6 +213,9 @@ public class ShellServerTests
                 Assert.Equal((otherPool, block.PipelineId == pipeline ? otherPipeline : Guid.Empty), (message.PoolId, message.PipelineId));
                 if (message.Type == PsrpMessageType.PipelineState)
                 {
+                    // Nothing comes after the end, neither a failure.
+                    using var enough = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await client.ReceiveAsync(enough.Token));
                     return;
                 }
             }

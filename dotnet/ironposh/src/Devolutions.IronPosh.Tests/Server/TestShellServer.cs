@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -16,7 +17,8 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 {
     public const string User = "alice", Password = "Passw0rd!";
 
-    private readonly WinRmServer _server;
+    private readonly NetworkCredential[] _accounts;
+    private readonly Lazy<WinRmServer> _server;
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentBag<Task> _connections = [];
     private readonly ConcurrentBag<Stream> _streams = [];
@@ -24,16 +26,18 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     public TestShellServer(IWinRmService service, params NetworkCredential[] accounts)
     {
         Service = service;
-        _server = new WinRmServer(
+        _accounts = [new NetworkCredential(User, Password), new NetworkCredential("bob", Password), .. accounts];
+        _server = new(() => new WinRmServer(
             new()
             {
-                Accounts = [new NetworkCredential(User, Password), new NetworkCredential("bob", Password), .. accounts],
+                Accounts = _accounts,
+                Certificate = Certificate,
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 AllowBasic = true,
                 AllowUnencrypted = true,
                 OnFailure = Failures.Add,
             },
-            service);
+            service));
     }
 
     public TestShellServer(Func<IPsrpTransport> factory)
@@ -45,22 +49,21 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 
     public ConcurrentBag<Exception> Failures { get; } = [];
 
-    /// <summary>Whether new connections are refused.</summary>
-    public bool IsDown { get; set; }
+    /// <summary>The certificate of HTTPS; null for HTTP.</summary>
+    public SslStreamCertificateContext? Certificate { get; init; }
+
+    /// <summary>What a gateway gives with each connection: an account, or a KDC.</summary>
+    public Func<ConnectedStream, ConnectedStream> OnConnect { get; init; } = stream => stream;
 
     public int ConnectionCount => _connections.Count;
 
     public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
     {
-        if (IsDown)
-        {
-            throw new IOException("the server is down");
-        }
-
         var (client, server) = DuplexStream.Pair();
         _streams.Add(server);
-        _connections.Add(_server.ServeAsync(server, cancellationToken: _stop.Token));
-        return ValueTask.FromResult(new ConnectedStream(client));
+        _connections.Add(_server.Value.ServeAsync(
+            server, Certificate is null ? WinRmServerTls.None : WinRmServerTls.Accept, cancellationToken: _stop.Token));
+        return ValueTask.FromResult(OnConnect(new ConnectedStream(client)));
     }
 
     /// <summary>Listens on a port of this computer too, for other programs.</summary>
@@ -69,7 +72,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        _connections.Add(_server.ListenAsync(listener, useTls: false, _stop.Token));
+        _connections.Add(_server.Value.ListenAsync(listener, useTls: false, _stop.Token));
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
@@ -87,6 +90,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
         Connection = new WinRmOptions
         {
             ServerName = "server.test",
+            UseTls = Certificate is not null,
             Connector = this,
             Credential = new NetworkCredential(User, Password),
             Authentication = authentication,
