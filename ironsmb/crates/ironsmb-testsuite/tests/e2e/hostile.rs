@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
-use crate::forger::forging_relay;
+use crate::forger::{altering_relay, forging_relay, one_byte_more};
 use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
@@ -260,4 +260,31 @@ async fn a_signed_negotiate_is_refused() {
     let response = receive(&mut stream).await.expect("a response");
     let response = Message::decode_response(&response).expect("decode");
     assert_eq!(response.header.status, NtStatus::INVALID_PARAMETER);
+}
+
+/// A server cannot have written or read more than it was asked to: the counts would send the caller past its data.
+#[tokio::test]
+async fn counts_beyond_the_request_are_refused() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let (relay, altering) = altering_relay(fixture.addr(), one_byte_more).await;
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("count.txt", &options).await.expect("open");
+    assert_eq!(file.write_at(0, b"data").await.expect("write"), 4);
+    altering.store(true, Ordering::SeqCst);
+    let written = file.write_at(0, b"data").await;
+    assert!(matches!(written, Err(Error::Protocol(_))), "{written:?}");
+    let read = file.read_at(0, 4).await;
+    assert!(matches!(read, Err(Error::Protocol(_))), "{read:?}");
 }

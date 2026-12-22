@@ -51,7 +51,8 @@ pub struct InboundConfig {
     pub require_signing: bool,
     /// Asks clients to encrypt every message of their sessions (3.x clients that support it; others are refused).
     pub encrypt_sessions: bool,
-    /// Largest read, write and transaction (with `LARGE_MTU`), at most what the proxy's own session allows.
+    /// Largest read, write and transaction (with `LARGE_MTU`), at most what the proxy's own session allows
+    /// ([`reoriginate`](crate::reoriginate) lowers it to that).
     pub max_io_size: u32,
     pub authenticator: AuthenticatorFactory,
 }
@@ -131,6 +132,8 @@ pub enum Event {
     Calls(Vec<Call>),
     /// The client cancels a call ([MS-SMB2] 3.3.5.16): by message ID, or by the async ID of its interim response.
     Cancel { message_id: u64, async_id: Option<u64> },
+    /// The client logged this session off: end what it left on the server, then send the answer.
+    Logoff { session_id: u64, answer: Vec<u8> },
     /// Close the connection.
     Close(&'static str),
 }
@@ -301,8 +304,13 @@ impl Terminator {
                     let frame = self.answer(&header, credits, result, encrypted)?;
                     if logoff {
                         self.sessions.remove(&header.session_id);
+                        events.push(Event::Logoff {
+                            session_id: header.session_id,
+                            answer: frame,
+                        });
+                    } else {
+                        events.push(Event::Send(frame));
                     }
-                    events.push(Event::Send(frame));
                 }
                 Local::Forward(user) => {
                     let mut header = header;
@@ -440,7 +448,11 @@ impl Terminator {
             cipher = Some(Cipher::Aes128Ccm);
             capabilities |= Capabilities::ENCRYPTION;
         }
-        let max_io = if large_mtu { config.max_io_size } else { 65536 };
+        let max_io = if large_mtu {
+            config.max_io_size
+        } else {
+            config.max_io_size.min(65536)
+        };
         self.negotiated = Some(Negotiated {
             dialect,
             cipher,

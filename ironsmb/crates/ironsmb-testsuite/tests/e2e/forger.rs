@@ -11,6 +11,33 @@ use tokio::net::{TcpListener, TcpStream};
 /// Relays one connection to `server`. Once the flag is set, each response is changed on its way: the last byte
 /// flipped, the signature removed, and the `SessionId` replaced with one the client does not know.
 pub(crate) async fn forging_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+    altering_relay(server, |frame| {
+        // SMB2_FLAGS_SIGNED, SessionId, Signature, and the data.
+        frame[16] &= !0x08;
+        frame[40..48].copy_from_slice(&0xBAD0_BAD0_u64.to_le_bytes());
+        frame[48..HEADER_SIZE].fill(0);
+        if let Some(last) = frame[HEADER_SIZE..].last_mut() {
+            *last ^= 0xFF;
+        }
+    })
+    .await
+}
+
+/// Makes a READ or WRITE response say one byte more than it was asked for.
+pub(crate) fn one_byte_more(frame: &mut Vec<u8>) {
+    // READ: DataLength; WRITE: Count ([MS-SMB2] 2.2.20, 2.2.22).
+    const COUNT: usize = HEADER_SIZE + 4;
+    let command = u16::from_le_bytes([frame[12], frame[13]]);
+    if command == 8 || command == 9 {
+        frame[COUNT] += 1;
+    }
+    if command == 8 {
+        frame.push(0);
+    }
+}
+
+/// Relays one connection to `server`, and changes each response with `alter` once the flag is set.
+pub(crate) async fn altering_relay(server: SocketAddr, alter: fn(&mut Vec<u8>)) -> (SocketAddr, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("address");
     let forging = Arc::new(AtomicBool::new(false));
@@ -31,13 +58,7 @@ pub(crate) async fn forging_relay(server: SocketAddr) -> (SocketAddr, Arc<Atomic
                 return;
             }
             if armed.load(Ordering::SeqCst) {
-                // SMB2_FLAGS_SIGNED, SessionId, Signature, and the data.
-                frame[16] &= !0x08;
-                frame[40..48].copy_from_slice(&0xBAD0_BAD0_u64.to_le_bytes());
-                frame[48..HEADER_SIZE].fill(0);
-                if let Some(last) = frame[HEADER_SIZE..].last_mut() {
-                    *last ^= 0xFF;
-                }
+                alter(&mut frame);
             }
             if to_client
                 .write_all(&transport_frame(&frame).expect("frame"))

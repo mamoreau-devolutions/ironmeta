@@ -12,8 +12,8 @@ use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::fscc::OplockLevel;
 use ironsmb_pdu::oplock::{LeaseBreakAck, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
-    Command, FileId, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody, ResponseBody,
-    UNSOLICITED_MESSAGE_ID,
+    CloseFlags, CloseRequest, Command, FileId, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus,
+    RequestBody, ResponseBody, UNSOLICITED_MESSAGE_ID,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use tokio::sync::{Notify, OwnedMutexGuard, RwLockReadGuard, broadcast, oneshot};
@@ -110,6 +110,49 @@ struct Pending {
     session_id: u64,
     /// Its keys when the request left, for a response that comes after the session is gone.
     session: Option<Arc<SessionCrypto>>,
+    tree_id: u32,
+    encrypt: bool,
+}
+
+/// The request that undoes what an abandoned one did: its caller left before the response came, and nobody else
+/// knows the handle or the tree it made.
+struct Undo {
+    body: RequestBody,
+    session_id: u64,
+    tree_id: u32,
+    encrypt: bool,
+}
+
+impl Undo {
+    fn of(response: &Response, session_id: u64, tree_id: u32, encrypt: bool) -> Option<Self> {
+        if !response.header.status.is_success() {
+            return None;
+        }
+        let (body, tree_id) = match &response.body {
+            ResponseBody::Create(create) => {
+                let close = CloseRequest {
+                    flags: CloseFlags::empty(),
+                    file_id: create.file_id,
+                };
+                (RequestBody::Close(close), tree_id)
+            }
+            ResponseBody::TreeConnect(_) => (RequestBody::TreeDisconnect, response.header.tree_id),
+            _ => return None,
+        };
+        Some(Self {
+            body,
+            session_id,
+            tree_id,
+            encrypt,
+        })
+    }
+}
+
+/// What a frame from the server leaves the connection to do.
+#[derive(Default)]
+struct Dispatched {
+    breaks: Vec<OplockBreakResponse>,
+    undo: Vec<Undo>,
 }
 
 struct State {
@@ -224,10 +267,13 @@ impl Connection {
                 };
                 let Some(inner) = weak.upgrade() else { return };
                 match inner.dispatch(frame) {
-                    Ok(breaks) => {
+                    Ok(dispatched) => {
                         let connection = Self { inner };
-                        for notice in breaks {
+                        for notice in dispatched.breaks {
                             connection.handle_break(notice);
+                        }
+                        for undo in dispatched.undo {
+                            connection.undo(undo);
                         }
                     }
                     Err(e) => break e,
@@ -416,6 +462,27 @@ impl Connection {
         });
     }
 
+    /// Closes the handle, or disconnects the tree, that an abandoned request left on the server.
+    fn undo(&self, undo: Undo) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let connection = self.clone();
+        runtime.spawn(async move {
+            let session = connection.inner.lock_state().sessions.get(&undo.session_id).cloned();
+            let request = Request {
+                session_id: undo.session_id,
+                tree_id: undo.tree_id,
+                session: session.as_deref(),
+                encrypt: undo.encrypt,
+                ..Request::new(undo.body)
+            };
+            if let Err(error) = connection.send(request).await {
+                tracing::debug!(%error, "undoing an abandoned request failed");
+            }
+        });
+    }
+
     /// `true` once the connection is closed.
     pub(crate) fn is_closed(&self) -> bool {
         self.inner.lock_state().closed.is_some()
@@ -438,26 +505,19 @@ impl Connection {
     /// preauthentication integrity hash.
     pub(crate) async fn send_inspect(&self, mut request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
         let encrypt = request.encrypt;
-        let session_id = request.session_id;
         let gate = request.gate.take();
         let timeout = *self
             .inner
             .request_timeout
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (message_id, rx) = self.write_request(request, timeout, sent).await?;
+        let mut guard = self.write_request(request, timeout, sent).await?;
         drop(gate);
-        // Dropping this future (or timing out) before the response arrives cancels the request on the server.
-        let mut guard = CancelOnDrop {
-            connection: self.clone(),
-            message_id,
-            session_id,
-            encrypt,
-            armed: true,
-        };
         let result = match timeout {
-            Some(t) => tokio::time::timeout(t, rx).await.map_err(|_| Error::Timeout)?,
-            None => rx.await,
+            Some(t) => tokio::time::timeout(t, &mut guard.rx)
+                .await
+                .map_err(|_| Error::Timeout)?,
+            None => (&mut guard.rx).await,
         };
         guard.armed = false;
         let response = result.map_err(|_| Error::Closed(self.inner.closed_reason()))??;
@@ -472,7 +532,7 @@ impl Connection {
         request: Request<'_>,
         timeout: Option<Duration>,
         sent: impl FnOnce(&[u8]),
-    ) -> Result<(u64, oneshot::Receiver<Result<Response>>)> {
+    ) -> Result<CancelOnDrop> {
         let large_mtu = self.inner.large_mtu.load(std::sync::atomic::Ordering::Relaxed);
         let charge = if large_mtu {
             u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
@@ -483,7 +543,7 @@ impl Connection {
         // The writer lock keeps requests in message id order; tokio's mutex is fair.
         let mut writer = Arc::clone(&self.inner.writer).lock_owned().await;
         let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
-        let (message_id, rx, credit_request) = loop {
+        let (mut guard, credit_request) = loop {
             let notified = self.inner.credits_available.notified();
             // CANCELs cost no credit, and may be what gives some back: they do not wait for credits.
             writer = self.write_frames(writer, self.cancel_frames()?).await?;
@@ -505,11 +565,24 @@ impl Connection {
                             async_id: None,
                             session_id: request.session_id,
                             session,
+                            tree_id: request.tree_id,
+                            encrypt: request.encrypt,
                         },
                     );
+                    // Dropping the caller's future (or timing out) from here on, even while the request is being
+                    // written, cancels it on the server.
+                    let guard = CancelOnDrop {
+                        connection: self.clone(),
+                        message_id,
+                        session_id: request.session_id,
+                        tree_id: request.tree_id,
+                        encrypt: request.encrypt,
+                        rx,
+                        armed: true,
+                    };
                     // Ask for what this request consumes, plus enough to reach the target balance.
                     let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
-                    break (message_id, rx, u16::try_from(wanted).unwrap_or(u16::MAX));
+                    break (guard, u16::try_from(wanted).unwrap_or(u16::MAX));
                 }
                 if state.pending.is_empty() {
                     // No response is coming to grant more credits.
@@ -528,9 +601,11 @@ impl Connection {
             }
         };
 
+        let message_id = guard.message_id;
         let frame = match self.encode(request, message_id, charge, credit_request, sent) {
             Ok(frame) => frame,
             Err(e) => {
+                guard.armed = false;
                 // Nothing left: the credits and the message ids are still there to use. The writer lock kept other
                 // requests from taking the ids after these.
                 let mut state = self.inner.lock_state();
@@ -543,7 +618,7 @@ impl Connection {
             }
         };
         self.write_frames(writer, vec![frame]).await?;
-        Ok((message_id, rx))
+        Ok(guard)
     }
 
     /// Writes whole frames, on a task of its own: a caller dropped meanwhile must not leave half a frame on the
@@ -570,8 +645,6 @@ impl Connection {
             .unwrap_or_else(|_| Err(Error::Closed(self.inner.closed_reason())))
     }
 
-    /// Sends SMB2 CANCEL for an outstanding request ([MS-SMB2] 3.2.4.24): with the `AsyncId` of its interim
-    /// response when there was one, else with its `MessageId`. CANCEL consumes no credit and gets no response.
     /// Queues the CANCEL of a request ([MS-SMB2] 3.2.4.24). It is written before any request sent after this
     /// call, so a request that is cancelled cannot be answered with what a later request did.
     fn queue_cancel(&self, cancel: QueuedCancel) {
@@ -603,7 +676,8 @@ impl Connection {
             .collect()
     }
 
-    /// The CANCEL of a request, unless it was answered.
+    /// The CANCEL of a request, unless it was answered: with the `AsyncId` of its interim response when there was
+    /// one, else with its `MessageId`. CANCEL consumes no credit and gets no response.
     fn cancel_frame(&self, cancel: QueuedCancel) -> Result<Option<Vec<u8>>> {
         let QueuedCancel {
             message_id,
@@ -690,18 +764,30 @@ impl Connection {
     }
 }
 
-/// Cancels a request whose response is no longer awaited.
+/// Cancels a request whose response is no longer awaited, or undoes it when the response just came.
 struct CancelOnDrop {
     connection: Connection,
     message_id: u64,
     session_id: u64,
+    tree_id: u32,
     encrypt: bool,
+    rx: oneshot::Receiver<Result<Response>>,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if !self.armed {
+            return;
+        }
+        // A response from now on goes back to the reader, which undoes it.
+        self.rx.close();
+        if let Ok(answer) = self.rx.try_recv() {
+            if let Ok(response) = answer
+                && let Some(undo) = Undo::of(&response, self.session_id, self.tree_id, self.encrypt)
+            {
+                self.connection.undo(undo);
+            }
             return;
         }
         self.connection.queue_cancel(QueuedCancel {
@@ -743,9 +829,8 @@ impl Inner {
         self.credits_available.notify_waiters();
     }
 
-    /// Handles one frame from the server; returns the break notifications it holds. An error closes the
-    /// connection.
-    fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Vec<OplockBreakResponse>, String> {
+    /// Handles one frame from the server. An error closes the connection.
+    fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Dispatched, String> {
         let compression = self.compression();
         let mut encrypted_by = None;
         let opened = open_frame_with(
@@ -761,15 +846,15 @@ impl Inner {
         )
         .map_err(|e| e.to_string())?;
         let messages = opened.messages().map_err(|e| e.to_string())?;
-        let mut breaks = Vec::new();
+        let mut dispatched = Dispatched::default();
         for message in messages {
-            self.dispatch_message(message, encrypted_by, &mut breaks);
+            self.dispatch_message(message, encrypted_by, &mut dispatched);
         }
-        Ok(breaks)
+        Ok(dispatched)
     }
 
     /// `encrypted_by` is the session whose key decrypted the message, if it was encrypted.
-    fn dispatch_message(&self, message: &[u8], encrypted_by: Option<u64>, breaks: &mut Vec<OplockBreakResponse>) {
+    fn dispatch_message(&self, message: &[u8], encrypted_by: Option<u64>, dispatched: &mut Dispatched) {
         let header = match Header::decode(&mut ReadCursor::new(message)) {
             Ok(h) => h,
             Err(e) => {
@@ -783,7 +868,7 @@ impl Inner {
                 Ok(Message {
                     body: ResponseBody::OplockBreak(notice),
                     ..
-                }) => breaks.push(notice),
+                }) => dispatched.breaks.push(notice),
                 Ok(_) => tracing::debug!(command = header.command, "ignoring unsolicited server message"),
                 Err(error) => tracing::warn!(%error, "undecodable break notification"),
             }
@@ -841,13 +926,20 @@ impl Inner {
                 })
                 .map_err(Error::from),
         };
-        let _ = pending.tx.send(result);
+        if let Err(Ok(abandoned)) = pending.tx.send(result) {
+            dispatched.undo.extend(Undo::of(
+                &abandoned,
+                pending.session_id,
+                pending.tree_id,
+                pending.encrypt,
+            ));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ironsmb_pdu::{ErrorResponse, IoctlResponse, Message};
+    use ironsmb_pdu::{CreateRequest, CreateResponse, ErrorResponse, IoctlResponse, Message};
 
     use super::*;
 
@@ -888,6 +980,89 @@ mod tests {
         let message = Message::decode_request(&frame).unwrap();
         assert!(matches!(message.body, RequestBody::Cancel));
         second.abort();
+    }
+
+    /// The next request the client sent, CANCELs aside.
+    async fn next_request(peer: &mut tokio::io::DuplexStream) -> Message<RequestBody> {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(peer))
+                .await
+                .expect("a request")
+                .unwrap()
+                .unwrap();
+            let message = Message::decode_request(&frame).unwrap();
+            if !matches!(message.body, RequestBody::Cancel) {
+                return message;
+            }
+        }
+    }
+
+    /// The server may have opened the file before the CANCEL of a dropped CREATE reached it: nobody knows the
+    /// handle, which would keep the file open as long as the session lives.
+    #[tokio::test]
+    async fn the_handle_of_an_abandoned_create_is_closed() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let opening = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let request = Request {
+                    tree_id: 5,
+                    ..Request::new(RequestBody::Create(CreateRequest::default()))
+                };
+                connection.send(request).await
+            }
+        });
+        let mut header = next_request(&mut peer).await.header;
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.status = NtStatus::SUCCESS;
+        header.credits = 10;
+        let file_id = FileId {
+            persistent: 3,
+            volatile: 4,
+        };
+        let body = ResponseBody::Create(CreateResponse {
+            file_id,
+            ..CreateResponse::default()
+        });
+        write_frame(&mut peer, &Message::response(header, body).encode().unwrap())
+            .await
+            .unwrap();
+        let close = next_request(&mut peer).await;
+        assert_eq!(close.header.tree_id, 5);
+        assert!(matches!(close.body, RequestBody::Close(request) if request.file_id == file_id));
+    }
+
+    /// A caller that goes while its request is being written leaves a request the server gets whole: it must be
+    /// cancelled like any other, or an abandoned lock would be taken.
+    #[tokio::test]
+    async fn a_request_dropped_while_it_is_written_is_cancelled() {
+        // Too small for the request: the write waits for the peer to read.
+        let (client, mut peer) = tokio::io::duplex(16);
+        let connection = Connection::start(client);
+        let waiting = tokio::spawn({
+            let connection = connection.clone();
+            async move { connection.send(Request::new(RequestBody::Echo)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        let echo = read_frame(&mut peer).await.unwrap().unwrap();
+        assert!(matches!(
+            Message::decode_request(&echo).unwrap().body,
+            RequestBody::Echo
+        ));
+        let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut peer))
+            .await
+            .expect("a CANCEL")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            Message::decode_request(&frame).unwrap().body,
+            RequestBody::Cancel
+        ));
     }
 
     /// The request timeout covers the wait for credits.

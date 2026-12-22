@@ -74,12 +74,19 @@ impl FrameReader {
 struct OpenInfo {
     share: Option<String>,
     path: String,
+    session_id: u64,
+    tree_id: u32,
 }
 
 #[derive(Debug)]
 enum Pending {
     /// Forwarded: the filter hears of its response.
-    Forwarded(Box<RequestInfo>),
+    Forwarded {
+        info: Box<RequestInfo>,
+        /// The CREATE of the same compound that opens the handle this request means: its `FileId` is known when
+        /// that one is answered.
+        opener: Option<u64>,
+    },
     /// Replaced with an ECHO: its response becomes an error response with this status.
     Denied { header: Header, status: NtStatus },
 }
@@ -179,6 +186,7 @@ impl<F: Filter> Relay<F> {
             header: Header,
             info: RequestInfo,
             verdict: Verdict,
+            opener: Option<u64>,
         }
         let mut decided: Vec<Decided> = Vec::with_capacity(messages.len());
         for raw in &messages {
@@ -195,18 +203,27 @@ impl<F: Filter> Relay<F> {
             }
             let body = Message::decode_request(raw).ok().map(|m| m.body);
             let mut info = self.describe(&header, command, body);
+            let mut opener = (command == Command::Create).then_some(header.message_id);
             if related
                 && info.file_id == Some(FileId::RELATED)
                 && let Some(previous) = previous
             {
                 info.path = previous.info.path.clone();
+                // The handle of the previous request, unless a CREATE of this frame opens it.
+                info.file_id = previous.info.file_id.or(info.file_id);
+                opener = previous.opener;
             }
             let verdict = match previous {
                 // A related request after a denied one fails with it.
                 Some(previous) if related && matches!(previous.verdict, Verdict::Deny(_)) => previous.verdict.clone(),
                 _ => self.filter.on_request(&info),
             };
-            decided.push(Decided { header, info, verdict });
+            decided.push(Decided {
+                header,
+                info,
+                verdict,
+                opener,
+            });
         }
 
         let unchanged = decided.iter().all(|d| d.verdict == Verdict::Allow);
@@ -219,7 +236,7 @@ impl<F: Filter> Relay<F> {
         if unchanged {
             output.to_server.push(original.to_vec());
             for d in decided {
-                self.remember(d.header.message_id, d.info);
+                self.remember(d.header.message_id, d.info, d.opener);
             }
             return Ok(());
         }
@@ -230,18 +247,20 @@ impl<F: Filter> Relay<F> {
             match d.verdict {
                 Verdict::Allow => {
                     rebuilt.push(trim_padding(raw)?);
-                    self.remember(message_id, d.info);
+                    self.remember(message_id, d.info, d.opener);
                 }
                 Verdict::Rewrite(body) => {
                     let mut header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
                     header.next_command = 0;
                     rebuilt.push(body.encode_request(&header).map_err(error)?);
                     let info = RequestInfo {
-                        file_id: request_file_id(&body).or(d.info.file_id),
+                        file_id: request_file_id(&body)
+                            .filter(|id| *id != FileId::RELATED)
+                            .or(d.info.file_id),
                         body: Some(body),
                         ..d.info
                     };
-                    self.remember(message_id, info);
+                    self.remember(message_id, info, d.opener);
                 }
                 Verdict::Deny(status) => {
                     let original = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
@@ -304,9 +323,10 @@ impl<F: Filter> Relay<F> {
         }
     }
 
-    fn remember(&mut self, message_id: u64, info: RequestInfo) {
+    fn remember(&mut self, message_id: u64, info: RequestInfo, opener: Option<u64>) {
         if info.command != Command::Cancel {
-            self.pending.insert(message_id, Pending::Forwarded(Box::new(info)));
+            let info = Box::new(info);
+            self.pending.insert(message_id, Pending::Forwarded { info, opener });
         }
     }
 
@@ -359,11 +379,11 @@ impl<F: Filter> Relay<F> {
                     let error = Message::response(reply, ResponseBody::Error(ErrorResponse::default()));
                     rebuilt.push(error.encode().map_err(self::error)?);
                 }
-                Some(Pending::Forwarded(info)) if interim => {
-                    self.pending.insert(header.message_id, Pending::Forwarded(info));
+                Some(forwarded @ Pending::Forwarded { .. }) if interim => {
+                    self.pending.insert(header.message_id, forwarded);
                     rebuilt.push(trim_padding(raw)?);
                 }
-                Some(Pending::Forwarded(info)) => {
+                Some(Pending::Forwarded { info, .. }) => {
                     self.learn(&info, &header, raw);
                     self.filter.on_response(&info, header.status);
                     rebuilt.push(trim_padding(raw)?);
@@ -396,6 +416,7 @@ impl<F: Filter> Relay<F> {
             }
             Command::Logoff => {
                 self.trees.retain(|(session, _), _| *session != request.session_id);
+                self.opens.retain(|_, open| open.session_id != request.session_id);
                 self.encrypted_sessions.remove(&request.session_id);
             }
             Command::TreeConnect if success => {
@@ -405,6 +426,8 @@ impl<F: Filter> Relay<F> {
             }
             Command::TreeDisconnect => {
                 self.trees.remove(&(request.session_id, request.tree_id));
+                self.opens
+                    .retain(|_, open| (open.session_id, open.tree_id) != (request.session_id, request.tree_id));
             }
             Command::Create if success => {
                 if let Ok(Message {
@@ -417,8 +440,18 @@ impl<F: Filter> Relay<F> {
                         OpenInfo {
                             share: request.share.clone(),
                             path: request.path.clone().unwrap_or_default(),
+                            session_id: request.session_id,
+                            tree_id: request.tree_id,
                         },
                     );
+                    // The requests of its compound that use the handle it opened.
+                    for pending in self.pending.values_mut() {
+                        if let Pending::Forwarded { info, opener } = pending
+                            && *opener == Some(request.message_id)
+                        {
+                            info.file_id = Some(response.file_id);
+                        }
+                    }
                 }
             }
             Command::Close => {

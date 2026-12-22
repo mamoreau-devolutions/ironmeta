@@ -15,8 +15,8 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use ironsmb_connector::codec::{SessionCrypto, message_header, open_frame_with, seal_request_with, verify_response};
 use ironsmb_pdu::compression::CompressionContext;
 use ironsmb_pdu::{
-    Command, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody, ResponseBody,
-    UNSOLICITED_MESSAGE_ID, transport_frame_len,
+    CloseFlags, CloseRequest, Command, Header, HeaderFlags, MAX_TRANSPORT_FRAME, Message, NtStatus, RequestBody,
+    ResponseBody, UNSOLICITED_MESSAGE_ID, transport_frame_len,
 };
 
 use crate::{Error, Result};
@@ -91,6 +91,8 @@ struct Pending {
     session_id: u64,
     /// Its keys when the request left, for a response that comes after the session is gone.
     session: Option<Arc<SessionCrypto>>,
+    tree_id: u32,
+    encrypt: bool,
 }
 
 enum Outgoing {
@@ -119,6 +121,39 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the handle, or disconnects the tree, that an abandoned request left on the server: its caller went
+    /// before the response came, and nobody else knows what it made.
+    fn undo(&self, response: &Response, session_id: u64, tree_id: u32, encrypt: bool) {
+        if !response.header.status.is_success() {
+            return;
+        }
+        let (body, tree_id) = match &response.body {
+            ResponseBody::Create(create) => {
+                let close = CloseRequest {
+                    flags: CloseFlags::empty(),
+                    file_id: create.file_id,
+                };
+                (RequestBody::Close(close), tree_id)
+            }
+            ResponseBody::TreeConnect(_) => (RequestBody::TreeDisconnect, response.header.tree_id),
+            _ => return,
+        };
+        let mut state = self.lock();
+        if state.closed.is_some() || state.credits == 0 {
+            tracing::debug!("an abandoned request cannot be undone");
+            return;
+        }
+        let request = Request {
+            session_id,
+            tree_id,
+            encrypt,
+            ..Request::new(&body)
+        };
+        if let Err(error) = Connection::encode_locked(&mut state, request, 1, |_| {}, false) {
+            tracing::debug!(%error, "undoing an abandoned request failed");
+        }
     }
 
     fn close(&self, reason: String) {
@@ -198,13 +233,15 @@ impl Shared {
             return;
         }
         let Some(Pending {
-            tx: Some(tx),
+            tx,
             session_id,
             session,
+            tree_id,
+            encrypt,
             ..
         }) = pending
         else {
-            tracing::trace!(message_id = header.message_id, "response nobody waits for");
+            tracing::trace!(message_id = header.message_id, "response without a pending request");
             return;
         };
         let session = self.lock().sessions.get(&session_id).cloned().or(session);
@@ -221,7 +258,25 @@ impl Shared {
                     })
                     .map_err(Error::from)
             });
-        let _ = tx.send(result);
+        let unsent = match tx {
+            Some(tx) => tx.send(result).err(),
+            None => Some(result),
+        };
+        if let Some(Ok(abandoned)) = unsent {
+            self.undo(&abandoned, session_id, tree_id, encrypt);
+        }
+    }
+}
+
+/// Ends the connection with its driver, however the driver ends: one dropped halfway must not leave requests
+/// waiting for ever.
+struct CloseOnDrop(Weak<Shared>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.close(String::from("the connection's driver stopped"));
+        }
     }
 }
 
@@ -366,7 +421,9 @@ impl Connection {
             }),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
+        let ended = CloseOnDrop(Weak::clone(&weak));
         let driver = async move {
+            let _ended = ended;
             let (mut reader, mut writer) = stream.split();
             let read = async {
                 loop {
@@ -455,15 +512,18 @@ impl Connection {
     pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
         let encrypt = request.encrypt;
         let session_id = request.session_id;
+        let tree_id = request.tree_id;
         let (message_id, rx) = self.write_request(request, sent, true).await?;
         let mut guard = CancelOnDrop {
             connection: self,
             message_id,
             session_id,
+            tree_id,
             encrypt,
+            rx: rx.expect("a waited-for request has a receiver"),
             armed: true,
         };
-        let result = rx.expect("a waited-for request has a receiver").await;
+        let result = (&mut guard.rx).await;
         guard.armed = false;
         let response = result.map_err(|_| self.closed_error())??;
         if encrypt && !response.encrypted {
@@ -576,6 +636,8 @@ impl Connection {
                 async_id: None,
                 session_id: request.session_id,
                 session: registered,
+                tree_id: request.tree_id,
+                encrypt: request.encrypt,
             },
         );
         Ok((message_id, rx))
@@ -614,18 +676,30 @@ impl Connection {
     }
 }
 
-/// Cancels a request whose response is no longer awaited.
+/// Cancels a request whose response is no longer awaited, or undoes it when the response just came.
 struct CancelOnDrop<'a> {
     connection: &'a Connection,
     message_id: u64,
     session_id: u64,
+    tree_id: u32,
     encrypt: bool,
+    rx: oneshot::Receiver<Result<Response>>,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if !self.armed {
+            return;
+        }
+        self.rx.close();
+        if let Ok(Some(answer)) = self.rx.try_recv() {
+            if let Ok(response) = answer {
+                self.connection
+                    .shared
+                    .undo(&response, self.session_id, self.tree_id, self.encrypt);
+            }
+        } else {
             self.connection.cancel(self.message_id, self.session_id, self.encrypt);
         }
     }
@@ -633,9 +707,38 @@ impl Drop for CancelOnDrop<'_> {
 
 #[cfg(test)]
 mod tests {
-    use ironsmb_pdu::{IoctlResponse, Message};
+    use futures_util::io::Cursor;
+    use ironsmb_pdu::{CreateRequest, CreateResponse, FileId, IoctlResponse, Message};
 
     use super::*;
+
+    /// The server may have opened the file before the CANCEL of a dropped CREATE reached it: nobody knows the
+    /// handle, which would keep the file open as long as the session lives.
+    #[test]
+    fn the_handle_of_an_abandoned_create_is_closed() {
+        let (connection, _driver) = Connection::new(Cursor::new(Vec::new()));
+        let body = RequestBody::Create(CreateRequest::default());
+        let request = Request {
+            tree_id: 5,
+            ..Request::new(&body)
+        };
+        assert!(connection.send(request).now_or_never().is_none());
+        let mut header = Header::new(Command::Create);
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.credits = 10;
+        let opened = ResponseBody::Create(CreateResponse {
+            file_id: FileId {
+                persistent: 3,
+                volatile: 4,
+            },
+            ..CreateResponse::default()
+        });
+        let frame = Message::response(header, opened).encode().expect("encode");
+        connection.shared.dispatch(frame).expect("dispatch");
+        let state = connection.shared.lock();
+        let undoing: Vec<_> = state.pending.iter().map(|(id, p)| (*id, p.tree_id)).collect();
+        assert_eq!(undoing, [(1, 5)], "a CLOSE on the tree of the CREATE");
+    }
 
     /// Some failures of an IOCTL carry an IOCTL body ([MS-SMB2] 3.3.4.4), such as a refused server-side copy.
     #[test]

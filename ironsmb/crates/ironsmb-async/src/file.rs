@@ -85,6 +85,10 @@ impl File {
         });
         let response = self.tree.send(&request, len as usize).await?;
         match response.body {
+            ResponseBody::Read(body) if body.data.len() > len as usize => Err(Error::protocol(format!(
+                "a READ of {len} bytes returned {}",
+                body.data.len()
+            ))),
             ResponseBody::Read(body) => Ok(ReadResult {
                 data: body.data,
                 more: response.header.status == NtStatus::BUFFER_OVERFLOW,
@@ -168,6 +172,11 @@ impl File {
         });
         let response = self.tree.send(&request, data.len()).await?.check(Command::Write)?;
         match response.body {
+            ResponseBody::Write(body) if body.count as usize > data.len() => Err(Error::protocol(format!(
+                "a WRITE of {} bytes wrote {}",
+                data.len(),
+                body.count
+            ))),
             ResponseBody::Write(body) => Ok(body.count as usize),
             _ => Err(Error::protocol("unexpected WRITE response")),
         }

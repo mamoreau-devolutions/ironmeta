@@ -156,6 +156,11 @@ impl Handle {
             .await?
             .check(Command::Write)?;
         match response.body {
+            ResponseBody::Write(body) if body.count as usize > data.len() => Err(Error::Protocol(format!(
+                "a WRITE of {} bytes wrote {}",
+                data.len(),
+                body.count
+            ))),
             ResponseBody::Write(body) => Ok(body.count as usize),
             _ => Err(Error::protocol("unexpected WRITE response")),
         }

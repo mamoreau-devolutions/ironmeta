@@ -25,12 +25,66 @@ const INTERIM_DELAY: Duration = Duration::from_millis(500);
 /// Create contexts that tie an open to the client's connection: oplock-free re-origination drops them.
 const DROPPED_CONTEXTS: [&[u8]; 5] = [b"RqLs", b"DHnQ", b"DH2Q", b"DHnC", b"DH2C"];
 
+/// How long the proxy waits for the server to disconnect the trees of a client that left.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct Tree {
+    /// The client's session, the only one that may use the tree: they all share the proxy's session.
+    session_id: u64,
+    share: String,
+    encrypt: bool,
+}
+
+#[derive(Debug)]
+struct Open {
+    session_id: u64,
+    tree_id: u32,
+    share: Option<String>,
+    path: String,
+}
+
 #[derive(Debug, Default)]
 struct Tracker {
-    /// Share path and encryption of each tree.
-    trees: HashMap<u32, (String, bool)>,
-    /// Share and path of each open.
-    opens: HashMap<FileId, (Option<String>, String)>,
+    trees: HashMap<u32, Tree>,
+    opens: HashMap<FileId, Open>,
+}
+
+impl Tracker {
+    /// Forgets a tree and its opens, which the server closes with it.
+    fn forget_tree(&mut self, tree_id: u32) {
+        self.trees.remove(&tree_id);
+        self.opens.retain(|_, open| open.tree_id != tree_id);
+    }
+
+    /// Takes out the trees of a session (of all of them for `None`); returns their ids and whether they encrypt.
+    fn take_trees(&mut self, session_id: Option<u64>) -> Vec<(u32, bool)> {
+        let trees: Vec<(u32, bool)> = self
+            .trees
+            .iter()
+            .filter(|(_, tree)| session_id.is_none_or(|id| tree.session_id == id))
+            .map(|(id, tree)| (*id, tree.encrypt))
+            .collect();
+        for (id, _) in &trees {
+            self.forget_tree(*id);
+        }
+        trees
+    }
+}
+
+/// Disconnects trees on the server, which closes what is open on them.
+async fn disconnect_trees(outbound: &Session, trees: Vec<(u32, bool)>) {
+    let disconnect = async {
+        for (tree_id, encrypt) in trees {
+            let request = outbound.request_raw(RequestBody::TreeDisconnect, tree_id, encrypt, HeaderFlags::empty());
+            if let Err(error) = request.await {
+                tracing::debug!(%error, tree_id, "cannot disconnect a tree of the client");
+            }
+        }
+    };
+    if tokio::time::timeout(CLEANUP_TIMEOUT, disconnect).await.is_err() {
+        tracing::warn!("the server did not disconnect the trees of the client in time");
+    }
 }
 
 struct InFlight {
@@ -72,7 +126,10 @@ where
         Ok::<(), std::io::Error>(())
     });
 
-    let terminator = Arc::new(Mutex::new(Terminator::new(inbound)));
+    // A larger request would be one the server refuses.
+    let mut inbound = Arc::unwrap_or_clone(inbound);
+    inbound.max_io_size = inbound.max_io_size.min(outbound.client().max_io_size());
+    let terminator = Arc::new(Mutex::new(Terminator::new(Arc::new(inbound))));
     let filter = Arc::new(Mutex::new(filter));
     let tracker: Shared<Tracker> = Arc::default();
     let in_flight: Shared<HashMap<u64, InFlight>> = Arc::default();
@@ -106,6 +163,22 @@ where
                 match event {
                     Event::Send(frame) => {
                         let _ = tx.send(frame);
+                    }
+                    Event::Logoff { session_id, answer } => {
+                        // Its calls end unanswered: the keys to answer them are gone.
+                        lock(&in_flight).retain(|_, flight| {
+                            let stays = flight.call.header.session_id != session_id;
+                            if !stays {
+                                flight.cancel.notify_one();
+                            }
+                            stays
+                        });
+                        let trees = lock(&tracker).take_trees(Some(session_id));
+                        let (outbound, tx) = (outbound.clone(), tx.clone());
+                        tasks.spawn(async move {
+                            disconnect_trees(&outbound, trees).await;
+                            let _ = tx.send(answer);
+                        });
                     }
                     Event::Close(reason) => {
                         tracing::debug!(reason, "closing the client connection");
@@ -168,6 +241,9 @@ where
     };
     // The calls hold the filter: they must be gone, not only told to stop.
     tasks.shutdown().await;
+    // The caller may keep the session for other clients.
+    let trees = lock(&tracker).take_trees(None);
+    disconnect_trees(&outbound, trees).await;
     drop(tx);
     let _ = writer_task.await;
     let filter = Arc::try_unwrap(filter)
@@ -193,17 +269,26 @@ impl<F: Filter> CallContext<F> {
         // A failed CREATE fails the related calls after it; after another failure they go on, so that the CLOSE of a
         // CREATE, READ, CLOSE chain is made whatever the READ gives.
         let mut create_failed: Option<NtStatus> = None;
+        // The tree a TREE_CONNECT of this group connected.
+        let mut connected: Option<u32> = None;
         for ((mut call, async_id), cancel) in calls.into_iter().zip(async_ids).zip(cancels) {
             let message_id = call.header.message_id;
             if !call.related {
                 previous_file = None;
                 create_failed = None;
+                connected = None;
             } else if let Some(status) = create_failed {
                 // Unless it was cancelled, and answered so.
                 if lock(&self.in_flight).remove(&message_id).is_some() {
                     self.finish(&call, Err(status), None);
                 }
                 continue;
+            }
+            // [MS-SMB2] 3.3.5.2.7.2: a related request uses the tree of the one before it.
+            if call.related
+                && let Some(tree_id) = connected
+            {
+                call.header.tree_id = tree_id;
             }
             if request_file_id(&call.body) == Some(FileId::RELATED)
                 && let Some(file_id) = previous_file
@@ -220,6 +305,7 @@ impl<F: Filter> CallContext<F> {
             };
             match &result {
                 Ok((_, ResponseBody::Create(create))) => previous_file = Some(create.file_id),
+                Ok((header, ResponseBody::TreeConnect(_))) => connected = Some(header.tree_id),
                 Ok((header, _)) if call.body.command() == Command::Create => create_failed = Some(header.status),
                 Err(status) if call.body.command() == Command::Create => create_failed = Some(*status),
                 _ => {}
@@ -256,12 +342,12 @@ impl<F: Filter> CallContext<F> {
             _ => tracker
                 .trees
                 .get(&call.header.tree_id)
-                .map(|(share, _)| share.clone())
-                .or_else(|| open.and_then(|o| o.0.clone())),
+                .map(|tree| tree.share.clone())
+                .or_else(|| open.and_then(|o| o.share.clone())),
         };
         let path = match &call.body {
             RequestBody::Create(create) => Some(create.name.clone()),
-            _ => open.map(|o| o.1.clone()),
+            _ => open.map(|o| o.path.clone()),
         };
         RequestInfo {
             command: call.body.command(),
@@ -277,7 +363,33 @@ impl<F: Filter> CallContext<F> {
         }
     }
 
+    /// Fails a call on a tree or a handle of another session of the client ([MS-SMB2] 3.3.5.2.11, 3.3.5.10): the
+    /// server cannot tell them apart, they all come from the proxy's session.
+    fn check_owner(&self, call: &Call) -> Result<(), NtStatus> {
+        if call.body.command() == Command::TreeConnect {
+            return Ok(());
+        }
+        let session_id = call.header.session_id;
+        let tracker = lock(&self.tracker);
+        if tracker
+            .trees
+            .get(&call.header.tree_id)
+            .is_none_or(|tree| tree.session_id != session_id)
+        {
+            return Err(NtStatus::NETWORK_NAME_DELETED);
+        }
+        match request_file_id(&call.body) {
+            // Requests that are not about a handle (some FSCTLs) carry the RELATED one.
+            Some(id) if id != FileId::RELATED => match tracker.opens.get(&id) {
+                Some(open) if open.session_id == session_id => Ok(()),
+                _ => Err(NtStatus::FILE_CLOSED),
+            },
+            _ => Ok(()),
+        }
+    }
+
     async fn call(&self, call: &Call, async_id: &Mutex<Option<u64>>) -> Result<(Header, ResponseBody), NtStatus> {
+        self.check_owner(call)?;
         let info = self.describe(call);
         let verdict = lock(&self.filter).on_request(&info);
         let mut body = match verdict {
@@ -292,7 +404,7 @@ impl<F: Filter> CallContext<F> {
                 .retain(|c: &CreateContext| !DROPPED_CONTEXTS.contains(&c.name.as_slice()));
         }
         let tree_id = call.header.tree_id;
-        let encrypt = lock(&self.tracker).trees.get(&tree_id).is_some_and(|t| t.1);
+        let encrypt = lock(&self.tracker).trees.get(&tree_id).is_some_and(|t| t.encrypt);
         let flags = call.header.flags & HeaderFlags::DFS_OPERATIONS;
         let request = self.outbound.request_raw(body, tree_id, encrypt, flags);
         tokio::pin!(request);
@@ -324,17 +436,27 @@ impl<F: Filter> CallContext<F> {
         match (request.command, body) {
             (Command::TreeConnect, ResponseBody::TreeConnect(tc)) => {
                 let encrypt = tc.share_flags.contains(ShareFlags::ENCRYPT_DATA);
-                tracker
-                    .trees
-                    .insert(header.tree_id, (request.share.clone().unwrap_or_default(), encrypt));
+                tracker.trees.insert(
+                    header.tree_id,
+                    Tree {
+                        session_id: request.session_id,
+                        share: request.share.clone().unwrap_or_default(),
+                        encrypt,
+                    },
+                );
             }
             (Command::TreeDisconnect, _) => {
-                tracker.trees.remove(&request.tree_id);
+                tracker.forget_tree(request.tree_id);
             }
             (Command::Create, ResponseBody::Create(create)) => {
                 tracker.opens.insert(
                     create.file_id,
-                    (request.share.clone(), request.path.clone().unwrap_or_default()),
+                    Open {
+                        session_id: request.session_id,
+                        tree_id: request.tree_id,
+                        share: request.share.clone(),
+                        path: request.path.clone().unwrap_or_default(),
+                    },
                 );
             }
             (Command::Close, _) => {

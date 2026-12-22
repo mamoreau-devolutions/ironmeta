@@ -340,6 +340,16 @@ impl Client {
         }
     }
 
+    /// The largest read, write and transaction that all fit in one request.
+    pub fn max_io_size(&self) -> u32 {
+        let Limits {
+            max_read,
+            max_write,
+            max_transact,
+        } = self.limits;
+        max_read.min(max_write).min(max_transact)
+    }
+
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }

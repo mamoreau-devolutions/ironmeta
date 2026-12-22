@@ -2,7 +2,7 @@
 
 use ironsmb_pdu::ReadCursor;
 use ironsmb_pdu::fscc::{AccessMask, CreateDisposition, CreateOptions, FileRenameInformation, InfoType};
-use ironsmb_pdu::{Command, RequestBody};
+use ironsmb_pdu::{ChangeNotifyFlags, Command, RequestBody};
 
 use crate::filter::{Filter, OpaqueFrame, RequestInfo, Verdict, share_name};
 
@@ -131,6 +131,16 @@ impl Policy {
         self.path_allowed(&rest) && (prefixed || self.path_allowed(&name))
     }
 
+    /// Whether a name a CREATE used may mean the root of the share (see [`Policy::create_allowed`]).
+    fn may_be_root(name: &str, request: &RequestInfo) -> bool {
+        let name = normalize(name);
+        let prefixed = request
+            .share_name()
+            .is_some_and(|share| name.split('\\').filter(|part| !part.is_empty()).nth(1) == Some(share.as_str()));
+        let rest = name.split('\\').filter(|part| !part.is_empty()).count();
+        rest == 0 || (prefixed && rest == 2)
+    }
+
     fn decide(&self, request: &RequestInfo) -> Result<(), &'static str> {
         // CANCEL is never denied: it carries the MessageId of the request it cancels, and an error answered in its
         // place would be taken for that request's response.
@@ -176,6 +186,18 @@ impl Policy {
                 if self.read_only && writes(create.desired_access, create.create_disposition, create.create_options) {
                     return Err("read-only");
                 }
+            }
+            // The share root stays reachable; watching the tree under it would tell of every path in the share.
+            RequestBody::ChangeNotify(notify)
+                if self.path_prefixes.is_some()
+                    && !ipc
+                    && notify.flags.contains(ChangeNotifyFlags::WATCH_TREE)
+                    && request
+                        .path
+                        .as_deref()
+                        .is_none_or(|path| Self::may_be_root(path, request)) =>
+            {
+                return Err("recursive watch outside of the allowed paths");
             }
             RequestBody::Write(_) | RequestBody::SetInfo(_) if self.read_only && !ipc => return Err("read-only"),
             // A rename or a hard link names a second path, which must be allowed too.

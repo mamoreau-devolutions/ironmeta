@@ -16,8 +16,9 @@ use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
 use ironsmb_tokio::pdu::{
-    ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateRequest, FileId,
-    Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest, RequestBody, ResponseBody, TreeConnectRequest,
+    ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, CloseResponse, Command, CompletionFilter,
+    CreateRequest, CreateResponse, FileId, Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest,
+    RequestBody, ResponseBody, TreeConnectRequest, chain_compound,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
 use raw::RawClient;
@@ -988,4 +989,235 @@ fn path_prefixes_refuse_reparse_points() {
         decide(policy.allow_path_prefix("docs").allow_fsctl(0x0009_00A4)),
         "asked for"
     );
+}
+
+/// The root of the share stays reachable under path prefixes, but a recursive watch on it tells of every path.
+#[test]
+fn path_prefixes_refuse_recursive_watches_of_the_root() {
+    let mut policy = Policy::new().allow_share("data").allow_path_prefix("docs");
+    let mut allowed = |path: Option<&str>, flags: ChangeNotifyFlags| {
+        let request = RequestInfo {
+            command: Command::ChangeNotify,
+            message_id: 1,
+            session_id: 1,
+            tree_id: 1,
+            share: Some(r"\\files\data".to_owned()),
+            path: path.map(str::to_owned),
+            dfs: false,
+            file_id: None,
+            visibility: Visibility::Clear,
+            body: Some(RequestBody::ChangeNotify(ChangeNotifyRequest {
+                flags,
+                output_buffer_length: 4096,
+                file_id: FileId::RELATED,
+                completion_filter: CompletionFilter::FILE_NAME,
+            })),
+        };
+        policy.on_request(&request) == Verdict::Allow
+    };
+    assert!(!allowed(Some(""), ChangeNotifyFlags::WATCH_TREE));
+    assert!(
+        !allowed(Some(r"files\data"), ChangeNotifyFlags::WATCH_TREE),
+        "a DFS name"
+    );
+    assert!(!allowed(None, ChangeNotifyFlags::WATCH_TREE), "a handle nobody knows");
+    assert!(allowed(Some("docs"), ChangeNotifyFlags::WATCH_TREE));
+    assert!(allowed(Some(""), ChangeNotifyFlags::empty()));
+}
+
+/// Remembers what the relay said of each request.
+#[derive(Default)]
+struct Paths(Vec<Option<String>>);
+
+impl Filter for Paths {
+    fn on_request(&mut self, request: &RequestInfo) -> Verdict {
+        self.0.push(request.path.clone());
+        Verdict::Allow
+    }
+}
+
+/// The relay forgets a handle opened and closed in one compound (where the CLOSE does not name it), and those of a
+/// tree the client disconnects.
+#[test]
+fn relay_forgets_closed_handles() {
+    let request = |command: Command, message_id: u64, related: bool| {
+        let mut header = Header::new(command);
+        header.message_id = message_id;
+        header.session_id = 1;
+        header.tree_id = 5;
+        if related {
+            header.flags |= HeaderFlags::RELATED_OPERATIONS;
+        }
+        header
+    };
+    let encode = |header: Header, body: RequestBody| Message::request(header, body).encode().unwrap();
+    let answer = |mut header: Header, body: ResponseBody| {
+        header.flags = HeaderFlags::SERVER_TO_REDIR;
+        Message::response(header, body).encode().unwrap()
+    };
+    let opened = |file_id: FileId| {
+        ResponseBody::Create(CreateResponse {
+            file_id,
+            ..CreateResponse::default()
+        })
+    };
+    let (first, second) = (
+        FileId {
+            persistent: 1,
+            volatile: 1,
+        },
+        FileId {
+            persistent: 2,
+            volatile: 2,
+        },
+    );
+    let mut relay = Relay::new(Paths::default());
+
+    let mut chain = vec![
+        encode(request(Command::Create, 1, false), create("a.txt")),
+        encode(request(Command::Close, 2, true), close(FileId::RELATED)),
+    ];
+    chain_compound(&mut chain);
+    relay.from_client(&chain.concat()).unwrap();
+    let mut chain = vec![
+        answer(request(Command::Create, 1, false), opened(first)),
+        answer(
+            request(Command::Close, 2, false),
+            ResponseBody::Close(CloseResponse::default()),
+        ),
+    ];
+    chain_compound(&mut chain);
+    relay.from_server(&chain.concat()).unwrap();
+    relay
+        .from_client(&encode(request(Command::Read, 3, false), read(first, 0)))
+        .unwrap();
+    assert_eq!(relay.filter().0.last(), Some(&None), "closed in its compound");
+
+    relay
+        .from_client(&encode(request(Command::Create, 4, false), create("b.txt")))
+        .unwrap();
+    relay
+        .from_server(&answer(request(Command::Create, 4, false), opened(second)))
+        .unwrap();
+    relay
+        .from_client(&encode(request(Command::Read, 5, false), read(second, 0)))
+        .unwrap();
+    assert_eq!(relay.filter().0.last(), Some(&Some("b.txt".to_owned())));
+    relay
+        .from_client(&encode(
+            request(Command::TreeDisconnect, 6, false),
+            RequestBody::TreeDisconnect,
+        ))
+        .unwrap();
+    relay
+        .from_server(&answer(
+            request(Command::TreeDisconnect, 6, false),
+            ResponseBody::TreeDisconnect,
+        ))
+        .unwrap();
+    relay
+        .from_client(&encode(request(Command::Read, 7, false), read(second, 0)))
+        .unwrap();
+    assert_eq!(relay.filter().0.last(), Some(&None), "closed with its tree");
+}
+
+/// LOGOFF closes what the session had open on the server, though the proxy's own session goes on.
+#[tokio::test]
+async fn reoriginate_closes_the_files_of_a_logged_off_session() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let RequestBody::Create(mut exclusive) = create(r"docs\real.txt") else {
+        unreachable!()
+    };
+    exclusive.share_access = ShareAccess::empty();
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client
+        .send_encrypted(vec![(header, RequestBody::Create(exclusive))])
+        .await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+
+    let config = patient(ClientConfig::default());
+    let direct = open_session(backend.handle.local_addr(), config, SERVER_USER, SERVER_PASSWORD)
+        .await
+        .unwrap();
+    let share = direct.tree_connect("data").await.unwrap();
+    let error = share.read_file(r"docs\real.txt").await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::SHARING_VIOLATION));
+
+    let header = client.header(Command::Logoff);
+    client.send_encrypted(vec![(header, RequestBody::Logoff)]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+    assert_eq!(share.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The sessions of a client share the proxy's session, not their trees and handles.
+#[tokio::test]
+async fn reoriginate_keeps_the_sessions_of_a_client_apart() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, first_tree) = raw_client(proxy).await;
+    let header = on_tree(&mut client, first_tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
+    let ResponseBody::Create(opened) = finals(&mut client, 1).await.remove(0).body else {
+        panic!("CREATE response expected");
+    };
+
+    client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+    let header = on_tree(&mut client, first_tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
+    assert_eq!(
+        statuses(&finals(&mut client, 1).await),
+        [NtStatus::NETWORK_NAME_DELETED]
+    );
+    // The second session's own tree, connected in the compound that uses it.
+    let connect = RequestBody::TreeConnect(TreeConnectRequest {
+        flags: 0,
+        path: r"\\localhost\data".to_owned(),
+    });
+    let chain = vec![
+        (client.header(Command::TreeConnect), connect),
+        (
+            on_tree(&mut client, u32::MAX, Command::Create, true),
+            create(r"docs\real.txt"),
+        ),
+    ];
+    client.send_encrypted(chain).await;
+    let responses = finals(&mut client, 2).await;
+    assert_eq!(statuses(&responses), [NtStatus::SUCCESS, NtStatus::SUCCESS]);
+    let header = on_tree(&mut client, responses[0].header.tree_id, Command::Read, false);
+    client.send_encrypted(vec![(header, read(opened.file_id, 0))]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::FILE_CLOSED]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The client is offered no larger reads and writes than the server takes.
+#[tokio::test]
+async fn reoriginate_offers_what_the_server_takes() {
+    let backend = backend(|mut config| {
+        config.max_io_size = 128 * 1024;
+        config
+    })
+    .await;
+    let data = vec![7u8; 700_000];
+    std::fs::write(backend.data.path().join("large.bin"), &data).unwrap();
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let config = patient(ClientConfig::default());
+    let session = open_session(proxy, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
+    assert_eq!(session.client().max_io_size(), 128 * 1024);
+    let tree = session.tree_connect("data").await.unwrap();
+    assert!(tree.read_file("large.bin").await.unwrap() == data);
+    tree.write_file("copy.bin", &data).await.unwrap();
+    assert!(std::fs::read(backend.data.path().join("copy.bin")).unwrap() == data);
+    drop((tree, session));
+    finish(task).await;
+    backend.handle.shutdown().await;
 }

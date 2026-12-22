@@ -324,3 +324,62 @@ async fn forged_responses_are_refused() {
     let result = file.read_at(0, 4).await;
     assert!(matches!(result, Err(ironsmb_async::Error::Connector(_))), "{result:?}");
 }
+
+/// A server cannot have written or read more than it was asked to: the counts would send the caller past its data.
+#[tokio::test]
+async fn counts_beyond_the_request_are_refused() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let (relay, altering) = forger::altering_relay(fixture.addr(), forger::one_byte_more).await;
+    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("count.txt", &options).await.unwrap();
+    assert_eq!(file.write_at(0, b"data").await.unwrap(), 4);
+    altering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let written = file.write_at(0, b"data").await;
+    assert!(matches!(written, Err(ironsmb_async::Error::Protocol(_))), "{written:?}");
+    let read = file.read_at(0, 4).await;
+    assert!(matches!(read, Err(ironsmb_async::Error::Protocol(_))), "{read:?}");
+    fixture.shutdown().await;
+}
+
+/// Requests end with the driver, also when it is dropped before the connection ends.
+#[tokio::test]
+async fn dropping_the_driver_fails_requests() {
+    let fixture = Fixture::start().await;
+    let stream = tokio::net::TcpStream::connect(fixture.addr()).await.unwrap();
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", ClientConfig::default())
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    let directory = tree
+        .open("", &OpenOptions::new().read(true).directory(true))
+        .await
+        .unwrap();
+    let filter = ironsmb_async::pdu::CompletionFilter::FILE_NAME;
+    let watching = tokio::spawn(async move { directory.change_notify(filter, false).await.map(drop) });
+    client.echo().await.unwrap();
+    driver.abort();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), watching)
+        .await
+        .expect("the request ends")
+        .unwrap();
+    assert!(matches!(result, Err(ironsmb_async::Error::Closed(_))), "{result:?}");
+    fixture.shutdown().await;
+}
