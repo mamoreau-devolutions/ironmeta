@@ -9,13 +9,22 @@ the Rust crates layer by layer; see [the porting rules](../PORTING.md) and the R
 | `Devolutions.IronSsh.Pdu` | `ironssh-core`, `ironssh-pdu` | done: identification, packets, every message |
 | `Devolutions.IronSsh.Crypto` | `ironssh-crypto` | done with what .NET has: key exchange, keys, certificates, packet protection |
 | `Devolutions.IronSsh.Native` | `ironssh-crypto` | done: Ed25519, X25519, PuTTY keys and passphrases, from native libraries |
+| `Devolutions.IronSsh.Connector` | `ironssh-connector` | done: both sides' state machines, without I/O; known hosts, certificates, `ssh_config` |
 | `Devolutions.IronSsh.Tests` | the tests of every crate | follows |
 
-Not started: the connector, the client, SFTP, the test server, the proxy, the command-line tool.
+Not started: the client, SFTP, the test server, the proxy, the command-line tool.
 
 ```sh
 dotnet test ironssh/Devolutions.IronSsh.slnx --artifacts-path ../target/dotnet/ironssh
 ```
+
+Some tests need a program or a server, named by an environment variable, and are skipped without it:
+
+| Variable | Test |
+| --- | --- |
+| `IRONSSH_TEST_SSH_KEYGEN` | keys and certificates against `ssh-keygen` |
+| `IRONSSH_TEST_OPENSSH` | random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
+| `IRONSSH_TEST_SERVER` | the start of a connection to a real server |
 
 ## Algorithms
 
@@ -51,3 +60,7 @@ the same way: derive from `KeyAgreement`, `KeyEncapsulation`, `KeyType` or `Ciph
   them, which is not constant-time.
 - `sntrup761x25519-sha512` and `chacha20-poly1305@openssh.com` are left out: neither .NET nor the libraries above have them.
 - RSA keys above 16384 bits are refused, as by OpenSSH; Rust accepts any size.
+- The server connector takes nothing more from the client while the application verifies a Kerberos token: a client sends its
+  last token and its signature together.
+- `HostConfig.Apply` returns a new `ClientConfig`. Algorithm lists of an `ssh_config` choose among the algorithms of the
+  configuration, or of a set given to it.

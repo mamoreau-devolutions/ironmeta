@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The SSH connection state machines, client and server, without I/O: key exchange, authentication and channels.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Crypto\Devolutions.IronSsh.Crypto.csproj" />
+  </ItemGroup>
+
+</Project>
