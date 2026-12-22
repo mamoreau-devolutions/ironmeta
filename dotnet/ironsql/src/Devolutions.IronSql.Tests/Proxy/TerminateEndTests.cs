@@ -91,18 +91,25 @@ public class TerminateEndTests
         }
     }
 
-    /// <summary>The time that the server takes is not held against the client.</summary>
+    /// <summary>The time that the server takes is not held against the client, whose own part takes next to none here.</summary>
     [Fact]
     public async Task The_login_to_the_server_does_not_count()
     {
         await using var server = new EchoServer();
-        await using var proxy = Terminate(new SqlProxyOptions
+        await using var target = new MemoryListener(server.Server.ServeAsync);
+        var terminator = new SqlProxy(new SqlProxyOptions
         {
-            Upstream = UpstreamConfig(server.Address),
-            LoginTimeout = TimeSpan.FromSeconds(2),
-            Client = new ClientOptions { StreamConnector = new SlowConnector(TimeSpan.FromSeconds(3)) },
+            Upstream = UpstreamConfig(server.Address, EncryptionMode.NotSupported) with { ConnectTimeout = TimeSpan.Zero },
+            LoginTimeout = TimeSpan.FromSeconds(5),
+            Client = new ClientOptions { StreamConnector = new SlowConnector(TimeSpan.FromSeconds(6), target) },
         });
-        await using var client = await ConnectAsync(ClientConfig(proxy.Address));
+        await using var proxy = new MemoryListener(async (near, token) =>
+        {
+            using var authenticator = new LoginAuthenticator(Accounts);
+            await terminator.TerminateAsync(near, authenticator, null, token);
+        });
+        var config = ClientConfig(server.Address, EncryptionMode.NotSupported) with { ConnectTimeout = TimeSpan.Zero };
+        await using var client = await Client.ConnectAsync(config, new() { StreamConnector = proxy }).WaitAsync(Limit);
         Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
     }
 
@@ -228,7 +235,8 @@ public class TerminateEndTests
     /// <summary>Whether <paramref name="task"/> ends in time, with an error or not.</summary>
     private static async Task<bool> EndsAsync(Task task) => await Task.WhenAny(task, Task.Delay(Limit)) == task;
 
-    private sealed class SlowConnector(TimeSpan delay) : Devolutions.IronMeta.Core.IStreamConnector
+    private sealed class SlowConnector(TimeSpan delay, Devolutions.IronMeta.Core.IStreamConnector next)
+        : Devolutions.IronMeta.Core.IStreamConnector
     {
         public async ValueTask<Devolutions.IronMeta.Core.ConnectedStream> ConnectAsync(
             string host,
@@ -236,7 +244,7 @@ public class TerminateEndTests
             CancellationToken cancellationToken)
         {
             await Task.Delay(delay, cancellationToken);
-            return await Devolutions.IronMeta.Core.TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken);
+            return await next.ConnectAsync(host, port, cancellationToken);
         }
     }
 }
