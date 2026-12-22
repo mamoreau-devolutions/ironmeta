@@ -132,39 +132,51 @@ public class TransportTests
         }
     }
 
-    /// <summary>A server closes idle connections: the request goes again, on a new one.</summary>
+    /// <summary>A server closes idle connections: no request goes over them.</summary>
     [Fact]
     public async Task ALostIdleConnectionIsReplaced()
     {
         var server = new ScriptedServer();
         await using var transport = new WinRmTransport(Options(server));
-        var send = transport.SendAsync("a", Limit);
-        var request = await server.NextAsync();
-        await request.AnswerAsync("a");
-        await send.WaitAsync(Limit);
-        await request.CloseAsync();
+        for (var i = 1; i <= 3; i++)
+        {
+            var send = transport.SendAsync($"{i}", Limit);
+            var request = await server.NextAsync();
+            Assert.Equal((i, $"{i}"), (request.Connection, request.Envelope));
+            await request.AnswerAsync("a");
+            await send.WaitAsync(Limit);
+            await request.CloseAsync();
+        }
+    }
+
+    /// <summary>The server may have processed a request that it received: it must not run twice.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARequestThatWasSentIsNotSentAgain(bool isReused)
+    {
+        var server = new ScriptedServer();
+        await using var transport = new WinRmTransport(Options(server));
+        Task<string> send;
+        if (isReused)
+        {
+            send = transport.SendAsync("a", Limit);
+            await (await server.NextAsync()).AnswerAsync("a");
+            await send.WaitAsync(Limit);
+        }
+
         send = transport.SendAsync("b", Limit);
-        request = await server.NextAsync();
-        while (request.Connection == 1)
-        {
-            request = await server.NextAsync();
-        }
-
-        await request.AnswerAsync("b");
-        Assert.Equal("b", await send.WaitAsync(Limit));
-
-        // On a new connection, nobody knows whether the server processed it.
-        await using var fresh = new WinRmTransport(Options(server));
-        send = fresh.SendAsync("c", Limit);
-        do
-        {
-            // The one the first connection lost may be reported late.
-            request = await server.NextAsync();
-        }
-        while (request.Envelope != "c");
-
+        var request = await server.NextAsync();
+        Assert.Equal((1, "b"), (request.Connection, request.Envelope));
         await request.CloseAsync();
         await Assert.ThrowsAnyAsync<IOException>(() => send.WaitAsync(Limit));
+
+        // The next request comes next, on a new connection.
+        send = transport.SendAsync("c", Limit);
+        request = await server.NextAsync();
+        Assert.Equal((2, "c"), (request.Connection, request.Envelope));
+        await request.AnswerAsync("c");
+        Assert.Equal("c", await send.WaitAsync(Limit));
     }
 
     [Fact]
@@ -196,7 +208,8 @@ public class TransportTests
         public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
         {
             var number = Interlocked.Increment(ref _connections);
-            var (up, down) = (new Pipe(), new Pipe());
+            // Inline: what waits for the server has seen it close once CloseAsync returns.
+            var (up, down) = (new Pipe(), new Pipe(new PipeOptions(readerScheduler: PipeScheduler.Inline)));
             _ = ServeAsync(number, up.Reader.AsStream(), down.Writer);
             var stream = new DuplexStream(down.Reader.AsStream(), up.Writer.AsStream());
             return new(new ConnectedStream(stream) { Credential = Credential(number) });

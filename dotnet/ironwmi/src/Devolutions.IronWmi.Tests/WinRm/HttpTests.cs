@@ -7,7 +7,7 @@ namespace Devolutions.IronWmi.Tests.WinRm;
 public class HttpTests
 {
     private static async Task<HttpReply> ReadAsync(string text, int maxBody = Http.MaxBody) =>
-        await Http.ReadReplyAsync(new MemoryStream(Encoding.Latin1.GetBytes(text)), maxBody, default);
+        await Http.ReadReplyAsync(new ReadAhead(new MemoryStream(Encoding.Latin1.GetBytes(text))), maxBody, default);
 
     [Fact]
     public async Task Replies()

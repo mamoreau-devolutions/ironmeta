@@ -57,7 +57,8 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         Connection? connection = null;
         try
         {
-            connection = TakeIdle() ?? await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
+            connection = await TakeIdleAsync().ConfigureAwait(false)
+                ?? await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
         {
@@ -74,9 +75,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
     /// them.
     /// </summary>
     /// <remarks>
-    /// A server closes connections that stay idle. When one turns out to be closed before any byte of the response, the
-    /// server did not process the request, which is sent once more on a new connection. A request that was canceled or
-    /// timed out loses its connection, and the server may have processed it.
+    /// A server closes connections that stay idle: those are replaced before the request is sent. A request that was sent
+    /// whole is never sent again. If the connection is lost before the response, or the request is canceled or times out,
+    /// the server may have processed it.
     /// </remarks>
     /// <param name="envelope">The envelope, whose <c>a:To</c> is <see cref="Endpoint"/>.</param>
     /// <param name="timeout">
@@ -100,16 +101,16 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         Connection? connection = null;
         try
         {
-            while (TakeIdle() is { } idle)
+            while (await TakeIdleAsync().ConfigureAwait(false) is { } idle)
             {
                 connection = idle;
                 try
                 {
                     return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
                 }
-                catch (ClosedBeforeReplyException)
+                catch (NotSentException)
                 {
-                    // Every idle connection may be closed: try them all, then a new one.
+                    // The server closed it at that moment. Others may be closed too: try them all, then a new one.
                     await connection.DisposeAsync().ConfigureAwait(false);
                     connection = null;
                 }
@@ -169,11 +170,26 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         }
     }
 
-    private Connection? TakeIdle()
+    /// <summary>An idle connection that is still open.</summary>
+    private async ValueTask<Connection?> TakeIdleAsync()
     {
-        lock (_gate)
+        while (true)
         {
-            return _idle.TryPop(out var connection) ? connection : null;
+            Connection? connection;
+            lock (_gate)
+            {
+                if (!_idle.TryPop(out connection))
+                {
+                    return null;
+                }
+            }
+
+            if (!connection.IsClosed)
+            {
+                return connection;
+            }
+
+            await connection.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -187,6 +203,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
                 {
                     if (connection.IsUsable && !_disposed)
                     {
+                        connection.Watch();
                         _idle.Push(connection);
                         return;
                     }

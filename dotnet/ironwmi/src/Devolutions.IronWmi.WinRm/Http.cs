@@ -92,7 +92,7 @@ internal static class Http
     /// Reads one response. Throws
     /// <see cref="ClosedBeforeReplyException"/> when the connection ended without one.
     /// </summary>
-    public static async ValueTask<HttpReply> ReadReplyAsync(Stream stream, int maxBody, CancellationToken cancellationToken)
+    public static async ValueTask<HttpReply> ReadReplyAsync(ReadAhead stream, int maxBody, CancellationToken cancellationToken)
     {
         var reader = new Reader(stream);
         while (true)
@@ -227,7 +227,7 @@ internal static class Http
     }
 
     /// <summary>What was read of the connection and not used yet.</summary>
-    private sealed class Reader(Stream stream)
+    private sealed class Reader(ReadAhead stream)
     {
         private byte[] _buffer = new byte[ReadSize];
         private int _start;
@@ -319,8 +319,11 @@ internal static class Http
 }
 
 /// <summary>
-/// The server closed the connection before any byte of the response, as it does with an idle connection: it did not
-/// process the request.
+/// The server closed the connection before any byte of the response. It may have processed the request.
 /// </summary>
 internal sealed class ClosedBeforeReplyException(Exception? innerException)
     : IOException("connection closed before the response", innerException);
+
+/// <summary>The connection failed before the request was written whole: the server did not process it.</summary>
+internal sealed class NotSentException(Exception innerException)
+    : IOException("connection closed before the request was sent", innerException);

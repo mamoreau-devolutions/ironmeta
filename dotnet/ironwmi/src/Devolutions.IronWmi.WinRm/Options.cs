@@ -74,7 +74,10 @@ public sealed record WinRmOptions
 
     public WinRmTlsOptions TlsOptions { get; init; } = new();
 
-    /// <summary>Opens the connections: directly over TCP by default.</summary>
+    /// <summary>
+    /// Opens the connections: directly over TCP by default. A stream must take writes while a read is under way, which is how
+    /// a transport notices that the server closed an idle connection.
+    /// </summary>
     public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
 
     /// <summary>

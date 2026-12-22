@@ -125,9 +125,8 @@ pub struct WinRmClient {
     timeout: Duration,
     /// The connection must be replaced before the next request (lost, timed out, or closed by the server).
     broken: bool,
-    /// The last request found the connection closed before any octet of a response: the server never
-    /// processed it.
-    closed_before_reply: bool,
+    /// The last request could not be written whole: the server never processed it.
+    unsent: bool,
 }
 
 /// How to open (and open again) the connection of a client.
@@ -388,7 +387,7 @@ impl WinRmClient {
             connector,
             timeout,
             broken: false,
-            closed_before_reply: false,
+            unsent: false,
         }
     }
 
@@ -543,7 +542,7 @@ impl WinRmClient {
         }
         self.encrypt = fresh.encrypt;
         self.broken = false;
-        self.closed_before_reply = false;
+        self.unsent = false;
         Ok(())
     }
 
@@ -591,9 +590,10 @@ impl WinRmClient {
 
     /// Sends one request envelope, encrypted, and returns the decrypted response envelope.
     ///
-    /// The connection is opened again (and authenticated) when it was lost: before the request when the last
-    /// one failed or the server announced `Connection: close`, and once after it when the server closed the
-    /// connection before answering (an idle connection that HTTP.sys dropped: the request was not processed).
+    /// The connection is opened again (and authenticated) first when it was lost: the last request failed, or
+    /// the server closed the connection since, as it does with idle ones. A request that was sent whole is never
+    /// sent again: when the connection closes before the response, the server may have processed it, and this
+    /// fails.
     pub async fn send(&mut self, request: &Request) -> Result<String> {
         let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
         self.send_envelope(request.envelope(&self.settings, &message_id).into_bytes())
@@ -620,14 +620,28 @@ impl WinRmClient {
         Identity::decode(&document).map_err(Error::WsMan)
     }
 
+    /// Whether the server closed the connection since the last response, or sent something unasked: no request
+    /// goes over it then.
+    async fn is_stale(&mut self) -> bool {
+        // Lets a single-threaded runtime see what happened to the socket while its thread was busy.
+        tokio::task::yield_now().await;
+        let mut octet = [0; 1];
+        let mut buffer = tokio::io::ReadBuf::new(&mut octet);
+        let stream = &mut self.stream;
+        core::future::poll_fn(|cx| {
+            core::task::Poll::Ready(core::pin::Pin::new(&mut *stream).poll_read(cx, &mut buffer).is_ready())
+        })
+        .await
+    }
+
     /// Sends an envelope, opening a new connection first or once after as [`WinRmClient::send`] says.
     async fn send_envelope(&mut self, plain: Vec<u8>) -> Result<String> {
-        if self.broken {
+        if self.broken || self.is_stale().await {
             self.reconnect().await?;
         }
         match self.send_once(plain.clone()).await {
-            Err(error) if self.closed_before_reply => {
-                tracing::debug!(%error, "WinRM: connection closed before the response, retrying");
+            Err(error) if self.unsent => {
+                tracing::debug!(%error, "WinRM: connection closed before the request was sent, retrying");
                 self.reconnect().await?;
                 self.send_once(plain).await
             }
@@ -972,16 +986,17 @@ impl WinRmClient {
         head.push_str("\r\n");
         let mut message = head.into_bytes();
         message.extend_from_slice(body);
-        let mut received = false;
+        let mut unsent = true;
         // Broken until the reply has been read: if this future is dropped half way (a caller's own timeout),
         // the reply of this request would otherwise be read as that of the next one.
         self.broken = true;
         let stream = &mut self.stream;
         let result = tokio::time::timeout(self.timeout, async {
             stream.write_all(&message).await.map_err(Error::Io)?;
+            unsent = false;
             // A stream that buffers writes (a gateway's tunnel, TLS) sends nothing until flushed.
             stream.flush().await.map_err(Error::Io)?;
-            read_reply(stream, &mut received).await
+            read_reply(stream).await
         })
         .await
         .unwrap_or_else(|_| {
@@ -990,11 +1005,8 @@ impl WinRmClient {
                 "no response in time",
             )))
         });
-        // A connection that failed, or that the server closed, is not used again; one closed before any
-        // octet of a response (or that failed on write) carried a request the server never processed.
-        self.closed_before_reply = !received
-            && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut)
-            || matches!(&result, Err(Error::Http(m)) if m == CLOSED_BEFORE_REPLY);
+        // A connection that failed, or that the server closed, is not used again.
+        self.unsent = unsent && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
         match &result {
             Ok(reply) => {
                 self.broken = reply
@@ -1048,7 +1060,7 @@ async fn identify_on(mut stream: Stream, server: &str, port: u16) -> Result<Iden
     let reply = tokio::time::timeout(timeout, async {
         stream.write_all(message.as_bytes()).await.map_err(Error::Io)?;
         stream.flush().await.map_err(Error::Io)?;
-        read_reply(&mut stream, &mut false).await
+        read_reply(&mut stream).await
     })
     .await
     .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "no response in time")))??;
@@ -1135,11 +1147,8 @@ impl Reply {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
-/// The error of a connection that the server closed before any octet of the response.
-const CLOSED_BEFORE_REPLY: &str = "connection closed before the response";
-
-/// Reads one HTTP response; `received` tells whether any octet of it came.
-async fn read_reply(stream: &mut Stream, received: &mut bool) -> Result<Reply> {
+/// Reads one HTTP response.
+async fn read_reply(stream: &mut Stream) -> Result<Reply> {
     let mut buffer = Vec::with_capacity(8192);
     let (status, headers, mut rest) = loop {
         let head_end = loop {
@@ -1153,12 +1162,11 @@ async fn read_reply(stream: &mut Stream, received: &mut bool) -> Result<Reply> {
             let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
             if n == 0 {
                 return Err(http_error(if buffer.is_empty() {
-                    CLOSED_BEFORE_REPLY
+                    "connection closed before the response"
                 } else {
                     "connection closed in the response head"
                 }));
             }
-            *received = true;
             buffer.extend_from_slice(&chunk[..n]);
         };
         let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
@@ -1357,7 +1365,7 @@ mod tests {
             }
         });
         let mut stream: Stream = Box::new(client);
-        let reply = read_reply(&mut stream, &mut false).await;
+        let reply = read_reply(&mut stream).await;
         drop(stream);
         let _ = writer.await;
         reply

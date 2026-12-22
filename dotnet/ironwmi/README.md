@@ -114,7 +114,6 @@ WinRM:
 - One transport can have several connections and is safe for concurrent use; the Rust client has one connection and takes
   `&mut self`.
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
-- A request is sent again after a lost connection only when that connection had been idle, not when it is new.
 - Basic authentication, which only the Rust server has. It needs HTTPS, or `AllowCleartextPassword`.
 - An HTTP error without an envelope is a `WinRmException`; Rust tries to read its body as one.
 

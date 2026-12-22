@@ -20,6 +20,7 @@ internal sealed class Connection : IAsyncDisposable
 
     private readonly WinRmOptions _options;
     private readonly Stream _stream;
+    private readonly ReadAhead _input;
     private ISecurityContext? _security;
 
     /// <summary>The protocol of the message encryption; null when TLS protects the messages.</summary>
@@ -30,6 +31,7 @@ internal sealed class Connection : IAsyncDisposable
     {
         _options = options;
         _stream = stream;
+        _input = new ReadAhead(stream);
     }
 
     /// <summary>
@@ -37,6 +39,12 @@ internal sealed class Connection : IAsyncDisposable
     /// its response would be read as that of the next one.
     /// </summary>
     public bool IsUsable { get; private set; } = true;
+
+    /// <summary>Whether the server closed the connection since <see cref="Watch"/>.</summary>
+    public bool IsClosed => _input.HasEnded;
+
+    /// <summary>Notices from now on that the server closes the connection, until the next request.</summary>
+    public void Watch() => _input.Start();
 
     public static async ValueTask<Connection> OpenAsync(WinRmOptions options, CancellationToken cancellationToken)
     {
@@ -324,11 +332,10 @@ internal sealed class Connection : IAsyncDisposable
         try
         {
             await _stream.WriteAsync(message, cancellationToken).ConfigureAwait(false);
-            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (IOException e)
         {
-            throw new ClosedBeforeReplyException(e);
+            throw new NotSentException(e);
         }
         finally
         {
@@ -338,7 +345,8 @@ internal sealed class Connection : IAsyncDisposable
             }
         }
 
-        var reply = await Http.ReadReplyAsync(_stream, _options.MaxResponseSize, cancellationToken).ConfigureAwait(false);
+        await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        var reply = await Http.ReadReplyAsync(_input, _options.MaxResponseSize, cancellationToken).ConfigureAwait(false);
         IsUsable = !reply.Closes;
         return reply;
     }

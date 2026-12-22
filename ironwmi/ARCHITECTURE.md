@@ -125,9 +125,10 @@ path quoting.
 
 A client keeps how it connected (`Connector`: server, port, credentials, transport), so it can open and
 authenticate a new connection: before a request when the last one failed, timed out or got
-`Connection: close`, and once after a request whose connection was closed before any octet of the response
-(HTTP.sys drops idle connections after 2 minutes; such a request was never processed, so retrying it is
-safe whatever it does). Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
+`Connection: close`, and when the server closed the connection since (HTTP.sys drops idle connections after
+2 minutes), which a read that does not wait tells before each request. A request that was sent whole is never
+sent again: a connection that closes before the response may have carried one that the server processed, and a
+method must not run twice. Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
 connections and TLS handshakes 30 s.
 
 `query_with_references` asks for `EnumerateObjectAndEPR` (DSP0226 8.7, [MS-WSMV] 3.1.4.1.17): WMI gives

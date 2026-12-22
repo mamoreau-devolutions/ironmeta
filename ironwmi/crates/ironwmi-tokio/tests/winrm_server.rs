@@ -581,6 +581,76 @@ async fn associations() {
     assert!(none.is_empty());
 }
 
+/// The connection is lost after the server ran a method and before the client has the answer: the client reports
+/// it, and does not run the method again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_was_sent_is_not_sent_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut repository = Repository::new();
+    repository
+        .add_class(NAMESPACE, PROCESS_CLASS)
+        .expect("class definition");
+    let counter = Arc::clone(&calls);
+    repository.on_method(
+        NAMESPACE,
+        "Win32_Process",
+        "Create",
+        Box::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
+        }),
+    );
+    let server = WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
+        .await
+        .expect("start the server");
+
+    // Closes the connection instead of relaying the next answer, once told to.
+    let cut = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (upstream, cuts) = (server.address(), Arc::clone(&cut));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let cut = Arc::clone(&cuts);
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(upstream).await.expect("connect");
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+                let mut buffer = [0; 8192];
+                while let Ok(n @ 1..) = from_server.read(&mut buffer).await {
+                    if cut.swap(false, Ordering::SeqCst) || to_client.write_all(&buffer[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                up.abort();
+            });
+        }
+    });
+
+    let mut client = WinRmClient::connect_ntlm(
+        &address.to_string(),
+        Credentials::new("alice".to_owned(), "s3cret!".to_owned()),
+        NAMESPACE,
+    )
+    .await
+    .expect("connect");
+    let output = client.invoke("Win32_Process", &[], "Create", &[]).await.expect("call");
+    assert_eq!(output.text("ReturnValue"), Some("0"));
+    cut.store(true, Ordering::SeqCst);
+    let lost = client.invoke("Win32_Process", &[], "Create", &[]).await;
+    assert!(lost.is_err(), "{lost:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // The next request opens another connection.
+    client.invoke("Win32_Process", &[], "Create", &[]).await.expect("call");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
 /// Lost connections: the server drops idle connections and closes others after two requests; the client
 /// opens and authenticates a new connection each time. A request that times out fails, the next one works.
 #[tokio::test(flavor = "multi_thread")]
