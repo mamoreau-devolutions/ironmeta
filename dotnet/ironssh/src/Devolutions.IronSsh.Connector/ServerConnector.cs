@@ -292,7 +292,7 @@ public sealed class ServerConnector : IDisposable
                 HandleKexInit(state, client, payload);
                 break;
             case (Kex.AwaitInit state, RawMessage { IsKexMethod: true }):
-                HandleKexMethod(state, KexEcdhInit.Decode(payload));
+                HandleKexMethod(state, payload);
                 break;
             case (Kex.AwaitNewKeys state, NewKeys):
                 HandleNewKeys(state);
@@ -319,7 +319,7 @@ public sealed class ServerConnector : IDisposable
         _kex = new Kex.AwaitInit(state.Payload, payload, negotiated);
     }
 
-    private void HandleKexMethod(Kex.AwaitInit state, KexEcdhInit init)
+    private void HandleKexMethod(Kex.AwaitInit state, byte[] payload)
     {
         var transcript = new KexTranscript(
             Encoding.UTF8.GetBytes(_clientIdentification!),
@@ -328,7 +328,14 @@ public sealed class ServerConnector : IDisposable
             state.Ours);
         var negotiated = state.Negotiated;
         var (blob, signer, algorithm) = SelectHostKey(negotiated.HostKeyAlgorithm);
-        var (reply, output) = negotiated.Kex.Respond(transcript, init, blob, hash => signer.Sign(algorithm, hash, Config.Algorithms));
+        var (reply, output) = state.Exchange.Answer(
+            transcript, payload, blob, hash => signer.Sign(algorithm, hash, Config.Algorithms));
+        if (output is null)
+        {
+            _packets.Send(reply, _output);
+            return;
+        }
+
         using (output)
         {
             _rsaProofAlgorithm = algorithm == "rsa-sha2-256" ? algorithm : "rsa-sha2-512";
@@ -337,7 +344,7 @@ public sealed class ServerConnector : IDisposable
             using var receiveKeys = SessionKeys.ClientToServer(output, SessionId, incoming.KeySizes);
             using var sendKeys = SessionKeys.ServerToClient(output, SessionId, outgoing.KeySizes);
             _kex = new Kex.AwaitNewKeys(negotiated, incoming.Cipher.Create(receiveKeys, incoming.Mac));
-            _packets.Send(reply.ToArray(), _output);
+            _packets.Send(reply, _output);
             _packets.Send(new NewKeys().ToArray(), _output);
             _packets.SetOutgoing(outgoing.Cipher.Create(sendKeys, outgoing.Mac), outgoing.Compression, _isStrictKex);
         }
@@ -1313,7 +1320,7 @@ public sealed class ServerConnector : IDisposable
             public byte[] Payload => payload;
         }
 
-        /// <summary>The client's public value is awaited.</summary>
+        /// <summary>The client's public value is awaited, or its request for a group.</summary>
         public sealed class AwaitInit(byte[] ours, byte[] theirs, NegotiatedAlgorithms negotiated) : Kex
         {
             public byte[] Ours => ours;
@@ -1321,6 +1328,8 @@ public sealed class ServerConnector : IDisposable
             public byte[] Theirs => theirs;
 
             public NegotiatedAlgorithms Negotiated => negotiated;
+
+            public KexServer Exchange { get; } = negotiated.Kex.CreateServer();
         }
 
         public sealed class AwaitNewKeys(NegotiatedAlgorithms negotiated, PacketCipher incoming) : Kex

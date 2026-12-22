@@ -5,8 +5,8 @@ using Devolutions.IronSsh.Pdu;
 namespace Devolutions.IronSsh.Crypto;
 
 /// <summary>
-/// A key exchange method with the messages of ECDH (RFC 5656 section 4), as all the implemented ones have: elliptic curves,
-/// and the post-quantum hybrids of RFC 10042.
+/// A key exchange method. Nearly all have the messages of ECDH (RFC 5656 section 4): elliptic curves, the post-quantum hybrids
+/// of RFC 10042, and Diffie-Hellman in a fixed group, whose <c>mpint</c>s look like strings.
 /// </summary>
 public abstract class KexMethod
 {
@@ -45,8 +45,11 @@ public abstract class KexMethod
     /// <summary>Starts an exchange on the client side.</summary>
     public abstract KexClient CreateClient();
 
+    /// <summary>Starts an exchange on the server side.</summary>
+    public virtual KexServer CreateServer() => new(this);
+
     /// <summary>
-    /// The server side: computes <c>K</c> and <c>H</c> from the client's message, and builds the reply.
+    /// The server side of the methods with one message each way: computes <c>K</c> and <c>H</c> from the client's message, and builds the reply.
     /// </summary>
     /// <param name="transcript">What both sides sent before.</param>
     /// <param name="init">The client's message.</param>
@@ -78,6 +81,25 @@ public abstract class KexClient : IDisposable
     /// <summary>The public value of <see cref="KexEcdhInit"/>.</summary>
     public abstract byte[] PublicKey { get; }
 
+    /// <summary>What the exchange hash covers besides the usual.</summary>
+    private protected virtual byte[] HashedParameters => [];
+
+    /// <summary>The payload to send first.</summary>
+    public virtual byte[] GetFirstMessage() => new KexEcdhInit(PublicKey).ToArray();
+
+    /// <summary>
+    /// The payload that answers one of the server before its reply, which only group exchange has. Null when
+    /// <paramref name="payload"/> is the reply, for <see cref="Finish(KexTranscript, ReadOnlySpan{byte}, string, SshAlgorithms?)"/>.
+    /// </summary>
+    public virtual byte[]? GetNextMessage(ReadOnlySpan<byte> payload) => null;
+
+    /// <summary>Decodes the server's reply, then does as the other overload.</summary>
+    public (HostKey HostKey, KexOutput Output) Finish(
+        KexTranscript transcript,
+        ReadOnlySpan<byte> payload,
+        string hostKeyAlgorithm,
+        SshAlgorithms? algorithms = null) => Finish(transcript, DecodeReply(payload), hostKeyAlgorithm, algorithms);
+
     /// <summary>
     /// Computes <c>K</c> and <c>H</c> from the server's reply, and checks its signature.
     /// </summary>
@@ -96,7 +118,8 @@ public abstract class KexClient : IDisposable
         try
         {
             var hostKey = HostKey.Parse(reply.HostKey, algorithms);
-            var hash = transcript.ExchangeHash(Method.Hash, reply.HostKey, PublicKey, reply.ServerPublicKey, secret);
+            var hash = transcript.ExchangeHash(
+                Method.Hash, reply.HostKey, PublicKey, reply.ServerPublicKey, secret, HashedParameters);
             hostKey.Verify(hostKeyAlgorithm, hash, reply.Signature);
             return (hostKey, new KexOutput(secret, hash, Method.Hash));
         }
@@ -109,7 +132,32 @@ public abstract class KexClient : IDisposable
 
     public abstract void Dispose();
 
+    private protected virtual KexEcdhReply DecodeReply(ReadOnlySpan<byte> payload) => KexEcdhReply.Decode(payload);
+
     private protected abstract SharedSecret DeriveSecret(ReadOnlySpan<byte> serverPublicKey);
+}
+
+/// <summary>The server's side of a key exchange.</summary>
+public class KexServer
+{
+    internal KexServer(KexMethod method) => Method = method;
+
+    public KexMethod Method { get; }
+
+    /// <summary>
+    /// Answers a message of the client. The outcome comes with the last answer: it is null when the client has more to send,
+    /// which only group exchange does.
+    /// </summary>
+    /// <param name="transcript">What both sides sent before.</param>
+    /// <param name="payload">The client's message.</param>
+    /// <param name="hostKey">The server's public host key blob, <c>K_S</c>.</param>
+    /// <param name="sign">Signs the exchange hash and returns the signature blob.</param>
+    public virtual (byte[] Message, KexOutput? Output) Answer(
+        KexTranscript transcript, ReadOnlySpan<byte> payload, byte[] hostKey, Func<byte[], byte[]> sign)
+    {
+        var (reply, output) = Method.Respond(transcript, KexEcdhInit.Decode(payload), hostKey, sign);
+        return (reply.ToArray(), output);
+    }
 }
 
 /// <summary>
@@ -160,13 +208,17 @@ public sealed record KexTranscript(
     byte[] ClientKexInit,
     byte[] ServerKexInit)
 {
-    /// <summary><c>HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)</c>.</summary>
+    /// <summary>
+    /// <c>HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)</c>, with the parameters of a group exchange, already
+    /// encoded, after <c>K_S</c>.
+    /// </summary>
     public byte[] ExchangeHash(
         HashAlgorithmName hash,
         ReadOnlySpan<byte> hostKey,
         ReadOnlySpan<byte> clientPublicKey,
         ReadOnlySpan<byte> serverPublicKey,
-        SharedSecret secret)
+        SharedSecret secret,
+        ReadOnlySpan<byte> parameters = default)
     {
         var writer = new WireWriter(4096);
         writer.WriteSshBytes(ClientIdentification);
@@ -174,6 +226,7 @@ public sealed record KexTranscript(
         writer.WriteSshBytes(ClientKexInit);
         writer.WriteSshBytes(ServerKexInit);
         writer.WriteSshBytes(hostKey);
+        writer.WriteBytes(parameters);
         writer.WriteSshBytes(clientPublicKey);
         writer.WriteSshBytes(serverPublicKey);
         writer.WriteBytes(secret.Encoded);
@@ -206,7 +259,7 @@ internal sealed class ClassicalKex(string name, HashAlgorithmName hash, KeyAgree
         return (key.PublicKey, Derive(key, clientPublicKey));
     }
 
-    private static SharedSecret Derive(KeyAgreementKey key, ReadOnlySpan<byte> peer)
+    public static SharedSecret Derive(KeyAgreementKey key, ReadOnlySpan<byte> peer)
     {
         var secret = key.DeriveSecret(peer);
         try
@@ -325,6 +378,9 @@ internal static class SshHash
 {
     public static byte[] HashData(HashAlgorithmName hash, ReadOnlySpan<byte> data) => hash.Name switch
     {
+#pragma warning disable CA5350 // Only for the old key exchanges, which are off by default.
+        "SHA1" => SHA1.HashData(data),
+#pragma warning restore CA5350
         "SHA256" => SHA256.HashData(data),
         "SHA384" => SHA384.HashData(data),
         "SHA512" => SHA512.HashData(data),

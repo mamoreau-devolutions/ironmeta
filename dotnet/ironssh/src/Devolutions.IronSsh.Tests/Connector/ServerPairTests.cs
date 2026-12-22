@@ -37,11 +37,17 @@ public class ServerPairTests
     [InlineData("3des-cbc", "hmac-sha1")]
     [InlineData("3des-cbc", "hmac-sha2-512-etm@openssh.com")]
     [InlineData("aes192-ctr", "hmac-sha1")]
-    public void LegacyAlgorithms(string cipher, string mac)
+    [InlineData("aes128-cbc", "hmac-sha1", "diffie-hellman-group1-sha1")]
+    [InlineData("aes128-cbc", "hmac-sha1", "diffie-hellman-group14-sha1")]
+    [InlineData("aes128-cbc", "hmac-sha1", "diffie-hellman-group-exchange-sha1")]
+    [InlineData("aes128-cbc", "hmac-sha1", "diffie-hellman-group-exchange-sha256")]
+    [InlineData("aes128-cbc", "hmac-sha1", "diffie-hellman-group14-sha256")]
+    public void LegacyAlgorithms(string cipher, string mac, string kex = "ecdh-sha2-nistp256")
     {
         var legacy = Algorithms.WithLegacy();
         var old = legacy with
         {
+            KexMethods = [legacy.FindKexMethod(kex)!],
             Ciphers = [legacy.FindCipher(cipher)!],
             Macs = [legacy.FindMac(mac)!],
         };
@@ -58,6 +64,8 @@ public class ServerPairTests
         };
         using var pair = Pair.LoggedIn(config => Client(config) with { Algorithms = legacy }, Server);
         Assert.Equal(("hello\n", 0u), pair.ExecText("echo hello"));
+        pair.Client.Rekey();
+        Assert.Equal(("again\n", 0u), pair.ExecText("echo again"));
 
         // Nobody gets them without asking.
         using var modern = new Pair(Client, Server);

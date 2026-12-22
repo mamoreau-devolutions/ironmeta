@@ -362,11 +362,17 @@ public sealed class ClientConnector : IDisposable
         {
             SkipNext = NegotiatedAlgorithms.IsWrongGuess(server, client),
         };
-        _packets.Send(new KexEcdhInit(exchange.PublicKey).ToArray(), _output);
+        _packets.Send(exchange.GetFirstMessage(), _output);
     }
 
     private void HandleKexReply(Kex.AwaitReply state, byte[] payload)
     {
+        if (state.Client.GetNextMessage(payload) is { } next)
+        {
+            _packets.Send(next, _output);
+            return;
+        }
+
         var transcript = new KexTranscript(
             Encoding.UTF8.GetBytes(_identification.ToLine()),
             Encoding.UTF8.GetBytes(ServerIdentification!),
@@ -377,7 +383,7 @@ public sealed class ClientConnector : IDisposable
         using (state.Client)
         {
             (key, output) = state.Client.Finish(
-                transcript, KexEcdhReply.Decode(payload), state.Negotiated.HostKeyAlgorithm, Config.Algorithms);
+                transcript, payload, state.Negotiated.HostKeyAlgorithm, Config.Algorithms);
         }
 
         _kex = new Kex.AwaitDecision(state.Negotiated, key, output);

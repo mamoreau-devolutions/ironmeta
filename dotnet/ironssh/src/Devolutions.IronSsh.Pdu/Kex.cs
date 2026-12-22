@@ -177,3 +177,80 @@ public sealed record KexEcdhReply(byte[] HostKey, byte[] ServerPublicKey, byte[]
         writer.WriteSshBytes(Signature);
     }
 }
+
+/// <summary><c>SSH_MSG_KEY_DH_GEX_REQUEST</c> (RFC 4419 section 3): the sizes of the group, in bits.</summary>
+/// <param name="Min">The smallest that the client accepts.</param>
+/// <param name="Preferred">The size it would like.</param>
+/// <param name="Max">The largest it accepts.</param>
+public sealed record KexDhGexRequest(uint Min, uint Preferred, uint Max) : Message
+{
+    public override byte Number => MessageNumber.KexDhGexRequest;
+
+    public static new KexDhGexRequest Decode(ReadOnlySpan<byte> payload) => DecodeAs(
+        payload,
+        MessageNumber.KexDhGexRequest,
+        static (ref WireReader r) =>
+            new KexDhGexRequest(r.ReadUInt32BigEndian(), r.ReadUInt32BigEndian(), r.ReadUInt32BigEndian()));
+
+    private protected override void WriteFields(WireWriter writer)
+    {
+        writer.WriteUInt32BigEndian(Min);
+        writer.WriteUInt32BigEndian(Preferred);
+        writer.WriteUInt32BigEndian(Max);
+    }
+}
+
+/// <summary><c>SSH_MSG_KEX_DH_GEX_GROUP</c>.</summary>
+/// <param name="Prime">The safe prime, <c>p</c>.</param>
+/// <param name="Generator">The generator, <c>g</c>.</param>
+public sealed record KexDhGexGroup(Mpint Prime, Mpint Generator) : Message
+{
+    public override byte Number => MessageNumber.KexDhGexGroup;
+
+    public static new KexDhGexGroup Decode(ReadOnlySpan<byte> payload) => DecodeAs(
+        payload,
+        MessageNumber.KexDhGexGroup,
+        static (ref WireReader r) => new KexDhGexGroup(r.ReadMpint(), r.ReadMpint()));
+
+    private protected override void WriteFields(WireWriter writer)
+    {
+        writer.WriteMpint(Prime);
+        writer.WriteMpint(Generator);
+    }
+}
+
+/// <summary><c>SSH_MSG_KEX_DH_GEX_INIT</c>.</summary>
+/// <param name="E">The content of the <c>mpint</c> of the client's public value.</param>
+public sealed record KexDhGexInit(byte[] E) : Message
+{
+    public override byte Number => MessageNumber.KexDhGexInit;
+
+    public static new KexDhGexInit Decode(ReadOnlySpan<byte> payload) => DecodeAs(
+        payload,
+        MessageNumber.KexDhGexInit,
+        static (ref WireReader r) => new KexDhGexInit(r.ReadSshBytes().ToArray()));
+
+    private protected override void WriteFields(WireWriter writer) => writer.WriteSshBytes(E);
+}
+
+/// <summary><c>SSH_MSG_KEX_DH_GEX_REPLY</c>.</summary>
+/// <param name="HostKey">The server's public host key, <c>K_S</c>.</param>
+/// <param name="F">The content of the <c>mpint</c> of the server's public value.</param>
+/// <param name="Signature">The signature of the exchange hash.</param>
+public sealed record KexDhGexReply(byte[] HostKey, byte[] F, byte[] Signature) : Message
+{
+    public override byte Number => MessageNumber.KexDhGexReply;
+
+    public static new KexDhGexReply Decode(ReadOnlySpan<byte> payload) => DecodeAs(
+        payload,
+        MessageNumber.KexDhGexReply,
+        static (ref WireReader r) => new KexDhGexReply(
+            r.ReadSshBytes().ToArray(), r.ReadSshBytes().ToArray(), r.ReadSshBytes().ToArray()));
+
+    private protected override void WriteFields(WireWriter writer)
+    {
+        writer.WriteSshBytes(HostKey);
+        writer.WriteSshBytes(F);
+        writer.WriteSshBytes(Signature);
+    }
+}

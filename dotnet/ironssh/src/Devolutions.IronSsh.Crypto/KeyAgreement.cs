@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 namespace Devolutions.IronSsh.Crypto;
 
 /// <summary>
-/// An elliptic curve Diffie-Hellman function, such as ECDH on P-256 or X25519. Derive from it to add one that .NET lacks,
+/// A Diffie-Hellman function, such as ECDH on P-256 or X25519. Derive from it to add one that .NET lacks,
 /// then list the key exchange methods that use it in <see cref="SshAlgorithms.KexMethods"/>.
 /// </summary>
 public abstract class KeyAgreement
@@ -30,7 +30,7 @@ public abstract class KeyAgreement
 /// <summary>An ephemeral key pair of a <see cref="KeyAgreement"/>.</summary>
 public abstract class KeyAgreementKey : IDisposable
 {
-    /// <summary>The public key as SSH sends it: an uncompressed SEC1 point, or the 32 bytes of X25519.</summary>
+    /// <summary>The public key as SSH sends it: an uncompressed SEC1 point, the 32 bytes of X25519, or an <c>mpint</c>.</summary>
     public abstract byte[] PublicKey { get; }
 
     /// <summary>

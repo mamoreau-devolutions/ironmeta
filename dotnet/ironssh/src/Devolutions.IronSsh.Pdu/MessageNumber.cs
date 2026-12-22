@@ -1,7 +1,7 @@
 namespace Devolutions.IronSsh.Pdu;
 
 /// <summary>
-/// Message numbers (RFC 4250 section 4.1, RFC 8308, RFC 4256, RFC 4462, RFC 5656). Numbers 30 to 49 belong to the
+/// Message numbers (RFC 4250 section 4.1, RFC 8308, RFC 4256, RFC 4419, RFC 4462, RFC 5656). Numbers 30 to 49 belong to the
 /// negotiated key exchange method and 60 to 79 to the current authentication method, so names share numbers there.
 /// </summary>
 public static class MessageNumber
@@ -22,6 +22,10 @@ public static class MessageNumber
     public const byte KexDhReply = 31;
     public const byte KexEcdhInit = 30;
     public const byte KexEcdhReply = 31;
+    public const byte KexDhGexGroup = 31;
+    public const byte KexDhGexInit = 32;
+    public const byte KexDhGexReply = 33;
+    public const byte KexDhGexRequest = 34;
 
     public const byte UserauthRequest = 50;
     public const byte UserauthFailure = 51;

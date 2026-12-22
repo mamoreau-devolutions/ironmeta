@@ -36,16 +36,29 @@ public sealed record SshAlgorithms
         [MacAlgorithm.HmacSha256Etm, MacAlgorithm.HmacSha512Etm, MacAlgorithm.HmacSha256, MacAlgorithm.HmacSha512];
 
     /// <summary>
+    /// Diffie-Hellman over finite fields, for <see cref="WithLegacy"/>: in the groups of RFC 3526, then in one that the server
+    /// chooses, then what has SHA-1. They are not in <see cref="Default"/> because .NET has no constant-time implementation of
+    /// them. The keys serve only once, which leaves little to learn from the time they take.
+    /// </summary>
+    public static IReadOnlyList<KexMethod> LegacyKexMethods { get; } =
+    [
+        KexMethod.Classical("diffie-hellman-group14-sha256", HashAlgorithmName.SHA256, ModpGroup.Group14),
+        KexMethod.Classical("diffie-hellman-group16-sha512", HashAlgorithmName.SHA512, ModpGroup.Group16),
+        KexMethod.Classical("diffie-hellman-group18-sha512", HashAlgorithmName.SHA512, ModpGroup.Group18),
+        new GroupExchangeKex("diffie-hellman-group-exchange-sha256", HashAlgorithmName.SHA256, 2048, 3072),
+        new GroupExchangeKex("diffie-hellman-group-exchange-sha1", HashAlgorithmName.SHA1, 1024, 2048),
+        KexMethod.Classical("diffie-hellman-group14-sha1", HashAlgorithmName.SHA1, ModpGroup.Group14),
+        KexMethod.Classical("diffie-hellman-group1-sha1", HashAlgorithmName.SHA1, ModpGroup.Group1),
+    ];
+
+    /// <summary>
     /// The same, then those that only old servers and devices need: AES and 3DES in CBC mode, HMAC with SHA-1, RSA signatures
-    /// with SHA-1, and <c>aes192-ctr</c>. Use it for the connections that fail without it: these algorithms are weak, and an
+    /// with SHA-1, <c>aes192-ctr</c>, and <see cref="LegacyKexMethods"/>. Use it for the connections that fail without it: these algorithms are weak, and an
     /// attacker may recover data or, with time, pass for the server. Everything else is still preferred.
     /// </summary>
-    /// <remarks>
-    /// The key exchanges <c>diffie-hellman-group14-sha1</c>, <c>-group1-sha1</c> and <c>-group-exchange-*</c> are missing: .NET
-    /// has no constant-time implementation of them.
-    /// </remarks>
     public SshAlgorithms WithLegacy() => this with
     {
+        KexMethods = [.. KexMethods.UnionBy(LegacyKexMethods, method => method.Name)],
         KeyTypes = [.. KeyTypes.Select(type => type == KeyType.Rsa ? KeyType.RsaWithSha1 : type)],
         Ciphers =
         [

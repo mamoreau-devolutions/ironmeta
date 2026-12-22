@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Crypto;
@@ -14,16 +15,19 @@ public class KexTests
     private static readonly KexTranscript Transcript = new(
         [.. "SSH-2.0-client"u8], [.. "SSH-2.0-server"u8], [20, 1, 2, 3], [20, 4, 5, 6]);
 
-    public static TheoryData<string> Methods => new(SshAlgorithms.Default.KexMethods.Select(method => method.Name));
+    private static readonly SshAlgorithms Legacy = SshAlgorithms.Default.WithLegacy();
+
+    public static TheoryData<string> Methods => new(
+        Legacy.KexMethods.Select(method => method.Name).Where(name => !name.Contains("group-exchange")));
 
     [Theory]
     [MemberData(nameof(Methods))]
     public void BothSidesAgree(string name)
     {
-        var method = SshAlgorithms.Default.FindKexMethod(name)!;
+        var method = Legacy.FindKexMethod(name)!;
         using var hostKey = UserKey.Generate();
         var algorithm = hostKey.KeyType.Name;
-        for (var i = 0; i < 20; i++)
+        for (var i = 0; i < (name.Contains("group1") ? 3 : 20); i++)
         {
             using var client = method.CreateClient();
             var init = new KexEcdhInit(client.PublicKey);
@@ -41,6 +45,12 @@ public class KexTests
             // The server signs what was said.
             var other = Transcript with { ServerKexInit = [20] };
             Fails(SshCryptoError.BadSignature, () => client.Finish(other, reply, algorithm));
+
+            // A shorter number is one too: see FiniteFieldGroups.
+            if (name.StartsWith("diffie-hellman", StringComparison.Ordinal))
+            {
+                continue;
+            }
 
             // Public values of any other length, and altered ones.
             foreach (var length in Lengths(client.PublicKey))
@@ -103,11 +113,116 @@ public class KexTests
         }
     }
 
+    /// <summary>The primes are safe, and the values outside <c>[2, p - 2]</c> refused.</summary>
+    [Theory]
+    [InlineData("group1-sha1", 1024)]
+    [InlineData("group14-sha256", 2048)]
+    [InlineData("group16-sha512", 4096)]
+    [InlineData("group18-sha512", 8192)]
+    public void FiniteFieldGroups(string name, int bits)
+    {
+        var method = SshAlgorithms.LegacyKexMethods.Single(method => method.Name == $"diffie-hellman-{name}");
+        var group = Answer(bits);
+        var prime = new BigInteger(group.Prime.TwosComplement, isBigEndian: true);
+        Assert.Equal(bits, prime.GetBitLength());
+        Assert.Equal(Mpint.FromInt64(2), group.Generator);
+        if (bits <= 4096)
+        {
+            Assert.True(BigInteger.ModPow(3, prime - 1, prime).IsOne);
+            Assert.True(BigInteger.ModPow(3, prime / 2 - 1, prime / 2).IsOne);
+        }
+
+        foreach (var value in new[] { 0, 1, -1, -2, prime - 1, prime, prime + 2, prime << 64 })
+        {
+            Fails(SshCryptoError.InvalidPublicKey, () => method.Respond(
+                Transcript, new KexEcdhInit(value.ToByteArray(isBigEndian: true)), [], hash => hash));
+        }
+
+        Fails(SshCryptoError.InvalidPublicKey, () => method.Respond(Transcript, new KexEcdhInit([]), [], hash => hash));
+        method.Respond(Transcript, new KexEcdhInit([2]), [], hash => hash);
+    }
+
+    /// <summary>What a server gives to a client that wants a group of one size.</summary>
+    private static KexDhGexGroup Answer(int bits) => KexDhGexGroup.Decode(
+        Legacy.FindKexMethod("diffie-hellman-group-exchange-sha1")!.CreateServer().Answer(
+            Transcript, new KexDhGexRequest((uint)bits, (uint)bits, (uint)bits).ToArray(), [], hash => hash).Message);
+
+    [Theory]
+    [InlineData("diffie-hellman-group-exchange-sha256", 4096)]
+    [InlineData("diffie-hellman-group-exchange-sha1", 2048)]
+    public void GroupExchange(string name, int bits)
+    {
+        var method = Legacy.FindKexMethod(name)!;
+        using var hostKey = UserKey.Generate();
+        var algorithm = hostKey.KeyType.Name;
+        using var client = method.CreateClient();
+        var server = method.CreateServer();
+        Assert.Throws<WireFormatException>(() => client.PublicKey);
+        var (group, none) = server.Answer(Transcript, client.GetFirstMessage(), hostKey.PublicKeyBlob, Sign);
+        Assert.Null(none);
+        Assert.Equal(bits, new BigInteger(KexDhGexGroup.Decode(group).Prime.TwosComplement, isBigEndian: true).GetBitLength());
+        var init = client.GetNextMessage(group)!;
+        var (reply, expected) = server.Answer(Transcript, init, hostKey.PublicKeyBlob, Sign);
+        Assert.Null(client.GetNextMessage(reply));
+        var (key, output) = client.Finish(Transcript, reply, algorithm);
+        Assert.Equal(expected!.ExchangeHash, output.ExchangeHash);
+        Assert.Equal(expected.Secret.Encoded.ToArray(), output.Secret.Encoded.ToArray());
+        Assert.Equal(hostKey.PublicKeyBlob, key.Blob);
+
+        // A second group instead of the reply, and a second request.
+        Assert.ThrowsAny<WireFormatException>(() => client.Finish(Transcript, group, algorithm));
+        Assert.ThrowsAny<WireFormatException>(
+            () => server.Answer(Transcript, client.GetFirstMessage(), hostKey.PublicKeyBlob, Sign));
+
+        // The signature covers the group: with another generator, the client computes another hash.
+        using var fooled = method.CreateClient();
+        var decoded = KexDhGexGroup.Decode(group);
+        fooled.GetNextMessage((decoded with { Generator = Mpint.FromInt64(3) }).ToArray());
+        Assert.Throws<SshCryptoException>(() => fooled.Finish(Transcript, reply, algorithm));
+
+        byte[] Sign(byte[] hash) => hostKey.Sign(algorithm, hash);
+    }
+
+    [Fact]
+    public void GroupExchangeRefusesBadGroups()
+    {
+        var method = Legacy.FindKexMethod("diffie-hellman-group-exchange-sha256")!;
+        var good = Answer(2048);
+        var prime = new BigInteger(good.Prime.TwosComplement, isBigEndian: true);
+        foreach (var (p, g) in new (BigInteger, BigInteger)[]
+        {
+            (0, 2), (23, 5), (-prime, 2), (prime - 1, 2), (prime, 0), (prime, 1), (prime, -2), (prime, prime - 1), (prime, prime),
+            (new BigInteger(Answer(1024).Prime.TwosComplement, isBigEndian: true), 2),
+            (new BigInteger(Answer(8192).Prime.TwosComplement, isBigEndian: true), 2),
+        })
+        {
+            using var client = method.CreateClient();
+            var message = new KexDhGexGroup(ToMpint(p), ToMpint(g)).ToArray();
+            Fails(SshCryptoError.InvalidPublicKey, () => client.GetNextMessage(message));
+        }
+
+        // The sizes a client may ask for.
+        Assert.Throws<WireFormatException>(() => Request(4096, 2048, 8192));
+        Assert.Throws<WireFormatException>(() => Request(1024, 8192, 4096));
+        Fails(SshCryptoError.Unsupported, () => Request(1024, 1024, 1024));
+        Fails(SshCryptoError.Unsupported, () => Request(2049, 3000, 4095));
+        Fails(SshCryptoError.Unsupported, () => Request(uint.MaxValue, uint.MaxValue, uint.MaxValue));
+        Assert.Equal(good.Prime, Request(0, 0, uint.MaxValue).Prime);
+        Assert.Equal(good.Prime, Request(1024, 3072, 3072).Prime);
+        Assert.Equal(Answer(8192).Prime, Request(1024, uint.MaxValue, uint.MaxValue).Prime);
+
+        KexDhGexGroup Request(uint min, uint preferred, uint max) => KexDhGexGroup.Decode(method.CreateServer().Answer(
+            Transcript, new KexDhGexRequest(min, preferred, max).ToArray(), [], hash => hash).Message);
+
+        static Mpint ToMpint(BigInteger value) => Mpint.FromTwosComplement(value.ToByteArray(isBigEndian: true));
+    }
+
     [Fact]
     public void DefaultsPreferPostQuantum()
     {
         var methods = SshAlgorithms.Default.KexMethods;
         Assert.Contains(methods, method => method.Name == "ecdh-sha2-nistp256");
+        Assert.DoesNotContain(methods, method => method.Name.StartsWith("diffie-hellman", StringComparison.Ordinal));
         Assert.Equal(methods.OrderByDescending(method => method.IsPostQuantum), methods);
         Assert.Equal(MLKem.IsSupported, methods[0].IsPostQuantum);
         Assert.True(MLKem.IsSupported || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100));
