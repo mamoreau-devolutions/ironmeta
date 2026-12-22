@@ -513,16 +513,14 @@ impl<F: FileSystem> SftpServer<F> {
                 return Err(StatusCode::FAILURE);
             }
         }
-        // "To the end" is the end as it is now: with two handles on one file, copying past its end would
-        // otherwise grow the source as fast as it is read, without end.
+        // The end is where it is now: with two handles on one file, copying past it would otherwise grow the
+        // source as fast as it is read, as far as the length goes.
+        let source = file_of(&mut self.handles, from).ok_or(StatusCode::FAILURE)?;
+        let size = self.fs.fstat(source)?.size.ok_or(StatusCode::FAILURE)?;
+        let available = size.saturating_sub(from_offset);
         let to_end = length == 0;
-        let length = if to_end {
-            let source = file_of(&mut self.handles, from).ok_or(StatusCode::FAILURE)?;
-            let size = self.fs.fstat(source)?.size.ok_or(StatusCode::FAILURE)?;
-            size.saturating_sub(from_offset)
-        } else {
-            length
-        };
+        let is_short = !to_end && length > available;
+        let length = if to_end { available } else { length.min(available) };
         let mut copied = 0u64;
         while copied < length {
             let want = u32::try_from(length - copied).unwrap_or(COPY_CHUNK).min(COPY_CHUNK);
@@ -536,7 +534,7 @@ impl<F: FileSystem> SftpServer<F> {
             self.fs.write(target, to_offset.saturating_add(copied), &data)?;
             copied += data.len() as u64;
         }
-        Ok(())
+        if is_short { Err(StatusCode::EOF) } else { Ok(()) }
     }
 
     fn new_handle(&mut self, open: Open<F>) -> Response {

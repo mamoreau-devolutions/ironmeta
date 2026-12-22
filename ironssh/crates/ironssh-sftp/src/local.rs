@@ -56,14 +56,27 @@ fn virtual_components(path: &str) -> SftpResult<Vec<&str>> {
             ".." => {
                 parts.pop();
             }
-            // A backslash or drive letter would leave the root on Windows; NUL is never valid.
-            part if part.contains('\0') || (cfg!(windows) && part.contains(['\\', ':'])) => {
+            // A backslash or drive letter would leave the root on Windows, which also drops dots and spaces at
+            // the end of a name: `...` would be the directory itself. NUL is never valid.
+            part if part.contains('\0')
+                || (cfg!(windows) && (part.contains(['\\', ':']) || part.ends_with(['.', ' ']))) =>
+            {
                 return Err(StatusCode::PERMISSION_DENIED);
             }
             part => parts.push(part),
         }
     }
     Ok(parts)
+}
+
+/// `path` for the client. Only on Windows is a backslash a separator.
+fn with_slashes(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 fn unix_seconds(time: io::Result<SystemTime>) -> u32 {
@@ -186,8 +199,6 @@ impl LocalFs {
         Ok(Self { root, canonical_root })
     }
 
-    /// The local path of a client's path, checked to stay under the root: the longest part that exists must
-    /// resolve (through any symbolic links) under it.
     /// The local path of `path` for an operation on a final symbolic link itself (lstat, readlink, remove,
     /// rename): its parent is resolved and checked, the last name is not followed.
     fn resolve_link(&self, path: &str) -> SftpResult<PathBuf> {
@@ -200,6 +211,8 @@ impl LocalFs {
         Ok(local)
     }
 
+    /// The local path of a client's path, checked to stay under the root: the longest part that exists must
+    /// resolve (through any symbolic links) under it.
     fn resolve(&self, path: &str) -> SftpResult<PathBuf> {
         let mut local = self.root.clone();
         local.extend(virtual_components(path)?);
@@ -394,6 +407,10 @@ impl FileSystem for LocalFs {
     }
 
     fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
+        // As for `rmdir`, the served root stays where it is.
+        if virtual_components(from)?.is_empty() || virtual_components(to)?.is_empty() {
+            return Err(StatusCode::FAILURE);
+        }
         let (from, to) = (self.resolve_link(from)?, self.resolve_link(to)?);
         if !overwrite && fs::symlink_metadata(&to).is_ok() {
             return Err(StatusCode::FAILURE);
@@ -406,13 +423,13 @@ impl FileSystem for LocalFs {
     fn readlink(&mut self, path: &str) -> SftpResult<String> {
         let target = fs::read_link(self.resolve_link(path)?).map_err(|e| status(&e))?;
         if target.is_relative() {
-            return Ok(target.to_string_lossy().replace('\\', "/"));
+            return Ok(with_slashes(&target));
         }
         let inside = target
             .strip_prefix(&self.canonical_root)
             .or_else(|_| target.strip_prefix(&self.root))
             .map_err(|_| StatusCode::PERMISSION_DENIED)?;
-        Ok(format!("/{}", inside.to_string_lossy().replace('\\', "/")))
+        Ok(format!("/{}", with_slashes(inside)))
     }
 
     fn symlink(&mut self, _link: &str, _target: &str) -> SftpResult<()> {
@@ -523,6 +540,53 @@ mod tests {
         ] {
             assert_eq!(local.stat(path).err(), Some(StatusCode::PERMISSION_DENIED), "{path}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 16 bug: Windows drops dots and spaces at the end of a name, so `/...` was the served root, which
+    /// `rmdir` removed and `rename` moved.
+    #[cfg(windows)]
+    #[test]
+    fn names_that_windows_shortens_are_refused() {
+        let dir = scratch("dots");
+        let mut local = LocalFs::new(&dir).expect("root");
+        for path in ["/...", "/ ", "/.. ", "/. ", "/. .", "/a.", "/a ", "/a /b"] {
+            assert_eq!(local.rmdir(path), Err(StatusCode::PERMISSION_DENIED), "{path}");
+            assert!(local.rename(path, "/moved", true).is_err(), "{path}");
+            assert!(local.mkdir(path, &FileAttributes::default()).is_err(), "{path}");
+            assert!(dir.is_dir(), "{path}");
+        }
+        for path in ["/.a", "/ a", "/a. b"] {
+            local.mkdir(path, &FileAttributes::default()).expect("mkdir");
+            local.rmdir(path).expect("rmdir");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 16 bug: `rename` moved the served root when a path came to it.
+    #[test]
+    fn the_root_cannot_be_renamed() {
+        let dir = scratch("rename-root");
+        let mut local = LocalFs::new(&dir).expect("root");
+        for (from, to) in [("/", "/sub"), ("/", "/"), ("/sub", "/")] {
+            assert!(local.rename(from, to, true).is_err(), "{from} {to}");
+            assert!(dir.is_dir());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 16 bug: a backslash, an ordinary character of a name on Unix, came back as a slash.
+    #[cfg(unix)]
+    #[test]
+    fn backslashes_in_links_stay() {
+        let dir = scratch("backslash");
+        std::os::unix::fs::symlink("a\\b", dir.join("relative")).expect("symlink");
+        fs::write(dir.join("c\\d"), b"x").expect("write");
+        let inside = fs::canonicalize(&dir).expect("root").join("c\\d");
+        std::os::unix::fs::symlink(inside, dir.join("absolute")).expect("symlink");
+        let mut local = LocalFs::new(&dir).expect("root");
+        assert_eq!(local.readlink("/relative").as_deref(), Ok("a\\b"));
+        assert_eq!(local.readlink("/absolute").as_deref(), Ok("/c\\d"));
         let _ = fs::remove_dir_all(&dir);
     }
 

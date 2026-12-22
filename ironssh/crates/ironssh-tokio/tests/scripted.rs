@@ -626,3 +626,136 @@ async fn data_before_a_close_goes_through_the_proxy() {
         .expect("the server's channel closes");
     assert_eq!(received, Some(LEN));
 }
+
+/// Writes fail once `broken` is set, as to a peer that left; what it sent before can still be read.
+struct Unwritable {
+    stream: DuplexStream,
+    broken: std::sync::Arc<core::sync::atomic::AtomicBool>,
+}
+
+impl AsyncRead for Unwritable {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Unwritable {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.broken.load(core::sync::atomic::Ordering::SeqCst) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// A server that answers the first data with its last words, a while after the client cannot write any more.
+fn last_words() -> Unwritable {
+    let broken = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let breaks = std::sync::Arc::clone(&broken);
+    let stream = scripted(server_config(), move |server, event| {
+        let ServerEvent::Data { channel, .. } = event else {
+            return Duration::ZERO;
+        };
+        if breaks.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            return Duration::ZERO;
+        }
+        server.send_data(channel, b"last words").unwrap();
+        server.exit_status(channel, 7).unwrap();
+        server.close(channel).unwrap();
+        Duration::from_millis(300)
+    });
+    Unwritable { stream, broken }
+}
+
+/// Has `client` write to a server that left meanwhile, and gives what it still reads.
+async fn read_last_words(client: Client) -> Vec<u8> {
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("cat").await.unwrap();
+    let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+    writer.write_all(b"go").await.unwrap();
+    writer.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Fails or not, depending on the moment.
+    let _ = writer.write_all(b"more").await;
+    let mut output = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut output)).await;
+    assert!(read.is_ok(), "the connection never ends");
+    output
+}
+
+/// Round 16 bug: a failed write ended the connection at once, so what the server had sent before it left was lost.
+#[tokio::test]
+async fn a_failed_write_leaves_what_the_server_sent() {
+    let client = Client::connect_stream(last_words(), common::injected_config())
+        .await
+        .unwrap();
+    assert_eq!(read_last_words(client).await, b"last words");
+}
+
+/// The same through the proxy.
+#[tokio::test]
+async fn a_failed_write_upstream_leaves_what_the_server_sent() {
+    let filter = common::TestFilter {
+        log: std::sync::Arc::default(),
+        alice_key: None,
+        upstream: Box::new(|| Some(Upstream::new(Box::new(last_words()), common::injected_config()))),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+    let client = Client::connect_stream(client_end, alice()).await.unwrap();
+    assert_eq!(read_last_words(client).await, b"last words");
+}
+
+/// The same during the login: the server says why it hangs up, and the client could not even send its version.
+#[tokio::test]
+async fn a_failed_write_leaves_the_reason_of_a_refusal() {
+    let (stream, mut server) = tokio::io::duplex(4096);
+    let mut payload = vec![1, 0, 0, 0, 12];
+    for text in ["too many connections", ""] {
+        payload.extend(u32::try_from(text.len()).unwrap().to_be_bytes());
+        payload.extend(text.as_bytes());
+    }
+    let padding = 4 + (8 - (5 + payload.len() + 4) % 8) % 8;
+    let mut hello = b"SSH-2.0-busy\r\n".to_vec();
+    hello.extend(u32::try_from(1 + payload.len() + padding).unwrap().to_be_bytes());
+    hello.push(u8::try_from(padding).unwrap());
+    hello.extend(payload);
+    hello.extend(vec![0; padding]);
+    server.write_all(&hello).await.unwrap();
+    drop(server);
+    let stream = Unwritable {
+        stream,
+        broken: std::sync::Arc::new(true.into()),
+    };
+    let error = Client::connect_stream(stream, common::injected_config())
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("too many connections"), "{error}");
+}
+
+/// A server that takes nothing and does not leave either: the client gives up.
+#[tokio::test]
+async fn a_failed_write_does_not_wait_for_good() {
+    let (stream, _server) = tokio::io::duplex(4096);
+    let stream = Unwritable {
+        stream,
+        broken: std::sync::Arc::new(true.into()),
+    };
+    let connecting = Client::connect_stream(stream, common::injected_config());
+    let error = tokio::time::timeout(Duration::from_secs(60), connecting)
+        .await
+        .expect("the client waits for good")
+        .err()
+        .unwrap();
+    assert!(!error.to_string().is_empty());
+}

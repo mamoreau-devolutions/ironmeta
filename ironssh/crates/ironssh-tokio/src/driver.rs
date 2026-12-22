@@ -135,6 +135,10 @@ pub(crate) struct Incoming {
 /// How long the end of a connection waits for the peer to take what is still queued.
 pub(crate) const LAST_WRITES: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The most to read after a failed write: more than the windows of a few channels, which is all that a server
+/// that left could send.
+const MAX_REST: usize = 16 << 20;
+
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
@@ -148,11 +152,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     async fn flush(&mut self) -> TokioResult<()> {
         self.collect_output();
         if !self.out.is_empty() {
-            self.writer.write_all(&self.out).await?;
+            let written = match self.writer.write_all(&self.out).await {
+                Ok(()) => self.writer.flush().await,
+                Err(e) => Err(e),
+            };
             self.out.clear();
-            self.writer.flush().await?;
+            if let Err(e) = written {
+                return Err(self.read_rest(e).await);
+            }
         }
         Ok(())
+    }
+
+    /// After a failed write: the server left, but what it sent before, such as its last output or why it hung up,
+    /// may still be there to read. Gives the reason of the end: the server's own, or else `error`.
+    async fn read_rest(&mut self, error: std::io::Error) -> TokioError {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut left = MAX_REST;
+        let reading = async {
+            while left > 0 {
+                match self.reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => {
+                        left = left.saturating_sub(n);
+                        if let Err(e) = self.connector.receive(&buf[..n]) {
+                            return Some(TokioError::from(e));
+                        }
+                    }
+                }
+                // Answers go nowhere.
+                self.connector.take_output();
+            }
+            None
+        };
+        let reason = tokio::time::timeout(LAST_WRITES, reading).await;
+        reason.ok().flatten().unwrap_or_else(|| error.into())
     }
 
     /// Writes the pending output at the end of the connection, and closes the stream. What still arrives is read
@@ -807,7 +841,7 @@ pub(crate) async fn run<S>(
                 if !driver.out.is_empty() || flush_due =>
             {
                 if let Err(e) = result {
-                    break e.to_string();
+                    break driver.read_rest(e).await.to_string();
                 }
             }
         }

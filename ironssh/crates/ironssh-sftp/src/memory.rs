@@ -335,6 +335,10 @@ impl FileSystem for MemoryFs {
         match (self.nodes.get_mut(&path), attrs.size) {
             (Some(Node::File(data)), Some(size)) => {
                 data.resize(usize::try_from(size).map_err(|_| StatusCode::FAILURE)?, 0);
+                // The capacity of this file system counts lengths: what was cut off must not stay allocated.
+                if data.capacity() / 2 > data.len() {
+                    data.shrink_to_fit();
+                }
                 Ok(())
             }
             (Some(_), Some(_)) => Err(StatusCode::FAILURE),
@@ -498,16 +502,18 @@ impl MemoryFs {
                 _ => 0,
             })
             .sum();
+        const FILES: u64 = 1 << 20;
         let free = BLOCKS.saturating_sub(used);
+        let files_free = FILES.saturating_sub(self.nodes.len() as u64);
         StatVfs {
             block_size: BLOCK,
             fragment_size: BLOCK,
             blocks: BLOCKS,
             blocks_free: free,
             blocks_available: free,
-            files: 1 << 20,
-            files_free: (1 << 20) - self.nodes.len() as u64,
-            files_available: (1 << 20) - self.nodes.len() as u64,
+            files: FILES,
+            files_free,
+            files_available: files_free,
             fs_id: 0,
             flags: 0,
             name_max: 255,
@@ -931,6 +937,63 @@ mod tests {
             panic!("no attributes");
         };
         assert_eq!(attrs.size, Some(200_000));
+    }
+
+    /// Round 16 bug: the same with an explicit length, which no file has: it grew the file until the disk was full.
+    #[test]
+    fn copy_data_of_more_than_there_is_ends() {
+        use crate::extensions::ExtendedRequest;
+
+        let mut server = server();
+        let flags = OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE;
+        let source = open_handle(&mut server, "/f", flags);
+        let write = Request::Write {
+            handle: source.clone(),
+            offset: 0,
+            data: vec![1; 100_000],
+        };
+        assert_eq!(code(&call(&mut server, write)), StatusCode::OK);
+        let target = open_handle(&mut server, "/f", flags);
+        let copy = ExtendedRequest::CopyData {
+            from: source,
+            from_offset: 0,
+            length: u64::MAX,
+            to: target,
+            to_offset: 100_000,
+        };
+        assert_eq!(code(&call(&mut server, copy.to_request().unwrap())), StatusCode::EOF);
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".to_owned() }) else {
+            panic!("no attributes");
+        };
+        assert_eq!(attrs.size, Some(200_000));
+    }
+
+    /// Round 16 bug: a file made shorter kept its memory, which the capacity did not count: growing and cutting
+    /// one file after the other filled the memory.
+    #[test]
+    fn a_shorter_file_gives_its_memory_back() {
+        let mut fs = MemoryFs::new();
+        fs.insert_file("/f", vec![1; 1 << 20]).unwrap();
+        let size = |size| FileAttributes {
+            size: Some(size),
+            ..FileAttributes::default()
+        };
+        fs.setstat("/f", &size(10)).unwrap();
+        let Some(Node::File(data)) = fs.get("/f") else {
+            panic!("no file");
+        };
+        assert_eq!(data, &[1; 10]);
+        assert!(data.capacity() < 4096, "{}", data.capacity());
+    }
+
+    /// Round 16 bug: `statvfs` with more nodes than the made-up file system has panicked, or told of a huge number.
+    #[test]
+    fn statistics_of_very_many_files() {
+        let mut fs = MemoryFs::new();
+        for i in 0..=(1 << 20) {
+            fs.nodes.insert(format!("/{i}"), Node::Dir);
+        }
+        assert_eq!(fs.statvfs("/").unwrap().files_free, 0);
     }
 
     /// Round 8 bug: `expand-path@openssh.com` was announced but left `~` as it is.

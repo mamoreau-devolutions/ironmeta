@@ -278,6 +278,8 @@ struct Upside {
     gssapi_error: Option<String>,
     /// Whether the upstream login succeeded.
     authenticated: bool,
+    /// The write that failed, and until when to read what the server sent before it left.
+    write_failure: Option<(std::io::Error, tokio::time::Instant)>,
 }
 
 /// A global request sent upstream that waits for its answer.
@@ -432,6 +434,16 @@ impl<F: ProxyFilter> Relay<F> {
             } else if keepalive_at.is_none() {
                 keepalive_at = keepalive.map(|(interval, _)| tokio::time::Instant::now() + interval);
             }
+            let read_until = match &mut self.up {
+                // Nothing goes there any more.
+                Some(up) if up.write_failure.is_some() => {
+                    up.connector.take_output();
+                    up.out.clear();
+                    up.flush_due = false;
+                    up.write_failure.as_ref().map(|(_, until)| *until)
+                }
+                _ => None,
+            };
             let (up_reader, up_writer) = match &mut self.up {
                 Some(up) => {
                     up.out.extend(up.connector.take_output());
@@ -461,7 +473,13 @@ impl<F: ProxyFilter> Relay<F> {
                 () = sleep_until_optional(login_deadline) => return self.login_expired(),
                 written = crate::driver::write_some(down_writer, down_out, &mut down_flush_due), if !down_out.is_empty() || down_flush_due => written?,
                 written = write_optional(up_writer) => {
-                    self.upstream_failure(written.map_err(TokioError::from))?;
+                    if let (Err(e), Some(up)) = (written, &mut self.up) {
+                        up.write_failure = Some((e, tokio::time::Instant::now() + crate::driver::LAST_WRITES));
+                    }
+                }
+                () = sleep_until_optional(read_until) => {
+                    let failure = self.up.as_mut().and_then(|up| up.write_failure.take());
+                    self.upstream_failure(failure.map_or(Ok(()), |(e, _)| Err(e.into())))?;
                 }
                 read = down_reader.read(&mut down_buf), if down_readable => {
                     let n = read?;
@@ -490,6 +508,10 @@ impl<F: ProxyFilter> Relay<F> {
                                     .map_err(TokioError::from),
                                 None => Ok(()),
                             }
+                        }
+                        // Expected after a failed write: the end of what there was to read.
+                        Err(e) if self.up.as_ref().is_some_and(|up| up.write_failure.is_some()) => {
+                            Err(TokioError::Closed { reason: Some(e.to_string()) })
                         }
                         Err(e) => Err(e.into()),
                     };
@@ -534,6 +556,7 @@ impl<F: ProxyFilter> Relay<F> {
             kerberos_context: None,
             gssapi_error: None,
             authenticated: false,
+            write_failure: None,
         })
     }
 

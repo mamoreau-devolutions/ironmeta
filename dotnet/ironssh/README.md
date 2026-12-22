@@ -135,8 +135,6 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
 
 ## Differences from Rust
 
-- When a write fails because the peer left, what it sent before is still read: its last output, or the reason of a refused
-  login. Rust drops it.
 - Private keys are also read from PKCS#8, PKCS#1 and SEC1 files, encrypted or not, and can be written in OpenSSH's
   format.
 - `diffie-hellman-group14-sha256`, `-group16-sha512` and `-group18-sha512` are off by default (see [Algorithms](#algorithms)).
@@ -149,7 +147,6 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
   configuration, or of a set given to it.
 - The errors of the client derive from `SshException`, an `IOException`; `Error` says which kind it is.
 - The file systems of an SFTP server fail with exceptions, and their open files are objects. `LocalFileSystem` has no hard
-  links, and refuses the names that Windows rewrites. Truncating a file of `MemoryFileSystem` frees its memory.
-- `copy-data` copies at most what the source holds when it starts, so that a file copied into itself ends.
+  links.
 - The proxy's grace time is a property of `SshProxy`, and an expired one a `TimeoutException`.
 - `AsciicastRecorder` writes to a `Stream`, where Rust returns the writer.
