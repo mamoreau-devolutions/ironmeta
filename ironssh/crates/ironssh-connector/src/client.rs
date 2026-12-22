@@ -1490,14 +1490,28 @@ impl ClientConnector {
                 // One of them: another address may be forwarded on the same port.
                 if let Some(index) = self.remote_forwards.iter().position(|port| port == port_to_bind) {
                     self.remote_forwards.remove(index);
+                } else {
+                    self.cancel_pending(|forward| matches!(forward, Forward::Port(port) if port == port_to_bind));
                 }
             }
             GlobalRequestKind::CancelStreamlocalForward { socket_path } => {
                 self.remote_socket_forwards.retain(|path| path != socket_path);
+                self.cancel_pending(|forward| matches!(forward, Forward::Socket(path) if path == socket_path));
             }
             _ => {}
         }
         self.send(&Message::GlobalRequest(GlobalRequest { want_reply, request }))
+    }
+
+    /// Forgets a forward requested and cancelled before its answer, which would otherwise allow its channels.
+    fn cancel_pending(&mut self, cancelled: impl Fn(&Forward) -> bool) {
+        let pending = self.pending_global.iter_mut().find_map(|pending| match pending {
+            PendingGlobal::Application(forward) if forward.as_ref().is_some_and(&cancelled) => Some(forward),
+            _ => None,
+        });
+        if let Some(forward) = pending {
+            *forward = None;
+        }
     }
 
     /// Asks the server to listen on `address:port` (port 0 lets it choose) and open a `forwarded-tcpip` channel

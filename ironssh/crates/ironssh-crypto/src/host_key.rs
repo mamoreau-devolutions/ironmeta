@@ -136,6 +136,11 @@ impl HostCertificate {
         &self.principals
     }
 
+    /// Validity, in seconds since the Unix epoch.
+    pub(crate) fn validity(&self) -> (u64, u64) {
+        (self.valid_after, self.valid_before)
+    }
+
     /// Whether `now` (seconds since the Unix epoch) is within the validity period.
     pub fn is_valid_at(&self, now: u64) -> bool {
         self.valid_after <= now && now < self.valid_before
@@ -201,6 +206,19 @@ impl HostKey {
     }
 
     fn parse_certificate(blob: &[u8], plain_type: &str) -> CryptoResult<Self> {
+        let (key, signed_len, signature) = Self::read_certificate(blob, plain_type)?;
+        let ca = Self::parse(key.certificate().map(HostCertificate::ca_key).unwrap_or_default())?;
+        if ca.certificate.is_some() {
+            return Err(CryptoError::invalid_host_key("a certificate signed by a certificate"));
+        }
+        let signature_algorithm = ReadCursor::new(signature).read_utf8()?;
+        ca.verify(signature_algorithm, &blob[..signed_len], signature)?;
+        Ok(key)
+    }
+
+    /// The certificate `blob` without checking its signature: also returns the length of what is signed, and
+    /// the signature.
+    pub(crate) fn read_certificate<'a>(blob: &'a [u8], plain_type: &str) -> CryptoResult<(Self, usize, &'a [u8])> {
         let mut src = ReadCursor::new(blob);
         src.read_utf8()?;
         let _nonce = src.read_string()?;
@@ -239,13 +257,7 @@ impl HostKey {
         if !src.is_empty() {
             return Err(CryptoError::invalid_host_key("trailing bytes after the certificate"));
         }
-        let ca = Self::parse(ca_key)?;
-        if ca.certificate.is_some() {
-            return Err(CryptoError::invalid_host_key("a certificate signed by a certificate"));
-        }
-        let signature_algorithm = ReadCursor::new(signature).read_utf8()?;
-        ca.verify(signature_algorithm, &blob[..signed_len], signature)?;
-        Ok(Self {
+        let key = Self {
             blob: blob.to_vec(),
             public_key: public_key.into_inner(),
             key,
@@ -259,7 +271,8 @@ impl HostKey {
                 critical_options,
                 extensions,
             }),
-        })
+        };
+        Ok((key, signed_len, signature))
     }
 
     /// The certificate, when the host key is one.

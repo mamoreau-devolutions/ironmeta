@@ -28,15 +28,51 @@ pub fn expand_home(path: &str) -> PathBuf {
     }
 }
 
-/// `*` and `?` wildcards over a whole file name.
-fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|skip| name.get(skip..).is_some_and(|tail| wildcard(rest, tail))),
-        Some((&c, rest)) => name
-            .split_first()
-            .is_some_and(|(&n, tail)| (c == b'?' || c == n) && wildcard(rest, tail)),
+/// `*`, `?` and `[...]` (with ranges, negated by `!` or `^`) over a whole file name, as `glob(3)`.
+fn wildcard(pattern: &[char], name: &[char]) -> bool {
+    let Some((&first, rest)) = pattern.split_first() else {
+        return name.is_empty();
+    };
+    if first == '*' {
+        return (0..=name.len()).any(|skip| name.get(skip..).is_some_and(|tail| wildcard(rest, tail)));
     }
+    let Some((&c, tail)) = name.split_first() else {
+        return false;
+    };
+    match first {
+        '?' => wildcard(rest, tail),
+        '[' => match bracket(rest, c) {
+            Some((matches, rest)) => matches && wildcard(rest, tail),
+            // Never closed: the character itself.
+            None => c == '[' && wildcard(rest, tail),
+        },
+        _ => c == first && wildcard(rest, tail),
+    }
+}
+
+/// Whether `c` is in the set starting `pattern` (after its `[`), and the pattern after its `]`.
+fn bracket(pattern: &[char], c: char) -> Option<(bool, &[char])> {
+    let (negated, set) = match pattern.split_first() {
+        Some(('!' | '^', rest)) => (true, rest),
+        _ => (false, pattern),
+    };
+    // A `]` right at the start is one of the set.
+    let end = 1 + set.get(1..)?.iter().position(|&c| c == ']')?;
+    let mut members = set.get(..end)?;
+    let mut found = false;
+    while let Some((&low, rest)) = members.split_first() {
+        members = match rest {
+            ['-', high, rest @ ..] => {
+                found |= (low..=*high).contains(&c);
+                rest
+            }
+            rest => {
+                found |= low == c;
+                rest
+            }
+        };
+    }
+    Some((found != negated, set.get(end + 1..)?))
 }
 
 /// The paths matching `pattern`, whose components may hold wildcards, in sorted order. As in a shell, a
@@ -45,12 +81,13 @@ fn expand_wildcards(pattern: &Path) -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::new()];
     for component in pattern.components() {
         let name = component.as_os_str().to_string_lossy();
-        if !matches!(component, Component::Normal(_)) || !name.contains(['*', '?']) {
+        if !matches!(component, Component::Normal(_)) || !name.contains(['*', '?', '[']) {
             for path in &mut paths {
                 path.push(component);
             }
             continue;
         }
+        let name: Vec<char> = name.chars().collect();
         paths = paths
             .iter()
             .filter_map(|directory| std::fs::read_dir(directory).ok())
@@ -58,9 +95,8 @@ fn expand_wildcards(pattern: &Path) -> Vec<PathBuf> {
             .flatten()
             .filter(|entry| {
                 let entry_name = entry.file_name();
-                let entry_name = entry_name.to_string_lossy();
-                (name.starts_with('.') || !entry_name.starts_with('.'))
-                    && wildcard(name.as_bytes(), entry_name.as_bytes())
+                let entry_name: Vec<char> = entry_name.to_string_lossy().chars().collect();
+                (name.starts_with(&['.']) || !entry_name.starts_with(&['.'])) && wildcard(&name, &entry_name)
             })
             .map(|entry| entry.path())
             .collect();
@@ -109,10 +145,28 @@ mod tests {
 
     #[test]
     fn wildcards() {
-        assert!(wildcard(b"*.conf", b"a.conf"));
-        assert!(wildcard(b"?b*", b"abc"));
-        assert!(!wildcard(b"*.conf", b"a.config"));
-        assert!(wildcard(b"*", b""));
+        let wildcard = |pattern: &str, name: &str| {
+            let chars = |text: &str| text.chars().collect::<Vec<char>>();
+            wildcard(&chars(pattern), &chars(name))
+        };
+        assert!(wildcard("*.conf", "a.conf"));
+        assert!(wildcard("?b*", "abc"));
+        assert!(!wildcard("*.conf", "a.config"));
+        assert!(wildcard("*", ""));
+        // Round 11 bugs: a bracket was itself only, and `?` a byte.
+        for (pattern, name, matches) in [
+            ("[0-9]*", "10-web", true),
+            ("[0-9]*", "web", false),
+            ("[!0-9]*", "web", true),
+            ("[^a-c]", "b", false),
+            ("[abc-]", "-", true),
+            ("[]x]", "]", true),
+            ("[x", "[x", true),
+            ("[x", "x", false),
+            ("caf?", "caf\u{e9}", true),
+        ] {
+            assert_eq!(wildcard(pattern, name), matches, "{pattern} {name}");
+        }
     }
 
     #[test]

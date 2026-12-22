@@ -40,7 +40,8 @@ pub struct LocalDir {
 
 fn status(error: &io::Error) -> StatusCode {
     match error.kind() {
-        io::ErrorKind::NotFound => StatusCode::NO_SUCH_FILE,
+        // A path below a file does not exist either, as OpenSSH answers.
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => StatusCode::NO_SUCH_FILE,
         io::ErrorKind::PermissionDenied => StatusCode::PERMISSION_DENIED,
         _ => StatusCode::FAILURE,
     }
@@ -228,17 +229,24 @@ impl FileSystem for LocalFs {
         let local = self.resolve(path)?;
         let write = flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
         let create = flags.contains(OpenFlags::CREATE);
+        let exclusive = flags.contains(OpenFlags::EXCLUSIVE);
+        let existed = local.exists();
+        if create && !write && (exclusive || !existed) {
+            // The standard library only creates files it opens for writing.
+            let mut options = OpenOptions::new();
+            options.write(true).create(!exclusive).create_new(exclusive);
+            options.open(&local).map_err(|e| status(&e))?;
+        }
         let mut options = OpenOptions::new();
         options
             .read(flags.contains(OpenFlags::READ) || !write)
             .write(write)
             .truncate(write && flags.contains(OpenFlags::TRUNCATE));
-        if create && flags.contains(OpenFlags::EXCLUSIVE) {
+        if create && write && exclusive {
             options.create_new(true);
         } else {
             options.create(create && write);
         }
-        let existed = local.exists();
         let file = options.open(&local).map_err(|e| status(&e))?;
         if !existed && attrs.permissions.is_some() {
             let only_mode = FileAttributes {
@@ -620,5 +628,35 @@ mod tests {
         local.remove("/l").expect("remove");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// Round 11 bugs: `CREAT` without `WRITE` created nothing, and with `EXCL` always failed; a path below a
+    /// file was a failure rather than missing (on Unix).
+    #[test]
+    fn creating_for_reading_and_paths_below_a_file() {
+        let dir = scratch("create-read");
+        let mut local = LocalFs::new(&dir).expect("root");
+        let none = FileAttributes::default();
+        for (path, flags) in [
+            ("/a", OpenFlags::READ | OpenFlags::CREATE),
+            ("/b", OpenFlags::READ | OpenFlags::CREATE | OpenFlags::EXCLUSIVE),
+        ] {
+            let mut file = local.open(path, flags, &none).expect("created");
+            assert!(local.read(&mut file, 0, 10).expect("read").is_empty());
+            assert!(local.write(&mut file, 0, b"x").is_err());
+            local.close(file).expect("close");
+            assert_eq!(local.stat(path).expect("stat").size, Some(0));
+        }
+        // Existing: opened, unless it must not exist.
+        assert!(local.open("/a", OpenFlags::READ | OpenFlags::CREATE, &none).is_ok());
+        let exclusive = OpenFlags::READ | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
+        assert_eq!(local.open("/a", exclusive, &none).err(), Some(StatusCode::FAILURE));
+
+        assert_eq!(local.stat("/a/below").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(
+            local.open("/a/below", OpenFlags::READ, &none).err(),
+            Some(StatusCode::NO_SUCH_FILE)
+        );
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 }

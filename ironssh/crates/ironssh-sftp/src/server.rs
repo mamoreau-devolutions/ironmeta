@@ -385,7 +385,8 @@ impl<F: FileSystem> SftpServer<F> {
             },
             Request::Read { handle, offset, len } => match file_of(&mut self.handles, &handle) {
                 Some(file) => match self.fs.read(file, offset, len.min(MAX_READ_LEN)) {
-                    Ok(data) if data.is_empty() => status(StatusCode::EOF),
+                    // Nothing asked for is not the end of the file.
+                    Ok(data) if data.is_empty() && len != 0 => status(StatusCode::EOF),
                     Ok(mut data) => {
                         data.truncate(len.min(MAX_READ_LEN) as usize);
                         Response::Data(data)

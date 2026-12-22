@@ -202,6 +202,7 @@ pub struct HostConfig {
     /// `ProxyJump`: jump hosts in order (`[user@]host[:port]`, without the `ssh://` they may have), or empty (also
     /// for `none`, and when a `ProxyCommand`, `none` or not, comes first).
     pub proxy_jump: Vec<String>,
+    /// As written: `none` alone stands for no file.
     pub user_known_hosts_files: Vec<String>,
     /// `yes`, `no`, `ask`, `accept-new` or `off`, as written.
     pub strict_host_key_checking: Option<String>,

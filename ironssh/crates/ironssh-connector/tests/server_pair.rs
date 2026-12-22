@@ -1363,3 +1363,50 @@ fn the_server_rekeys_by_itself() {
     assert!((2..=3).contains(&exchanges), "{exchanges} exchanges");
     client.close_channel(channel).expect("still open");
 }
+
+/// Round 11 bug: a forward cancelled before the server's answer to it counted as active once the answer came, so
+/// its channels were still accepted.
+#[test]
+fn a_forward_cancelled_before_its_answer_opens_nothing() {
+    for cancelled in [false, true] {
+        let mut server_config = ServerConfig::new(ed25519());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        server_config.allow_tcpip_forward = true;
+        server_config.allow_streamlocal_forward = true;
+        let mut server = ServerConnector::new(server_config).expect("test harness");
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        let mut client = ClientConnector::new(config).expect("test harness");
+        pump(&mut client, &mut server);
+
+        client.tcpip_forward("localhost", 7000).expect("forward");
+        client.streamlocal_forward("/run/socket").expect("forward");
+        server.receive(&client.take_output()).expect("requests");
+        server.open_forwarded("localhost", 7000, "peer", 1).expect("open");
+        server.open_forwarded_streamlocal("/run/socket").expect("open");
+        // Both answers and both channels are on their way when the client changes its mind.
+        if cancelled {
+            for cancel in [
+                ironssh_pdu::GlobalRequestKind::CancelTcpipForward {
+                    address_to_bind: "localhost".to_owned(),
+                    port_to_bind: 7000,
+                },
+                ironssh_pdu::GlobalRequestKind::CancelStreamlocalForward {
+                    socket_path: "/run/socket".to_owned(),
+                },
+            ] {
+                client.global_request(cancel, true).expect("cancel");
+            }
+        }
+        let opened = pump(&mut client, &mut server)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::ForwardedChannelOpened { .. } | Event::ForwardedStreamlocalOpened { .. }
+                )
+            })
+            .count();
+        assert_eq!(opened, if cancelled { 0 } else { 2 });
+    }
+}

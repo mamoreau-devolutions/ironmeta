@@ -9,11 +9,11 @@ use ironssh_core::{Mpint, ReadCursor, WriteBuf};
 use picky::hash::HashAlgorithm;
 use picky::signature::SignatureAlgorithm;
 use picky::ssh::SshPrivateKey;
-use picky::ssh::certificate::{SshCertType, SshCertificate};
+use picky::ssh::certificate::SshCertType;
 use picky::ssh::encode::SshComplexTypeEncode as _;
 use picky::ssh::private_key::SshBasePrivateKey;
 
-use crate::host_key::{RSA_SHA2_256, RSA_SHA2_512, SSH_ED25519, SSH_RSA};
+use crate::host_key::{CERT_SUFFIX, HostKey, RSA_SHA2_256, RSA_SHA2_512, SSH_ED25519, SSH_RSA};
 use crate::{CryptoError, CryptoResult};
 
 pub const ECDSA_SHA2_NISTP256: &str = "ecdsa-sha2-nistp256";
@@ -103,8 +103,10 @@ pub struct UserKey {
 
 impl UserKey {
     /// Parses an OpenSSH private key (`-----BEGIN OPENSSH PRIVATE KEY-----`), decrypting it with `passphrase`
-    /// when it is encrypted.
+    /// when it is encrypted: with `aes256-ctr` (what `ssh-keygen` uses) or `aes256-cbc`. Other ciphers are
+    /// refused; `ssh-keygen -p -Z aes256-ctr` changes a key's.
     pub fn from_openssh(pem: &str, passphrase: Option<&str>) -> CryptoResult<Self> {
+        check_private_key_file(pem)?;
         let key = SshPrivateKey::from_pem_str(pem, passphrase.map(str::to_owned))
             .map_err(|e| CryptoError::InvalidUserKey { reason: e.to_string() })?;
         Self::from_picky(key)
@@ -145,22 +147,6 @@ impl UserKey {
     /// the CA signature, the principals and the validity.
     pub fn with_certificate(mut self, line: &str) -> CryptoResult<Self> {
         let invalid = |reason: String| CryptoError::InvalidUserKey { reason };
-        let certificate: SshCertificate = line
-            .trim()
-            .parse()
-            .map_err(|e: picky::ssh::certificate::SshCertificateError| invalid(e.to_string()))?;
-        if certificate.cert_type != SshCertType::Client {
-            return Err(invalid("a host certificate, not a user certificate".to_owned()));
-        }
-        let mut certified_key = Vec::new();
-        certificate
-            .public_key
-            .inner_key
-            .encode(&mut certified_key)
-            .map_err(|e| invalid(e.to_string()))?;
-        if certified_key != self.public_key {
-            return Err(invalid("the certificate is for another key".to_owned()));
-        }
         let encoded = line
             .split_whitespace()
             .nth(1)
@@ -168,12 +154,23 @@ impl UserKey {
         let blob = base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|e| invalid(e.to_string()))?;
+        let Some(plain_type) = ReadCursor::new(&blob).read_utf8()?.strip_suffix(CERT_SUFFIX) else {
+            return Err(invalid("a public key, not a certificate".to_owned()));
+        };
+        let (key, _, _) = HostKey::read_certificate(&blob, plain_type)?;
+        let Some(certificate) = key.certificate().filter(|certificate| !certificate.is_host()) else {
+            return Err(invalid("a host certificate, not a user certificate".to_owned()));
+        };
+        if key.public_key_blob() != self.public_key {
+            return Err(invalid("the certificate is for another key".to_owned()));
+        }
+        let (valid_after, valid_before) = certificate.validity();
         self.certificate = Some(UserCertificate {
+            key_id: certificate.key_id().to_owned(),
+            principals: certificate.principals().to_vec(),
+            valid_after,
+            valid_before,
             blob,
-            key_id: certificate.key_id,
-            principals: certificate.valid_principals,
-            valid_after: certificate.valid_after.0,
-            valid_before: certificate.valid_before.0,
         });
         Ok(self)
     }
@@ -282,13 +279,15 @@ impl UserKey {
         &self.public_key
     }
 
-    /// The public key in `authorized_keys` form (`<type> <base64> <comment>`).
+    /// The public key in `authorized_keys` form (`<type> <base64> <comment>`), without the comment when there is
+    /// none, or one that would not stay on the line.
     pub fn authorized_key_line(&self) -> CryptoResult<String> {
-        self.key
-            .public_key()
-            .to_string()
-            .map(|line| line.trim_end().to_owned())
-            .map_err(|e| CryptoError::InvalidUserKey { reason: e.to_string() })
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&self.public_key);
+        let comment = self.key.comment.trim();
+        if comment.is_empty() || comment.contains(char::is_control) {
+            return Ok(format!("{} {encoded}", self.key_type));
+        }
+        Ok(format!("{} {encoded} {comment}", self.key_type))
     }
 
     /// The signature algorithm to use, given the server's `server-sig-algs` when it sent them. RSA keys use
@@ -356,6 +355,61 @@ impl fmt::Debug for UserKey {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// Checks the outer structure of an OpenSSH private key file (`PROTOCOL.key`) before picky reads it: picky
+/// panics on the AES-128 ciphers, and allocates whatever length a damaged file gives.
+fn check_private_key_file(pem: &str) -> CryptoResult<()> {
+    let invalid = |reason: &str| CryptoError::InvalidUserKey {
+        reason: reason.to_owned(),
+    };
+    let body = pem
+        .split_once("-----BEGIN OPENSSH PRIVATE KEY-----")
+        .and_then(|(_, rest)| rest.split_once("-----END"))
+        .map(|(body, _)| body)
+        .ok_or_else(|| invalid("not an OpenSSH private key file"))?;
+    let encoded: String = body.split_ascii_whitespace().collect();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| invalid(&e.to_string()))?;
+    let data = data
+        .strip_prefix(b"openssh-key-v1\0")
+        .ok_or_else(|| invalid("not an OpenSSH private key"))?;
+    let mut src = ReadCursor::new(data);
+    let cipher = src.read_utf8()?;
+    let kdf = src.read_utf8()?;
+    let kdf_options = src.read_string()?;
+    if !kdf_options.is_empty() {
+        let mut options = ReadCursor::new(kdf_options);
+        let _salt = options.read_string()?;
+        let _rounds = options.read_u32()?;
+    }
+    let _count = src.read_u32()?;
+    let _public_key = src.read_string()?;
+    let private = src.read_string()?;
+    match (cipher, kdf) {
+        ("none", "none") => {}
+        // Its fields can only be read once decrypted, which a wrong passphrase does not get past.
+        ("aes256-ctr" | "aes256-cbc", "bcrypt") => return Ok(()),
+        _ => {
+            return Err(CryptoError::unsupported(format!(
+                "a private key encrypted with `{cipher}` ({kdf})"
+            )));
+        }
+    }
+    let mut src = ReadCursor::new(private);
+    let _check = (src.read_u32()?, src.read_u32()?);
+    let fields = match src.read_utf8()? {
+        SSH_ED25519 => 2,
+        SSH_RSA => 6,
+        ECDSA_SHA2_NISTP256 | ECDSA_SHA2_NISTP384 | ECDSA_SHA2_NISTP521 => 3,
+        other => return Err(CryptoError::unsupported(format!("user key type {other}"))),
+    };
+    // Then the comment.
+    for _ in 0..=fields {
+        src.read_string()?;
+    }
+    Ok(())
 }
 
 /// Reads one DER element with tag `tag`, returning its contents.
@@ -431,7 +485,7 @@ mod tests {
             ("p521", &[ECDSA_SHA2_NISTP521][..]),
         ] {
             let key = generated(kind);
-            let host_key = crate::HostKey::parse(key.public_key_blob()).unwrap();
+            let host_key = HostKey::parse(key.public_key_blob()).unwrap();
             for &algorithm in algorithms {
                 let signature = key.sign(algorithm, b"data to sign").unwrap();
                 host_key.verify(algorithm, b"data to sign", &signature).unwrap();
@@ -469,7 +523,9 @@ mod tests {
         assert_eq!(key.signature_algorithm(None), RSA_SHA2_256);
         let algs = ironssh_core::NameList::from(["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"]);
         assert_eq!(key.signature_algorithm(Some(&algs)), RSA_SHA2_512);
-        assert!(key.authorized_key_line().unwrap().starts_with("ssh-rsa AAAA"));
+        let line = key.authorized_key_line().unwrap();
+        // Round 11 bug: the comment was missing.
+        assert!(line.starts_with("ssh-rsa AAAA") && line.ends_with(" test"), "{line}");
         assert!(!format!("{key:?}").contains("PRIVATE"));
     }
 
@@ -535,7 +591,7 @@ mod tests {
         );
         // The signature keeps the plain algorithm and still verifies with the key.
         let signature = certified.sign(SSH_ED25519, b"data").unwrap();
-        crate::HostKey::parse(key.public_key_blob())
+        HostKey::parse(key.public_key_blob())
             .unwrap()
             .verify(SSH_ED25519, b"data", &signature)
             .unwrap();
@@ -547,5 +603,76 @@ mod tests {
         let host = certificate_line(&key, SshCertType::Host);
         assert!(key.clone().with_certificate(&host).is_err());
         assert!(key.with_certificate("ssh-ed25519-cert-v01@openssh.com AAAA").is_err());
+    }
+
+    /// The file of a private key container with these fields.
+    fn key_file(cipher: &str, kdf: &str, kdf_options: &[u8], private: &[u8]) -> String {
+        let mut data = WriteBuf::new();
+        data.write_slice(b"openssh-key-v1\0");
+        data.write_utf8(cipher).unwrap();
+        data.write_utf8(kdf).unwrap();
+        data.write_string(kdf_options).unwrap();
+        data.write_u32(1);
+        data.write_string(b"").unwrap();
+        data.write_string(private).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(data.as_slice());
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{encoded}\n-----END OPENSSH PRIVATE KEY-----\n")
+    }
+
+    /// Round 11 bug: a private key encrypted with AES-128 (`ssh-keygen -Z aes128-ctr`) made picky panic.
+    #[test]
+    fn private_keys_with_other_ciphers_are_refused() {
+        let mut options = WriteBuf::new();
+        options.write_string(&[7; 16]).unwrap();
+        options.write_u32(1);
+        for cipher in ["aes128-ctr", "aes128-cbc", "aes192-ctr", "aes256-gcm@openssh.com"] {
+            let file = key_file(cipher, "bcrypt", options.as_slice(), &[0; 64]);
+            let error = UserKey::from_openssh(&file, Some("secret")).unwrap_err();
+            assert!(error.to_string().contains(cipher), "{error}");
+        }
+    }
+
+    /// Round 11 bug: a damaged length in a key file was allocated as it is, up to 4 GiB.
+    #[test]
+    fn damaged_private_keys_are_errors() {
+        let mut private = WriteBuf::new();
+        private.write_slice(&[1, 2, 3, 4, 1, 2, 3, 4]);
+        private.write_utf8(SSH_ED25519).unwrap();
+        private.write_u32(u32::MAX);
+        private.write_slice(&[0; 100]);
+        let error = UserKey::from_openssh(&key_file("none", "none", b"", private.as_slice()), None).unwrap_err();
+        // Our check's error, not picky's.
+        assert!(matches!(error, CryptoError::Decode(_)), "{error:?}");
+    }
+
+    /// Round 11 bug: a certificate with an extension or critical option OpenSSH does not define itself
+    /// (`ssh-keygen -O extension:name@example.com`), or one newer than picky, could not be attached.
+    #[test]
+    fn certificates_with_other_options_attach() {
+        let key = generated("ed25519");
+        let mut options = WriteBuf::new();
+        options.write_utf8("mine@example.com").unwrap();
+        options.write_string(b"").unwrap();
+        let mut blob = WriteBuf::new();
+        blob.write_utf8("ssh-ed25519-cert-v01@openssh.com").unwrap();
+        blob.write_string(&[9; 32]).unwrap();
+        blob.write_slice(&key.public_key_blob()[4 + SSH_ED25519.len()..]);
+        blob.write_u64(1);
+        blob.write_u32(1);
+        blob.write_utf8("id").unwrap();
+        blob.write_string(b"").unwrap();
+        blob.write_u64(0);
+        blob.write_u64(u64::MAX);
+        blob.write_string(options.as_slice()).unwrap();
+        blob.write_string(options.as_slice()).unwrap();
+        blob.write_string(b"").unwrap();
+        blob.write_string(key.public_key_blob()).unwrap();
+        // The server checks the signature.
+        blob.write_string(b"").unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(blob.as_slice());
+        let line = format!("ssh-ed25519-cert-v01@openssh.com {encoded} comment");
+        let certified = key.with_certificate(&line).unwrap();
+        assert_eq!(certified.certificate().unwrap().key_id(), "id");
+        assert_eq!(certified.userauth_public_key(), blob.as_slice());
     }
 }

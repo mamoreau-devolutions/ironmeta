@@ -128,7 +128,10 @@ IRONSSH_TEST_OPENSSH=/usr/bin/ssh cargo test -p ironssh-tokio --test openssh_cli
 
 `ironssh-connector`'s `tests/ssh_config_openssh.rs` reads random `ssh_config` files (sections, `Match`, `Include`,
 quoting, algorithm lists) and compares every option with what `ssh -G` prints, with the same variable;
-`IRONSSH_SSH_CONFIGS` sets how many files. `ironssh-tokio`'s `tests/simulation.rs` runs random sessions between the
+`IRONSSH_SSH_CONFIGS` sets how many files. `ironssh-sftp`'s
+`tests/sftp_server_openssh.rs` does the same for its SFTP server, sending random requests to OpenSSH's `sftp-server` too
+(`IRONSSH_TEST_SFTP_SERVER`, its path; `IRONSSH_SFTP_SESSIONS`). `ironssh-crypto`'s `tests/keys_openssh.rs`
+loads keys and certificates of every kind made by `ssh-keygen` (`IRONSSH_TEST_SSH_KEYGEN`, its path). `ironssh-tokio`'s `tests/simulation.rs` runs random sessions between the
 client and server connectors, directly and through the proxy (`IRONSSH_SIMULATIONS`), and needs nothing.
 
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method

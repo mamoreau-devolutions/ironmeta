@@ -23,8 +23,8 @@ pub struct AsciicastRecorder<W> {
     command: Option<String>,
     record_input: bool,
     header_written: bool,
-    /// The end of a UTF-8 sequence split across data chunks, per stream (output, input).
-    partial: [Vec<u8>; 2],
+    /// The end of a UTF-8 sequence split across data chunks, per stream (output, input, standard error).
+    partial: [Vec<u8>; 3],
 }
 
 impl<W: Write> AsciicastRecorder<W> {
@@ -42,7 +42,7 @@ impl<W: Write> AsciicastRecorder<W> {
             command: None,
             record_input: false,
             header_written: false,
-            partial: [Vec::new(), Vec::new()],
+            partial: [Vec::new(), Vec::new(), Vec::new()],
         }
     }
 
@@ -79,8 +79,8 @@ impl<W: Write> AsciicastRecorder<W> {
     /// Data on the channel: the server's output (standard error included) and, with
     /// [`with_input`](Self::with_input), the client's input.
     pub fn data(&mut self, direction: Direction, stream: DataStream, data: &[u8]) -> io::Result<()> {
-        let _ = stream;
         let (kind, index) = match direction {
+            Direction::ToClient if stream == DataStream::Stderr => ("o", 2),
             Direction::ToClient => ("o", 0),
             Direction::ToServer if self.record_input => ("i", 1),
             Direction::ToServer => return Ok(()),
@@ -97,7 +97,7 @@ impl<W: Write> AsciicastRecorder<W> {
         self.header()?;
         // What was held back for a next chunk that never came.
         let partial = core::mem::take(&mut self.partial);
-        for (kind, bytes) in ["o", "i"].into_iter().zip(partial) {
+        for (kind, bytes) in ["o", "i", "o"].into_iter().zip(partial) {
             if !bytes.is_empty() {
                 self.event(kind, &String::from_utf8_lossy(&bytes))?;
             }
@@ -291,5 +291,20 @@ mod tests {
         let lines = lines(&AsciicastRecorder::new(Vec::new()).finish().unwrap());
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("{\"version\":2,\"width\":80,\"height\":24,"));
+    }
+
+    /// Round 11 bug: standard error arriving in the middle of a character of the standard output broke it.
+    #[test]
+    fn a_character_split_around_standard_error() {
+        let mut recorder = AsciicastRecorder::new(Vec::new());
+        for (stream, data) in [
+            (DataStream::Data, &b"caf\xc3"[..]),
+            (DataStream::Stderr, b"oops"),
+            (DataStream::Data, b"\xa9"),
+        ] {
+            recorder.data(Direction::ToClient, stream, data).expect("record");
+        }
+        let text = String::from_utf8(recorder.finish().expect("finish")).expect("UTF-8");
+        assert!(text.contains('\u{e9}') && !text.contains('\u{fffd}'), "{text}");
     }
 }

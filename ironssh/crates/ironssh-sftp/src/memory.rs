@@ -19,7 +19,8 @@ pub enum Node {
     Symlink(String),
 }
 
-/// An open file of [`MemoryFs`].
+/// An open file of [`MemoryFs`]: it stands for whatever its path holds, so once the file is renamed or removed
+/// requests on it fail (or reach the file now there).
 #[derive(Debug)]
 pub struct MemoryFile {
     path: String,
@@ -172,8 +173,8 @@ impl MemoryFs {
     fn require_dir(&self, path: &str) -> SftpResult<()> {
         match self.nodes.get(path) {
             Some(Node::Dir) => Ok(()),
-            Some(_) => Err(StatusCode::FAILURE),
-            None => Err(StatusCode::NO_SUCH_FILE),
+            // Nothing exists below a file, as OpenSSH answers.
+            Some(_) | None => Err(StatusCode::NO_SUCH_FILE),
         }
     }
 
@@ -232,7 +233,8 @@ impl FileSystem for MemoryFs {
     }
 
     fn read(&mut self, file: &mut MemoryFile, offset: u64, len: u32) -> SftpResult<Vec<u8>> {
-        if !file.flags.contains(OpenFlags::READ) {
+        // Neither reading nor writing asked for is reading, as in OpenSSH.
+        if !file.flags.contains(OpenFlags::READ) && file.flags.contains(OpenFlags::WRITE) {
             return Err(StatusCode::PERMISSION_DENIED);
         }
         let Some(Node::File(data)) = self.nodes.get(&file.path) else {
@@ -276,6 +278,9 @@ impl FileSystem for MemoryFs {
     }
 
     fn fsetstat(&mut self, file: &mut MemoryFile, attrs: &FileAttributes) -> SftpResult<()> {
+        if attrs.size.is_some() && !file.flags.contains(OpenFlags::WRITE) {
+            return Err(StatusCode::PERMISSION_DENIED);
+        }
         let path = file.path.clone();
         self.setstat(&path, attrs)
     }
@@ -332,7 +337,8 @@ impl FileSystem for MemoryFs {
                 data.resize(usize::try_from(size).map_err(|_| StatusCode::FAILURE)?, 0);
                 Ok(())
             }
-            (Some(_), _) => Ok(()),
+            (Some(_), Some(_)) => Err(StatusCode::FAILURE),
+            (Some(_), None) => Ok(()),
             (None, _) => Err(StatusCode::NO_SUCH_FILE),
         }
     }
@@ -383,7 +389,8 @@ impl FileSystem for MemoryFs {
             return Err(StatusCode::NO_SUCH_FILE);
         }
         if from == to {
-            return Ok(());
+            // Plain `SSH_FXP_RENAME` refuses any existing target.
+            return if overwrite { Ok(()) } else { Err(StatusCode::FAILURE) };
         }
         // The root cannot move (it would take every node with it, and leave none).
         if from == "/" || to == "/" {
@@ -998,5 +1005,48 @@ mod tests {
             path: "x".repeat(200 * 1024),
         };
         assert_eq!(code(&call(&mut server, request)), StatusCode::FAILURE);
+    }
+
+    /// Round 11 bug: a read of no bytes was answered with the end of the file.
+    #[test]
+    fn a_read_of_nothing_is_not_the_end_of_the_file() {
+        let mut server = server();
+        server.fs_mut().insert_file("/a", b"hello".to_vec()).unwrap();
+        let open = Request::Open {
+            path: "/a".to_owned(),
+            flags: OpenFlags::READ,
+            attrs: FileAttributes::default(),
+        };
+        let Response::Handle(handle) = call(&mut server, open) else {
+            panic!("not opened");
+        };
+        let read = Request::Read {
+            handle,
+            offset: 2,
+            len: 0,
+        };
+        assert_eq!(call(&mut server, read), Response::Data(Vec::new()));
+    }
+
+    /// Round 11 bugs, found by comparing with OpenSSH's `sftp-server` (tests/sftp_server_openssh.rs).
+    #[test]
+    fn sizes_and_renames_as_openssh() {
+        let mut fs = MemoryFs::new();
+        fs.insert_file("/a", b"hello".to_vec()).unwrap();
+        fs.mkdir("/d", &FileAttributes::default()).unwrap();
+        let empty = FileAttributes {
+            size: Some(0),
+            ..FileAttributes::default()
+        };
+        let mut file = fs.open("/a", OpenFlags::READ, &FileAttributes::default()).unwrap();
+        assert!(fs.fsetstat(&mut file, &empty).is_err());
+        assert_eq!(fs.stat("/a").unwrap().size, Some(5));
+        assert!(fs.setstat("/d", &empty).is_err());
+        assert!(fs.rename("/a", "/a", false).is_err());
+        assert!(fs.rename("/a", "/a", true).is_ok());
+        assert_eq!(
+            fs.mkdir("/a/b", &FileAttributes::default()),
+            Err(StatusCode::NO_SUCH_FILE)
+        );
     }
 }
