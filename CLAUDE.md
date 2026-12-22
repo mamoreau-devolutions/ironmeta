@@ -84,7 +84,8 @@ Every project is implemented twice, in Rust and in C# under `dotnet/<project>/`.
 - In-tree crates use **picky from crates.io**, and **sspi from the `sspi-rs/` submodule's `ironmeta` branch**
   through `[patch.crates-io]` in the root `Cargo.toml`: a git source pinned to a rev, not a path, because CI
   does not check out submodules. Keep that rev equal to the `sspi-rs` submodule pointer; a change in sspi-rs
-  reaches the workspace only once it is pushed and the rev is moved. A change in `picky-rs/` does not reach the
+  reaches the workspace only once it is pushed and the rev is moved. C# uses the same commit, as a `Devolutions.Sspi`
+  package in a local feed (`dotnet/build-sspi.ps1`): move its version too. A change in `picky-rs/` does not reach the
   workspace until it is released or patched the same way.
 - Every project's proxy terminates the client's authentication and re-authenticates to the target, for
   Devolutions Gateway's RDP-style credential injection; the gateway side lives in the `devolutions-gateway`

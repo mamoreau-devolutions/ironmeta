@@ -61,7 +61,8 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
 
 ## Dependencies
 
-The .NET base class library, `Devolutions.Sspi`, and the test packages of `common`. For cryptography that .NET lacks, use
+The .NET base class library, `Devolutions.Sspi` (built from the `sspi-rs` submodule, see [README.md](README.md#commands)),
+and the test packages of `common`. For cryptography that .NET lacks, use
 `Devolutions.Crypto.Core` ([devolutions-crypto](https://github.com/Devolutions/devolutions-crypto)) first, then
 `Devolutions.Picky` for keys and certificates. Both have native code: keep them, like `Devolutions.Sspi`, out of the
 protocol and proxy projects, behind an interface. Anything else needs the user's approval first (BouncyCastle was refused).
