@@ -207,10 +207,12 @@ impl HostKey {
 
     fn parse_certificate(blob: &[u8], plain_type: &str) -> CryptoResult<Self> {
         let (key, signed_len, signature) = Self::read_certificate(blob, plain_type)?;
-        let ca = Self::parse(key.certificate().map(HostCertificate::ca_key).unwrap_or_default())?;
-        if ca.certificate.is_some() {
+        let ca = key.certificate().map(HostCertificate::ca_key).unwrap_or_default();
+        // Before parsing it: a packet holds enough nested certificates to overflow the stack.
+        if ReadCursor::new(ca).read_utf8()?.ends_with(CERT_SUFFIX) {
             return Err(CryptoError::invalid_host_key("a certificate signed by a certificate"));
         }
+        let ca = Self::parse(ca)?;
         let signature_algorithm = ReadCursor::new(signature).read_utf8()?;
         ca.verify(signature_algorithm, &blob[..signed_len], signature)?;
         Ok(key)
@@ -593,6 +595,45 @@ mod tests {
             HostKey::parse(b"\x00\x00\x00\x07ssh-dss"),
             Err(CryptoError::Unsupported { .. })
         ));
+    }
+
+    /// Certificates inside certificates, as many as a packet holds: refused at the first, not after a recursion that
+    /// ends the process.
+    #[test]
+    fn nested_certificates() {
+        let public_key = hex(PUBLIC);
+        let mut blob = encode_ed25519_public_key(&public_key.clone().try_into().unwrap());
+        while blob.len() < 250_000 {
+            let mut dst = WriteBuf::new();
+            dst.write_utf8("ssh-ed25519-cert-v01@openssh.com").unwrap();
+            dst.write_string(&[]).unwrap();
+            dst.write_string(&public_key).unwrap();
+            dst.write_u64(0);
+            dst.write_u32(SSH_CERT_TYPE_HOST);
+            for _ in 0..2 {
+                dst.write_string(&[]).unwrap(); // the key id and the principals
+            }
+            dst.write_u64(0);
+            dst.write_u64(u64::MAX);
+            for _ in 0..3 {
+                dst.write_string(&[]).unwrap(); // the options, the extensions and the reserved field
+            }
+            dst.write_string(&blob).unwrap();
+            dst.write_string(&[]).unwrap();
+            blob = dst.into_inner();
+        }
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let error = HostKey::parse(&blob).unwrap_err();
+                assert_eq!(
+                    error,
+                    CryptoError::invalid_host_key("a certificate signed by a certificate")
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn rsa_blob(e: &[u8], n: &[u8]) -> Vec<u8> {

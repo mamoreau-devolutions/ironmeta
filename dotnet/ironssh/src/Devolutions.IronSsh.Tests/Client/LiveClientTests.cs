@@ -51,7 +51,7 @@ public class LiveClientTests
         }
     }
 
-    private static Task<SshClient> ConnectAsync() => ConnectAsync(new SshClientOptions(Config(PasswordOnly)));
+    internal static Task<SshClient> ConnectAsync() => ConnectAsync(new SshClientOptions(Config(PasswordOnly)));
 
     private static async Task CheckAsync(SshClient client)
     {
@@ -408,29 +408,5 @@ public class LiveClientTests
         public override async ValueTask<ProxyUpstream?> AuthenticateAsync(
             string userName, AuthAttempt attempt, CancellationToken cancellationToken) =>
             attempt is AuthAttempt.Password { Value: "proxy-pass" } ? await connect(cancellationToken) : null;
-    }
-
-    /// <summary>
-    /// The channel of PowerShell's subsystem as one <see cref="Stream"/>, as PowerShell remoting takes it. The server answers
-    /// the end of a session that never began.
-    /// </summary>
-    [SkippableFact]
-    public async Task PowerShellSubsystem()
-    {
-        await using var client = await ConnectAsync();
-        SshChannel channel;
-        try
-        {
-            channel = await client.StartSubsystemAsync("powershell");
-        }
-        catch (SshException e) when (e.Error == SshError.RequestRefused)
-        {
-            throw new SkipException("The server has no such subsystem.");
-        }
-
-        await using var stream = channel.AsStream();
-        await stream.WriteAsync("<Close PSGuid='00000000-0000-0000-0000-000000000000' />\n"u8.ToArray());
-        using var reader = new StreamReader(stream);
-        Assert.StartsWith("<CloseAck", await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60)));
     }
 }

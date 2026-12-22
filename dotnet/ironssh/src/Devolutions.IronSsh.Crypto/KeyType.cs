@@ -242,7 +242,7 @@ internal sealed class RsaKeyType(IReadOnlyList<string> signatureAlgorithms) : Ke
     {
         var exponent = reader.ReadMpint();
         var modulus = reader.ReadMpint();
-        if (!exponent.TryGetUnsigned(out var e) || !modulus.TryGetUnsigned(out var n) || n.IsEmpty)
+        if (!exponent.TryGetUnsigned(out var e) || !modulus.TryGetUnsigned(out var n) || e.IsEmpty || n.IsEmpty)
         {
             throw InvalidKey("RSA key: a component is not positive");
         }
@@ -263,7 +263,7 @@ internal sealed class RsaKeyType(IReadOnlyList<string> signatureAlgorithms) : Ke
         byte[][] secrets = [ReadUnsigned(ref reader), ReadUnsigned(ref reader), ReadUnsigned(ref reader), ReadUnsigned(ref reader)];
         var (d, inverseQ, p, q) = (secrets[0], secrets[1], secrets[2], secrets[3]);
         var half = (n.Length + 1) / 2;
-        if (n.Length * 8 is < MinBits or > MaxBits || p.Length == 0 || q.Length == 0
+        if (n.Length * 8 is < MinBits or > MaxBits || e.Length == 0 || p.Length == 0 || q.Length == 0
             || d.Length > n.Length || p.Length > half || q.Length > half || inverseQ.Length > half)
         {
             throw InvalidKey("RSA private key");

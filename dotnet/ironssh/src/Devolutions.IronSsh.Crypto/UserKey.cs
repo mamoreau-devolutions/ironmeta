@@ -498,6 +498,17 @@ public sealed class UserKey : IDisposable
         try
         {
             import(key);
+
+            // OpenSSL imports some damaged files that .NET cannot export from it later.
+            var parameters = key.ExportParameters(true);
+            foreach (var secret in (byte[]?[])
+            [
+                parameters.D, parameters.P, parameters.Q, parameters.DP, parameters.DQ, parameters.InverseQ,
+            ])
+            {
+                CryptographicOperations.ZeroMemory(secret);
+            }
+
             return algorithms.KeyTypes.OfType<RsaKeyType>().FirstOrDefault() is { } type && key.KeySize >= RsaKeyType.MinBits
                 ? new UserKey(type.Wrap(key))
                 : throw SshCryptoException.Unsupported($"a {key.KeySize}-bit RSA key");
@@ -515,12 +526,19 @@ public sealed class UserKey : IDisposable
         try
         {
             import(key);
-            var curve = key.ExportParameters(false).Curve.Oid;
-            var type = algorithms.KeyTypes.OfType<EcdsaKeyType>().FirstOrDefault(
+
+            // None when the file spells the parameters of the curve out instead of naming it.
+            var curve = key.ExportParameters(false).Curve is { IsNamed: true } named ? named.Oid : null;
+            var type = curve is null ? null : algorithms.KeyTypes.OfType<EcdsaKeyType>().FirstOrDefault(
                 type => type.Curve.Oid.Value == curve.Value || type.Curve.Oid.FriendlyName == curve.FriendlyName);
             return type is null
-                ? throw SshCryptoException.Unsupported($"an elliptic curve key on {curve.FriendlyName}")
+                ? throw SshCryptoException.Unsupported($"an elliptic curve key on {curve?.FriendlyName ?? "a curve without a name"}")
                 : new UserKey(type.Wrap(key));
+        }
+        catch (PlatformNotSupportedException)
+        {
+            key.Dispose();
+            throw SshCryptoException.Unsupported("an elliptic curve key on a curve that the system does not know");
         }
         catch
         {
