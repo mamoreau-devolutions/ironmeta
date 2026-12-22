@@ -196,4 +196,4 @@ opt-level = 3
 # mechListMIC). Keep the rev equal to the sspi-rs submodule pointer. A git source, not a path, because CI does not
 # check out submodules.
 [patch.crates-io]
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "9bff18c858ae4ff51339d4fa70224840504f6831" }
