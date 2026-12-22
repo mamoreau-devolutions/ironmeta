@@ -54,6 +54,11 @@ fn config(address: SocketAddr, encryption: EncryptionMode) -> Config {
     // Sent in the ClientHello, as with a real server (an IP address is not).
     config.host_name_in_certificate = Some(String::from("sql.example.com"));
     config.trust_server_certificate = true;
+    if encryption == EncryptionMode::Strict {
+        // It ignores `trust_server_certificate`.
+        config.server_certificate_sha256 =
+            Some(ironsql_tokio::connector::certificate::sha256(&common::certificate().0));
+    }
     config.connect_retry_count = 0;
     config
 }

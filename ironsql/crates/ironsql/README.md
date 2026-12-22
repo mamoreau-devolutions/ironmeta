@@ -12,7 +12,7 @@ This meta crate re-exports the ironsql crates:
 ```rust,no_run
 # async fn example() -> ironsql::Result<()> {
 let mut client = ironsql::Client::connect_str(
-    "Server=tcp:localhost,1433;User Id=sa;Password=...;Encrypt=Strict;TrustServerCertificate=true",
+    "Server=tcp:localhost,1433;User Id=sa;Password=...;Encrypt=Strict",
 )
 .await?;
 

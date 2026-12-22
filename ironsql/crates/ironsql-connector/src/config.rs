@@ -282,7 +282,8 @@ pub struct Config {
     pub database: Option<String>,
     pub credentials: Credentials,
     pub encryption: EncryptionMode,
-    /// Accept any server certificate. Insecure: use for development only.
+    /// Accept any server certificate. Insecure: use for development only. [`EncryptionMode::Strict`] ignores it, as
+    /// SqlClient does: give it a [`Self::server_certificate`] or a [`Self::server_certificate_sha256`] instead.
     pub trust_server_certificate: bool,
     /// Host name expected in the server certificate, when different from `host`.
     pub host_name_in_certificate: Option<String>,
@@ -620,6 +621,12 @@ impl Config {
             (None, Some(instance)) => format!(r"MSSQL${}\sql\query", instance.to_ascii_uppercase()),
             (None, None) => String::from(r"sql\query"),
         }
+    }
+
+    /// Whether the server certificate is not validated: [`Self::trust_server_certificate`], except with
+    /// [`EncryptionMode::Strict`], which always validates it.
+    pub fn accepts_any_certificate(&self) -> bool {
+        self.trust_server_certificate && self.encryption != EncryptionMode::Strict
     }
 
     /// Host name to validate the server certificate against.

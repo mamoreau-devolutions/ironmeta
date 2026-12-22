@@ -227,9 +227,22 @@ async fn connect() -> Option<Client> {
     Some(Client::connect(config).await.unwrap())
 }
 
+/// Pins the certificate that a first connection sees: strict encryption ignores `TrustServerCertificate`, and SQL Server
+/// makes its own certificate unless it was given one.
+async fn pin_certificate(config: &mut Config) {
+    let mut first = config.clone();
+    first.encryption = EncryptionMode::On;
+    let client = Client::connect(first).await.unwrap();
+    let certificate = client.connection_info().server_certificate.clone().unwrap();
+    config.server_certificate_sha256 = Some(ironsql_tokio::connector::certificate::sha256(&certificate));
+}
+
 async fn connect_mars(encryption: EncryptionMode) -> Option<Client> {
     let mut config = config(encryption)?;
     config.mars = true;
+    if encryption == EncryptionMode::Strict {
+        pin_certificate(&mut config).await;
+    }
     Some(Client::connect(config).await.unwrap())
 }
 
@@ -285,6 +298,8 @@ async fn strict_encryption() {
         config.trust_server_certificate = false;
         config.server_certificate = Some(ca.to_string_lossy().into_owned());
         config.host_name_in_certificate = Some(String::from("localhost"));
+    } else {
+        pin_certificate(&mut config).await;
     }
 
     let mut client = Client::connect(config.clone()).await.unwrap();

@@ -1044,7 +1044,7 @@ where
     };
     let tls_options = ironsql_tls::TlsOptions {
         server_name: config.tls_server_name().to_owned(),
-        trust_server_certificate: config.trust_server_certificate,
+        trust_server_certificate: config.accepts_any_certificate(),
         ca_certificate,
         exclude_system_roots: false,
         alpn_tds8: config.encryption == EncryptionMode::Strict,

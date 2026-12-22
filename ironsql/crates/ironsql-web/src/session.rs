@@ -44,8 +44,8 @@ impl SqlOptions {
     }
 
     /// A trusted certificate (PEM) for the server: its CA, or its own certificate. A browser has no store of
-    /// root certificates for the client to use: without one, only `TrustServerCertificate=true` connects with
-    /// encryption over `/jet/fwd/tcp`.
+    /// root certificates for the client to use: without one, encryption over `/jet/fwd/tcp` needs
+    /// `Server Certificate SHA256`, or `TrustServerCertificate=true`, which `Encrypt=Strict` ignores.
     #[wasm_bindgen(js_name = caCertificate)]
     pub fn ca_certificate(mut self, pem: String) -> Self {
         self.ca_certificate = Some(pem);

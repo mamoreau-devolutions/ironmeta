@@ -203,7 +203,14 @@ async fn through_jet_fwd_tcp() {
         ("true", "full"),
         ("Strict", "strict"),
     ] {
-        let connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
+        let mut connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
+        if encrypt == "Strict" {
+            // The certificate is validated, whatever `LOGIN` says.
+            let refused = SqlSession::connect(url.clone(), connection_string.clone(), SqlOptions::new()).await;
+            assert!(refused.is_err());
+            let pin = env("IRONSQL_WEB_TEST_CERTIFICATE_SHA256").expect("printed by the stand-in");
+            connection_string.push_str(&format!(";Server Certificate SHA256={pin}"));
+        }
         let session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
             .await
             .expect("login");

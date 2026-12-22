@@ -2,7 +2,7 @@
 //! by ironsql-web's tests.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use picky::hash::HashAlgorithm;
@@ -153,8 +153,13 @@ fn u16_at(bytes: &[u8], at: usize) -> usize {
     usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]))
 }
 
-/// A self-signed `localhost` certificate (DER) and its key (PKCS#8).
+/// A self-signed `localhost` certificate (DER) and its key (PKCS#8), the same for the whole test program.
 pub(crate) fn certificate() -> (Vec<u8>, Vec<u8>) {
+    static CERTIFICATE: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    CERTIFICATE.get_or_init(create_certificate).clone()
+}
+
+fn create_certificate() -> (Vec<u8>, Vec<u8>) {
     let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
         .with_name(GeneralName::new_ip_address(vec![127, 0, 0, 1]));

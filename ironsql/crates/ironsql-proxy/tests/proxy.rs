@@ -2,7 +2,7 @@
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ironsql_proxy::pdu::rpc::RpcProc;
 use ironsql_proxy::pdu::sql_batch::SqlBatch;
@@ -97,8 +97,14 @@ fn tls() -> ServerTlsConfig {
     tls_and_certificate().0
 }
 
-/// A self-signed `localhost` certificate and its DER.
+/// A self-signed `localhost` certificate and its DER, the same for every test.
 fn tls_and_certificate() -> (ServerTlsConfig, Vec<u8>) {
+    static TLS: OnceLock<(ServerTlsConfig, Vec<u8>)> = OnceLock::new();
+    TLS.get_or_init(other_tls_and_certificate).clone()
+}
+
+/// Another certificate each time.
+fn other_tls_and_certificate() -> (ServerTlsConfig, Vec<u8>) {
     let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
     let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
@@ -142,6 +148,11 @@ fn client_config(address: &str, encryption: EncryptionMode, username: &str, pass
     };
     config.encryption = encryption;
     config.trust_server_certificate = true;
+    if encryption == EncryptionMode::Strict {
+        // It ignores `trust_server_certificate`.
+        config.server_certificate_sha256 =
+            Some(ironsql_tokio::connector::certificate::sha256(&tls_and_certificate().1));
+    }
     config.connect_retry_count = 0;
     config
 }
@@ -925,7 +936,7 @@ async fn terminate_accepts_kerberos_clients() {
     // Extended Protection for Kerberos (sspi checks the authenticator's channel binding): a client that binds to
     // the proxy's certificate is accepted, one whose login is bound to another TLS channel is refused.
     let (tls, certificate) = tls_and_certificate();
-    let (_, other_certificate) = tls_and_certificate();
+    let (_, other_certificate) = other_tls_and_certificate();
     for (bound_to, accepted) in [(&certificate, true), (&other_certificate, false)] {
         let mut upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
         upstream_config.connect_retry_count = 0;
@@ -1014,6 +1025,16 @@ async fn terminate_serves_a_client_whose_transport_is_tls() {
     proxy.await.unwrap().unwrap();
 }
 
+/// Pins the certificate that a first connection sees: strict encryption ignores `TrustServerCertificate`, and SQL Server
+/// makes its own certificate unless it was given one.
+async fn pin_certificate(config: &mut Config) {
+    let mut first = config.clone();
+    first.encryption = EncryptionMode::On;
+    let client = Client::connect(first).await.unwrap();
+    let certificate = client.connection_info().server_certificate.clone().unwrap();
+    config.server_certificate_sha256 = Some(ironsql_tokio::connector::certificate::sha256(&certificate));
+}
+
 /// Terminate and re-originate against a real SQL Server: skipped unless `IRONSQL_LAB_SERVER` (host name),
 /// `RDP_USERNAME` (`DOMAIN\user`) and `RDP_PASSWORD` are set. Clients log in to the proxy with proxy credentials
 /// (a SQL Server login, NTLM); the proxy logs in to SQL Server as the lab account with NTLM or Kerberos. Every mix
@@ -1057,6 +1078,9 @@ async fn terminate_reoriginates_to_a_real_server() {
             password: password.clone(),
             ..SspiCredentials::default()
         });
+        if upstream_mode == EncryptionMode::Strict {
+            pin_certificate(&mut upstream).await;
+        }
         let config = TerminateConfig::new(upstream).with_tls(tls());
         let authenticator = LoginAuthenticator::new("PROXY")
             .with_sql_login("carol", "Carol-Passw0rd")
@@ -1143,7 +1167,7 @@ async fn terminate_checks_channel_binding() {
     let server = server(echo.clone()).await;
     let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
     let (tls, certificate) = tls_and_certificate();
-    let (_, other_certificate) = tls_and_certificate();
+    let (_, other_certificate) = other_tls_and_certificate();
     let config = TerminateConfig::new(upstream_config).with_tls(tls);
     let users = LoginAuthenticator::new("PROXY").with_windows_user("EXAMPLE", "alice", "Alice-Passw0rd");
 

@@ -520,6 +520,25 @@ async fn always_encrypted_round_trip() {
         .unwrap();
 }
 
+/// The SHA-256 of the certificate that the server shows in TDS 8.0, from a handshake without a login. Strict encryption
+/// ignores `TrustServerCertificate`, and SQL Server makes its own certificate unless it was given one.
+async fn certificate_pin(lab: &Lab) -> [u8; 32] {
+    let config = lab.config(SspiCredentials::default());
+    let port = config.port.unwrap_or(1433);
+    let stream = tokio::net::TcpStream::connect((config.host.as_str(), port))
+        .await
+        .unwrap();
+    let options = ironsql_tls::TlsOptions {
+        server_name: config.host.clone(),
+        trust_server_certificate: true,
+        alpn_tds8: true,
+        ..ironsql_tls::TlsOptions::default()
+    };
+    let stream = ironsql_tls::connect(stream, &options, false).await.unwrap();
+    let certificate = ironsql_tls::peer_certificate(&stream).unwrap();
+    ironsql_tokio::connector::certificate::sha256(&certificate)
+}
+
 /// Certificate pinning against SQL Server's own certificate (self-generated unless one was configured): the
 /// certificate a first connection saw is pinned by its SHA-256, which a second connection accepts without any
 /// CA, and another thumbprint is refused.
@@ -577,6 +596,7 @@ async fn extended_protection_required() {
         cases.push((SspiPackage::Ntlm, SspiBackend::System, true));
         cases.push((SspiPackage::Negotiate, SspiBackend::System, true));
     }
+    let pin = certificate_pin(&lab).await;
     let mut failures = Vec::new();
     for (package, backend, strict_passes) in cases {
         for (strict, binds) in [(true, false), (true, true), (false, false), (false, true)] {
@@ -586,6 +606,7 @@ async fn extended_protection_required() {
             let mut config = lab.config(credentials);
             if strict {
                 config.encryption = ironsql_tokio::EncryptionMode::Strict;
+                config.server_certificate_sha256 = Some(pin);
             }
             let expected = strict && strict_passes;
             let case = format!("{package:?} {backend:?} strict={strict} binds={binds}");
@@ -635,6 +656,9 @@ async fn large_packet_size() {
         config.encryption = encryption;
         config.mars = mars;
         config.packet_size = 32_767;
+        if encryption == EncryptionMode::Strict {
+            config.server_certificate_sha256 = Some(certificate_pin(&lab).await);
+        }
         let mut client = Client::connect(config).await.unwrap();
         let info = client.connection_info();
         let (size, negotiated) = (info.packet_size, info.encryption);

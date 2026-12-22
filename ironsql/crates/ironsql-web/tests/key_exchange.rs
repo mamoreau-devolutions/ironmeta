@@ -64,6 +64,11 @@ async fn with_the_test_server() {
         };
         config.encryption = mode;
         config.trust_server_certificate = true;
+        if mode == EncryptionMode::Strict {
+            // It ignores `trust_server_certificate`.
+            let pin = ironsql_async::connector::certificate::sha256(&common::certificate().0);
+            config.server_certificate_sha256 = Some(pin);
+        }
         let tls = RustlsConnector::new(Arc::new(provider));
         let options = ConnectOptions {
             tls: Some(&tls),

@@ -249,7 +249,7 @@ async fn handshake(
         let port = config.port.unwrap_or(DEFAULT_PORT);
         let tls_options = TlsOptions {
             server_name: config.tls_server_name().to_owned(),
-            trust_server_certificate: config.trust_server_certificate,
+            trust_server_certificate: config.accepts_any_certificate(),
             ca_certificate: options.ca_certificate.map(<[u8]>::to_vec),
             pinned_sha256: config.server_certificate_sha256,
             alpn_tds8: config.encryption == EncryptionMode::Strict,

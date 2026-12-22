@@ -3,7 +3,7 @@
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures_util::io::AsyncWriteExt as _;
 use ironsql_async::{
@@ -121,7 +121,14 @@ impl Handler for Echo {
 }
 
 /// A self-signed certificate for localhost and 127.0.0.1, as DER, with its server TLS configuration.
+///
+/// The same for every test.
 fn tls() -> (Vec<u8>, ServerTlsConfig) {
+    static TLS: OnceLock<(Vec<u8>, ServerTlsConfig)> = OnceLock::new();
+    TLS.get_or_init(create_tls).clone()
+}
+
+fn create_tls() -> (Vec<u8>, ServerTlsConfig) {
     let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
     let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let names = GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap())
@@ -162,6 +169,10 @@ fn config(address: &str, encryption: EncryptionMode) -> Config {
     };
     config.encryption = encryption;
     config.trust_server_certificate = true;
+    if encryption == EncryptionMode::Strict {
+        // It ignores `trust_server_certificate`.
+        config.server_certificate_sha256 = Some(ironsql_async::connector::certificate::sha256(&tls().0));
+    }
     config
 }
 
@@ -278,6 +289,7 @@ async fn tds8_strict_with_a_trusted_certificate() {
         EncryptionMode::Strict,
     );
     config.trust_server_certificate = false;
+    config.server_certificate_sha256 = None;
     let mut client = connect(&handle, config, Some(&connector)).await.unwrap();
     assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Strict);
     exercise(&mut client).await;
@@ -288,14 +300,18 @@ async fn tds8_strict_with_a_trusted_certificate() {
 async fn untrusted_certificates_are_refused() {
     let (_, tls) = tls();
     let handle = server(ServerEncryption::Required, Some(tls)).await;
-    let (other, _) = self::tls();
+    let (other, _) = create_tls();
     let connector = rustls().with_roots([other]);
     let mut config = config(
         &format!("localhost,{}", handle.local_addr().port()),
         EncryptionMode::Strict,
     );
-    config.trust_server_certificate = false;
-    connect(&handle, config.clone(), Some(&connector)).await.unwrap_err();
+    config.server_certificate_sha256 = None;
+    // Strict encryption validates it even so.
+    for trust in [false, true] {
+        config.trust_server_certificate = trust;
+        connect(&handle, config.clone(), Some(&connector)).await.unwrap_err();
+    }
 
     // No root at all: refused before the handshake.
     let error = connect(&handle, config, Some(&rustls())).await.unwrap_err();
@@ -370,6 +386,7 @@ async fn strict_over_a_transport_that_already_is_tls() {
         let stream = TcpStream::connect(gateway_address).await.unwrap().compat();
         let mut config = config(&format!("localhost,{}", server_address.port()), EncryptionMode::Strict);
         config.trust_server_certificate = false;
+        config.server_certificate_sha256 = None; // The gateway checks the certificate.
         config.packet_size = 32_767;
         let options = ConnectOptions {
             transport_is_tls: true,

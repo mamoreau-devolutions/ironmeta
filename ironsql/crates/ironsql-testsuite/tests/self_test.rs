@@ -6,7 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use ironsql_server::pdu::rpc::{ParamStatus, RpcParam};
@@ -110,13 +110,20 @@ impl Handler for Mock {
 }
 
 /// A CA and a server certificate for `localhost` and 127.0.0.1 it signed.
+#[derive(Clone)]
 struct Pki {
     ca_der: Vec<u8>,
     leaf_der: Vec<u8>,
     tls: ServerTlsConfig,
 }
 
+/// The same for every test.
 fn pki() -> Pki {
+    static PKI: OnceLock<Pki> = OnceLock::new();
+    PKI.get_or_init(create_pki).clone()
+}
+
+fn create_pki() -> Pki {
     let validity = (UtcDate::ymd(2024, 1, 1).unwrap(), UtcDate::ymd(2044, 1, 1).unwrap());
     let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let ca = CertificateBuilder::new()
@@ -176,6 +183,10 @@ fn config(server: &ServerHandle, encryption: EncryptionMode) -> Config {
     };
     config.encryption = encryption;
     config.trust_server_certificate = true;
+    if encryption == EncryptionMode::Strict {
+        // It ignores `trust_server_certificate`.
+        config.server_certificate_sha256 = Some(ironsql_tokio::connector::certificate::sha256(&pki().leaf_der));
+    }
     config
 }
 
@@ -249,6 +260,7 @@ async fn certificate_validation() {
     for mode in [EncryptionMode::On, EncryptionMode::Strict] {
         let mut trusted = config(&server, mode);
         trusted.trust_server_certificate = false;
+        trusted.server_certificate_sha256 = None;
         trusted.server_certificate = Some(ca_path.to_string_lossy().into_owned());
         let mut client = Client::connect(trusted.clone()).await.unwrap();
         assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
@@ -261,7 +273,12 @@ async fn certificate_validation() {
         // Without the CA, the certificate is not trusted.
         let mut untrusted = trusted;
         untrusted.server_certificate = None;
-        assert!(Client::connect(untrusted).await.is_err(), "{mode:?}");
+        assert!(Client::connect(untrusted.clone()).await.is_err(), "{mode:?}");
+
+        // `TrustServerCertificate` changes that in TDS 7.x only.
+        untrusted.trust_server_certificate = true;
+        let result = Client::connect(untrusted).await;
+        assert_eq!(result.is_ok(), mode == EncryptionMode::On, "{mode:?}");
     }
     std::fs::remove_file(ca_path).unwrap();
 }

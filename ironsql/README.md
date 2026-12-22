@@ -11,7 +11,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
   another server and database), named instances through SQL
   Server Browser ([MC-SQLR]), named pipes on Windows, ADO.NET-style connection strings
 - **Encryption**: TDS 8.0 strict (TLS first, ALPN `tds/8.0`), full, login-only and none; certificate
-  validation with the OS trust store or a given CA, `TrustServerCertificate`, `HostNameInCertificate`, or a
+  validation with the OS trust store or a given CA, `TrustServerCertificate` (which strict encryption ignores, as
+  SqlClient does), `HostNameInCertificate`, or a
   pinned certificate (`Server Certificate SHA256=<thumbprint>`: only that certificate, from a server holding its
   key, as a gateway logging in for its client checks the target; `connection_info().server_certificate` gives it)
 - **TLS backends**: [rustls] 0.23.48 or newer with the `aws-lc-rs` provider (default, no `ring`), or `native-tls`

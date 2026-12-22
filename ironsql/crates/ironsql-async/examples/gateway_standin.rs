@@ -124,7 +124,12 @@ fn tls() -> ServerTlsConfig {
         .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
         .build()
         .unwrap();
-    ServerTlsConfig::new(vec![certificate.to_der().unwrap()], key.to_pkcs8().unwrap()).unwrap()
+    let der = certificate.to_der().unwrap();
+    // Strict encryption validates the certificate, so the page has to know it.
+    let pin = ironsql_async::connector::certificate::sha256(&der);
+    let pin: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+    println!("IRONSQL_WEB_TEST_CERTIFICATE_SHA256={pin}");
+    ServerTlsConfig::new(vec![der], key.to_pkcs8().unwrap()).unwrap()
 }
 
 #[tokio::main(flavor = "multi_thread")]
