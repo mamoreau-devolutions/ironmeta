@@ -1,8 +1,8 @@
 # Architecture
 
 ironssh follows the layering of [IronRDP]: protocol code knows nothing about sockets or async runtimes, and
-the runtime-specific code is a thin driver. `ironssh-core` and `ironssh-pdu` are implemented, `ironssh-crypto`
-in part; the layers above are planned.
+the runtime-specific code is a thin driver. The [C# implementation](../dotnet/ironssh/README.md) has the same layers, and its
+README lists the differences.
 
 ```text
 ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► ironssh-crypto ──► ironssh-pdu ──► ironssh-core
@@ -19,7 +19,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   MACs, and the key derivation of [RFC 4253] section 7.2.
 - `ironssh-connector`: a sans-I/O state machine for the transport (algorithm negotiation, key exchange,
   rekeying), user authentication, and the connection layer (channel IDs, windows, requests).
-- `ironssh-tokio`: the TCP transport and the session API.
+- `ironssh-tokio`: the TCP transport and the session API, and the proxy.
+- `ironssh-async`: the client over any `futures` stream, without a runtime; `ironssh-web` puts it in the browser.
 - `ironssh-sftp`: SFTP version 3 messages, and `SftpServer`, a sans-I/O server that keeps the handles
   and leaves the work to a `FileSystem` (one in memory for tests). Handles are 4-byte counters, so they can
   be recognized and freed without asking the file system; an unknown packet type is answered by its id.
@@ -50,7 +51,7 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - A key exchange method is a value the connector drives with messages: `Curve25519::client_finish` takes the
   `Transcript` (`V_C`, `V_S`, `I_C`, `I_S` as raw bytes) and the server's reply, and returns the host key
   and a `KexOutput` (`K`, `H`, the hash function). Checking the host key against known hosts is left to the
-  caller. The server side (`server_reply`) exists for tests and a later test server.
+  caller. `server_reply` is the server side, for the test server and the proxy.
 - `SharedSecret` stores `K` already in its wire encoding, because the exchange hash and the key derivation
   both take it that way, and because the methods differ: an `mpint` for curve25519 and ECDH, a `string` for
   the post-quantum hybrids. Secrets and derived keys are `Zeroizing` and their `Debug` output is redacted.
@@ -79,7 +80,11 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   A server `KEXINIT` outside a key exchange starts a rekey; `rekey()` starts one from the client. The
   host key must stay the same across rekeys, and the session identifier is the first exchange hash.
 - Strict key exchange (`kex-strict-*-v00@openssh.com`): when both sides announce it, sequence numbers reset at
-  each `NEWKEYS`, and any message other than the key exchange's own during the first one is an error.
+  each `NEWKEYS`, and any message other than the key exchange's own during the first one is an error. Only the first
+  `KEXINIT` announces it, and it holds for the whole connection.
+- The queue of a key exchange holds 1 MiB at most, on both sides: a peer that never ends the exchange and goes on asking
+  would fill the memory with the answers. The server's `SSH_MSG_DISCONNECT` does not wait there, since nobody waits for the
+  end of the exchange then.
 - Authentication starts with `none` to learn the server's methods, then tries the configured methods in
   order among those it accepts (by default `publickey`, `password`, `keyboard-interactive`). `publickey`
   sends each key signed right away, without first asking whether the server would take it. `keyboard-interactive` answers hidden prompts with the password and echoed
@@ -93,7 +98,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   request once `sign_response` gives the signature (`sign_failed` skips the key). It never sends an unsigned
   query first, so a key the agent will not use costs no round trip.
 - `KerberosContext` runs that context with sspi-rs, whose KDC exchanges go through a small blocking TCP/UDP
-  client (`std::net`, no KDC proxy). sspi-rs has no `GSS_GetMIC` for Kerberos, so the MIC token
+  client (`std::net`); `step_with` takes another network client, such as that of `ironssh-tokio`, which knows KDC
+  proxies. sspi-rs has no `GSS_GetMIC` for Kerberos, so the MIC token
   ([RFC 4121] section 4.2.6.1) is built from the context's key with picky-krb's `MicToken` and keyed checksum:
   sspi-rs always protects per-message tokens with the acceptor's subkey from the AP-REP, so the token carries
   the `AcceptorSubkey` flag and the sequence number the authenticator announced (`next_seq_number`).
@@ -119,25 +125,33 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   discards it, as OpenSSH does. The connector has no file to update: the application records the keys.
   `ServerConnector` lists `host_key` and `extra_host_keys` after a login (not in delegate mode) and signs
   for them.
-- Global requests get their answers in order (`Event::GlobalRequestResult`). After a successful
-  `tcpip-forward` the connector accepts the server's `forwarded-tcpip` opens for that bound port, as
+- Global requests get their answers in order (`Event::GlobalRequestResult`). Some servers answer those they do not know
+  with `SSH_MSG_UNIMPLEMENTED`: the connector keeps the sequence numbers of its requests, and takes that for a refusal.
+  After a successful `tcpip-forward` the connector accepts the server's `forwarded-tcpip` opens for that bound port, as
   `Event::ForwardedChannelOpened` on an already open channel, and refuses other ports and channel types.
 - Channels: the client grants 2 MiB of window and tops it up when half is used (as data arrives, or as the
   application reports it consumed with `consume` when `auto_window_adjust` is off); outgoing data is split to
   the server's maximum packet size and queued while its window is exhausted, and EOF goes out after the
   queue drains. Requests from the server with `want_reply` (keep-alives) are refused; `exit-status` and
-  `exit-signal` become events. Channels and global requests the server opens are refused.
+  `exit-signal` become events. The channels that the server opens are refused unless the client asked for them (a
+  forwarding, X11, an agent), and so are its global requests, except the list of its host keys.
+- `control_output_len` counts the output besides channel data. Data waits for the peer's window, but nothing holds the
+  answers to a server that asks without reading them: the drivers read no more while 4 MiB of them wait.
 - The host key check is a policy in the configuration (`AcceptAny` for tests, SHA-256 fingerprints, or
   `KnownHosts`). The connector parses `known_hosts` text it is given and never reads files: loading the
   file, and asking the user about an unknown or changed key, belong to a higher layer.
-- `ServerConnector` (`server.rs`) is the server side of the same machinery, kept to what tests need: it
+- `ServerConnector` (`server.rs`) is the server side of the same machinery, kept to what tests and the proxy need: it
   reuses `negotiate`, `PacketLayer` and the crypto crate (`EcdhExchange::server_reply` for every method,
   and the first host key that signs with the negotiated algorithm), so a client bug and a server bug in shared code would cancel out only there;
   the live tests guard against that. Messages written during a key exchange wait in a queue, channel data
   waits for the client's window, and `close` sends EOF and CLOSE only once queued data is out. Exec,
   subsystem and `direct-tcpip` channels and `tcpip-forward` requests are reported as events, and channels it
   opens (`open_forwarded`, `open_agent`) hold their data until the client confirms them; the application (the tests' harness)
-  produces their output, so the server has no processes, sockets or files of its own.
+  produces their output, so the server has no processes, sockets or files of its own. The client's answers to its channel
+  requests are events too (`ServerEvent::ChannelRequestResult`).
+- `LoginSlots` counts the connections that are not logged in yet. It is shared by the clones of a `ServerConfig`; a connector
+  takes a slot when it is created and gives it back at the login, or when it is dropped, so no I/O layer can forget it.
+  The [limits](README.md#limits-against-hostile-peers) are all listed in the README.
 
 ## ironssh-tokio
 
@@ -148,6 +162,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   `auto_window_adjust` is off on both sides: server data is credited upstream once the client side's queue
   for that channel (`ServerConnector::queued_len`) is under 1 MiB, and client data is credited to the client
   once the upstream queue (`ClientConnector::pending_data`) is under 1 MiB.
+- Requests need no window. The relay reads nothing more from a side that leaves 16 MiB of output unread, nor from the client
+  while as much waits for the server, where its requests go. It remembers the requests that wait for an answer, and
+  disconnects a client with more than 1024 of them.
 - The upstream connection exists only after the filter accepts a login, and the client's login is answered
   with the upstream outcome. Until the upstream login succeeds, any upstream error (I/O, refused
   credentials, a failed Kerberos step) is turned into a refusal of the client's attempt and dropped with the
@@ -170,10 +187,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   Socket patterns do not match a path with `..` either. Handle operations (read, write, readdir) are judged at the open.
 - Agent channels from the server have no session in the protocol; they go back through the client
   session that last asked for agent forwarding.
-
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
-  reads, and writes the connector's output after each step.
+  reads. It takes up to 64 commands that already wait before it writes, so small messages share a write.
 - After authentication the task never blocks on a write: it keeps the connector's output in a buffer and
   `select!`s between commands, reads and partial writes (on the halves of `tokio::io::split`), so a server
   that stops reading until it can send cannot deadlock the connection.

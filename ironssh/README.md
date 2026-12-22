@@ -4,36 +4,30 @@ A Rust implementation of the SSH-2 protocol ([RFC 4251] to [RFC 4254]), followin
 [IronRDP]: message encoding and the connection sequence are sans-I/O, and the I/O layer is a thin driver on
 top.
 
-**Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
-messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
-post-quantum `mlkem768x25519-sha256` (preferred), `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
-`ecdsa-sha2-nistp*` / `rsa-sha2-*` host key signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2, EtM or not).
-`ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
-`publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate, or
-keys held by an SSH agent), `password`, `keyboard-interactive` and Kerberos
-`gssapi-with-mic` (through sspi-rs) authentication, `exec`, flow-controlled channel data, `direct-tcpip`
-channels, `tcpip-forward` with the `forwarded-tcpip` channels the server opens, and host key rotation
-(`hostkeys-00@openssh.com`, keys proven before they are reported).
-`ironssh-tokio` is the async client on top: `Client::connect`, `exec` with standard output, standard error
-and exit status, any number of concurrent channels on one connection, local, remote and dynamic (SOCKS4/4a/5) port forwarding, forwarding to and from Unix sockets on the server (`direct-streamlocal` and `streamlocal-forward@openssh.com`), X11 forwarding (the real cookie kept local), shells on pseudo-terminals, and an SFTP client (`ironssh-sftp` holds the
-protocol). `ironssh_tokio::proxy` holds the building blocks of a filtering proxy: a relay that terminates both
-sides with credential injection, a filter trait over logins, channels, requests, data and SFTP operations,
-a declarative policy (`ProxyPolicy`: allow lists of channel types, commands, subsystems and forwarding
-targets; read-only SFTP confined to some directories), and asciicast recording.
+It has a client (commands, shells, SFTP, forwardings, agents), the building blocks of a filtering proxy with
+credential injection, a client for the browser, and a server for tests. The [C# implementation](../dotnet/ironssh/README.md)
+follows it layer by layer. [ARCHITECTURE.md](ARCHITECTURE.md) describes both.
 
-## Planned scope
+## Features
 
-- Transport: version exchange, binary packet protocol, key exchange and rekeying, strict key exchange
-- Algorithms: post-quantum key exchange first (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512` and its `@openssh.com` name), then `curve25519-sha256` and ECDH;
-  sntrup761 comes from RustCrypto's `sntrup-kem`, a pre-release without a security audit: it is always combined with X25519, and
-  its version is pinned until a stable release;
-  Ed25519, ECDSA and RSA (SHA-2) keys; `chacha20-poly1305`, AES-GCM and AES-CTR ciphers. Keys and signatures
-  with [picky], no `ring`
-- Authentication: password, public key (including OpenSSH certificates), keyboard-interactive, and
-  Kerberos (`gssapi-with-mic`, [RFC 4462]) through [sspi-rs]
-- Connection: sessions (exec, shell, subsystems), pseudo-terminals, local and remote port forwarding
-- SFTP version 3 client
-- An in-process test server (`ServerConnector`, sans-I/O) for self-tests without a live server
+- Transport: version exchange, binary packets, strict key exchange, extension negotiation, rekeying from either side
+  (after 1 GiB by default), compression with `zlib@openssh.com`.
+- Key exchange, post-quantum first: `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`,
+  `sntrup761x25519-sha512` (and its `@openssh.com` name), then `curve25519-sha256`, `ecdh-sha2-nistp256` / `384` / `521` and
+  `diffie-hellman-group16-sha512` / `group18-sha512` / `group14-sha256`. sntrup761 comes from RustCrypto's `sntrup-kem`, a
+  pre-release without a security audit: it is always combined with X25519, and its version is pinned until a stable release.
+- Keys: `ssh-ed25519`, `ecdsa-sha2-nistp*`, RSA with SHA-2, and their OpenSSH certificates.
+- Ciphers: `chacha20-poly1305@openssh.com`, AES-GCM, and AES-CTR with HMAC-SHA2 (`-etm@openssh.com` or not).
+- Logins: `publickey` (OpenSSH files, certificates, keys of an agent), `password`, `keyboard-interactive`, and Kerberos with
+  `gssapi-with-mic` ([RFC 4462]) through [sspi-rs], KDC proxies included.
+- Host keys: `known_hosts`, `@cert-authority`, SHA-256 fingerprints, key rotation (`hostkeys-00@openssh.com`).
+- Sessions with commands, shells on pseudo-terminals and subsystems; local, remote and dynamic (SOCKS) forwarding, Unix sockets,
+  X11 and agents; jump hosts; `ssh_config` files.
+- SFTP version 3 with OpenSSH's extensions: a client, and a server over any file system.
+- Proxy (`ironssh_tokio::proxy`): it ends both connections, logs in to the server with credentials of its own, and asks a filter
+  about logins, channels, requests, data and SFTP operations; a declarative policy (`ProxyPolicy`), and asciicast recordings.
+
+Keys and signatures come from [picky], and nothing uses `ring`.
 
 ## Crates
 
@@ -49,6 +43,36 @@ targets; read-only SFTP confined to some directories), and asciicast recording.
 | `ironssh-web` | WebAssembly bindings (wasm-bindgen) over a WebSocket to Devolutions Gateway's `/jet/fwd/tcp`, Kerberos through a KDC proxy with `fetch` |
 | `ironssh` | meta crate |
 | `ironssh-fuzzing` | fuzzing oracles (messages, packets, keys, `known_hosts`, `ssh_config`, SFTP, the client and test-server sequences, the client after login), run by the cargo-fuzz targets of [`fuzz/`](fuzz) and by a stable smoke test |
+
+## Limits against hostile peers
+
+The server side and the proxy have the same limits in both languages:
+
+| | Limit |
+| --- | --- |
+| Connections that are not logged in yet | 100 together (`ServerConfig::login_slots`, OpenSSH's `MaxStartups`) |
+| Time to log in | 120 s (`login_grace_time`, `LoginGraceTime`), kept by the proxy and by the C# test server |
+| Failed logins | 6 (`max_auth_tries`, `MaxAuthTries`); a first `none` is free. 1024 login requests in all |
+| Packets | 256 KiB, also once decompressed |
+| Messages that wait for the end of a key exchange | 1 MiB |
+| Channels | 256 (`max_channels`), those that the server opens included |
+| Remote forwardings | 64 (`max_forwards`), those that wait for the server behind a proxy included |
+| Requests without an answer from the server behind a proxy | 1024, and 1024 for each channel |
+| Output that a side does not read | 16 MiB in the proxy, then nothing more is read from the side that makes it; 1 MiB for the data of a channel |
+| SFTP server | 512 open handles, 1 MiB of replies |
+
+The clients accept 256 channels from the server, and read nothing more from a server that leaves 4 MiB of answers unread.
+
+## Speed
+
+Uploads and downloads of 200 MB, and messages of 64 bytes, with both ends in one process, in memory, on the development
+machine. They compare the ciphers and the languages with one another, and say little about a network.
+
+| | Upload | Download | Small messages |
+| --- | --- | --- | --- |
+| Rust, `chacha20-poly1305@openssh.com` | 450 MB/s | 350 MB/s | 270 000/s |
+| Rust, `aes256-gcm@openssh.com` | 500 to 550 MB/s | 400 to 445 MB/s | 535 000 to 600 000/s |
+| C#, `aes256-gcm@openssh.com` | 510 to 590 MB/s | 680 to 770 MB/s | 780 000 to 840 000/s |
 
 ## Live tests
 

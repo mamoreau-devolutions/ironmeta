@@ -1,6 +1,6 @@
 # ironssh-connector
 
-The sans-I/O SSH client sequence. Implemented so far:
+The SSH client sequence, and that of a server for tests and proxies, without I/O:
 
 - Version exchange, algorithm negotiation ([RFC 4253] section 7.1), the post-quantum
   hybrids (`mlkem768x25519-sha256` first, `sntrup761x25519-sha512` after the ML-KEM ones), then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges with host key checking by SHA-256 fingerprint or against an OpenSSH
@@ -69,7 +69,10 @@ The sans-I/O SSH client sequence. Implemented so far:
 - At most 256 channels open at once on each side (`Config::max_channels`, `ServerConfig::max_channels`); a
   channel the peer opens past that is refused with `SSH_OPEN_RESOURCE_SHORTAGE`.
 - The test server disconnects after `ServerConfig::max_auth_tries` failed authentication requests (6, like
-  OpenSSH's `MaxAuthTries`) and holds at most `max_forwards` remote forwards (64).
+  OpenSSH's `MaxAuthTries`; a first `none` is free) or 1024 requests in all, and holds at most `max_forwards` remote
+  forwards (64).
+- `ServerConfig::login_slots` limits the connections that are not logged in yet, 100 by default: `ServerConnector::new` fails
+  with `ConnectorError::TooManyLogins` past it. The clones of a `ServerConfig` share it.
 - `ServerConfig::login_grace_time` (120 s, OpenSSH's `LoginGraceTime`): how long a client may take to log in;
   the connector keeps no time, the I/O layer (the proxy's `relay`) disconnects the client when it runs out.
 - `keepalive()` sends a `keepalive@openssh.com` global request; `Config::keepalive_interval` and

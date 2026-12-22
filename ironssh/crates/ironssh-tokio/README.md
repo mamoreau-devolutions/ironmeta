@@ -86,6 +86,11 @@ forwarding) and, live, to the lab's OpenSSH (exec and SFTP).
 credentials upstream, every channel and request logged, `exec` commands refused by substring, and session
 channels recorded as asciicast files.
 
+A client that does not log in within `ServerConfig::login_grace_time` is disconnected, and so is one with more than 1024
+requests that the server does not answer. `ServerConfig::login_slots` limits the clients that are not logged in yet: give
+the configuration of each connection a clone of the same one, as the example does. `ServerConfig::max_channels` and
+`max_forwards` hold for the client, whatever the server allows.
+
 ## OpenSSH configuration files
 
 `load_ssh_config(path)` reads a client configuration file and parses it with the connector's

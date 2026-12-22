@@ -1,6 +1,6 @@
 # ironssh-crypto
 
-SSH key exchange, host keys and key derivation. Implemented so far:
+SSH key exchange, host keys, key derivation and packet protection, for both sides of a connection:
 
 - `curve25519-sha256` (and `curve25519-sha256@libssh.org`), [RFC 8731]: `Curve25519` holds the ephemeral
   X25519 key pair, rejects malformed and low-order peer keys, and drives either side
@@ -21,12 +21,12 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   the method combines it with X25519, a flaw in it leaves the exchange as strong as `curve25519-sha256`. The
   version is pinned exactly until there is a stable release. To leave the method out, remove both names
   from `Algorithms::kex`.
-- `ecdh-sha2-nistp256`, `-nistp384` and `-nistp521` ([RFC 5656] section 4), client side: `NistEcdh` holds
+- `ecdh-sha2-nistp256`, `-nistp384` and `-nistp521` ([RFC 5656] section 4): `NistEcdh` holds
   the ephemeral key (RustCrypto `p256` / `p384` / `p521`, the versions picky builds on, with their `ecdh`
   feature) and rejects peer points off the curve. `EcdhExchange` picks either family from the negotiated
   method.
 - `diffie-hellman-group14-sha256`, `diffie-hellman-group16-sha512` and `diffie-hellman-group18-sha512`
-  ([RFC 8268], the MODP groups of [RFC 3526]), client side: `FiniteFieldDh`, with a 512-bit private exponent
+  ([RFC 8268], the MODP groups of [RFC 3526]): `FiniteFieldDh`, with a 512-bit private exponent
   and crypto-bigint's constant-time Montgomery exponentiation; `f` outside `[2, p - 2]` is refused. Their
   `mpint` values travel in the ECDH message fields, whose wire form is the same.
 - The exchange hash of the ECDH-shaped methods (`Transcript::ecdh_exchange_hash`) and the shared secret `K`

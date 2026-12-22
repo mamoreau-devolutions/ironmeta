@@ -121,6 +121,16 @@ replaces the client's own password, keys, agent and prompts, for that connection
 `gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
 (`--current-user` with the tool).
 
+## Limits against hostile clients
+
+The server and the proxy have the [limits of the Rust ones](../../ironssh/README.md#limits-against-hostile-peers), under the same
+names: `ServerConfig.LoginSlots`, `MaxAuthTries`, `MaxChannels` and `MaxForwards`. `with` copies of a `ServerConfig` share its
+`LoginSlots`; give configurations that are made one by one the same object. The time to log in is `LoginGraceTime` of
+`SshServer` and `SshProxy`. The test server keeps little of what clients send: 4096 characters of variables for each
+session, lines of 64 KiB, and 1 MiB of output that a client does not take.
+
+The [speed](../../ironssh/README.md#speed) of both languages is measured there too.
+
 ## Proxy
 
 `SshProxy.ServeAsync(stream, filter)` serves one client. The filter judges its login and answers with the server and the
@@ -185,5 +195,6 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
 - The errors of the client derive from `SshException`, an `IOException`; `Error` says which kind it is.
 - The file systems of an SFTP server fail with exceptions, and their open files are objects. `LocalFileSystem` has no hard
   links, and cannot change the owner of a file.
-- The proxy's grace time is a property of `SshProxy`, and an expired one a `TimeoutException`.
+- The time to log in is a property of `SshProxy` and `SshServer`, not of `ServerConfig`; when it runs out, the proxy fails with a
+  `TimeoutException`. The Rust test server is only code of the tests, and has none.
 - `AsciicastRecorder` writes to a `Stream`, where Rust returns the writer.
