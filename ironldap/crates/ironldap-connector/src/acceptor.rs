@@ -103,8 +103,9 @@ pub struct Acceptor {
     users: Vec<NtlmUser>,
     computer_name: String,
     started: bool,
-    /// The service key, for the check of a Kerberos client's channel binding.
-    kerberos_key: Option<Vec<u8>>,
+    /// The service, for the check of a Kerberos client's channel binding, and for a client of a `GSS-SPNEGO` acceptor
+    /// that sends raw Kerberos.
+    kerberos: Option<KerberosService>,
     /// The channel binding application data the client must have bound to, and whether it must have.
     channel_binding: Option<(Vec<u8>, bool)>,
     /// Whether the message that authenticates the client came, and its binding was checked.
@@ -198,7 +199,7 @@ impl Acceptor {
             users: users.to_vec(),
             computer_name: computer_name.to_owned(),
             started: false,
-            kerberos_key: kerberos.map(|service| service.key.clone()),
+            kerberos: kerberos.cloned(),
             channel_binding: None,
             binding_checked: false,
             protected: None,
@@ -212,15 +213,13 @@ impl Acceptor {
     ///
     /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
     pub fn gssapi(computer_name: &str, service: &KerberosService) -> sspi::Result<Self> {
-        let config = service.server_config(computer_name)?;
-        let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
         Ok(Self {
-            inner: Inner::Kerberos(Box::new(kerberos), None),
+            inner: service.acceptor(computer_name)?,
             gssapi: Some(Gssapi::Context),
             users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
-            kerberos_key: Some(service.key.clone()),
+            kerberos: Some(service.clone()),
             channel_binding: None,
             binding_checked: false,
             protected: None,
@@ -238,7 +237,7 @@ impl Acceptor {
             users: Vec::new(),
             computer_name: computer_name.to_owned(),
             started: false,
-            kerberos_key: None,
+            kerberos: None,
             channel_binding: None,
             binding_checked: false,
             protected: None,
@@ -339,9 +338,14 @@ impl Acceptor {
             None => {}
         }
         if let Some((application_data, required)) = &self.channel_binding {
-            self.binding_checked |= check_binding(token, application_data, *required, self.kerberos_key.as_deref())?;
+            self.binding_checked |= check_binding(
+                token,
+                application_data,
+                *required,
+                self.kerberos.as_ref().map(|service| service.key.as_slice()),
+            )?;
         }
-        if let Some(protected) = asks_protection(token, self.kerberos_key.as_deref()) {
+        if let Some(protected) = asks_protection(token, self.kerberos.as_ref().map(|service| service.key.as_slice())) {
             self.protected = Some(protected || self.protected == Some(true));
         }
         let step = self.context_step(token)?;
@@ -365,11 +369,17 @@ impl Acceptor {
 
     fn context_step(&mut self, token: &[u8]) -> sspi::Result<AuthStep> {
         // Windows' Negotiate restricted to NTLM sends raw NTLM messages in a `GSS-SPNEGO` bind, which Active
-        // Directory accepts: the acceptor goes on as raw NTLM, with its users.
+        // Directory accepts, as it does raw Kerberos: the acceptor goes on with that mechanism.
         let first = !core::mem::replace(&mut self.started, true);
         if first && matches!(self.inner, Inner::Negotiate(..)) && token.starts_with(NTLMSSP) {
             let ntlm = Ntlm::with_auth_identity(None, NtlmConfig::new(self.computer_name.clone()));
             self.inner = Inner::Ntlm(Box::new(ntlm), None);
+        } else if first
+            && matches!(self.inner, Inner::Negotiate(..))
+            && is_raw_kerberos(token)
+            && let Some(service) = &self.kerberos
+        {
+            self.inner = service.acceptor(&self.computer_name)?;
         }
         if !self.users.is_empty()
             && let Some((user, domain)) = authenticate_user(token)
@@ -599,6 +609,16 @@ fn kerberos_ap_reqs(token: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
     })
 }
 
+/// Whether this is a Kerberos token of GSS-API (RFC 4121 4.1), not one of SPNEGO.
+fn is_raw_kerberos(token: &[u8]) -> bool {
+    let content = token.strip_prefix(&[0x60]).and_then(|rest| {
+        // One octet of length, or the number of those that follow.
+        let first = usize::from(*rest.first()?);
+        rest.get(if first < 0x80 { 1 } else { 1 + (first & 0x7F) }..)
+    });
+    content.is_some_and(|content| content.starts_with(KRB5_OIDS[0]))
+}
+
 /// The first DER element of `bytes`, with its header.
 fn der_element(bytes: &[u8]) -> Option<&[u8]> {
     let first = usize::from(*bytes.get(1)?);
@@ -738,6 +758,13 @@ impl KerberosService {
         })
     }
 
+    /// The acceptor of raw Kerberos.
+    fn acceptor(&self, computer_name: &str) -> sspi::Result<Inner> {
+        let config = self.server_config(computer_name)?;
+        let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
+        Ok(Inner::Kerberos(Box::new(kerberos), None))
+    }
+
     /// Derives the AES256 key of a password ([RFC 3962]). Active Directory salts a user account's keys with the
     /// realm in upper case followed by the `sAMAccountName` as written (`EXAMPLE.COMsvc-ldap`).
     ///
@@ -776,6 +803,27 @@ mod tests {
         message[24..28].copy_from_slice(&64u32.to_le_bytes());
         message.extend_from_slice(&response);
         message
+    }
+
+    /// A `GSS-SPNEGO` bind may carry the messages of one mechanism, without SPNEGO.
+    #[test]
+    fn mechanism_of_the_first_token() {
+        let service = KerberosService::new("ldap/dc.example.com", vec![7; 32]);
+        let kerberos = [&[0x60, 0x0D][..], KRB5_OIDS[0], &[1, 0]].concat();
+        let long = [&[0x60, 0x82, 0x00, 0x0D][..], KRB5_OIDS[0], &[1, 0]].concat();
+        let spnego = [0x60, 0x08, 0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
+        for (token, service, expected) in [
+            (kerberos.as_slice(), Some(&service), "Kerberos"),
+            (long.as_slice(), Some(&service), "Kerberos"),
+            (kerberos.as_slice(), None, "Negotiate"),
+            (spnego.as_slice(), Some(&service), "Negotiate"),
+            (&[0x60], Some(&service), "Negotiate"),
+            (b"NTLMSSP\0\x01\0\0\0", Some(&service), "Ntlm"),
+        ] {
+            let mut acceptor = Acceptor::new("SRV", "EXAMPLE", &[], service).unwrap();
+            assert!(acceptor.step(token).is_err(), "{token:02x?}");
+            assert_eq!(format!("{acceptor:?}"), format!("Acceptor({expected:?})"));
+        }
     }
 
     /// A relayed message with a wrong binding does not pass behind, or in front of, one with the right binding; nor

@@ -10,7 +10,7 @@
 
 mod common;
 
-use ironldap_connector::acceptor::{Acceptor, AuthStep, ChannelBindingCheck};
+use ironldap_connector::acceptor::{Acceptor, AuthPackage, AuthStep, ChannelBindingCheck};
 use ironldap_connector::{
     Bind, BindStep, Credentials, Direction, KdcClient, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage, Verdict,
     sasl_buffer_len,
@@ -99,6 +99,18 @@ fn small_buffers(credentials: &Credentials, service: &KerberosService) {
         mechanism: SaslMechanism::Gssapi,
         ..SaslOptions::default()
     };
+    // The first token does for `GSS-SPNEGO` too, without SPNEGO.
+    let mut raw = Bind::sasl(credentials, "", &options, std::sync::Arc::new(KdcClient)).unwrap();
+    let Authentication::Sasl(first) = raw.start().unwrap().authentication else {
+        panic!("not a SASL bind");
+    };
+    let mut acceptor = Acceptor::new("SRV", "EXAMPLE", &[], Some(service)).unwrap();
+    let step = acceptor.step(&first.credentials.unwrap()).unwrap();
+    assert!(
+        matches!(&step, AuthStep::Done { package, .. } if *package == AuthPackage::Kerberos),
+        "{step:?}"
+    );
+
     let mut acceptor = Acceptor::gssapi("SRV", service).unwrap();
     acceptor.set_max_buffer(1000);
     let mut bind = Bind::sasl(credentials, "", &options, std::sync::Arc::new(KdcClient)).unwrap();
