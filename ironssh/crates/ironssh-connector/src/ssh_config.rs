@@ -965,6 +965,29 @@ Host *
         assert!(config.algorithms.macs[1].starts_with("hmac-sha2-512"));
     }
 
+    /// The post-quantum methods stay first unless the file names the methods itself.
+    #[test]
+    fn key_exchange_stays_post_quantum_first() {
+        let kex = |line: &str| {
+            let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);
+            let host = SshConfig::parse(line).0.resolve("any");
+            host.apply(&mut config).unwrap();
+            config.algorithms.kex
+        };
+        let default = crate::Algorithms::default().kex;
+        assert_eq!(kex(""), default);
+        assert_eq!(kex("Compression yes\nCiphers aes256-ctr\n"), default);
+        assert_eq!(kex("KexAlgorithms +diffie-hellman-group14-sha256\n"), default);
+        let without_dh = kex("KexAlgorithms -diffie-hellman-*\n");
+        assert_eq!(without_dh, default[..without_dh.len()]);
+        assert_eq!(kex("KexAlgorithms *\n"), default);
+        assert_eq!(kex("KexAlgorithms ^mlkem1024*\n")[0], "mlkem1024nistp384-sha384");
+        assert_eq!(
+            kex("KexAlgorithms mlkem768nistp256-sha256,curve25519-sha256\n"),
+            ["mlkem768nistp256-sha256", "curve25519-sha256"]
+        );
+    }
+
     #[test]
     fn a_rekey_limit_of_zero_is_the_default() {
         let mut config = Config::new(Credentials::password("u", "p"), HostKeyPolicy::AcceptAny);

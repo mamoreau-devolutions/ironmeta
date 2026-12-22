@@ -399,6 +399,42 @@ fn every_key_exchange_and_host_key_algorithm() {
     }
 }
 
+/// Both sides with their defaults take a post-quantum method, whichever ones the peer has; with a peer that
+/// has none, the best classical one.
+#[test]
+fn post_quantum_key_exchange_by_default() {
+    let methods = ironssh_connector::Algorithms::default().kex;
+    let (post_quantum, classical): (Vec<_>, Vec<_>) = methods
+        .iter()
+        .cloned()
+        .partition(|name| ironssh_connector::KexMethod::from_name(name).is_some_and(|kex| kex.is_post_quantum()));
+    assert!(!post_quantum.is_empty());
+    let negotiated = |client_kex: Option<Vec<String>>, server_kex: Option<Vec<String>>| {
+        let mut server_config = ServerConfig::new(ed25519());
+        server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.algorithms.kex = client_kex.unwrap_or(config.algorithms.kex);
+        server_config.algorithms.kex = server_kex.unwrap_or(server_config.algorithms.kex);
+        let mut server = ServerConnector::new(server_config).expect("server");
+        let mut client = ClientConnector::new(config).expect("client");
+        let events = pump(&mut client, &mut server);
+        assert!(events.iter().any(|event| matches!(event, Event::Authenticated)));
+        client.negotiated().expect("negotiated").kex_name.clone()
+    };
+    assert_eq!(negotiated(None, None), post_quantum[0]);
+    for method in &post_quantum {
+        // The peer prefers the classical methods; it has this post-quantum one only.
+        let peer: Vec<String> = classical.iter().chain([method]).cloned().collect();
+        assert_eq!(negotiated(None, Some(peer)), *method);
+        assert_eq!(
+            negotiated(Some([method.clone(), classical[0].clone()].into()), None),
+            *method
+        );
+    }
+    assert_eq!(negotiated(None, Some(classical.clone())), classical[0]);
+    assert_eq!(negotiated(Some(classical.clone()), None), classical[0]);
+}
+
 /// An OpenSSH host certificate of `key` for `principal`, signed by `ca`, as its wire blob.
 fn host_certificate(key: &SshPrivateKey, ca: &SshPrivateKey, principal: &str) -> Vec<u8> {
     use picky::ssh::certificate::{SshCertKeyType, SshCertType, SshCertificateBuilder};

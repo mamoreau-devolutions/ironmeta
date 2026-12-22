@@ -366,3 +366,47 @@ async fn the_proxy_says_why_it_disconnects() {
         "{error}"
     );
 }
+
+/// Both legs of the proxy prefer post-quantum key exchange without being told to: the client's negotiates
+/// it, and the upstream one asks for it first.
+#[tokio::test]
+async fn both_proxy_legs_are_post_quantum_by_default() {
+    let expected = ironssh_connector::Algorithms::default().kex;
+    let (client, _log) = common::connect_through_proxy(alice(), None, None).await;
+    assert_eq!(client.expect("login").info().negotiated.kex_name, expected[0]);
+
+    let offer = expected.join(",");
+    let (sender, mut offers) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = move || {
+        let offer = offer.clone();
+        let (proxy_end, mut server_end) = tokio::io::duplex(64 * 1024);
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            server_end.write_all(b"SSH-2.0-test\r\n").await.expect("write");
+            // The proxy's identification line and `KEXINIT`, in the clear.
+            let mut received = Vec::new();
+            loop {
+                let mut buf = [0u8; 4096];
+                let n = server_end.read(&mut buf).await.expect("read");
+                assert_ne!(n, 0, "closed before its KEXINIT");
+                received.extend_from_slice(&buf[..n]);
+                let at = received
+                    .windows(offer.len())
+                    .position(|window| window == offer.as_bytes());
+                if let Some(at) = at {
+                    assert_ne!(received.get(at - 1), Some(&b','), "a method before the default list");
+                    let _ = sender.send(());
+                    return;
+                }
+            }
+        });
+        Some(Upstream::new(Box::new(proxy_end), common::injected_config()))
+    };
+    let (client, _log) = common::connect_through_proxy_to(alice(), Box::new(upstream), None).await;
+    client.expect_err("the server left");
+    assert_eq!(
+        offers.recv().await,
+        Some(()),
+        "the proxy did not offer the default list"
+    );
+}

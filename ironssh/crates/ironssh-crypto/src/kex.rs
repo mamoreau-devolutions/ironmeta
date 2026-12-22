@@ -1,6 +1,6 @@
 //! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8), the
 //! `curve25519-sha256` method ([RFC 8731]), the `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` methods
-//! ([RFC 5656] section 4) and, through `EcdhExchange`, `mlkem768x25519-sha256`.
+//! ([RFC 5656] section 4) and, through `EcdhExchange`, the ML-KEM hybrids.
 //!
 //! [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-4
 //!
@@ -29,8 +29,12 @@ pub const ECDH_SHA2_NISTP521: &str = "ecdh-sha2-nistp521";
 pub const DH_GROUP14_SHA256: &str = "diffie-hellman-group14-sha256";
 pub const DH_GROUP16_SHA512: &str = "diffie-hellman-group16-sha512";
 pub const DH_GROUP18_SHA512: &str = "diffie-hellman-group18-sha512";
-/// `mlkem768x25519-sha256`: ML-KEM-768 and X25519 combined (draft-ietf-sshm-mlkem-hybrid-kex, OpenSSH 9.9).
+/// `mlkem768x25519-sha256`: ML-KEM-768 and X25519 combined (RFC 10042, OpenSSH 9.9).
 pub const MLKEM768X25519_SHA256: &str = "mlkem768x25519-sha256";
+/// `mlkem768nistp256-sha256`: ML-KEM-768 and P-256 combined (RFC 10042).
+pub const MLKEM768NISTP256_SHA256: &str = "mlkem768nistp256-sha256";
+/// `mlkem1024nistp384-sha384`: ML-KEM-1024 and P-384 combined (RFC 10042).
+pub const MLKEM1024NISTP384_SHA384: &str = "mlkem1024nistp384-sha384";
 
 /// The hash function of a key exchange method, used for the exchange hash and the key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +81,10 @@ pub enum KexMethod {
     DhGroup18Sha512,
     /// `mlkem768x25519-sha256`, post-quantum hybrid.
     MlKem768X25519Sha256,
+    /// `mlkem768nistp256-sha256`, post-quantum hybrid.
+    MlKem768NistP256Sha256,
+    /// `mlkem1024nistp384-sha384`, post-quantum hybrid.
+    MlKem1024NistP384Sha384,
 }
 
 impl KexMethod {
@@ -91,23 +99,38 @@ impl KexMethod {
             DH_GROUP16_SHA512 => Some(Self::DhGroup16Sha512),
             DH_GROUP18_SHA512 => Some(Self::DhGroup18Sha512),
             MLKEM768X25519_SHA256 => Some(Self::MlKem768X25519Sha256),
+            MLKEM768NISTP256_SHA256 => Some(Self::MlKem768NistP256Sha256),
+            MLKEM1024NISTP384_SHA384 => Some(Self::MlKem1024NistP384Sha384),
             _ => None,
         }
     }
 
     pub fn hash(self) -> KexHash {
         match self {
-            Self::Curve25519Sha256 | Self::EcdhSha2NistP256 | Self::DhGroup14Sha256 | Self::MlKem768X25519Sha256 => {
-                KexHash::Sha256
-            }
-            Self::EcdhSha2NistP384 => KexHash::Sha384,
+            Self::Curve25519Sha256
+            | Self::EcdhSha2NistP256
+            | Self::DhGroup14Sha256
+            | Self::MlKem768X25519Sha256
+            | Self::MlKem768NistP256Sha256 => KexHash::Sha256,
+            Self::EcdhSha2NistP384 | Self::MlKem1024NistP384Sha384 => KexHash::Sha384,
             Self::EcdhSha2NistP521 | Self::DhGroup16Sha512 | Self::DhGroup18Sha512 => KexHash::Sha512,
         }
     }
 
-    /// The names of the implemented methods, in order of preference.
+    /// Whether the method stays secure against a quantum computer, as the hybrids are designed to.
+    pub fn is_post_quantum(self) -> bool {
+        matches!(
+            self,
+            Self::MlKem768X25519Sha256 | Self::MlKem768NistP256Sha256 | Self::MlKem1024NistP384Sha384
+        )
+    }
+
+    /// The names of the implemented methods, in order of preference: every post-quantum hybrid comes before
+    /// every classical method.
     pub const NAMES: &[&str] = &[
         MLKEM768X25519_SHA256,
+        MLKEM768NISTP256_SHA256,
+        MLKEM1024NISTP384_SHA384,
         CURVE25519_SHA256,
         CURVE25519_SHA256_LIBSSH,
         ECDH_SHA2_NISTP256,
@@ -429,8 +452,15 @@ impl NistEcdh {
     /// Computes `K` (the x coordinate of the shared point) from the peer's SEC1 point, which must be on the
     /// curve.
     pub fn shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<SharedSecret> {
+        Ok(SharedSecret::from_unsigned_be(
+            &self.raw_shared_secret(peer_public_key)?,
+        ))
+    }
+
+    /// The x coordinate of the shared point, as many bytes as the curve's field.
+    pub(crate) fn raw_shared_secret(&self, peer_public_key: &[u8]) -> CryptoResult<Zeroizing<Vec<u8>>> {
         let invalid = |e: &dyn fmt::Display| CryptoError::InvalidPublicKey { reason: e.to_string() };
-        let x = match &self.secret {
+        Ok(match &self.secret {
             NistSecret::P256(secret) => {
                 let peer = p256::PublicKey::from_sec1_bytes(peer_public_key).map_err(|e| invalid(&e))?;
                 let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
@@ -446,8 +476,7 @@ impl NistEcdh {
                 let shared = p521::ecdh::diffie_hellman(secret.to_nonzero_scalar(), peer.as_affine());
                 Zeroizing::new(shared.raw_secret_bytes().to_vec())
             }
-        };
-        Ok(SharedSecret::from_unsigned_be(&x))
+        })
     }
 
     /// Client side: checks the server's `SSH_MSG_KEX_ECDH_REPLY` and computes `K` and `H`.
@@ -483,8 +512,7 @@ pub enum EcdhExchange {
     Curve25519(Curve25519),
     Nist(NistEcdh),
     FiniteField(crate::kex_dh::FiniteFieldDh),
-    /// Boxed: the ML-KEM decapsulation key is a few kilobytes.
-    MlKem(Box<crate::kex_mlkem::MlKemX25519>),
+    MlKem(crate::kex_mlkem::MlKemHybrid),
 }
 
 impl EcdhExchange {
@@ -494,7 +522,9 @@ impl EcdhExchange {
             KexMethod::DhGroup14Sha256 | KexMethod::DhGroup16Sha512 | KexMethod::DhGroup18Sha512 => {
                 Ok(Self::FiniteField(crate::kex_dh::FiniteFieldDh::generate(method)?))
             }
-            KexMethod::MlKem768X25519Sha256 => Ok(Self::MlKem(Box::new(crate::kex_mlkem::MlKemX25519::generate()?))),
+            KexMethod::MlKem768X25519Sha256
+            | KexMethod::MlKem768NistP256Sha256
+            | KexMethod::MlKem1024NistP384Sha384 => Ok(Self::MlKem(crate::kex_mlkem::MlKemHybrid::generate(method)?)),
             other => Ok(Self::Nist(NistEcdh::generate(other)?)),
         }
     }
@@ -514,12 +544,12 @@ impl EcdhExchange {
             Self::Curve25519(_) => KexMethod::Curve25519Sha256,
             Self::Nist(exchange) => exchange.method,
             Self::FiniteField(exchange) => exchange.method(),
-            Self::MlKem(_) => KexMethod::MlKem768X25519Sha256,
+            Self::MlKem(exchange) => exchange.method(),
         }
     }
 
     /// The public value: `Q_C` / `Q_S` (a curve point), or the content of the `mpint` `e` / `f`. For
-    /// `mlkem768x25519-sha256` it is the client's `C_INIT` (the server's reply depends on it).
+    /// the ML-KEM hybrids it is the client's `C_INIT` (the server's reply depends on it).
     pub fn public_key(&self) -> &[u8] {
         match self {
             Self::Curve25519(exchange) => exchange.public_key(),
@@ -589,7 +619,7 @@ impl EcdhExchange {
             Self::MlKem(exchange) => {
                 let shared_secret = exchange.client_shared_secret(&reply.server_public_key)?;
                 ecdh_client_finish(
-                    KexHash::Sha256,
+                    exchange.method().hash(),
                     transcript,
                     reply,
                     host_key_algorithm,
@@ -736,6 +766,19 @@ mod tests {
             client.client_finish(&transcript, &bad_reply, SSH_ED25519).unwrap_err(),
             CryptoError::NonContributory
         );
+    }
+
+    #[test]
+    fn post_quantum_methods_come_first() {
+        let methods: Vec<_> = KexMethod::NAMES
+            .iter()
+            .map(|name| KexMethod::from_name(name).unwrap())
+            .collect();
+        assert!(methods[0].is_post_quantum());
+        assert!(methods.is_sorted_by_key(|method| !method.is_post_quantum()));
+        for method in methods {
+            assert_eq!(EcdhExchange::generate(method).unwrap().method(), method);
+        }
     }
 
     #[test]

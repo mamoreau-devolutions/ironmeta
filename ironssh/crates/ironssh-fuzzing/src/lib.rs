@@ -317,7 +317,7 @@ pub fn client_session(data: &[u8]) {
     }
 }
 
-/// One key exchange with a hostile peer, for each method (`mlkem768x25519-sha256` included): the first
+/// One key exchange with a hostile peer, for each method (the ML-KEM hybrids included): the first
 /// byte picks the method, the second the side. A real client and the test server exchange their `KEXINIT`s;
 /// then the server gets the rest of the input as the client's `SSH_MSG_KEX_ECDH_INIT` public value, or the
 /// client gets it as the server's `SSH_MSG_KEX_ECDH_REPLY` (public value, then signature, split by the third

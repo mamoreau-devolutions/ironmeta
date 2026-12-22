@@ -6,7 +6,7 @@ top.
 
 **Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
 messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
-post-quantum `mlkem768x25519-sha256` (preferred), `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
+post-quantum `mlkem768x25519-sha256` (preferred), `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
 `ecdsa-sha2-nistp*` / `rsa-sha2-*` host key signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2, EtM or not).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
 `publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate, or
@@ -24,7 +24,7 @@ targets; read-only SFTP confined to some directories), and asciicast recording.
 ## Planned scope
 
 - Transport: version exchange, binary packet protocol, key exchange and rekeying, strict key exchange
-- Algorithms: post-quantum `mlkem768x25519-sha256` key exchange first, then `curve25519-sha256` and ECDH;
+- Algorithms: post-quantum key exchange first (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`), then `curve25519-sha256` and ECDH;
   Ed25519, ECDSA and RSA (SHA-2) keys; `chacha20-poly1305`, AES-GCM and AES-CTR ciphers. Keys and signatures
   with [picky], no `ring`
 - Authentication: password, public key (including OpenSSH certificates), keyboard-interactive, and

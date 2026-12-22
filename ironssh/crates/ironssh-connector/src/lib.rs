@@ -20,7 +20,7 @@ pub use config::{Algorithms, AuthMethodKind, Config, Credentials, HostKeyPolicy}
 pub use error::{ConnectorError, ConnectorResult};
 pub use forwards::RemoteForwards;
 pub use hostkeys::{HOSTKEYS, HOSTKEYS_PROVE};
-pub use ironssh_crypto::{HostKey, UserCertificateOptions, UserKey};
+pub use ironssh_crypto::{HostKey, KexMethod, UserCertificateOptions, UserKey};
 pub use kerberos::{
     AsyncNetworkClient, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext, KerberosSettings,
     LocalBoxFuture, kerberos_key_from_password,

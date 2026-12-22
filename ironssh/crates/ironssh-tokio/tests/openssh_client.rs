@@ -176,13 +176,18 @@ impl OpenSsh {
             .unwrap_or_default()
     }
 
-    /// `mlkem768x25519-sha256` when this `ssh` has it, otherwise `curve25519-sha256`.
-    fn best_kex(&self) -> &'static str {
-        if self.supported_kex().iter().any(|kex| kex == "mlkem768x25519-sha256") {
-            "mlkem768x25519-sha256"
-        } else {
-            "curve25519-sha256"
-        }
+    /// The method both sides should settle on: our first post-quantum one that this `ssh` has, or
+    /// `curve25519-sha256`.
+    fn best_kex(&self) -> String {
+        let supported = self.supported_kex();
+        ironssh_connector::Algorithms::default()
+            .kex
+            .into_iter()
+            .find(|name| {
+                supported.contains(name)
+                    && ironssh_connector::KexMethod::from_name(name).is_some_and(|kex| kex.is_post_quantum())
+            })
+            .unwrap_or_else(|| "curve25519-sha256".to_owned())
     }
 
     fn tool(&self, name: &str) -> PathBuf {
@@ -329,6 +334,38 @@ async fn mlkem768x25519_with_openssh() {
         .ssh(&["KexAlgorithms=mlkem768x25519-sha256"], "echo post-quantum")
         .await;
     assert_eq!(output, "post-quantum\n");
+}
+
+/// With nothing configured on either side, OpenSSH's client gets a post-quantum key exchange when it has one
+/// of ours, from the server and from the proxy; without its own, a classical one.
+#[tokio::test]
+async fn post_quantum_by_default_with_openssh() {
+    for proxy in [false, true] {
+        let openssh = if proxy {
+            OpenSsh::through_proxy().await
+        } else {
+            OpenSsh::start(|_| {}).await
+        };
+        let Some(openssh) = openssh else {
+            return;
+        };
+        for (options, expected) in [
+            (vec!["LogLevel=DEBUG1"], openssh.best_kex()),
+            (
+                vec!["LogLevel=DEBUG1", "KexAlgorithms=curve25519-sha256,ecdh-sha2-nistp256"],
+                "curve25519-sha256".to_owned(),
+            ),
+        ] {
+            let output = openssh.ssh_with(&options, &[], "echo ok", b"").await;
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.stdout, b"ok\n", "{log}");
+            assert!(
+                log.lines()
+                    .any(|line| line.trim_end().ends_with(&format!("kex: algorithm: {expected}"))),
+                "proxy {proxy}, expected {expected}: {log}"
+            );
+        }
+    }
 }
 
 /// Every key exchange method the client offers, each alone, served to OpenSSH's client.
