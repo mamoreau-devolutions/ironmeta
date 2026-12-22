@@ -8,9 +8,10 @@ use ironsmb_crypto::{Cipher, EncryptionKey, PreauthHash, SessionKeys, SigningAlg
 use ironsmb_pdu::fscc::fsctl;
 use ironsmb_pdu::{
     Capabilities, CipherId, Command, Dialect, ErrorResponse, FLAGS_OFFSET, FrameKind, HashAlgorithm, Header,
-    HeaderFlags, IoctlResponse, Message, NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus, ReadCursor,
-    RequestBody, ResponseBody, SecurityMode, SequenceWindow, SessionFlags, SessionSetupFlags, SessionSetupRequest,
-    SessionSetupResponse, ValidateNegotiateInfoResponse, chain_compound, split_compound,
+    HeaderFlags, IoctlRequest, IoctlResponse, Message, NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus,
+    ReadCursor, RequestBody, ResponseBody, SecurityMode, SequenceWindow, SessionFlags, SessionSetupFlags,
+    SessionSetupRequest, SessionSetupResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
+    chain_compound, split_compound,
 };
 
 /// Credits a client may hold at once.
@@ -138,8 +139,10 @@ pub enum Event {
     Close(&'static str),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Negotiated {
+    /// What the client offered, without its contexts.
+    offer: ValidateNegotiateInfoRequest,
     dialect: Dialect,
     cipher: Option<Cipher>,
     signing: SigningAlgorithm,
@@ -174,7 +177,7 @@ pub struct Terminator {
 impl core::fmt::Debug for Terminator {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Terminator")
-            .field("dialect", &self.negotiated.map(|n| n.dialect))
+            .field("dialect", &self.negotiated.as_ref().map(|n| n.dialect))
             .field("sessions", &self.sessions.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
@@ -200,12 +203,12 @@ impl Terminator {
 
     /// The negotiated dialect, once the client negotiated.
     pub fn dialect(&self) -> Option<Dialect> {
-        self.negotiated.map(|n| n.dialect)
+        self.negotiated.as_ref().map(|n| n.dialect)
     }
 
     /// Largest read and write the client was offered.
     pub fn max_io_size(&self) -> u32 {
-        self.negotiated.map_or(65536, |n| n.max_io)
+        self.negotiated.as_ref().map_or(65536, |n| n.max_io)
     }
 
     /// A frame from the client (without its 4-byte header).
@@ -288,7 +291,7 @@ impl Terminator {
             };
             // [MS-SMB2] 3.3.5.2.5: the charge covers the payload.
             if body.credit_charge() > header.credit_charge.max(1)
-                && self.negotiated.is_some_and(|n| n.dialect >= Dialect::SMB_2_1)
+                && self.negotiated.as_ref().is_some_and(|n| n.dialect >= Dialect::SMB_2_1)
             {
                 events.push(Event::Send(self.error(
                     &header,
@@ -312,6 +315,7 @@ impl Terminator {
                         events.push(Event::Send(frame));
                     }
                 }
+                Local::Close(reason) => return Err(reason),
                 Local::Forward(user) => {
                     let mut header = header;
                     header.credits = credits;
@@ -356,7 +360,10 @@ impl Terminator {
         if matches!(body, RequestBody::TreeConnect(_))
             && !encrypted
             && !header.flags.contains(HeaderFlags::SIGNED)
-            && self.negotiated.is_some_and(|n| n.dialect == Dialect::SMB_3_1_1)
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| n.dialect == Dialect::SMB_3_1_1)
         {
             return Local::Answer(fail(NtStatus::ACCESS_DENIED));
         }
@@ -374,7 +381,7 @@ impl Terminator {
             // The session goes once its answer is signed.
             RequestBody::Logoff => Local::Answer(Ok(ResponseBody::Logoff)),
             RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::VALIDATE_NEGOTIATE_INFO => {
-                Local::Answer(self.validate_negotiate(ioctl.file_id))
+                self.validate_negotiate(ioctl)
             }
             // The proxy offers no multichannel: the interfaces are those of the proxy, not of the server.
             RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::QUERY_NETWORK_INTERFACE_INFO => {
@@ -462,6 +469,12 @@ impl Terminator {
             config.max_io_size.min(65536)
         };
         self.negotiated = Some(Negotiated {
+            offer: ValidateNegotiateInfoRequest {
+                capabilities: request.capabilities,
+                guid: request.client_guid,
+                security_mode: request.security_mode,
+                dialects: request.dialects.clone(),
+            },
             dialect,
             cipher,
             signing: SigningAlgorithm::for_dialect(dialect, signing_id),
@@ -494,7 +507,7 @@ impl Terminator {
         header: &Header,
         request: &SessionSetupRequest,
     ) -> Result<ResponseBody, NtStatus> {
-        let negotiated = self.negotiated.ok_or(NtStatus::INVALID_PARAMETER)?;
+        let negotiated = self.negotiated.clone().ok_or(NtStatus::INVALID_PARAMETER)?;
         if request.flags.contains(SessionSetupFlags::BINDING) {
             return Err(NtStatus::REQUEST_NOT_ACCEPTED);
         }
@@ -585,11 +598,20 @@ impl Terminator {
         }
     }
 
-    fn validate_negotiate(&self, file_id: ironsmb_pdu::FileId) -> Result<ResponseBody, NtStatus> {
-        let negotiated = self.negotiated.ok_or(NtStatus::INVALID_PARAMETER)?;
-        Ok(ResponseBody::Ioctl(IoctlResponse {
+    /// The connection ends when somebody changed the NEGOTIATE on its way ([MS-SMB2] 3.3.5.15.12).
+    fn validate_negotiate(&self, request: &IoctlRequest) -> Local {
+        let Some(negotiated) = &self.negotiated else {
+            return Local::Answer(fail(NtStatus::INVALID_PARAMETER));
+        };
+        if negotiated.dialect == Dialect::SMB_3_1_1 {
+            return Local::Close("VALIDATE_NEGOTIATE_INFO on 3.1.1");
+        }
+        if ValidateNegotiateInfoRequest::decode(&request.input).ok().as_ref() != Some(&negotiated.offer) {
+            return Local::Close("VALIDATE_NEGOTIATE_INFO mismatch");
+        }
+        Local::Answer(Ok(ResponseBody::Ioctl(IoctlResponse {
             ctl_code: fsctl::VALIDATE_NEGOTIATE_INFO,
-            file_id,
+            file_id: request.file_id,
             input: Vec::new(),
             output: ValidateNegotiateInfoResponse {
                 capabilities: negotiated.capabilities,
@@ -598,7 +620,7 @@ impl Terminator {
                 dialect: negotiated.dialect,
             }
             .encode(),
-        }))
+        })))
     }
 
     /// Encodes and protects a local answer; follows the preauth hash and the session setup.
@@ -695,7 +717,7 @@ impl Terminator {
                 .encrypt(session_id, &messages.concat())
                 .map_err(|_| "encryption failed");
         }
-        if force_sign || session.signing_required || self.negotiated.is_some_and(|n| n.dialect.is_smb3()) {
+        if force_sign || session.signing_required || self.negotiated.as_ref().is_some_and(|n| n.dialect.is_smb3()) {
             for message in &mut messages {
                 let flags = u32::from_le_bytes([
                     message[FLAGS_OFFSET],
@@ -788,6 +810,8 @@ impl Terminator {
 }
 
 enum Local {
+    /// End the connection.
+    Close(&'static str),
     Answer(Result<ResponseBody, NtStatus>),
     Forward(String),
 }

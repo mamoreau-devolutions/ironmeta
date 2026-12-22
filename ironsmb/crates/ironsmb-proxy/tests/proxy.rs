@@ -14,11 +14,11 @@ use ironsmb_proxy::{
 };
 use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
-use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess};
+use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess, fsctl};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, CloseResponse, Command, CompletionFilter,
-    CreateRequest, CreateResponse, Dialect, FileId, Header, HeaderFlags, IoctlRequest, Message, NtStatus, ReadRequest,
-    RequestBody, ResponseBody, TreeConnectRequest, chain_compound,
+    CreateRequest, CreateResponse, Dialect, FileId, Header, HeaderFlags, IoctlFlags, IoctlRequest, Message, NtStatus,
+    ReadRequest, RequestBody, ResponseBody, TreeConnectRequest, ValidateNegotiateInfoRequest, chain_compound,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
 use raw::RawClient;
@@ -1240,5 +1240,45 @@ async fn reoriginate_refuses_unsigned_tree_connects() {
     assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::ACCESS_DENIED]);
     drop(client);
     finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// [MS-SMB2] 3.3.5.15.12: a client whose NEGOTIATE was changed on its way, to make it settle for less, is ended.
+#[tokio::test]
+async fn reoriginate_ends_clients_whose_negotiation_was_changed() {
+    let backend = backend(|c| c).await;
+    for changed in [false, true] {
+        let policy = Policy::new().allow_any_share();
+        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+        let config = patient(ClientConfig::default()).with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_3_0_2);
+        let mut client = RawClient::connect(proxy, config).await;
+        client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+        let mut offer = ValidateNegotiateInfoRequest {
+            capabilities: client.info.client_capabilities,
+            guid: client.info.client_guid,
+            security_mode: client.info.client_security_mode,
+            dialects: client.info.offered_dialects.clone(),
+        };
+        if changed {
+            offer.dialects.push(Dialect::SMB_3_1_1);
+        }
+        let header = client.header(Command::Ioctl);
+        let body = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: fsctl::VALIDATE_NEGOTIATE_INFO,
+            file_id: FileId::RELATED,
+            input: offer.encode().unwrap(),
+            max_output_response: 24,
+            max_input_response: 0,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        client.send_encrypted(vec![(header, body)]).await;
+        if changed {
+            assert!(client.receive().await.is_none(), "the connection ends");
+        } else {
+            assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+        }
+        drop(client);
+        finish(task).await;
+    }
     backend.handle.shutdown().await;
 }
