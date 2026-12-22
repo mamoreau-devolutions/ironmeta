@@ -42,13 +42,22 @@ impl Allow {
         Self::Only(patterns.into_iter().map(Into::into).collect())
     }
 
-    /// Whether `value` is let through.
+    /// Whether `value` is let through. [`Only`](Self::Only) never lets a NUL through: a server written in C may
+    /// take what comes before it for the whole value.
     pub fn allows(&self, value: &str) -> bool {
         match self {
             Self::All => true,
             Self::Nothing => false,
-            Self::Only(patterns) => patterns.iter().any(|pattern| wildcard_match(pattern, value)),
+            Self::Only(patterns) => {
+                !value.contains('\0') && patterns.iter().any(|pattern| wildcard_match(pattern, value))
+            }
         }
+    }
+
+    /// Whether the socket path `path` is let through: patterns do not vouch for one with `..`, which leads
+    /// `/run/app/../docker.sock` out of `/run/app/*`.
+    fn allows_socket(&self, path: &str) -> bool {
+        self.allows(path) && (*self == Self::All || !has_parent(path))
     }
 }
 
@@ -202,7 +211,8 @@ impl ProxyPolicy {
     }
 
     /// Local port forwarding (`direct-tcpip`), matched against `host:port` of the destination, as the client
-    /// names it (`db.internal:5432`, `10.0.0.*:*`, `*:443`).
+    /// names it (`db.internal:5432`, `*.internal:443`, `*:443`). It is text, resolved by the server: `10.0.0.*:*`
+    /// also lets the name `10.0.0.example.com` through, wherever that leads.
     #[must_use]
     pub fn with_local_forwarding(mut self, destinations: Allow) -> Self {
         self.local_forwarding = destinations;
@@ -260,7 +270,7 @@ impl ProxyPolicy {
                 .local_forwarding
                 .allows(&format!("{host_to_connect}:{port_to_connect}")),
             ChannelType::ForwardedTcpip { .. } => self.remote_forwarding != Allow::Nothing,
-            ChannelType::DirectStreamlocal { socket_path } => self.streamlocal.allows(socket_path),
+            ChannelType::DirectStreamlocal { socket_path } => self.streamlocal.allows_socket(socket_path),
             ChannelType::ForwardedStreamlocal { .. } => self.streamlocal != Allow::Nothing,
             ChannelType::Other { name, .. } if name == super::AGENT_CHANNEL => self.agent_forwarding,
             _ => self.other,
@@ -296,7 +306,7 @@ impl ProxyPolicy {
                 .remote_forwarding
                 .allows(&format!("{address_to_bind}:{port_to_bind}")),
             GlobalRequestKind::CancelTcpipForward { .. } => true,
-            GlobalRequestKind::StreamlocalForward { socket_path } => self.streamlocal.allows(socket_path),
+            GlobalRequestKind::StreamlocalForward { socket_path } => self.streamlocal.allows_socket(socket_path),
             GlobalRequestKind::CancelStreamlocalForward { .. } => true,
             GlobalRequestKind::Other { name, .. } => self.other || HARMLESS_GLOBAL_REQUESTS.contains(&name.as_str()),
             _ => self.other,
@@ -313,8 +323,10 @@ impl Default for ProxyPolicy {
 /// Which SFTP operations a client may run: all, or only those that do not change anything
 /// ([`read_only`](Self::read_only)), and only on paths under some directories ([`with_roots`](Self::with_roots)).
 ///
-/// Paths are compared as text once `.` and `..` are resolved; symbolic links on the server are not followed,
-/// so a link under a root that points out of it is not caught here. Requests naming a path relative to the
+/// Paths are compared as text; symbolic links on the server are not followed, so a link under a root that points
+/// out of it is not caught here. Under roots, paths and link targets with a `..` are refused: after a symbolic
+/// link, or once a link or directory is moved, it leads elsewhere than its text says. (Clients usually have the
+/// server resolve them first, with `REALPATH`.) Requests naming a path relative to the
 /// session's starting directory are refused under roots unless [`with_home`](Self::with_home) says what that
 /// directory is. Extensions this crate does not know are refused under either restriction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +443,9 @@ impl SftpPolicy {
         if self.roots.is_none() {
             return true;
         }
+        if has_parent(target) || target.contains('\0') {
+            return false;
+        }
         let links = readings(link, self.home.as_deref());
         !links.is_empty()
             && links.iter().all(|link| {
@@ -448,6 +463,9 @@ impl SftpPolicy {
     fn allows_path(&self, path: &str) -> bool {
         if self.roots.is_none() {
             return true;
+        }
+        if has_parent(path) || path.contains('\0') {
+            return false;
         }
         self.all_under_roots(&readings(path, self.home.as_deref()))
     }
@@ -474,6 +492,11 @@ impl Default for SftpPolicy {
     fn default() -> Self {
         Self::allow_all()
     }
+}
+
+/// Whether a component of `path` is `..`, on Unix or Windows.
+fn has_parent(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == "..")
 }
 
 /// Every path a server may take `path` for, normalized; none when it is relative without a `base`. A backslash
@@ -744,6 +767,58 @@ mod tests {
             target: "../x".to_owned(),
         }));
         assert!(!policy.allows(&open("/srv/share/a\\..\\..\\x", OpenFlags::READ)));
+    }
+
+    /// Round 12 bug: `..` was resolved as text, but a server follows links first. With `/srv/share/x/y/d` a link
+    /// to `/srv/share`, or a relative link moved up, a client could leave the roots.
+    #[test]
+    fn parents_do_not_leave_the_roots_through_links() {
+        let policy = SftpPolicy::allow_all()
+            .with_roots(["/srv/share"])
+            .with_home("/srv/share/a/u");
+        for path in [
+            "/srv/share/x/y/d/../../etc/passwd",
+            "/srv/share/x/y/d\\..\\..\\etc",
+            "../../x",
+            "/srv/share/x\0y",
+        ] {
+            assert!(!policy.allows(&open(path, OpenFlags::READ)), "{path}");
+        }
+        assert!(policy.allows(&open("/srv/share/..x/y..", OpenFlags::READ)));
+        let symlink = |link: &str, target: &str| Request::Symlink {
+            link: link.to_owned(),
+            target: target.to_owned(),
+        };
+        assert!(!policy.allows(&symlink("/srv/share/x/y/l", "../../passwd")));
+        assert!(policy.allows(&symlink("/srv/share/x/y/l", "/srv/share/f")));
+        assert!(SftpPolicy::allow_all().allows(&symlink("/x/l", "../f")));
+    }
+
+    /// Round 12 bug: `/run/app/*` let `/run/app/../docker.sock` through.
+    #[test]
+    fn parents_do_not_leave_a_socket_pattern() {
+        let policy = ProxyPolicy::deny_all().with_streamlocal_forwarding(Allow::only(["/run/app/*"]));
+        for (path, allowed) in [
+            ("/run/app/web.sock", true),
+            ("/run/app/../docker.sock", false),
+            ("/run/docker.sock\0/run/app/x", false),
+        ] {
+            let open = ChannelType::DirectStreamlocal {
+                socket_path: path.to_owned(),
+            };
+            let bind = GlobalRequestKind::StreamlocalForward {
+                socket_path: path.to_owned(),
+            };
+            assert_eq!(policy.allows_channel_open(&open), allowed, "{path}");
+            assert_eq!(policy.allows_global_request(&bind), allowed, "{path}");
+        }
+    }
+
+    /// Round 12 bug: a NUL hid the rest of a value from a server that stops at it.
+    #[test]
+    fn patterns_do_not_match_a_nul() {
+        assert!(!Allow::only(["*.corp:5432"]).allows("evil.example\0.corp:5432"));
+        assert!(Allow::All.allows("x\0"));
     }
 
     #[test]

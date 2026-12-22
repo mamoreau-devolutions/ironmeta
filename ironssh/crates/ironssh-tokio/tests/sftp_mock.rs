@@ -362,10 +362,6 @@ async fn a_read_only_policy_through_the_proxy() {
     let sftp = client.sftp().await.expect("sftp");
 
     assert_eq!(sftp.read_file("/share/report.txt").await.expect("read"), b"quarterly");
-    assert_eq!(
-        sftp.read_file("/share/../share/report.txt").await.expect("read"),
-        b"quarterly"
-    );
     let names: Vec<String> = sftp
         .read_dir("/share")
         .await
@@ -377,6 +373,10 @@ async fn a_read_only_policy_through_the_proxy() {
     let denied = StatusCode::PERMISSION_DENIED;
     assert_eq!(code(sftp.read_file("/secret.txt").await), denied);
     assert_eq!(code(sftp.read_file("/share/../secret.txt").await), denied);
+    // Only the server knows where a `..` leads: `REALPATH` tells.
+    assert_eq!(code(sftp.read_file("/share/../share/report.txt").await), denied);
+    let resolved = sftp.realpath("/share/../share/report.txt").await.expect("realpath");
+    assert_eq!(sftp.read_file(&resolved).await.expect("read"), b"quarterly");
     assert_eq!(code(sftp.write_file("/share/new.txt", b"x").await), denied);
     assert_eq!(code(sftp.remove("/share/report.txt").await), denied);
     assert_eq!(code(sftp.posix_rename("/share/report.txt", "/share/r").await), denied);

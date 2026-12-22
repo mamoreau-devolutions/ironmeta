@@ -163,9 +163,11 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   binds as wildcard allow lists, and `SftpPolicy` (read-only, roots). It fails closed where it can: unknown
   channel types and requests are refused under `deny_all` (window changes, signals and keepalives always
   pass), commands with line breaks never match, and SFTP extensions it cannot decode are refused once any
-  SFTP restriction is set. SFTP paths are checked lexically after resolving `.` and `..` (relative ones
-  only against a configured home); the server's symbolic links are not followed, so roots confine names,
-  not what a link under them points to. Handle operations (read, write, readdir) are judged at the open.
+  SFTP restriction is set. Under roots, SFTP paths are checked lexically (relative ones only against
+  a configured home), and paths and link targets with a `..` are refused: past a symbolic link the client
+  made, or once a link is moved, only the server knows where it leads (`REALPATH`, always let through,
+  tells). Links are not followed, so roots confine names, not what a link already under them points to.
+  Socket patterns do not match a path with `..` either. Handle operations (read, write, readdir) are judged at the open.
 - Agent channels from the server have no session in the protocol; they go back through the client
   session that last asked for agent forwarding.
 
