@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>PowerShell remoting messages (MS-PSRP), without I/O: CLIXML values, fragmentation, session keys, and the out-of-process framing.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+  </ItemGroup>
+
+</Project>

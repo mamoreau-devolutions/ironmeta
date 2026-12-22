@@ -1,0 +1,357 @@
+using System.Globalization;
+using System.Text;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace Devolutions.IronPosh.Psrp;
+
+/// <summary>Reads CLIXML (MS-PSRP 2.2.5). Everything wrong in it is a <see cref="PsrpException"/>.</summary>
+public static class ClixmlReader
+{
+    /// <summary>How deep objects may be inside one another, in one document.</summary>
+    public const int MaxDepth = 100;
+
+    /// <summary>
+    /// As deep as elements get with <see cref="MaxDepth"/> objects: each may have a property list or a dictionary entry
+    /// around it.
+    /// </summary>
+    private const int MaxElementDepth = (MaxDepth * 3) + 3;
+
+    private const NumberStyles Integer = NumberStyles.AllowLeadingSign;
+
+    /// <summary>Reads the value of a message, in UTF-8.</summary>
+    /// <param name="utf8">The element.</param>
+    /// <param name="key">
+    /// The session key; without it, secure strings stay encrypted (<see cref="PsSecureString.IsEncrypted"/>).
+    /// </param>
+    /// <exception cref="PsrpException">The data is not CLIXML, or a secure string has another key.</exception>
+    public static PsValue Read(ReadOnlyMemory<byte> utf8, SessionKey? key = null)
+    {
+        string text;
+        try
+        {
+            // UTF-8, whatever a declaration says. Some peers start with a byte order mark.
+            var bytes = utf8.Span;
+            text = new UTF8Encoding(false, throwOnInvalidBytes: true)
+                .GetString(bytes.StartsWith(Encoding.UTF8.Preamble) ? bytes[Encoding.UTF8.Preamble.Length..] : bytes);
+        }
+        catch (DecoderFallbackException e)
+        {
+            throw new PsrpException("the CLIXML is not in UTF-8", e);
+        }
+
+        return Read(text, key);
+    }
+
+    /// <inheritdoc cref="Read(ReadOnlyMemory{byte}, SessionKey)"/>
+    public static PsValue Read(string text, SessionKey? key = null) => new Reader(key).ReadValue(Parse(text), 0);
+
+    /// <summary>
+    /// Reads a whole document, as <c>Export-Clixml</c> and the redirected streams of <c>powershell.exe</c> have them: an
+    /// <c>Objs</c> element, with the values in it. A line <c>#&lt; CLIXML</c> before it is skipped.
+    /// </summary>
+    /// <exception cref="PsrpException">The text is not CLIXML.</exception>
+    public static IReadOnlyList<PsValue> ReadDocument(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        var root = Parse(text.StartsWith("#< CLIXML", StringComparison.Ordinal) ? text["#< CLIXML".Length..].TrimStart() : text);
+        if (root.Name.LocalName != "Objs")
+        {
+            throw new PsrpException("the CLIXML document has no Objs element");
+        }
+
+        var reader = new Reader(null);
+        return [.. root.Elements().Select(e => reader.ReadValue(e, 0))];
+    }
+
+    private static XElement Parse(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        try
+        {
+            using var reader = XmlReader.Create(new StringReader(text), new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+
+                // PowerShell writes some characters that XML 1.0 does not allow, as references.
+                CheckCharacters = false,
+            });
+            using var bounded = new BoundedReader(reader, MaxElementDepth);
+            return XElement.Load(bounded, LoadOptions.PreserveWhitespace);
+        }
+        catch (XmlException e)
+        {
+            throw new PsrpException($"the CLIXML is not well-formed: {e.Message}", e);
+        }
+    }
+
+    private static string Text(XElement element) => element.HasElements
+        ? throw new PsrpException($"the CLIXML element {element.Name.LocalName} has elements in it")
+        : element.Value;
+
+    private sealed class Reader(SessionKey? key)
+    {
+        private readonly Dictionary<string, PsObject> _objects = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string[]> _types = new(StringComparer.Ordinal);
+
+        public PsValue ReadValue(XElement element, int depth)
+        {
+            var name = element.Name.LocalName;
+            switch (name)
+            {
+                case "Obj":
+                    return ReadObject(element, depth);
+                case "Ref":
+                    var number = Number(element);
+                    return _objects.TryGetValue(number, out var o)
+                        ? o
+                        : throw new PsrpException($"the CLIXML refers to an object {number} that is not there");
+                default:
+                    return TryReadPrimitive(element) ?? throw new PsrpException($"unknown CLIXML element {name}");
+            }
+        }
+
+        private PsObject ReadObject(XElement element, int depth)
+        {
+            if (depth >= MaxDepth)
+            {
+                throw new PsrpException($"the CLIXML has more than {MaxDepth} objects inside one another");
+            }
+
+            // What the object is comes from its content, which may refer to the object itself.
+            var content = element.Elements().FirstOrDefault(e =>
+                e.Name.LocalName == "DCT" || ClixmlElements.Collection(e.Name.LocalName) is not null);
+            var result = content is null ? new PsObject()
+                : ClixmlElements.Collection(content.Name.LocalName) is { } kind ? new PsCollection { Kind = kind }
+                : new PsDictionary();
+            if (element.Attribute("RefId") is { } id)
+            {
+                _objects[id.Value] = result;
+            }
+
+            foreach (var child in element.Elements())
+            {
+                switch (child.Name.LocalName)
+                {
+                    case "TN":
+                        result.TypeNames = ReadTypeNames(child);
+                        break;
+                    case "TNRef":
+                        var number = Number(child);
+                        result.TypeNames = _types.TryGetValue(number, out var names)
+                            ? names
+                            : throw new PsrpException($"the CLIXML refers to a type {number} that is not there");
+                        break;
+                    case "ToString":
+                        result.DisplayText = ClixmlText.Decode(Text(child));
+                        break;
+                    case "Props":
+                        ReadProperties(child, result, areAdapted: true, depth);
+                        break;
+                    case "MS":
+                        ReadProperties(child, result, areAdapted: false, depth);
+                        break;
+                    default:
+                        if (child == content)
+                        {
+                            ReadContent(child, result, depth);
+                        }
+                        else if (TryReadPrimitive(child) is { } value)
+                        {
+                            result.BaseValue = value;
+                        }
+
+                        // An element that is not known is no reason to lose the rest.
+                        break;
+                }
+            }
+
+            return result;
+        }
+
+        private void ReadContent(XElement element, PsObject result, int depth)
+        {
+            if (result is PsCollection collection)
+            {
+                foreach (var item in element.Elements())
+                {
+                    collection.Add(ReadValue(item, depth + 1));
+                }
+
+                return;
+            }
+
+            var dictionary = (PsDictionary)result;
+            foreach (var entry in element.Elements().Where(e => e.Name.LocalName == "En"))
+            {
+                PsValue? entryKey = null;
+                PsValue? entryValue = null;
+                foreach (var part in entry.Elements())
+                {
+                    switch (part.Attribute("N")?.Value)
+                    {
+                        case "Key":
+                            entryKey = ReadValue(part, depth + 1);
+                            break;
+                        case "Value":
+                            entryValue = ReadValue(part, depth + 1);
+                            break;
+                    }
+                }
+
+                if (entryKey is null || entryValue is null)
+                {
+                    throw new PsrpException("a dictionary entry of the CLIXML has no key or no value");
+                }
+
+                dictionary.Set(entryKey, entryValue);
+            }
+        }
+
+        private void ReadProperties(XElement element, PsObject result, bool areAdapted, int depth)
+        {
+            foreach (var child in element.Elements())
+            {
+                var name = ClixmlText.Decode(child.Attribute("N")?.Value ?? "");
+                result.Properties.Set(new PsProperty(name, ReadValue(child, depth + 1), areAdapted));
+            }
+        }
+
+        private string[] ReadTypeNames(XElement element)
+        {
+            var names = element.Elements().Where(e => e.Name.LocalName == "T").Select(e => ClixmlText.Decode(Text(e)))
+                .ToArray();
+            if (element.Attribute("RefId") is { } id)
+            {
+                _types[id.Value] = names;
+            }
+
+            return names;
+        }
+
+        private static string Number(XElement element) => element.Attribute("RefId")?.Value
+            ?? throw new PsrpException($"the CLIXML element {element.Name.LocalName} has no RefId");
+
+        /// <summary>Null when the element is not a primitive.</summary>
+        private PsValue? TryReadPrimitive(XElement element)
+        {
+            var name = element.Name.LocalName;
+            if (name == "SS")
+            {
+                var bytes = ReadBase64(element);
+                return key is null ? PsSecureString.FromCipherText(bytes) : key.Decrypt(bytes);
+            }
+
+            if (ClixmlElements.Primitive(name) is not { } kind)
+            {
+                return null;
+            }
+
+            switch (kind)
+            {
+                case PsPrimitiveKind.Null:
+                    return PsValue.Null;
+                case PsPrimitiveKind.String or PsPrimitiveKind.ScriptBlock or PsPrimitiveKind.Uri or PsPrimitiveKind.Xml:
+                    return new PsPrimitive(kind, ClixmlText.Decode(Text(element)));
+                case PsPrimitiveKind.Bytes:
+                    return ReadBase64(element);
+            }
+
+            var text = Text(element).Trim();
+            var culture = CultureInfo.InvariantCulture;
+            object? value = kind switch
+            {
+                PsPrimitiveKind.Boolean => text switch
+                {
+                    "true" or "1" => true,
+                    "false" or "0" => false,
+                    _ => null,
+                },
+                PsPrimitiveKind.Char => ushort.TryParse(text, Integer, culture, out var v) ? (char)v : null,
+                PsPrimitiveKind.Byte => byte.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.SByte => sbyte.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.UInt16 => ushort.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.Int16 => short.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.UInt32 => uint.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.Int32 => int.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.UInt64 => ulong.TryParse(text, Integer, culture, out var v) ? v : null,
+                PsPrimitiveKind.Int64 => long.TryParse(text, Integer, culture, out var v) ? v : null,
+                _ => text,
+            };
+            return value is null
+                ? throw new PsrpException($"the CLIXML element {name} has no valid value")
+                : new PsPrimitive(kind, value);
+        }
+
+        private static byte[] ReadBase64(XElement element)
+        {
+            try
+            {
+                return Convert.FromBase64String(Text(element));
+            }
+            catch (FormatException e)
+            {
+                throw new PsrpException($"the CLIXML element {element.Name.LocalName} is not in base64", e);
+            }
+        }
+    }
+
+    /// <summary>Stops at elements too deep, before a tree is made of them.</summary>
+    private sealed class BoundedReader(XmlReader inner, int maxDepth) : XmlReader
+    {
+        public override bool Read()
+        {
+            var isRead = inner.Read();
+            return !isRead || inner.Depth <= maxDepth
+                ? isRead
+                : throw new PsrpException("the elements of the CLIXML are too deep inside one another");
+        }
+
+        public override int AttributeCount => inner.AttributeCount;
+
+        public override string BaseURI => inner.BaseURI;
+
+        public override int Depth => inner.Depth;
+
+        public override bool EOF => inner.EOF;
+
+        public override bool IsEmptyElement => inner.IsEmptyElement;
+
+        public override string LocalName => inner.LocalName;
+
+        public override string NamespaceURI => inner.NamespaceURI;
+
+        public override XmlNameTable NameTable => inner.NameTable;
+
+        public override XmlNodeType NodeType => inner.NodeType;
+
+        public override string Prefix => inner.Prefix;
+
+        public override ReadState ReadState => inner.ReadState;
+
+        public override string Value => inner.Value;
+
+        public override string GetAttribute(int i) => inner.GetAttribute(i);
+
+        public override string? GetAttribute(string name) => inner.GetAttribute(name);
+
+        public override string? GetAttribute(string name, string? namespaceURI) => inner.GetAttribute(name, namespaceURI);
+
+        public override string? LookupNamespace(string prefix) => inner.LookupNamespace(prefix);
+
+        public override bool MoveToAttribute(string name) => inner.MoveToAttribute(name);
+
+        public override bool MoveToAttribute(string name, string? ns) => inner.MoveToAttribute(name, ns);
+
+        public override bool MoveToElement() => inner.MoveToElement();
+
+        public override bool MoveToFirstAttribute() => inner.MoveToFirstAttribute();
+
+        public override bool MoveToNextAttribute() => inner.MoveToNextAttribute();
+
+        public override bool ReadAttributeValue() => inner.ReadAttributeValue();
+
+        public override void ResolveEntity() => inner.ResolveEntity();
+    }
+}
