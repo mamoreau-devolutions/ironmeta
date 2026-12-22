@@ -1,0 +1,350 @@
+using System.Globalization;
+using System.Net;
+using System.Text;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Security;
+using Xunit;
+
+namespace Devolutions.IronLdap.Tests.Client;
+
+/// <summary>
+/// The client against a domain controller. Skipped unless <c>IRONLDAP_TEST_SERVER</c> (host or host:port),
+/// <c>IRONLDAP_TEST_USER</c> (DOMAIN\user) and <c>IRONLDAP_TEST_PASSWORD</c> are set, as for the Rust tests;
+/// <c>IRONLDAP_TEST_LDAPS_PORT</c> and <c>IRONLDAP_TEST_KDC_PROXY</c> are optional.
+/// </summary>
+public class LiveTests
+{
+    private static readonly string? Server = Variable("IRONLDAP_TEST_SERVER");
+    private static readonly string User = Variable("IRONLDAP_TEST_USER") ?? "";
+    private static readonly string Password = Variable("IRONLDAP_TEST_PASSWORD") ?? "";
+
+    private static string Host => Server!.Split(':')[0];
+
+    private static string Domain => User.Split('\\')[0];
+
+    private static string Account => User.Split('\\')[^1];
+
+    private static LdapClientOptions Options
+    {
+        get
+        {
+            Skip.If(Server is null || User.Length == 0 || Password.Length == 0, "no domain controller to test with");
+            return new LdapClientOptions
+            {
+                ServerName = Host,
+                Port = Server.Split(':') is [_, var port] ? int.Parse(port, CultureInfo.InvariantCulture) : null,
+            };
+        }
+    }
+
+    private static LdapClientOptions Ldaps => Options with
+    {
+        Tls = LdapTlsMode.Ldaps,
+        Port = int.Parse(Variable("IRONLDAP_TEST_LDAPS_PORT") ?? "636", CultureInfo.InvariantCulture),
+        TlsOptions = new LdapTlsOptions { TrustServerCertificate = true },
+    };
+
+    private static LdapClientOptions StartTls => Options with
+    {
+        Tls = LdapTlsMode.StartTls,
+        TlsOptions = new LdapTlsOptions { TrustServerCertificate = true },
+    };
+
+    private static LdapAuthentication Simple => LdapAuthentication.Simple(User, Password);
+
+    [SkippableFact]
+    public async Task NtlmSealedPagedSearch()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        Assert.True(client.HasSaslLayer);
+        var request = new SearchRequest(
+            await BaseAsync(client),
+            SearchScope.WholeSubtree,
+            Filter.Parse("(objectClass=user)"),
+            "sAMAccountName");
+        var paged = client.SearchPaged(request, 3);
+        var entries = 0;
+        await foreach (var item in paged)
+        {
+            if (item is SearchItem.Entry { Value: var entry })
+            {
+                Assert.NotNull(entry.Attribute("sAMAccountName"));
+                if (entries++ % 3 == 0)
+                {
+                    await AssertIdentityAsync(client);
+                }
+            }
+        }
+
+        Assert.True(entries >= 3 && paged.Pages >= 2, $"{entries} users in {paged.Pages} pages");
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => AssertIdentityAsync(client)));
+    }
+
+    [SkippableTheory]
+    [InlineData(SaslMechanism.GssSpnego)]
+    [InlineData(SaslMechanism.Gssapi)]
+    public async Task KerberosSealed(SaslMechanism mechanism)
+    {
+        var options = Options with { SaslMechanism = mechanism };
+        var kerberos = await KerberosAsync($"tcp://{Host}:88");
+        await using var client = await LdapClient.ConnectAsync(options with { Authentication = kerberos });
+        Assert.True(client.HasSaslLayer);
+        await AssertIdentityAsync(client);
+    }
+
+    [SkippableFact]
+    public async Task KerberosThroughTheKdcProxy()
+    {
+        _ = Options;
+        var proxy = Variable("IRONLDAP_TEST_KDC_PROXY");
+        Skip.If(proxy is null, "no KDC proxy");
+        await using var client = await LdapClient.ConnectAsync(
+            Options with { Authentication = await KerberosAsync(proxy) });
+        await AssertIdentityAsync(client);
+    }
+
+    [SkippableFact]
+    public async Task TlsBinds()
+    {
+        foreach (var options in new[] { StartTls, Ldaps })
+        {
+            // NTLM with the channel binding of the server's certificate.
+            foreach (var authentication in new[] { Simple, Ntlm(), await KerberosAsync($"tcp://{Host}:88") })
+            {
+                await using var client = await LdapClient.ConnectAsync(
+                    options with { Authentication = authentication });
+                Assert.True(client.IsTls && !client.HasSaslLayer);
+                await AssertIdentityAsync(client);
+            }
+        }
+    }
+
+    [SkippableFact]
+    public async Task SicilySealed()
+    {
+        var sicily = LdapAuthentication.Sicily(Credentials(User, Password));
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = sicily });
+        Assert.True(client.HasSaslLayer);
+        await AssertIdentityAsync(client);
+    }
+
+    /// <summary>
+    /// A search from the domain root finds the DNS zones only through the references to the application partitions. A
+    /// name outside the forest gets a referral.
+    /// </summary>
+    [SkippableFact]
+    public async Task Referrals()
+    {
+        var options = Options with { Authentication = Ntlm() };
+        await using var client = await LdapClient.ConnectAsync(options);
+        var request = new SearchRequest(
+            await BaseAsync(client),
+            SearchScope.WholeSubtree,
+            Filter.Parse("(objectClass=dnsZone)"),
+            "name");
+        var plain = await client.SearchAsync(request);
+        Assert.NotEmpty(plain.References);
+
+        // The names of the partitions may not resolve here.
+        await using var follower = new ReferralFollower(options)
+        {
+            AddressMap = (_, _) => (options.ServerName, options.PortOrDefault),
+        };
+        var followed = await follower.SearchAsync(client, request);
+        Assert.NotNull(followed.Response);
+        Assert.NotEmpty(followed.Followed);
+        Assert.True(followed.Entries.Count > plain.Entries.Count);
+        Assert.Contains(followed.Entries, e => e.ObjectName.Contains("DnsZones", StringComparison.Ordinal));
+        var outside = new SearchRequest("DC=ironldap-referral,DC=invalid", SearchScope.BaseObject, Filter.MatchAll);
+        var error = await Assert.ThrowsAsync<LdapSearchException>(() => client.SearchAsync(outside));
+        Assert.Contains("ironldap-referral.invalid", error.Referrals![0], StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task Rebind()
+    {
+        await using (var client = await LdapClient.ConnectAsync(Options))
+        {
+            Assert.Equal("", await client.WhoAmIAsync());
+            foreach (var authentication in new[] { Ntlm(), await KerberosAsync($"tcp://{Host}:88") })
+            {
+                await client.BindAsync(authentication);
+                Assert.True(client.HasSaslLayer);
+                await AssertIdentityAsync(client);
+            }
+
+            // The connection survives a refused bind, anonymous and without security layer.
+            var wrong = LdapAuthentication.Sasl(Credentials(User, "not the password"));
+            var error = await Assert.ThrowsAsync<LdapResultException>(() => client.BindAsync(wrong));
+            Assert.Equal(ResultCode.InvalidCredentials, error.ResultCode);
+            Assert.False(client.HasSaslLayer);
+            Assert.Equal("", await client.WhoAmIAsync());
+            await client.BindAsync(Ntlm());
+            await AssertIdentityAsync(client);
+        }
+
+        await using (var client = await LdapClient.ConnectAsync(StartTls with { Authentication = Simple }))
+        {
+            await client.BindAsync(LdapAuthentication.Anonymous);
+            Assert.Equal("", await client.WhoAmIAsync());
+            await client.BindAsync(Ntlm());
+            Assert.False(client.HasSaslLayer);
+            await AssertIdentityAsync(client);
+        }
+    }
+
+    [SkippableFact]
+    public async Task RangedValues()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var group = $"CN=Users,CN=Builtin,{await BaseAsync(client)}";
+        async Task<string[]> Read(string attribute, int? page) =>
+            [.. (await client.ReadAllValuesAsync(group, attribute, page)).Select(Encoding.UTF8.GetString).Order()];
+        var all = await Read("member", null);
+        Assert.True(all.Length >= 2, "the group needs two members for this test");
+        Assert.Equal(all, await Read("member", 1));
+        Assert.Equal(all, await Read("member", 2));
+        Assert.Empty(await Read("mail", 1));
+    }
+
+    /// <summary>
+    /// Creates a disabled user, sets its password and enables it, then changes its password as that user, over sealed
+    /// connections; also sees the changes with a change notification search and with DirSync.
+    /// </summary>
+    [SkippableFact]
+    public async Task PasswordsNotificationsAndDirSync()
+    {
+        var options = Options with { Authentication = Ntlm() };
+        await using var admin = await LdapClient.ConnectAsync(options);
+        var root = await BaseAsync(admin);
+        var stamp = $"{DateTime.UtcNow.Ticks % 1_000_000_000}";
+        var account = $"ilcs{stamp}";
+        var unit = $"OU={account},{root}";
+        var dn = $"CN={account},{unit}";
+        var (first, second) = ($"Ir0n-{stamp}-Aa!", $"Ir0n-{stamp}-Bb?");
+        await admin.AddAsync(new AddRequest(unit, [new PartialAttribute("objectClass", "organizationalUnit")]));
+        try
+        {
+            var everything = new SearchRequest(root, SearchScope.WholeSubtree, Filter.MatchAll, "description");
+            var (_, cookie) = await admin.DirSyncAsync(everything, DirSyncFlags.None);
+            using var watch = admin.Search(
+                new SearchRequest(unit, SearchScope.SingleLevel, Filter.MatchAll, "description"),
+                [Control.Create(new Notification(), true)]);
+            await admin.AddAsync(new AddRequest(
+                dn,
+                [
+                    new PartialAttribute("objectClass", "user"),
+                    new PartialAttribute("sAMAccountName", account),
+                    new PartialAttribute("userAccountControl", "514"),
+                    new PartialAttribute("description", "notified"),
+                ]));
+            var seen = await watch.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(dn, Assert.IsType<SearchItem.Entry>(seen).Value.ObjectName, ignoreCase: true);
+            var (changed, _) = await admin.DirSyncAsync(everything, DirSyncFlags.None, cookie);
+            Assert.Contains(changed, entry => entry.ObjectName.Contains(account, StringComparison.Ordinal));
+
+            await admin.ResetPasswordAsync(dn, first);
+            await admin.ModifyAsync(new ModifyRequest(
+                dn,
+                [new Change(ModifyOperation.Replace, new PartialAttribute("userAccountControl", "512"))]));
+            LdapClientOptions As(string password) => Options with
+            {
+                Authentication = LdapAuthentication.Sasl(Credentials($"{Domain}\\{account}", password)),
+            };
+            await using (var user = await LdapClient.ConnectAsync(As(first)))
+            {
+                Assert.EndsWith(account, await user.WhoAmIAsync(), StringComparison.OrdinalIgnoreCase);
+                var error = await Assert.ThrowsAsync<LdapResultException>(
+                    () => user.ChangePasswordAsync(dn, "not-the-password", second));
+                Assert.Equal(ResultCode.ConstraintViolation, error.ResultCode);
+                await user.ChangePasswordAsync(dn, first, second);
+            }
+
+            await (await LdapClient.ConnectAsync(As(second))).DisposeAsync();
+        }
+        finally
+        {
+            await admin.DeleteAsync(unit, [Control.Create(new TreeDelete(), true)]);
+        }
+    }
+
+    [SkippableFact]
+    public async Task FastBind()
+    {
+        await using var client = await LdapClient.ConnectAsync(Ldaps);
+        await client.FastBindAsync();
+        await client.BindAsync(Simple);
+        Assert.Equal("", await client.WhoAmIAsync());
+        var error = await Assert.ThrowsAsync<LdapResultException>(
+            () => client.BindAsync(LdapAuthentication.Simple(User, "not the password")));
+        Assert.Equal(ResultCode.InvalidCredentials, error.ResultCode);
+        await client.BindAsync(Simple);
+        await Assert.ThrowsAsync<LdapResultException>(() => client.BindAsync(Ntlm()));
+        await using var bound = await LdapClient.ConnectAsync(Ldaps with { Authentication = Ntlm() });
+        error = await Assert.ThrowsAsync<LdapResultException>(() => bound.FastBindAsync());
+        Assert.Equal(ResultCode.UnwillingToPerform, error.ResultCode);
+    }
+
+    /// <summary>
+    /// A batch adds a dynamic object, whose time to live is then refreshed; one that fails changes nothing.
+    /// </summary>
+    [SkippableFact]
+    public async Task BatchesAndDynamicObjects()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var dn = $"CN=ilcs{DateTime.UtcNow.Ticks % 1_000_000_000},CN=Users,{await BaseAsync(client)}";
+        var add = new AddRequest(
+            dn,
+            [
+                new PartialAttribute("objectClass", "contact", "dynamicObject"),
+                new PartialAttribute("entryTTL", "1000"),
+            ]);
+        var failed = await client.BatchAsync([add, new DelRequest($"CN=none,{dn}")]);
+        Assert.NotNull(failed.Failure);
+        var read = new SearchRequest(dn, SearchScope.BaseObject, Filter.MatchAll, "entryTTL");
+        await Assert.ThrowsAsync<LdapSearchException>(() => client.SearchAsync(read));
+        Assert.Null((await client.BatchAsync([add])).Failure);
+        try
+        {
+            Assert.Single((await client.SearchAsync(read)).Entries);
+            Assert.Equal(2000u, await client.RefreshTtlAsync(dn, 2000));
+            Assert.Equal(900u, await client.RefreshTtlAsync(dn, 10));
+        }
+        finally
+        {
+            await client.DeleteAsync(dn);
+        }
+    }
+
+    private static string? Variable(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } value
+        ? value
+        : null;
+
+    private static LdapCredentials Credentials(string user, string password) => new()
+    {
+        Credential = new NetworkCredential(user.Split('\\')[^1], password, user.Split('\\')[0]),
+        Package = SecurityPackage.Ntlm,
+    };
+
+    private static LdapAuthentication Ntlm() => LdapAuthentication.Sasl(Credentials(User, Password));
+
+    private static async Task<LdapAuthentication> KerberosAsync(string kdc)
+    {
+        await using var client = await LdapClient.ConnectAsync(Options);
+        var realm = (await client.ReadRootDseAsync()).KerberosRealm;
+        return LdapAuthentication.Sasl(new LdapCredentials
+        {
+            Credential = new NetworkCredential(Account, Password, realm),
+            Package = SecurityPackage.Kerberos,
+            KdcUrl = new Uri(kdc),
+        });
+    }
+
+    private static async Task<string> BaseAsync(LdapClient client) =>
+        (await client.ReadRootDseAsync()).DefaultNamingContext!;
+
+    private static async Task AssertIdentityAsync(LdapClient client) => Assert.True(
+        $"u:{User}".Equals(await client.WhoAmIAsync(), StringComparison.OrdinalIgnoreCase),
+        "the server identified another user");
+}

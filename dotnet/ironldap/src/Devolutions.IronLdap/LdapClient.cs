@@ -1,0 +1,684 @@
+using System.Net;
+using System.Security.Cryptography;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
+
+namespace Devolutions.IronLdap;
+
+/// <summary>
+/// A connection to an LDAP server. Requests can run concurrently, each response going to its request. Disposing it
+/// sends an unbind request and closes the connection.
+/// </summary>
+public sealed class LdapClient : IAsyncDisposable
+{
+    private readonly LdapClientOptions _options;
+    private readonly Connection _connection;
+    private readonly byte[]? _certificateHash;
+
+    /// <summary>Keeps binds one at a time.</summary>
+    private readonly SemaphoreSlim _binding = new(1, 1);
+
+    private LdapClient(LdapClientOptions options, Connection connection, bool isTls, byte[]? certificateHash)
+    {
+        _options = options;
+        _connection = connection;
+        IsTls = isTls;
+        _certificateHash = certificateHash;
+    }
+
+    /// <summary>Whether TLS protects the connection, here or by whoever opened it.</summary>
+    public bool IsTls { get; }
+
+    /// <summary>Whether a SASL security layer signs and encrypts the messages.</summary>
+    public bool HasSaslLayer => _connection.HasSaslLayer;
+
+    /// <summary>Whether the connection is closed.</summary>
+    public bool IsClosed => _connection.IsClosed;
+
+    /// <summary>Connects, starts TLS and binds, as the options say.</summary>
+    public static async Task<LdapClient> ConnectAsync(
+        LdapClientOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        Check(options);
+        using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+        return await SetUpAsync(
+            async () => await options.Connector
+                .ConnectAsync(options.Host ?? options.ServerName, options.PortOrDefault, timeout.Token)
+                .ConfigureAwait(false),
+            options,
+            timeout).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// As <see cref="ConnectAsync(LdapClientOptions, CancellationToken)"/>, over a connection to the server that the
+    /// caller opened. The client owns the stream, even if this fails.
+    /// </summary>
+    /// <remarks>Reading from the stream must return what has arrived, as usual, not wait to fill the buffer.</remarks>
+    public static async Task<LdapClient> ConnectAsync(
+        ConnectedStream stream,
+        LdapClientOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream.Stream);
+        Check(options);
+        using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+        return await SetUpAsync(() => Task.FromResult(stream), options, timeout).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Binds on this connection, for the first time or again; a SASL bind replaces the security layer.
+    /// </summary>
+    /// <remarks>
+    /// The other operations should wait for the end of the bind (RFC 4511 section 4.2.1): those sent meanwhile run with
+    /// either identity. When the server refuses the bind, the connection is anonymous and, as Active Directory does,
+    /// without security layer. A bind given up before the server's answer (timeout or cancellation), or whose success
+    /// the client does not trust, closes the connection, whose identity nobody knows. Active Directory accepts a new
+    /// SASL bind on a connection with a security layer only when its rootDSE lists
+    /// <c>LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID</c>.
+    /// </remarks>
+    public async Task BindAsync(LdapAuthentication authentication, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(authentication);
+        await _binding.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var bind = await CreateBindAsync(authentication, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await RunBindAsync(bind, cancellationToken).ConfigureAwait(false);
+            }
+            catch (LdapResultException e) when (e.ResultCode == ResultCode.AuthMethodNotSupported
+                && authentication is LdapAuthentication.ExternalBind
+                && _options.Tls == LdapTlsMode.Ldaps)
+            {
+                // Active Directory, whose handshake bound the connection already (MS-ADTS 5.1.1.1.3)? Ask it.
+                if ((await WhoAmIAsync(cancellationToken).ConfigureAwait(false)).Length == 0)
+                {
+                    throw;
+                }
+            }
+        }
+        finally
+        {
+            _binding.Release();
+        }
+    }
+
+    /// <summary>
+    /// Sends any request, whose responses the result reads as they come: for a proxy, or for an operation this class
+    /// has no method for. Refuses what changes the connection itself: binds (<see cref="BindAsync"/>), unbind and
+    /// StartTLS, and abandon (dispose the exchange instead).
+    /// </summary>
+    public LdapExchange Send(ProtocolOp operation, IReadOnlyList<Control>? controls = null)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+        if (Relay.RequestRefusal(operation) is { } reason)
+        {
+            throw new ArgumentException(reason, nameof(operation));
+        }
+
+        return new LdapExchange(_connection, _connection.Send(operation, controls ?? []), _options.OperationTimeout);
+    }
+
+    /// <summary>
+    /// Sends a request and waits for its final response, whatever its result; what comes before it is dropped. Given
+    /// up, by the operation timeout or a cancellation, the request is abandoned: the server may have run it all the
+    /// same.
+    /// </summary>
+    public async Task<LdapMessage> RequestAsync(
+        ProtocolOp operation,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var exchange = Send(operation, controls);
+        while (true)
+        {
+            var message = await exchange.ReadAsync(cancellationToken).ConfigureAwait(false);
+            if (message!.ProtocolOp.IsFinalResponse())
+            {
+                return message;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Starts a search, whose results the returned object reads as they come. Each must come within the operation
+    /// timeout, except for a change notification search (<see cref="Notification"/>), which stays quiet until something
+    /// changes.
+    /// </summary>
+    public LdapSearch Search(SearchRequest request, IReadOnlyList<Control>? controls = null)
+    {
+        var exchange = Send(request, controls);
+        if (controls?.Any(control => control.Is<Notification>()) == true)
+        {
+            exchange.Timeout = null;
+        }
+
+        return new LdapSearch(exchange);
+    }
+
+    /// <summary>Runs a search to its end. <inheritdoc cref="LdapSearch.ToResultsAsync" path="/summary"/></summary>
+    public Task<LdapSearchResults> SearchAsync(
+        SearchRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => Search(request, controls).ToResultsAsync(cancellationToken);
+
+    /// <summary>
+    /// A paged search: pages of <paramref name="pageSize"/> entries, each asked for as the previous one ends.
+    /// </summary>
+    /// <param name="request">The search.</param>
+    /// <param name="pageSize">The entries in a page, at least one.</param>
+    /// <param name="controls">Other controls, sent with every page.</param>
+    public LdapPagedSearch SearchPaged(
+        SearchRequest request,
+        int pageSize = 1000,
+        IReadOnlyList<Control>? controls = null)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        // A page size of zero asks for no entry (RFC 2696): the search would succeed and find nothing.
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(pageSize);
+        return new LdapPagedSearch(this, request, pageSize, controls ?? []);
+    }
+
+    /// <summary>Reads the rootDSE.</summary>
+    public async Task<RootDse> ReadRootDseAsync(CancellationToken cancellationToken = default)
+    {
+        var results = await SearchAsync(RootDse.Request(), null, cancellationToken).ConfigureAwait(false);
+        return results.Entries is [var entry, ..]
+            ? RootDse.FromEntry(entry)
+            : throw new LdapProtocolException("no rootDSE entry");
+    }
+
+    /// <summary>
+    /// Reads every value of an attribute of an entry, with ranged retrieval (MS-ADTS 3.1.1.3.1.3.3): Active Directory
+    /// returns at most 1500 values, by default, of an attribute in a search, such as the members of a large group.
+    /// </summary>
+    /// <param name="dn">The entry.</param>
+    /// <param name="attribute">The attribute.</param>
+    /// <param name="pageSize">
+    /// How many values to ask for in each search, of which the server may return fewer; null to let the server choose.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the searches.</param>
+    public async Task<IReadOnlyList<byte[]>> ReadAllValuesAsync(
+        string dn,
+        string attribute,
+        int? pageSize = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (pageSize is { } size)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(size, nameof(pageSize));
+        }
+
+        // With this control, a last page that ends exactly at the last value is not an error.
+        Control[] controls = [new Control(AdControlOids.RangeOption)];
+        var values = new List<byte[]>();
+        for (var low = 0u; ;)
+        {
+            var range = pageSize is { } count ? ValueRange.Sized(low, (uint)count) : ValueRange.From(low);
+            var request = new SearchRequest(dn, SearchScope.BaseObject, Filter.MatchAll, range.Describe(attribute));
+            var results = await SearchAsync(request, controls, cancellationToken).ConfigureAwait(false);
+            if (results.Entries is not [var entry, ..])
+            {
+                throw new LdapProtocolException($"no entry {dn}");
+            }
+
+            if (entry.RangedAttribute(attribute) is not var (found, returned))
+            {
+                // No value in this range: the attribute is empty, or the last range ended at the last value.
+                return values;
+            }
+
+            // A range may come empty: a filtering proxy removes values.
+            if (returned.Low != low || returned.High < low)
+            {
+                throw new LdapProtocolException($"the range {returned} of {attribute} does not go on from {low}");
+            }
+
+            values.AddRange(found.Values);
+            if (returned.High is not { } high || high == uint.MaxValue)
+            {
+                return values;
+            }
+
+            low = high + 1;
+        }
+    }
+
+    /// <summary>
+    /// A DirSync search of Active Directory (MS-ADTS 3.1.1.3.4.1.3): what changed under the base of the request (a
+    /// naming context) since the cookie, in as many rounds as the server needs.
+    /// </summary>
+    /// <returns>The changed entries, and the cookie to give the next call.</returns>
+    public async Task<(IReadOnlyList<SearchResultEntry> Entries, byte[] Cookie)> DirSyncAsync(
+        SearchRequest request,
+        DirSyncFlags flags,
+        byte[]? cookie = null,
+        CancellationToken cancellationToken = default)
+    {
+        cookie ??= [];
+        var entries = new List<SearchResultEntry>();
+        while (true)
+        {
+            var control = Control.Create(new DirSyncRequest(new DirSyncRequestValue(flags, 0, cookie)), true);
+            var round = await SearchAsync(request, [control], cancellationToken).ConfigureAwait(false);
+            entries.AddRange(round.Entries);
+            var response = round.Controls.Find<DirSyncResponse>()
+                ?? throw new LdapProtocolException("a DirSync search answered without its control");
+            if (!response.MoreResults)
+            {
+                return (entries, response.Cookie);
+            }
+
+            if (response.Cookie.AsSpan().SequenceEqual(cookie))
+            {
+                throw new LdapProtocolException(
+                    "a DirSync search with more results came back with the same cookie");
+            }
+
+            cookie = response.Cookie;
+        }
+    }
+
+    public Task<LdapResponse> AddAsync(
+        AddRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => RunAsync("add", request, controls, cancellationToken);
+
+    public Task<LdapResponse> ModifyAsync(
+        ModifyRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => RunAsync("modify", request, controls, cancellationToken);
+
+    public Task<LdapResponse> DeleteAsync(
+        string dn,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) =>
+        RunAsync("delete", new DelRequest(dn), controls, cancellationToken);
+
+    /// <summary>Renames or moves an entry.</summary>
+    public Task<LdapResponse> ModifyDnAsync(
+        ModifyDnRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default) => RunAsync("modify DN", request, controls, cancellationToken);
+
+    /// <summary>Whether the entry has this value of the attribute.</summary>
+    public async Task<bool> CompareAsync(
+        CompareRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default)
+    {
+        var message = await RequestAsync(request, controls, cancellationToken).ConfigureAwait(false);
+        if (message.ProtocolOp is not CompareResponse { Result: var result })
+        {
+            throw new LdapProtocolException($"compare answered with {message.ProtocolOp.Name}");
+        }
+
+        return result.ResultCode == ResultCode.CompareTrue
+            || (result.ResultCode == ResultCode.CompareFalse
+                ? false
+                : throw new LdapResultException("compare", result) { Controls = message.Controls });
+    }
+
+    /// <summary>
+    /// Changes a password in Active Directory, knowing the old one. The connection must be encrypted, by TLS or a SASL
+    /// layer: otherwise nothing is sent, unless <see cref="LdapClientOptions.AllowCleartextPassword"/> is set.
+    /// </summary>
+    public Task ChangePasswordAsync(
+        string dn,
+        string oldPassword,
+        string newPassword,
+        CancellationToken cancellationToken = default)
+    {
+        CheckEncrypted();
+        return ModifyAsync(ModifyRequest.ChangePassword(dn, oldPassword, newPassword), null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Resets a password in Active Directory, which needs the "Reset Password" right on the account. The connection
+    /// must be encrypted, as for <see cref="ChangePasswordAsync"/>.
+    /// </summary>
+    public Task ResetPasswordAsync(string dn, string newPassword, CancellationToken cancellationToken = default)
+    {
+        CheckEncrypted();
+        return ModifyAsync(ModifyRequest.ResetPassword(dn, newPassword), null, cancellationToken);
+    }
+
+    /// <summary>Runs an extended operation. Throws unless its result is success.</summary>
+    public async Task<(ExtendedResponse Response, IReadOnlyList<Control> Controls)> ExtendedAsync(
+        ExtendedRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default)
+    {
+        var message = await RequestAsync(request, controls, cancellationToken).ConfigureAwait(false);
+        if (message.ProtocolOp is not ExtendedResponse response)
+        {
+            throw new LdapProtocolException($"extended operation answered with {message.ProtocolOp.Name}");
+        }
+
+        return response.Result.IsSuccess
+            ? (response, message.Controls)
+            : throw new LdapResultException("extended operation", response.Result) { Controls = message.Controls };
+    }
+
+    /// <summary>
+    /// The authorization identity of the connection (RFC 4532), such as <c>u:DOMAIN\user</c>; empty when anonymous.
+    /// </summary>
+    public async Task<string> WhoAmIAsync(CancellationToken cancellationToken = default)
+    {
+        var (response, _) = await ExtendedAsync(ExtendedRequest.WhoAmI(), null, cancellationToken)
+            .ConfigureAwait(false);
+        return response.DecodeWhoAmI();
+    }
+
+    /// <summary>
+    /// Puts the connection in Active Directory's fast concurrent bind mode (MS-ADTS 3.1.1.3.4.2.1), before any bind:
+    /// then <see cref="BindAsync"/> with <see cref="LdapAuthentication.Simple"/> checks a name and password without
+    /// building a security context, and the connection stays anonymous. Other binds are refused. For validating many
+    /// credentials on one connection, over TLS.
+    /// </summary>
+    public Task FastBindAsync(CancellationToken cancellationToken = default) =>
+        ExtendedAsync(ExtendedRequest.FastBind(), null, cancellationToken);
+
+    /// <summary>
+    /// Sets the time to live of a dynamic object (RFC 2589), in seconds. Returns the one the server granted, which
+    /// Active Directory raises to its minimum.
+    /// </summary>
+    public async Task<uint> RefreshTtlAsync(string dn, uint ttl, CancellationToken cancellationToken = default)
+    {
+        var (response, _) = await ExtendedAsync(ExtendedRequest.TtlRefresh(dn, ttl), null, cancellationToken)
+            .ConfigureAwait(false);
+        return TtlRefreshResponse.Decode(response).ResponseTtl;
+    }
+
+    /// <summary>
+    /// Runs requests as one Active Directory batch (MS-ADTS 3.1.1.3.4.2.5): searches, adds, modifies and deletes run in
+    /// order until one fails, which undoes the changes of the batch. <see cref="BatchResponse.Failure"/> names the
+    /// request that failed, their message IDs being 1, 2, and so on.
+    /// </summary>
+    /// <remarks>
+    /// Another operation fails the whole batch with <c>unwillingToPerform</c>. Domain controllers support batches
+    /// without listing them in the rootDSE.
+    /// </remarks>
+    public async Task<BatchResponse> BatchAsync(
+        IEnumerable<ProtocolOp> requests,
+        CancellationToken cancellationToken = default)
+    {
+        LdapMessage[] messages = [.. requests.Select((request, index) => new LdapMessage(index + 1, request))];
+        return await BatchAsync(messages, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// As <see cref="BatchAsync(IEnumerable{ProtocolOp}, CancellationToken)"/>, with requests that have controls.
+    /// </summary>
+    public async Task<BatchResponse> BatchAsync(
+        IReadOnlyList<LdapMessage> requests,
+        CancellationToken cancellationToken = default)
+    {
+        var (response, _) = await ExtendedAsync(ExtendedRequest.Batch(requests), null, cancellationToken)
+            .ConfigureAwait(false);
+        return BatchResponse.Decode(response);
+    }
+
+    public async ValueTask DisposeAsync() => await _connection.DisposeAsync().ConfigureAwait(false);
+
+    private static void Check(LdapClientOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrEmpty(options.ServerName);
+    }
+
+    private static async Task<LdapClient> SetUpAsync(
+        Func<Task<ConnectedStream>> open,
+        LdapClientOptions options,
+        ConnectTimeout timeout)
+    {
+        Stream? stream = null;
+        LdapClient? client = null;
+        try
+        {
+            (stream, var isTls) = await open().ConfigureAwait(false);
+            var transport = stream;
+
+            // Some streams do not cancel their reads.
+            await using var closing = timeout.Token.Register(transport.Dispose).ConfigureAwait(false);
+            byte[]? certificateHash = null;
+            var nextId = 1;
+            if (options.Tls != LdapTlsMode.None && !isTls)
+            {
+                if (options.Tls == LdapTlsMode.StartTls)
+                {
+                    await StartTlsAsync(stream, nextId++, timeout.Token).ConfigureAwait(false);
+                }
+
+                var tls = await Tls.ConnectAsync(stream, options.ServerName, options.TlsOptions, timeout)
+                    .ConfigureAwait(false);
+                stream = tls;
+                isTls = true;
+                certificateHash = tls.RemoteCertificate is { } certificate
+                    ? Tls.CertificateHash(certificate.GetRawCertData())
+                    : null;
+            }
+
+            var connection = new Connection(stream, nextId, options.MaxUnreadBytes);
+            client = new LdapClient(options, connection, isTls, certificateHash);
+            if (options.Authentication is { } authentication)
+            {
+                await client.BindAsync(authentication, timeout.Token).ConfigureAwait(false);
+            }
+
+            return client;
+        }
+        catch (Exception e)
+        {
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (timeout.HasExpired && e is OperationCanceledException or IOException)
+            {
+                throw new TimeoutException($"no LDAP connection to {options.ServerName} in time", e);
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task StartTlsAsync(Stream stream, int messageId, CancellationToken cancellationToken)
+    {
+        var request = new LdapMessage(messageId, ExtendedRequest.StartTls()).Encode();
+        await stream.WriteAsync(request, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        var framer = new Framer();
+        LdapMessage? message;
+        while (!framer.TryRead(out message, out _))
+        {
+            var count = await stream.ReadAsync(framer.GetMemory(), cancellationToken).ConfigureAwait(false);
+            if (count == 0)
+            {
+                throw new LdapConnectionClosedException("the server closed it instead of starting TLS");
+            }
+
+            framer.Advance(count);
+        }
+
+        if (message.IsUnsolicited)
+        {
+            throw new LdapConnectionClosedException(Connection.DisconnectionReason(message));
+        }
+
+        if (message.MessageId != messageId || message.ProtocolOp is not ExtendedResponse response)
+        {
+            throw new LdapProtocolException("StartTLS answered with another operation");
+        }
+
+        StartTls.CheckResponse(response);
+        if (!framer.IsEmpty)
+        {
+            // The client speaks first in TLS: these bytes would pass for a message that TLS carried.
+            throw new LdapProtocolException("the server sent data in clear after its StartTLS response");
+        }
+    }
+
+    private async Task<LdapResponse> RunAsync(
+        string name,
+        ProtocolOp operation,
+        IReadOnlyList<Control>? controls,
+        CancellationToken cancellationToken)
+    {
+        var message = await RequestAsync(operation, controls, cancellationToken).ConfigureAwait(false);
+        if (message.ProtocolOp is not ResultResponse { Result: var result })
+        {
+            throw new LdapProtocolException($"{name} answered with {message.ProtocolOp.Name}");
+        }
+
+        return result.IsSuccess
+            ? new LdapResponse(result, message.Controls)
+            : throw new LdapResultException(name, result) { Controls = message.Controls };
+    }
+
+    /// <summary>Active Directory refuses a password on a connection in clear, but only once it has it.</summary>
+    private void CheckEncrypted()
+    {
+        if (!IsTls && !HasSaslLayer && !_options.AllowCleartextPassword)
+        {
+            throw new InvalidOperationException(
+                "without TLS or a SASL layer the new password would go in clear (AllowCleartextPassword)");
+        }
+    }
+
+    private async ValueTask<Bind> CreateBindAsync(
+        LdapAuthentication authentication,
+        CancellationToken cancellationToken)
+    {
+        switch (authentication)
+        {
+            case LdapAuthentication.SimpleBind simple:
+                if (!IsTls && !_options.AllowCleartextPassword)
+                {
+                    throw new InvalidOperationException(
+                        "a simple bind without TLS sends the password in clear (AllowCleartextPassword)");
+                }
+
+                return Bind.Simple(simple.Name, simple.Password);
+            case LdapAuthentication.ExternalBind external:
+                if (_certificateHash is null || _options.TlsOptions.ClientCertificate is null)
+                {
+                    throw new InvalidOperationException(
+                        "a SASL EXTERNAL bind needs TLS and a client certificate (LdapTlsOptions.ClientCertificate)");
+                }
+
+                return Bind.External(external.AuthorizationId);
+            case LdapAuthentication.SaslBind { Credentials: var credentials }:
+                var serverName = credentials.ServicePrincipalName is null
+                    ? await FindServerNameAsync(cancellationToken).ConfigureAwait(false)
+                    : _options.ServerName;
+                return Bind.Sasl(credentials, serverName, CreateSaslOptions());
+            case LdapAuthentication.SicilyBind { Credentials: var credentials }:
+                return Bind.Sicily(credentials, _options.ServerName, CreateSaslOptions());
+            default:
+                return Bind.Anonymous();
+        }
+    }
+
+    private SaslOptions CreateSaslOptions() => new()
+    {
+        Mechanism = _options.SaslMechanism,
+        SecurityLayer = IsTls ? SecurityLayer.None : _options.SecurityLayer,
+        ChannelBinding = _options.ChannelBinding && _certificateHash is { } hash
+            ? TlsChannelBinding.ServerEndPoint(hash)
+            : null,
+    };
+
+    /// <summary>
+    /// The name to authenticate the server by, for its service principal name. The rootDSE gives the full name, which
+    /// Kerberos needs; but on a connection that nothing authenticates yet, anyone on the network can choose that name,
+    /// and have the client trust another server. It then only completes a short name, or replaces an address.
+    /// </summary>
+    private async ValueTask<string> FindServerNameAsync(CancellationToken cancellationToken)
+    {
+        var given = _options.ServerName;
+        var isAuthenticated = IsTls && !_options.TlsOptions.TrustServerCertificate;
+        var isAddress = IPAddress.TryParse(given, out _);
+        if (!isAuthenticated && !isAddress && given.Contains('.'))
+        {
+            return given;
+        }
+
+        var found = (await ReadRootDseAsync(cancellationToken).ConfigureAwait(false)).DnsHostName;
+        return found is not null
+            && (isAuthenticated || isAddress || found.Split('.')[0].Equals(given, StringComparison.OrdinalIgnoreCase))
+                ? found
+                : given;
+    }
+
+    private async Task RunBindAsync(Bind bind, CancellationToken cancellationToken)
+    {
+        var request = await bind.StartAsync(cancellationToken).ConfigureAwait(false);
+        var isWaiting = false;
+        LdapResult? final = null;
+        try
+        {
+            while (true)
+            {
+                var route = _connection.Send(request, [], isBind: true);
+                isWaiting = true;
+                ClearCredentials(request);
+                var message = await route.ReadAsync(_options.OperationTimeout, cancellationToken).ConfigureAwait(false);
+                var response = message.ProtocolOp as BindResponse
+                    ?? throw new LdapProtocolException($"bind answered with {message.ProtocolOp.Name}");
+                isWaiting = false;
+                final = bind.IsFinalResponse(response) ? response.Result : null;
+                switch (await bind.HandleResponseAsync(response, cancellationToken).ConfigureAwait(false))
+                {
+                    case BindStep.Send next:
+                        _connection.ContinueBind();
+                        request = next.Request;
+                        break;
+                    case BindStep.Done done:
+                        _connection.EndBind(done.SecurityLayer);
+                        return;
+                }
+            }
+        }
+        catch
+        {
+            if (isWaiting)
+            {
+                _connection.Close("a bind was given up before the server answered it");
+            }
+            else if (final is null)
+            {
+                // The client gave up between two steps.
+                _connection.ContinueBind();
+            }
+            else if (final.IsSuccess)
+            {
+                _connection.Close("the client did not accept the server's answer to a bind");
+            }
+            else
+            {
+                _connection.EndBind(null);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>The request is encoded: the password of a simple bind is not needed any more.</summary>
+    private static void ClearCredentials(BindRequest request)
+    {
+        if (request.Authentication is BindAuthentication.Simple { Password: var password })
+        {
+            CryptographicOperations.ZeroMemory(password);
+        }
+    }
+}

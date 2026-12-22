@@ -8,13 +8,43 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | --- | --- | --- |
 | `Devolutions.IronLdap.Pdu` | `ironldap-core`, `ironldap-pdu` | done: BER, messages, filters, URLs, controls, SDDL |
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
+| `Devolutions.IronLdap` | `ironldap-tokio` | done: the client, over TCP or any `Stream`, and the referral follower |
 | `Devolutions.IronLdap.Tests` | the tests of every crate | follows |
 
-Not started: the client, the test server, the proxy, the command-line tool.
+Not started: the test server, the proxy, the command-line tool.
 
 ```sh
 dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap
 ```
+
+The live tests run against a domain controller when `IRONLDAP_TEST_SERVER`, `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
+`IRONLDAP_TEST_PASSWORD` are set, as those of the Rust client; the user must be allowed to create users.
+
+## Client
+
+```csharp
+var options = new LdapClientOptions
+{
+    ServerName = "dc.example.com",
+    Tls = LdapTlsMode.Ldaps,
+    Authentication = LdapAuthentication.Sasl(new LdapCredentials { Credential = credential }),
+};
+await using var client = await LdapClient.ConnectAsync(options, cancellationToken);
+var request = new SearchRequest(baseDn, SearchScope.WholeSubtree, Filter.Parse("(objectClass=user)"), "cn", "mail");
+await foreach (var item in client.SearchPaged(request).WithCancellation(cancellationToken))
+{
+    // An entry, or a reference to another server.
+}
+```
+
+- `LdapClientOptions.Connector` opens the connections (a tunnel, a gateway); `ConnectAsync` also takes a stream already
+  open. Its reads must return what has arrived: a stream that waits until the whole buffer is full blocks the client.
+- Certificates are checked. `LdapTlsOptions` takes other authorities, or a callback that decides; the connect timeout does
+  not run while the callback waits for the user.
+- To connect, read the rootDSE and bind as separate steps, leave `Authentication` out and call `BindAsync`.
+- A search that ends with an error, such as the size limit, throws `LdapSearchException`, which has what was found.
+- An operation with a result other than success throws `LdapResultException`: the code, the server's text and the controls.
+- `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it.
 
 ## BER
 
@@ -38,7 +68,18 @@ one.
   scrubs the result of a batch response, not only the responses inside, and recognizes one without its optional name; the
   length in a DN with a string (`S:n:...`) may count bytes, UTF-16 units or characters.
 
+- The service principal name does not come from the rootDSE of a server that nothing authenticates, as anyone on the
+  network could choose it: without TLS, the rootDSE only completes a short host name, or replaces an IP address. To reach
+  *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`.
+- A bind that the server accepts and the client does not (the server failed to authenticate itself) closes the connection.
+- Data in clear behind a StartTLS response is an error; Rust drops it.
+- The followed searches keep what a server found before its referral.
+
 ## Left out
 
 - Signing without encryption, in either direction: the security layer is sealed or absent.
 - Accepting Kerberos: `Devolutions.IronMeta.Security` accepts NTLM only, raw or in SPNEGO.
+- The current Windows user: every bind but the anonymous one needs credentials.
+- A certificate authority of its own for an HTTPS KDC proxy: the system must trust it.
+- Finding a domain controller (DNS, sites) or trying another one.
+- A choice of post-quantum key exchange: TLS is the platform's.

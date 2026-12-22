@@ -1,0 +1,258 @@
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
+
+namespace Devolutions.IronLdap;
+
+/// <summary>A search with its references followed.</summary>
+/// <param name="Entries">
+/// Entries from every server, in the order they arrived. When an alternative fails halfway and the next one succeeds,
+/// only those of the latter.
+/// </param>
+/// <param name="Response">The final result of the first search, or null when it was a referral.</param>
+/// <param name="Followed">The URLs followed successfully.</param>
+/// <param name="Failed">References that could not be followed: alternative URLs, and the last error.</param>
+public sealed record FollowedSearch(
+    IReadOnlyList<SearchResultEntry> Entries,
+    LdapResponse? Response,
+    IReadOnlyList<string> Followed,
+    IReadOnlyList<(IReadOnlyList<string> Uris, Exception Error)> Failed);
+
+/// <summary>
+/// Follows referrals and continuation references (RFC 4511 sections 4.1.10 and 4.5.3), with a hop limit and a
+/// connection per server. The client never follows them on its own.
+/// </summary>
+/// <remarks>
+/// Connections have the options of the template, its authentication and TLS options included. The <c>ldaps</c> scheme
+/// gives LDAPS; <c>ldap</c> keeps the mode of the template, StartTLS when that is LDAPS, so that following never drops
+/// TLS. An explicit service principal name in the template applies to every server.
+/// </remarks>
+public sealed class ReferralFollower : IAsyncDisposable
+{
+    private readonly LdapClientOptions _template;
+    private readonly SemaphoreSlim _connecting = new(1, 1);
+    private readonly Dictionary<Target, LdapClient> _clients = [];
+
+    /// <param name="template">
+    /// The options of the connections. Its server is the one of the URLs that name none.
+    /// </param>
+    public ReferralFollower(LdapClientOptions template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        _template = template;
+    }
+
+    /// <summary>How far from the first server to go.</summary>
+    public int HopLimit { get; init; } = 5;
+
+    /// <summary>
+    /// Gives the address to connect to for the host and port of a URL (split DNS, test labs). The server must still
+    /// prove that it is the host of the URL.
+    /// </summary>
+    public Func<string, int, (string Host, int Port)>? AddressMap { get; init; }
+
+    /// <summary>
+    /// Completes the options of each new connection: credentials for this server, a connector with a token for it. The
+    /// URL comes from a server: this can also refuse it, with an exception, so that no credentials go there.
+    /// </summary>
+    public Func<LdapUrl, LdapClientOptions, CancellationToken, ValueTask<LdapClientOptions>>? Configure { get; init; }
+
+    /// <summary>The options of a connection to the server of a URL, before <see cref="Configure"/>.</summary>
+    public LdapClientOptions OptionsFor(LdapUrl url)
+    {
+        ArgumentNullException.ThrowIfNull(url);
+        var options = _template with
+        {
+            Tls = (url.IsSecure, _template.Tls) switch
+            {
+                (true, _) => LdapTlsMode.Ldaps,
+                (false, LdapTlsMode.Ldaps) => LdapTlsMode.StartTls,
+                (false, var mode) => mode,
+            },
+        };
+        if (url.Host is { } host)
+        {
+            var port = url.Port ?? (options with { Port = null }).PortOrDefault;
+            var (address, mappedPort) = AddressMap?.Invoke(host, port) ?? (host, port);
+            return options with { ServerName = host, Host = address, Port = mappedPort };
+        }
+
+        return options.Tls == _template.Tls ? options : options with { Port = url.Port };
+    }
+
+    /// <summary>
+    /// A connection to the server of a URL, opened once and reused. It belongs to this object.
+    /// </summary>
+    public async Task<LdapClient> ConnectAsync(LdapUrl url, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(url);
+        if (url.CriticalExtension is { } extension)
+        {
+            throw new NotSupportedException($"the URL has the critical extension \"{extension.Name}\"");
+        }
+
+        var options = OptionsFor(url);
+
+        // Two servers can map to one address, and what authenticates the first says nothing of the second.
+        var target = new Target(
+            options.ServerName.ToUpperInvariant(),
+            (options.Host ?? options.ServerName).ToUpperInvariant(),
+            options.PortOrDefault,
+            options.Tls);
+        await _connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_clients.TryGetValue(target, out var client))
+            {
+                if (!client.IsClosed)
+                {
+                    return client;
+                }
+
+                await client.DisposeAsync().ConfigureAwait(false);
+                _clients.Remove(target);
+            }
+
+            if (Configure is { } configure)
+            {
+                options = await configure(url, options, cancellationToken).ConfigureAwait(false);
+            }
+
+            client = await LdapClient.ConnectAsync(options, cancellationToken).ConfigureAwait(false);
+            _clients.Add(target, client);
+            return client;
+        }
+        finally
+        {
+            _connecting.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs a search on <paramref name="client"/>, then follows its continuation references and referrals. A failure of
+    /// the first search other than a referral throws; those of the followed searches are in
+    /// <see cref="FollowedSearch.Failed"/>.
+    /// </summary>
+    public async Task<FollowedSearch> SearchAsync(
+        LdapClient client,
+        SearchRequest request,
+        IReadOnlyList<Control>? controls = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(request);
+        var queue = new Queue<(IReadOnlyList<string> Uris, int Depth)>();
+        var entries = new List<SearchResultEntry>();
+        LdapResponse? response = null;
+        try
+        {
+            var first = await client.SearchAsync(request, controls, cancellationToken).ConfigureAwait(false);
+            entries.AddRange(first.Entries);
+            response = new LdapResponse(first.Result, first.Controls);
+            Enqueue(first.References, 1);
+        }
+        catch (LdapSearchException e) when (e.Referrals is not null)
+        {
+            entries.AddRange(e.Results.Entries);
+            Enqueue([.. e.Results.References, e.Referrals], 1);
+        }
+
+        var visited = new HashSet<string>();
+        var unreachable = new HashSet<string>();
+        var followed = new List<string>();
+        var failed = new List<(IReadOnlyList<string>, Exception)>();
+        while (queue.TryDequeue(out var reference))
+        {
+            var (uris, depth) = reference;
+            if (depth > HopLimit)
+            {
+                failed.Add((uris, new InvalidOperationException($"more than {HopLimit} referral hops")));
+                continue;
+            }
+
+            // Any of the URLs will do.
+            Exception? error = null;
+            foreach (var uri in uris)
+            {
+                if (!visited.Add(uri))
+                {
+                    if (unreachable.Contains(uri))
+                    {
+                        // It failed for another reference: that leaves the alternatives.
+                        error ??= new InvalidOperationException($"{uri} failed before");
+                        continue;
+                    }
+
+                    error = null;
+                    break;
+                }
+
+                try
+                {
+                    var results = await FollowAsync(uri, request, controls, cancellationToken).ConfigureAwait(false);
+                    entries.AddRange(results.Entries);
+                    followed.Add(uri);
+                    Enqueue(results.References, depth + 1);
+                    error = null;
+                    break;
+                }
+                catch (LdapSearchException e) when (e.Referrals is not null)
+                {
+                    entries.AddRange(e.Results.Entries);
+                    Enqueue([.. e.Results.References, e.Referrals], depth + 1);
+                    error = null;
+                    break;
+                }
+                catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+                {
+                    unreachable.Add(uri);
+                    error = e;
+                }
+            }
+
+            if (error is not null)
+            {
+                failed.Add((uris, error));
+            }
+        }
+
+        return new FollowedSearch(entries, response, followed, failed);
+
+        void Enqueue(IEnumerable<IReadOnlyList<string>> references, int depth)
+        {
+            foreach (var uris in references)
+            {
+                queue.Enqueue((uris, depth));
+            }
+        }
+    }
+
+    /// <summary>Closes the connections.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        await _connecting.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(_clients.Values.Select(client => client.DisposeAsync().AsTask())).ConfigureAwait(false);
+            _clients.Clear();
+        }
+        finally
+        {
+            _connecting.Release();
+        }
+    }
+
+    private async Task<LdapSearchResults> FollowAsync(
+        string uri,
+        SearchRequest original,
+        IReadOnlyList<Control>? controls,
+        CancellationToken cancellationToken)
+    {
+        var url = LdapUrl.Parse(uri);
+        var client = await ConnectAsync(url, cancellationToken).ConfigureAwait(false);
+        return await client.SearchAsync(url.ContinueSearch(original), controls, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls);
+}

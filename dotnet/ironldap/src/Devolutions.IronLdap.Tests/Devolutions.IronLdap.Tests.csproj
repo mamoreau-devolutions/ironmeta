@@ -13,6 +13,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronLdap\Devolutions.IronLdap.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Pdu\Devolutions.IronLdap.Pdu.csproj" />
   </ItemGroup>

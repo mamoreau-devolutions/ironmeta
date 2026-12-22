@@ -18,7 +18,7 @@ public sealed class LdapProtocolException : WireFormatException
 }
 
 /// <summary>The server answered an operation with an error.</summary>
-public sealed class LdapResultException : Exception
+public class LdapResultException : Exception
 {
     public LdapResultException(string operation, LdapResult result)
         : base(Describe(operation, result))
@@ -33,6 +33,13 @@ public sealed class LdapResultException : Exception
     public LdapResult Result { get; }
 
     public ResultCode ResultCode => Result.ResultCode;
+
+    /// <summary>The controls of the response.</summary>
+    public IReadOnlyList<Control> Controls { get; init; } = [];
+
+    /// <summary>Where the server refers the operation (<see cref="ResultCode.Referral"/>), or null.</summary>
+    public IReadOnlyList<string>? Referrals =>
+        ResultCode == ResultCode.Referral && Result.Referral is { Count: > 0 } urls ? urls : null;
 
     private static string Describe(string operation, LdapResult result)
     {
