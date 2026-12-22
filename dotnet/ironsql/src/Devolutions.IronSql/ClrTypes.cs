@@ -91,6 +91,13 @@ internal static class ClrTypes
 
         var characters = value.Kind is SqlValueKind.String or SqlValueKind.Xml or SqlValueKind.Json ? value.AsString().Length : 0;
         var bytes = value.Kind == SqlValueKind.Binary ? value.AsBinary().Length : 0;
+        if (type is SqlDbType.Char or SqlDbType.VarChar && characters != 0)
+        {
+            // Their size is in bytes, and a code page may take several for a character.
+            characters = CountBytes(value.AsString(), collation);
+            size = size > 0 ? Math.Max(size, characters) : size;
+        }
+
         var time = scale == 0 ? 7 : scale;
         var name = type switch
         {
@@ -188,9 +195,9 @@ internal static class ClrTypes
         if (value.Kind == SqlValueKind.Decimal && type.Type.IsDecimal())
         {
             var number = value.AsDecimal();
-            if (number.Scale > type.Scale && number.ToDecimal() is { } exact)
+            if (number.Scale > type.Scale)
             {
-                value = decimal.Round(exact, type.Scale, MidpointRounding.AwayFromZero);
+                value = SqlValue.Decimal(number.Round(type.Scale));
             }
 
             return value.AsDecimal().Rescale(type.Scale)?.Fits(type.Precision) == true
@@ -201,7 +208,7 @@ internal static class ClrTypes
         if (value.Kind == SqlValueKind.String
             && type is { Collation: { } collation, Type: DataType.BigChar or DataType.BigVarChar or DataType.Text }
             && collation.EncodeText(value.AsString()) is null
-            && CodePagesEncodingProvider.Instance.GetEncoding(collation.CodePage) is { } encoding)
+            && GetLenientEncoding(collation) is { } encoding)
         {
             return encoding.GetString(encoding.GetBytes(value.AsString()));
         }
@@ -362,7 +369,9 @@ internal static class ClrTypes
             SqlDbType.UniqueIdentifier => isNull ? SqlGuid.Null : new SqlGuid(value.AsGuid()),
             SqlDbType.Xml => isNull
                 ? SqlXml.Null
-                : new SqlXml(new MemoryStream(Encoding.Unicode.GetBytes(value.AsString()), writable: false)),
+                : new SqlXml(new MemoryStream(
+                    [.. Encoding.Unicode.Preamble, .. Encoding.Unicode.GetBytes(value.AsString())],
+                    writable: false)),
             SqlDbType.Binary or SqlDbType.VarBinary or SqlDbType.Image or SqlDbType.Timestamp =>
                 isNull ? SqlBinary.Null : new SqlBinary(value.AsBinary()),
             SqlDbType.Char or SqlDbType.VarChar or SqlDbType.Text or SqlDbType.NChar or SqlDbType.NVarChar
@@ -370,6 +379,14 @@ internal static class ClrTypes
             _ => ToObject(value),
         };
     }
+
+    /// <summary>The one that replaces the characters it does not have.</summary>
+    private static Encoding? GetLenientEncoding(Collation collation) => collation.IsUtf8
+        ? Encoding.UTF8
+        : CodePagesEncodingProvider.Instance.GetEncoding(collation.CodePage);
+
+    private static int CountBytes(string text, Collation collation) =>
+        collation.EncodeText(text)?.Length ?? GetLenientEncoding(collation)?.GetByteCount(text) ?? text.Length;
 
     private static string DecimalName(byte precision, byte scale, SqlValue value)
     {
@@ -384,6 +401,12 @@ internal static class ClrTypes
             }
 
             return $"decimal({Math.Max(digits, number.Scale)},{number.Scale})";
+        }
+
+        if (scale == 0 && value.Kind == SqlValueKind.Decimal)
+        {
+            // There is no telling a scale of 0 from none, and the digits of the value matter more.
+            scale = Math.Min(value.AsDecimal().Scale, precision);
         }
 
         return $"decimal({(precision == 0 ? Math.Max(DefaultPrecision, (int)scale) : precision)},{scale})";
@@ -448,9 +471,15 @@ internal static class ClrTypes
             case SqlDbType.Decimal:
                 return value is TdsDecimal exact ? SqlValue.Decimal(exact) : System.Convert.ToDecimal(value, culture);
             case SqlDbType.Money or SqlDbType.SmallMoney:
-                return value is TdsMoney money
-                    ? SqlValue.Money(money)
-                    : decimal.Round(System.Convert.ToDecimal(value, culture), 4, MidpointRounding.AwayFromZero);
+                if (value is TdsMoney money)
+                {
+                    return SqlValue.Money(money);
+                }
+
+                var amount = value is string digits
+                    ? decimal.Parse(digits, NumberStyles.Currency, culture)
+                    : System.Convert.ToDecimal(value, culture);
+                return decimal.Round(amount, 4, MidpointRounding.AwayFromZero);
             case SqlDbType.UniqueIdentifier:
                 return value switch
                 {

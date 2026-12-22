@@ -94,6 +94,26 @@ public readonly record struct TdsDecimal(Int128 Value, byte Precision, byte Scal
         return new TdsDecimal(value, Math.Max(Precision, scale), scale);
     }
 
+    /// <summary>Changes the scale to a smaller one, rounding halves away from zero.</summary>
+    public TdsDecimal Round(byte scale)
+    {
+        if (scale >= Scale)
+        {
+            return this;
+        }
+
+        var value = Int128.Zero;
+        if (Scale - scale <= MaxPrecision)
+        {
+            var unit = Powers[Scale - scale];
+            var (whole, rest) = UInt128.DivRem(Magnitude(Value), unit);
+            var rounded = (Int128)(rest >= unit - rest ? whole + 1 : whole);
+            value = Value < 0 ? -rounded : rounded;
+        }
+
+        return new TdsDecimal(value, Math.Max(Precision, scale), scale);
+    }
+
     /// <summary>Reads digits with an optional sign and decimal point; no exponent.</summary>
     public static bool TryParse(ReadOnlySpan<char> text, out TdsDecimal result)
     {

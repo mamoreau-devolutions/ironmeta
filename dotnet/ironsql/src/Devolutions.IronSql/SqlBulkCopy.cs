@@ -194,6 +194,11 @@ public sealed class SqlBulkCopy : IDisposable
         }
 
         var client = _connection.OpenClient;
+        if (_transaction is null && _connection.PendingTransaction is not null)
+        {
+            throw new InvalidOperationException("Unexpected existing transaction.");
+        }
+
         _connection.ThrowIfReading(client);
         RowsCopied = 0;
         var timeout = client.CommandTimeout;
@@ -331,7 +336,14 @@ public sealed class SqlBulkCopy : IDisposable
         if (ColumnMappings.Count == 0)
         {
             var count = source.FieldCount;
-            for (var i = 0; i < Math.Min(count, columns.Count); i++)
+            if (count > columns.Count)
+            {
+                throw new InvalidOperationException(
+                    $"The source has {count} columns, and '{DestinationTableName}' has {columns.Count}: a ColumnMapping must say "
+                    + "which ones to copy.");
+            }
+
+            for (var i = 0; i < count; i++)
             {
                 pairs.Add((i, columns[i]));
             }

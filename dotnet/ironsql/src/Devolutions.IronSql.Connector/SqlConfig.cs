@@ -159,7 +159,11 @@ public sealed record SspiCredentials
     public bool ChannelBinding { get; init; }
 
     public override string ToString() =>
-        $"{Package}, user {(UseCurrentUser ? "(current)" : UserName.Length == 0 ? "(none)" : UserName)}, KDC {KdcUrl ?? "(discovered)"}";
+        $"{Package}, user {(UseCurrentUser ? "(current)" : UserName.Length == 0 ? "(none)" : UserName)}, KDC {HiddenKdc}";
+
+    /// <summary>The path may hold a token, as the KDC proxy of Devolutions Gateway has.</summary>
+    private string HiddenKdc => KdcUrl is null ? "(discovered)"
+        : Uri.TryCreate(KdcUrl, UriKind.Absolute, out var url) ? $"{url.Scheme}://{url.Host}:{url.Port}/..." : "(given)";
 }
 
 /// <summary>Optional TDS features to ask for at login.</summary>

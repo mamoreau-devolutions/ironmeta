@@ -1,18 +1,20 @@
 using System.Data;
 using System.Data.Common;
 using System.Data.SqlTypes;
+using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Devolutions.IronSql.Tests.Server;
 using Xunit;
 
 namespace Devolutions.IronSql.Tests.Session;
 
-/// <summary>The ADO.NET classes against the test server.</summary>
+/// <summary>The ADO.NET classes against the test server, in memory.</summary>
 public sealed class AdoTests
 {
-    private static readonly SqlServer Shared = SqlServer.Start(
-        new DelegateHandler((_, query) => query.Sql switch
+    private static readonly SqlServer Server = new(
+        new DelegateHandler((session, query) => query.Sql switch
         {
             "rows" => Numbers(3),
             "two" => [.. Numbers(2), Reply.Table(["s"], ["x"])],
@@ -24,6 +26,9 @@ public sealed class AdoTests
             "slow" => [new Reply.Rows([Int("n")], Endless(TimeSpan.FromSeconds(2)))],
             "info" => [new Reply.Info(5, "hello"), new Reply.Count(4), new Reply.Count(3)],
             "close" => [new Reply.Close()],
+            "xml" => [Reply.Scalar("x", SqlValue.Xml("hello"))],
+            "commit, begin" => [session.BeginTransaction()],
+            _ when query.Sql.Contains("TOP 0", StringComparison.OrdinalIgnoreCase) => [new Reply.Rows([Int("a"), Int("b")], [])],
             _ when query.Parameter("@p") is { } value => [Reply.Scalar("p", value)],
             _ => [Reply.Scalar("sql", query.Sql)],
         }),
@@ -33,10 +38,12 @@ public sealed class AdoTests
             Acceptor = new() { Mars = true },
         });
 
+    private static readonly ClientOptions Options = new() { StreamConnector = new MemoryListener(Server.ServeAsync) };
+
     private static int _pools;
 
     private static string Settings(string more = "") =>
-        $"Server=tcp:{Shared.DataSource};User Id=sa;Password=secret;TrustServerCertificate=True;"
+        $"Server=tcp:memory;User Id=sa;Password=secret;TrustServerCertificate=True;"
         + $"Application Name=test{Interlocked.Increment(ref _pools)};{more}";
 
     private static ColumnMetadata Int(string name) => new(name, TypeInfo.FromSqlType("int")!);
@@ -58,9 +65,11 @@ public sealed class AdoTests
         }
     }
 
+    private static SqlConnection Create(string settings) => new(settings) { Options = Options };
+
     private static SqlConnection Open(string more = "")
     {
-        var connection = new SqlConnection(Settings(more));
+        var connection = Create(Settings(more));
         connection.Open();
         return connection;
     }
@@ -241,7 +250,7 @@ public sealed class AdoTests
     [Fact]
     public void Refuses_misuse()
     {
-        var connection = new SqlConnection(Settings());
+        var connection = Create(Settings());
         Assert.Throws<InvalidOperationException>(() => Command(connection, "x").ExecuteScalar());
         connection.Open();
         Assert.Throws<InvalidOperationException>(connection.Open);
@@ -295,8 +304,8 @@ public sealed class AdoTests
     public void Pools_connections()
     {
         var settings = Settings("Max Pool Size=1;Connect Timeout=5;Connect Retry Count=0");
-        using var first = new SqlConnection(settings);
-        using var second = new SqlConnection(settings);
+        using var first = Create(settings);
+        using var second = Create(settings);
         first.Open();
         Assert.Throws<InvalidOperationException>(second.Open);
         first.Close();
@@ -308,6 +317,107 @@ public sealed class AdoTests
         second.Close();
         first.Open();
         Assert.Equal("ok", Command(first, "ok").ExecuteScalar());
+    }
+
+    /// <summary>XML may be text without any element, or nothing at all.</summary>
+    [Fact]
+    public void Reads_xml_without_elements()
+    {
+        using var connection = Open();
+        using var reader = Command(connection, "xml").ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal("hello", Assert.IsType<SqlXml>(reader.GetProviderSpecificValue(0)).Value);
+    }
+
+    /// <summary>A transaction that SQL statements ended does not stand for the next one.</summary>
+    [Fact]
+    public void A_transaction_is_not_the_one_after_it()
+    {
+        using var connection = Open();
+        var transaction = connection.BeginTransaction();
+        using var command = Command(connection, "commit, begin");
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+        Assert.Null(transaction.Connection);
+        Assert.Throws<InvalidOperationException>(transaction.Rollback);
+    }
+
+    /// <summary>Tokens and what is in the address of a KDC proxy are secrets, as passwords are.</summary>
+    [Fact]
+    public void Keeps_its_secrets()
+    {
+        var connection = Create(Settings("KDC Proxy=https://gateway/jet/KdcProxy/secret-token"));
+        connection.Open();
+        Assert.DoesNotContain("secret", connection.ConnectionString, StringComparison.Ordinal);
+        connection.Close();
+
+        connection.AccessToken = "token";
+        connection.Dispose();
+        connection.ConnectionString = Settings();
+        Assert.Null(connection.AccessToken);
+    }
+
+    [Fact]
+    public void Bulk_copy_loses_no_column()
+    {
+        using var connection = Open();
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" };
+        using var table = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
+        table.Columns.Add("a", typeof(int));
+        table.Columns.Add("b", typeof(int));
+        table.Rows.Add(1, 2);
+        bulk.WriteToServer(table);
+        Assert.Equal(1, bulk.RowsCopied);
+
+        // The table has two: SqlClient refuses rather than leaving one out.
+        table.Columns.Add("c", typeof(int));
+        Assert.Throws<InvalidOperationException>(() => bulk.WriteToServer(table));
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public void Bulk_copy_joins_no_transaction_unasked()
+    {
+        using var connection = Open();
+        using var table = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
+        table.Columns.Add("a", typeof(int));
+        table.Rows.Add(1);
+        using var transaction = connection.BeginTransaction();
+        using (var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" })
+        {
+            Assert.Throws<InvalidOperationException>(() => bulk.WriteToServer(table));
+        }
+
+        using (var bulk = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction) { DestinationTableName = "t" })
+        {
+            bulk.WriteToServer(table);
+        }
+
+        transaction.Commit();
+    }
+
+    /// <summary>Access tokens make new pools, which must not add up.</summary>
+    [Fact]
+    public async Task Forgets_pools_without_connections()
+    {
+        var config = SqlConfig.FromConnectionString(Settings());
+        var key = new ConnectionPool.Key(Settings(), "token", null, Options);
+        var pool = ConnectionPool.Get(key, config);
+        var rented = await pool.Rent(async: true, default);
+        pool.Prune(TimeSpan.Zero);
+        Assert.Same(pool, ConnectionPool.Get(key, config));
+
+        await pool.Return(async: true, rented);
+        pool.Prune(TimeSpan.FromHours(1));
+        Assert.Same(pool, ConnectionPool.Get(key, config));
+        await Task.Delay(1);
+        pool.Prune(TimeSpan.Zero);
+        Assert.NotSame(pool, ConnectionPool.Get(key, config));
+
+        // It still serves whoever has it, and keeps nothing.
+        rented = await pool.Rent(async: true, default);
+        await pool.Return(async: true, rented);
+        Assert.True(rented.Client.IsBroken);
     }
 
     [Fact]

@@ -5,8 +5,8 @@ using Devolutions.IronMeta.Core;
 namespace Devolutions.IronSql.Tests.Proxy;
 
 /// <summary>
-/// Serves connections that stay in memory: for the tests that find out whether something hangs, which a slow network would
-/// look like.
+/// Serves connections that stay in memory: for the tests with a time limit, or that find out whether something hangs, which
+/// a slow network would look like.
 /// </summary>
 internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve) : IStreamConnector, IAsyncDisposable
 {
@@ -58,7 +58,8 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
         {
         }
 
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) =>
+            ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
@@ -74,7 +75,8 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
             }
         }
 
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) =>
+            WriteAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {

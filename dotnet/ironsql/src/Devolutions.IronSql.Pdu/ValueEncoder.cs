@@ -327,7 +327,7 @@ public static class ValueEncoder
 
     private static void EncodeMoney(WireWriter writer, TypeInfo info, SqlValue value, uint size)
     {
-        var amount = ToDecimal(info, value).Rescale(4)?.Value ?? throw Mismatch(info, value);
+        var amount = ToDecimal(info, value).Round(4).Rescale(4)?.Value ?? throw Mismatch(info, value);
         if (size == 4)
         {
             writer.WriteInt32LittleEndian(
@@ -342,7 +342,7 @@ public static class ValueEncoder
 
     private static void EncodeDecimal(WireWriter writer, TypeInfo info, SqlValue value)
     {
-        var number = ToDecimal(info, value).Rescale(info.Scale) ?? throw Mismatch(info, value);
+        var number = ToDecimal(info, value).Round(info.Scale).Rescale(info.Scale) ?? throw Mismatch(info, value);
 
         // By digits, not by the size of the magnitude: nobody checks an encrypted value after this.
         if (!number.Fits(info.Precision))

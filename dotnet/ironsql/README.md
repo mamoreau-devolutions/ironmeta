@@ -64,8 +64,8 @@ at once and is never larger than a record: 16,383 bytes, or 16,368 with MARS, wh
 `Integrated Security=True` without a `User ID` logs in as the current user, impersonated or not. It is the only thing that
 does: `Authentication=Kerberos` or a password without a user name is an error, and so is an `SspiCredentials` that has neither
 a name nor `UseCurrentUser`, so a blank form never logs in with a service's own account. As with SqlClient, a pool belongs to
-one user (a SID), and a connection that was lost is not made again for another. The system finds the KDC of the current user;
-`KDC Proxy` is for given accounts.
+one user, and a connection that was lost is not made again for another; here, a `runas /netonly` session is another user. The
+system finds the KDC of the current user; `KDC Proxy` is for given accounts.
 
 An `IStreamConnector` can give the account and the KDC of one connection. They win over those of the connection string,
 whether of a Windows or a SQL Server login. When the security package fails, the `SqlException` has its status in

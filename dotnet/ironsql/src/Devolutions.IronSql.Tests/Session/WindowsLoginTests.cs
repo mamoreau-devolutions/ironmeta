@@ -108,16 +108,38 @@ public sealed class WindowsLoginTests
 
         var current = new SqlCredentials.Integrated(CurrentUser);
         var given = new SqlCredentials.Integrated(new SspiCredentials { UserName = "alice" });
-        var before = WindowsLogin.FindCurrentUser(current);
+        var before = IronSql.CurrentUser.Find(current);
         Assert.NotNull(before);
-        Assert.Equal(before, WindowsLogin.FindCurrentUser(current));
-        Assert.Null(WindowsLogin.FindCurrentUser(given));
+        Assert.Equal(before, IronSql.CurrentUser.Find(current));
+        Assert.Null(IronSql.CurrentUser.Find(given));
 
         var (during, other) = AsAnonymous(
-            () => (WindowsLogin.FindCurrentUser(current), WindowsLogin.FindCurrentUser(given)));
-        Assert.Equal("S-1-5-7", during);
+            () => (IronSql.CurrentUser.Find(current), IronSql.CurrentUser.Find(given)));
+        Assert.StartsWith("S-1-5-7", during, StringComparison.Ordinal);
         Assert.Null(other);
-        Assert.Equal(before, WindowsLogin.FindCurrentUser(current));
+        Assert.Equal(before, IronSql.CurrentUser.Find(current));
+    }
+
+    /// <summary><c>runas /netonly</c> keeps the user's name, but logs in to servers as another.</summary>
+    [SkippableFact]
+    public void Tells_apart_the_accounts_for_the_network()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has a current user");
+        }
+
+        // Windows does not check such an account until it is used.
+        using var process = WindowsIdentity.GetCurrent();
+        var names = new HashSet<string> { IronSql.CurrentUser.Name(process) };
+        foreach (var account in new[] { "alice", "bob" })
+        {
+            using var token = LogOnForNetwork(account, "EXAMPLE", "x");
+            using var identity = new WindowsIdentity(token.DangerousGetHandle());
+            Assert.Equal(process.User, identity.User);
+            Assert.True(names.Add(IronSql.CurrentUser.Name(identity)), account);
+            Assert.False(names.Add(IronSql.CurrentUser.Name(identity)), account);
+        }
     }
 
     /// <summary>
@@ -138,24 +160,18 @@ public sealed class WindowsLoginTests
 
         var account = Environment.GetEnvironmentVariable("RDP_USERNAME")!.Split('\\', 2);
         Skip.If(account.Length != 2, "RDP_USERNAME has no domain");
+        using var token = LogOnForNetwork(account[1], account[0], Environment.GetEnvironmentVariable("RDP_PASSWORD")!);
+        var name = AskNameAs(token, settings);
+        Assert.True(name.EndsWith($@"\{account[1]}", StringComparison.OrdinalIgnoreCase), "another user logged in");
+    }
+
+    private static SafeAccessTokenHandle LogOnForNetwork(string user, string domain, string password)
+    {
         const int NewCredentials = 9;
         const int WinNt50 = 3;
-        if (!LogonUserW(
-            account[1],
-            account[0],
-            Environment.GetEnvironmentVariable("RDP_PASSWORD")!,
-            NewCredentials,
-            WinNt50,
-            out var token))
-        {
-            throw new Win32Exception();
-        }
-
-        using (token)
-        {
-            var name = AskNameAs(token, settings);
-            Assert.True(name.EndsWith($@"\{account[1]}", StringComparison.OrdinalIgnoreCase), "another user logged in");
-        }
+        return LogonUserW(user, domain, password, NewCredentials, WinNt50, out var token)
+            ? token
+            : throw new Win32Exception();
     }
 
     [SupportedOSPlatform("windows")]

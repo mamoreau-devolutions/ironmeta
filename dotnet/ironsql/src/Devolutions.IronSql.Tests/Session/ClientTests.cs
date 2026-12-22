@@ -8,6 +8,7 @@ using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Devolutions.IronSql.Tests.Server;
 using Xunit;
 
@@ -426,9 +427,11 @@ public sealed class ClientTests
                 },
             },
             new SqlServerOptions { Acceptor = new AcceptorOptions { FedAuthRequired = true } });
+        await using var memory = new MemoryListener(server.ServeAsync);
         var requests = 0;
         var options = new ClientOptions
         {
+            StreamConnector = memory,
             CertificateValidation = (_, _, _, _) => true,
             TokenProvider = async (request, token) =>
             {
@@ -438,7 +441,7 @@ public sealed class ClientTests
             },
         };
         var config = SqlConfig.FromConnectionString(
-            $"Server=tcp:{server.DataSource};Authentication=Active Directory Interactive;User Id=a@b.example;Encrypt=True");
+            "Server=tcp:memory;Authentication=Active Directory Interactive;User Id=a@b.example;Encrypt=True");
         var clients = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => Client.ConnectAsync(config, options)));
         foreach (var client in clients)
         {

@@ -8,12 +8,14 @@ namespace Devolutions.IronSql;
 public sealed class SqlTransaction : DbTransaction
 {
     private readonly Client _client;
+    private readonly ulong _descriptor;
     private SqlConnection? _connection;
 
     internal SqlTransaction(SqlConnection connection, Client client, IsolationLevel isolationLevel)
     {
         _connection = connection;
         _client = client;
+        _descriptor = client.Transaction;
         IsolationLevel = isolationLevel;
     }
 
@@ -22,8 +24,8 @@ public sealed class SqlTransaction : DbTransaction
     {
         get
         {
-            // The server may end it, after an error or because of a ROLLBACK statement.
-            if (_connection is not null && !(IsCurrent && _client.InTransaction))
+            // The server may end it, after an error or because of a ROLLBACK statement, and have another one by now.
+            if (_connection is not null && !(IsCurrent && _descriptor != 0 && _client.Transaction == _descriptor))
             {
                 Detach();
             }

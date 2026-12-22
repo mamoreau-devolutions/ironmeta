@@ -57,7 +57,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         _options = options;
         _shared = shared;
         _watch = new Watch(this);
-        _user = WindowsLogin.FindCurrentUser(config.Credentials);
+        _user = CurrentUser.Find(config.Credentials);
         CommandTimeout = config.CommandTimeout;
         (_channel, _decoder) = Adopt(established);
         Info = established.Result;
@@ -93,6 +93,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
 
     /// <summary>Whether a transaction is in progress, as far as the responses read so far tell.</summary>
     public bool InTransaction => _shared.Transaction != 0;
+
+    /// <summary>What tells the transaction in progress from the others; 0 without one.</summary>
+    internal ulong Transaction => _shared.Transaction;
 
     /// <summary>How many times a connection found dead was replaced.</summary>
     public int Reconnections { get; private set; }
@@ -657,7 +660,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         && !InTransaction
         && !_config.Credentials.IsFederated
         && (_resetPending || _recovery is { IsRecoverable: true })
-        && _user == WindowsLogin.FindCurrentUser(_config.Credentials);
+        && _user == CurrentUser.Find(_config.Credentials);
 
     private async ValueTask Reconnect(bool async, CancellationToken cancellationToken)
     {

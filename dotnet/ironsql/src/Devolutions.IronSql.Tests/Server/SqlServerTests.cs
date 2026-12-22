@@ -7,6 +7,7 @@ using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Xunit;
 
 namespace Devolutions.IronSql.Tests.Server;
@@ -252,8 +253,9 @@ public class SqlServerTests
         }
 
         var columns = new[] { new ColumnMetadata("x", TypeInfo.FromSqlType("nvarchar(200)")!) };
-        await using var server = Start(new DelegateHandler((_, _) => [new Reply.Rows(columns, Rows())]));
-        using var client = await TestTdsClient.ConnectAsync(server);
+        await using var server = new SqlServer(new DelegateHandler((_, _) => [new Reply.Rows(columns, Rows())]));
+        await using var listener = new MemoryListener(server.ServeAsync);
+        using var client = await TestTdsClient.ConnectAsync(listener.Connect());
         await client.SendBatchAsync("SELECT x");
         await Task.Delay(500);
         Assert.InRange(Volatile.Read(ref made), 1, Count / 2);

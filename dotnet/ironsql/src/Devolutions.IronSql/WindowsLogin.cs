@@ -54,21 +54,6 @@ internal sealed class WindowsLogin : IDisposable
         }
     }
 
-    /// <summary>
-    /// The current user (a SID) when <paramref name="credentials"/> stand for them, and null otherwise. An application that
-    /// impersonates its users must not give one the connection of another.
-    /// </summary>
-    public static string? FindCurrentUser(SqlCredentials credentials)
-    {
-        if (!OperatingSystem.IsWindows() || credentials is not SqlCredentials.Integrated { Options.UseCurrentUser: true })
-        {
-            return null;
-        }
-
-        using var identity = WindowsIdentity.GetCurrent();
-        return identity.User?.Value;
-    }
-
     public async ValueTask<byte[]> Step(bool async, byte[] token, CancellationToken cancellationToken)
     {
         if (_context is not null)

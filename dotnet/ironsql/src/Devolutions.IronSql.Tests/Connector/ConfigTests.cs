@@ -25,6 +25,17 @@ public class ConfigTests
         Assert.DoesNotContain("p;w=d", config.Credentials.ToString());
     }
 
+    /// <summary>The path of a KDC proxy may hold a token: logs only get its host.</summary>
+    [Fact]
+    public void HidesThePathOfTheKdcProxy()
+    {
+        var text = SqlConfig.FromConnectionString(
+            "Server=db;Integrated Security=true;User Id=alice;Password=x;KDC Proxy=https://gw:7171/jet/KdcProxy/secret")
+            .Credentials.ToString();
+        Assert.Contains("https://gw:7171/...", text);
+        Assert.DoesNotContain("secret", text);
+    }
+
     [Fact]
     public void WindowsAuthentication()
     {

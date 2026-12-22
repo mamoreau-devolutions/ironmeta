@@ -62,7 +62,8 @@ public sealed class SqlConnection : DbConnection, ICloneable
     public event EventHandler<SqlInfoMessageEventArgs>? InfoMessage;
 
     /// <summary>
-    /// The settings. Once the connection was opened, the password is left out, unless <c>Persist Security Info</c> is set.
+    /// The settings. Once the connection was opened, secrets are left out (the password, an access token, and the address of the
+    /// KDC proxy, which may hold a token), unless <c>Persist Security Info</c> is set.
     /// </summary>
     [AllowNull]
     public override string ConnectionString
@@ -77,6 +78,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
             var builder = new SqlConnectionStringBuilder(_connectionString);
             builder.Remove(Keywords.Password);
             builder.Remove(Keywords.AccessToken);
+            builder.Remove(Keywords.KdcProxy);
             return builder.ConnectionString;
         }
 
@@ -179,7 +181,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
     private ConnectionPool.Key PoolKey => new(
         _connectionString,
         _accessToken,
-        _accessToken is null ? WindowsLogin.FindCurrentUser(_config.Credentials) : null,
+        _accessToken is null ? CurrentUser.Find(_config.Credentials) : null,
         _options);
 
     /// <summary>
@@ -314,6 +316,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
         if (disposing)
         {
             Close();
+            _accessToken = null;
             if (_connectionString.Length != 0)
             {
                 ConnectionString = "";

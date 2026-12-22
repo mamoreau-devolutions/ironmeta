@@ -15,6 +15,7 @@ internal sealed class ConnectionPool
     private static readonly ConcurrentDictionary<Key, ConnectionPool> Pools = new();
     private static readonly Timer Pruner = CreatePruner();
 
+    private readonly Key _key;
     private readonly SqlConfig _config;
     private readonly ClientOptions _options;
     private readonly SemaphoreSlim _slots;
@@ -22,11 +23,14 @@ internal sealed class ConnectionPool
     /// <summary>The connections at rest; the last one used, which is the most likely to be alive, is the next.</summary>
     private readonly List<Idle> _idle = [];
     private int _generation;
+    private long _lastUsed = Stopwatch.GetTimestamp();
+    private bool _isRemoved;
 
-    private ConnectionPool(SqlConfig config, ClientOptions options)
+    private ConnectionPool(Key key, SqlConfig config)
     {
+        _key = key;
         _config = config;
-        _options = options;
+        _options = key.Options;
         _slots = new SemaphoreSlim(config.MaxPoolSize);
     }
 
@@ -40,7 +44,7 @@ internal sealed class ConnectionPool
     private sealed record Idle(PooledClient Client, long Since);
 
     public static ConnectionPool Get(Key key, SqlConfig config) =>
-        Pools.GetOrAdd(key, static (key, config) => new ConnectionPool(config, key.Options), config);
+        Pools.GetOrAdd(key, static (key, config) => new ConnectionPool(key, config), config);
 
     /// <summary>Clears the pool of <paramref name="key"/>, for every user.</summary>
     public static void Clear(Key key)
@@ -118,14 +122,18 @@ internal sealed class ConnectionPool
                 }
             }
 
-            if (IsUsable(rented))
+            var isKept = false;
+            lock (_idle)
             {
-                lock (_idle)
+                _lastUsed = Stopwatch.GetTimestamp();
+                if (!_isRemoved && IsUsable(rented))
                 {
-                    _idle.Add(new Idle(rented, Stopwatch.GetTimestamp()));
+                    _idle.Add(new Idle(rented, _lastUsed));
+                    isKept = true;
                 }
             }
-            else
+
+            if (!isKept)
             {
                 await rented.Client.Close(async).ConfigureAwait(false);
             }
@@ -177,16 +185,28 @@ internal sealed class ConnectionPool
         && (_config.ConnectionLifetime <= TimeSpan.Zero
             || Stopwatch.GetElapsedTime(client.Created) < _config.ConnectionLifetime);
 
-    /// <summary>Closes the connections that nobody used for a while, but for the smallest size of the pool.</summary>
-    private void Prune()
+    /// <summary>
+    /// Closes the connections that nobody used for a while, but for the smallest size of the pool. A pool left with none is
+    /// forgotten, with the secrets of its key: an access token makes a new pool each time it is renewed.
+    /// </summary>
+    internal void Prune(TimeSpan timeout)
     {
         var old = new List<Idle>();
         lock (_idle)
         {
-            while (_idle.Count > _config.MinPoolSize && Stopwatch.GetElapsedTime(_idle[0].Since) > IdleTimeout)
+            while (_idle.Count > _config.MinPoolSize && Stopwatch.GetElapsedTime(_idle[0].Since) > timeout)
             {
                 old.Add(_idle[0]);
                 _idle.RemoveAt(0);
+            }
+
+            // Whoever got the pool just before still gets a connection, which closes when it comes back.
+            if (_idle.Count == 0
+                && _slots.CurrentCount == _config.MaxPoolSize
+                && Stopwatch.GetElapsedTime(_lastUsed) > timeout)
+            {
+                _isRemoved = true;
+                Pools.TryRemove(KeyValuePair.Create(_key, this));
             }
         }
 
@@ -202,7 +222,7 @@ internal sealed class ConnectionPool
                 {
                     foreach (var pool in Pools.Values)
                     {
-                        pool.Prune();
+                        pool.Prune(IdleTimeout);
                     }
                 },
                 null,

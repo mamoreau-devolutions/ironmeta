@@ -118,6 +118,14 @@ public class TypeTests
     [Fact]
     public void DecimalScalesFarApart()
     {
+        static string Round(string text, byte scale) =>
+            TdsDecimal.TryParse(text, out var number) ? number.Round(scale).ToString() : "";
+        Assert.Equal("2.00", Round("1.995", 2));
+        Assert.Equal("1.99", Round("1.994", 2));
+        Assert.Equal("-1", Round("-0.5", 0));
+        Assert.Equal("0", Round("0.4", 0));
+        Assert.Equal("1.5", Round("1.5", 3));
+
         static Int128? Rescale(Int128 value, byte from, byte to) => TdsDecimal.Create(value, from).Rescale(to)?.Value;
 
         Assert.Equal((Int128)123, Rescale(12_345, 3, 1));
