@@ -1,0 +1,220 @@
+using System.Buffers.Binary;
+using System.Text;
+using Devolutions.IronLdap.Pdu;
+using Xunit;
+
+namespace Devolutions.IronLdap.Tests.Pdu;
+
+/// <summary>LDAP pings, dates, and the passwords that Active Directory manages.</summary>
+public class DomainValueTests
+{
+    private static readonly NetlogonResponse Response = new()
+    {
+        Flags = DomainControllerFlags.Writable | DomainControllerFlags.PrimaryDomainController,
+        DomainGuid = new Guid("52f6c43b-99ec-4040-a2b0-e9ebf2ec02b8"),
+        DnsForestName = "example.com",
+        DnsDomainName = "corp.example.com",
+        DnsHostName = "dc1.corp.example.com",
+        NetBiosDomainName = "CORP",
+        NetBiosComputerName = "DC1",
+        SiteName = "Default-First-Site-Name",
+        ClientSiteName = "Montréal",
+    };
+
+    /// <summary>As a domain controller writes it, with compressed names.</summary>
+    [Fact]
+    public void CompressedNetlogonResponse()
+    {
+        List<byte> value = [23, 0, 0, 0, 0xFD, 0xF3, 0x03, 0xE0, .. Response.DomainGuid.ToByteArray()];
+        value.AddRange("\u0007example\u0003com\0"u8); // At 24.
+        value.AddRange("\u0004corp"u8); // At 37.
+        value.AddRange([0xC0, 24]);
+        value.AddRange("\u0003dc1"u8);
+        value.AddRange([0xC0, 37]);
+        value.AddRange("\u0004CORP\0\u0003DC1\0\0"u8);
+        var site = value.Count;
+        value.AddRange("\u0005Site1\0"u8);
+        value.AddRange([0xC0, (byte)site, 5, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        var decoded = NetlogonResponse.Decode([.. value]);
+        Assert.Equal(
+            Response with
+            {
+                Flags = (DomainControllerFlags)0xE003F3FD,
+                SiteName = "Site1",
+                ClientSiteName = "Site1",
+            },
+            decoded);
+        Assert.False(decoded.IsPaused);
+    }
+
+    [Fact]
+    public void NetlogonResponseRoundTrip()
+    {
+        NetlogonResponse[] responses =
+        [
+            Response, Response with { IsPaused = true, NextClosestSiteName = "Site.2" }, new NetlogonResponse(),
+        ];
+        foreach (var response in responses)
+        {
+            Assert.Equal(response, NetlogonResponse.Decode(response.Encode()));
+        }
+
+        Assert.Equal("corp.example.com", Response.FindDnsDomain("corp"));
+        Assert.Equal("corp.example.com", Response.FindDnsDomain("Corp.Example.Com"));
+        Assert.Null(Response.FindDnsDomain("OTHER"));
+        Assert.Null(new NetlogonResponse().FindDnsDomain(""));
+    }
+
+    /// <summary>No input makes the decoder fail in another way, or run for ever.</summary>
+    [Fact]
+    public void MalformedNetlogonResponses()
+    {
+        var value = Response.Encode();
+        for (var length = 0; length < value.Length; length++)
+        {
+            Assert.Throws<LdapFormatException>(() => NetlogonResponse.Decode(value.AsSpan(0, length)));
+        }
+
+        var random = new Random(1);
+        for (var round = 0; round < 20_000; round++)
+        {
+            var mutated = (byte[])value.Clone();
+            for (var i = random.Next(1, 5); i > 0; i--)
+            {
+                mutated[random.Next(24, mutated.Length - 8)] = random.Next(3) == 0 ? (byte)0xC0 : (byte)random.Next(256);
+            }
+
+            try
+            {
+                NetlogonResponse.Decode(mutated);
+            }
+            catch (LdapFormatException)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void CompressedNamesThatLoop()
+    {
+        byte[][] messages =
+        [
+            [0xC0, 0], [1, (byte)'a', 0xC0, 0], [0xC0, 2, 0], [0xC0], [3, (byte)'a'], [64], [1, 0xC0, 0], [1, 0, 0], [],
+        ];
+        foreach (var message in messages)
+        {
+            var position = 0;
+            Assert.False(CompressedName.TryRead(message, ref position, out _), Convert.ToHexString(message));
+        }
+
+        // A dot in a label would show another host than the one DNS means.
+        var dotted = 0;
+        Assert.False(CompressedName.TryRead("\u0003a.b\0"u8, ref dotted, out _));
+        Assert.True(CompressedName.TryRead("\u0003a.b\0"u8, ref dotted, out var name, allowDots: true));
+        Assert.Equal("a.b", name);
+        Assert.Throws<ArgumentException>(() => CompressedName.Write([], "a..b"));
+        Assert.Throws<ArgumentException>(() => CompressedName.Write([], new string('a', 64)));
+        Assert.Throws<ArgumentException>(() => CompressedName.Write([], string.Join('.', Enumerable.Repeat("abcdefg", 40))));
+    }
+
+    [Fact]
+    public void Dates()
+    {
+        var time = new DateTimeOffset(2026, 12, 22, 17, 45, 1, TimeSpan.Zero);
+        var fileTime = ActiveDirectory.FormatFileTime(time);
+        Assert.Equal("134424351010000000", fileTime);
+        Assert.Equal(time, ActiveDirectory.ParseFileTime(fileTime));
+        foreach (var none in new[] { "0", "9223372036854775807", "-1", "", "x", null, "2650467744000000000" })
+        {
+            Assert.Null(ActiveDirectory.ParseFileTime(none));
+        }
+
+        Assert.Equal(9999, ActiveDirectory.ParseFileTime("2650467743999999999")!.Value.Year);
+        Assert.Equal("20261222174501.0Z", ActiveDirectory.FormatGeneralizedTime(time.ToOffset(TimeSpan.FromHours(-5))));
+        foreach (var text in new[]
+        {
+            "20261222174501.0Z", "20261222174501Z", "20261222124501-0500", "20261222174501.000Z", "20261222124501.0-0500",
+        })
+        {
+            Assert.Equal(time, ActiveDirectory.ParseGeneralizedTime(text));
+        }
+
+        Assert.Equal(time.AddSeconds(-1), ActiveDirectory.ParseGeneralizedTime("202612221745Z"));
+        Assert.Null(ActiveDirectory.ParseGeneralizedTime("2026-12-22"));
+        Assert.Null(ActiveDirectory.ParseGeneralizedTime(null));
+    }
+
+    [Fact]
+    public void Win32Errors()
+    {
+        Assert.Equal(0x52Du, ActiveDirectory.Win32Error("0000052D: Constraint violation - check_password_restrictions"));
+        Assert.Equal(0x80090308, ActiveDirectory.Win32Error("80090308: LdapErr: DSID-0C09058A, data 52e, v4f7c"));
+        Assert.Null(ActiveDirectory.Win32Error(""));
+        Assert.Null(ActiveDirectory.Win32Error("no error: here"));
+    }
+
+    [Fact]
+    public void LapsPasswords()
+    {
+        // The example of MS-ADA2 2.64.
+        const string Json = """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""";
+        var password = LapsPassword.Parse(Encoding.UTF8.GetBytes(Json));
+        Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password.AccountName, password.Password));
+        Assert.Equal(new DateTime(2022, 1, 30), password.UpdateTime!.Value.Date);
+        Assert.DoesNotContain("A6a3", password.ToString(), StringComparison.Ordinal);
+        Assert.Equal(password, LapsPassword.ParseDecrypted(Encoding.Unicode.GetBytes(Json + "\0")));
+
+        var other = LapsPassword.Parse("""{"x":[1,{"p":"no"}],"p":"é\"","n":"a"}"""u8);
+        Assert.Equal(("a", "é\"", null), (other.AccountName, other.Password, other.UpdateTime));
+        foreach (var bad in new[] { "", "[]", "{", """{"n":"a"}""", """{"n":"a","p":1}""", """{"n":"a","p":"secret""", "null" })
+        {
+            var error = Assert.Throws<LdapFormatException>(() => LapsPassword.Parse(Encoding.UTF8.GetBytes(bad)));
+            Assert.DoesNotContain("secret", error.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void EncryptedLapsPassword()
+    {
+        byte[] value = [0xB4, 0x61, 0xD8, 0x01, 0xDE, 0x1C, 0xC4, 0x41, 3, 0, 0, 0, 0, 0, 0, 0, 7, 8, 9];
+        var decoded = LapsEncryptedPassword.Decode(value);
+        Assert.Equal([7, 8, 9], decoded.Blob);
+        Assert.Equal(2022, decoded.UpdateTime!.Value.Year);
+        for (var length = 0; length < value.Length; length++)
+        {
+            Assert.Throws<LdapFormatException>(() => LapsEncryptedPassword.Decode(value.AsSpan(0, length)));
+        }
+    }
+
+    [Fact]
+    public void ManagedPasswords()
+    {
+        var value = new byte[48];
+        value[0] = 1;
+        value[4] = 48;
+        value[8] = 16;
+        value[10] = 22;
+        value[12] = 32;
+        value[14] = 40;
+
+        // A null byte that is half of a code unit does not end a password, and neither does half a surrogate pair.
+        byte[] current = [0x00, 0xD8, 0x41, 0x00];
+        current.CopyTo(value, 16);
+        value[22] = 0x42;
+        BinaryPrimitives.WriteInt64LittleEndian(value.AsSpan(32), TimeSpan.TicksPerDay);
+        BinaryPrimitives.WriteInt64LittleEndian(value.AsSpan(40), TimeSpan.TicksPerHour);
+        var decoded = ManagedPassword.Decode(value);
+        Assert.Equal(current, decoded.Current);
+        Assert.Equal([0x42, 0], decoded.Previous);
+        Assert.Equal((TimeSpan.FromDays(1), TimeSpan.FromHours(1)), (decoded.QueryInterval, decoded.UnchangedInterval));
+
+        value[10] = 0;
+        Assert.Null(ManagedPassword.Decode(value).Previous);
+        foreach (var (index, wrong) in new[] { (0, 2), (4, 47), (8, 0), (8, 47), (12, 41), (14, 8) })
+        {
+            var bad = (byte[])value.Clone();
+            bad[index] = (byte)wrong;
+            Assert.Throws<LdapFormatException>(() => ManagedPassword.Decode(bad));
+        }
+    }
+}

@@ -1,6 +1,7 @@
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Server;
@@ -31,6 +32,12 @@ public sealed record LdapServerOptions
     /// with <c>unavailable</c>.
     /// </summary>
     public IReadOnlyList<string> GlobalCatalogs { get; init; } = ["dc.example.com"];
+
+    /// <summary>
+    /// What the server answers to an LDAP ping (MS-ADTS 6.3.3), for the domain
+    /// <see cref="NetlogonResponse.DnsDomainName"/>. Null for a server that is no domain controller.
+    /// </summary>
+    public NetlogonResponse? Netlogon { get; init; }
 
     /// <summary>The server's <c>invocationId</c>, which <c>LDAP_SERVER_UPDATE_STATS_OID</c> returns.</summary>
     public Guid InvocationId { get; init; } = new("IronLDAP-invocat"u8);

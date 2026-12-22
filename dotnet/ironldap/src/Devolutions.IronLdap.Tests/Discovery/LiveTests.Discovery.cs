@@ -1,0 +1,134 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Security;
+using Xunit;
+
+namespace Devolutions.IronLdap.Tests.Client;
+
+/// <content>Discovery, and the passwords that Active Directory manages.</content>
+public partial class LiveTests
+{
+    /// <summary>Asks the DNS server of the domain controller, as this machine may use another one.</summary>
+    private static async Task<DomainControllerLocator> LocatorAsync() => new()
+    {
+        Resolver = new DnsSrvResolver
+        {
+            Servers = [.. (await Dns.GetHostAddressesAsync(Host, AddressFamily.InterNetwork)).Select(a => new IPEndPoint(a, 53))],
+        },
+        Required = DomainControllerFlags.Writable | DomainControllerFlags.KeyDistributionCenter,
+    };
+
+    [SkippableFact]
+    public async Task Discovery()
+    {
+        var options = Options;
+        NetlogonResponse ping;
+        await using (var client = await LdapClient.ConnectAsync(options))
+        {
+            ping = (await client.PingAsync())!;
+            Assert.Equal(ping, NetlogonResponse.Decode(ping.Encode()));
+            Assert.Equal(ping.DnsDomainName, (await client.PingAsync(ping.DnsDomainName))!.DnsDomainName);
+            Assert.Null(await client.PingAsync("ironldap.invalid"));
+            Assert.Equal(Domain, ping.NetBiosDomainName, ignoreCase: true);
+            Assert.Equal(ping.DnsDomainName, ping.FindDnsDomain(Domain));
+        }
+
+        var locator = await LocatorAsync();
+        var found = await locator.FindAsync(ping.DnsDomainName);
+        Assert.Contains(ping.DnsHostName, found, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEmpty(await locator.FindAsync(ping.DnsDomainName, ping.ClientSiteName));
+        Assert.Empty(await locator.FindAsync("ironldap.invalid"));
+        foreach (var connection in new[] { options, StartTls, Ldaps })
+        {
+            foreach (var authentication in new[] { Ntlm(), await KerberosAsync($"tcp://{Host}:88") })
+            {
+                await using var client = await locator.ConnectAsync(
+                    connection with { ServerName = ping.DnsDomainName, Authentication = authentication });
+                await AssertIdentityAsync(client);
+            }
+        }
+    }
+
+    /// <summary>What Windows LAPS stores, but encrypted here: the schema of the domain may not have its attributes.</summary>
+    [SkippableFact]
+    public async Task EncryptedLapsPassword()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var rootDse = await client.ReadRootDseAsync();
+        var sid = ActiveDirectory.SidString(await SidAsync(client))!;
+        var json = Encoding.Unicode.GetBytes("""{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""" + "\0");
+        var options = new DpapiNgOptions
+        {
+            Server = rootDse.DnsHostName!,
+            Credential = new NetworkCredential(Account, Password, rootDse.DnsDomain),
+            KdcUrl = new Uri($"tcp://{Host}:88"),
+        };
+        var blob = await DpapiNg.ProtectAsync(json, sid, options);
+        var value = new byte[16 + blob.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(8), blob.Length);
+        blob.CopyTo(value, 16);
+
+        var plaintext = await DpapiNg.UnprotectAsync(LapsEncryptedPassword.Decode(value).Blob, options);
+        var password = LapsPassword.ParseDecrypted(plaintext);
+        CryptographicOperations.ZeroMemory(plaintext);
+        Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password.AccountName, password.Password));
+    }
+
+    /// <summary>Creates a managed account whose password the test user may read, and reads it.</summary>
+    [SkippableFact]
+    public async Task ManagedServiceAccount()
+    {
+        await using var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() });
+        var rootDse = await client.ReadRootDseAsync();
+        var account = $"ilcs{DateTime.UtcNow.Ticks % 1_000_000_000}";
+        var dn = $"CN={account},CN=Managed Service Accounts,{rootDse.DefaultNamingContext}";
+        var sid = await SidAsync(client);
+
+        // O:BAD:(A;;0xF01FF;;;sid): generic rights would not be understood.
+        byte[] owner = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        byte[] entry = [0, 0, (byte)(8 + sid.Length), 0, 0xFF, 1, 0x0F, 0, .. sid];
+        byte[] list = [2, 0, (byte)(8 + entry.Length), 0, 1, 0, 0, 0, .. entry];
+        byte[] descriptor = [1, 0, 4, 0x80, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0, .. owner, .. list];
+        await client.AddAsync(new AddRequest(
+            dn,
+            [
+                new PartialAttribute("objectClass", "msDS-GroupManagedServiceAccount"),
+                new PartialAttribute("sAMAccountName", $"{account}$"),
+                new PartialAttribute("dNSHostName", $"{account}.{rootDse.DnsDomain}"),
+                new PartialAttribute("userAccountControl", "4096"),
+                new PartialAttribute("msDS-ManagedPasswordInterval", "30"),
+                new PartialAttribute("msDS-SupportedEncryptionTypes", "28"),
+                new PartialAttribute("msDS-GroupMSAMembership", [descriptor]),
+            ]));
+        try
+        {
+            var entries = await client.SearchAsync(
+                new SearchRequest(dn, SearchScope.BaseObject, Filter.MatchAll, ManagedPassword.AttributeName));
+            var value = Assert.Single(entries.Entries).Attribute(ManagedPassword.AttributeName)?.FirstValue;
+            Assert.True(value is not null, "the domain controller gave no password");
+            var password = ManagedPassword.Decode(value);
+            Assert.Equal(256, password.Current.Length);
+            Assert.InRange(password.QueryInterval, TimeSpan.FromMinutes(1), TimeSpan.FromDays(31));
+            Assert.True(password.UnchangedInterval <= password.QueryInterval);
+        }
+        finally
+        {
+            await client.DeleteAsync(dn);
+        }
+    }
+
+    private static async Task<byte[]> SidAsync(LdapClient client)
+    {
+        var search = await client.SearchAsync(new SearchRequest(
+            await BaseAsync(client),
+            SearchScope.WholeSubtree,
+            Filter.Parse($"(sAMAccountName={Filter.Escape(Account)})"),
+            "objectSid"));
+        return Assert.Single(search.Entries).Attribute("objectSid")!.FirstValue!;
+    }
+}

@@ -60,7 +60,37 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - The account and the KDC that a connector returns with a connection (Devolutions Gateway's temporary ones) replace those of
   every bind on it but anonymous and `EXTERNAL` ones.
 - `LdapCredentials.UseCurrentUser` binds as the current Windows user.
-- `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it.
+- `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it; with a `Locator`, a URL
+  that names a domain, as those of Active Directory do, reaches one of its domain controllers.
+- `Filter.ParseLenient` takes the filters that users type: spaces between components, `&(a=1)(b=2)`, `(!a=1)`. What it does
+  not understand is an error, never ignored.
+
+### Finding a domain controller
+
+```csharp
+var locator = new DomainControllerLocator { Required = DomainControllerFlags.Writable };
+await using var client = await locator.ConnectAsync(options with { ServerName = "example.com" }, cancellationToken);
+```
+
+It asks DNS for the controllers, orders them as RFC 2782 says, and sends each an LDAP ping until one is of the domain, has
+what is required, and answers; then it moves once to one of the client's site, if there is one. `FindAsync` only gives the
+names, and an overload of `ConnectAsync` takes a list of servers instead of a domain.
+
+- It goes on to the next controller when one cannot be reached, is busy, or is not suitable: never after a refused
+  certificate or a refused password, as trying a wrong password on each would lock the account out.
+- DNS answers are not authenticated: only names inside the domain count. For controllers with names elsewhere, give the list.
+- `DnsSrvResolver` asks the DNS servers of the system, or its own `Servers`, through a `Connector` too (DNS over TCP). It does
+  not follow the name resolution policies of Windows, such as those of some VPNs. `ISrvResolver` takes another source.
+- `LdapClient.PingAsync` is the ping alone: the names of the domain and of the controller, its roles, the client's site.
+  `NetlogonResponse.FindDnsDomain` gives the DNS name for a NetBIOS one.
+
+### Values of Active Directory
+
+- `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
+  `DpapiNg.UnprotectAsync` of `Devolutions.IronMeta.Security`; `LapsPassword.ParseDecrypted` reads the result.
+- `ManagedPassword` reads `msDS-ManagedPassword`, the password of a group managed service account.
+- `ActiveDirectory` converts security identifiers, dates and passwords, and finds the Win32 error in a diagnostic message;
+  `UserAccountControl` names the flags; `DistinguishedName` splits, escapes and compares names.
 
 ## Test server
 
@@ -80,7 +110,7 @@ await server.ListenAsync(listener, cancellationToken: cancellationToken);
 
 It is for tests, not production: it keeps passwords, has no access control but "bind before you write", and no schema. It
 has Active Directory's extensions: ranged values, DirSync, change notifications, deleted objects, batches, dynamic objects
-and passwords through `unicodePwd`. `LdapServerOptions` has the limits, the certificate and the channel binding check;
+and passwords through `unicodePwd`, and LDAP pings with `LdapServerOptions.Netlogon`. `LdapServerOptions` has the limits, the certificate and the channel binding check;
 `LdapServer.Access` reads or changes the directory while it runs; `ServeAsync` serves any stream.
 
 ## Proxy
@@ -146,6 +176,7 @@ one.
 - `ironldap search --page` also prints that an attribute scoped query was partial, and a wrong option or a missing argument
   always exits with 2.
 - The followed searches keep what a server found before its referral.
+- Finding a domain controller, lenient filters, dates and managed passwords are only here.
 
 ## Left out
 
@@ -154,5 +185,4 @@ one.
   contexts of `LdapServerOptions.SecurityContextFactory` instead, for `GSSAPI` too with `AcceptGssapi`.
 - The current user anywhere but on Windows.
 - A certificate authority of its own for an HTTPS KDC proxy: the system must trust it.
-- Finding a domain controller (DNS, sites) or trying another one.
 - A choice of post-quantum key exchange: TLS is the platform's.

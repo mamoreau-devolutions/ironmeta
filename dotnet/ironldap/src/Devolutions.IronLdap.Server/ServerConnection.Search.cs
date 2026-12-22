@@ -236,6 +236,25 @@ internal sealed partial class ServerConnection
         return SHA256.HashData(Encoding.UTF8.GetBytes(search.ToLowerInvariant()))[..(PagedCookieLength - sizeof(uint))];
     }
 
+    /// <summary>
+    /// The answer to an LDAP ping (MS-ADTS 6.3.3.2). The filter is no filter here: its items are the arguments. Without
+    /// the attribute, when they do not suit the server (section 6.3.3.3).
+    /// </summary>
+    private static SearchResultEntry Ping(NetlogonResponse response, Filter filter)
+    {
+        var items = filter is Filter.And { Filters: var filters } ? filters.OfType<Filter.EqualityMatch>().ToList() : [];
+        byte[]? Argument(string name) =>
+            items.Find(item => item.Attribute.Equals(name, StringComparison.OrdinalIgnoreCase))?.Value;
+
+        // Only the kind of response of NETLOGON_NT_VERSION_5EX.
+        var isKnown = Argument("NtVer") is [var version, ..] && (version & 4) != 0;
+        var isServed = Argument("DnsDomain") is not { } domain
+            || Encoding.UTF8.GetString(domain).Equals(response.DnsDomainName, StringComparison.OrdinalIgnoreCase);
+        return new SearchResultEntry(
+            "",
+            isKnown && isServed ? [new PartialAttribute(NetlogonResponse.AttributeName, [response.Encode()])] : []);
+    }
+
     /// <summary>The entries a search returns, with the attributes it asks for.</summary>
     private Selection Select(
         LdapDirectory directory,
@@ -252,6 +271,13 @@ internal sealed partial class ServerConnection
             ?? throw Failure(ResultCode.InvalidDnSyntax, $"invalid DN: {request.BaseObject}");
         if (key.Length == 0 && request.Scope == SearchScope.BaseObject)
         {
+            if (Options.Netlogon is { } netlogon
+                && request.Attributes is [var asked]
+                && asked.Equals(NetlogonResponse.AttributeName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new Selection([Ping(netlogon, request.Filter)], [], null, null);
+            }
+
             var root = RootDse(directory);
             return new Selection(root.Matches(request.Filter) ? [Project(root, request)] : [], [], null, null);
         }

@@ -202,6 +202,25 @@ public sealed class LdapClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// Asks a domain controller what it is, with an LDAP ping (MS-ADTS 6.3.3), for which it needs no bind: the names of its
+    /// domain, its site and that of the client. Null when the server does not serve this domain, or is no domain
+    /// controller.
+    /// </summary>
+    /// <param name="dnsDomain">The DNS name of the domain; null for the controller's own.</param>
+    /// <param name="cancellationToken">Cancels the search.</param>
+    public async Task<NetlogonResponse?> PingAsync(
+        string? dnsDomain = null,
+        CancellationToken cancellationToken = default)
+    {
+        var results = await SearchAsync(NetlogonResponse.Request(dnsDomain), null, cancellationToken)
+            .ConfigureAwait(false);
+        return results.Entries is [var entry, ..]
+            && entry.Attribute(NetlogonResponse.AttributeName)?.FirstValue is { } value
+                ? NetlogonResponse.Decode(value)
+                : null;
+    }
+
+    /// <summary>
     /// Reads every value of an attribute of an entry, with ranged retrieval (MS-ADTS 3.1.1.3.1.3.3): Active Directory
     /// returns at most 1500 values, by default, of an attribute in a search, such as the members of a large group.
     /// </summary>
@@ -492,12 +511,12 @@ public sealed class LdapClient : IAsyncDisposable
         }
     }
 
-    private static TimeoutException? TimeoutError(Exception e, LdapClientOptions options, ConnectTimeout timeout) =>
+    internal static TimeoutException? TimeoutError(Exception e, LdapClientOptions options, ConnectTimeout timeout) =>
         timeout.HasExpired && e is OperationCanceledException or IOException or ObjectDisposedException
             ? new TimeoutException($"no LDAP connection to {options.ServerName} in time", e)
             : null;
 
-    private static async Task<LdapClient> SetUpAsync(
+    internal static async Task<LdapClient> SetUpAsync(
         Func<Task<ConnectedStream>> open,
         LdapClientOptions options,
         ConnectTimeout timeout)
@@ -509,22 +528,32 @@ public sealed class LdapClient : IAsyncDisposable
         {
             if (options.Authentication is { } authentication)
             {
-                // Some streams do not cancel their reads.
-                await using var closing = timeout.Token.Register(transport.Stream.Dispose).ConfigureAwait(false);
-                await client.BindAsync(authentication, timeout.Token).ConfigureAwait(false);
+                await client.BindAsync(authentication, timeout).ConfigureAwait(false);
             }
 
             return client;
         }
-        catch (Exception e)
+        catch
         {
             await client.DisposeAsync().ConfigureAwait(false);
-            if (TimeoutError(e, options, timeout) is { } error)
-            {
-                throw error;
-            }
-
             throw;
+        }
+    }
+
+    /// <summary>The bind of a new connection, which ends with the time to set it up.</summary>
+    internal async Task BindAsync(LdapAuthentication authentication, ConnectTimeout timeout)
+    {
+        try
+        {
+            // Some streams do not cancel their reads.
+            await using var closing = timeout.Token
+                .Register(() => _connection.Close("the time to connect is over"))
+                .ConfigureAwait(false);
+            await BindAsync(authentication, timeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (TimeoutError(e, _options, timeout) is { } error)
+        {
+            throw error;
         }
     }
 

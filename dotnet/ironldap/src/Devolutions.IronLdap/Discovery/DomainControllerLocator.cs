@@ -1,0 +1,331 @@
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
+
+namespace Devolutions.IronLdap;
+
+/// <summary>No server could be connected to, or none was found.</summary>
+public sealed class LdapServerNotFoundException : IOException
+{
+    internal LdapServerNotFoundException(string what, IReadOnlyList<(string Server, Exception Error)> failures)
+        : base(Describe(what, failures), failures.Count == 0 ? null : failures[0].Error)
+    {
+        Failures = failures;
+    }
+
+    /// <summary>The servers tried, in order, and why each was not used.</summary>
+    public IReadOnlyList<(string Server, Exception Error)> Failures { get; }
+
+    private static string Describe(string what, IReadOnlyList<(string Server, Exception Error)> failures) =>
+        failures.Count == 0
+            ? $"DNS has no domain controller for {what}"
+            : $"no usable server for {what}: "
+                + string.Join("; ", failures.Select(failure => $"{failure.Server}: {failure.Error.Message}"));
+}
+
+/// <summary>
+/// Finds the domain controllers of a domain through DNS (MS-ADTS 6.3.6), and connects to the first that works, in the
+/// client's site when it can.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It goes on to the next server only when it could not talk to one: no connection, no answer, or a controller that says
+/// it does not serve the domain or is not ready. A certificate that is refused ends the search, and the credentials go to
+/// one server only: a wrong password must not count as one attempt per controller.
+/// </para>
+/// <para>
+/// DNS answers are not authenticated, and TLS or Kerberos then only prove the name that DNS gave. So it uses only servers
+/// whose name is in the domain; for controllers under other names, give the list to
+/// <see cref="ConnectAsync(LdapClientOptions, IReadOnlyList{string}, CancellationToken)"/>.
+/// </para>
+/// </remarks>
+public sealed class DomainControllerLocator
+{
+    /// <summary>Looks up the SRV records: the DNS servers of the system by default.</summary>
+    public ISrvResolver Resolver { get; init; } = new DnsSrvResolver();
+
+    /// <summary>
+    /// The site whose controllers to try first. Null to ask the first controller which site the client is in, and move to
+    /// one of that site if there is one.
+    /// </summary>
+    public string? SiteName { get; init; }
+
+    /// <summary>What the controller must be, such as <see cref="DomainControllerFlags.Writable"/>.</summary>
+    public DomainControllerFlags Required { get; init; }
+
+    /// <summary>
+    /// The time for each server to accept the connection, start TLS and answer, if shorter than
+    /// <see cref="LdapClientOptions.ConnectTimeout"/>, which is that of the bind here. It does not run while a certificate
+    /// callback waits for the user.
+    /// </summary>
+    public TimeSpan AttemptTimeout { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The names of the controllers of a domain, in the order to try them (RFC 2782): by priority, then at random by
+    /// weight. Those of <paramref name="siteName"/> come first. Empty when DNS has none.
+    /// </summary>
+    /// <param name="domain">The DNS name of the domain. For its short name, see <see cref="LdapClient.PingAsync"/>.</param>
+    /// <param name="siteName">A site, or null.</param>
+    /// <param name="cancellationToken">Cancels the queries.</param>
+    public async Task<IReadOnlyList<string>> FindAsync(
+        string domain,
+        string? siteName = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(domain);
+        domain = domain.TrimEnd('.');
+        var service = Required.HasFlag(DomainControllerFlags.PrimaryDomainController) ? "pdc" : "dc";
+        List<string> names = [$"_ldap._tcp.{service}._msdcs.{domain}"];
+        if (siteName is not null && service == "dc")
+        {
+            names.Insert(0, $"_ldap._tcp.{siteName}._sites.dc._msdcs.{domain}");
+        }
+
+        var answers = await Task.WhenAll(names.Select(name => Resolver.ResolveAsync(name, cancellationToken).AsTask()))
+            .ConfigureAwait(false);
+        return
+        [
+            .. answers
+                .SelectMany(Order)
+                .Select(record => record.Target.TrimEnd('.'))
+                .Where(target => IsIn(target, domain))
+                .Distinct(StringComparer.OrdinalIgnoreCase),
+        ];
+    }
+
+    /// <summary>
+    /// Connects to a controller of the domain that <see cref="LdapClientOptions.ServerName"/> names, and binds as the
+    /// options say. Each connection has the controller's own name as its server name.
+    /// </summary>
+    /// <exception cref="LdapServerNotFoundException">DNS names no controller, or none works.</exception>
+    public async Task<LdapClient> ConnectAsync(LdapClientOptions options, CancellationToken cancellationToken = default)
+    {
+        Check(options);
+        var domain = options.ServerName.TrimEnd('.');
+        var controllers = await FindAsync(domain, SiteName, cancellationToken).ConfigureAwait(false);
+        return await ConnectAsync(options, controllers, domain, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Connects to the first of these servers that works, in this order, and binds as the options say. They need not be
+    /// domain controllers unless <see cref="Required"/> asks something of them.
+    /// </summary>
+    /// <param name="options">The options, whose server name is replaced by that of each server.</param>
+    /// <param name="servers">The names of the servers, by which they are authenticated.</param>
+    /// <param name="cancellationToken">Cancels the connection.</param>
+    /// <exception cref="LdapServerNotFoundException">None works.</exception>
+    public Task<LdapClient> ConnectAsync(
+        LdapClientOptions options,
+        IReadOnlyList<string> servers,
+        CancellationToken cancellationToken = default)
+    {
+        Check(options);
+        ArgumentNullException.ThrowIfNull(servers);
+        return servers.Count == 0
+            ? throw new ArgumentException("no server", nameof(servers))
+            : ConnectAsync(options, servers, null, cancellationToken);
+    }
+
+    private static void Check(LdapClientOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrEmpty(options.ServerName);
+        if (options.Host is not null)
+        {
+            throw new ArgumentException("Host names one server: leave it out to choose among several", nameof(options));
+        }
+    }
+
+    /// <summary>Whether a name is one of a host in the domain.</summary>
+    private static bool IsIn(string host, string domain) =>
+        host.EndsWith($".{domain}", StringComparison.OrdinalIgnoreCase)
+        && Uri.CheckHostName(host) == UriHostNameType.Dns;
+
+    /// <summary>The order of RFC 2782: by priority, then drawn by weight.</summary>
+    private static IEnumerable<SrvRecord> Order(IReadOnlyList<SrvRecord> records)
+    {
+        foreach (var priority in records.GroupBy(record => record.Priority).OrderBy(group => group.Key))
+        {
+            // Those without weight first, so that they have a chance, if small.
+            var left = priority.OrderBy(record => record.Weight != 0).ToList();
+            while (left.Count > 0)
+            {
+                var drawn = RandomNumberGenerator.GetInt32(left.Sum(record => record.Weight) + 1);
+                var index = left[^1].Weight == 0
+                    ? RandomNumberGenerator.GetInt32(left.Count)
+                    : left.FindIndex(record => (drawn -= record.Weight) <= 0);
+                yield return left[index];
+                left.RemoveAt(index);
+            }
+        }
+    }
+
+    /// <summary>Whether an error says that the server cannot be talked to, not that it refused something.</summary>
+    private static bool IsUnreachable(Exception error) => error is LdapResultException { ResultCode: var code }
+        ? code == ResultCode.Busy || code == ResultCode.Unavailable
+        : error is IOException or SocketException or TimeoutException;
+
+    /// <param name="options">The options.</param>
+    /// <param name="servers">The servers.</param>
+    /// <param name="domain">The domain they must serve; null for any server.</param>
+    /// <param name="cancellationToken">Cancels the connection.</param>
+    private async Task<LdapClient> ConnectAsync(
+        LdapClientOptions options,
+        IReadOnlyList<string> servers,
+        string? domain,
+        CancellationToken cancellationToken)
+    {
+        var failures = new List<(string, Exception)>();
+        var left = new Queue<string>(servers);
+        var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var mayMove = domain is not null && SiteName is null;
+        LdapClient? client = null;
+        try
+        {
+            while (left.TryDequeue(out var server))
+            {
+                if (!tried.Add(server))
+                {
+                    continue;
+                }
+
+                var (found, ping, error) = await TryAsync(options with { ServerName = server }, domain, cancellationToken)
+                    .ConfigureAwait(false);
+                if (found is null)
+                {
+                    failures.Add((server, error!));
+                    continue;
+                }
+
+                // One of the client's site, unless the first controller is, or no other works.
+                var further = client;
+                client = found;
+                if (further is not null)
+                {
+                    await further.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (!mayMove
+                    || ping is not { ClientSiteName: { Length: > 0 } site }
+                    || ping.Flags.HasFlag(DomainControllerFlags.ClosestSite)
+                    || site.Contains('.', StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                mayMove = false;
+                left = new Queue<string>(await FindInSiteAsync(domain!, site, cancellationToken).ConfigureAwait(false));
+            }
+
+            if (client is null)
+            {
+                throw new LdapServerNotFoundException(domain ?? options.ServerName, failures);
+            }
+
+            if (options.Authentication is { } authentication)
+            {
+                using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+                await client.BindAsync(authentication, timeout).ConfigureAwait(false);
+            }
+
+            return client;
+        }
+        catch
+        {
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>The controllers of the client's site alone. There is one connected already: errors do not matter.</summary>
+    private async Task<IReadOnlyList<string>> FindInSiteAsync(
+        string domain,
+        string siteName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var records = await Resolver
+                .ResolveAsync($"_ldap._tcp.{siteName}._sites.dc._msdcs.{domain}", cancellationToken)
+                .ConfigureAwait(false);
+            return [.. Order(records).Select(record => record.Target.TrimEnd('.')).Where(target => IsIn(target, domain))];
+        }
+        catch (Exception e) when (e is IOException or SocketException or ArgumentException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>Connects to a server, without a bind, and asks it what it is.</summary>
+    /// <returns>The connection, or why this server will not do. Throws when no other should be tried.</returns>
+    private async Task<(LdapClient? Client, NetlogonResponse? Ping, Exception? Error)> TryAsync(
+        LdapClientOptions options,
+        string? domain,
+        CancellationToken cancellationToken)
+    {
+        var isShorter = options.ConnectTimeout == Timeout.InfiniteTimeSpan || AttemptTimeout < options.ConnectTimeout;
+        options = options with { Authentication = null, ConnectTimeout = isShorter ? AttemptTimeout : options.ConnectTimeout };
+        using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+        ConnectedStream stream;
+        try
+        {
+            stream = await options.Connector
+                .ConnectAsync(options.ServerName, options.PortOrDefault, timeout.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Whatever the connector throws: a gateway has its own errors for a server that it cannot reach.
+            return (null, null, LdapClient.TimeoutError(e, options, timeout) ?? e);
+        }
+
+        LdapClient? client = null;
+        try
+        {
+            client = await LdapClient.SetUpAsync(() => Task.FromResult(stream), options, timeout).ConfigureAwait(false);
+            if (domain is null && Required == DomainControllerFlags.None)
+            {
+                return (client, null, null);
+            }
+
+            var ping = await client.PingAsync(domain, timeout.Token).ConfigureAwait(false);
+            if (Objection(ping) is not { } objection)
+            {
+                return (client, ping, null);
+            }
+
+            await client.DisposeAsync().ConfigureAwait(false);
+            return (null, null, new IOException(objection));
+        }
+        catch (Exception e)
+        {
+            if (client is not null)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
+
+            var error = LdapClient.TimeoutError(e, options, timeout) ?? e;
+            if (cancellationToken.IsCancellationRequested || !IsUnreachable(error))
+            {
+                throw;
+            }
+
+            return (null, null, error);
+        }
+    }
+
+    private string? Objection(NetlogonResponse? ping) => ping switch
+    {
+        null => "not a domain controller of this domain",
+        { IsPaused: true } => "the domain controller is not ready",
+        _ when (Required & ~ping.Flags) is var missing and not DomainControllerFlags.None =>
+            $"the domain controller is not {missing}",
+        _ => null,
+    };
+}

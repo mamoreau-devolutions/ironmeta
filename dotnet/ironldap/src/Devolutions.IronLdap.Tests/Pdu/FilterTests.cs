@@ -167,4 +167,40 @@ public class FilterTests
             Hex("A9 0F 81 03 31 2E 32 82 02 63 6E 83 01 78 84 01 FF"),
             Encode(Filter.Parse("(cn:dn:1.2:=x)")));
     }
+
+    /// <summary>What users write: the forms in Remote Desktop Manager's own tests, and those of other tools.</summary>
+    [Theory]
+    [InlineData("(&(a=1)(b=2))", "(&(a=1)(b=2))")]
+    [InlineData("&(a=*b*)(!c:1.2.840.113556.1.4.803:=2)", "(&(a=*b*)(!(c:1.2.840.113556.1.4.803:=2)))")]
+    [InlineData("a:1.2.840.113556.1.4.803:=2", "(a:1.2.840.113556.1.4.803:=2)")]
+    [InlineData("(!a=1)", "(!(a=1))")]
+    [InlineData("!a=1", "(!(a=1))")]
+    [InlineData("!(a=1)", "(!(a=1))")]
+    [InlineData(" ( & (a=1)\r\n\t( | (b=2) (!c=x y) ) ) ", "(&(a=1)(|(b=2)(!(c=x y))))")]
+    [InlineData("(!(&(a=1)(!b=2)))", "(!(&(a=1)(!(b=2))))")]
+    [InlineData("(a= 1 )", "(a= 1 )")]
+    public void LenientFilters(string text, string expected) =>
+        Assert.Equal(expected, Filter.ParseLenient(text).ToString());
+
+    /// <summary>Nothing is ignored: the filter would match other entries than its author means.</summary>
+    [Theory]
+    [InlineData("(&(a=1)((b=2)(!c=3)))")]
+    [InlineData("((a=1))")]
+    [InlineData("&(a=1")]
+    [InlineData("(&(a=1)")]
+    [InlineData("&(a=1)b=2")]
+    [InlineData("(a=1)(b=2)")]
+    [InlineData("!!a=1")]
+    [InlineData("asdf(sdf")]
+    [InlineData("!")]
+    [InlineData("")]
+    public void LenientFiltersRefuseTheRest(string text) =>
+        Assert.Throws<FilterParseException>(() => Filter.ParseLenient(text));
+
+    [Theory]
+    [InlineData("&(a=1)(b=2)")]
+    [InlineData("(!a=1)")]
+    [InlineData("(& (a=1))")]
+    public void StrictFiltersStayStrict(string text) =>
+        Assert.Throws<FilterParseException>(() => Filter.Parse(text));
 }

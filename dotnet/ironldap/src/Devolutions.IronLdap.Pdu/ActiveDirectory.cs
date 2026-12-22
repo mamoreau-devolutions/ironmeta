@@ -5,7 +5,7 @@ using System.Text;
 namespace Devolutions.IronLdap.Pdu;
 
 /// <summary>The binary attribute values of Active Directory: passwords, GUIDs, SIDs and security descriptors.</summary>
-public static class ActiveDirectory
+public static partial class ActiveDirectory
 {
     /// <summary>
     /// The attribute that holds a password, written as the quoted password in UTF-16LE (MS-ADTS 3.1.1.3.1.5.1). Domain

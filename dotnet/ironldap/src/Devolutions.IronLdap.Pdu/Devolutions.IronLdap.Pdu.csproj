@@ -10,4 +10,9 @@
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronLdap" />
+    <InternalsVisibleTo Include="Devolutions.IronLdap.Tests" />
+  </ItemGroup>
+
 </Project>

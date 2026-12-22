@@ -21,7 +21,7 @@ internal static class FilterParser
 {
     private static readonly SearchValues<byte> NotInAttribute = SearchValues.Create("()*\\=&|! \t\n\f\r"u8);
 
-    public static Filter Parse(string text)
+    public static Filter Parse(string text, bool isLenient)
     {
         ArgumentNullException.ThrowIfNull(text);
         byte[] bytes;
@@ -34,20 +34,28 @@ internal static class FilterParser
             throw new FilterParseException(0, "the text is not valid Unicode");
         }
 
-        if (!bytes.AsSpan().StartsWith("("u8))
+        var position = 0;
+        Filter filter;
+        if (bytes.AsSpan().StartsWith("("u8))
+        {
+            filter = ParseFilter(bytes, ref position, 0, isLenient);
+        }
+        else if (isLenient && bytes is [(byte)'&' or (byte)'|' or (byte)'!', ..])
+        {
+            filter = ParseComponent(bytes, ref position, 0, isLenient);
+        }
+        else
         {
             return ParseItem(bytes, 0);
         }
 
-        var position = 0;
-        var filter = ParseFilter(bytes, ref position, 0);
         return position == bytes.Length
             ? filter
             : throw new FilterParseException(position, "trailing characters after the filter");
     }
 
     /// <summary><c>filter = "(" filtercomp ")"</c>.</summary>
-    private static Filter ParseFilter(ReadOnlySpan<byte> text, ref int position, int depth)
+    private static Filter ParseFilter(ReadOnlySpan<byte> text, ref int position, int depth, bool isLenient)
     {
         if (depth > Filter.MaxDepth)
         {
@@ -55,46 +63,74 @@ internal static class FilterParser
         }
 
         Expect(text, ref position, '(');
-        Filter filter;
-        switch (Peek(text, position))
-        {
-            case '&':
-                position++;
-                filter = new Filter.And(ParseList(text, ref position, depth));
-                break;
-            case '|':
-                position++;
-                filter = new Filter.Or(ParseList(text, ref position, depth));
-                break;
-            case '!':
-                position++;
-                filter = new Filter.Not(ParseFilter(text, ref position, depth + 1));
-                break;
-            default:
-                var length = text[position..].IndexOf((byte)')');
-                if (length < 0)
-                {
-                    throw new FilterParseException(position, "unterminated item");
-                }
-
-                filter = ParseItem(text.Slice(position, length), position);
-                position += length;
-                break;
-        }
-
+        var filter = ParseComponent(text, ref position, depth, isLenient);
+        SkipSpaces(text, ref position, isLenient);
         Expect(text, ref position, ')');
         return filter;
     }
 
-    private static List<Filter> ParseList(ReadOnlySpan<byte> text, ref int position, int depth)
+    /// <summary><c>filtercomp = and / or / not / item</c>.</summary>
+    private static Filter ParseComponent(ReadOnlySpan<byte> text, ref int position, int depth, bool isLenient)
+    {
+        SkipSpaces(text, ref position, isLenient);
+        switch (Peek(text, position))
+        {
+            case '&':
+                position++;
+                return new Filter.And(ParseList(text, ref position, depth, isLenient));
+            case '|':
+                position++;
+                return new Filter.Or(ParseList(text, ref position, depth, isLenient));
+            case '!':
+                position++;
+                SkipSpaces(text, ref position, isLenient);
+                return new Filter.Not(
+                    isLenient && Peek(text, position) is not ('(' or '&' or '|' or '!')
+                        ? ParseItem(text, ref position)
+                        : ParseFilter(text, ref position, depth + 1, isLenient));
+            default:
+                return ParseItem(text, ref position);
+        }
+    }
+
+    /// <summary>An item, up to the parenthesis that ends it, or the end of a text without one.</summary>
+    private static Filter ParseItem(ReadOnlySpan<byte> text, ref int position)
+    {
+        var start = position;
+        var length = text[start..].IndexOf((byte)')');
+        if (length < 0)
+        {
+            if (text[0] == '(')
+            {
+                throw new FilterParseException(start, "unterminated item");
+            }
+
+            length = text.Length - start;
+        }
+
+        position += length;
+        return ParseItem(text.Slice(start, length), start);
+    }
+
+    private static List<Filter> ParseList(ReadOnlySpan<byte> text, ref int position, int depth, bool isLenient)
     {
         var filters = new List<Filter>();
+        SkipSpaces(text, ref position, isLenient);
         while (Peek(text, position) == '(')
         {
-            filters.Add(ParseFilter(text, ref position, depth + 1));
+            filters.Add(ParseFilter(text, ref position, depth + 1, isLenient));
+            SkipSpaces(text, ref position, isLenient);
         }
 
         return filters;
+    }
+
+    private static void SkipSpaces(ReadOnlySpan<byte> text, ref int position, bool isLenient)
+    {
+        while (isLenient && Peek(text, position) is ' ' or '\t' or '\r' or '\n')
+        {
+            position++;
+        }
     }
 
     private static int Peek(ReadOnlySpan<byte> text, int position) => position < text.Length ? text[position] : -1;

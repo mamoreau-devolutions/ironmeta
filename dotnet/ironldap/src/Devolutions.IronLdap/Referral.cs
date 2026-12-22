@@ -57,6 +57,13 @@ public sealed class ReferralFollower : IAsyncDisposable
     /// </summary>
     public Func<LdapUrl, LdapClientOptions, CancellationToken, ValueTask<LdapClientOptions>>? Configure { get; init; }
 
+    /// <summary>
+    /// Finds a domain controller when the host of a URL is a domain, as in the referrals of Active Directory: its
+    /// certificate and its Kerberos service have the controller's name, not always the domain's. Null to connect to the
+    /// host as it is.
+    /// </summary>
+    public DomainControllerLocator? Locator { get; init; }
+
     /// <summary>The options of a connection to the server of a URL, before <see cref="Configure"/>.</summary>
     public LdapClientOptions OptionsFor(LdapUrl url)
     {
@@ -118,7 +125,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                 options = await configure(url, options, cancellationToken).ConfigureAwait(false);
             }
 
-            client = await LdapClient.ConnectAsync(options, cancellationToken).ConfigureAwait(false);
+            client = await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
             _clients.Add(target, client);
             return client;
         }
@@ -240,6 +247,23 @@ public sealed class ReferralFollower : IAsyncDisposable
         {
             _connecting.Release();
         }
+    }
+
+    private async Task<LdapClient> ConnectAsync(LdapClientOptions options, CancellationToken cancellationToken)
+    {
+        // An address of its own says where the server is.
+        if (Locator is { } locator && (options.Host ?? options.ServerName) == options.ServerName)
+        {
+            var controllers = await locator.FindAsync(options.ServerName, locator.SiteName, cancellationToken)
+                .ConfigureAwait(false);
+            if (controllers.Count > 0)
+            {
+                return await locator.ConnectAsync(options with { Host = null }, controllers, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return await LdapClient.ConnectAsync(options, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<LdapSearchResults> FollowAsync(
