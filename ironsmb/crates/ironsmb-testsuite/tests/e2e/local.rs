@@ -1016,3 +1016,63 @@ async fn listings_keep_their_pattern() {
     assert_eq!(list("", restart).await, (NtStatus::SUCCESS, texts));
     assert_eq!(list("*.none", restart).await, (NtStatus::NO_MORE_FILES, Vec::new()));
 }
+
+/// [MS-FSA] 2.1.5.15.12: names that differ in case are one file on Windows, whatever their letters, and two files
+/// elsewhere, the second of which is not replaced unasked.
+#[tokio::test]
+async fn renames_that_change_the_case() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("été.txt", b"summer").await.expect("write");
+    if cfg!(windows) {
+        tree.rename("été.txt", "ÉTÉ.txt", false).await.expect("rename");
+    } else {
+        tree.write_file("spring.txt", b"spring").await.expect("write");
+        tree.write_file("SPRING.txt", b"other").await.expect("write");
+        let error = tree.rename("spring.txt", "SPRING.txt", false).await;
+        let error = error.expect_err("the name is taken");
+        assert_eq!(error.status(), Some(NtStatus::OBJECT_NAME_COLLISION), "{error}");
+        assert_eq!(tree.read_file("SPRING.txt").await.expect("read"), b"other");
+    }
+}
+
+/// [MS-FSA] 2.1.5.15.12: a rename does not replace a read-only file.
+#[tokio::test]
+async fn read_only_files_are_not_replaced() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("new.txt", b"new").await.expect("write");
+    tree.write_file("kept.txt", b"kept").await.expect("write");
+    let file = tree.open("kept.txt", &for_attributes()).await.expect("open");
+    let read_only = FileBasicInformation {
+        file_attributes: FileAttributes::READONLY,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&file, read_only).await.expect("read-only");
+    file.close().await.expect("close");
+    let error = tree.rename("new.txt", "kept.txt", true).await.expect_err("read-only");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    assert_eq!(tree.read_file("kept.txt").await.expect("read"), b"kept");
+
+    // The fixture deletes its directory.
+    let file = tree.open("kept.txt", &for_attributes()).await.expect("open");
+    let normal = FileBasicInformation {
+        file_attributes: FileAttributes::NORMAL,
+        ..FileBasicInformation::default()
+    };
+    set_basic(&file, normal).await.expect("writable");
+}
+
+/// [MS-FSA] 2.1.5.1: directories are not overwritten, nor made by asking for it.
+#[tokio::test]
+async fn directories_are_not_overwritten() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions {
+        disposition: CreateDisposition::OVERWRITE_IF,
+        ..OpenOptions::new().directory(true)
+    };
+    let error = tree.open("dir", &options).await.expect_err("not for directories");
+    assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{error}");
+    assert!(!fixture.path("dir").exists());
+}

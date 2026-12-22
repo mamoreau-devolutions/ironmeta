@@ -201,12 +201,9 @@ impl ResponseBody {
         if command == Command::SessionSetup && status == NtStatus::MORE_PROCESSING_REQUIRED {
             return false;
         }
-        if status == NtStatus::BUFFER_OVERFLOW
-            && matches!(
-                command,
-                Command::Read | Command::Ioctl | Command::QueryInfo | Command::ChangeNotify
-            )
-        {
+        if status == NtStatus::BUFFER_OVERFLOW && matches!(command, Command::QueryInfo | Command::ChangeNotify) {
+            // Their own bodies have the size of an error's. Those of READ and IOCTL do not: Windows servers answer
+            // most FSCTLs without room for their output with an error ([MS-SMB2] <379>).
             return false;
         }
         // Some failures carry the regular body (such as IOCTL errors with output); error bodies have size 9.
@@ -376,6 +373,26 @@ mod tests {
 
     fn u32_at(bytes: &[u8], pos: usize) -> u32 {
         u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+    }
+
+    /// STATUS_BUFFER_OVERFLOW comes with the output that fits, or with an error body.
+    #[test]
+    fn an_overflow_may_be_an_error() {
+        let header = Header {
+            status: NtStatus::BUFFER_OVERFLOW,
+            flags: HeaderFlags::SERVER_TO_REDIR,
+            ..Header::new(Command::Ioctl)
+        };
+        for body in [
+            ResponseBody::Error(ErrorResponse::default()),
+            ResponseBody::Ioctl(IoctlResponse {
+                output: vec![1, 2, 3],
+                ..IoctlResponse::default()
+            }),
+        ] {
+            let message = Message::response(header.clone(), body.clone()).encode().unwrap();
+            assert_eq!(Message::decode_response(&message).unwrap().body, body);
+        }
     }
 
     /// Buffers follow the fixed part of the body: offset == 64 + (StructureSize & !1).

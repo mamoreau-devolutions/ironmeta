@@ -1,8 +1,9 @@
 //! DFS namespaces: referrals, `STATUS_PATH_NOT_COVERED` and resolution across servers ([MS-DFSC]).
 
 use ironsmb_server::Share;
-use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::pdu::dfs::ReferralHeaderFlags;
+use ironsmb_tokio::pdu::dfs::{DfsReferralRequest, DfsReferralResponse, ReferralHeaderFlags};
+use ironsmb_tokio::pdu::fscc::fsctl;
+use ironsmb_tokio::pdu::{FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody, ResponseBody};
 use ironsmb_tokio::{ClientConfig, DfsResolver};
 use tempfile::TempDir;
 
@@ -469,4 +470,41 @@ async fn resolver_tells_ports_apart() {
         let resolved = resolver.resolve(&path).await.expect("resolve");
         assert_eq!(resolved.tree.read_file(&resolved.path).await.expect("read"), expected);
     }
+}
+
+/// [MS-DFSC] 3.2.5.1: a referral brings the targets that fit in the client's buffer, and fails when none does.
+#[tokio::test]
+async fn referrals_fit_in_the_buffer() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let root_path = root.path().to_path_buf();
+    let targets = ["\\\\one\\data", "\\\\two\\data", "\\\\three\\data"];
+    let fixture = Fixture::with_config(move |config| {
+        config.with_share(Share::new("dfs", root_path).with_dfs_link("docs", targets))
+    })
+    .await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let ask = |max_output_response| {
+        let body = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: fsctl::DFS_GET_REFERRALS,
+            file_id: FileId::RELATED,
+            input: DfsReferralRequest::new("\\localhost\\dfs\\docs").encode(),
+            max_input_response: 0,
+            max_output_response,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        session.request_raw(body, ipc.tree_id(), false, HeaderFlags::empty())
+    };
+    let ResponseBody::Ioctl(all) = ask(4096).await.expect("referral").body else {
+        panic!("no referral");
+    };
+    let room = u32::try_from(all.output.len()).expect("length") - 1;
+    let ResponseBody::Ioctl(some) = ask(room).await.expect("referral").body else {
+        panic!("no referral with less room");
+    };
+    let some = DfsReferralResponse::decode(&some.output).expect("decode");
+    assert_eq!(some.referrals.len(), 2);
+    assert_eq!(some.referrals[1].network_address, "\\two\\data");
+    let none = ask(16).await.expect("answer");
+    assert_eq!(none.header.status, NtStatus::BUFFER_OVERFLOW);
 }

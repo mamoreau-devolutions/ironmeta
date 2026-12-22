@@ -357,3 +357,18 @@ async fn watchers_learn_of_the_deletion() {
         .expect_err("deleted");
     assert_eq!(error.status(), Some(NtStatus::DELETE_PENDING), "{error}");
 }
+
+/// [MS-FSA] 2.1.5.15.12: a file renamed to its own name did not change.
+#[tokio::test]
+async fn a_rename_to_the_same_name_is_no_change() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dir").await.expect("mkdir");
+    tree.write_file(r"dir\a.txt", b"a").await.expect("write");
+    let watcher = tree.watch("dir", NAMES, false).await.expect("watch");
+    let early = tokio::time::timeout(Duration::from_millis(50), watcher.next()).await;
+    assert!(early.is_err(), "nothing yet");
+    tree.rename(r"dir\a.txt", r"dir\a.txt", true).await.expect("rename");
+    tree.write_file(r"dir\b.txt", b"b").await.expect("write");
+    assert_eq!(collect(&watcher, 1).await, [change(FileAction::ADDED, "b.txt")]);
+}

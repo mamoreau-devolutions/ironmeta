@@ -761,6 +761,10 @@ impl Connection {
             disposition,
             CreateDisposition::SUPERSEDE | CreateDisposition::OVERWRITE | CreateDisposition::OVERWRITE_IF
         );
+        // [MS-FSA] 2.1.5.1: a directory is opened or created, there is nothing in it to overwrite.
+        if wants_dir && overwrite {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
         let delete_on_close = options.contains(CreateOptions::DELETE_ON_CLOSE);
         if share.read_only && (delete_on_close || overwrite || disposition == CreateDisposition::CREATE) {
             return Err(NtStatus::ACCESS_DENIED.into());
@@ -1900,10 +1904,18 @@ impl Connection {
     }
 
     fn referral_reply(request: &IoctlRequest, response: &DfsReferralResponse) -> HandlerResult {
-        let output = response.encode().map_err(|_| NtStatus::INVALID_PARAMETER)?;
-        if output.len() > request.max_output_response as usize {
-            return Err(NtStatus::BUFFER_TOO_SMALL.into());
-        }
+        // [MS-DFSC] 3.2.5.1: as many whole entries as fit, one at least.
+        let mut response = response.clone();
+        let output = loop {
+            let output = response.encode().map_err(|_| NtStatus::INVALID_PARAMETER)?;
+            if output.len() <= request.max_output_response as usize {
+                break output;
+            }
+            if response.referrals.len() <= 1 {
+                return Err(NtStatus::BUFFER_OVERFLOW.into());
+            }
+            response.referrals.pop();
+        };
         Ok(Reply::ok(ResponseBody::Ioctl(IoctlResponse {
             ctl_code: request.ctl_code,
             file_id: request.file_id,
@@ -2325,13 +2337,20 @@ impl Connection {
         if source_relative.is_empty() {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
-        let same_file = source_relative.eq_ignore_ascii_case(&target_relative);
+        // [MS-FSA] 2.1.5.15.12: its own name changes nothing.
+        if source == target {
+            return Ok(Reply::ok(ResponseBody::SetInfo));
+        }
+        let same_file = sfs::file_key(&source) == sfs::file_key(&target);
         // Handles kept only to be used again go ([MS-FSA] 2.1.4.12); nothing waits for them here.
         let requester = self.oplocks.requester(&source, owner);
         if !same_file && let Ok(existing) = fs::metadata(&target) {
             {
                 if !info.replace_if_exists {
                     return Err(NtStatus::OBJECT_NAME_COLLISION.into());
+                }
+                if existing.permissions().readonly() {
+                    return Err(NtStatus::ACCESS_DENIED.into());
                 }
                 if let Some(requester) = requester {
                     self.oplocks.break_handles(&target, requester, break_timeout);
