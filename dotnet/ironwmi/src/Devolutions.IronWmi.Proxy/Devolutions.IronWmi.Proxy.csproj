@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>A WinRM proxy for WMI that filters requests, and authenticates to the server with credentials of its own.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronWmi.WinRm.Server\Devolutions.IronWmi.WinRm.Server.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WsCim\Devolutions.IronWmi.WsCim.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
+  </ItemGroup>
+
+</Project>

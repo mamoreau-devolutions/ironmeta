@@ -1,0 +1,89 @@
+using System.Net;
+using System.Net.Security;
+using Devolutions.IronMeta.Security;
+
+namespace Devolutions.IronWmi.WinRm.Server;
+
+/// <summary>Whom a <see cref="WinRmServer"/> accepts, and its limits.</summary>
+public sealed class WinRmServerOptions
+{
+    /// <summary>The default <see cref="IdleTimeout"/>, that of HTTP.sys, which WinRM runs behind.</summary>
+    public static readonly TimeSpan DefaultIdleTimeout = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// The accounts of the clients, with their passwords. An account without a domain accepts any domain, and a client may
+    /// leave its domain out.
+    /// </summary>
+    public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
+
+    /// <summary>
+    /// Creates the security contexts: <c>SspiSecurityContextFactory.Instance</c> of
+    /// <c>Devolutions.IronMeta.Security</c> outside tests, which accepts NTLM only, alone or in SPNEGO.
+    /// </summary>
+    public required ISecurityContextFactory SecurityContextFactory { get; init; }
+
+    /// <summary>The server's certificate, for HTTPS.</summary>
+    public SslStreamCertificateContext? Certificate { get; init; }
+
+    /// <summary>
+    /// On TLS, refuses the clients that do not bind their authentication to the certificate (<c>CbtHardeningLevel</c>
+    /// <c>Strict</c>). A client bound to another certificate is always refused.
+    /// </summary>
+    public bool RequireChannelBinding { get; init; }
+
+    /// <summary>Accepts Basic authentication on TLS, and without TLS if <see cref="AllowUnencrypted"/> is set too.</summary>
+    public bool AllowBasic { get; init; }
+
+    /// <summary>
+    /// Accepts messages in clear without TLS, after Basic authentication only: the other clients always encrypt theirs.
+    /// </summary>
+    public bool AllowUnencrypted { get; init; }
+
+    /// <summary>
+    /// The time a client has to do the TLS handshake, and then to send each request. It does not run while a request is
+    /// answered. Null for no limit.
+    /// </summary>
+    public TimeSpan? IdleTimeout { get; init; } = DefaultIdleTimeout;
+
+    /// <summary>Closes a connection after this many messages; null for no limit.</summary>
+    public int? RequestsPerConnection { get; init; }
+
+    /// <summary>The largest request body, in bytes.</summary>
+    public int MaxRequestSize { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// Told what goes wrong: authentications that failed, exceptions of the service, and connections of a listener that
+    /// broke. Called concurrently.
+    /// </summary>
+    public Action<Exception>? OnFailure { get; init; }
+
+    internal void Validate()
+    {
+        ArgumentNullException.ThrowIfNull(Accounts);
+        ArgumentNullException.ThrowIfNull(SecurityContextFactory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRequestSize);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxRequestSize, 1024 * 1024 * 1024);
+        if (RequestsPerConnection is { } requests)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(requests, nameof(RequestsPerConnection));
+        }
+
+        if (IdleTimeout is { } idle)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(idle, TimeSpan.Zero, nameof(IdleTimeout));
+        }
+    }
+}
+
+/// <summary>Who does TLS with the client on a connection.</summary>
+public enum WinRmServerTls
+{
+    /// <summary>Nobody: WinRM message encryption protects the messages.</summary>
+    None,
+
+    /// <summary>The server, with <see cref="WinRmServerOptions.Certificate"/>.</summary>
+    Accept,
+
+    /// <summary>The caller already did, and the stream gives what is inside.</summary>
+    Terminated,
+}

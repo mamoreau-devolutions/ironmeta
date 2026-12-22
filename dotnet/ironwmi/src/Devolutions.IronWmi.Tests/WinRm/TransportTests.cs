@@ -156,7 +156,14 @@ public class TransportTests
         // On a new connection, nobody knows whether the server processed it.
         await using var fresh = new WinRmTransport(Options(server));
         send = fresh.SendAsync("c", Limit);
-        await (await server.NextAsync()).CloseAsync();
+        do
+        {
+            // The one the first connection lost may be reported late.
+            request = await server.NextAsync();
+        }
+        while (request.Envelope != "c");
+
+        await request.CloseAsync();
         await Assert.ThrowsAnyAsync<IOException>(() => send.WaitAsync(Limit));
     }
 

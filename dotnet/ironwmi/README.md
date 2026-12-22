@@ -1,16 +1,17 @@
 # ironwmi for .NET
 
-The C# port of [ironwmi](../../ironwmi): WMI over WinRM (WS-Management) and over DCOM. It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
+The C# port of [ironwmi](../../ironwmi): WMI over WinRM (WS-Management) and over DCOM.
+It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 | Rust | C# | State |
 | --- | --- | --- |
 | `ironwmi-wmio` | `Devolutions.IronWmi.Wmio` | done |
 | `ironwmi-wsman` | `Devolutions.IronWmi.WsMan` (any resource), `.WsCim` (WMI) | done |
 | `ironwmi-winrm`, `ironwmi-tokio` (WinRM) | `Devolutions.IronWmi.WinRm` (the transport), `Devolutions.IronWmi` | done, except CredSSP |
-| `ironwmi-server` | `Devolutions.IronWmi.Server` | to do |
-| `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | to do |
+| `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
+| `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | WinRM done; DCOM to do |
+| `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | WinRM done; DCOM to do |
 | `ironwmi-cli` | `Devolutions.IronWmi.Cli` | to do |
-| `ironwmi-pdu`, `-connector` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector` | to do |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 
 ## Design
@@ -20,27 +21,56 @@ The C# port of [ironwmi](../../ironwmi): WMI over WinRM (WS-Management) and over
 - **HTTP** is driven over a `Stream`, as in Rust, not through `HttpClient`. WinRM's message encryption seals each
   message with the security context of one authenticated connection, and Devolutions Gateway hands the client a stream.
   `HttpClient` controls neither which connection a request goes over nor the multipart body framing.
-
 - **The transport knows no WMI.** `Devolutions.IronWmi.WsMan` and `Devolutions.IronWmi.WinRm` carry any WS-Management
   message, so that PowerShell remoting can use them too: `WinRmTransport.SendAsync` takes an envelope and returns one.
-  What is about WMI is in `Devolutions.IronWmi.WsCim` and above.
+  What is about WMI is in `Devolutions.IronWmi.WsCim` and above. `Devolutions.IronWmi.WinRm.Server` is its counterpart:
+  it authenticates the clients and gives each envelope to an `IWinRmService`. The proxy is one.
 
 ## Use
 
 ```csharp
-await using var client = new WinRmClient(new WinRmOptions
+var account = new NetworkCredential("user", password, "EXAMPLE");
+
+// Over DCOM.
+await using var client = await WmiClient.ConnectAsync(new WmiClientOptions
 {
     ServerName = "server.example.com",
-    Credential = new NetworkCredential("user", password, "EXAMPLE"),
+    Credential = account,
 });
-await foreach (var service in client.QueryTypedAsync("SELECT Name, State FROM Win32_Service"))
+await foreach (var row in client.QueryRowsAsync("SELECT Name, State FROM Win32_Service"))
 {
-    Console.WriteLine($"{service.Get("Name")?.AsString()}: {service.Get("State")?.AsString()}");
+    Console.WriteLine($"{row["Name"]}: {row["State"]}");
+}
+
+// Over WinRM.
+await using var winrm = new WinRmClient(new WinRmOptions { ServerName = "server.example.com", Credential = account });
+await foreach (var row in winrm.QueryRowsAsync("SELECT * FROM Win32_OperatingSystem"))
+{
+    Console.WriteLine(row.GetValue<DateTimeOffset>("LastBootUpTime"));
 }
 ```
 
-`WinRmOptions` has the rest: HTTPS and its certificate callback, Kerberos and the KDC proxy, the current Windows user, the
-`IStreamConnector` of a tunnel or of Devolutions Gateway, timeouts, and the number of connections.
+A `WmiRow` has .NET values and is the same with both clients. `QueryAsync`, `QueryTypedAsync` and the other methods give the
+values as CIM has them.
+
+`WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the
+`IStreamConnector` of a tunnel or of Devolutions Gateway and timeouts; over WinRM, HTTPS with its certificate callback, and
+the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32))` asks for the 32-bit providers.
+
+A proxy that lets its clients read, with an account they do not have:
+
+```csharp
+var proxy = new WinRmProxy(
+    new WinRmOptions
+    {
+        ServerName = "server.example.com",
+        Credential = account,
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    },
+    new ReadOnlyPolicy());
+var server = new WinRmServer(serverOptions, proxy);
+await server.ServeAsync(stream, tls, channelBinding, cancellationToken);
+```
 
 ## Commands
 
@@ -55,9 +85,12 @@ dotnet format ironwmi/Devolutions.IronWmi.slnx --verify-no-changes
 Some tests need more, and are skipped without it:
 
 - Interoperability: `cargo build -p ironwmi-server --all-features --example wmi_test_server`, and
-  `IRONWMI_TEST_RUST_SERVER` set to the program, `target/debug/examples/wmi_test_server`.
-- Live: `IRONWMI_WINRM_SERVER` (the full name of a Windows host), `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_TEST_USER`
-  (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC` (`tcp://dc.example.com:88`).
+  `IRONWMI_TEST_RUST_SERVER` set to the program, `target/debug/examples/wmi_test_server`; `cargo build -p ironwmi-cli`,
+  and `IRONWMI_TEST_RUST_CLI` set to `target/debug/ironwmi`.
+- Live: `IRONWMI_TEST_SERVER` (the full name of a Windows host, for DCOM), `IRONWMI_WINRM_SERVER`,
+  `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
+  (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of
+  Windows PowerShell against the C# server and proxy.
 
 ## Differences from Rust
 
@@ -84,3 +117,28 @@ WinRM:
 - A request is sent again after a lost connection only when that connection had been idle, not when it is new.
 - Basic authentication, which only the Rust server has. It needs HTTPS, or `AllowCleartextPassword`.
 - An HTTP error without an envelope is a `WinRmException`; Rust tries to read its body as one.
+
+DCOM:
+
+- Calls have a time limit, 60 s by default; Rust waits without one. After a page that timed out or was canceled,
+  `WmiQueryResults` refuses to go on, since results may be lost.
+- `WmiSubscription.NextAsync` asks for one event, then takes the others without waiting: Windows answers only once it has as
+  many as asked for.
+- The context belongs to a client: `WithContext` gives a copy with another one.
+- A `BSTR` whose counts disagree is refused. So is a client without credential, `UseCurrentUser` or connector that gives one.
+- The client does not host sinks (`IWbemObjectSink`), so there are no asynchronous calls. Subscriptions and semisynchronous
+  calls (`Start...Async`) do the same without a connection from the server to the client.
+
+WinRM server:
+
+- No Kerberos server: such clients get a 401. NTLM works, under Negotiate or not.
+- A failed authentication gives 401, where Rust gives 500; what is not one HTTP request gives 400, 413, 431 or 501, and closes
+  the connection.
+- A client that closes its side of the connection cancels its request.
+- Waiting pulls are told of events, instead of looking for them every 50 ms, and pages of events respect `MaxEnvelopeSize`.
+- Method handlers are asynchronous and do not hold the repository.
+
+WinRM proxy:
+
+- The client learns that the server failed; `OnFailure` gets the reason.
+- It waits for the server longer than its own timeout when the request asks for it.

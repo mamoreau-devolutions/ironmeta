@@ -364,12 +364,12 @@ public static partial class CimXml
                     {
                         inner = string.Create(CultureInfo.InvariantCulture, $"e{depth}");
                         x.Append('<').Append(prefix).Append(':').Append(name).Append(" xmlns:").Append(inner).Append("=\"")
-                            .Append(Xml.Escape(uri)).Append("\" xsi:type=\"").Append(inner).Append(':').Append(className)
+                            .Append(Xml.Escape(uri)).Append("\" xsi:type=\"").Append(inner).Append(':').Append(Xml.Escape(className))
                             .Append("_Type\">");
                     }
                     else
                     {
-                        x.Append('<').Append(prefix).Append(':').Append(name).Append(" xsi:type=\"").Append(className)
+                        x.Append('<').Append(prefix).Append(':').Append(name).Append(" xsi:type=\"").Append(Xml.Escape(className))
                             .Append("_Type\">");
                         inner = prefix;
                     }

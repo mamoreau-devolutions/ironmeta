@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The messages of WMI over DCOM (MS-WMI): login, services, enumerators, contexts, sinks, refreshers and backups.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Ndr\Devolutions.IronMsrpc.Ndr.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
+  </ItemGroup>
+
+</Project>

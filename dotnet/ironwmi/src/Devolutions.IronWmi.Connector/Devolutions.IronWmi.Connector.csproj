@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The operations of a WMI client over DCOM (MS-WMI), without I/O: login, objects, methods, enumerations and refreshers.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+    <ProjectReference Include="..\..\..\ironmsrpc\src\Devolutions.IronMsrpc.Dcom\Devolutions.IronMsrpc.Dcom.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Pdu\Devolutions.IronWmi.Pdu.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
+  </ItemGroup>
+
+</Project>

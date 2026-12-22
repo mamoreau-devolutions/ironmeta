@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The server side of WinRM: WS-Management envelopes over HTTP or HTTPS on any stream, with authentication and message encryption, for a service of the caller.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
+  </ItemGroup>
+
+</Project>

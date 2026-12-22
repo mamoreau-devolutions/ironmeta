@@ -150,6 +150,16 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         }
     }
 
+    /// <summary>The same as <see cref="QueryTypedAsync"/>, with .NET values.</summary>
+    public async IAsyncEnumerable<WmiRow> QueryRowsAsync(
+        string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (var instance in QueryTypedAsync(wql, cancellationToken).ConfigureAwait(false))
+        {
+            yield return WmiRow.From(instance);
+        }
+    }
+
     /// <summary>
     /// The instances of <paramref name="className"/> or, with a WQL filter in <paramref name="options"/>, those that it
     /// gives, whatever the class.
