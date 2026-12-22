@@ -63,7 +63,8 @@ The sans-I/O SSH client sequence. Implemented so far:
   `exec` and other channel requests, data and extended data with window
   flow control, EOF, close, exit status and exit signal.
 
-- Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default).
+- Automatic rekeying after `Config::rekey_after_bytes` (1 GiB by default), or 2^31 packets; the server side
+  does the same (`ServerConfig::rekey_after_bytes`).
 - At most 256 channels open at once on each side (`Config::max_channels`, `ServerConfig::max_channels`); a
   channel the peer opens past that is refused with `SSH_OPEN_RESOURCE_SHORTAGE`.
 - The test server disconnects after `ServerConfig::max_auth_tries` failed authentication requests (6, like

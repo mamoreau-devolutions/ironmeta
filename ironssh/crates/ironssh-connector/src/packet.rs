@@ -12,7 +12,16 @@ pub(crate) struct PacketLayer {
     compression: CompressionState,
     send_seq: u32,
     recv_seq: u32,
+    /// Packets sent and received with the current keys.
+    sent: u64,
+    received: u64,
 }
+
+/// Packets one key may protect either way before a key exchange is due, as in OpenSSH: `chacha20-poly1305`
+/// takes the 32-bit sequence number for its nonce, which must not come round ([RFC 4344] section 3.1).
+///
+/// [RFC 4344]: https://www.rfc-editor.org/rfc/rfc4344#section-3.1
+const MAX_PACKETS_PER_KEY: u64 = 1 << 31;
 
 impl PacketLayer {
     pub(crate) fn new() -> Self {
@@ -22,6 +31,8 @@ impl PacketLayer {
             compression: CompressionState::default(),
             send_seq: 0,
             recv_seq: 0,
+            sent: 0,
+            received: 0,
         }
     }
 
@@ -44,6 +55,7 @@ impl PacketLayer {
         let mut packet = dst.into_inner();
         self.sealer.seal(self.send_seq, &mut packet)?;
         self.send_seq = self.send_seq.wrapping_add(1);
+        self.sent += 1;
         output.extend_from_slice(&packet);
         Ok(())
     }
@@ -76,12 +88,14 @@ impl PacketLayer {
         };
         let seq = self.recv_seq;
         self.recv_seq = self.recv_seq.wrapping_add(1);
+        self.received += 1;
         Ok(Some((seq, payload)))
     }
 
     /// Switches the outgoing direction to new keys, right after sending `SSH_MSG_NEWKEYS`.
     pub(crate) fn set_sealer(&mut self, sealer: PacketSealer, compression: Compression, reset_seq: bool) {
         self.sealer = sealer;
+        self.sent = 0;
         self.compression.set_outgoing(compression);
         if reset_seq {
             self.send_seq = 0;
@@ -91,14 +105,37 @@ impl PacketLayer {
     /// Switches the incoming direction to new keys, right after receiving `SSH_MSG_NEWKEYS`.
     pub(crate) fn set_opener(&mut self, opener: PacketOpener, compression: Compression, reset_seq: bool) {
         self.opener = opener;
+        self.received = 0;
         self.compression.set_incoming(compression);
         if reset_seq {
             self.recv_seq = 0;
         }
     }
 
+    /// Whether the keys protected so many packets that they must be replaced.
+    pub(crate) fn keys_worn(&self) -> bool {
+        self.sent.max(self.received) >= MAX_PACKETS_PER_KEY
+    }
+
     /// The user is authenticated: delayed compression (`zlib@openssh.com`) starts.
     pub(crate) fn authenticated(&mut self) {
         self.compression.authenticated();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_wear_out() {
+        let mut packets = PacketLayer::new();
+        assert!(!packets.keys_worn());
+        packets.sent = MAX_PACKETS_PER_KEY;
+        assert!(packets.keys_worn());
+        packets.set_sealer(PacketSealer::none(), Compression::None, false);
+        assert!(!packets.keys_worn());
+        packets.received = MAX_PACKETS_PER_KEY;
+        assert!(packets.keys_worn());
     }
 }

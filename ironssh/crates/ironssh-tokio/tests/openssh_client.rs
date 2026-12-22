@@ -1027,3 +1027,130 @@ async fn unix_socket_forwarding_with_openssh() {
     let _ = child.wait();
     assert_eq!(String::from_utf8_lossy(&received), "forwarded to /run/remote.sock\n");
 }
+
+/// Key exchanges in the middle of transfers both ways, with compression, from OpenSSH's side (`RekeyLimit`),
+/// from the server's, and through the proxy; then `scp` through the proxy.
+#[tokio::test]
+async fn rekeys_under_load_with_openssh() {
+    let input = pattern(6 << 20);
+    let limits = [
+        ("RekeyLimit=1M", None),
+        ("RekeyLimit=1G", Some(1 << 20)),
+        ("RekeyLimit=1M", Some(1 << 20)),
+    ];
+    let mut cases = Vec::new();
+    for (client, server) in limits {
+        let Some(openssh) = OpenSsh::start(|config| config.rekey_after_bytes = server).await else {
+            return;
+        };
+        cases.push((client, openssh));
+    }
+    cases.push(("RekeyLimit=1M", OpenSsh::through_proxy().await.unwrap()));
+    let mut runs = tokio::task::JoinSet::new();
+    let input = Arc::new(input);
+    let cases: Vec<_> = cases
+        .into_iter()
+        .map(|(limit, openssh)| (limit, Arc::new(openssh)))
+        .collect();
+    for (limit, openssh) in &cases {
+        for compression in ["Compression=no", "Compression=yes"] {
+            let (options, openssh, input) = ([*limit, compression], Arc::clone(openssh), Arc::clone(&input));
+            runs.spawn(async move {
+                let output = openssh.ssh_with(&options, &[], "cat", &input).await;
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{options:?}: {error}");
+                assert!(
+                    output.stdout == *input,
+                    "{options:?}: {} bytes, {error}",
+                    output.stdout.len()
+                );
+            });
+        }
+    }
+    while let Some(result) = runs.join_next().await {
+        result.unwrap();
+    }
+
+    let (_, proxied) = cases.last().unwrap();
+    std::fs::write(proxied.file("a.bin"), &*input).unwrap();
+    proxied.scp(&["a.bin", "alice@127.0.0.1:/a.bin"]).await;
+    proxied.scp(&["alice@127.0.0.1:/a.bin", "back.bin"]).await;
+    assert!(std::fs::read(proxied.file("back.bin")).unwrap() == *input);
+}
+
+/// One connection shared by many `ssh` (`ControlMaster`), to the test server and through the proxy: sessions
+/// side by side, and remote forwards added and cancelled while it runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn multiplexing_with_openssh() {
+    for proxy in [false, true] {
+        let openssh = if proxy {
+            OpenSsh::through_proxy().await
+        } else {
+            OpenSsh::start(|_| {}).await
+        };
+        let Some(openssh) = openssh else {
+            return;
+        };
+        let openssh = Arc::new(openssh);
+        let control = format!("ControlPath={}", openssh.file("control").display());
+        let mut master = Command::new(&openssh.ssh)
+            .args(openssh.options(&["ControlMaster=yes", &control]))
+            .arg("-p")
+            .arg(openssh.port.to_string())
+            .args(["-N", &openssh.destination])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..300 {
+            if openssh.file("control").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let input = Arc::new(pattern(1 << 20));
+        let mut sessions = tokio::task::JoinSet::new();
+        for i in 0..6 {
+            let (openssh, control, input) = (Arc::clone(&openssh), control.clone(), Arc::clone(&input));
+            sessions.spawn(async move {
+                let output = openssh.ssh_with(&[&control], &[], "cat", &input).await;
+                assert!(
+                    output.status.success() && output.stdout == *input,
+                    "session {i}: {output:?}"
+                );
+                assert_eq!(openssh.ssh(&[&control], &format!("echo {i}")).await, format!("{i}\n"));
+            });
+        }
+        while let Some(result) = sessions.join_next().await {
+            result.unwrap();
+        }
+
+        // The test server opens one connection for each forward it is asked for.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forward = format!("7000:127.0.0.1:{}", target.local_addr().unwrap().port());
+        for round in 0..3 {
+            let output = openssh
+                .ssh_with(&[&control], &["-O", "forward", "-R", &forward], "", b"")
+                .await;
+            assert!(output.status.success(), "{round}: {output:?}");
+            let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(10), target.accept())
+                .await
+                .unwrap_or_else(|_| panic!("proxy {proxy}, round {round}: no connection"))
+                .unwrap();
+            let mut received = String::new();
+            stream.read_to_string(&mut received).await.unwrap();
+            assert!(received.starts_with("forwarded to "), "{received}");
+            let output = openssh
+                .ssh_with(&[&control], &["-O", "cancel", "-R", &forward], "", b"")
+                .await;
+            assert!(output.status.success(), "{round}: {output:?}");
+        }
+        assert_eq!(openssh.ssh(&[&control], "echo still here").await, "still here\n");
+        let _ = openssh.ssh_with(&[&control], &["-O", "exit"], "", b"").await;
+        let _ = master.kill();
+        let _ = master.wait();
+    }
+}

@@ -236,3 +236,39 @@ async fn handles_of_calls_given_up_are_closed() {
     let handle = b"directory".to_vec();
     assert_eq!(next(&mut requests).await, Request::Close { handle });
 }
+
+/// Round 9 bug: a channel or a forward whose answer had come when the call waiting for it was dropped stayed
+/// open for good.
+#[tokio::test]
+async fn an_answer_nobody_takes() {
+    let (cancelled, mut cancels) = mpsc::unbounded_channel();
+    let (closed, mut closes) = mpsc::unbounded_channel();
+    let client = connect(move |_, event| {
+        match event {
+            ServerEvent::CancelTcpipForward { .. } => {
+                let _ = cancelled.send(());
+            }
+            ServerEvent::Closed(_) => {
+                let _ = closed.send(());
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    })
+    .await;
+    let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+    let mut open = Box::pin(client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1)));
+    assert!(open.as_mut().poll(&mut context).is_pending());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(open);
+    tokio::time::timeout(Duration::from_secs(5), closes.recv())
+        .await
+        .expect("the channel stays open");
+    let mut forward = Box::pin(client.forward_remote("127.0.0.1", 0));
+    assert!(forward.as_mut().poll(&mut context).is_pending());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(forward);
+    tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+        .await
+        .expect("the forward stays");
+}

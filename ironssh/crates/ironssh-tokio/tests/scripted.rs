@@ -557,3 +557,72 @@ async fn the_login_grace_time_bounds_the_filter() {
     let error = session.await.unwrap().expect_err("expired").to_string();
     assert!(error.contains("grace"), "{error}");
 }
+
+/// Round 9 bug: a channel or a forward whose answer had come when the call waiting for it was dropped stayed
+/// open for good.
+#[tokio::test]
+async fn an_answer_nobody_takes() {
+    let (cancelled, mut cancels) = mpsc::unbounded_channel();
+    let (closed, mut closes) = mpsc::unbounded_channel();
+    let client = connect(move |_, event| {
+        match event {
+            ServerEvent::CancelTcpipForward { .. } => {
+                let _ = cancelled.send(());
+            }
+            ServerEvent::Closed(_) => {
+                let _ = closed.send(());
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    })
+    .await;
+    let mut context = Context::from_waker(core::task::Waker::noop());
+    let mut open = Box::pin(client.open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into()));
+    assert!(open.as_mut().poll(&mut context).is_pending());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(open);
+    tokio::time::timeout(Duration::from_secs(5), closes.recv())
+        .await
+        .expect("the channel stays open");
+    let mut forward = Box::pin(client.forward_remote("127.0.0.1", 0));
+    assert!(forward.as_mut().poll(&mut context).is_pending());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(forward);
+    tokio::time::timeout(Duration::from_secs(5), cancels.recv())
+        .await
+        .expect("the forward stays");
+}
+
+/// Round 9 bug: what a client wrote right before it closed a channel was lost when the server had no window
+/// left for it.
+#[tokio::test]
+async fn data_before_a_close_goes_through_the_proxy() {
+    const LEN: usize = 5 << 20;
+    let (report, mut reports) = mpsc::unbounded_channel();
+    let mut received = 0;
+    let (stream, _log) = proxied(move |_, event| {
+        match event {
+            ServerEvent::Data { data, .. } => {
+                received += data.len();
+                // Slower than the client.
+                return Duration::from_micros(200);
+            }
+            ServerEvent::Closed(_) => {
+                let _ = report.send(received);
+            }
+            _ => {}
+        }
+        Duration::ZERO
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let channel = client.open_session().await;
+    client.connector.exec(channel, "sink").unwrap();
+    client.connector.send_data(channel, &vec![b'x'; LEN]).unwrap();
+    client.connector.close_channel(channel).unwrap();
+    client.wait(|event| matches!(event, Event::ChannelClosed(_))).await;
+    let received = tokio::time::timeout(Duration::from_secs(20), reports.recv())
+        .await
+        .expect("the server's channel closes");
+    assert_eq!(received, Some(LEN));
+}

@@ -223,7 +223,7 @@ impl HttpResponse {
         }
         let body_start = match self.body_start {
             Some(start) => start,
-            None => {
+            None => loop {
                 let Some(end) = self.data.windows(4).position(|w| w == b"\r\n\r\n") else {
                     return if eof {
                         Err(invalid("connection closed in the headers"))
@@ -231,10 +231,12 @@ impl HttpResponse {
                         Ok(None)
                     };
                 };
-                self.parse_headers(end)?;
-                self.body_start = Some(end + 4);
-                end + 4
-            }
+                if self.parse_headers(end)? {
+                    self.body_start = Some(end + 4);
+                    break end + 4;
+                }
+                self.data.drain(..end + 4);
+            },
         };
         let body = self.data.get(body_start..).unwrap_or_default();
         if self.chunked {
@@ -253,7 +255,9 @@ impl HttpResponse {
         }
     }
 
-    fn parse_headers(&mut self, end: usize) -> io::Result<()> {
+    /// Reads the headers that end at `end`. Returns `false` for an interim response (`100 Continue`,
+    /// `103 Early Hints`), which the final one follows (RFC 9110 section 15.2).
+    fn parse_headers(&mut self, end: usize) -> io::Result<bool> {
         let head = self.data.get(..end).unwrap_or_default();
         let head = core::str::from_utf8(head).map_err(|_| invalid("headers are not text"))?;
         let mut lines = head.split("\r\n");
@@ -263,6 +267,10 @@ impl HttpResponse {
             .nth(1)
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or_else(|| invalid("malformed status line"))?;
+        // 101 would switch protocols, which nothing asked for.
+        if (100..200).contains(&status) && status != 101 {
+            return Ok(false);
+        }
         if status != 200 {
             return Err(io::Error::other(format!("HTTP status {status_line}")));
         }
@@ -277,7 +285,7 @@ impl HttpResponse {
                 self.chunked = true;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -363,6 +371,26 @@ mod tests {
             assert!(request.starts_with("POST /KdcProxy?realm=x HTTP/1.1\r\n"), "{request}");
             assert!(request.contains("Content-Type: application/kerberos\r\n"));
             assert!(request.contains("Content-Length: 5\r\n"));
+        }
+    }
+
+    /// Round 9 bug: an interim response was taken for the final one, and its status for an error.
+    #[tokio::test]
+    async fn interim_responses_are_skipped() {
+        for response in [
+            &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld"[..],
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nworld",
+        ] {
+            let (port, _server) = serve_once(response).await;
+            assert_eq!(post(port).send().await.unwrap(), b"world");
+        }
+        for response in [
+            &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
+            b"HTTP/1.1 100 Continue\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 500 Error\r\n\r\n",
+        ] {
+            let (port, _server) = serve_once(response).await;
+            assert!(post(port).send().await.is_err());
         }
     }
 

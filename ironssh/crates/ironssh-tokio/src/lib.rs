@@ -327,21 +327,20 @@ impl Client {
     /// as a channel (remote port forwarding). The listener's [`RemoteListener::port`] is the bound port.
     pub async fn forward_remote(&self, address: &str, port: u32) -> TokioResult<RemoteListener> {
         let (incoming, receiver) = mpsc::unbounded_channel();
-        let bound = self
-            .call(|reply| Command::ForwardRemote {
-                address: address.to_owned(),
-                port,
-                incoming,
-                reply,
-            })
-            .await?;
-        Ok(RemoteListener {
+        let command = |reply| Command::ForwardRemote {
+            address: address.to_owned(),
+            port,
+            incoming,
+            reply,
+        };
+        let listener = |bound| RemoteListener {
             address: address.to_owned(),
             port: bound,
             socket_path: None,
             incoming: receiver,
             commands: self.commands.clone(),
-        })
+        };
+        self.claim(command, listener).await
     }
 
     /// Remote forwarding of a Unix socket (`streamlocal-forward@openssh.com`, as `ssh -R /path/on/server:...`):
@@ -350,19 +349,19 @@ impl Client {
     /// server refuses; dropping the listener cancels the forwarding.
     pub async fn forward_remote_socket(&self, socket_path: &str) -> TokioResult<RemoteListener> {
         let (incoming, receiver) = mpsc::unbounded_channel();
-        self.call(|reply| Command::ForwardRemoteSocket {
+        let command = |reply| Command::ForwardRemoteSocket {
             socket_path: socket_path.to_owned(),
             incoming,
             reply,
-        })
-        .await?;
-        Ok(RemoteListener {
+        };
+        let listener = |_| RemoteListener {
             address: String::new(),
             port: 0,
             socket_path: Some(socket_path.to_owned()),
             incoming: receiver,
             commands: self.commands.clone(),
-        })
+        };
+        self.claim(command, listener).await
     }
 
     /// Agent forwarding: each agent connection a program on the server makes, on a session where
@@ -473,8 +472,7 @@ impl Client {
     }
 
     async fn open_channel(&self, channel_type: ChannelType) -> TokioResult<Channel> {
-        let (id, events) = self.call(|reply| Command::Open { channel_type, reply }).await?;
-        Ok(Channel {
+        let channel = |(id, events)| Channel {
             id,
             commands: self.commands.clone(),
             events,
@@ -482,7 +480,26 @@ impl Client {
             closed: false,
             unanswered: 0,
             lost: false,
-        })
+        };
+        self.claim(|reply| Command::Open { channel_type, reply }, channel).await
+    }
+
+    /// Runs a command whose reply `make` turns into a value to drop, even when this future is dropped with
+    /// the reply on its way.
+    async fn claim<T, R>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<TokioResult<T>>) -> Command,
+        make: impl FnOnce(T) -> R,
+    ) -> TokioResult<R> {
+        let (reply, response) = oneshot::channel();
+        self.commands.send(command(reply)).map_err(|_| TokioError::closed())?;
+        let mut unclaimed = Unclaimed {
+            response,
+            make: Some(make),
+        };
+        let value = (&mut unclaimed.response).await.map_err(|_| TokioError::closed())??;
+        let make = unclaimed.make.take().ok_or_else(TokioError::closed)?;
+        Ok(make(value))
     }
 
     /// Starts an SFTP session on a new channel.
@@ -772,6 +789,24 @@ impl Drop for Channel {
         if !self.closed {
             let (reply, _) = oneshot::channel();
             let _ = self.commands.send(Command::Close { id: self.id, reply });
+        }
+    }
+}
+
+/// A reply that may come after the call waiting for it was dropped: what it holds is then made and dropped.
+struct Unclaimed<T, R, F: FnOnce(T) -> R> {
+    response: oneshot::Receiver<TokioResult<T>>,
+    make: Option<F>,
+}
+
+impl<T, R, F: FnOnce(T) -> R> Drop for Unclaimed<T, R, F> {
+    fn drop(&mut self) {
+        // From here on the driver's reply fails, and it cleans up itself.
+        self.response.close();
+        if let Some(make) = self.make.take()
+            && let Ok(Ok(value)) = self.response.try_recv()
+        {
+            drop(make(value));
         }
     }
 }

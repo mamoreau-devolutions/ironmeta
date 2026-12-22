@@ -225,6 +225,8 @@ struct Channel {
     pending: VecDeque<u8>,
     eof_requested: bool,
     eof_sent: bool,
+    /// The application closed the channel: CLOSE goes out behind the queued data.
+    close_requested: bool,
     close_sent: bool,
     eof_received: bool,
     /// Channel requests sent with `want_reply`, awaiting an answer, in order.
@@ -426,7 +428,8 @@ impl ClientConnector {
         let due = self
             .config
             .rekey_after_bytes
-            .is_some_and(|limit| self.bytes_since_kex >= limit);
+            .is_some_and(|limit| self.bytes_since_kex >= limit)
+            || self.packets.keys_worn();
         if due && self.initial_kex_done && matches!(self.kex, KexState::Idle) {
             self.start_kex()?;
         }
@@ -1265,7 +1268,7 @@ impl ClientConnector {
 
     fn user_channel(&mut self, id: ChannelId) -> ConnectorResult<&mut Channel> {
         match self.channels.get_mut(&id.0) {
-            Some(channel) if channel.state == ChannelState::Open && !channel.close_sent => Ok(channel),
+            Some(channel) if channel.state == ChannelState::Open && !channel.close_requested => Ok(channel),
             _ => Err(ConnectorError::InvalidState {
                 reason: "the channel is not open",
             }),
@@ -1279,6 +1282,10 @@ impl ClientConnector {
             return Err(ConnectorError::protocol("the server overran the channel window"));
         }
         channel.local_window -= len;
+        if channel.close_requested {
+            // The window is not opened again: once it is full, the server may be waiting for us.
+            return self.flush_channel(id);
+        }
         if self.config.auto_window_adjust {
             self.credit(id, len)?;
         }
@@ -1292,7 +1299,7 @@ impl ClientConnector {
         };
         let outstanding = LOCAL_WINDOW - channel.local_window - channel.consumed;
         channel.consumed += len.min(outstanding);
-        if channel.consumed >= LOCAL_WINDOW / 2 && channel.state == ChannelState::Open && !channel.close_sent {
+        if channel.consumed >= LOCAL_WINDOW / 2 && channel.state == ChannelState::Open && !channel.close_requested {
             let bytes_to_add = core::mem::take(&mut channel.consumed);
             channel.local_window += bytes_to_add;
             let remote_id = channel.remote_id;
@@ -1313,7 +1320,7 @@ impl ClientConnector {
         Ok(())
     }
 
-    /// Sends as much pending data as the remote window allows, then a requested EOF.
+    /// Sends as much pending data as the remote window allows, then a requested EOF and CLOSE.
     ///
     /// During a key exchange the data stays pending, so the application's writes keep their backpressure
     /// instead of piling up in the deferred messages; [`Self::flush_channels`] sends it after `NEWKEYS`.
@@ -1329,14 +1336,23 @@ impl ClientConnector {
             if channel.close_sent {
                 return Ok(());
             }
+            let remote_id = channel.remote_id;
+            if channel.pending.is_empty() && channel.eof_requested && !channel.eof_sent {
+                channel.eof_sent = true;
+                self.send(&Message::ChannelEof(ChannelEof {
+                    recipient_channel: remote_id,
+                }))?;
+                continue;
+            }
+            // A server that filled our window, which nobody empties any more, may never read the rest.
+            if channel.close_requested && (channel.pending.is_empty() || channel.local_window == 0) {
+                channel.close_sent = true;
+                channel.pending.clear();
+                return self.send(&Message::ChannelClose(ChannelClose {
+                    recipient_channel: remote_id,
+                }));
+            }
             if channel.pending.is_empty() {
-                if channel.eof_requested && !channel.eof_sent {
-                    channel.eof_sent = true;
-                    let remote_id = channel.remote_id;
-                    self.send(&Message::ChannelEof(ChannelEof {
-                        recipient_channel: remote_id,
-                    }))?;
-                }
                 return Ok(());
             }
             // Never more than the peer's maximum packet (0 read as 1, or the channel would stall) nor our own,
@@ -1351,7 +1367,6 @@ impl ClientConnector {
             }
             let data: Vec<u8> = channel.pending.drain(..chunk).collect();
             channel.remote_window -= chunk as u32;
-            let remote_id = channel.remote_id;
             self.send(&Message::ChannelData(ChannelData {
                 recipient_channel: remote_id,
                 data,
@@ -1694,6 +1709,7 @@ impl ClientConnector {
                 pending: VecDeque::new(),
                 eof_requested: false,
                 eof_sent: false,
+                close_requested: false,
                 close_sent: false,
                 eof_received: false,
                 outstanding_requests: 0,
@@ -1732,6 +1748,7 @@ impl ClientConnector {
                 pending: VecDeque::new(),
                 eof_requested: false,
                 eof_sent: false,
+                close_requested: false,
                 close_sent: false,
                 eof_received: false,
                 outstanding_requests: 0,
@@ -1800,15 +1817,14 @@ impl ClientConnector {
         self.flush_channel(id.0)
     }
 
-    /// Closes the channel. [`Event::ChannelClosed`] follows when the server closes it too.
+    /// Closes the channel once the queued data is out; nothing more can be sent on it.
+    /// [`Event::ChannelClosed`] follows when the server closes it too.
+    ///
+    /// The server's window is not opened again. If the server fills it before it takes the queued data, the
+    /// channel is closed without the rest.
     pub fn close_channel(&mut self, id: ChannelId) -> ConnectorResult<()> {
-        let channel = self.user_channel(id)?;
-        channel.close_sent = true;
-        channel.pending.clear();
-        let remote_id = channel.remote_id;
-        self.send(&Message::ChannelClose(ChannelClose {
-            recipient_channel: remote_id,
-        }))
+        self.user_channel(id)?.close_requested = true;
+        self.flush_channel(id.0)
     }
 
     /// Reports that the application consumed `len` bytes of the channel's data (standard output or extended

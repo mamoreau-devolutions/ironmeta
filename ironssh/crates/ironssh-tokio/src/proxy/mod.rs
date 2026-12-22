@@ -637,6 +637,15 @@ impl<F: ProxyFilter> Relay<F> {
                     )?;
                     return Ok(());
                 }
+                // Those the client closed while the server still takes their data hold memory: they count too.
+                if self.links.len() + self.opening.len() >= self.server.config().max_channels {
+                    self.server.reject_channel(
+                        channel,
+                        ChannelOpenFailureReason::RESOURCE_SHORTAGE,
+                        "too many channels",
+                    )?;
+                    return Ok(());
+                }
                 let up = self.up()?.open_channel(channel_type.clone())?;
                 self.opening.insert(up.0, (channel, channel_type));
             }

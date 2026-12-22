@@ -100,6 +100,42 @@ async fn call<T>(
     response.await.map_err(|_| Error::closed())?
 }
 
+/// Runs a command whose reply `make` turns into a value to drop, even when this future is dropped with the
+/// reply on its way.
+async fn claim<T, R>(
+    commands: &mpsc::UnboundedSender<Command>,
+    command: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
+    make: impl FnOnce(T) -> R,
+) -> Result<R> {
+    let (reply, response) = oneshot::channel();
+    commands.unbounded_send(command(reply)).map_err(|_| Error::closed())?;
+    let mut unclaimed = Unclaimed {
+        response,
+        make: Some(make),
+    };
+    let value = (&mut unclaimed.response).await.map_err(|_| Error::closed())??;
+    let make = unclaimed.make.take().ok_or_else(Error::closed)?;
+    Ok(make(value))
+}
+
+/// A reply that may come after the call waiting for it was dropped: what it holds is then made and dropped.
+struct Unclaimed<T, R, F: FnOnce(T) -> R> {
+    response: oneshot::Receiver<Result<T>>,
+    make: Option<F>,
+}
+
+impl<T, R, F: FnOnce(T) -> R> Drop for Unclaimed<T, R, F> {
+    fn drop(&mut self) {
+        // From here on the driver's reply fails, and it cleans up itself.
+        self.response.close();
+        if let Some(make) = self.make.take()
+            && let Ok(Some(Ok(value))) = self.response.try_recv()
+        {
+            drop(make(value));
+        }
+    }
+}
+
 impl Client {
     pub fn info(&self) -> &ConnectionInfo {
         &self.info
@@ -181,37 +217,39 @@ impl Client {
     async fn listen(&self, target: driver::RemoteTarget) -> Result<RemoteListener> {
         let (incoming, receiver) = mpsc::unbounded();
         let requested = target.clone();
-        let port = call(&self.commands, |reply| Command::ForwardRemote {
+        let command = |reply| Command::ForwardRemote {
             target: requested,
             incoming,
             reply,
-        })
-        .await?;
-        let target = match target {
-            driver::RemoteTarget::Port { address, .. } => driver::RemoteTarget::Port { address, port },
-            socket => socket,
         };
-        Ok(RemoteListener {
-            canceller: RemoteCanceller {
-                target: std::sync::Arc::new(std::sync::Mutex::new(Some(target))),
+        let listener = |port| {
+            let target = match target {
+                driver::RemoteTarget::Port { address, .. } => driver::RemoteTarget::Port { address, port },
+                socket => socket,
+            };
+            RemoteListener {
+                canceller: RemoteCanceller {
+                    target: std::sync::Arc::new(std::sync::Mutex::new(Some(target))),
+                    commands: self.commands.clone(),
+                },
+                port,
+                incoming: receiver,
                 commands: self.commands.clone(),
-            },
-            port,
-            incoming: receiver,
-            commands: self.commands.clone(),
-        })
+            }
+        };
+        claim(&self.commands, command, listener).await
     }
 
     async fn open_channel(&self, channel_type: ChannelType) -> Result<Channel> {
-        let (id, events) = call(&self.commands, |reply| Command::Open { channel_type, reply }).await?;
-        Ok(Channel {
+        let channel = |(id, events)| Channel {
             id,
             commands: self.commands.clone(),
             events,
             buffered: VecDeque::new(),
             closed: false,
             unanswered: 0,
-        })
+        };
+        claim(&self.commands, |reply| Command::Open { channel_type, reply }, channel).await
     }
 
     /// Starts an SFTP session on a new channel.

@@ -1257,3 +1257,98 @@ fn no_window_after_the_servers_close() {
         .receive(&server.take_output())
         .expect("nothing for a closed channel");
 }
+
+/// Round 9 bug: closing a channel dropped the data still waiting for the server's window.
+#[test]
+fn a_close_waits_for_the_queued_data() {
+    use ironssh_connector::ServerEvent;
+
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+    server_config.auto_window_adjust = false;
+    let mut server = ServerConnector::new(server_config).expect("server");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("client");
+    let mut run = |client: &mut ClientConnector, consume: bool| {
+        let (mut received, mut closed) = (0, false);
+        loop {
+            let (up, down) = (client.take_output(), server.take_output());
+            if up.is_empty() && down.is_empty() {
+                return (received, closed);
+            }
+            server.receive(&up).expect("server");
+            client.receive(&down).expect("client");
+            while let Some(event) = server.poll_event() {
+                match event {
+                    ServerEvent::Data { channel, data } => {
+                        received += data.len();
+                        if consume {
+                            server.consume(channel, data.len()).expect("consume");
+                        }
+                    }
+                    ServerEvent::Closed(_) => closed = true,
+                    _ => {}
+                }
+            }
+        }
+    };
+    run(&mut client, true);
+    let channel = client
+        .open_channel(ironssh_pdu::ChannelType::DirectTcpip {
+            host_to_connect: "echo".to_owned(),
+            port_to_connect: 7,
+            originator_address: "127.0.0.1".to_owned(),
+            originator_port: 1,
+        })
+        .expect("open");
+    run(&mut client, true);
+    const LEN: usize = 5 << 20;
+    client.send_data(channel, &vec![b'x'; LEN]).expect("data");
+    client.close_channel(channel).expect("close");
+    client.send_data(channel, b"more").expect_err("a closed channel");
+    let (received, closed) = run(&mut client, true);
+    assert_eq!(received, LEN);
+    assert!(closed);
+}
+
+/// Round 9 bug: the server left rekeying to the client, so with one that never does the keys lasted for good
+/// (and `chacha20-poly1305` came back to the same nonces after 2^32 packets).
+#[test]
+fn the_server_rekeys_by_itself() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.passwords.push(("user".to_owned(), "secret".to_owned()));
+    server_config.rekey_after_bytes = Some(1 << 20);
+    let mut server = ServerConnector::new(server_config).expect("server");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    config.rekey_after_bytes = None;
+    let mut client = ClientConnector::new(config).expect("client");
+    pump(&mut client, &mut server);
+    let channel = client.open_session().expect("open");
+    pump(&mut client, &mut server);
+    let mut exchanges = 0;
+    let mut received = 0;
+    // 3 MiB down: two or three rekeys.
+    server.send_data(ChannelId(0), &vec![b'x'; 3 << 20]).expect("data");
+    loop {
+        let (up, down) = (client.take_output(), server.take_output());
+        if up.is_empty() && down.is_empty() {
+            break;
+        }
+        server.receive(&up).expect("server");
+        client.receive(&down).expect("client");
+        while let Some(event) = server.poll_event() {
+            exchanges += usize::from(event == ServerEvent::KeyExchangeDone);
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::ChannelData { data, .. } = event {
+                received += data.len();
+            }
+        }
+    }
+    assert_eq!(received, 3 << 20);
+    assert!((2..=3).contains(&exchanges), "{exchanges} exchanges");
+    client.close_channel(channel).expect("still open");
+}

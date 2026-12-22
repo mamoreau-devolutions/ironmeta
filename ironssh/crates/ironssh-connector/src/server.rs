@@ -162,6 +162,12 @@ pub struct ServerConfig {
     /// any time. The connector keeps no time: the I/O layer (ironssh-tokio's proxy `relay`) closes the
     /// connection when it runs out, with `SSH_MSG_DISCONNECT`. Default: 120 seconds.
     pub login_grace_time: Option<core::time::Duration>,
+    /// Starts a key exchange once this many payload bytes have gone either way since the last one, after the
+    /// login ([RFC 4253] section 9 recommends about 1 GB); `None` leaves it to the client, up to 2^31 packets.
+    /// Default: 1 GiB.
+    ///
+    /// [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-9
+    pub rekey_after_bytes: Option<u64>,
 }
 
 impl ServerConfig {
@@ -194,6 +200,7 @@ impl ServerConfig {
             max_auth_tries: 6,
             max_forwards: 64,
             login_grace_time: Some(core::time::Duration::from_secs(120)),
+            rekey_after_bytes: Some(1 << 30),
         }
     }
 }
@@ -406,6 +413,8 @@ pub struct ServerConnector {
     session_id: Option<Vec<u8>>,
     /// Non-key-exchange payloads written during a key exchange.
     deferred: Vec<Vec<u8>>,
+    /// Payload bytes either way since the last key exchange started, its own messages apart.
+    bytes_since_kex: u64,
     /// The number of deferred payloads up to `SSH_MSG_USERAUTH_SUCCESS`, when it was sent during a key
     /// exchange: delayed compression starts after them.
     authenticated_after_deferred: Option<usize>,
@@ -474,6 +483,7 @@ impl ServerConnector {
             initial_kex_done: false,
             session_id: None,
             deferred: Vec::new(),
+            bytes_since_kex: 0,
             authenticated_after_deferred: None,
             authenticated: false,
             channels: BTreeMap::new(),
@@ -493,6 +503,11 @@ impl ServerConnector {
         };
         server.start_kex()?;
         Ok(server)
+    }
+
+    /// The configuration the connector was created with.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
     }
 
     /// Whether the client has logged in.
@@ -530,14 +545,39 @@ impl ServerConnector {
             return Ok(());
         }
         let mut input = core::mem::take(&mut self.input);
-        let result = (|| {
+        let result: ConnectorResult<()> = (|| {
             while let Some((seq, payload)) = self.packets.receive(&mut input)? {
+                if !self.kex_in_progress() {
+                    self.count_bytes(payload.len());
+                }
                 self.handle_packet(seq, &payload)?;
             }
             Ok(())
         })();
         self.input = input;
-        result
+        result?;
+        self.rekey_if_due()
+    }
+
+    fn count_bytes(&mut self, len: usize) {
+        self.bytes_since_kex = self
+            .bytes_since_kex
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+
+    /// Starts a key exchange when [`ServerConfig::rekey_after_bytes`] have gone either way since the last one,
+    /// or the keys protected too many packets.
+    fn rekey_if_due(&mut self) -> ConnectorResult<()> {
+        let due = self
+            .config
+            .rekey_after_bytes
+            .is_some_and(|limit| self.bytes_since_kex >= limit)
+            || self.packets.keys_worn();
+        // As OpenSSH does, only after the login.
+        if due && self.authenticated && !self.kex_in_progress() {
+            self.start_kex()?;
+        }
+        Ok(())
     }
 
     /// Sends a raw message payload as is, for fuzzing and protocol tests (held during a key exchange, like
@@ -881,6 +921,7 @@ impl ServerConnector {
         let ours = encode_vec(&self.kexinit()?)?;
         self.packets.send(&ours, &mut self.output)?;
         self.kex = Kex::AwaitKexInit { ours };
+        self.bytes_since_kex = 0;
         Ok(())
     }
 
@@ -895,7 +936,9 @@ impl ServerConnector {
             self.deferred.push(payload);
             Ok(())
         } else {
-            self.packets.send(&payload, &mut self.output)
+            self.count_bytes(payload.len());
+            self.packets.send(&payload, &mut self.output)?;
+            self.rekey_if_due()
         }
     }
 
@@ -1297,6 +1340,7 @@ impl ServerConnector {
                 let ours = encode_vec(&self.kexinit()?)?;
                 self.packets.send(&ours, &mut self.output)?;
                 self.kex = Kex::AwaitKexInit { ours };
+                self.bytes_since_kex = 0;
                 self.handle_kex(Message::KexInit(theirs), payload)
             }
             (Kex::AwaitKexInit { ours }, Message::KexInit(client)) => {
@@ -1386,6 +1430,7 @@ impl ServerConnector {
                 self.initial_kex_done = true;
                 let authenticated_after = self.authenticated_after_deferred.take();
                 for (index, payload) in core::mem::take(&mut self.deferred).into_iter().enumerate() {
+                    self.count_bytes(payload.len());
                     self.packets.send(&payload, &mut self.output)?;
                     if authenticated_after == Some(index + 1) {
                         self.packets.authenticated();
