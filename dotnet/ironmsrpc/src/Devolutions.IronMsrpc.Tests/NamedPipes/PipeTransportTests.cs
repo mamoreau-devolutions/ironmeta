@@ -21,7 +21,11 @@ public class PipeTransportTests
     private const string Host = "server.example.com";
 
     private readonly RpcServer _rpc = new(
-        [new EchoService(EchoService.First)], new RpcServerOptions { Accounts = [EchoService.Alice] });
+        [new EchoService(EchoService.First)], new RpcServerOptions
+        {
+            Accounts = [EchoService.Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
 
     private static RpcConnectionOptions Options => new() { Credential = EchoService.Alice, Package = SecurityPackage.Ntlm };
 
@@ -114,7 +118,11 @@ public class PipeTransportTests
                         Options with { Bind = new BindConfig { Ndr64 = false } },
                         cancel);
                 },
-                new RpcServerOptions { Accounts = [ProxyFixture.Bob] },
+                new RpcServerOptions
+                {
+                    Accounts = [ProxyFixture.Bob],
+                    SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                },
                 new RecordingFilter(),
                 token),
             ProxyFixture.Bob);

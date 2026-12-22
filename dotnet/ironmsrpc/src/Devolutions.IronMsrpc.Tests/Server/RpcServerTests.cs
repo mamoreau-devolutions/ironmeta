@@ -13,7 +13,11 @@ namespace Devolutions.IronMsrpc.Tests.Server;
 /// <summary>The client against the server.</summary>
 public class RpcServerTests
 {
-    private static readonly RpcServerOptions Authenticating = new() { Accounts = [EchoService.Alice] };
+    private static readonly RpcServerOptions Authenticating = new()
+    {
+        Accounts = [EchoService.Alice],
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    };
 
     private readonly EchoService _echo = new(EchoService.First);
 
@@ -34,6 +38,15 @@ public class RpcServerTests
         await ThrowsAsync(RpcStatus.NcaSFaultUnspec, CallAsync(rpc, EchoService.Broken));
         Assert.IsType<InvalidOperationException>(Assert.Single(failures));
         Assert.Equal([1], await CallAsync(rpc, EchoService.Echo, [1]));
+    }
+
+    [Fact]
+    public void AccountsNeedASecurityContextFactory()
+    {
+        Assert.Throws<ArgumentException>(
+            () => new RpcServer([_echo], new RpcServerOptions { Accounts = [EchoService.Alice] }));
+        Assert.Throws<ArgumentException>(
+            () => new HttpProxyChannels(new HttpProxyChannelsOptions { Accounts = [EchoService.Alice] }));
     }
 
     [Fact]
@@ -317,6 +330,7 @@ public class RpcServerTests
         var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
         {
             Accounts = [EchoService.Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
             OutChannelLifetime = 100_000,
             Recycling = recycling,
         });

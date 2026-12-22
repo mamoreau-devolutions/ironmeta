@@ -392,7 +392,11 @@ public class DcomServerTests
         private readonly ConcurrentQueue<(int Port, Stream Stream)> _connections = new();
         private readonly RpcServer _server = new(
             server.CreateServices(),
-            new RpcServerOptions { Accounts = isAuthenticating ? [EchoService.Alice] : null });
+            new RpcServerOptions
+            {
+                Accounts = isAuthenticating ? [EchoService.Alice] : null,
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            });
 
         public bool IsAuthenticating => isAuthenticating;
 

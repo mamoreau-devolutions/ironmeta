@@ -12,7 +12,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
     <ProjectReference Include="..\Devolutions.IronMsrpc.Pdu\Devolutions.IronMsrpc.Pdu.csproj" />
   </ItemGroup>
 

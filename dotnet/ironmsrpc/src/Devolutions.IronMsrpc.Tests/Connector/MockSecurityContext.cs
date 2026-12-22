@@ -14,7 +14,7 @@ internal sealed class MockSecurityContext((string Expected, string Token, bool I
 
     public bool IsComplete { get; private set; }
 
-    public string PackageName => "Mock";
+    public string PackageName { get; init; } = "Mock";
 
     public string? ClientName => null;
 

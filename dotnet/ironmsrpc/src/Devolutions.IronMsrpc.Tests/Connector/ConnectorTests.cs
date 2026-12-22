@@ -212,6 +212,37 @@ public class ConnectorTests
             async () => await binder.StepAsync(AlterAck(1, ContextResult.Accepted(SyntaxId.Ndr64))));
     }
 
+    /// <summary>
+    /// Without header signing, NTLM signs the header all the same, also when SPNEGO chose it: Windows refuses the call
+    /// otherwise.
+    /// </summary>
+    [Theory]
+    [InlineData("NTLM", AuthLevel.PacketIntegrity, true)]
+    [InlineData("NTLM", AuthLevel.PacketPrivacy, true)]
+    [InlineData("Kerberos", AuthLevel.PacketIntegrity, false)]
+    [InlineData("Kerberos", AuthLevel.PacketPrivacy, false)]
+    public void WhatSpnegoSignsWithoutHeaderSigning(string package, AuthLevel level, bool coversHeader)
+    {
+        using var sender = Protection();
+        using var receiver = Protection();
+        var pdu = new RpcPdu(5, new Response { StubData = Pattern(32) }) { Auth = sender.CreateVerifier(0) }.Encode();
+        sender.Protect(pdu, PduHeader.ResponseSize);
+
+        // The call ID.
+        pdu[12] ^= 1;
+        if (coversHeader)
+        {
+            Assert.Throws<SecurityContextException>(() => receiver.Unprotect(pdu, PduHeader.ResponseSize));
+        }
+        else
+        {
+            receiver.Unprotect(pdu, PduHeader.ResponseSize);
+        }
+
+        PacketProtection Protection() =>
+            new(new MockSecurityContext([]) { PackageName = package }, AuthType.GssNegotiate, level, signHeader: false);
+    }
+
     [Fact]
     public async Task AnotherSecurityProviderIsRefused()
     {

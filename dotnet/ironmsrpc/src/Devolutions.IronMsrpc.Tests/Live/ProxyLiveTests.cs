@@ -52,7 +52,12 @@ public class ProxyLiveTests
             new StreamTransport(proxy),
             async (_, interfaces, token) => await RpcClient.BindAsync(
                 await ConnectAsync(host), WindowsBinder(host, AuthLevel.PacketPrivacy, [.. interfaces]), token),
-            new() { Accounts = [ProxyFixture.Bob], MinimumAuthLevel = AuthLevel.Connect },
+            new()
+            {
+                Accounts = [ProxyFixture.Bob],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                MinimumAuthLevel = AuthLevel.Connect,
+            },
             filter);
         var binder = TestServer.Authenticated(ProxyFixture.Config(level, Epm.Interface), package, ProxyFixture.Bob);
         await using (var rpc = await RpcClient.BindAsync(new StreamTransport(client), binder))

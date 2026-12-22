@@ -316,7 +316,7 @@ public sealed class ServerConnection : IDisposable
 
         try
         {
-            return _options.SecurityContextFactory.CreateServer(new ServerSecurityOptions
+            return _options.SecurityContextFactory!.CreateServer(new ServerSecurityOptions
             {
                 Package = package.Value,
                 Accounts = _options.Accounts,

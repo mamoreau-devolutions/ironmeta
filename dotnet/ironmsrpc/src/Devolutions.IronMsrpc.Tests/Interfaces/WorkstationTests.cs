@@ -1,4 +1,5 @@
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Shares;
 using Devolutions.IronMsrpc.Interfaces.Workstation;
@@ -140,6 +141,7 @@ public class WorkstationTests
         var options = new RpcServerOptions
         {
             Accounts = [EchoService.Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
             MinimumAuthLevel = AuthLevel.PacketPrivacy,
         };
         var config = new BindConfig(service.Interface) { Ndr64 = syntax == NdrSyntax.Ndr64 };

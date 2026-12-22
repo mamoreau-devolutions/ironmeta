@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Proxy;
@@ -17,7 +18,11 @@ internal sealed class ProxyFixture
 
     public ProxyFixture() => Server = new RpcServer(
         [Echo, new EchoService(EchoService.Second)],
-        new RpcServerOptions { Accounts = [EchoService.Alice] });
+        new RpcServerOptions
+        {
+            Accounts = [EchoService.Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
 
     public EchoService Echo { get; } = new(EchoService.First);
 
@@ -34,7 +39,11 @@ internal sealed class ProxyFixture
     /// <summary>The level that it authenticates at.</summary>
     public AuthLevel TargetLevel { get; init; } = AuthLevel.PacketPrivacy;
 
-    public RpcServerOptions Options { get; init; } = new() { Accounts = [Bob] };
+    public RpcServerOptions Options { get; init; } = new()
+    {
+        Accounts = [Bob],
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    };
 
     /// <summary>The failures that the proxy reported.</summary>
     public ConcurrentQueue<Exception> Failures { get; } = [];

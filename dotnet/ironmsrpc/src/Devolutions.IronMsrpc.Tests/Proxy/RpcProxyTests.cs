@@ -170,6 +170,7 @@ public class RpcProxyTests
             Options = new RpcServerOptions
             {
                 Accounts = [ProxyFixture.Bob],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 MinimumAuthLevel = AuthLevel.PacketPrivacy,
             },
         };
@@ -341,7 +342,11 @@ public class RpcProxyTests
         var target = TestServer.Listen(listener => fixture.Server.ListenHttpAsync(listener, stop.Token));
         var channels = new HttpChannels();
         var users = new List<string?>();
-        var proxies = new HttpProxyChannels(new HttpProxyChannelsOptions { Accounts = [ProxyFixture.Bob] });
+        var proxies = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            Accounts = [ProxyFixture.Bob],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
 
         // Straight to the proxy, terminated; then through it as an RPC proxy, relayed.
         var direct = Listen(async stream =>

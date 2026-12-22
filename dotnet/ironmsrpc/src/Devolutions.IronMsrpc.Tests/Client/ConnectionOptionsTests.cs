@@ -57,7 +57,11 @@ public class ConnectionOptionsTests
     {
         var bob = new NetworkCredential("bob", "S3cret!", "EXAMPLE");
         var server = new RpcServer(
-            [new EchoService(EchoService.First)], new RpcServerOptions { Accounts = [EchoService.Alice, bob] });
+            [new EchoService(EchoService.First)], new RpcServerOptions
+            {
+                Accounts = [EchoService.Alice, bob],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            });
         var port = TestServer.Listen(listener => server.ListenAsync(listener));
         var connector = new QueueConnector([EchoService.Alice, bob]);
         var options = new RpcConnectionOptions { Package = SecurityPackage.Ntlm, Connector = connector };

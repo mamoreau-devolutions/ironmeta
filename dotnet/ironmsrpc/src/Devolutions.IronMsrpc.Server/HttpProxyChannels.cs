@@ -37,11 +37,14 @@ public enum HttpChannelRecycling
 /// <summary>The settings of <see cref="HttpProxyChannels"/>.</summary>
 public sealed record HttpProxyChannelsOptions
 {
-    /// <summary>The accounts that clients authenticate with, by NTLM or SPNEGO; null to let anyone in.</summary>
+    /// <summary>
+    /// The accounts that clients authenticate with, by NTLM or SPNEGO, which need a <see cref="SecurityContextFactory"/>;
+    /// null to let anyone in.
+    /// </summary>
     public IReadOnlyList<NetworkCredential>? Accounts { get; init; }
 
-    /// <summary>Creates the security contexts; sspi-rs by default.</summary>
-    public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+    /// <summary>Creates the security contexts, as <see cref="RpcServerOptions.SecurityContextFactory"/>.</summary>
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     public HttpChannelBinding ChannelBinding { get; init; }
 
@@ -97,6 +100,7 @@ public sealed class HttpProxyChannels
     public HttpProxyChannels(HttpProxyChannelsOptions? options = null)
     {
         _options = options ?? new HttpProxyChannelsOptions();
+        _ = RpcServerOptions.FactoryFor(_options.Accounts, _options.SecurityContextFactory);
         _pending = new PendingChannels<Half>(_options.RequestTimeout);
         if (_options.ChannelBinding != HttpChannelBinding.None)
         {
@@ -305,7 +309,7 @@ public sealed class HttpProxyChannels
             return null;
         }
 
-        return _options.SecurityContextFactory.CreateServer(new ServerSecurityOptions
+        return _options.SecurityContextFactory!.CreateServer(new ServerSecurityOptions
         {
             Package = package,
             Accounts = _options.Accounts!,

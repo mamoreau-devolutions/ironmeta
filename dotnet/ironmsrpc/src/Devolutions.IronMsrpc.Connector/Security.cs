@@ -43,10 +43,10 @@ public sealed class PacketProtection : IDisposable
     public int TokenSize { get; }
 
     /// <summary>
-    /// NTLM signs the header and the trailer whether or not header signing was negotiated, as Windows does; Kerberos and
-    /// SPNEGO only with it.
+    /// NTLM signs the header and the trailer whether or not header signing was negotiated, as Windows does, also when SPNEGO
+    /// chose it; Kerberos only with it.
     /// </summary>
-    private bool CoversHeader => SignsHeader || AuthType == AuthType.WinNt;
+    private bool CoversHeader => SignsHeader || _context.PackageName == "NTLM";
 
     /// <summary>A verifier with an empty token of the right size, for <see cref="Protect"/> to fill in.</summary>
     public AuthVerifier CreateVerifier(byte padLength, uint contextId = 0) => new()

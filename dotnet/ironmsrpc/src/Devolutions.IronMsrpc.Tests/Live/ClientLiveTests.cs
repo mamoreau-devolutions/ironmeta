@@ -17,6 +17,23 @@ public class ClientLiveTests
         Assert.Equal(RpcError.EndpointNotFound, error.Error);
     }
 
+    /// <summary>SPNEGO without a KDC, which chooses NTLM.</summary>
+    [SkippableTheory]
+    [InlineData(AuthLevel.PacketPrivacy, true)]
+    [InlineData(AuthLevel.PacketPrivacy, false)]
+    [InlineData(AuthLevel.PacketIntegrity, true)]
+    [InlineData(AuthLevel.PacketIntegrity, false)]
+    public async Task NtlmThroughSpnego(AuthLevel level, bool headerSigning)
+    {
+        await using var rpc = await ConnectAsync(LiveServer.Options with
+        {
+            Package = SecurityPackage.Negotiate,
+            Bind = new BindConfig { AuthLevel = level, HeaderSigning = headerSigning },
+        });
+        var port = await RpcConnection.MapTcpAsync(rpc, Drsuapi);
+        Assert.Equal(port, await RpcConnection.MapTcpAsync(rpc, Drsuapi));
+    }
+
     /// <summary>
     /// Concurrent calls on one protected connection: the requests are protected and sent in order, and the responses are
     /// routed by call ID.

@@ -32,11 +32,17 @@ public sealed record RpcServerOptions
     /// </summary>
     public string? SecondaryAddress { get; init; }
 
-    /// <summary>The accounts that may authenticate, with their passwords. Null refuses authenticated binds.</summary>
+    /// <summary>
+    /// The accounts that may authenticate, with their passwords. They need a <see cref="SecurityContextFactory"/>. Null
+    /// refuses authenticated binds.
+    /// </summary>
     public IReadOnlyList<NetworkCredential>? Accounts { get; init; }
 
-    /// <summary>Creates the security contexts that authenticate clients.</summary>
-    public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+    /// <summary>
+    /// Creates the security contexts that authenticate clients: <c>SspiSecurityContextFactory.Instance</c> of
+    /// Devolutions.IronMeta.Security, for one.
+    /// </summary>
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
     /// <summary>Calls on an association below this level fail with <see cref="RpcStatus.ErrorAccessDenied"/>.</summary>
     public AuthLevel MinimumAuthLevel { get; init; } = AuthLevel.None;
@@ -52,4 +58,10 @@ public sealed record RpcServerOptions
     /// that much of its requests, and twice that of its answers.
     /// </summary>
     internal int MaxBuffered { get; init; } = Association.MaxStubSize;
+
+    /// <summary>The factory that authenticates the accounts, or null when there are none.</summary>
+    internal static ISecurityContextFactory? FactoryFor(
+        IReadOnlyList<NetworkCredential>? accounts, ISecurityContextFactory? factory) =>
+        accounts is null ? null
+        : factory ?? throw new ArgumentException("Accounts needs a SecurityContextFactory");
 }

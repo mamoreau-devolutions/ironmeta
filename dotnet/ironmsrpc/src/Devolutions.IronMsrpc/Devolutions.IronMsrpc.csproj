@@ -12,6 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
     <ProjectReference Include="..\Devolutions.IronMsrpc.Connector\Devolutions.IronMsrpc.Connector.csproj" />
   </ItemGroup>
 

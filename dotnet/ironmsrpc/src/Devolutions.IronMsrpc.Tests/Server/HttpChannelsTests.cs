@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Threading.Channels;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Server;
 
@@ -109,7 +110,11 @@ public class HttpChannelsTests
     [InlineData(HttpProxyAuthentication.Ntlm, "another", false)]
     public async Task Authentication(HttpProxyAuthentication authentication, string password, bool isAccepted)
     {
-        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions { Accounts = [Alice] });
+        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            Accounts = [Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
         var connector = new ServerConnector<ProxiedConnection>(channels.OfferAsync);
         var connecting = HttpTransport.ConnectProxyAsync(Options(connector) with
         {
@@ -138,7 +143,11 @@ public class HttpChannelsTests
     [InlineData("GET / HTTP/1.1\r\n\r\n", 405)]
     public async Task RefusedRequests(string request, int status)
     {
-        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions { Accounts = [Alice] });
+        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            Accounts = [Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
         var (client, proxy) = DuplexStream.Create();
         var offering = channels.OfferAsync(proxy);
         await client.WriteAsync(Encoding.ASCII.GetBytes(request));
