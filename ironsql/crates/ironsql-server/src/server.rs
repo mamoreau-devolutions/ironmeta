@@ -24,7 +24,9 @@ use tokio::task::{AbortHandle, JoinSet};
 use crate::acceptor::{
     AcceptorConfig, Authenticator, LoginDecision, LoginInfo, LoginRequest, Message, ServerAcceptor, Step,
 };
-use crate::framing::{Conn, Incoming, MAX_LOGIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE, PacketWriter, read_message};
+use crate::framing::{
+    Conn, Incoming, MAX_LOGIN_MESSAGE_SIZE, MAX_MESSAGE_SIZE, PacketWriter, read_login_only_message, read_message,
+};
 use crate::request::{BulkLoad, Request};
 use crate::response::{Reply, ResponseWriter, Scope, message_with};
 use crate::{Error, Result};
@@ -536,10 +538,17 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
     let mut input = None;
     let info = loop {
         match acceptor.step(input.take())? {
-            Step::Receive => match read_message(&mut conn, MAX_LOGIN_MESSAGE_SIZE).await? {
-                Some(Incoming { ty, payload, .. }) => input = Some(Message { ty, payload }),
-                None => return Ok(()),
-            },
+            Step::Receive => {
+                let message = if acceptor.tls_ends_after_first_packet() {
+                    read_login_only_message(&mut conn, MAX_LOGIN_MESSAGE_SIZE).await?
+                } else {
+                    read_message(&mut conn, MAX_LOGIN_MESSAGE_SIZE).await?
+                };
+                let Some(Incoming { ty, payload, .. }) = message else {
+                    return Ok(());
+                };
+                input = Some(Message { ty, payload });
+            }
             Step::Send(message) => writer.send(&mut conn, message.ty, &message.payload).await?,
             Step::TlsHandshake => {
                 let Conn::Plain(tcp) = core::mem::replace(&mut conn, Conn::Closed) else {
@@ -547,12 +556,7 @@ async fn serve<H: Handler>(tcp: TcpStream, config: &ServerConfig, handler: Arc<H
                 };
                 conn = Conn::tls(ironsql_tls::server::accept(tcp, tls_config()?, true).await?);
             }
-            Step::DisableTls => {
-                let Conn::Tls(tls, _) = core::mem::replace(&mut conn, Conn::Closed) else {
-                    return Err(Error::Protocol(String::from("TLS is not established")));
-                };
-                conn = Conn::Plain(ironsql_tls::server::into_plain(*tls)?);
-            }
+            Step::DisableTls => conn.disable_tls()?,
             Step::Authenticate(request) => {
                 let decision = match authenticator.as_mut() {
                     Some(authenticator) => authenticator.authenticate(&request),

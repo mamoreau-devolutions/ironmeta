@@ -71,6 +71,8 @@ pub struct AcceptorConfig {
     pub collation: Collation,
     /// Database used when the login names none.
     pub default_database: String,
+    /// Language of the session when the login names none.
+    pub default_language: String,
     /// Acknowledge the SESSIONRECOVERY feature, and accept recovery logins.
     pub session_recovery: bool,
     /// The session state sent to clients that ask for session recovery.
@@ -102,6 +104,7 @@ impl Default for AcceptorConfig {
             },
             collation: Collation::default(),
             default_database: String::from("master"),
+            default_language: String::from("us_english"),
             session_recovery: true,
             initial_session_state: vec![SessionStateEntry { id: 0, value: vec![0] }],
             feature_acks: None,
@@ -227,7 +230,9 @@ pub enum Step {
     Send(Message),
     /// Run the server side of the TLS handshake, wrapped in PRELOGIN packets.
     TlsHandshake,
-    /// Drop TLS and continue on the plain transport (login-only encryption): from now on nothing is encrypted.
+    /// Drop TLS and continue on the plain transport (login-only encryption): from now on nothing is encrypted. A driver
+    /// that already did after the first packet of LOGIN7 ([`ServerAcceptor::tls_ends_after_first_packet`]) has nothing
+    /// left to do.
     DisableTls,
     /// Decide on the login, then call [`ServerAcceptor::decide`].
     Authenticate(Box<LoginRequest>),
@@ -298,6 +303,12 @@ impl ServerAcceptor {
             State::Done => Err(Error::Protocol(String::from("the connection sequence is over"))),
             _ => Ok(Step::Receive),
         }
+    }
+
+    /// `true` when the message to receive is a LOGIN7 with login-only encryption: only its first packet is encrypted,
+    /// and the driver drops TLS before reading the others, which are in clear text ([MS-TDS] 3.2.5.3).
+    pub fn tls_ends_after_first_packet(&self) -> bool {
+        self.encryption == NegotiatedEncryption::LoginOnly && matches!(self.state, State::WaitLogin)
     }
 
     /// Answers [`Step::Authenticate`].
@@ -547,8 +558,13 @@ impl ServerAcceptor {
                 login.database.clone()
             }
         });
-        let language =
-            restored(|r| (&r.to_be.language, &r.initial.language)).unwrap_or_else(|| String::from("us_english"));
+        let language = restored(|r| (&r.to_be.language, &r.initial.language)).unwrap_or_else(|| {
+            if login.language.is_empty() {
+                self.config.default_language.clone()
+            } else {
+                login.language.clone()
+            }
+        });
         // TDS 8.0 clients may send 8.0 (to be ignored); answer with what they can read.
         let tds_version = if login.tds_version == TdsVersion::V8_0 || login.tds_version >= TdsVersion::V7_4 {
             TdsVersion::V7_4

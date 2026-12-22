@@ -3313,3 +3313,46 @@ async fn send_requests(client: &mut Client, packet_size: usize, case: &str) {
         "attention, {case}"
     );
 }
+
+/// A recovery after routing asks the server the caller named again: after a failover, the one it routed to at first may
+/// be gone, and another one has the database.
+#[tokio::test]
+async fn recovery_follows_a_new_route() {
+    let numbered = |n: i32| {
+        Mock::new(move |session, query| match query.sql.as_str() {
+            "RECOVERED" => vec![Reply::scalar("recovered", session.recovered().is_some())],
+            _ => vec![Reply::scalar("server", n)],
+        })
+    };
+    let first = start(numbered(1)).await;
+    let second = start(numbered(2)).await;
+    let port = Arc::new(AtomicUsize::new(usize::from(first.local_addr().port())));
+    let target = Arc::clone(&port);
+    let gateway = start(numbers().login(move |_| {
+        LoginDecision::Route(RoutingInfo {
+            host: String::from("127.0.0.1"),
+            port: u16::try_from(target.load(Ordering::Relaxed)).unwrap(),
+            database: None,
+        })
+    }))
+    .await;
+
+    let mut client = Client::connect(config(&gateway, EncryptionMode::On)).await.unwrap();
+    assert_eq!(scalar_i32(&mut client, "SERVER").await, 1);
+
+    port.store(usize::from(second.local_addr().port()), Ordering::Relaxed);
+    first.drop_connections();
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(scalar_i32(&mut client, "SERVER").await, 2);
+    assert_eq!(client.reconnections(), 1);
+    let row = client
+        .query("RECOVERED", &[])
+        .await
+        .unwrap()
+        .into_row()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.get::<bool>(0).unwrap());
+}

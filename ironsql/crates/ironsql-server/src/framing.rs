@@ -32,31 +32,71 @@ pub(crate) struct Incoming {
 
 /// Reads one message of at most `max_size` bytes; `None` when the client closed the connection between messages.
 pub(crate) async fn read_message<R: AsyncRead + Unpin>(reader: &mut R, max_size: usize) -> Result<Option<Incoming>> {
-    let mut payload = Vec::new();
-    let mut first: Option<(PacketType, PacketStatus)> = None;
+    let mut message = Partial::default();
     loop {
+        match message.read_packet(reader, max_size).await? {
+            Packet::Closed => return Ok(None),
+            Packet::Last(incoming) => return Ok(Some(incoming)),
+            Packet::More => {}
+        }
+    }
+}
+
+/// Reads a LOGIN7 sent with login-only encryption: its first packet is encrypted, the others are not.
+pub(crate) async fn read_login_only_message(conn: &mut Conn, max_size: usize) -> Result<Option<Incoming>> {
+    let mut message = Partial::default();
+    loop {
+        let packet = message.read_packet(conn, max_size).await?;
+        conn.disable_tls()?;
+        match packet {
+            Packet::Closed => return Ok(None),
+            Packet::Last(incoming) => return Ok(Some(incoming)),
+            Packet::More => {}
+        }
+    }
+}
+
+/// A message being read.
+#[derive(Default)]
+struct Partial {
+    payload: Vec<u8>,
+    first: Option<(PacketType, PacketStatus)>,
+}
+
+enum Packet {
+    /// The client closed the connection between messages.
+    Closed,
+    /// The message goes on.
+    More,
+    /// The message is complete.
+    Last(Incoming),
+}
+
+impl Partial {
+    async fn read_packet<R: AsyncRead + Unpin>(&mut self, reader: &mut R, max_size: usize) -> Result<Packet> {
         let mut header = [0u8; HEADER_SIZE];
         match reader.read_exact(&mut header).await {
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && first.is_none() => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && self.first.is_none() => return Ok(Packet::Closed),
             Err(e) => return Err(e.into()),
         }
         let header = PacketHeader::decode(&mut ReadCursor::new(&header))?;
-        let start = payload.len();
+        let start = self.payload.len();
         if start + header.payload_len() > max_size {
             return Err(crate::Error::Protocol(String::from("message too large")));
         }
-        payload.resize(start + header.payload_len(), 0);
-        reader.read_exact(&mut payload[start..]).await?;
-        let (ty, status) = *first.get_or_insert((header.ty, header.status));
-        if header.is_end_of_message() {
-            return Ok(Some(Incoming {
-                ty,
-                status,
-                payload,
-                ignored: header.status.contains(PacketStatus::IGNORE),
-            }));
+        self.payload.resize(start + header.payload_len(), 0);
+        reader.read_exact(&mut self.payload[start..]).await?;
+        let (ty, status) = *self.first.get_or_insert((header.ty, header.status));
+        if !header.is_end_of_message() {
+            return Ok(Packet::More);
         }
+        Ok(Packet::Last(Incoming {
+            ty,
+            status,
+            payload: core::mem::take(&mut self.payload),
+            ignored: header.status.contains(PacketStatus::IGNORE),
+        }))
     }
 }
 
@@ -150,6 +190,15 @@ fn closed() -> io::Error {
 impl Conn {
     pub(crate) fn tls(stream: ServerTlsStream<TcpStream>) -> Self {
         Self::Tls(Box::new(stream), 0)
+    }
+
+    /// Drops TLS and continues on the plain transport; nothing to do when it was already dropped.
+    pub(crate) fn disable_tls(&mut self) -> Result<()> {
+        *self = match core::mem::replace(self, Self::Closed) {
+            Self::Tls(tls, _) => Self::Plain(ironsql_tls::server::into_plain(*tls)?),
+            other => other,
+        };
+        Ok(())
     }
 }
 

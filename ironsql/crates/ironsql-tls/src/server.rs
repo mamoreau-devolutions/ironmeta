@@ -87,6 +87,9 @@ where
     let framed = tls.get_mut().0;
     framed.stop_wrapping();
     framed.flush().await?;
+    if prelogin_wrapped {
+        framed.stop_reads_at_records();
+    }
     Ok(tls)
 }
 
@@ -95,7 +98,8 @@ pub fn alpn_protocol<S>(stream: &ServerTlsStream<S>) -> Option<&[u8]> {
     stream.get_ref().1.alpn_protocol()
 }
 
-/// Takes the transport back out of the TLS stream, to continue without encryption (login-only encryption).
+/// Takes the transport back out of the TLS stream, to continue without encryption (login-only encryption). Nothing
+/// that came after the last TLS record read is lost.
 pub fn into_plain<S>(mut stream: ServerTlsStream<S>) -> io::Result<S> {
     stream.get_mut().0.take_inner().ok_or_else(|| {
         io::Error::new(

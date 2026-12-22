@@ -599,3 +599,23 @@ async fn scalar(client: &mut Client, sql: &str) -> String {
     let row = client.simple_query(sql).await.unwrap().into_row().unwrap();
     row.get::<String>(0).unwrap()
 }
+
+/// SQL Server reads the first packet of a LOGIN7 sent with login-only encryption through TLS, and the others in clear
+/// text: a LOGIN7 of several packets gets an answer, not a connection reset. The token is not a real one (hence
+/// `transport_is_tls`, which is not true: a real token must not be sent that way).
+#[tokio::test]
+async fn long_login_with_login_only_encryption() {
+    let Some(lab) = Lab::get() else { return };
+    let mut config = lab.config(SspiPackage::Ntlm);
+    config.encryption = ironsql_async::EncryptionMode::Off;
+    config.credentials = Credentials::AccessToken("not a token ".repeat(500));
+    let tls = rustls();
+    let options = ConnectOptions {
+        tls: Some(&tls),
+        transport_is_tls: true,
+        ..ConnectOptions::default()
+    };
+    let stream = TcpStream::connect((lab.host.as_str(), 1433)).await.unwrap().compat();
+    let error = Client::connect(stream, config, options).await.unwrap_err();
+    assert!(error.to_string().contains("18456"), "{error}");
+}

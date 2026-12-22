@@ -671,6 +671,9 @@ fn value_bytes(info: &TypeInfo, value: &SqlValue) -> EncodeResult<Vec<u8>> {
     })
 }
 
+/// Most bytes of the value in a `sql_variant` ([MS-TDS] 2.2.5.5.4); the server ends the connection beyond.
+const VARIANT_MAX_DATA: usize = 8000;
+
 /// Encodes a `SSVARIANT_INSTANCE` for a value.
 fn encode_variant(value: &SqlValue) -> EncodeResult<Vec<u8>> {
     let value = match value {
@@ -712,6 +715,13 @@ fn encode_variant(value: &SqlValue) -> EncodeResult<Vec<u8>> {
     };
     let base_info = TypeInfo { ty: base, ..info };
     let data = value_bytes(&base_info, value)?;
+    if data.len() > VARIANT_MAX_DATA {
+        return Err(EncodeError::invalid_field(
+            "sql_variant",
+            "value",
+            "a sql_variant holds at most 8000 bytes (4000 characters)",
+        ));
+    }
     let mut out = Vec::with_capacity(2 + props.len() + data.len());
     out.push(base as u8);
     out.push(u8::try_from(props.len()).unwrap_or(0));
@@ -1028,6 +1038,19 @@ mod tests {
             Some(true),
             "a nested sql_variant must be an error, not a stack overflow"
         );
+    }
+
+    /// A `sql_variant` cannot hold a `max` type: longer values are refused before they are sent.
+    #[test]
+    fn long_variants_are_refused() {
+        let encode = |value| {
+            let mut buf = WriteBuf::new();
+            encode_type_info_and_value(&mut buf, &SqlValue::Variant(Box::new(value))).map(|_| buf.into_inner())
+        };
+        roundtrip(SqlValue::Variant(Box::new(SqlValue::String("a".repeat(4000)))));
+        roundtrip(SqlValue::Variant(Box::new(SqlValue::Binary(vec![1; 8000]))));
+        assert!(encode(SqlValue::String("a".repeat(4001))).is_err());
+        assert!(encode(SqlValue::Binary(vec![1; 8001])).is_err());
     }
 
     #[test]

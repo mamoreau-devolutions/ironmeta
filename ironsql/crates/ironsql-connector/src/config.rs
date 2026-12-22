@@ -23,9 +23,12 @@ pub enum EncryptionMode {
     /// TLS for the whole connection; fail when the server cannot encrypt (`Encrypt=True`, `Mandatory`).
     #[default]
     On,
-    /// Only the login packet is encrypted, unless the server requires more (`Encrypt=False`, `Optional`).
+    /// Only the login packet is encrypted, unless the server requires more (`Encrypt=False`, `Optional`). A login with
+    /// a Microsoft Entra ID token encrypts the whole connection anyway (as `On`), as SqlClient does: the token does not
+    /// fit in that packet, or follows it.
     Off,
-    /// No encryption at all, not even for the login packet. The password travels in clear text.
+    /// No encryption at all, not even for the login packet. The password travels in clear text; a login with a Microsoft
+    /// Entra ID token is refused.
     NotSupported,
 }
 

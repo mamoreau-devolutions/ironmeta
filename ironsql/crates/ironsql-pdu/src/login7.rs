@@ -4,7 +4,7 @@ use bitflags::bitflags;
 use ironsql_core::{Decode, DecodeError, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
 use crate::TdsVersion;
-use crate::string::{decode_utf16, utf16_bytes, write_us_varchar};
+use crate::string::{decode_utf16, utf16_bytes, utf16_len, write_us_varchar};
 
 bitflags! {
     /// `OptionFlags1` (least significant bit first).
@@ -301,6 +301,13 @@ impl Login7 {
     pub const FIXED_PART_SIZE: usize = 94;
     /// Largest LOGIN7 stream ([MS-TDS] 2.2.6.4: no longer than 128K-1 bytes).
     pub const MAX_LENGTH: usize = 128 * 1024 - 1;
+
+    /// Where the password ends in the encoded record: it follows the host and user names. With login-only encryption,
+    /// only the first packet of the message is encrypted.
+    pub fn password_end(&self) -> usize {
+        let chars = [&self.hostname, &self.username, &self.password].map(|field| utf16_len(field));
+        Self::FIXED_PART_SIZE + 2 * chars.iter().sum::<usize>()
+    }
 
     fn uses_feature_ext(&self) -> bool {
         !self.features.is_empty() && self.tds_version.is_7_4_or_later()

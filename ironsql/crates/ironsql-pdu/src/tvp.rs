@@ -194,7 +194,9 @@ impl TableValuedParameter {
         } else {
             dst.write_u16(
                 u16::try_from(self.columns.len())
-                    .map_err(|_| EncodeError::invalid_field(NAME, "Count", "too many columns"))?,
+                    .ok()
+                    .filter(|&count| count <= MAX_COLUMNS)
+                    .ok_or_else(|| EncodeError::invalid_field(NAME, "Count", "too many columns"))?,
             );
             for column in &self.columns {
                 dst.write_u32(0); // UserType
@@ -214,7 +216,10 @@ impl TableValuedParameter {
 
         if !self.order.is_empty() {
             dst.write_u8(TVP_ORDER_UNIQUE_TOKEN);
-            dst.write_u16(u16::try_from(self.order.len()).unwrap_or(u16::MAX));
+            dst.write_u16(
+                u16::try_from(self.order.len())
+                    .map_err(|_| EncodeError::invalid_field(NAME, "TVP_ORDER_UNIQUE", "too many columns"))?,
+            );
             for order in &self.order {
                 dst.write_u16(order.column);
                 let mut flags = 0u8;
@@ -249,5 +254,43 @@ impl TableValuedParameter {
         }
         dst.write_u8(TVP_END_TOKEN);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TypeLength;
+
+    /// Counts that do not fit are errors: 65,535 columns would mean a NULL table, and more order hints than the count
+    /// says would be read as something else.
+    #[test]
+    fn counts_out_of_range_are_refused() {
+        let encode = |columns: usize, order: usize| {
+            let column = TvpColumn {
+                type_info: TypeInfo::new(DataType::IntN, TypeLength::Byte(4)),
+                nullable: true,
+                default: false,
+            };
+            let hint = TvpOrder {
+                column: 1,
+                ascending: true,
+                descending: false,
+                unique: false,
+            };
+            TableValuedParameter {
+                db_name: String::new(),
+                schema: String::from("dbo"),
+                type_name: String::from("t"),
+                columns: vec![column; columns],
+                order: vec![hint; order],
+                rows: Vec::new(),
+            }
+            .encode(&mut WriteBuf::new())
+        };
+        assert!(encode(1024, 1024).is_ok());
+        assert!(encode(1025, 0).is_err());
+        assert!(encode(65_535, 0).is_err());
+        assert!(encode(1, 65_536).is_err());
     }
 }

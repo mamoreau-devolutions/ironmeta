@@ -214,6 +214,27 @@ impl PacketIo {
         self.write_packets(buf.as_slice()).await
     }
 
+    /// Sends LOGIN7 with login-only encryption: TLS is dropped after its first packet, and the others go in clear text
+    /// ([MS-TDS] 3.2.5.3).
+    pub(crate) async fn send_then_disable_tls(&mut self, ty: PacketType, payload: &[u8]) -> Result<()> {
+        let mut buf = WriteBuf::with_capacity(payload.len() + HEADER_SIZE * (payload.len() / 512 + 1));
+        write_message(
+            &mut buf,
+            ty,
+            payload,
+            self.packet_size,
+            PacketStatus::empty(),
+            &mut self.packet_id,
+        );
+        let (first, rest) = buf.as_slice().split_at(self.packet_size.min(buf.len()));
+        self.write_packets(first).await?;
+        let Transport::Tls(tls) = core::mem::replace(&mut self.transport, Transport::Closed) else {
+            return Err(Error::Protocol(String::from("TLS is not established")));
+        };
+        self.transport = Transport::Plain(tls.into_plain()?);
+        self.write_packets(rest).await
+    }
+
     /// Reads one packet, appends its payload to `dst` and returns its header.
     ///
     /// Cancel safe: a partially read packet is resumed by the next call, as long as `dst` is kept.

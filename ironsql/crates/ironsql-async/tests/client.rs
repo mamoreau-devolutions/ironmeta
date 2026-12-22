@@ -1545,24 +1545,29 @@ async fn entra_login_with_a_token_source() {
         }
     }
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    // `Encrypt=Optional` is raised to full encryption: the token would be sent in clear text.
+    let handle = server(ServerEncryption::Off, Some(tls().1)).await;
     let config = Config::from_connection_string(&format!(
-        "Server={};Authentication=ActiveDirectoryInteractive;User ID=user@contoso.com;Encrypt=NotSupported",
+        "Server={};Authentication=ActiveDirectoryInteractive;User ID=user@contoso.com;Encrypt=Optional;\
+         TrustServerCertificate=true",
         address(&handle)
     ))
     .unwrap();
+    let rustls = rustls();
 
     // Without a token source, the login stops with a usage error.
-    let error = connect(&handle, config.clone(), None).await.unwrap_err();
+    let error = connect(&handle, config.clone(), Some(&rustls)).await.unwrap_err();
     assert!(error.to_string().contains("token source"), "{error}");
 
     let source = Source(Mutex::default());
     let stream = TcpStream::connect(handle.local_addr()).await.unwrap().compat();
     let options = ConnectOptions {
+        tls: Some(&rustls),
         token_source: Some(&source),
         ..ConnectOptions::default()
     };
     let mut client = Client::connect(stream, config, options).await.unwrap();
+    assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Full);
     assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
     let seen = source.0.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);

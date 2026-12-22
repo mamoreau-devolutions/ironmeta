@@ -24,7 +24,9 @@ use crate::{ConnectorError, ConnectorResult};
 pub struct OutgoingMessage {
     pub ty: PacketType,
     pub payload: Vec<u8>,
-    /// Stop using TLS once this message is sent (login-only encryption, [MS-TDS] 3.2.5.2).
+    /// Stop using TLS once the first packet of this message is sent (login-only encryption): "the first TDS packet of
+    /// the Login message MUST be encrypted", and "all other TDS packets sent or received MUST be in plaintext"
+    /// ([MS-TDS] 3.2.5.3). SQL Server resets a connection that encrypts the others too.
     pub then_disable_tls: bool,
 }
 
@@ -406,8 +408,24 @@ impl ClientConnector {
         Ok(())
     }
 
+    /// The encryption to negotiate: the configured one, but full encryption at least when a Microsoft Entra ID token is
+    /// to be sent, as SqlClient does. Login-only encryption covers the first packet of LOGIN7: a token is often larger,
+    /// or sent later in a message of its own, and whoever reads it can log in with it.
+    fn encryption_mode(&self) -> ConnectorResult<EncryptionMode> {
+        if self.transport_is_tls || !self.config.credentials.is_federated() {
+            return Ok(self.config.encryption);
+        }
+        match self.config.encryption {
+            EncryptionMode::Off => Ok(EncryptionMode::On),
+            EncryptionMode::NotSupported => Err(ConnectorError::Encryption(
+                "a Microsoft Entra ID token is not sent without encryption",
+            )),
+            mode @ (EncryptionMode::On | EncryptionMode::Strict) => Ok(mode),
+        }
+    }
+
     fn send_prelogin(&mut self) -> ConnectorResult<(State, Step)> {
-        let encryption = match self.config.encryption {
+        let encryption = match self.encryption_mode()? {
             // In strict mode TLS is already up; the value is ignored by the server.
             EncryptionMode::Strict | EncryptionMode::On => Encryption::On,
             EncryptionMode::Off => Encryption::Off,
@@ -456,7 +474,7 @@ impl ClientConnector {
         let negotiated = if self.encryption == NegotiatedEncryption::Strict {
             NegotiatedEncryption::Strict
         } else {
-            negotiate_encryption(self.config.encryption, response.encryption)?
+            negotiate_encryption(self.encryption_mode()?, response.encryption)?
         };
         self.encryption = negotiated;
         self.server_prelogin = Some(response);
@@ -592,6 +610,16 @@ impl ClientConnector {
         if features.user_agent {
             // The server ignores the extension when the value holds characters outside its allowed set.
             login.features.push(FeatureExt::UserAgent(user_agent()));
+        }
+
+        if self.encryption == NegotiatedEncryption::LoginOnly
+            && !login.password.is_empty()
+            && login.password_end() > DEFAULT_PACKET_SIZE - ironsql_pdu::packet::HEADER_SIZE
+        {
+            return Err(ConnectorError::config(
+                "the workstation id, user name and password are too long for the encrypted packet of a login-only \
+                 encryption",
+            ));
         }
 
         let payload = encode_vec(&login)?;

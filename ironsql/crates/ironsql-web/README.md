@@ -82,7 +82,8 @@ the `ml-kem` crate), and falls back to X25519 in the same round trip; TDS 7.x is
 
 ## Authentication
 
-- SQL Server logins, and Microsoft Entra ID access tokens (`Access Token=...`) acquired by the page.
+- SQL Server logins, and Microsoft Entra ID access tokens (`Access Token=...`) acquired by the page. Tokens are sent with
+  full encryption only: `Encrypt=false` is raised to `true`, and `Encrypt=NotSupported` is refused.
 - Microsoft Entra ID as SqlClient (`Authentication=ActiveDirectoryInteractive`, `ActiveDirectoryPassword`, ...):
   the login carries SqlClient's FEDAUTH workflow for the method, and `SqlOptions.tokenProvider(fn)` acquires the token
   once the server named its authority and resource: `fn({ method, authority, resource, scope, userId, server,

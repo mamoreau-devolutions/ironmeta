@@ -72,6 +72,17 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "connection closed")
 }
 
+impl<S> Conn<S> {
+    /// Drops TLS and continues on the plain transport; nothing to do when it was already dropped.
+    pub(crate) fn disable_tls(&mut self) -> io::Result<()> {
+        *self = match core::mem::replace(self, Self::Closed) {
+            Self::Tls(tls) => Self::Plain(ironsql_tls::server::into_plain(*tls)?),
+            other => other,
+        };
+        Ok(())
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Conn<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
@@ -117,6 +128,12 @@ pub(crate) struct Incoming {
     pub(crate) payload: Vec<u8>,
 }
 
+/// Most bytes read at once.
+const READ_SIZE: usize = 8192;
+
+/// Most bytes kept for a client that sends while its login is in progress.
+const MAX_READ_AHEAD: usize = 64 * 1024;
+
 /// Reads whole messages, cancel safe: bytes read stay in the reader until a message is complete.
 #[derive(Debug)]
 pub(crate) struct MessageReader {
@@ -147,16 +164,73 @@ impl MessageReader {
             if let Some(message) = self.frame()? {
                 return Ok(Some(message));
             }
-            let mut chunk = [0u8; 8192];
-            let n = reader.read(&mut chunk).await?;
-            if n == 0 {
-                if self.buf.is_empty() && self.first.is_none() {
-                    return Ok(None);
-                }
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed inside a message").into());
+            if !self.fill(reader, READ_SIZE).await? {
+                return self.end();
             }
-            self.buf.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    /// Reads a LOGIN7 sent with login-only encryption: its first packet is encrypted, the others are not ([MS-TDS]
+    /// 3.2.5.3), so TLS is dropped in between.
+    pub(crate) async fn read_login_only<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        conn: &mut Conn<S>,
+    ) -> Result<Option<Incoming>> {
+        loop {
+            let message = self.frame()?;
+            if message.is_some() || self.first.is_some() {
+                conn.disable_tls()?;
+            }
+            if message.is_some() {
+                return Ok(message);
+            }
+            // Not past the first packet: a TLS stream fills the buffer it is given from the next records, and there are
+            // none.
+            let missing = match conn {
+                Conn::Tls(_) => self.missing(),
+                _ => READ_SIZE,
+            };
+            if !self.fill(conn, missing).await? {
+                return self.end();
+            }
+        }
+    }
+
+    /// Returns once the client closed the connection; what it sends in the meantime is kept for the next read. Cancel
+    /// safe.
+    pub(crate) async fn client_left<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> io::Result<()> {
+        while self.buf.len() < MAX_READ_AHEAD {
+            if !self.fill(reader, READ_SIZE).await? {
+                return Ok(());
+            }
+        }
+        // Not worth more memory: the client has nothing to say at this point.
+        core::future::pending().await
+    }
+
+    /// The bytes missing from the header, or else from the packet, that [`Self::frame`] waits for.
+    fn missing(&self) -> usize {
+        let length = match self.buf.get(2..4) {
+            Some(length) if self.buf.len() >= HEADER_SIZE => usize::from(u16::from_be_bytes([length[0], length[1]])),
+            _ => HEADER_SIZE,
+        };
+        length.saturating_sub(self.buf.len())
+    }
+
+    /// Reads up to `max` more bytes; `false` at the end of the stream.
+    async fn fill<R: AsyncRead + Unpin>(&mut self, reader: &mut R, max: usize) -> io::Result<bool> {
+        let mut chunk = [0u8; READ_SIZE];
+        let n = reader.read(&mut chunk[..max.min(READ_SIZE)]).await?;
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(n > 0)
+    }
+
+    /// The end of the stream: `None` between messages.
+    fn end(&self) -> Result<Option<Incoming>> {
+        if self.buf.is_empty() && self.first.is_none() {
+            return Ok(None);
+        }
+        Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed inside a message").into())
     }
 
     fn frame(&mut self) -> Result<Option<Incoming>> {

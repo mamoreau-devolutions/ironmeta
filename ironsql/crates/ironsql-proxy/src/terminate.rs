@@ -2,15 +2,16 @@
 //! credentials of its own (credential injection).
 
 use core::future::Future;
+use core::time::Duration;
 
 use std::sync::Arc;
 
 use ironsql_connector::relay::{
     Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, PendingReset, Verdict, decode_request,
 };
-use ironsql_connector::{Config, Credentials};
+use ironsql_connector::{ApplicationIntent, Config, Credentials};
 use ironsql_core::ReadCursor;
-use ironsql_pdu::login7::{FeatureExt, Login7, feature_id};
+use ironsql_pdu::login7::{FeatureExt, Login7, TypeFlags, feature_id};
 use ironsql_pdu::packet::PacketStatus;
 use ironsql_pdu::token::{ServerMessage, decode_state_set};
 use ironsql_server::acceptor::{Message as AcceptorMessage, Step};
@@ -19,6 +20,7 @@ use ironsql_server::{
 };
 use ironsql_tokio::{EntraAuthenticator, RawConnection, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::time::Instant;
 
 use crate::framing::{Conn, MessageReader, PacketWriter, Prefixed};
 use crate::{Error, Result};
@@ -38,7 +40,7 @@ pub struct TerminateConfig {
     /// are turned away.
     pub tls: Option<ServerTlsConfig>,
     /// The server and the credentials the proxy logs in with (the injected credentials). The client's database,
-    /// language, application name and packet size are applied on top.
+    /// language, application name, read-only intent and packet size are applied on top.
     pub upstream: Config,
     /// Hand server responses to the filter, buffered whole. When `false`, they stream through.
     pub filter_responses: bool,
@@ -56,6 +58,47 @@ pub struct TerminateConfig {
     /// Acquires Microsoft Entra ID tokens when the upstream credentials are `Credentials::Entra`
     /// (`Authentication=ActiveDirectory...`): the proxy logs in to the server with a token of the injected identity.
     pub entra: Option<EntraAuthenticator>,
+    /// How long a client has to log in (two minutes by default; zero for no limit): the time the proxy waits for it,
+    /// from the first byte of the connection to the login response. The login to the server is not counted, and has its
+    /// own limit ([`Config::connect_timeout`]).
+    pub login_timeout: Duration,
+}
+
+/// Default of [`TerminateConfig::login_timeout`].
+const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The time a client has left to log in.
+struct LoginTimer(Option<Instant>);
+
+impl LoginTimer {
+    fn new(timeout: Duration) -> Self {
+        Self(
+            (!timeout.is_zero())
+                .then(|| Instant::now().checked_add(timeout))
+                .flatten(),
+        )
+    }
+
+    /// Runs an exchange with the client, up to the deadline.
+    async fn within<T, E>(&self, exchange: impl Future<Output = core::result::Result<T, E>>) -> Result<T>
+    where
+        Error: From<E>,
+    {
+        let Some(deadline) = self.0 else {
+            return Ok(exchange.await?);
+        };
+        match tokio::time::timeout_at(deadline, exchange).await {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the client did not log in in time").into())
+            }
+        }
+    }
+
+    /// Gives back the time spent since `started` on something else than the client.
+    fn exclude(&mut self, started: Instant) {
+        self.0 = self.0.and_then(|deadline| deadline.checked_add(started.elapsed()));
+    }
 }
 
 /// See [`TerminateConfig::credentials_for`].
@@ -72,6 +115,7 @@ impl TerminateConfig {
             credentials_for: None,
             client_transport_is_tls: false,
             entra: None,
+            login_timeout: DEFAULT_LOGIN_TIMEOUT,
         }
     }
 
@@ -110,6 +154,7 @@ impl core::fmt::Debug for TerminateConfig {
             .field("credentials_for", &self.credentials_for.is_some())
             .field("entra", &self.entra.is_some())
             .field("client_transport_is_tls", &self.client_transport_is_tls)
+            .field("login_timeout", &self.login_timeout)
             .finish()
     }
 }
@@ -173,7 +218,8 @@ where
     C: FnOnce(Config, Option<Vec<u8>>) -> Fut,
     Fut: Future<Output = ironsql_tokio::Result<RawConnection>>,
 {
-    let Some((first, client)) = Prefixed::new(client).await? else {
+    let mut timer = LoginTimer::new(config.login_timeout);
+    let Some((first, client)) = timer.within(Prefixed::new(client)).await? else {
         return Ok(filter);
     };
     let tls_config = || {
@@ -186,7 +232,9 @@ where
     let strict = first == TLS_HANDSHAKE;
     let mut conn = if strict {
         Conn::Tls(Box::new(
-            ironsql_tls::server::accept(client, tls_config()?, false).await?,
+            timer
+                .within(ironsql_tls::server::accept(client, tls_config()?, false))
+                .await?,
         ))
     } else {
         Conn::Plain(client)
@@ -211,28 +259,36 @@ where
 
     let info = loop {
         match acceptor.step(input.take())? {
-            Step::Receive => match reader.read(&mut conn).await? {
-                Some(message) => {
-                    input = Some(AcceptorMessage {
-                        ty: message.ty,
-                        payload: message.payload,
-                    });
-                }
-                None => return Ok(filter),
-            },
-            Step::Send(message) => writer.send(&mut conn, message.ty, &message.payload).await?,
+            Step::Receive => {
+                let message = if acceptor.tls_ends_after_first_packet() {
+                    timer.within(Box::pin(reader.read_login_only(&mut conn))).await?
+                } else {
+                    timer.within(Box::pin(reader.read(&mut conn))).await?
+                };
+                let Some(message) = message else {
+                    return Ok(filter);
+                };
+                input = Some(AcceptorMessage {
+                    ty: message.ty,
+                    payload: message.payload,
+                });
+            }
+            Step::Send(message) => {
+                timer
+                    .within(writer.send(&mut conn, message.ty, &message.payload))
+                    .await?;
+            }
             Step::TlsHandshake => {
                 let Conn::Plain(plain) = core::mem::replace(&mut conn, Conn::Closed) else {
                     return Err(Error::Config(String::from("TLS is already established")));
                 };
-                conn = Conn::Tls(Box::new(ironsql_tls::server::accept(plain, tls_config()?, true).await?));
+                conn = Conn::Tls(Box::new(
+                    timer
+                        .within(ironsql_tls::server::accept(plain, tls_config()?, true))
+                        .await?,
+                ));
             }
-            Step::DisableTls => {
-                let Conn::Tls(tls) = core::mem::replace(&mut conn, Conn::Closed) else {
-                    return Err(Error::Config(String::from("TLS is not established")));
-                };
-                conn = Conn::Plain(ironsql_tls::server::into_plain(*tls)?);
-            }
+            Step::DisableTls => conn.disable_tls()?,
             Step::Authenticate(request) => {
                 let decision = match authenticator.authenticate(&request) {
                     accepted @ (LoginDecision::Accept | LoginDecision::AcceptWithToken(_)) => {
@@ -252,7 +308,17 @@ where
                             .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;
                         let connected = if mapped {
                             let recovery = session_recovery.then(|| client_recovery(&request.login)).flatten();
-                            Some(connect(upstream_config, recovery).await)
+                            let started = Instant::now();
+                            let connected = tokio::select! {
+                                connected = connect(upstream_config, recovery) => Some(connected),
+                                // Nobody waits for the login any more: it is abandoned.
+                                left = reader.client_left(&mut conn) => {
+                                    left?;
+                                    return Ok(filter);
+                                }
+                            };
+                            timer.exclude(started);
+                            connected
                         } else {
                             None
                         };
@@ -396,6 +462,10 @@ fn upstream_config(base: &Config, request: &LoginRequest) -> Config {
         // The connector lowers it to what the encryption of the server side allows.
         config.packet_size = login.packet_size;
     }
+    if login.type_flags.contains(TypeFlags::READ_ONLY_INTENT) {
+        // An availability group routes the session to a readable secondary.
+        config.application_intent = ApplicationIntent::ReadOnly;
+    }
     config.mars = false;
     // Features change what the server sends (a key table in COLMETADATA, new data types, ...): the login asks for
     // those the client asked for, and `adopt` acknowledges those the server did.
@@ -425,7 +495,7 @@ fn client_recovery(login: &Login7) -> Option<Vec<u8>> {
     })
 }
 
-/// Gives the client the session the server opened: database, collation and features. The packet size is each side's
+/// Gives the client the session the server opened: database, language, collation and features. The packet size is each side's
 /// own: messages are split again on their way through, and the two may differ in encryption, which limits it
 /// ([`ironsql_pdu::packet::max_packet_size`]).
 fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_recovery: bool) {
@@ -444,6 +514,9 @@ fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_reco
     }
     if let Some(database) = &info.database {
         acceptor.default_database.clone_from(database);
+    }
+    if let Some(language) = &info.language {
+        acceptor.default_language.clone_from(language);
     }
     if let Some(collation) = info.collation {
         acceptor.collation = collation;

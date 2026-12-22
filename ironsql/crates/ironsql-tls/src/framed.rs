@@ -10,6 +10,9 @@ use std::task::{Context, Poll, ready};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketStatus, PacketType};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Size of a TLS record header: type, version, length.
+const TLS_RECORD_HEADER_SIZE: usize = 5;
+
 /// Packet size used for handshake packets (the negotiated packet size is not known yet).
 const HANDSHAKE_PACKET_SIZE: usize = 4096;
 
@@ -31,6 +34,42 @@ pub struct PreloginFramed<S> {
     pending: Vec<u8>,
     pending_pos: usize,
     packet_id: u8,
+    /// Where the TLS record being read is, when reads stop at the end of each record.
+    record: Option<RecordReads>,
+}
+
+/// Progress in the TLS record being read.
+#[derive(Debug, Default)]
+struct RecordReads {
+    header: [u8; TLS_RECORD_HEADER_SIZE],
+    header_filled: usize,
+    /// Bytes left after the header.
+    left: usize,
+}
+
+impl RecordReads {
+    /// The most that may be read without going past the record.
+    fn limit(&self) -> usize {
+        if self.left > 0 {
+            self.left
+        } else {
+            TLS_RECORD_HEADER_SIZE - self.header_filled
+        }
+    }
+
+    /// Follows `bytes`, at most [`Self::limit`] of them.
+    fn advance(&mut self, bytes: &[u8]) {
+        if self.left > 0 {
+            self.left -= bytes.len();
+            return;
+        }
+        self.header[self.header_filled..][..bytes.len()].copy_from_slice(bytes);
+        self.header_filled += bytes.len();
+        if self.header_filled == TLS_RECORD_HEADER_SIZE {
+            self.header_filled = 0;
+            self.left = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+        }
+    }
 }
 
 impl<S> PreloginFramed<S> {
@@ -46,7 +85,14 @@ impl<S> PreloginFramed<S> {
             pending: Vec::new(),
             pending_pos: 0,
             packet_id: 1,
+            record: None,
         }
+    }
+
+    /// Once the handshake is over, gives TLS one record at a time and reads nothing past it: with login-only
+    /// encryption, clear text may follow the record that holds the first packet of LOGIN7 at once.
+    pub(crate) fn stop_reads_at_records(&mut self) {
+        self.record = Some(RecordReads::default());
     }
 
     /// Stops framing: from now on bytes go to the transport as is.
@@ -159,7 +205,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for PreloginFramed<S> {
         }
 
         if !this.wrapping && this.remaining == 0 {
-            return this.inner_pin()?.poll_read(cx, buf);
+            let Some(record) = &mut this.record else {
+                return this.inner_pin()?.poll_read(cx, buf);
+            };
+            let max = record.limit().min(buf.remaining());
+            let mut limited = ReadBuf::new(buf.initialize_unfilled_to(max));
+            ready!(
+                this.inner
+                    .as_mut()
+                    .map(Pin::new)
+                    .ok_or_else(taken)?
+                    .poll_read(cx, &mut limited)
+            )?;
+            record.advance(limited.filled());
+            let n = limited.filled().len();
+            buf.advance(n);
+            return Poll::Ready(Ok(()));
         }
 
         loop {

@@ -20,7 +20,7 @@
 
 use ironsql_web::{SqlOptions, SqlSession};
 use js_sys::{Array, Reflect};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_test::wasm_bindgen_test;
 
 const LOGIN: &str = "User Id=sa;Password=Passw0rd;TrustServerCertificate=true";
@@ -59,7 +59,7 @@ fn scalar(results: &JsValue) -> JsValue {
 }
 
 /// Queries with and without parameters, errors, transactions.
-async fn exercise(session: &mut SqlSession) {
+async fn exercise(session: &SqlSession) {
     let results = session.query("SELECT 1".to_owned(), None).await.unwrap();
     assert_eq!(scalar(&results).as_string().as_deref(), Some("SELECT 1"));
     let columns = Array::from(&get(&Array::from(&get(&results, "resultSets")).get(0), "columns"));
@@ -89,7 +89,7 @@ async fn exercise(session: &mut SqlSession) {
 }
 
 /// Responses read as they arrive, a stream a later call ends, and a cancelled request.
-async fn stream(session: &mut SqlSession) {
+async fn stream(session: &SqlSession) {
     let stream = session.query_stream("BIG".to_owned(), None).await.unwrap();
     let mut kinds = Vec::new();
     let mut rows = 0;
@@ -204,12 +204,12 @@ async fn through_jet_fwd_tcp() {
         ("Strict", "strict"),
     ] {
         let connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
-        let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+        let session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
             .await
             .expect("login");
         assert_eq!(session.encryption(), expected);
         assert!(session.server_version().is_some());
-        exercise(&mut session).await;
+        exercise(&session).await;
         session.close().await.unwrap();
     }
 }
@@ -221,11 +221,11 @@ async fn mars_sessions() {
         return;
     };
     let connection_string = format!("Server=localhost;{LOGIN};Encrypt=NotSupported;MultipleActiveResultSets=true");
-    let mut first = SqlSession::connect(url, connection_string, SqlOptions::new())
+    let first = SqlSession::connect(url, connection_string, SqlOptions::new())
         .await
         .expect("login");
     assert!(first.mars());
-    let mut second = first.open_session().unwrap();
+    let second = first.open_session().unwrap();
 
     // The first session's request is outstanding on the server while the second runs and reads a large result;
     // then the first cancels it.
@@ -267,7 +267,7 @@ async fn routing() {
 
     // The stand-in's `/jet/fwd/tcp` leads to the server routed to.
     let connection_string = format!("Server=localhost,{port};Database=sales;{LOGIN};Encrypt=NotSupported");
-    let mut session = SqlSession::connect(url, connection_string, SqlOptions::new())
+    let session = SqlSession::connect(url, connection_string, SqlOptions::new())
         .await
         .expect("login where routed");
     let results = session.query("SELECT 1".to_owned(), None).await.unwrap();
@@ -282,11 +282,11 @@ async fn through_jet_fwd_tls() {
         return;
     };
     let connection_string = format!("Server=localhost;{LOGIN};Encrypt=Strict");
-    let mut session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
+    let session = SqlSession::connect(url.clone(), connection_string, SqlOptions::new())
         .await
         .expect("login");
     assert_eq!(session.encryption(), "strict");
-    exercise(&mut session).await;
+    exercise(&session).await;
     session.close().await.unwrap();
 
     // TDS 7.x cannot go through a route that starts with TLS.
@@ -348,7 +348,7 @@ async fn real_server_with_kerberos_through_a_kdc_proxy() {
             "Server={server};Authentication={package};User Id={user};Password={password};\
              KDC Proxy={kdc_proxy};Encrypt={encrypt};TrustServerCertificate=true"
         );
-        let mut session = SqlSession::connect(url.to_owned(), connection_string, SqlOptions::new())
+        let session = SqlSession::connect(url.to_owned(), connection_string, SqlOptions::new())
             .await
             .unwrap_or_else(|e| panic!("{package} login over {url}: {e:?}"));
         assert_eq!(session.encryption(), encryption);
@@ -364,14 +364,14 @@ async fn real_server_with_kerberos_through_a_kdc_proxy() {
         let expected = if package == "Negotiate" { "Kerberos" } else { package };
         assert!(scheme.eq_ignore_ascii_case(expected), "{package} over {url}: {scheme}");
         if package == "Kerberos" {
-            live_stream(&mut session).await;
+            live_stream(&session).await;
         }
         session.close().await.unwrap();
     }
 }
 
 /// A large result read as it arrives, and a one-minute `WAITFOR` cancelled, on a real server.
-async fn live_stream(session: &mut SqlSession) {
+async fn live_stream(session: &SqlSession) {
     let sql = "SELECT TOP 100000 CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int) \
                FROM sys.all_columns a CROSS JOIN sys.all_columns b";
     let stream = session.query_stream(sql.to_owned(), None).await.unwrap();
@@ -467,7 +467,7 @@ async fn recovers_the_session_on_a_new_websocket() {
             options = options.reconnect_url(reconnect.into_js_value().into());
         }
         let connection_string = format!("Server=localhost;{LOGIN};Encrypt={encrypt}");
-        let mut session = SqlSession::connect(url.clone(), connection_string, options)
+        let session = SqlSession::connect(url.clone(), connection_string, options)
             .await
             .expect("login");
         let case = format!("{url} callback={callback}");
@@ -506,12 +506,12 @@ async fn real_server_recovers_a_killed_session() {
              KDC Proxy={kdc_proxy};Encrypt={encrypt};TrustServerCertificate=true"
         );
         let connect = || SqlSession::connect(url.to_owned(), connection_string.clone(), SqlOptions::new());
-        let mut session = connect().await.unwrap_or_else(|e| panic!("login over {url}: {e:?}"));
+        let session = connect().await.unwrap_or_else(|e| panic!("login over {url}: {e:?}"));
         session.query("USE tempdb".to_owned(), None).await.unwrap();
         let spid = scalar(&session.query("SELECT @@SPID".to_owned(), None).await.unwrap())
             .as_f64()
             .unwrap();
-        let mut killer = connect().await.unwrap();
+        let killer = connect().await.unwrap();
         killer.query(format!("KILL {spid}"), None).await.unwrap();
         killer.close().await.unwrap();
         sleep(500).await;
@@ -554,7 +554,7 @@ async fn logs_in_with_a_page_token_provider() {
                 js_sys::Promise::resolve(&JsValue::from_str("eyJ.page-token"))
             });
         let options = SqlOptions::new().token_provider(provider.into_js_value().into());
-        let mut session = SqlSession::connect(
+        let session = SqlSession::connect(
             url.clone(),
             format!("Server=localhost;{entra};Encrypt={encrypt}"),
             options,
@@ -577,4 +577,42 @@ async fn logs_in_with_a_page_token_provider() {
         assert_eq!(field("server"), "localhost");
         session.close().await.unwrap();
     }
+}
+
+/// While a call runs, the page still reads the session's properties, and a second call is refused with an error that
+/// says why. Through the JavaScript object, as a page: wasm-bindgen guards it.
+#[wasm_bindgen_test]
+async fn a_busy_session_still_answers_the_page() {
+    let Some(url) = env("IRONSQL_WEB_TEST_TCP") else {
+        return;
+    };
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=true");
+    let session = SqlSession::connect(url, connection_string, SqlOptions::new())
+        .await
+        .expect("login");
+    let session = JsValue::from(session);
+    let call = |method: &str, args: &Array| {
+        let method: js_sys::Function = get(&session, method).unchecked_into();
+        method
+            .apply(&session, args)
+            .map(|promise| wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise)))
+    };
+    let database = get(&session, "database");
+    assert!(database.is_string());
+
+    let pending = call("query", &Array::of1(&"SELECT 1".into())).unwrap();
+    let property = |name: &str| Reflect::get(&session, &JsValue::from_str(name));
+    assert_eq!(property("encryption").unwrap().as_string().as_deref(), Some("full"));
+    assert_eq!(property("database").unwrap(), database);
+    assert!(property("serverVersion").unwrap().is_string());
+    let refused = call("query", &Array::of1(&"SELECT 2".into()))
+        .unwrap()
+        .await
+        .unwrap_err();
+    let message = get(&refused, "message").as_string().unwrap();
+    assert!(message.contains("the session is busy"), "{message}");
+    assert_eq!(scalar(&pending.await.unwrap()).as_string().as_deref(), Some("SELECT 1"));
+
+    call("close", &Array::new()).unwrap().await.unwrap();
+    assert_eq!(property("encryption").unwrap().as_string().as_deref(), Some("full"));
 }

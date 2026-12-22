@@ -41,14 +41,17 @@ Wire formats of [MS-TDS], section 2:
 
 | Step | Driver action |
 |---|---|
-| `Send(message)` | write the message (packet type + payload); drop TLS afterwards if `then_disable_tls` |
+| `Send(message)` | write the message (packet type + payload); if `then_disable_tls`, drop TLS after its first packet |
 | `Receive` | read one whole message and pass its payload to the next `step` |
 | `TlsHandshake { prelogin_wrapped }` | run TLS, then `tls_established(channel_binding)` |
 | `FedAuthTokenRequired(info)` | get an Entra ID token, then `provide_fed_auth_token` |
 | `Connected(result)` | done; reconnect elsewhere if `result.routing` is set |
 
 Encryption negotiation follows the table of [MS-TDS] 2.2.6.5: `Strict` (TDS 8.0, TLS before PRELOGIN),
-`Full`, `LoginOnly` (only LOGIN7 is encrypted) and `None`.
+`Full`, `LoginOnly` (only the first packet of LOGIN7 is encrypted: its other packets, and everything after, go in
+clear text, [MS-TDS] 3.2.5.3) and `None`. A LOGIN7 whose password would not fit in that packet is refused. A login with a
+Microsoft Entra ID token always encrypts the whole connection, as SqlClient does: `Encrypt=Optional` is negotiated as
+`Mandatory`, and `EncryptionMode::NotSupported` is an error unless the caller's transport is already TLS.
 
 `mars::SmpSession` is the sans-I/O state of a MARS session ([MC-SMP] 3.1): it numbers DATA packets, enforces
 both windows, validates received headers and decides when to acknowledge (after more than two packets read
@@ -76,8 +79,9 @@ on the runtime, waiting for the reply on the blocking thread; `tcp://` and `udp:
 `relay::Relay` is the sans-I/O core of a proxy. It frames the bytes of each direction into TDS messages (or TLS
 records and SMP packets, which it does not open), decodes requests for a `MessageFilter` (`Content`), and returns
 what to write where (`Output`). It follows the PRELOGIN encryption negotiation to know what is visible: everything
-without encryption; all but LOGIN7 with login-only encryption (LOGIN7 is TLS records from the client, after which
-both sides talk in clear text); PRELOGIN only with full encryption (the TLS handshake travels in PRELOGIN packets,
+without encryption; all but LOGIN7 with login-only encryption (its first packet is a TLS record from the client, after
+which both sides talk in clear text; any other packet of LOGIN7 reaches the filter as `Content::Other`);
+PRELOGIN only with full encryption (the TLS handshake travels in PRELOGIN packets,
 then TLS records flow end to end); nothing with TDS 8.0 (the first byte is a ClientHello). It clears the MARS flag
 of the server's PRELOGIN response unless MARS is allowed. Forwarded messages keep their packets; rewritten ones are
 split at the packet size of the login response.
@@ -86,7 +90,8 @@ split at the packet size of the login response.
 
 - `PreloginFramed`: during a TDS 7.x handshake, TLS records travel inside PRELOGIN packets. Each TLS flight
   (everything written before a flush) becomes one PRELOGIN message. After the handshake the adapter is
-  transparent, and for login-only encryption the transport can be taken back out of the TLS stream.
+  transparent, and for login-only encryption the transport can be taken back out of the TLS stream. The server side
+  reads one TLS record at a time, so that the clear text behind it is not taken for TLS.
 - The TDS 7.x handshake is limited to TLS 1.2: SQL Server keeps wrapping TLS 1.3 post-handshake messages in
   PRELOGIN packets. TLS 1.3 is offered with TDS 8.0.
 - rustls (0.23.48 or newer, aws-lc-rs provider, no `ring`) or native-tls backends, `tls-server-end-point` channel
@@ -207,11 +212,14 @@ SQL Server.
   outputs; once the traffic is opaque, `copy_bidirectional` takes over.
 - `terminate`: the client side runs `ServerAcceptor` (TLS with the proxy's certificate, PRELOGIN-wrapped, strict or
   login-only); at the login decision the proxy asks its `Authenticator`, logs in upstream with a `RawConnection`
-  (the configured credentials, with the client's database, language, application name and packet size), gives the
-  client that session's database and collation, then relays messages: requests through the filter, responses
+  (the configured credentials, with the client's database, language, application name, read-only intent and packet
+  size), gives the client that session's database, language and collation, then relays messages:
+  requests through the filter, responses
   packet by packet (or buffered for the filter). Each side has its own packet size, as its own encryption allows: the
   client's request is passed upstream, and messages are split again on the way.
   The upstream login asks for the features the client asked for, and the client gets the server's acknowledgements.
+- Until its login completes, a client has `TerminateConfig::login_timeout` (two minutes by default) in all, not counting
+  the login to the server; if it leaves during that one, the login is abandoned.
 - A session reset (`RESETCONNECTION`) on a request the filter withholds goes with the next one sent (`PendingReset`).
 
 ## ironsql-async

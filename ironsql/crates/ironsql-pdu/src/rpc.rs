@@ -411,6 +411,12 @@ mod tests {
         assert!(decode_exact::<RpcRequest<'static>>(&request(1, 1024, 5_000)).is_err());
         assert!(decode_exact::<RpcRequest<'static>>(&request(10, 1024, 500)).is_err());
         // [MS-TDS] 2.2.5.5.5.1: 1024 columns at most.
-        assert!(decode_exact::<RpcRequest<'static>>(&request(1, 1025, 1)).is_err());
+        let mut bytes = request(1, 1024, 1);
+        // The count, 1024, after the name of the type.
+        let name = [b'T', 0, 0x00, 0x04];
+        let count = bytes.windows(name.len()).position(|window| window == name).unwrap() + 2;
+        bytes[count] = 1;
+        let error = decode_exact::<RpcRequest<'static>>(&bytes).unwrap_err();
+        assert!(error.to_string().contains("1025 columns"), "{error}");
     }
 }

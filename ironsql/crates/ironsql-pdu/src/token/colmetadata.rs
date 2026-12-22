@@ -102,7 +102,10 @@ fn encode_colmetadata_inner(
         column.type_info.encode(dst)?;
         if column.type_info.ty.is_text_ptr_type() {
             let parts = column.table_name.as_deref().unwrap_or_default();
-            dst.write_u8(u8::try_from(parts.len()).unwrap_or(u8::MAX));
+            dst.write_u8(
+                u8::try_from(parts.len())
+                    .map_err(|_| EncodeError::invalid_field("COLMETADATA", "TableName", "too many parts"))?,
+            );
             for part in parts {
                 write_us_varchar(dst, part, "COLMETADATA")?;
             }
@@ -279,5 +282,23 @@ impl ReturnValue {
             crypto,
             value,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{DataType, TypeLength};
+
+    /// The parts of a table name are counted in one byte.
+    #[test]
+    fn too_many_table_name_parts_are_refused() {
+        let encode = |parts: usize| {
+            let mut column = ColumnMetadata::new("c", TypeInfo::new(DataType::Image, TypeLength::Long(100)));
+            column.table_name = Some(vec![String::from("t"); parts]);
+            encode_colmetadata(&mut WriteBuf::new(), &[column])
+        };
+        assert!(encode(4).is_ok());
+        assert!(encode(256).is_err());
     }
 }

@@ -186,19 +186,63 @@ impl Reconnector for WebReconnector {
 /// A SQL Server session over a WebSocket to Devolutions Gateway: `wss://gateway/jet/fwd/tcp/{id}?token=...` for
 /// TDS 7.x (TLS inside PRELOGIN, run here with pure-Rust cryptography) or TDS 8.0, or
 /// `wss://gateway/jet/fwd/tls/{id}?token=...` for TDS 8.0 with the gateway running TLS.
+///
+/// One call runs at a time: another one made meanwhile is refused. The properties can be read at any time; while a call
+/// runs, they are those from before it.
+//
+// Every method takes `&self`: with `&mut self`, wasm-bindgen would refuse even the properties while a call runs, with an
+// error about unsafe aliasing.
 #[wasm_bindgen]
 pub struct SqlSession {
     shared: Rc<Shared>,
 }
 
+/// What the session's properties tell.
+#[derive(Clone, Default)]
+struct Info {
+    encryption: &'static str,
+    server_version: String,
+    reconnections: u32,
+    mars: bool,
+    database: Option<String>,
+}
+
+impl Info {
+    fn of(client: &Client) -> Self {
+        let connection = client.connection_info();
+        let version = connection.server_version;
+        Self {
+            encryption: match connection.encryption {
+                NegotiatedEncryption::Strict => "strict",
+                NegotiatedEncryption::Full => "full",
+                NegotiatedEncryption::LoginOnly => "login-only",
+                NegotiatedEncryption::None => "none",
+            },
+            server_version: format!("{}.{}.{}", version.major, version.minor, version.build),
+            reconnections: client.reconnections(),
+            mars: client.is_mars(),
+            database: client.database().map(str::to_owned),
+        }
+    }
+}
+
 /// The client, shared by a session and its streams; each call holds it while it runs.
-#[derive(Default)]
 struct Shared {
     client: RefCell<Option<Client>>,
+    /// What the client said of itself last, for the page to read while a call holds it.
+    info: RefCell<Info>,
     closed: Cell<bool>,
 }
 
 impl Shared {
+    fn new(client: Client) -> Self {
+        Self {
+            info: RefCell::new(Info::of(&client)),
+            client: RefCell::new(Some(client)),
+            closed: Cell::new(false),
+        }
+    }
+
     fn lease(&self) -> Result<Lease<'_>, JsValue> {
         if self.closed.get() {
             return Err(js_error("the session is closed"));
@@ -214,8 +258,8 @@ impl Shared {
         }
     }
 
-    fn info<T>(&self, f: impl FnOnce(&Client) -> T) -> Option<T> {
-        self.client.borrow().as_ref().map(f)
+    fn info(&self) -> Info {
+        self.info.borrow().clone()
     }
 }
 
@@ -234,6 +278,7 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(client) = self.client.take() {
+            *self.shared.info.borrow_mut() = Info::of(&client);
             *self.shared.client.borrow_mut() = Some(client);
         }
     }
@@ -322,10 +367,8 @@ impl SqlSession {
             ca_certificate: options.ca_certificate,
             token_source,
         });
-        let shared = Shared::default();
-        *shared.client.borrow_mut() = Some(client);
         Ok(Self {
-            shared: Rc::new(shared),
+            shared: Rc::new(Shared::new(client)),
         })
     }
 
@@ -333,33 +376,26 @@ impl SqlSession {
     /// `"strict"` means the gateway's TLS.
     #[wasm_bindgen(getter)]
     pub fn encryption(&self) -> String {
-        let encryption = self.shared.info(|client| client.connection_info().encryption);
-        String::from(match encryption {
-            Some(NegotiatedEncryption::Strict) => "strict",
-            Some(NegotiatedEncryption::Full) => "full",
-            Some(NegotiatedEncryption::LoginOnly) => "login-only",
-            _ => "none",
-        })
+        String::from(self.shared.info().encryption)
     }
 
     /// The server's version, `major.minor.build`.
     #[wasm_bindgen(getter, js_name = serverVersion)]
     pub fn server_version(&self) -> Option<String> {
-        let version = self.shared.info(|client| client.connection_info().server_version)?;
-        Some(format!("{}.{}.{}", version.major, version.minor, version.build))
+        Some(self.shared.info().server_version)
     }
 
     /// How many times the session was restored on a new WebSocket (see `SqlOptions.reconnectUrl`).
     #[wasm_bindgen(getter)]
     pub fn reconnections(&self) -> u32 {
-        self.shared.info(Client::reconnections).unwrap_or(0)
+        self.shared.info().reconnections
     }
 
     /// `true` when the connection runs MARS (`MultipleActiveResultSets=true` in the connection string, and the
     /// server agreed).
     #[wasm_bindgen(getter)]
     pub fn mars(&self) -> bool {
-        self.shared.info(Client::is_mars).unwrap_or(false)
+        self.shared.info().mars
     }
 
     /// Opens another session on this MARS connection: an `SqlSession` whose calls run alongside this one's, over
@@ -368,29 +404,28 @@ impl SqlSession {
     pub fn open_session(&self) -> Result<SqlSession, JsValue> {
         let client = self
             .shared
-            .info(Client::new_session)
+            .client
+            .borrow()
+            .as_ref()
+            .map(Client::new_session)
             .ok_or_else(|| js_error("the session is closed or busy"))?
             .map_err(js_error)?;
-        let shared = Shared::default();
-        *shared.client.borrow_mut() = Some(client);
         Ok(Self {
-            shared: Rc::new(shared),
+            shared: Rc::new(Shared::new(client)),
         })
     }
 
     /// The current database.
     #[wasm_bindgen(getter)]
     pub fn database(&self) -> Option<String> {
-        self.shared
-            .info(|client| client.database().map(str::to_owned))
-            .flatten()
+        self.shared.info().database
     }
 
     /// Runs `sql`; with `params` (an array), as `sp_executesql` with `@P1`, `@P2`, ... Parameters are `null`,
     /// booleans, numbers, `BigInt`s, strings or `Uint8Array`s. Returns `{ resultSets: [{ columns, rows }],
     /// rowCounts, returnStatus, messages }`: rows are arrays of values (`null`, boolean, number, `BigInt`,
     /// string or `Uint8Array`), `messages` the informational ones (`PRINT`). A server error rejects.
-    pub async fn query(&mut self, sql: String, params: Option<Array>) -> Result<JsValue, JsValue> {
+    pub async fn query(&self, sql: String, params: Option<Array>) -> Result<JsValue, JsValue> {
         let values = self::params(params)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
         let mut lease = self.shared.lease()?;
@@ -402,7 +437,7 @@ impl SqlSession {
     /// it arrives. While it is open, a call on the session reads the rest of its response first, and the stream
     /// ends.
     #[wasm_bindgen(js_name = queryStream)]
-    pub async fn query_stream(&mut self, sql: String, params: Option<Array>) -> Result<SqlStream, JsValue> {
+    pub async fn query_stream(&self, sql: String, params: Option<Array>) -> Result<SqlStream, JsValue> {
         let values = self::params(params)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
         let mut lease = self.shared.lease()?;
@@ -420,7 +455,7 @@ impl SqlSession {
     }
 
     /// Runs `sql` (with `params`, as [`query`](Self::query)) and returns the number of rows affected.
-    pub async fn execute(&mut self, sql: String, params: Option<Array>) -> Result<f64, JsValue> {
+    pub async fn execute(&self, sql: String, params: Option<Array>) -> Result<f64, JsValue> {
         let results = self.query(sql, params).await?;
         let counts = Array::from(&Reflect::get(&results, &JsValue::from_str("rowCounts"))?);
         Ok(counts.iter().filter_map(|count| count.as_f64()).sum())
@@ -431,7 +466,7 @@ impl SqlSession {
     /// and `rowversion` columns are skipped); `options` may set `columns` (an array of names, the order of the
     /// values), `keepIdentity`, `keepNulls`, `tableLock`, `checkConstraints` and `fireTriggers`.
     #[wasm_bindgen(js_name = bulkInsert)]
-    pub async fn bulk_insert(&mut self, table: String, rows: Array, options: Option<Object>) -> Result<f64, JsValue> {
+    pub async fn bulk_insert(&self, table: String, rows: Array, options: Option<Object>) -> Result<f64, JsValue> {
         let options = bulk_options(options.as_ref())?;
         let rows = rows
             .iter()
@@ -469,11 +504,7 @@ impl SqlSession {
 
     /// Runs a prepared statement with `params` (an array), as [`query`](Self::query) runs SQL.
     #[wasm_bindgen(js_name = queryPrepared)]
-    pub async fn query_prepared(
-        &mut self,
-        statement: &SqlStatement,
-        params: Option<Array>,
-    ) -> Result<JsValue, JsValue> {
+    pub async fn query_prepared(&self, statement: &SqlStatement, params: Option<Array>) -> Result<JsValue, JsValue> {
         let values = self::params(params)?;
         let params: Vec<&dyn ToSql> = values.iter().map(|value| value as &dyn ToSql).collect();
         let mut lease = self.shared.lease()?;
@@ -486,7 +517,7 @@ impl SqlSession {
     }
 
     /// Releases a prepared statement's plan on the server.
-    pub async fn unprepare(&mut self, statement: &SqlStatement) -> Result<(), JsValue> {
+    pub async fn unprepare(&self, statement: &SqlStatement) -> Result<(), JsValue> {
         self.shared
             .lease()?
             .client()
@@ -497,7 +528,7 @@ impl SqlSession {
 
     /// Sets a savepoint in the current transaction.
     #[wasm_bindgen(js_name = saveTransaction)]
-    pub async fn save_transaction(&mut self, name: String) -> Result<(), JsValue> {
+    pub async fn save_transaction(&self, name: String) -> Result<(), JsValue> {
         self.shared
             .lease()?
             .client()
@@ -508,13 +539,13 @@ impl SqlSession {
 
     /// Rolls back to a savepoint; the transaction goes on.
     #[wasm_bindgen(js_name = rollbackTo)]
-    pub async fn rollback_to(&mut self, name: String) -> Result<(), JsValue> {
+    pub async fn rollback_to(&self, name: String) -> Result<(), JsValue> {
         self.shared.lease()?.client().rollback_to(&name).await.map_err(js_error)
     }
 
     /// Begins a transaction (read committed).
     #[wasm_bindgen(js_name = beginTransaction)]
-    pub async fn begin_transaction(&mut self) -> Result<(), JsValue> {
+    pub async fn begin_transaction(&self) -> Result<(), JsValue> {
         self.shared
             .lease()?
             .client()
@@ -523,16 +554,16 @@ impl SqlSession {
             .map_err(js_error)
     }
 
-    pub async fn commit(&mut self) -> Result<(), JsValue> {
+    pub async fn commit(&self) -> Result<(), JsValue> {
         self.shared.lease()?.client().commit().await.map_err(js_error)
     }
 
-    pub async fn rollback(&mut self) -> Result<(), JsValue> {
+    pub async fn rollback(&self) -> Result<(), JsValue> {
         self.shared.lease()?.client().rollback().await.map_err(js_error)
     }
 
     /// Closes the session and its WebSocket.
-    pub async fn close(&mut self) -> Result<(), JsValue> {
+    pub async fn close(&self) -> Result<(), JsValue> {
         if self.shared.closed.get() {
             return Ok(());
         }

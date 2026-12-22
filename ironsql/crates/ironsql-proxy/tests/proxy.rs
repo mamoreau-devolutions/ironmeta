@@ -37,6 +37,22 @@ struct SeenLogin {
     app_name: String,
     database: String,
     packet_size: u32,
+    read_only: bool,
+}
+
+impl SeenLogin {
+    fn new(username: String, request: &LoginRequest) -> Self {
+        Self {
+            username,
+            app_name: request.login.app_name.clone(),
+            database: request.login.database.clone(),
+            packet_size: request.login.packet_size,
+            read_only: request
+                .login
+                .type_flags
+                .contains(ironsql_proxy::pdu::login7::TypeFlags::READ_ONLY_INTENT),
+        }
+    }
 }
 
 /// Echoes the SQL text it receives, names the procedures it is called with, and records logins.
@@ -48,23 +64,13 @@ struct Echo {
 impl Handler for Echo {
     fn login(&self, request: &LoginRequest) -> LoginDecision {
         if let LoginCredentials::AccessToken(token) = &request.credentials {
-            *self.login.lock().unwrap() = Some(SeenLogin {
-                username: format!("token:{token}"),
-                app_name: request.login.app_name.clone(),
-                database: request.login.database.clone(),
-                packet_size: request.login.packet_size,
-            });
+            *self.login.lock().unwrap() = Some(SeenLogin::new(format!("token:{token}"), request));
             return LoginDecision::Accept;
         }
         let LoginCredentials::SqlServer { username, password } = &request.credentials else {
             return LoginDecision::Reject(message_with(18456, 14, "Login failed."));
         };
-        *self.login.lock().unwrap() = Some(SeenLogin {
-            username: username.clone(),
-            app_name: request.login.app_name.clone(),
-            database: request.login.database.clone(),
-            packet_size: request.login.packet_size,
-        });
+        *self.login.lock().unwrap() = Some(SeenLogin::new(username.clone(), request));
         if username == SERVER_USER && password == SERVER_PASSWORD {
             LoginDecision::Accept
         } else {
@@ -1407,6 +1413,454 @@ async fn terminate_sizes_packets_for_each_side() {
             for length in [2_048, 8_180, 16_384, 50_000] {
                 let sql = "x".repeat(length);
                 assert_eq!(scalar(&mut client, &sql).await, sql, "{case}");
+            }
+        }
+    }
+}
+
+/// Forwards connections to `target`, and keeps what the clients send.
+async fn tap(target: std::net::SocketAddr) -> (String, Arc<Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sent);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = TcpStream::connect(target).await.unwrap().into_split();
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                while let Ok(n @ 1..) = client_read.read(&mut buffer).await {
+                    seen.lock().unwrap().extend_from_slice(&buffer[..n]);
+                    if server_write.write_all(&buffer[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move { tokio::io::copy(&mut server_read, &mut client_write).await });
+        }
+    });
+    (address, sent)
+}
+
+/// `true` when `sent` holds `text` in UTF-16, as TDS sends it.
+fn in_clear_text(sent: &Mutex<Vec<u8>>, text: &str) -> bool {
+    let text: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    sent.lock().unwrap().windows(text.len()).any(|window| window == text)
+}
+
+/// `Encrypt=Optional` encrypts the login packet only: a Microsoft Entra ID token, which follows it, would go in clear
+/// text. The whole connection is encrypted instead, and without encryption the token is not sent.
+#[tokio::test]
+async fn entra_tokens_are_not_sent_in_clear_text() {
+    use ironsql_tokio::{EntraCredentials, EntraMethod};
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    const MARKER: &str = "secret-token-";
+    fn token() -> String {
+        format!("eyJ.{}", MARKER.repeat(400))
+    }
+    struct Page;
+    impl ironsql_async::TokenSource for Page {
+        fn token(
+            &self,
+            _: ironsql_async::AuthenticationParameters,
+        ) -> ironsql_async::LocalBoxFuture<'_, ironsql_async::Result<String>> {
+            Box::pin(async { Ok(token()) })
+        }
+    }
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let (address, sent) = tap(server.local_addr()).await;
+    let tls = ironsql_async::RustlsConnector::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    for mode in [EncryptionMode::Off, EncryptionMode::NotSupported] {
+        for later in [false, true] {
+            let mut config = client_config(&address, mode, "", "");
+            config.credentials = if later {
+                Credentials::Entra(EntraCredentials {
+                    method: EntraMethod::Interactive,
+                    user_id: None,
+                    password: None,
+                })
+            } else {
+                Credentials::AccessToken(token())
+            };
+            let case = format!("{mode:?} later={later}");
+
+            // ironsql-tokio.
+            let result = Client::connect_with_token_provider(config.clone(), |_| async { Ok(token()) }).await;
+            assert!(!in_clear_text(&sent, MARKER), "{case}, tokio");
+            let encryption = result.map(|client| client.connection_info().encryption);
+            if mode == EncryptionMode::Off {
+                assert_eq!(encryption.unwrap(), NegotiatedEncryption::Full, "{case}, tokio");
+            } else {
+                assert!(
+                    encryption.unwrap_err().to_string().contains("without encryption"),
+                    "{case}"
+                );
+            }
+
+            // ironsql-async.
+            let port = address.rsplit(',').next().unwrap();
+            let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap().compat();
+            let options = ironsql_async::ConnectOptions {
+                tls: Some(&tls),
+                token_source: Some(&Page),
+                ..ironsql_async::ConnectOptions::default()
+            };
+            let result = ironsql_async::Client::connect(stream, config.clone(), options).await;
+            assert!(!in_clear_text(&sent, MARKER), "{case}, async");
+            assert_eq!(result.is_ok(), mode == EncryptionMode::Off, "{case}, async");
+
+            // The proxy's side to the server.
+            if later {
+                continue;
+            }
+            let upstream = TerminateConfig::new(config).with_tls(tls_and_certificate().0);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+            tokio::spawn(async move {
+                let (client, _) = listener.accept().await.unwrap();
+                let _ = ironsql_proxy::terminate(client, &upstream, proxy_authenticator, ForwardAll).await;
+            });
+            let client = client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD);
+            assert_eq!(
+                Client::connect(client).await.is_ok(),
+                mode == EncryptionMode::Off,
+                "{case}, proxy"
+            );
+            assert!(!in_clear_text(&sent, MARKER), "{case}, proxy");
+        }
+    }
+}
+
+/// With login-only encryption, only the first packet of LOGIN7 is encrypted, and the others follow in clear text
+/// ([MS-TDS] 3.2.5.3): SQL Server resets a connection that encrypts them too. To the server directly, through the
+/// relay and through the terminating proxy.
+#[tokio::test]
+async fn long_login_with_login_only_encryption() {
+    use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+    let echo = Echo::default();
+    let server = server(echo.clone()).await;
+    let (relay, _) = relay_proxy(server.local_addr(), RelayOptions::default()).await;
+    let (terminate, _) = terminating_proxy(&server, false, true).await;
+    let tls = ironsql_async::RustlsConnector::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    for (target, user, password) in [
+        (server.server(), SERVER_USER, SERVER_PASSWORD),
+        (relay, SERVER_USER, SERVER_PASSWORD),
+        (terminate, PROXY_USER, PROXY_PASSWORD),
+    ] {
+        let port = target.rsplit(',').next().unwrap();
+        let (address, sent) = tap(format!("127.0.0.1:{port}").parse().unwrap()).await;
+        let mut config = client_config(&address, EncryptionMode::Off, user, password);
+        // Three packets.
+        config.application_name = format!("{}the end", "a".repeat(5_000));
+
+        let mut client = Client::connect(config.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{user} {target}: {e}"));
+        assert_eq!(client.connection_info().encryption, NegotiatedEncryption::LoginOnly);
+        assert_eq!(scalar(&mut client, "SELECT 1").await, "SELECT 1");
+        assert_eq!(
+            echo.login.lock().unwrap().take().unwrap().app_name,
+            config.application_name
+        );
+        assert!(in_clear_text(&sent, "the end"));
+        assert!(!in_clear_text(&sent, user));
+        sent.lock().unwrap().clear();
+
+        let port = address.rsplit(',').next().unwrap();
+        let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap().compat();
+        let options = ironsql_async::ConnectOptions {
+            tls: Some(&tls),
+            ..ironsql_async::ConnectOptions::default()
+        };
+        let client = ironsql_async::Client::connect(stream, config.clone(), options)
+            .await
+            .unwrap();
+        assert_eq!(
+            echo.login.lock().unwrap().take().unwrap().app_name,
+            config.application_name
+        );
+        assert!(in_clear_text(&sent, "the end"));
+        assert!(!in_clear_text(&sent, user));
+        client.close().await.unwrap();
+
+        // The password stays in the encrypted packet, or is not sent.
+        config.workstation_id = "w".repeat(2_000);
+        let error = Client::connect(config).await.unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+    }
+}
+
+/// The client is told the language of the session the server opened: session recovery would otherwise restore another
+/// one. Its read-only intent reaches the server.
+#[tokio::test]
+async fn terminate_reports_the_language_and_passes_the_intent() {
+    let echo = Echo::default();
+    let mut server_config = ServerConfig {
+        tls: Some(tls()),
+        ..ServerConfig::default()
+    };
+    server_config.acceptor.default_language = String::from("Français");
+    let server = Server::bind("127.0.0.1:0", server_config, echo.clone())
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let (proxy, _) = terminating_proxy(&server, false, true).await;
+
+    let mut config = client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD);
+    let client = Client::connect(config.clone()).await.unwrap();
+    assert_eq!(client.connection_info().language.as_deref(), Some("Français"));
+    assert!(!echo.login.lock().unwrap().take().unwrap().read_only);
+
+    config.language = Some(String::from("Deutsch"));
+    config.application_intent = ironsql_tokio::ApplicationIntent::ReadOnly;
+    let client = Client::connect(config).await.unwrap();
+    assert_eq!(client.connection_info().language.as_deref(), Some("Deutsch"));
+    assert!(echo.login.lock().unwrap().take().unwrap().read_only);
+}
+
+/// A client that leaves while the proxy logs in to the server: the login is abandoned at once, even without a
+/// connection timeout, and the connection to the server closed.
+#[tokio::test]
+async fn terminate_notices_a_client_that_leaves_during_the_upstream_login() {
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt as _;
+
+    for mode in [EncryptionMode::NotSupported, EncryptionMode::Off, EncryptionMode::On] {
+        // A server that accepts connections and never answers.
+        let mute = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("127.0.0.1,{}", mute.local_addr().unwrap().port());
+        let mut upstream = client_config(&address, EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+        upstream.connect_timeout = Duration::ZERO;
+        let config = TerminateConfig::new(upstream).with_tls(tls());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
+        let served = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            ironsql_proxy::terminate(client, &config, proxy_authenticator, ForwardAll)
+                .await
+                .is_ok()
+        });
+
+        let login = client_config(&proxy, mode, PROXY_USER, PROXY_PASSWORD);
+        let client = tokio::spawn(Client::connect(login));
+        let (mut upstream, _) = mute.accept().await.unwrap();
+        client.abort();
+        // The end may be a reset, an error.
+        let _ = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the proxy waits for the server"));
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), upstream.read_to_end(&mut rest))
+            .await
+            .unwrap_or_else(|_| panic!("{mode:?}: the connection to the server is left open"));
+    }
+}
+
+/// A client that stops halfway through its login does not hold a connection forever; the time the server takes is not
+/// held against it.
+#[tokio::test]
+async fn terminate_gives_up_on_a_client_that_does_not_log_in() {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let server = server(Echo::default()).await;
+    let config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let mut config = TerminateConfig::new(config).with_tls(tls());
+    config.login_timeout = Duration::from_millis(300);
+    let prelogin = Message::new(
+        ironsql_proxy::pdu::packet::PacketType::PreLogin,
+        ironsql_proxy::pdu::encode_vec(&ironsql_proxy::pdu::prelogin::PreLogin::default()).unwrap(),
+    )
+    .to_packets(4096);
+    // Nothing, part of PRELOGIN, no TLS handshake after it, part of a ClientHello.
+    for sent in [&[][..], &prelogin[..10], &prelogin, &[0x16, 3, 1]] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        client.write_all(sent).await.unwrap();
+        let served = ironsql_proxy::terminate(accepted, &config, proxy_authenticator, ForwardAll);
+        let error = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap_or_else(|_| panic!("still waiting after {} bytes", sent.len()))
+            .unwrap_err();
+        assert!(error.to_string().contains("did not log in in time"), "{error}");
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest).await;
+    }
+}
+
+/// Forwards one connection to `target`, and cuts both sides once `limit` bytes went from the client to the server
+/// (`requests`) or back. Counts what passed.
+async fn cut_after(
+    target: std::net::SocketAddr,
+    requests: bool,
+    limit: usize,
+) -> (std::net::SocketAddr, Arc<Mutex<usize>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let passed = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&passed);
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut server_read, mut server_write) = TcpStream::connect(target).await.unwrap().into_split();
+        let up = async {
+            let mut buffer = vec![0u8; 16 * 1024];
+            while let Ok(n @ 1..) = client_read.read(&mut buffer).await {
+                let n = if requests {
+                    n.min(limit - *count.lock().unwrap())
+                } else {
+                    n
+                };
+                if server_write.write_all(&buffer[..n]).await.is_err() {
+                    break;
+                }
+                if requests {
+                    *count.lock().unwrap() += n;
+                    if *count.lock().unwrap() == limit {
+                        break;
+                    }
+                }
+            }
+        };
+        let down = async {
+            let mut buffer = vec![0u8; 16 * 1024];
+            while let Ok(n @ 1..) = server_read.read(&mut buffer).await {
+                let n = if requests {
+                    n
+                } else {
+                    n.min(limit - *count.lock().unwrap())
+                };
+                if client_write.write_all(&buffer[..n]).await.is_err() {
+                    break;
+                }
+                if !requests {
+                    *count.lock().unwrap() += n;
+                    if *count.lock().unwrap() == limit {
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = up => {}
+            () = down => {}
+        }
+    });
+    (address, passed)
+}
+
+/// The connection of either side cut anywhere, in the login, a request, a response or a bulk load: the proxy ends, and
+/// so does the client, without any time limit to help.
+#[tokio::test]
+async fn terminate_ends_when_either_side_is_cut() {
+    use std::time::Duration;
+
+    /// Where to cut, spread over each exchange.
+    const CUTS: usize = 8;
+
+    /// The whole exchange, with the bytes that passed the cut and whether the client got to its end.
+    async fn exchange(
+        server: &ServerHandle,
+        mode: EncryptionMode,
+        client_side: bool,
+        requests: bool,
+        limit: usize,
+    ) -> (usize, bool) {
+        let case = format!("{mode:?} client_side={client_side} requests={requests} limit={limit}");
+        let mut upstream_address = server.local_addr();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy_address = listener.local_addr().unwrap();
+        let passed = if client_side {
+            let (address, passed) = cut_after(proxy_address, requests, limit).await;
+            proxy_address = address;
+            passed
+        } else {
+            let (address, passed) = cut_after(upstream_address, requests, limit).await;
+            upstream_address = address;
+            passed
+        };
+        let mut upstream = client_config(
+            &format!("127.0.0.1,{}", upstream_address.port()),
+            mode,
+            SERVER_USER,
+            SERVER_PASSWORD,
+        );
+        upstream.connect_timeout = Duration::ZERO;
+        let mut config = TerminateConfig::new(upstream).with_tls(tls());
+        config.login_timeout = Duration::ZERO;
+        let served = tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let _ = ironsql_proxy::terminate(client, &config, proxy_authenticator, ForwardAll).await;
+        });
+
+        let mut config = client_config(
+            &format!("127.0.0.1,{}", proxy_address.port()),
+            mode,
+            PROXY_USER,
+            PROXY_PASSWORD,
+        );
+        config.connect_timeout = Duration::ZERO;
+        let step = std::cell::Cell::new("connect");
+        let client = async {
+            let mut client = Client::connect(config).await?;
+            step.set("requests");
+            // Several packets each way.
+            client.execute(&"x".repeat(9_000), &[]).await?;
+            client
+                .rpc(RpcCall::new(RpcProc::Name("dbo.p".into())))
+                .await?
+                .into_execute_result()
+                .await?;
+            client
+                .begin_transaction(ironsql_tokio::IsolationLevel::ReadCommitted)
+                .await?;
+            client.commit().await?;
+            client.close().await
+        };
+        let done = tokio::time::timeout(Duration::from_secs(60), client)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the client hangs in {}", step.get()));
+        tokio::time::timeout(Duration::from_secs(60), served)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the proxy hangs"))
+            .unwrap();
+        let passed = *passed.lock().unwrap();
+        (passed, done.is_ok())
+    }
+
+    let server = server(Echo::default()).await;
+    for mode in [
+        EncryptionMode::NotSupported,
+        EncryptionMode::Off,
+        EncryptionMode::On,
+        EncryptionMode::Strict,
+    ] {
+        for client_side in [true, false] {
+            for requests in [true, false] {
+                let (total, complete) = exchange(&server, mode, client_side, requests, usize::MAX).await;
+                assert!(complete, "{mode:?}");
+                for point in 0..CUTS {
+                    let limit = 1 + (total - 2) * point / CUTS;
+                    let (_, complete) = exchange(&server, mode, client_side, requests, limit).await;
+                    assert!(
+                        !complete,
+                        "{mode:?} client_side={client_side} requests={requests} limit={limit}"
+                    );
+                }
             }
         }
     }

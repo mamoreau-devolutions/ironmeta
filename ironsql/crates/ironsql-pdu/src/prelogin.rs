@@ -1,6 +1,6 @@
 //! PRELOGIN message ([MS-TDS] 2.2.6.5).
 
-use ironsql_core::{DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf};
+use ironsql_core::{DecodeError, DecodeResult, Encode, EncodeError, EncodeResult, ReadCursor, WriteBuf};
 
 /// `PL_OPTION_TOKEN` values.
 mod option {
@@ -173,8 +173,12 @@ impl Encode for PreLogin {
         let mut offset = options.len() * 5 + 1;
         for (token, data) in &options {
             dst.write_u8(*token);
-            dst.write_u16_be(u16::try_from(offset).unwrap_or(u16::MAX));
-            dst.write_u16_be(u16::try_from(data.len()).unwrap_or(u16::MAX));
+            for size in [offset, data.len()] {
+                dst.write_u16_be(
+                    u16::try_from(size)
+                        .map_err(|_| EncodeError::invalid_field(Self::NAME, "PL_OPTION", "option data too long"))?,
+                );
+            }
             offset += data.len();
         }
         dst.write_u8(option::TERMINATOR);
@@ -312,5 +316,20 @@ mod tests {
             ..PreLogin::default()
         };
         assert_eq!(encode_vec(&prelogin).unwrap(), SPEC_EXAMPLE);
+    }
+
+    /// Offsets and lengths are 16 bits: data beyond them is an error, not a message that means something else.
+    #[test]
+    fn oversized_options_are_refused() {
+        let with_instance = |len: usize| {
+            encode_vec(&PreLogin {
+                instance: Some(vec![b'a'; len]),
+                ..PreLogin::default()
+            })
+        };
+        assert!(with_instance(60_000).is_ok());
+        // The instance fits, but the options after it start past 65,535.
+        assert!(with_instance(65_530).is_err());
+        assert!(with_instance(70_000).is_err());
     }
 }

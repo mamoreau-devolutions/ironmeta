@@ -270,12 +270,10 @@ async fn handshake(
             };
             match step {
                 Step::Send(message) => {
-                    io.send(message.ty, &message.payload, PacketStatus::empty()).await?;
                     if message.then_disable_tls {
-                        let Transport::Tls(tls) = core::mem::replace(&mut io.transport, Transport::Closed) else {
-                            return Err(Error::Protocol(String::from("TLS is not established")));
-                        };
-                        io.transport = Transport::Plain(tls.into_plain()?);
+                        io.send_then_disable_tls(message.ty, &message.payload).await?;
+                    } else {
+                        io.send(message.ty, &message.payload, PacketStatus::empty()).await?;
                     }
                 }
                 Step::Receive => {

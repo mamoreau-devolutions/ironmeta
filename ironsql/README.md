@@ -21,7 +21,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
   has no post-quantum key exchange. With `native-tls`, it depends on the system (see
   [ironsql-tls](crates/ironsql-tls))
 - **Authentication**: SQL Server logins, Windows authentication (NTLM, Kerberos, Negotiate, with an optional
-  TLS channel binding), Microsoft Entra ID access tokens and token callbacks. The security library is chosen
+  TLS channel binding), Microsoft Entra ID access tokens and token callbacks (always with full encryption:
+  `Encrypt=Optional` is raised to `Mandatory`). The security library is chosen
   for each connection: [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can
   also log in as the current user), with `SSPI Library=sspi-rs|system|auto`. The default SPN uses the
   server's canonical DNS name (`MSSQLSvc/<fqdn>:<port>`), like the Microsoft drivers; Kerberos falls back to
@@ -30,7 +31,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
   `KDC Proxy Certificate` for a private CA, and `KDC Proxy Exclude System Roots=true` to trust only that CA)
 - **Connection resiliency**: a connection the server closed while idle (failover, network outage, idle
   timeout) is replaced before the next request, with its database, language and SET options restored through
-  session recovery (`ConnectRetryCount`, `ConnectRetryInterval`); `MultiSubnetFailover` connects to every
+  session recovery (`ConnectRetryCount`, `ConnectRetryInterval`), starting again from the server named in the
+  connection string when it had routed the client; `MultiSubnetFailover` connects to every
   address of an availability group listener at once
 - **Connection pooling**: `Pool` hands out connections (`Max Pool Size`, `Connection Lifetime`, idle timeout,
   optional checkout test), resets their session state between users and drops broken ones

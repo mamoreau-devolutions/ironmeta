@@ -69,6 +69,9 @@ pub struct Client {
     reader: ResponseReader,
     info: ConnectionResult,
     config: Config,
+    /// The configuration before any routing: a reconnection starts from the server the caller named, which may route
+    /// elsewhere by then.
+    unrouted: Arc<Config>,
     /// Transaction descriptor, shared by the MARS sessions of a connection (they share its transaction).
     transaction: Arc<AtomicU64>,
     database: Option<String>,
@@ -132,8 +135,9 @@ impl Client {
         F: FnMut(FedAuthInfo) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
+        let unrouted = Arc::new(config.clone());
         let (io, info, config) = establish(config, token_provider, None).await?;
-        Self::from_established(io, info, config)
+        Self::from_established(io, info, config, unrouted)
     }
 
     /// Connects and logs in over a stream the caller opened, such as a WebSocket to a gateway that forwards to
@@ -172,10 +176,16 @@ impl Client {
             handshake_over(BoxedStream::new(stream), &config, &mut token_provider, None),
         )
         .await?;
-        Self::from_established(io, info, config)
+        let unrouted = Arc::new(config.clone());
+        Self::from_established(io, info, config, unrouted)
     }
 
-    fn from_established(mut io: PacketIo, info: ConnectionResult, config: Config) -> Result<Self> {
+    fn from_established(
+        mut io: PacketIo,
+        info: ConnectionResult,
+        config: Config,
+        unrouted: Arc<Config>,
+    ) -> Result<Self> {
         let mux = if info.mars {
             // SMP starts once the login completes ([MS-TDS] 3.2.5.7).
             let mux = Mux::start(core::mem::replace(&mut io.transport, Transport::Closed));
@@ -196,6 +206,7 @@ impl Client {
             database: info.database.clone(),
             info,
             config,
+            unrouted,
             transaction: Arc::new(AtomicU64::new(0)),
             reset_pending: false,
             command_timeout: None,
@@ -264,11 +275,11 @@ impl Client {
             if attempt > 0 {
                 tokio::time::sleep(self.config.connect_retry_interval).await;
             }
-            tracing::debug!(attempt, host = %self.config.host, "reconnecting to recover the session");
+            tracing::debug!(attempt, host = %self.unrouted.host, "reconnecting to recover the session");
             let mut token_provider = no_token_provider;
             let established = with_connect_timeout(
                 self.config.connect_timeout,
-                establish(self.config.clone(), &mut token_provider, Some(&data)),
+                establish(Config::clone(&self.unrouted), &mut token_provider, Some(&data)),
             )
             .await;
             let (io, info, config) = match established {
@@ -367,6 +378,7 @@ impl Client {
             reader: ResponseReader::default(),
             info: self.info.clone(),
             config: self.config.clone(),
+            unrouted: Arc::clone(&self.unrouted),
             transaction: Arc::clone(&self.transaction),
             database: self.database.clone(),
             reset_pending: false,
@@ -1070,9 +1082,10 @@ where
 
         match step {
             Step::Send(message) => {
-                io.send(message.ty, &message.payload, PacketStatus::empty()).await?;
                 if message.then_disable_tls {
-                    io.transport.downgrade()?;
+                    io.send_then_disable_tls(message.ty, &message.payload).await?;
+                } else {
+                    io.send(message.ty, &message.payload, PacketStatus::empty()).await?;
                 }
             }
             Step::Receive => {
