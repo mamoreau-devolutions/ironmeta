@@ -38,7 +38,7 @@ internal sealed class Arguments
           -u, --user <user>             DOMAIN\user, user@REALM or user
           -p, --password <password>     password (default: $IRONPOSH_PASSWORD)
               --current-user            Windows: signs in as the current user
-              --auth <package>          negotiate (default), ntlm, kerberos or basic
+              --auth <package>          negotiate (default), ntlm, kerberos, credssp or basic
               --kdc <url>               the KDC, such as tcp://dc.example.com:88, or a KDC proxy
               --https                   HTTPS, port 5986
               --ca <file>               HTTPS: trust this CA certificate (PEM or DER)
@@ -109,6 +109,7 @@ internal sealed class Arguments
                         "negotiate" => WinRmAuthentication.Negotiate,
                         "ntlm" => WinRmAuthentication.Ntlm,
                         "kerberos" => WinRmAuthentication.Kerberos,
+                        "credssp" => WinRmAuthentication.CredSsp,
                         "basic" => WinRmAuthentication.Basic,
                         var other => throw new UsageException($"unknown authentication {other}"),
                     };

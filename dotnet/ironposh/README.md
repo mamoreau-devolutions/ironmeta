@@ -53,6 +53,8 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - WinRM needs a request that waits for each stream of output. `MaxConnections` is 1 by default, for tunnels that allow a
   single connection: everything works, but sending may wait for up to a second. Otherwise allow two more than the number of
   pipelines that run at the same time.
+- `Authentication` is Negotiate by default. With `CredSsp` the server gets the password, so that scripts can sign in to
+  other computers as the user: only for servers that are trusted with it.
 - A request that the server refuses is a `WinRmFaultException`, with the code of WinRM.
 - Values go in as parameters and arguments, never into the text of a script. A `SecureString` or a `NetworkCredential`
   is encrypted with the key of the session, which is exchanged when it is first needed.

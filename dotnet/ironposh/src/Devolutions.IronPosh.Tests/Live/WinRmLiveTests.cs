@@ -144,6 +144,25 @@ public class WinRmLiveTests
         Assert.Equal("Kerberos", type.EnsureNoErrors().Output[0].AsString());
     }
 
+    /// <summary>With CredSSP only, a script can go on to another computer: here the one with the files of the domain.</summary>
+    [SkippableTheory]
+    [InlineData(WinRmAuthentication.Ntlm, false, false)]
+    [InlineData(WinRmAuthentication.CredSsp, true, false)]
+    [InlineData(WinRmAuthentication.CredSsp, true, true)]
+    public async Task Password_is_delegated(WinRmAuthentication authentication, bool isDelegated, bool useTls)
+    {
+        await using var pool = await OpenAsync(
+            Connection(server: useTls ? "IRONPOSH_TEST_HTTPS_SERVER" : "IRONPOSH_TEST_SERVER") with
+            {
+                Authentication = authentication,
+                UseTls = useTls,
+                TlsOptions = new() { TrustServerCertificate = useTls },
+            });
+        var reached = await pool.InvokeAsync(
+            @"Test-Path ""\\$((Get-CimInstance Win32_ComputerSystem).Domain)\SYSVOL"" -ErrorAction Ignore");
+        Assert.Equal(isDelegated, reached.Output[0].AsBoolean());
+    }
+
     /// <summary>Trusts one more certificate for a KDC proxy.</summary>
     private sealed class KdcAuthorities(string? file) : ISecurityContextFactory
     {
