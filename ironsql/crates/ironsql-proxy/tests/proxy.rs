@@ -1279,9 +1279,7 @@ async fn terminate_checks_channel_binding() {
     use ironsql_proxy::LoginAuthenticator;
     use ironsql_tokio::{SspiBackend, SspiCredentials, SspiPackage};
 
-    let echo = Echo::default();
-    let server = server(echo.clone()).await;
-    let upstream_config = client_config(&server.server(), EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
+    let upstream_config = client_config("127.0.0.1", EncryptionMode::On, SERVER_USER, SERVER_PASSWORD);
     let (tls, certificate) = tls_and_certificate();
     let (_, other_certificate) = other_tls_and_certificate();
     let config = TerminateConfig::new(upstream_config).with_tls(tls);
@@ -1297,21 +1295,9 @@ async fn terminate_checks_channel_binding() {
     ];
     for (bound_to, require, client_binds, accepted) in cases {
         let authenticator = users.clone().with_channel_binding(bound_to, require);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = format!("127.0.0.1,{}", listener.local_addr().unwrap().port());
-        let config = config.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let (client, _) = listener.accept().await.unwrap();
-                let (config, authenticator) = (config.clone(), authenticator.clone());
-                tokio::spawn(async move {
-                    let _ = ironsql_proxy::terminate(client, &config, authenticator, ForwardAll).await;
-                });
-            }
-        });
         for mode in [EncryptionMode::Strict, EncryptionMode::On] {
             for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
-                let mut client = client_config(&proxy, mode, "", "");
+                let mut client = client_config("127.0.0.1", mode, "", "");
                 client.credentials = Credentials::Sspi(SspiCredentials {
                     package,
                     backend: SspiBackend::Portable,
@@ -1324,7 +1310,21 @@ async fn terminate_checks_channel_binding() {
                     "{mode:?} {package:?} own certificate={} require={require} client binds={client_binds}",
                     std::ptr::eq(bound_to, &certificate)
                 );
-                match Client::connect(client).await {
+                // In memory: only the proxy decides.
+                let (stream, end) = tokio::io::duplex(64 * 1024);
+                let (upstream, server) = tokio::io::duplex(64 * 1024);
+                let server_config = ServerConfig {
+                    tls: Some(self::tls()),
+                    ..ServerConfig::default()
+                };
+                tokio::spawn(async move {
+                    ironsql_server::serve_stream(server, &server_config, Arc::new(Echo::default())).await
+                });
+                let (config, authenticator) = (config.clone(), authenticator.clone());
+                tokio::spawn(async move {
+                    ironsql_proxy::terminate_streams(end, upstream, &config, authenticator, ForwardAll).await
+                });
+                match Client::connect_over(stream, client).await {
                     Ok(client) => {
                         assert!(accepted, "{case}: accepted");
                         client.close().await.unwrap();
@@ -1336,7 +1336,6 @@ async fn terminate_checks_channel_binding() {
                 }
             }
         }
-        task.abort();
     }
 }
 

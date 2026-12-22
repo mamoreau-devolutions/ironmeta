@@ -27,6 +27,8 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
+# Same version as sspi: the KDC of the Kerberos tests.
+picky-krb = "0.13"
 ironsql-async = { workspace = true, features = ["rustls"] }
 rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio-util = { version = "0.7", features = ["compat"] }

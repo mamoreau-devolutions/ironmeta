@@ -29,9 +29,7 @@ Nagle's algorithm would hold them back.
   `with_kerberos(KerberosService::with_password(spn, realm, account, password))` (or `with_key`, or
   `with_salt` for an account whose AES salt is not the realm and account name). Clients ask for a ticket for
   that SPN (`MSSQLSvc/host:port`). Any user of the realm can get one, and of the realms it trusts, so the client must
-  also be a `with_windows_user` entry (its password is not used). One without a domain is of the service's own realm only:
-  `KerberosService::with_realm`, which `with_password` sets; `with_netbios_domain` adds its short name.
-  `with_kerberos_policy(|identity| ...)` can take others.
+  also be an account: see [Kerberos clients](#kerberos-clients).
 
 Once the client is in, `Authenticator::identity` names it: a `ClientIdentity` with the method (`SqlServer`, `Ntlm`,
 `Kerberos`), the name and the domain (NTLM) or realm (Kerberos). Compare both: the same name in another realm is
@@ -39,6 +37,48 @@ someone else. `TerminateConfig::with_credentials_for(|identity,
 login| ...)` maps it to the `Credentials` the proxy logs in to the server with; `None` turns the client away
 (18456), as do a wrong password and an unknown user (18456 for SQL Server logins, 18452 for Windows logins), all
 before anything reaches the server. A clone of the authenticator serves one connection.
+
+#### Kerberos clients
+
+`with_kerberos` alone lets nobody in. It only says how to check a ticket, and the ticket only says who the client is. Who may
+log in is a choice of its own:
+
+- `with_windows_user(domain, name, password)`: this user, over NTLM with the password, and over Kerberos whatever the password
+  given here. The domain is the client's realm. Without one, or with the short name given to
+  `KerberosService::with_netbios_domain`, the user is of the service's own realm, and of no other.
+- `with_kerberos_policy(|identity| ...)`: also those that the function takes, for a proxy that has no list of users.
+
+The service's own realm is the one given to `with_password`. After `with_key` or `with_salt`, give it with `with_realm`:
+otherwise no user without a domain is a Kerberos client.
+
+A proxy that injects the credentials of the server, by user:
+
+```rust,ignore
+// The account that has the service principal name of the proxy, and its realm.
+let service = KerberosService::with_password("MSSQLSvc/proxy.example.com:1433", "EXAMPLE.COM", "svc-proxy", &secret)?
+    .with_netbios_domain("EXAMPLE");
+let authenticator = LoginAuthenticator::new("PROXY")
+    // `alice@EXAMPLE.COM`, not the alice of a realm that EXAMPLE.COM trusts. Kerberos does not use the password.
+    .with_windows_user("EXAMPLE.COM", "alice", &alice_password)
+    // And everyone in a realm of their own.
+    .with_kerberos_policy(|client| client.domain.as_deref() == Some("ADMINS.EXAMPLE.COM"))
+    .with_kerberos(service);
+
+let config = TerminateConfig::new(upstream).with_tls(tls).with_credentials_for(|client, _login| {
+    // The name alone does not tell who the client is.
+    let (username, password) = match (client.name.as_str(), client.domain.as_deref()) {
+        ("alice", Some("EXAMPLE.COM" | "EXAMPLE")) => ("app", "..."),
+        (_, Some("ADMINS.EXAMPLE.COM")) => ("app_admin", "..."),
+        // Turned away.
+        _ => return None,
+    };
+    Some(Credentials::SqlServer { username: username.into(), password: password.into() })
+});
+ironsql_proxy::terminate(client, &config, authenticator.clone(), ForwardAll).await?;
+```
+
+A realm is as the KDC writes it, in upper case for Active Directory. An NTLM client writes its own domain, short or not,
+which is only verified for a user that was given with a domain.
 
 `with_channel_binding(certificate_der, require)` adds Extended Protection: a client that binds its login to the TLS
 channel (`tls-server-end-point`) must have bound it to the proxy's certificate, so an NTLM or Kerberos exchange

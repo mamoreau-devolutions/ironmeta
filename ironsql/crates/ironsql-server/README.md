@@ -9,7 +9,8 @@ it, without a SQL Server.
   `Handler::authenticator` gives each connection an `Authenticator` that keeps state between SSPI rounds. With
   the `sspi` feature, `LoginAuthenticator` is one: SQL Server logins from a list, NTLM and Kerberos (raw or in
   SPNEGO) with sspi-rs, and the verified `ClientIdentity` afterwards. Without it, the server stays free of a
-  security library. `LoginDecision::AcceptWithToken` sends the last SSPI token (a Kerberos AP-REP) with the
+  security library. A Kerberos client must be one of its Windows users too, realm included: see
+  [the proxy](../ironsql-proxy/README.md#kerberos-clients). `LoginDecision::AcceptWithToken` sends the last SSPI token (a Kerberos AP-REP) with the
   login response.
 - `ResponseWriter`: turns `Reply` values (result sets, row counts, errors, messages, output parameters,
   ENVCHANGEs, raw tokens) into a token stream, with the DONE/DONEINPROC/DONEPROC flags clients rely on.

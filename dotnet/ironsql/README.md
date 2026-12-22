@@ -118,11 +118,54 @@ await proxy.TerminateAsync(accepted, authenticator, new StatementFilter(statemen
 client does until it is logged in, and `Upstream.ConnectTimeout` the login to the server. A client that fails to log in, or
 whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details.
 
+#### Kerberos clients
+
 Windows clients log in to the proxy with NTLM, or with Kerberos when `LoginAccounts.Kerberos` has the account of the
-service principal name they ask for: that of the proxy, not of the server. Any user of the domain can get a ticket, and of those
-it trusts, so a Kerberos client must also be one of `WindowsUsers`, whose password is then not used. One without a domain is of
-the service's own realm only. `KerberosLogins.Accepts` can take others. There and in `CredentialsFor`, compare
-`ClientIdentity.Domain`, the realm, as well as the name: the same name in another realm is someone else.
+service principal name they ask for: that of the proxy, not of the server. A ticket only tells who the client is. Any user of
+the domain can get one, and of those it trusts. So the client must also be one of `WindowsUsers`, whose password is then not
+used, or one that `KerberosLogins.Accepts` takes. A user without a domain, or with `NetBiosDomainName`, is of the service's own
+realm, and of no other.
+
+A proxy that injects the credentials of the server, by user:
+
+```csharp
+// Once: its keys are kept for all connections.
+var service = new KerberosServiceKey
+{
+    ServicePrincipalName = "MSSQLSvc/proxy.example.com:1433",
+    Realm = "EXAMPLE.COM",
+    Account = new NetworkCredential("svc-proxy", secret),
+};
+var accounts = new LoginAccounts
+{
+    // alice@EXAMPLE.COM, not the alice of a realm that EXAMPLE.COM trusts. Kerberos does not use the password.
+    WindowsUsers = [new NetworkCredential("alice", alicePassword, "EXAMPLE.COM")],
+    NetBiosDomainName = "EXAMPLE",
+    Kerberos = new KerberosLogins(service)
+    {
+        // And everyone in a realm of their own.
+        Accepts = client => client.Domain == "ADMINS.EXAMPLE.COM",
+    },
+    SecurityContextFactory = SspiSecurityContextFactory.Instance,
+};
+using var proxy = new SqlProxy(new SqlProxyOptions
+{
+    Upstream = SqlConfig.FromConnectionString("Server=db.example.com;User Id=app;Password=...;Encrypt=Strict"),
+    Certificate = certificate,
+    // The name alone does not tell who the client is. Null turns it away.
+    CredentialsFor = (client, _, _) => new(client switch
+    {
+        { Name: "alice", Domain: "EXAMPLE.COM" or "EXAMPLE" } => new SqlCredentials.Login("app", appPassword),
+        { Domain: "ADMINS.EXAMPLE.COM" } => new SqlCredentials.Login("app_admin", adminPassword),
+        _ => null,
+    }),
+});
+using var authenticator = new LoginAuthenticator(accounts);
+await proxy.TerminateAsync(accepted, authenticator, new StatementFilter(statement => null), cancellationToken);
+```
+
+A realm is as the KDC writes it, in upper case for Active Directory. An NTLM client writes its own domain, short or not,
+which is only verified for a user that was given with a domain.
 
 ## Differences from Rust
 
