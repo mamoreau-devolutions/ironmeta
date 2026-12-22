@@ -29,8 +29,8 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
 
 - **Layers as in Rust.** PDUs and connection sequences do no I/O; the client drives them over a `Stream`.
 - **`Devolutions.IronMeta.Core`** has the cursors (`WireReader`, `WireWriter`) and the authentication interface
-  (`ISecurityContext`, its options and `ISecurityContextFactory`, in the namespace `Devolutions.IronMeta.Security`). It has
-  no native code. Add there only what two projects need.
+  (`ISecurityContext`, its options and `ISecurityContextFactory`, in the namespace `Devolutions.IronMeta.Security`), and
+  opens connections (`IStreamConnector`). It has no native code. Add there only what two projects need.
 - **`Devolutions.IronMeta.Security`** implements that interface, and is the only place that calls `Devolutions.Sspi`, whose
   native files need special handling on some platforms. The PDU, connector, server and proxy projects reference `Core`
   only, and take an `ISecurityContext` or an `ISecurityContextFactory`. Only the client package (`Devolutions.<Project>`),
@@ -42,6 +42,15 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
   of the Rust bug hunts applies here too: port its test.
 - **Async first.** Public I/O methods are `...Async` with a `CancellationToken`, use `ConfigureAwait(false)`, and are never
   sync-over-async. Add synchronous methods only where a .NET contract needs them, such as `DbConnection`.
+- **Connections** come from an `IStreamConnector` (`Devolutions.IronMeta.Core`), called again for each one: reconnections,
+  referrals, dynamic ports. With the stream it may return a `Credential` and a `KdcUrl` for that connection, as Devolutions
+  Gateway injects them. They win over the client's own options, also over the current user; what is null leaves the client's
+  own. `ClientSecurityOptions.For(connection)` applies this for `ISecurityContext`; a protocol that sends a password itself
+  (SQL logins, SSH, simple LDAP binds) does the same with `connection.Credential`. Never keep them for another connection,
+  and treat the URL as a secret: it can have a token in it. A client that takes one `Stream` or `ConnectedStream` follows
+  the same rule.
+- **The current Windows user** is an explicit option of each client (`ClientSecurityOptions.UseCurrentUser`), never what a
+  missing credential or an empty user name means: those are errors.
 - **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the
   Rust structure inside.
 - **Trimming and AOT safe.** No reflection-based serialization, no `dynamic`, no `Reflection.Emit`.

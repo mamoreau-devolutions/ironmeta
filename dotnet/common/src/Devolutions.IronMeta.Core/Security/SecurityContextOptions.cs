@@ -1,4 +1,5 @@
 using System.Net;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronMeta.Security;
 
@@ -56,6 +57,24 @@ public sealed class ClientSecurityOptions
 
     /// <summary>Asks for the three-leg form that MS-RPC uses (<c>ISC_REQ_USE_DCE_STYLE</c>).</summary>
     public bool DceStyle { get; init; }
+
+    /// <summary>
+    /// These options for one connection: with the <see cref="ConnectedStream.Credential"/> and the
+    /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
+    /// <see cref="UseCurrentUser"/>.
+    /// </summary>
+    public ClientSecurityOptions For(ConnectedStream connection) => new()
+    {
+        Package = Package,
+        Credential = connection.Credential ?? Credential,
+        UseCurrentUser = UseCurrentUser && connection.Credential is null,
+        TargetName = TargetName,
+        KdcUrl = connection.KdcUrl ?? KdcUrl,
+        ChannelBinding = ChannelBinding,
+        Sign = Sign,
+        Encrypt = Encrypt,
+        DceStyle = DceStyle,
+    };
 }
 
 /// <summary>Whom a server accepts. Meant for test servers and for proxies that inject credentials.</summary>
