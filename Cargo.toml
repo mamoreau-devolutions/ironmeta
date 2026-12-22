@@ -67,6 +67,8 @@ ironssh-sftp = { path = "ironssh/crates/ironssh-sftp", version = "0.1.0" }
 ironssh-async = { path = "ironssh/crates/ironssh-async", version = "0.1.0" }
 # Post-quantum key exchange (mlkem768x25519-sha256): pure Rust.
 ml-kem = { version = "0.3", default-features = false }
+# sntrup761x25519-sha512: a pre-release without a security audit, always combined with X25519; pinned until a stable release.
+sntrup-kem = { version = "=0.1.0-rc.1", default-features = false, features = ["kgen", "ecap", "dcap", "force-scalar"] }
 # zlib / zlib@openssh.com compression: flate2 over miniz_oxide, pure Rust (no zlib-sys).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 

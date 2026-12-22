@@ -147,7 +147,7 @@ async fn remote_forwarding() {
     session.close().await.unwrap();
 }
 
-/// Post-quantum key exchange by default, and compression when asked for, through a transfer of many
+/// Post-quantum key exchange by default (`IRONSSH_WEB_TEST_KEX`: the server's first method), and compression when asked for, through a transfer of many
 /// packets of one zlib stream.
 #[wasm_bindgen_test]
 async fn compression_and_post_quantum_key_exchange() {
@@ -163,7 +163,8 @@ async fn compression_and_post_quantum_key_exchange() {
         .accept_any_host_key()
         .compression();
     let session = SshSession::connect(url, options).await.expect("connect");
-    assert_eq!(session.key_exchange().unwrap(), "mlkem768x25519-sha256");
+    let kex = env("IRONSSH_WEB_TEST_KEX").unwrap_or_else(|| "mlkem768x25519-sha256".to_owned());
+    assert_eq!(session.key_exchange().unwrap(), kex);
     assert_eq!(session.compression().unwrap(), "zlib@openssh.com");
     let result = session.exec("flood 300000".to_owned()).await.unwrap();
     assert_eq!(result.exit_status(), Some(0));

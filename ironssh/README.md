@@ -6,7 +6,7 @@ top.
 
 **Status: in progress.** `ironssh-core` (SSH data types) and `ironssh-pdu` (binary packet framing and the
 messages of the transport, authentication and connection layers) are implemented. `ironssh-crypto` has the
-post-quantum `mlkem768x25519-sha256` (preferred), `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
+post-quantum `mlkem768x25519-sha256` (preferred), `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges, the key derivation, the `ssh-ed25519` /
 `ecdsa-sha2-nistp*` / `rsa-sha2-*` host key signatures and the packet ciphers (ChaCha20-Poly1305, AES-GCM, AES-CTR with HMAC-SHA2, EtM or not).
 `ironssh-connector` runs a client connection up to session channels: key exchange (strict, with rekeying),
 `publickey` (Ed25519, RSA, ECDSA keys from OpenSSH files, optionally with an OpenSSH user certificate, or
@@ -24,7 +24,9 @@ targets; read-only SFTP confined to some directories), and asciicast recording.
 ## Planned scope
 
 - Transport: version exchange, binary packet protocol, key exchange and rekeying, strict key exchange
-- Algorithms: post-quantum key exchange first (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`), then `curve25519-sha256` and ECDH;
+- Algorithms: post-quantum key exchange first (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512` and its `@openssh.com` name), then `curve25519-sha256` and ECDH;
+  sntrup761 comes from RustCrypto's `sntrup-kem`, a pre-release without a security audit: it is always combined with X25519, and
+  its version is pinned until a stable release;
   Ed25519, ECDSA and RSA (SHA-2) keys; `chacha20-poly1305`, AES-GCM and AES-CTR ciphers. Keys and signatures
   with [picky], no `ring`
 - Authentication: password, public key (including OpenSSH certificates), keyboard-interactive, and
@@ -93,7 +95,7 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   file over 1 MiB written and read back twice at once, attributes, listing, ranged reads, rename, a missing
   file, and cleanup; then each OpenSSH extension the server announces (posix-rename over an existing file,
   hardlink, copy-data and fsync, statvfs, limits, expand-path, home-directory).
-  Then each key exchange method the server offers (`mlkem768x25519-sha256` needs OpenSSH 9.9;
+  Then each key exchange method the server offers (`mlkem768x25519-sha256` needs OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` 8.5;
   `IRONSSH_TEST_EXPECT_KEX` lists methods that must be among them), and `zlib@openssh.com` compression
   over 400 KB of command output.
 
@@ -106,7 +108,7 @@ IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto
 `ironssh-tokio`'s `tests/openssh_client.rs` runs OpenSSH's own client tools against the test server when
 `IRONSSH_TEST_OPENSSH` names an `ssh` executable (`sftp`, `scp`, `ssh-add` and `ssh-agent` are taken
 from its directory; Git for Windows ships them all). It checks the server side with a real peer:
-- every key exchange method (`mlkem768x25519-sha256` needs OpenSSH 9.9), cipher, MAC and host key
+- every key exchange method (`mlkem768x25519-sha256` needs OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` 8.5), cipher, MAC and host key
   algorithm, and `zlib@openssh.com` compression;
 - exit statuses, standard input, and a shell on a pseudo-terminal;
 - `ssh -W`, `ssh -L` and `ssh -R`;

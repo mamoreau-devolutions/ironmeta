@@ -410,3 +410,38 @@ async fn both_proxy_legs_are_post_quantum_by_default() {
         "the proxy did not offer the default list"
     );
 }
+
+/// Each leg of the proxy with a peer of OpenSSH before 9.9, whose only post-quantum method is sntrup761, then
+/// with one that has classical methods only.
+#[tokio::test]
+async fn proxy_legs_with_older_peers() {
+    let sntrup = "sntrup761x25519-sha512@openssh.com";
+    let classical = ["curve25519-sha256", "ecdh-sha2-nistp256"].map(str::to_owned);
+    for (peer, expected) in [
+        ([&[sntrup.to_owned()], &classical[..]].concat(), sntrup),
+        (vec!["sntrup761x25519-sha512".to_owned()], "sntrup761x25519-sha512"),
+        (classical.to_vec(), "curve25519-sha256"),
+    ] {
+        // The client's leg.
+        let mut client = alice();
+        client.algorithms.kex = peer.clone();
+        let (client, _log) = common::connect_through_proxy(client, None, None).await;
+        let client = client.expect("login");
+        assert_eq!(client.info().negotiated.kex_name, expected);
+        assert_eq!(client.exec("echo ok").await.expect("exec").stdout, b"ok\n");
+
+        // The upstream leg: the server has nothing else, so the login shows the method worked.
+        let expected = expected.to_owned();
+        let upstream = move || {
+            let mut server = common::server_config(&[]);
+            server.algorithms.kex = vec![expected.clone()];
+            Some(Upstream::new(
+                Box::new(common::spawn_server_with(server, None)),
+                common::injected_config(),
+            ))
+        };
+        let (client, _log) = common::connect_through_proxy_to(alice(), Box::new(upstream), None).await;
+        let client = client.expect("login");
+        assert_eq!(client.exec("echo ok").await.expect("exec").stdout, b"ok\n");
+    }
+}

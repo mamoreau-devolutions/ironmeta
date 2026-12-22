@@ -31,7 +31,7 @@ pub const KEX_METHOD_SPECIFIC: RangeInclusive<u8> = 30..=49;
 /// [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253#section-8
 pub const KEXDH_INIT: u8 = 30;
 pub const KEXDH_REPLY: u8 = 31;
-/// `SSH_MSG_KEX_ECDH_INIT` ([RFC 5656], also used by curve25519 and the ML-KEM hybrid methods).
+/// `SSH_MSG_KEX_ECDH_INIT` ([RFC 5656], also used by curve25519 and the post-quantum hybrid methods).
 ///
 /// [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-7.1
 pub const KEX_ECDH_INIT: u8 = 30;

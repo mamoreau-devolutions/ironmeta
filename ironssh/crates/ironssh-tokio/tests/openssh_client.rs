@@ -161,8 +161,8 @@ impl OpenSsh {
         })
     }
 
-    /// Another tool of the same installation.
-    /// The key exchange methods this `ssh` offers (`ssh -Q kex`): ML-KEM needs OpenSSH 9.9 or later.
+    /// The key exchange methods this `ssh` offers (`ssh -Q kex`): ML-KEM needs OpenSSH 9.9 or later, sntrup761
+    /// 8.5.
     fn supported_kex(&self) -> Vec<String> {
         Command::new(&self.ssh)
             .args(["-Q", "kex"])
@@ -190,6 +190,7 @@ impl OpenSsh {
             .unwrap_or_else(|| "curve25519-sha256".to_owned())
     }
 
+    /// Another tool of the same installation.
     fn tool(&self, name: &str) -> PathBuf {
         let mut path = self.ssh.with_file_name(name);
         if let Some(extension) = self.ssh.extension() {
@@ -334,6 +335,38 @@ async fn mlkem768x25519_with_openssh() {
         .ssh(&["KexAlgorithms=mlkem768x25519-sha256"], "echo post-quantum")
         .await;
     assert_eq!(output, "post-quantum\n");
+}
+
+/// OpenSSH before 9.9 has sntrup761 alone as its post-quantum method, ahead of the classical ones: reproduced
+/// with newer versions by leaving their ML-KEM out.
+#[tokio::test]
+async fn sntrup761_by_default_with_openssh_before_9_9() {
+    for proxy in [false, true] {
+        let openssh = if proxy {
+            OpenSsh::through_proxy().await
+        } else {
+            OpenSsh::start(|_| {}).await
+        };
+        let Some(openssh) = openssh else {
+            return;
+        };
+        let supported = openssh.supported_kex();
+        let old = "sntrup761x25519-sha512@openssh.com";
+        if !supported.iter().any(|kex| kex == old) {
+            return; // OpenSSH before 8.5.
+        }
+        let mut options = vec!["LogLevel=DEBUG1"];
+        if supported.iter().any(|kex| kex.starts_with("mlkem")) {
+            options.push("KexAlgorithms=-mlkem*");
+        }
+        let output = openssh.ssh_with(&options, &[], "echo ok", b"").await;
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout, b"ok\n", "{log}");
+        assert!(
+            log.contains("kex: algorithm: sntrup761x25519-sha512"),
+            "proxy {proxy}: {log}"
+        );
+    }
 }
 
 /// With nothing configured on either side, OpenSSH's client gets a post-quantum key exchange when it has one

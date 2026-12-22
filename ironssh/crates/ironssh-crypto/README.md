@@ -14,6 +14,13 @@ SSH key exchange, host keys and key derivation. Implemented so far:
   the same with P-256, and with ML-KEM-1024, P-384 and SHA-384. The first is checked against OpenSSH 10.6's
   client, which has it off by default; the second only against itself. `KexMethod::NAMES` lists every
   post-quantum hybrid before every classical method, for the client and the server.
+- `sntrup761x25519-sha512` and its older name `sntrup761x25519-sha512@openssh.com` (OpenSSH 8.5 and later),
+  after the ML-KEM hybrids: Streamlined NTRU Prime 761 combined with X25519, `K = SHA-512(K_PQ || K_CL)`. It
+  is the post-quantum method of OpenSSH before 9.9, checked against the clients of 9.6 and 10.6 (our server) and GitHub's server (our client). **It comes
+  from RustCrypto's `sntrup-kem`, which is a pre-release (0.1.0-rc.1) and has had no security audit.** Because
+  the method combines it with X25519, a flaw in it leaves the exchange as strong as `curve25519-sha256`. The
+  version is pinned exactly until there is a stable release. To leave the method out, remove both names
+  from `Algorithms::kex`.
 - `ecdh-sha2-nistp256`, `-nistp384` and `-nistp521` ([RFC 5656] section 4), client side: `NistEcdh` holds
   the ephemeral key (RustCrypto `p256` / `p384` / `p521`, the versions picky builds on, with their `ecdh`
   feature) and rejects peer points off the curve. `EcdhExchange` picks either family from the negotiated

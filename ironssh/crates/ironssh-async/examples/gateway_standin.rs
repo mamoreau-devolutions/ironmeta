@@ -5,7 +5,8 @@
 //! cargo run -p ironssh-async --example gateway_standin   # IRONSSH_WEB_TEST_FWD=ws://127.0.0.1:.../jet/fwd/tcp/...
 //! ```
 //!
-//! It runs until stopped.
+//! It runs until stopped. `IRONSSH_STANDIN_KEX` (comma-separated) restricts the key exchange methods, to test
+//! the client against a server without ML-KEM, or without any post-quantum method.
 
 #![allow(clippy::unwrap_used, reason = "a test tool")]
 
@@ -26,6 +27,8 @@ async fn main() {
     .unwrap();
     writeln!(stdout, "IRONSSH_WEB_TEST_USER={}", common::server::USER).unwrap();
     writeln!(stdout, "IRONSSH_WEB_TEST_PASSWORD={}", common::server::PASSWORD).unwrap();
+    let kex = common::server::config().algorithms.kex;
+    writeln!(stdout, "IRONSSH_WEB_TEST_KEX={}", kex[0]).unwrap();
     stdout.flush().unwrap();
     std::future::pending::<()>().await;
 }

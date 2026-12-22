@@ -2,8 +2,8 @@
 
 The sans-I/O SSH client sequence. Implemented so far:
 
-- Version exchange, algorithm negotiation ([RFC 4253] section 7.1), the post-quantum ML-KEM
-  hybrids (`mlkem768x25519-sha256` first), then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges with host key checking by SHA-256 fingerprint or against an OpenSSH
+- Version exchange, algorithm negotiation ([RFC 4253] section 7.1), the post-quantum
+  hybrids (`mlkem768x25519-sha256` first, `sntrup761x25519-sha512` after the ML-KEM ones), then `curve25519-sha256`, `ecdh-sha2-nistp*` and `diffie-hellman-group14/16/18` key exchanges with host key checking by SHA-256 fingerprint or against an OpenSSH
   `known_hosts` file (`KnownHosts`: wildcard and negated patterns, `[host]:port`, hashed names,
   `@revoked`, and `@cert-authority` for host certificates, checked for host type, principal and validity;
   the host key types it lists are offered first, and the certificate algorithms when a CA covers the host), `NEWKEYS` and the switch to the packet ciphers of

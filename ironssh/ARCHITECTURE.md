@@ -32,7 +32,7 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - Numbers 30 to 49 and 60 to 79 change meaning with the negotiated key exchange method and the current
   authentication method. `Message` cannot know which, so it returns them as `RawMessage`, and the connector
   decodes them with the type it expects (`KexEcdhReply`, `UserauthPkOk`, ...). The key exchange messages with
-  the `Q_C` / `K_S, Q_S, signature` layout cover ECDH, curve25519 and the ML-KEM hybrids.
+  the `Q_C` / `K_S, Q_S, signature` layout cover ECDH, curve25519 and the post-quantum hybrids.
 - Requests and channel types the crate does not know (`gssapi-keyex`, `keepalive@openssh.com`,
   `auth-agent@openssh.com`, ...) keep their name and undecoded data, so they round-trip and can be handled
   above.
@@ -53,7 +53,7 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   caller. The server side (`server_reply`) exists for tests and a later test server.
 - `SharedSecret` stores `K` already in its wire encoding, because the exchange hash and the key derivation
   both take it that way, and because the methods differ: an `mpint` for curve25519 and ECDH, a `string` for
-  the ML-KEM hybrids. Secrets and derived keys are `Zeroizing` and their `Debug` output is redacted.
+  the post-quantum hybrids. Secrets and derived keys are `Zeroizing` and their `Debug` output is redacted.
 - Host key and signature blobs are parsed here with `ironssh-core` and handed to picky as keys
   (`PublicKey::from_ed_encoded_components`, `from_rsa_components`), a two-field parse that does not need
   picky's SSH key parser.

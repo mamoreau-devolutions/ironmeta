@@ -8,8 +8,8 @@ SSH-2 messages and framing:
   padding and MAC bytes, with the alignment rules of the classic, encrypt-then-MAC and AEAD modes
   (`Framing`). It works on plaintext; encryption and the MAC belong to `ironssh-crypto`.
 - Transport ([RFC 4253]): disconnect, ignore, unimplemented, debug, service request and accept, `KEXINIT`,
-  `NEWKEYS`, the Diffie-Hellman and ECDH-shaped key exchange messages (also used by curve25519 and the ML-KEM
-  hybrids), and the strict key exchange and ext-info pseudo-algorithm names.
+  `NEWKEYS`, the Diffie-Hellman and ECDH-shaped key exchange messages (also used by curve25519 and the
+  post-quantum hybrids), and the strict key exchange and ext-info pseudo-algorithm names.
 - Extension negotiation ([RFC 8308]): `SSH_MSG_EXT_INFO` (with `server-sig-algs`) and `SSH_MSG_NEWCOMPRESS`.
 - User authentication ([RFC 4252], [RFC 4256]): requests for the `none`, `password`, `publickey`,
   `hostbased` and `keyboard-interactive` methods (others kept raw, such as `gssapi-with-mic`), the data a

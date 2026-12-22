@@ -1,6 +1,6 @@
 //! Key exchange: the shared secret `K`, the exchange hash `H` ([RFC 4253] section 8), the
 //! `curve25519-sha256` method ([RFC 8731]), the `ecdh-sha2-nistp256` / `-nistp384` / `-nistp521` methods
-//! ([RFC 5656] section 4) and, through `EcdhExchange`, the ML-KEM hybrids.
+//! ([RFC 5656] section 4) and, through `EcdhExchange`, the post-quantum hybrids.
 //!
 //! [RFC 5656]: https://www.rfc-editor.org/rfc/rfc5656#section-4
 //!
@@ -35,6 +35,11 @@ pub const MLKEM768X25519_SHA256: &str = "mlkem768x25519-sha256";
 pub const MLKEM768NISTP256_SHA256: &str = "mlkem768nistp256-sha256";
 /// `mlkem1024nistp384-sha384`: ML-KEM-1024 and P-384 combined (RFC 10042).
 pub const MLKEM1024NISTP384_SHA384: &str = "mlkem1024nistp384-sha384";
+/// `sntrup761x25519-sha512`: Streamlined NTRU Prime 761 and X25519 combined (OpenSSH 9.9).
+pub const SNTRUP761X25519_SHA512: &str = "sntrup761x25519-sha512";
+/// `sntrup761x25519-sha512@openssh.com`, the name used before it was registered (OpenSSH 8.5); identical to
+/// [`SNTRUP761X25519_SHA512`].
+pub const SNTRUP761X25519_SHA512_OPENSSH: &str = "sntrup761x25519-sha512@openssh.com";
 
 /// The hash function of a key exchange method, used for the exchange hash and the key derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,6 +90,8 @@ pub enum KexMethod {
     MlKem768NistP256Sha256,
     /// `mlkem1024nistp384-sha384`, post-quantum hybrid.
     MlKem1024NistP384Sha384,
+    /// `sntrup761x25519-sha512` or `sntrup761x25519-sha512@openssh.com`, post-quantum hybrid.
+    Sntrup761X25519Sha512,
 }
 
 impl KexMethod {
@@ -101,6 +108,7 @@ impl KexMethod {
             MLKEM768X25519_SHA256 => Some(Self::MlKem768X25519Sha256),
             MLKEM768NISTP256_SHA256 => Some(Self::MlKem768NistP256Sha256),
             MLKEM1024NISTP384_SHA384 => Some(Self::MlKem1024NistP384Sha384),
+            SNTRUP761X25519_SHA512 | SNTRUP761X25519_SHA512_OPENSSH => Some(Self::Sntrup761X25519Sha512),
             _ => None,
         }
     }
@@ -113,7 +121,9 @@ impl KexMethod {
             | Self::MlKem768X25519Sha256
             | Self::MlKem768NistP256Sha256 => KexHash::Sha256,
             Self::EcdhSha2NistP384 | Self::MlKem1024NistP384Sha384 => KexHash::Sha384,
-            Self::EcdhSha2NistP521 | Self::DhGroup16Sha512 | Self::DhGroup18Sha512 => KexHash::Sha512,
+            Self::EcdhSha2NistP521 | Self::DhGroup16Sha512 | Self::DhGroup18Sha512 | Self::Sntrup761X25519Sha512 => {
+                KexHash::Sha512
+            }
         }
     }
 
@@ -121,7 +131,10 @@ impl KexMethod {
     pub fn is_post_quantum(self) -> bool {
         matches!(
             self,
-            Self::MlKem768X25519Sha256 | Self::MlKem768NistP256Sha256 | Self::MlKem1024NistP384Sha384
+            Self::MlKem768X25519Sha256
+                | Self::MlKem768NistP256Sha256
+                | Self::MlKem1024NistP384Sha384
+                | Self::Sntrup761X25519Sha512
         )
     }
 
@@ -131,6 +144,8 @@ impl KexMethod {
         MLKEM768X25519_SHA256,
         MLKEM768NISTP256_SHA256,
         MLKEM1024NISTP384_SHA384,
+        SNTRUP761X25519_SHA512,
+        SNTRUP761X25519_SHA512_OPENSSH,
         CURVE25519_SHA256,
         CURVE25519_SHA256_LIBSSH,
         ECDH_SHA2_NISTP256,
@@ -512,7 +527,7 @@ pub enum EcdhExchange {
     Curve25519(Curve25519),
     Nist(NistEcdh),
     FiniteField(crate::kex_dh::FiniteFieldDh),
-    MlKem(crate::kex_mlkem::MlKemHybrid),
+    Hybrid(crate::kex_hybrid::Hybrid),
 }
 
 impl EcdhExchange {
@@ -524,7 +539,8 @@ impl EcdhExchange {
             }
             KexMethod::MlKem768X25519Sha256
             | KexMethod::MlKem768NistP256Sha256
-            | KexMethod::MlKem1024NistP384Sha384 => Ok(Self::MlKem(crate::kex_mlkem::MlKemHybrid::generate(method)?)),
+            | KexMethod::MlKem1024NistP384Sha384
+            | KexMethod::Sntrup761X25519Sha512 => Ok(Self::Hybrid(crate::kex_hybrid::Hybrid::generate(method)?)),
             other => Ok(Self::Nist(NistEcdh::generate(other)?)),
         }
     }
@@ -534,7 +550,7 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.init_message(),
             Self::Nist(exchange) => exchange.init_message(),
             Self::FiniteField(exchange) => exchange.init_message(),
-            Self::MlKem(exchange) => exchange.init_message(),
+            Self::Hybrid(exchange) => exchange.init_message(),
         }
     }
 
@@ -544,18 +560,18 @@ impl EcdhExchange {
             Self::Curve25519(_) => KexMethod::Curve25519Sha256,
             Self::Nist(exchange) => exchange.method,
             Self::FiniteField(exchange) => exchange.method(),
-            Self::MlKem(exchange) => exchange.method(),
+            Self::Hybrid(exchange) => exchange.method(),
         }
     }
 
     /// The public value: `Q_C` / `Q_S` (a curve point), or the content of the `mpint` `e` / `f`. For
-    /// the ML-KEM hybrids it is the client's `C_INIT` (the server's reply depends on it).
+    /// the post-quantum hybrids it is the client's `C_INIT` (the server's reply depends on it).
     pub fn public_key(&self) -> &[u8] {
         match self {
             Self::Curve25519(exchange) => exchange.public_key(),
             Self::Nist(exchange) => exchange.public_key(),
             Self::FiniteField(exchange) => exchange.public_key(),
-            Self::MlKem(exchange) => exchange.public_key(),
+            Self::Hybrid(exchange) => exchange.public_key(),
         }
     }
 
@@ -564,25 +580,29 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.shared_secret(peer_public_key),
             Self::Nist(exchange) => exchange.shared_secret(peer_public_key),
             Self::FiniteField(exchange) => exchange.shared_secret(peer_public_key),
-            Self::MlKem(exchange) => exchange.client_shared_secret(peer_public_key),
+            Self::Hybrid(exchange) => exchange.client_shared_secret(peer_public_key),
         }
     }
 
-    /// Server side, for any method: computes `K` and `H` from the client's init message and builds the reply.
+    /// Server side, for any method: generates the ephemeral key, computes `K` and `H` from the client's init
+    /// message and builds the reply.
     /// `host_key` is the server's public host key blob (`K_S`); `sign` signs the exchange hash and returns the
     /// signature blob.
     pub fn server_reply(
-        &self,
+        method: KexMethod,
         transcript: &Transcript<'_>,
         init: &KexEcdhInit,
         host_key: &[u8],
         sign: impl FnOnce(&[u8]) -> CryptoResult<Vec<u8>>,
     ) -> CryptoResult<(KexEcdhReply, KexOutput)> {
-        let hash = self.method().hash();
-        let (server_public_key, shared_secret) = match self {
+        let hash = method.hash();
+        let (server_public_key, shared_secret) = if method.is_post_quantum() {
             // The server's reply is computed from the client's encapsulation key.
-            Self::MlKem(exchange) => exchange.server_encapsulate(&init.client_public_key)?,
-            _ => (self.public_key().to_vec(), self.shared_secret(&init.client_public_key)?),
+            crate::kex_hybrid::server_encapsulate(method, &init.client_public_key)?
+        } else {
+            let ephemeral = Self::generate(method)?;
+            let shared_secret = ephemeral.shared_secret(&init.client_public_key)?;
+            (ephemeral.public_key().to_vec(), shared_secret)
         };
         let exchange_hash = transcript.ecdh_exchange_hash(
             hash,
@@ -616,7 +636,7 @@ impl EcdhExchange {
             Self::Curve25519(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
             Self::Nist(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
             Self::FiniteField(exchange) => exchange.client_finish(transcript, reply, host_key_algorithm),
-            Self::MlKem(exchange) => {
+            Self::Hybrid(exchange) => {
                 let shared_secret = exchange.client_shared_secret(&reply.server_public_key)?;
                 ecdh_client_finish(
                     exchange.method().hash(),
@@ -783,6 +803,9 @@ mod tests {
 
     #[test]
     fn method_names() {
+        for name in ["sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"] {
+            assert_eq!(KexMethod::from_name(name), Some(KexMethod::Sntrup761X25519Sha512));
+        }
         assert_eq!(
             KexMethod::from_name("curve25519-sha256"),
             Some(KexMethod::Curve25519Sha256)

@@ -213,6 +213,13 @@ fn seeds() -> Vec<Vec<u8>> {
     let mut reply = vec![0u8, 1, 255];
     reply.extend((0..1200u32).map(|i| (i * 13 % 251) as u8));
     seeds.push(reply);
+    // The same for sntrup761x25519-sha512 (method 3).
+    let exchange =
+        ironssh_crypto::EcdhExchange::generate(ironssh_crypto::KexMethod::Sntrup761X25519Sha512).expect("keys");
+    seeds.push([&[3u8, 0, 0][..], exchange.public_key()].concat());
+    let mut reply = vec![3u8, 1, 255];
+    reply.extend((0..1200u32).map(|i| (i * 13 % 251) as u8));
+    seeds.push(reply);
     // compression: a valid zlib stream of two payloads, cut at the payload boundary (16 * 2 + 1 bytes).
     let mut compressor = ironssh_connector::compression::Compressor::new();
     let first = compressor.compress(&[b'a'; 200]).expect("compress");

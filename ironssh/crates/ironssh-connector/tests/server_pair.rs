@@ -408,7 +408,18 @@ fn post_quantum_key_exchange_by_default() {
         .iter()
         .cloned()
         .partition(|name| ironssh_connector::KexMethod::from_name(name).is_some_and(|kex| kex.is_post_quantum()));
-    assert!(!post_quantum.is_empty());
+    // The ML-KEM hybrids, then both names of the sntrup761 one, then the classical methods.
+    assert_eq!(methods, [post_quantum.clone(), classical.clone()].concat());
+    assert_eq!(
+        post_quantum,
+        [
+            "mlkem768x25519-sha256",
+            "mlkem768nistp256-sha256",
+            "mlkem1024nistp384-sha384",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ]
+    );
     let negotiated = |client_kex: Option<Vec<String>>, server_kex: Option<Vec<String>>| {
         let mut server_config = ServerConfig::new(ed25519());
         server_config.passwords.push(("user".to_owned(), "secret".to_owned()));

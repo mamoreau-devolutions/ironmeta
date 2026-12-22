@@ -27,6 +27,10 @@ pub(crate) fn config() -> ServerConfig {
     // A second host key, announced with `hostkeys-00@openssh.com` after the login.
     let extra = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
     config.extra_host_keys.push(UserKey::from_picky(extra).expect("key"));
+    // An older or restricted server: only these key exchange methods.
+    if let Ok(kex) = std::env::var("IRONSSH_STANDIN_KEX") {
+        config.algorithms.kex = kex.split(',').map(str::to_owned).collect();
+    }
     config
 }
 

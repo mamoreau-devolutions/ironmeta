@@ -1386,9 +1386,10 @@ impl ServerConnector {
                     server_kexinit: &ours,
                 };
                 let (host_key, signer, algorithm) = self.host_key_for(&negotiated.host_key)?;
-                let ephemeral = EcdhExchange::generate(negotiated.kex)?;
                 let (reply, output) =
-                    ephemeral.server_reply(&transcript, &init, &host_key, |hash| signer.sign(&algorithm, hash))?;
+                    EcdhExchange::server_reply(negotiated.kex, &transcript, &init, &host_key, |hash| {
+                        signer.sign(&algorithm, hash)
+                    })?;
                 self.rsa_proof_algorithm = if algorithm == "rsa-sha2-256" {
                     "rsa-sha2-256"
                 } else {
