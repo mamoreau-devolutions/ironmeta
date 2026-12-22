@@ -47,7 +47,7 @@ internal sealed class Arguments
           -n, --namespace <ns>       WMI namespace (default: root\cimv2)
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
-              --auth <package>       negotiate (default), ntlm or kerberos
+              --auth <package>       negotiate (default), ntlm or kerberos; not for credssp
               --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
                                      such as https://gateway.example.com/KdcProxy
               --kdc-ca <file>        WinRM: trust this CA certificate (PEM or DER) for an https:// KDC proxy
@@ -299,6 +299,10 @@ internal sealed class Arguments
     {
         Command = _positional.Count > 0 ? _positional[0] : throw new UsageException("no command");
         Host = _positional.Count > 1 ? _positional[1] : throw new UsageException("no host");
+        if (Transport == Transport.CredSsp && Package != SecurityPackage.Negotiate)
+        {
+            throw new UsageException("credssp always negotiates: leave --auth out");
+        }
         Rest = _positional[2..];
         if (Command == "identify")
         {

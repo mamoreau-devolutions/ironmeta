@@ -26,7 +26,7 @@ public enum WinRmAuthentication
     Basic,
 
     /// <summary>
-    /// Kerberos or NTLM, then the server gets the password, to log in elsewhere as the user: only for servers that are trusted
+    /// Negotiates Kerberos or NTLM, then the server gets the password, to log in elsewhere as the user: only for servers that are trusted
     /// with it. The server must allow it, and <see cref="WinRmOptions.UseCurrentUser"/> cannot be used.
     /// </summary>
     /// <remarks>

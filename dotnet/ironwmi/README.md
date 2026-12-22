@@ -127,6 +127,7 @@ WinRM:
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
 - Basic authentication, which only the Rust server has. It needs HTTPS, or `AllowCleartextPassword`.
 - CredSSP refuses servers older than version 5 of the protocol, whose proof is open to CVE-2018-0886. It also works over HTTPS.
+  The tool refuses `--auth ntlm` and `--auth kerberos` with it, which the Rust one ignores: CredSSP always negotiates.
 - An HTTP error without an envelope is a `WinRmException`; Rust tries to read its body as one.
 
 DCOM:

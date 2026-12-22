@@ -56,6 +56,7 @@ public class ArgumentsTests
     [InlineData("unknown option --frobnicate", "query", "h", "--frobnicate")]
     [InlineData("unknown transport smoke", "query", "h", "-t", "Smoke")]
     [InlineData("unknown authentication package basic", "query", "h", "--auth", "basic")]
+    [InlineData("credssp always negotiates", "query", "h", "-t", "credssp", "--auth", "kerberos")]
     [InlineData("--timeout needs a number of seconds", "query", "h", "--timeout", "0")]
     [InlineData("--count needs a number", "watch", "h", "--count", "-1")]
     [InlineData("--arch is 32 or 64, not 16", "query", "h", "--arch", "16")]

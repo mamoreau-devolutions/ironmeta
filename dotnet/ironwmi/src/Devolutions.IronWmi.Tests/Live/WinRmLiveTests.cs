@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
@@ -30,13 +32,14 @@ public class WinRmLiveTests
         };
     }
 
-    private static async Task CheckAsync(WinRmOptions options)
+    private static async Task CheckAsync(WinRmOptions options, Action? whileConnected = null)
     {
         await using var client = new WinRmClient(options);
         var os = Assert.Single(await client.QueryTypedAsync("SELECT * FROM Win32_OperatingSystem").ToListAsync());
         Assert.IsType<CimValue.String>(os.Get("Caption"));
         Assert.IsType<CimValue.DateTime>(os.Get("LastBootUpTime"));
         Assert.IsType<CimValue.Uint32>(os.Get("NumberOfUsers"));
+        whileConnected?.Invoke();
     }
 
     [SkippableTheory]
@@ -53,13 +56,38 @@ public class WinRmLiveTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public async Task CredSsp(bool isKerberos, bool isTls) => await CheckAsync(Options("IRONWMI_WINRM_CREDSSP") with
+    [InlineData(true, true)]
+    public async Task CredSsp(bool isKerberos, bool isTls)
     {
-        Authentication = WinRmAuthentication.CredSsp,
-        KdcUrl = isKerberos ? new Uri(Variable("IRONWMI_TEST_KDC")) : null,
-        UseTls = isTls,
-        TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
-    });
+        var options = Options("IRONWMI_WINRM_CREDSSP");
+        var factory = new RecordingFactory();
+        await CheckAsync(options with
+        {
+            Authentication = WinRmAuthentication.CredSsp,
+            SecurityContextFactory = factory,
+
+            // An address is no name for Kerberos.
+            ServerName = isKerberos
+                ? options.ServerName
+                : (await Dns.GetHostAddressesAsync(options.ServerName, AddressFamily.InterNetwork))[0].ToString(),
+            KdcUrl = isKerberos ? new Uri(Variable("IRONWMI_TEST_KDC")) : null,
+            UseTls = isTls,
+            TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
+        },
+        () => Assert.Equal(isKerberos ? "Kerberos" : "NTLM", factory.Package));
+    }
+
+    private sealed class RecordingFactory : ISecurityContextFactory
+    {
+        private ISecurityContext? _context;
+
+        public string? Package => _context?.PackageName;
+
+        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+            _context = SspiSecurityContextFactory.Instance.CreateClient(options);
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+    }
 
     [SkippableTheory]
     [InlineData(WinRmAuthentication.Kerberos)]
