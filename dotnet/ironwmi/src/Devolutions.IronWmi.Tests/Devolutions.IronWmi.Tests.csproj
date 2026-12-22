@@ -23,6 +23,7 @@
     <ProjectReference Include="..\Devolutions.IronWmi.WinRm.Server\Devolutions.IronWmi.WinRm.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.Server\Devolutions.IronWmi.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.Proxy\Devolutions.IronWmi.Proxy.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Cli\Devolutions.IronWmi.Cli.csproj" />
   </ItemGroup>
 
   <!-- The Rust test vectors, linked, not copied. -->

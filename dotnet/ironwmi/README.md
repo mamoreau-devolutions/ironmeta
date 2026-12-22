@@ -11,7 +11,7 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
 | `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | WinRM done; DCOM to do |
 | `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | WinRM done; DCOM to do |
-| `ironwmi-cli` | `Devolutions.IronWmi.Cli` | to do |
+| `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done, except CredSSP |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 
 ## Design
@@ -82,6 +82,14 @@ dotnet test  ironwmi/Devolutions.IronWmi.slnx --artifacts-path ../target/dotnet/
 dotnet format ironwmi/Devolutions.IronWmi.slnx --verify-no-changes
 ```
 
+The command-line tool has the commands, options and output of the Rust one; `--help` lists them:
+
+```sh
+export IRONWMI_PASSWORD=...
+dotnet run --project ironwmi/src/Devolutions.IronWmi.Cli --artifacts-path ../target/dotnet/ironwmi -- \
+  query server.example.com "SELECT Name, State FROM Win32_Service" -u 'EXAMPLE\user' -t winrm
+```
+
 Some tests need more, and are skipped without it:
 
 - Interoperability: `cargo build -p ironwmi-server --all-features --example wmi_test_server`, and
@@ -141,3 +149,13 @@ WinRM proxy:
 
 - The client learns that the server failed; `OnFailure` gets the reason.
 - It waits for the server longer than its own timeout when the request asks for it.
+
+Command-line tool:
+
+- `--kdc-ca` works over WinRM only. A KDC proxy may also have a certificate that the system trusts, and `--insecure` does not
+  apply to it.
+- `--verbose` tells about the connections only; `RUST_LOG` has no effect.
+- Ctrl+C ends the subscription on the server before the tool; a second one ends the tool at once.
+- `watch --count` prints exactly as many events. When nobody reads the output any more, the tool ends without an error.
+- `--ca` takes a self-signed certificate that is marked as an authority; Rust refuses it.
+- Some errors are worded differently.
