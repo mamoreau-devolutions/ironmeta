@@ -83,8 +83,9 @@ pub(crate) struct Request<'a> {
     /// Held until the request is written: no reauthentication starts meanwhile. Not until the response, which may
     /// take for ever (a lock, a change notification).
     pub(crate) gate: Option<RwLockReadGuard<'a, ()>>,
-    /// The request may wait for something else than the server (a lock, a change, a pipe): it has no timeout.
-    pub(crate) waits: bool,
+    /// The request may wait for something else than the server (a lock, a change, a pipe): it has no timeout. The
+    /// server's interim response, which says that it has the request and that this one waits, notifies this.
+    pub(crate) waits: Option<Arc<Notify>>,
 }
 
 impl Request<'_> {
@@ -100,7 +101,7 @@ impl Request<'_> {
             compress: false,
             channel_sequence: None,
             gate: None,
-            waits: false,
+            waits: None,
         }
     }
 }
@@ -145,6 +146,8 @@ struct Pending {
     tx: oneshot::Sender<Result<Response>>,
     /// `AsyncId` from an interim response, which a CANCEL must use.
     async_id: Option<u64>,
+    /// Told about the interim response ([`Request::waits`]).
+    accepted: Option<Arc<Notify>>,
     /// The session of the request, whatever session its response names ([MS-SMB2] 3.2.5.1.3).
     session_id: u64,
     /// Its keys when the request left, for a response that comes after the session is gone.
@@ -618,7 +621,7 @@ impl Connection {
     /// Like [`Connection::send`]; `sent` sees the message exactly as written (before encryption), for the
     /// preauthentication integrity hash.
     pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
-        let Some(timeout) = self.request_timeout().filter(|_| !request.waits) else {
+        let Some(timeout) = self.request_timeout().filter(|_| request.waits.is_none()) else {
             return self.exchange(request, None, sent).await;
         };
         let deadline = DeadlineGuard::new(&self.inner, timeout);
@@ -688,6 +691,7 @@ impl Connection {
                         Pending {
                             tx,
                             async_id: None,
+                            accepted: request.waits.clone(),
                             session_id: request.session_id,
                             session,
                             tree_id: request.tree_id,
@@ -1054,6 +1058,9 @@ impl Inner {
             if interim {
                 if let Some(pending) = state.pending.get_mut(&header.message_id) {
                     pending.async_id = Some(header.async_id);
+                    if let Some(accepted) = &pending.accepted {
+                        accepted.notify_one();
+                    }
                 }
                 None
             } else {
@@ -1390,7 +1397,7 @@ mod tests {
             let connection = connection.clone();
             async move {
                 let request = Request {
-                    waits: true,
+                    waits: Some(Arc::default()),
                     ..Request::new(RequestBody::Echo)
                 };
                 connection.send(request).await

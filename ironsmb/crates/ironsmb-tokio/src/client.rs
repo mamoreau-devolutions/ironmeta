@@ -22,6 +22,7 @@ use ironsmb_pdu::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::Notify;
 
 use crate::connection::{Connection, Request, Response, SessionCrypto};
 use crate::tree::Tree;
@@ -689,7 +690,7 @@ impl Session {
     ) -> Result<RawResponse> {
         let payload_size = body.payload_size();
         let response = self
-            .send_inner(body, tree_id, encrypt, payload_size, flags, false, true)
+            .send_inner(body, tree_id, encrypt, payload_size, flags, false, Some(Arc::default()))
             .await?;
         Ok(RawResponse {
             header: response.header,
@@ -720,7 +721,7 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
     ) -> Result<Response> {
-        self.send_inner(body, tree_id, encrypt, payload_size, flags, false, false)
+        self.send_inner(body, tree_id, encrypt, payload_size, flags, false, None)
             .await
     }
 
@@ -732,11 +733,12 @@ impl Session {
         encrypt: bool,
         payload_size: usize,
     ) -> Result<Response> {
-        self.send_inner(body, tree_id, encrypt, payload_size, HeaderFlags::empty(), true, false)
+        self.send_inner(body, tree_id, encrypt, payload_size, HeaderFlags::empty(), true, None)
             .await
     }
 
     /// Like [`Session::send`], for a request that waits for something else than the server: it has no timeout.
+    /// `accepted` is notified when the server says that it waits.
     pub(crate) async fn send_waiting(
         &self,
         body: RequestBody,
@@ -744,9 +746,10 @@ impl Session {
         encrypt: bool,
         payload_size: usize,
         compress: bool,
+        accepted: Arc<Notify>,
     ) -> Result<Response> {
         let flags = HeaderFlags::empty();
-        self.send_inner(body, tree_id, encrypt, payload_size, flags, compress, true)
+        self.send_inner(body, tree_id, encrypt, payload_size, flags, compress, Some(accepted))
             .await
     }
 
@@ -759,7 +762,7 @@ impl Session {
         payload_size: usize,
         flags: HeaderFlags,
         compress: bool,
-        waits: bool,
+        waits: Option<Arc<Notify>>,
     ) -> Result<Response> {
         let mut replays = Replays::new(flags);
         let mut flags = flags;
@@ -770,13 +773,13 @@ impl Session {
             let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
             request.flags = flags;
             request.compress = compress;
-            request.waits = waits;
+            request.waits.clone_from(&waits);
             request.gate = Some(gate);
             let in_flight = InFlight::new(&channel.state);
             let result = channel.client.connection.send(request).await;
             drop(in_flight);
             match result {
-                Err(error) if self.replays(&channel, &body, waits, &error) && replays.after_loss() => {
+                Err(error) if self.replays(&channel, &body, waits.is_some(), &error) && replays.after_loss() => {
                     // [MS-SMB2] 3.2.7.1: the request goes again on another channel, marked as a replay.
                     tracing::debug!(session_id = self.info.session_id, %error, "replaying on another channel");
                     flags |= HeaderFlags::REPLAY_OPERATION;
@@ -876,7 +879,7 @@ impl Session {
                 None
             },
             gate: None,
-            waits: false,
+            waits: None,
         }
     }
 

@@ -1,14 +1,16 @@
 //! Change notifications ([MS-SMB2] 3.3.5.19, [MS-FSCC] 2.7.1).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ironsmb_tokio::pdu::fscc::{FileAction, FileNotifyInformation};
 use ironsmb_tokio::pdu::{
     ChangeNotifyFlags, ChangeNotifyRequest, CompletionFilter, HeaderFlags, NtStatus, RequestBody,
 };
-use ironsmb_tokio::{ClientConfig, EncryptionMode, OpenOptions, Tree, Watcher};
+use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, OpenOptions, Tree, Watcher};
 
-use crate::common::Fixture;
+use crate::common::{Fixture, SHARE, credentials, patient};
+use crate::forger::altering_relay;
 
 const NAMES: CompletionFilter = CompletionFilter::FILE_NAME.union(CompletionFilter::DIR_NAME);
 
@@ -154,6 +156,32 @@ async fn filter_selects_changes() {
     file.write_at(0, b"grow").await.expect("write");
     file.close().await.expect("close");
     assert_eq!(collect(&watcher, 1).await, [change(FileAction::MODIFIED, "sized.txt")]);
+}
+
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// `watch` returns once the server says that it has the request: anyone's changes count from then on.
+#[tokio::test]
+async fn watches_once_the_server_does() {
+    bounded(async {
+        let fixture = Fixture::start().await;
+        let (relay, seeing) = altering_relay(fixture.addr(), |frame| {
+            // CHANGE_NOTIFY and STATUS_PENDING.
+            if frame[12] == 15 && frame[8..12] == 0x103_u32.to_le_bytes() {
+                WATCHED.store(true, Ordering::SeqCst);
+            }
+        })
+        .await;
+        seeing.store(true, Ordering::SeqCst);
+        let client = Client::connect(relay, "localhost", patient(ClientConfig::default()))
+            .await
+            .expect("connect");
+        let session = client.authenticate(&credentials()).await.expect("log in");
+        let tree = session.tree_connect(SHARE).await.expect("tree connect");
+        let _watcher = tree.watch("", NAMES, false).await.expect("watch");
+        assert!(WATCHED.load(Ordering::SeqCst));
+    })
+    .await;
 }
 
 /// The watch begins when `watch` returns, not at the first `next`.
@@ -336,7 +364,7 @@ async fn a_replaced_file_is_reported() {
 async fn the_first_request_says_what_is_watched() {
     let fixture = Fixture::start().await;
     let session = fixture.session(ClientConfig::default()).await;
-    let tree = session.tree_connect(crate::common::SHARE).await.expect("tree connect");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
     tree.create_directory("dir").await.expect("mkdir");
     let options = OpenOptions::new().read(true).directory(true);
     let handle = tree.open("dir", &options).await.expect("open");

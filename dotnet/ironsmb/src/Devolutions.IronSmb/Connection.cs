@@ -52,6 +52,11 @@ internal sealed class Request(RequestBody body)
     /// </summary>
     public bool Waits { get; init; }
 
+    /// <summary>
+    /// Completes with the interim response of the server, which says that it has the request and that this one waits.
+    /// </summary>
+    public TaskCompletionSource? Accepted { get; init; }
+
     /// <summary>Its timeout, set by the connection.</summary>
     public Deadline? Deadline { get; set; }
 
@@ -452,6 +457,7 @@ internal sealed class Connection
                 TreeId = request.TreeId,
                 Encrypt = request.Encrypt,
                 Unlock = UnlockOf(request.Body),
+                Accepted = request.Accepted,
             };
             _nextMessageId += charge;
             _pending.Add(pending.MessageId, pending);
@@ -703,6 +709,7 @@ internal sealed class Connection
                 if (interim)
                 {
                     pending.AsyncId = header.AsyncId;
+                    pending.Accepted?.TrySetResult();
                 }
                 else
                 {
@@ -823,6 +830,9 @@ internal sealed class Connection
 
         /// <summary><c>AsyncId</c> from an interim response, which a CANCEL must use.</summary>
         public ulong? AsyncId { get; set; }
+
+        /// <summary>Told about that response.</summary>
+        public TaskCompletionSource? Accepted { get; init; }
 
         /// <summary>The final response came.</summary>
         public bool Answered { get; set; }

@@ -125,7 +125,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var response = await SendAsync(body, treeId, encrypt, flags, false, true, cancellationToken)
+        var response = await SendAsync(body, treeId, encrypt, flags, false, true, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return new RawResponse(response.Header, response.Body, response.Encrypted);
     }
@@ -344,7 +344,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         {
             var channel = NextChannel();
             var response = await channel.Client.Connection.SendAsync(
-                MakeRequest(channel, new LogoffRequest(), 0, false, HeaderFlags.None, false, false, null),
+                MakeRequest(channel, new LogoffRequest(), 0, false, HeaderFlags.None, false, false, null, null),
                 cancellationToken).ConfigureAwait(false);
             response.Check(Command.Logoff);
         }
@@ -390,6 +390,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         HeaderFlags flags = HeaderFlags.None,
         bool compress = false,
         bool waits = false,
+        TaskCompletionSource? accepted = null,
         CancellationToken cancellationToken = default)
     {
         var replays = new Replays(flags);
@@ -404,7 +405,8 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             {
                 // The gate goes with the request, which releases it once written.
                 response = await channel.Client.Connection.SendAsync(
-                    MakeRequest(channel, body, treeId, encrypt, flags, compress, waits, gate), cancellationToken)
+                    MakeRequest(channel, body, treeId, encrypt, flags, compress, waits, accepted, gate),
+                    cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (SmbConnectionClosedException) when (CanReplay(channel, body, waits) && replays.AfterLoss())
@@ -449,6 +451,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         HeaderFlags flags,
         bool compress,
         bool waits,
+        TaskCompletionSource? accepted,
         IDisposable? gate)
     {
         var info = Client.ConnectionInfo;
@@ -461,6 +464,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             Flags = flags,
             Compress = compress,
             Waits = waits,
+            Accepted = accepted,
             ChannelSequence = info.SupportsMultichannel || info.SupportsPersistentHandles
                 ? () => ChannelSequence
                 : null,

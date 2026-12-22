@@ -22,11 +22,21 @@ public sealed class DirectoryWatcher : IAsyncDisposable
         Directory = directory;
         _filter = filter;
         _recursive = recursive;
-        _pending = directory.WaitForChangesAsync(filter, recursive, _stop.Token);
     }
 
     /// <summary>The open directory.</summary>
     public SmbFile Directory { get; }
+
+    /// <summary>Asks for the first changes, and waits until the server watches the directory.</summary>
+    internal async Task StartAsync(TimeSpan? timeout, CancellationToken cancellationToken)
+    {
+        var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending = Directory.WaitForChangesAsync(_filter, _recursive, accepted, _stop.Token);
+
+        // Changes already, or an error, are for the first read.
+        await Task.WhenAny(accepted.Task, _pending)
+            .WaitAsync(timeout ?? Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Waits for the next changes. One call at a time gets them.</summary>
     public async Task<DirectoryChanges> ReadAsync(CancellationToken cancellationToken = default)

@@ -635,8 +635,16 @@ public sealed class SmbFile : IAsyncDisposable
     /// <paramref name="filter"/> ([MS-SMB2] 3.2.4.21). The server keeps collecting changes between calls on the same
     /// handle, so calling it again right away misses nothing.
     /// </summary>
-    public async Task<DirectoryChanges> WaitForChangesAsync(
-        CompletionFilter filter, bool recursive, CancellationToken cancellationToken = default)
+    public Task<DirectoryChanges> WaitForChangesAsync(
+        CompletionFilter filter, bool recursive, CancellationToken cancellationToken = default) =>
+        WaitForChangesAsync(filter, recursive, null, cancellationToken);
+
+    /// <param name="filter">Which changes.</param>
+    /// <param name="recursive">Those in subdirectories too.</param>
+    /// <param name="accepted">Completes when the server says that it has no change yet.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    internal async Task<DirectoryChanges> WaitForChangesAsync(
+        CompletionFilter filter, bool recursive, TaskCompletionSource? accepted, CancellationToken cancellationToken)
     {
         var maxOutput = Math.Min(ListingBuffer, Client.MaxTransactSize);
         var response = await SendAsync(
@@ -647,7 +655,8 @@ public sealed class SmbFile : IAsyncDisposable
                 FileId = id,
                 CompletionFilter = filter,
             },
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            accepted).ConfigureAwait(false);
         return (response.Header.Status, response.Body) switch
         {
             (NtStatus.NotifyEnumDir, _) => new DirectoryChanges([], true),
@@ -836,7 +845,8 @@ public sealed class SmbFile : IAsyncDisposable
     /// handles on a new connection (<see cref="SmbTree.RecoverAsync"/>) and the request goes again, except a LOCK,
     /// which may have been granted: its error is returned once the handle is back.
     /// </summary>
-    private async Task<Response> SendAsync(Func<FileId, RequestBody> make, CancellationToken cancellationToken)
+    private async Task<Response> SendAsync(
+        Func<FileId, RequestBody> make, CancellationToken cancellationToken, TaskCompletionSource? accepted = null)
     {
         ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
         var binding = _handle.Binding;
@@ -844,7 +854,8 @@ public sealed class SmbFile : IAsyncDisposable
         try
         {
             return await binding.Tree.SendAsync(
-                body, waits: Waits(body), cancellationToken: cancellationToken).ConfigureAwait(false);
+                body, waits: Waits(body), accepted: accepted, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (SmbConnectionClosedException) when (binding.Durable is not null
             && !_handle.IsClosed
@@ -859,8 +870,8 @@ public sealed class SmbFile : IAsyncDisposable
 
         binding = _handle.Binding;
         body = make(binding.FileId);
-        return await binding.Tree.SendAsync(body, waits: Waits(body), cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+        return await binding.Tree.SendAsync(
+            body, waits: Waits(body), accepted: accepted, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

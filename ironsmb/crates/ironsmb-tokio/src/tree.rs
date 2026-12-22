@@ -1,10 +1,11 @@
 //! Tree connects (shares) and path-based operations.
 
 use std::collections::HashMap;
-use std::future::{Future as _, poll_fn, ready};
+use std::future::ready;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::task::Poll;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 pub use ironsmb_connector::OpenOptions;
 use ironsmb_connector::{new_lease_key, normalize_share_path};
@@ -161,14 +162,17 @@ impl Tree {
     }
 
     /// Like [`Tree::send`], for a request that waits for something else than the server: it has no timeout.
+    /// `accepted` is notified when the server says that it waits.
     pub(crate) async fn send_waiting(
         &self,
         body: RequestBody,
         payload_size: usize,
+        accepted: Arc<Notify>,
     ) -> Result<crate::connection::Response> {
+        let (tree_id, encrypt) = (self.inner.tree_id, self.inner.encrypt);
         let compress = self.inner.compress && matches!(body, RequestBody::Write(_));
         self.session
-            .send_waiting(body, self.inner.tree_id, self.inner.encrypt, payload_size, compress)
+            .send_waiting(body, tree_id, encrypt, payload_size, compress, accepted)
             .await
     }
 
@@ -440,8 +444,8 @@ impl Tree {
         Ok(tree)
     }
 
-    /// Watches a directory for changes (see [`File::change_notify`]), those from now on: its first request goes before
-    /// any other the caller makes next on the connection.
+    /// Watches a directory for changes (see [`File::change_notify`]). Returns once the server watches it, so that no
+    /// change made after that, by anyone, is missed.
     pub async fn watch(&self, path: &str, filter: CompletionFilter, recursive: bool) -> Result<Watcher> {
         let directory = self.open(path, &OpenOptions::new().read(true).directory(true)).await?;
         let mut watcher = Watcher {
@@ -450,8 +454,24 @@ impl Tree {
             recursive,
             pending: tokio::sync::Mutex::new(None),
         };
-        let task = watcher.request().await;
-        *watcher.pending.get_mut() = Some(task);
+        let accepted = Arc::<Notify>::default();
+        let mut request = watcher.request(Arc::clone(&accepted));
+        let accept = async {
+            tokio::select! {
+                () = accepted.notified() => (),
+                // Changes already, or an error: for `next`.
+                changes = &mut request => request = tokio::spawn(ready(changes.unwrap_or_else(|e| Err(lost_task(&e))))),
+            }
+        };
+        let accept = match self.session.client().connection().request_timeout() {
+            Some(timeout) => tokio::time::timeout(timeout, accept).await.map_err(|_| Error::Timeout),
+            None => {
+                accept.await;
+                Ok(())
+            }
+        };
+        *watcher.pending.get_mut() = Some(request);
+        accept?;
         Ok(watcher)
     }
 
@@ -601,26 +621,17 @@ impl Watcher {
     /// Waits for the next changes.
     pub async fn next(&self) -> Result<DirectoryChanges> {
         let mut pending = self.pending.lock().await;
-        if pending.is_none() {
-            *pending = Some(self.request().await);
-        }
-        let Some(task) = pending.as_mut() else {
-            return Err(Error::protocol("no change notify request"));
-        };
+        let task = pending.get_or_insert_with(|| self.request(Arc::default()));
         let joined = task.await;
         *pending = None;
-        joined.map_err(|e| Error::protocol(format!("change notify task failed: {e}")))?
+        joined.map_err(|e| lost_task(&e))?
     }
 
-    /// Asks for changes in a task. The request is made (or waits its turn) when this returns.
-    async fn request(&self) -> tokio::task::JoinHandle<Result<DirectoryChanges>> {
+    /// Asks for changes in a task; the server says through `accepted` that it has nothing to tell yet.
+    fn request(&self, accepted: Arc<Notify>) -> tokio::task::JoinHandle<Result<DirectoryChanges>> {
         let directory = Arc::clone(&self.directory);
         let (filter, recursive) = (self.filter, self.recursive);
-        let mut request = Box::pin(async move { directory.change_notify(filter, recursive).await });
-        match poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await {
-            Poll::Ready(changes) => tokio::spawn(ready(changes)),
-            Poll::Pending => tokio::spawn(request),
-        }
+        tokio::spawn(async move { directory.request_changes(filter, recursive, accepted).await })
     }
 
     /// The open directory.
@@ -642,6 +653,10 @@ impl Watcher {
             Err(_) => Ok(()),
         }
     }
+}
+
+fn lost_task(error: &tokio::task::JoinError) -> Error {
+    Error::protocol(format!("change notify task failed: {error}"))
 }
 
 impl Drop for Watcher {

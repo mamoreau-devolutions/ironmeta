@@ -2,6 +2,7 @@ using System.Text;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Pdu.Compression;
+using Devolutions.IronSmb.Tests.Server;
 using static Devolutions.IronSmb.Tests.Client.FileTests;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -367,6 +368,27 @@ public abstract class SessionTests
         await file.WriteAsync(0, "x"u8.ToArray());
         network.Sever();
         Assert.Single(await file.ReadToEndAsync());
+    }
+
+    /// <summary>A watch begins once the server says that it has the request: anyone's changes count from then
+    /// on.</summary>
+    [SkippableFact]
+    public async Task WatchesOnceTheServerDoes()
+    {
+        await using var server = await StartAsync();
+        var isWatched = false;
+        var network = new RelayConnector
+        {
+            OnResponse = frame =>
+            {
+                // CHANGE_NOTIFY and STATUS_PENDING.
+                isWatched |= frame[12] == 15 && BitConverter.ToUInt32(frame, 8) == 0x103;
+                return frame;
+            },
+        };
+        var tree = await server.ConnectTreeAsync(options => options with { Connector = network });
+        await using var watcher = await tree.WatchAsync("", CompletionFilter.FileName, recursive: false);
+        Assert.True(isWatched);
     }
 
     [SkippableFact]

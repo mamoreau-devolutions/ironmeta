@@ -15,6 +15,7 @@ use ironsmb_pdu::{
     QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody, SetInfoRequest, ShareType,
     WriteFlags, WriteRequest,
 };
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use crate::oplock::{Caching, OpenRecord};
@@ -94,10 +95,20 @@ impl Handle {
     /// lost, the tree reclaims its durable handles on a new connection ([`Tree::recover`]) and the request goes
     /// again, except a LOCK, which may have been granted: its error is returned once the handle is back.
     async fn send(&self, size: usize, make: impl Fn(FileId) -> RequestBody) -> Result<crate::connection::Response> {
+        self.send_accepted(size, make, &Arc::default()).await
+    }
+
+    /// Like `send`; `accepted` is notified when the server says that the request waits.
+    async fn send_accepted(
+        &self,
+        size: usize,
+        make: impl Fn(FileId) -> RequestBody,
+        accepted: &Arc<Notify>,
+    ) -> Result<crate::connection::Response> {
         let binding = self.binding();
         let body = make(binding.file_id);
         let lock = matches!(body, RequestBody::Lock(_));
-        match Self::send_on(&binding.tree, body, size).await {
+        match Self::send_on(&binding.tree, body, size, accepted).await {
             Err(error) if self.reclaims(&binding, &error) => {
                 tracing::debug!(%error, "connection lost: reclaiming durable handles");
                 binding.tree.recover().await?;
@@ -105,7 +116,7 @@ impl Handle {
                 if lock {
                     return Err(error);
                 }
-                Self::send_on(&binding.tree, make(binding.file_id), size).await
+                Self::send_on(&binding.tree, make(binding.file_id), size, accepted).await
             }
             result => result,
         }
@@ -113,7 +124,12 @@ impl Handle {
 
     /// Sends a request on an open, without a timeout when it may take as long as others please: the other end of the
     /// pipe, or whoever holds the range or changes the directory.
-    async fn send_on(tree: &Tree, body: RequestBody, size: usize) -> Result<crate::connection::Response> {
+    async fn send_on(
+        tree: &Tree,
+        body: RequestBody,
+        size: usize,
+        accepted: &Arc<Notify>,
+    ) -> Result<crate::connection::Response> {
         let waits = tree.share_type() == ShareType::PIPE
             || match &body {
                 RequestBody::ChangeNotify(_) => true,
@@ -124,7 +140,7 @@ impl Handle {
                 _ => false,
             };
         if waits {
-            tree.send_waiting(body, size).await
+            tree.send_waiting(body, size, Arc::clone(accepted)).await
         } else {
             tree.send(body, size).await
         }
@@ -601,6 +617,16 @@ impl File {
     /// ([MS-SMB2] 3.2.4.21). The server keeps collecting changes between calls on the same handle, so calling
     /// it again right away misses nothing. Dropping the future cancels the request.
     pub async fn change_notify(&self, filter: CompletionFilter, watch_tree: bool) -> Result<DirectoryChanges> {
+        self.request_changes(filter, watch_tree, Arc::default()).await
+    }
+
+    /// [`File::change_notify`]; `accepted` is notified when the server says that it has no change yet.
+    pub(crate) async fn request_changes(
+        &self,
+        filter: CompletionFilter,
+        watch_tree: bool,
+        accepted: Arc<Notify>,
+    ) -> Result<DirectoryChanges> {
         let output = NOTIFY_BUFFER.min(self.tree().session().client().limits().max_transact);
         let flags = if watch_tree {
             ChangeNotifyFlags::WATCH_TREE
@@ -609,14 +635,18 @@ impl File {
         };
         let response = self
             .handle
-            .send(output as usize, |file_id| {
-                RequestBody::ChangeNotify(ChangeNotifyRequest {
-                    flags,
-                    output_buffer_length: output,
-                    file_id,
-                    completion_filter: filter,
-                })
-            })
+            .send_accepted(
+                output as usize,
+                |file_id| {
+                    RequestBody::ChangeNotify(ChangeNotifyRequest {
+                        flags,
+                        output_buffer_length: output,
+                        file_id,
+                        completion_filter: filter,
+                    })
+                },
+                &accepted,
+            )
             .await?;
         match (response.header.status, response.body) {
             (NtStatus::NOTIFY_ENUM_DIR, _) => Ok(DirectoryChanges {

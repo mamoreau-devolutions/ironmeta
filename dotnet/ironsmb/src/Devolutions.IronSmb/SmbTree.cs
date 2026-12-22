@@ -189,14 +189,25 @@ public sealed class SmbTree : IAsyncDisposable
     }
 
     /// <summary>
-    /// Watches a directory for changes, those from now on: its first request goes before any other the caller makes
-    /// next on the connection. The server collects those between two calls of <see cref="DirectoryWatcher.ReadAsync"/>.
+    /// Watches a directory for changes. Returns once the server watches it, so that no change made after that, by
+    /// anyone, is missed: the server collects those between two calls of <see cref="DirectoryWatcher.ReadAsync"/>.
     /// </summary>
     public async Task<DirectoryWatcher> WatchAsync(
         string path, CompletionFilter filter, bool recursive, CancellationToken cancellationToken = default)
     {
         var directory = await OpenAsync(path, SmbOpenOptions.ListDirectory, cancellationToken).ConfigureAwait(false);
-        return new DirectoryWatcher(directory, filter, recursive);
+        var watcher = new DirectoryWatcher(directory, filter, recursive);
+        try
+        {
+            await watcher.StartAsync(Session.Client.RequestTimeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await watcher.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+
+        return watcher;
     }
 
     /// <summary>Creates a directory, which must not exist.</summary>
@@ -398,8 +409,9 @@ public sealed class SmbTree : IAsyncDisposable
         RequestBody body,
         HeaderFlags flags = HeaderFlags.None,
         bool waits = false,
+        TaskCompletionSource? accepted = null,
         CancellationToken cancellationToken = default) => Session.SendAsync(
-            body, TreeId, _encrypt, flags, _compress && body is WriteRequest, waits, cancellationToken);
+            body, TreeId, _encrypt, flags, _compress && body is WriteRequest, waits, accepted, cancellationToken);
 
     /// <summary>Forgets a file that is closed.</summary>
     internal void Unregister(OpenHandle handle)
