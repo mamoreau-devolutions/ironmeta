@@ -8,8 +8,9 @@
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
 use ironmsrpc_tsch::{
-    PIPE, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient, hresult, logon_type, register_flags, task_state,
-    version,
+    BootTrigger, ExecAction, PIPE, RunLevel, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskDateTime, TaskDefinition,
+    TaskPrincipal, TaskSchedulerClient, TaskTrigger, TimeTrigger, TriggerKind, hresult, logon_type, register_flags,
+    task_state, version,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -62,6 +63,69 @@ async fn list_and_read_tasks() {
     let xml = tasks.task_xml(&task).await.expect("SchRpcRetrieveTask");
     assert!(xml.contains("<Task") && xml.contains("</Task>"), "{xml}");
     let _last_run = tasks.last_run(&task).await.expect("SchRpcGetLastRunInfo");
+
+    // Every task of the server through the model and back.
+    let mut folders = vec![String::from(r"\")];
+    let mut read = 0;
+    while let Some(folder) = folders.pop() {
+        let prefix = folder.trim_end_matches('\\');
+        let names = tasks.folders(&folder).await.expect("SchRpcEnumFolders");
+        folders.extend(names.iter().map(|name| format!(r"{prefix}\{name}")));
+        for name in tasks.tasks(&folder, TASK_ENUM_HIDDEN).await.expect("SchRpcEnumTasks") {
+            let path = format!(r"{prefix}\{name}");
+            let xml = tasks.task_xml(&path).await.expect("SchRpcRetrieveTask");
+            let definition = TaskDefinition::parse(&xml).unwrap_or_else(|e| panic!("{path}: {e}\n{xml}"));
+            assert!(!definition.actions.is_empty(), "{path}: {xml}");
+            // Windows has a trigger that [MS-TSCH] does not describe.
+            for trigger in &definition.triggers {
+                let name = trigger.xml.as_ref().unwrap().name();
+                assert!(
+                    trigger.kind != TriggerKind::Other || name == "WnfStateChangeTrigger",
+                    "{path}: {name}"
+                );
+            }
+            let written = definition.to_xml().unwrap();
+            assert_eq!(TaskDefinition::parse(&written).unwrap(), definition, "{path}");
+            read += 1;
+        }
+    }
+    assert!(read > 50, "{read} tasks");
+
+    // The server accepts what the model writes; nothing is registered.
+    let path = format!(r"\ironmsrpc-test-{}-definition", std::process::id());
+    let definition = TaskDefinition {
+        principals: vec![TaskPrincipal {
+            user_id: Some("S-1-5-18".into()),
+            run_level: Some(RunLevel::HighestAvailable),
+            ..TaskPrincipal::default()
+        }],
+        triggers: vec![
+            TaskTrigger {
+                start_boundary: Some(TaskDateTime::new(2100, 1, 1, 3, 0, 0)),
+                ..TaskTrigger::new(TriggerKind::Time(TimeTrigger::default()))
+            },
+            TaskTrigger::new(TriggerKind::Boot(BootTrigger::default())),
+        ],
+        actions: vec![
+            ExecAction {
+                command: Some("cmd.exe".into()),
+                arguments: Some("/c exit 3".into()),
+                ..ExecAction::default()
+            }
+            .into(),
+        ],
+        ..TaskDefinition::default()
+    };
+    tasks
+        .register_task_definition(
+            Some(&path),
+            &definition,
+            register_flags::VALIDATE_ONLY,
+            logon_type::SERVICE_ACCOUNT,
+        )
+        .await
+        .expect("SchRpcRegisterTask, a definition");
+    assert!(tasks.task_xml(&path).await.is_err(), "a validated task was registered");
 
     let missing = tasks.task_xml(r"\no-such-task-ironmsrpc").await;
     assert!(

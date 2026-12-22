@@ -1616,6 +1616,7 @@ dependencies = [
  "ironmsrpc-pdu",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
+ "quick-xml",
  "tokio",
  "tracing-subscriber",
 ]

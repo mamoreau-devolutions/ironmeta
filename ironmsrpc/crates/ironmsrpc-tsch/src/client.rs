@@ -4,6 +4,7 @@ use ironmsrpc_core::{EncodeResult, Uuid};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
+use crate::definition::TaskDefinition;
 use crate::stubs::{
     EnumResponse, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
@@ -108,6 +109,12 @@ impl<T: Transport> TaskSchedulerClient<T> {
         xml.ok_or_else(|| Error::Protocol(String::from("SchRpcRetrieveTask returned nothing")))
     }
 
+    /// `SchRpcRetrieveTask`: the definition of the task at `path`. One with an invalid value is an error:
+    /// [`TaskDefinition::parse_lenient`] reads the [`task_xml`](Self::task_xml) of such a task.
+    pub async fn task_definition(&self, path: &str) -> Result<TaskDefinition> {
+        Ok(TaskDefinition::parse(&self.task_xml(path).await?)?)
+    }
+
     /// `SchRpcGetLastRunInfo`: `None` for a task that never ran.
     pub async fn last_run(&self, path: &str) -> Result<Option<LastRun>> {
         let (syntax, stub) = self
@@ -152,6 +159,17 @@ impl<T: Transport> TaskSchedulerClient<T> {
             return Ok(path.unwrap_or_default().to_owned());
         }
         actual_path.ok_or_else(|| Error::Protocol(String::from("SchRpcRegisterTask returned no path")))
+    }
+
+    /// `SchRpcRegisterTask` with a definition: see [`register_task`](Self::register_task), which takes its XML.
+    pub async fn register_task_definition(
+        &self,
+        path: Option<&str>,
+        definition: &TaskDefinition,
+        flags: u32,
+        logon_type: u32,
+    ) -> Result<String> {
+        self.register_task(path, &definition.to_xml()?, flags, logon_type).await
     }
 
     /// `SchRpcRun`: starts the task at `path` now, with `args` for `$(Arg0)`...; the instance's GUID.

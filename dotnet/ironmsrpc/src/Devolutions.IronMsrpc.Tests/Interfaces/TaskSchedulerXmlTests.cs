@@ -4,7 +4,7 @@ using Devolutions.IronMsrpc.Interfaces.TaskScheduler;
 
 namespace Devolutions.IronMsrpc.Tests.Interfaces;
 
-/// <summary>The model of the XML of tasks, which the Rust crate does not have.</summary>
+/// <summary>The model of the XML of tasks.</summary>
 public class TaskSchedulerXmlTests
 {
     /// <summary>In the order of Windows, with elements that the model does not know.</summary>

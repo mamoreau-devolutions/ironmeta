@@ -2,7 +2,7 @@
 name = "ironmsrpc-tsch"
 version = "0.1.0"
 readme = "README.md"
-description = "MS-TSCH (task scheduler) ITaskSchedulerService, read-only: folders, tasks, task XML and last run on top of IronMSRPC"
+description = "MS-TSCH (task scheduler) ITaskSchedulerService: list, read, register, run and delete tasks, with a typed task definition, on top of IronMSRPC"
 edition.workspace = true
 rust-version = "1.88"
 license.workspace = true
@@ -24,6 +24,7 @@ ironmsrpc-core = { workspace = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
+quick-xml = "0.42"
 
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }

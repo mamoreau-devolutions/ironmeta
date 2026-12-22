@@ -75,7 +75,7 @@ the computer's DNS name, `ironmsrpc-rrp` walks and reads registry keys, reads th
 `HKLM\SOFTWARE` (retrying while RemoteRegistry starts on demand) and writes, reads back and deletes a volatile
 key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even` reads
 the System event log backwards and by seeking and writes an event to the Application log and finds it,
-`ironmsrpc-tsch` lists task folders and tasks, reads a task's XML, creates and deletes a folder, and registers,
+`ironmsrpc-tsch` lists task folders and tasks, reads the definition of each, creates and deletes a folder, and registers,
 disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
 names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
 machine role, `ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state, and
@@ -147,12 +147,12 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure (with their account), start, control and delete them, read and write their security |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, set passwords, change members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
-| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added and deleted), server information, time of day, sessions, connections, open files |
+| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added and deleted), server information, time of day, sessions, connections, open files, closing them |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status, computer names |
 | `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, set and delete values, key security, version |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
-| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders |
+| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders; a typed task definition |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
 | `ironmsrpc-tsts` | [MS-TSTS] the sessions of a server, their states, types, users and clients, desktop lock, idle time, log-off, disconnection and messages; its processes and shutdown |

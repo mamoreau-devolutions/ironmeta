@@ -16,10 +16,11 @@ use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
 use ironmsrpc_tsch::{
-    OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
+    ActionKind, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
-    OPNUM_RUN, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskSchedulerClient,
-    TaskXmlErrorInfo, hresult, logon_type, register_flags, task_state, version,
+    OPNUM_RUN, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskDateTime,
+    TaskSchedulerClient, TaskTrigger, TaskXmlErrorInfo, TimeTrigger, TriggerKind, hresult, logon_type, register_flags,
+    task_state, version,
 };
 
 /// Names per enumeration response, so that the client pages.
@@ -535,6 +536,45 @@ async fn task_scheduler_against_the_test_server() {
         .await
         .unwrap();
         assert!(tsch.task_xml(&path).await.unwrap().contains("job2.exe"));
+
+        // The same as a definition, changed and registered again.
+        let mut definition = tsch.task_definition(&path).await.unwrap();
+        assert_eq!(definition.settings.hidden, Some(false));
+        match &mut definition.actions[0].kind {
+            ActionKind::Exec(exec) => {
+                assert_eq!(exec.command.as_deref(), Some("C:\\iron\\job2.exe"));
+                exec.arguments = Some("/a <b>".to_owned());
+            }
+            other => panic!("{other:?}"),
+        }
+        definition.triggers.push(TaskTrigger {
+            start_boundary: Some(TaskDateTime::new(2099, 1, 2, 3, 4, 5)),
+            ..TaskTrigger::new(TriggerKind::Time(TimeTrigger::default()))
+        });
+        let registered = tsch
+            .register_task_definition(
+                Some(&path),
+                &definition,
+                register_flags::UPDATE,
+                logon_type::INTERACTIVE_TOKEN,
+            )
+            .await;
+        assert_eq!(registered.unwrap(), path);
+        let read = tsch.task_definition(&path).await.unwrap();
+        assert_eq!(read.actions[0].kind, definition.actions[0].kind);
+        assert_eq!(read.triggers[0].kind, definition.triggers[0].kind);
+        assert_eq!(read.triggers[0].start_boundary, definition.triggers[0].start_boundary);
+        // One that XML cannot hold does not reach the server.
+        definition.registration_info.author = Some("\0".to_owned());
+        let refused = tsch
+            .register_task_definition(Some(&path), &definition, register_flags::UPDATE, logon_type::NONE)
+            .await;
+        assert!(matches!(refused, Err(Error::Encode(_))));
+        assert!(matches!(
+            tsch.task_definition("\\Nope").await,
+            Err(Error::Status { .. })
+        ));
+
         // Without a path, the server names the task.
         let named = tsch
             .register_task(None, &xml, register_flags::CREATE, logon_type::INTERACTIVE_TOKEN)
