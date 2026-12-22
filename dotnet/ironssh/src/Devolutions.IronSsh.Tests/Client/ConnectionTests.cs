@@ -312,16 +312,6 @@ public class ConnectionTests
         Assert.Contains("go away", error.Message);
     }
 
-    /// <summary>Reads little at a time, and not at once.</summary>
-    private sealed class SlowReads(Stream inner) : StubbornStream(inner)
-    {
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            await Task.Delay(10, cancellationToken);
-            return await base.ReadAsync(buffer[..Math.Min(buffer.Length, 8192)], cancellationToken);
-        }
-    }
-
     /// <summary>
     /// A server that takes nothing more does not hold the end of the connection for longer than the time for the last writes.
     /// </summary>

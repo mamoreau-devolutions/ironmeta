@@ -18,6 +18,9 @@ namespace Devolutions.IronSsh.Tests.Proxy;
 /// </summary>
 internal sealed class ProxyFixture
 {
+    /// <summary>Its connections to a remote forwarding are refused.</summary>
+    public const string RefusedOriginator = "192.0.2.1";
+
     public static readonly UserKey Authority = UserKey.Generate(NativeAlgorithms.Ed25519);
 
     public ConcurrentQueue<string> Journal { get; } = [];
@@ -64,9 +67,9 @@ internal sealed class ProxyFixture
     });
 
     /// <summary>The client's end of a connection to the proxy.</summary>
-    public Stream Serve(Func<Stream, Stream>? wrap = null)
+    public Stream Serve(Func<Stream, Stream>? wrap = null, int capacity = 256 * 1024)
     {
-        var (client, stream) = DuplexStream.Create();
+        var (client, stream) = DuplexStream.Create(capacity);
         ProxyFilter filter = new Filter(this);
         filter = Policy is null ? filter : new PolicyFilter(Policy, filter);
         var proxy = new SshProxy(Config) { LoginGraceTime = GraceTime };
@@ -116,7 +119,10 @@ internal sealed class ProxyFixture
         public override void OnUpstreamLoginFailed(string reason) => Add($"upstream {reason}");
 
         public override bool AllowChannel(ChannelType type) =>
-            Judge(type is not ChannelType.DirectTcpip { Host: "blocked" }, $"channel {type}");
+            Judge(
+                type is not (ChannelType.DirectTcpip { Host: "blocked" }
+                    or ChannelType.ForwardedTcpip { OriginatorAddress: RefusedOriginator }),
+                $"channel {type}");
 
         public override void OnChannelOpened(ChannelId channel, ChannelType type)
         {

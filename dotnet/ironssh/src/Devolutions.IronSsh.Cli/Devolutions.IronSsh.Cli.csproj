@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ironssh</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <Description>A command-line SSH client and proxy.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronSsh\Devolutions.IronSsh.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Native\Devolutions.IronSsh.Native.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Proxy\Devolutions.IronSsh.Proxy.csproj" />
+  </ItemGroup>
+
+</Project>

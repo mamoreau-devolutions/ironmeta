@@ -7,5 +7,6 @@
   <Project Path="src/Devolutions.IronSsh.Native/Devolutions.IronSsh.Native.csproj" />
   <Project Path="src/Devolutions.IronSsh.Server/Devolutions.IronSsh.Server.csproj" />
   <Project Path="src/Devolutions.IronSsh.Proxy/Devolutions.IronSsh.Proxy.csproj" />
+  <Project Path="src/Devolutions.IronSsh.Cli/Devolutions.IronSsh.Cli.csproj" />
   <Project Path="src/Devolutions.IronSsh.Tests/Devolutions.IronSsh.Tests.csproj" />
 </Solution>

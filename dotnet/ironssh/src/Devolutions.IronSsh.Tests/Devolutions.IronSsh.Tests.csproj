@@ -16,6 +16,7 @@
     <ProjectReference Include="..\Devolutions.IronSsh.Native\Devolutions.IronSsh.Native.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh\Devolutions.IronSsh.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Sftp\Devolutions.IronSsh.Sftp.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSsh.Cli\Devolutions.IronSsh.Cli.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Proxy\Devolutions.IronSsh.Proxy.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Server\Devolutions.IronSsh.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Connector\Devolutions.IronSsh.Connector.csproj" />

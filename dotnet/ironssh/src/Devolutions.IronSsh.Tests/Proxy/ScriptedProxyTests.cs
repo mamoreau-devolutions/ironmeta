@@ -52,9 +52,10 @@ public class ScriptedProxyTests
 
         public ClientConnector Connector { get; } = new(config);
 
-        public static async Task<SlowClient> LogInAsync(ProxyFixture proxy, ClientConfig? config = null)
+        public static async Task<SlowClient> LogInAsync(
+            ProxyFixture proxy, ClientConfig? config = null, Stream? stream = null)
         {
-            var client = new SlowClient(proxy.Serve(), config ?? ProxyFixture.Alice().Config);
+            var client = new SlowClient(stream ?? proxy.Serve(), config ?? ProxyFixture.Alice().Config);
             await client.WaitAsync<ClientEvent.Authenticated>();
             return client;
         }
@@ -76,7 +77,15 @@ public class ScriptedProxyTests
                     }
                 }
 
-                await SendAsync();
+                try
+                {
+                    await SendAsync();
+                }
+                catch (IOException)
+                {
+                    // The proxy is gone; what it sent is still there.
+                }
+
                 var count = await stream.ReadAsync(_buffer).AsTask().WaitAsync(ClientFixture.Limit);
                 Assert.True(count != 0, "the proxy ended the connection");
                 Connector.Receive(_buffer.AsSpan(0, count));
@@ -422,6 +431,82 @@ public class ScriptedProxyTests
         await proxy.Ended.WaitAsync(TimeSpan.FromSeconds(8));
         Assert.True(Stopwatch.GetElapsedTime(start) > TimeSpan.FromSeconds(4), "the client had no time to read");
         await proxy.ExpectAsync("closed");
+    }
+
+    /// <summary>A client that does not read holds the server back, instead of filling the memory of the proxy.</summary>
+    [Fact]
+    public async Task AStalledClientHoldsTheServerBack()
+    {
+        var proxy = new ProxyFixture();
+        using var client = await SlowClient.LogInAsync(proxy);
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("flood 50000000"), true);
+        await client.SendAsync();
+        for (var before = -1L; before != Volatile.Read(ref proxy.ToClient);)
+        {
+            before = Volatile.Read(ref proxy.ToClient);
+            await Task.Delay(500);
+        }
+
+        Assert.InRange(proxy.ToClient, 1 << 20, 8 << 20);
+    }
+
+    /// <summary>A channel of the server that the filter refuses does not stay open there.</summary>
+    [Fact]
+    public async Task ARefusedChannelOfTheServerIsClosedThere()
+    {
+        var closed = new TaskCompletionSource();
+        var proxy = BeforeDelegate((server, received) =>
+        {
+            if (received is ServerEvent.GlobalRequest)
+            {
+                server.AddForward("127.0.0.1", 8022);
+                server.OpenForwarded("127.0.0.1", 8022, ProxyFixture.RefusedOriginator, 5555);
+            }
+            else if (received is ServerEvent.ChannelRefused or ServerEvent.ChannelClosed)
+            {
+                closed.TrySetResult();
+            }
+        });
+        using var client = await SlowClient.LogInAsync(proxy);
+        client.Connector.SendGlobalRequest(new GlobalRequestKind.TcpipForward("127.0.0.1", 8022), false);
+        await client.SendAsync();
+        await closed.Task.WaitAsync(ClientFixture.Limit);
+        await proxy.ExpectAsync("refused channel ForwardedTcpip");
+    }
+
+    /// <summary>
+    /// A client that is still writing when the server leaves, and reads nothing until it is done, gets the last output.
+    /// </summary>
+    [Fact]
+    public async Task AClientThatStillWritesGetsTheEnd()
+    {
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(ScriptedServer.Start((server, received) =>
+            {
+                if (received is ServerEvent.ChannelRequest request)
+                {
+                    server.SendData(request.Channel, new byte[100_000]);
+                    server.CloseChannel(request.Channel);
+                }
+
+                return Task.FromResult(received is not ServerEvent.ChannelRequest);
+            }).Client),
+        };
+        using var client = await SlowClient.LogInAsync(
+            proxy, stream: proxy.Serve(stream => new SlowReads(stream), capacity: 4096));
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("leave"), true);
+        client.Connector.SendData(channel, new byte[400_000]);
+        await client.SendAsync();
+        var length = 0;
+        await client.WaitAsync<ClientEvent>(received =>
+        {
+            length += received is ClientEvent.ChannelData data ? data.Data.Length : 0;
+            return received is ClientEvent.ChannelClosed;
+        });
+        Assert.Equal(100_000, length);
     }
 
     /// <summary>

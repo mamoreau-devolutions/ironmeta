@@ -14,9 +14,8 @@ the Rust crates layer by layer; see [the porting rules](../PORTING.md) and the R
 | `Devolutions.IronSsh` | `ironssh-async`, `ironssh-tokio` | done: the client over any `Stream`, SFTP, forwardings, agents |
 | `Devolutions.IronSsh.Server` | the test server | done: for tests, with commands of its own and no real shell |
 | `Devolutions.IronSsh.Proxy` | `ironssh-tokio::proxy` | done: logins of its own, filters, policies, recordings |
+| `Devolutions.IronSsh.Cli` | the `exec` and `proxy` examples | done: the `ironssh` tool |
 | `Devolutions.IronSsh.Tests` | the tests of every crate | follows |
-
-Not started: the command-line tool.
 
 ```csharp
 var options = new SshClientOptions(
@@ -40,7 +39,11 @@ Some tests need a program or a server, named by an environment variable, and are
 | --- | --- |
 | `IRONSSH_TEST_SSH_KEYGEN` | keys and certificates against `ssh-keygen` |
 | `IRONSSH_TEST_OPENSSH` | random `ssh_config` files against `ssh -G` (`IRONSSH_SSH_CONFIGS` of them, from `IRONSSH_SSH_CONFIG_SEED`) |
-| `IRONSSH_TEST_SERVER` | the start of a connection to a real server |
+| `IRONSSH_TEST_RUST_EXAMPLES` | the Rust client and proxy with this server, proxy and client: the directory of `cargo build -p ironssh-tokio --examples` |
+| `IRONSSH_TEST_SERVER` | a real server, `host` or `host:port`, with the account of `RDP_USERNAME` and `RDP_PASSWORD`; the server is Windows |
+| `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
+| `IRONSSH_TEST_KEYS` | with it: files of private keys that the server accepts, separated as in `PATH` |
+| `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY` |
 
 ## Algorithms
 
@@ -77,6 +80,18 @@ and may refuse. `PolicyFilter` puts a `ProxyPolicy` in front of a filter: comman
 
 A server or proxy accepts Kerberos logins with the `ISecurityContext` that its `KerberosAcceptor` creates.
 `Devolutions.IronMeta.Security` has none for that side yet, only for the client's.
+
+## Command-line tool
+
+`ironssh` runs commands and shells, copies files, keeps forwardings open, prints host keys and runs a proxy; `ironssh --help`
+lists the options. Passwords come from the environment or the terminal, never from the command line.
+
+```sh
+ironssh exec -i id_ed25519 user@host uname -a
+ironssh sftp user@host get /var/log/syslog
+ironssh forward user@host -L 8080:intranet:80 -D 1080
+ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
+```
 
 ## Differences from Rust
 

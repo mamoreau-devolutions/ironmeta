@@ -77,3 +77,13 @@ internal sealed class LateFailureStream(Stream inner, Func<bool> isGone) : Stubb
         }
     }
 }
+
+/// <summary>Reads little at a time, and not at once.</summary>
+internal sealed class SlowReads(Stream inner) : StubbornStream(inner)
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await Task.Delay(10, cancellationToken);
+        return await base.ReadAsync(buffer[..Math.Min(buffer.Length, 8192)], cancellationToken);
+    }
+}

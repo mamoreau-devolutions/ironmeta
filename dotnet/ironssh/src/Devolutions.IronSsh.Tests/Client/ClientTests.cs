@@ -5,6 +5,7 @@ using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
 using Devolutions.IronSsh.Pdu;
+using Devolutions.IronSsh.Server;
 using Xunit;
 
 namespace Devolutions.IronSsh.Tests.Client;
@@ -487,56 +488,16 @@ public class ClientTests
     public async Task ConnectThroughAnotherServer()
     {
         // The first server hands the channel to the second.
-        var (bridge, inner) = (ClientFixture.Serve(), (SshChannelBridge?)null);
-        var (stream, _) = ScriptedServer.Start(
-            (server, received) =>
-            {
-                inner ??= new SshChannelBridge(bridge);
-                return Task.FromResult(inner.Handle(server, received));
-            },
-            ClientFixture.ServerConfig() with { DirectTcpipTargets = [("inner", 22)] });
+        var (stream, server) = DuplexStream.Create();
+        _ = new SshServer(ClientFixture.ServerConfig() with { DirectTcpipTargets = [("inner", 22)] }, (name, channel) =>
+        {
+            _ = Task.Run(() => new SshServer(ClientFixture.ServerConfig()).ServeAsync(channel));
+            return name == "direct-tcpip inner:22";
+        }).ServeAsync(server);
         await using var outer = await SshClient.ConnectAsync(stream, ClientFixture.Options());
         await using var client = await SshClient.ConnectAsync(
             "inner", 22, ClientFixture.Options() with { StreamConnector = outer.StreamConnector }).WaitAsync(ClientFixture.Limit);
         Assert.Equal(("through\n", 0u), await client.RunAsync("echo through"));
-    }
-
-    /// <summary>Takes a channel to another stream, one answer for each message.</summary>
-    private sealed class SshChannelBridge(Stream target)
-    {
-        private readonly byte[] _buffer = new byte[64 * 1024];
-
-        public bool Handle(ServerConnector server, ServerEvent received)
-        {
-            if (received is ServerEvent.ChannelOpened { Type: ChannelType.DirectTcpip } opened)
-            {
-                Forward(server, opened.Channel);
-            }
-            else if (received is ServerEvent.ChannelData data)
-            {
-                target.Write(data.Data.Span);
-                Forward(server, data.Channel);
-            }
-
-            return true;
-        }
-
-        private void Forward(ServerConnector server, ChannelId channel)
-        {
-            using var pause = new CancellationTokenSource(300);
-            try
-            {
-                while (true)
-                {
-                    var count = target.ReadAsync(_buffer, pause.Token).AsTask().GetAwaiter().GetResult();
-                    server.SendData(channel, _buffer.AsSpan(0, count));
-                    pause.CancelAfter(100);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
     }
 
     private static async Task<(Stream Stream, Socket Socket)> ConnectAsync(EndPoint endPoint)

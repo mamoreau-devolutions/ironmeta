@@ -1,0 +1,289 @@
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Crypto;
+using Devolutions.IronSsh.Native;
+using Devolutions.IronSsh.Proxy;
+using Devolutions.IronSsh.Sftp;
+using Xunit;
+
+namespace Devolutions.IronSsh.Tests.Client;
+
+/// <summary>The client against a real Windows server; see <see cref="Live"/>.</summary>
+public class LiveClientTests
+{
+    private static readonly AuthMethodKind[] PasswordOnly = [AuthMethodKind.Password];
+
+    private static string User => Live.Require("RDP_USERNAME");
+
+    private static ClientConfig Config(AuthMethodKind[] methods, params UserKey[] keys) => new(
+        new ClientCredentials(User)
+        {
+            Password = methods.Contains(AuthMethodKind.Password) ? Live.Require("RDP_PASSWORD") : null,
+            PrivateKeys = keys,
+        },
+        new HostKeyPolicy.AcceptAny())
+    {
+        Algorithms = NativeAlgorithms.Default,
+        AuthMethods = methods,
+    };
+
+    /// <summary>Connects again when the server drops the connection before the login, as it does when it has many of them.</summary>
+    private static async Task<SshClient> ConnectAsync(SshClientOptions options)
+    {
+        var (host, port) = Live.Server();
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await SshClient.ConnectAsync(host, port, options);
+            }
+            catch (SshException e) when (e.Error is SshError.Network or SshError.Closed && attempt < 6)
+            {
+                await Task.Delay(200 * attempt);
+            }
+        }
+    }
+
+    private static Task<SshClient> ConnectAsync() => ConnectAsync(new SshClientOptions(Config(PasswordOnly)));
+
+    private static async Task CheckAsync(SshClient client)
+    {
+        var result = await client.ExecuteAsync("echo ok");
+        Assert.Equal(("ok", 0u), (Encoding.UTF8.GetString(result.Output).Trim(), result.Exit.Status));
+    }
+
+    // ---- Logins ----
+
+    [SkippableFact]
+    public async Task Passwords()
+    {
+        await using (var client = await ConnectAsync())
+        {
+            Assert.StartsWith("SSH-2.0-", client.ServerIdentification);
+            await CheckAsync(client);
+        }
+
+        var config = Config(PasswordOnly);
+        config = config with { Credentials = config.Credentials with { Password = "not the password" } };
+        var error = await Assert.ThrowsAsync<SshException>(() => ConnectAsync(new SshClientOptions(config)));
+        Assert.Equal(SshError.AuthenticationFailed, error.Error);
+    }
+
+    [SkippableFact]
+    public async Task Keys()
+    {
+        foreach (var path in Live.Require("IRONSSH_TEST_KEYS").Split(Path.PathSeparator))
+        {
+            using var key = UserKey.Parse(await File.ReadAllTextAsync(path), null, NativeAlgorithms.Default);
+            await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.PublicKey], key)));
+            await CheckAsync(client);
+        }
+    }
+
+    /// <summary>A certificate made on the spot, as by a proxy, and the key without it, which is refused.</summary>
+    [SkippableFact]
+    public async Task Certificates()
+    {
+        using var authority = UserKey.Parse(
+            await File.ReadAllTextAsync(Live.Require("IRONSSH_TEST_USER_CA")), null, NativeAlgorithms.Default);
+        var parts = User.Split('\\');
+        string[] principals = parts.Length == 2 ? [User, parts[1], $"{parts[1]}@{parts[0]}"] : [User];
+        principals = [.. principals.Concat(principals.Select(name => name.ToLowerInvariant())).Distinct()];
+        using var key = UserKey.Generate(NativeAlgorithms.Ed25519);
+        var line = authority.SignUserCertificate(
+            HostKey.Parse(key.PublicKeyBlob, NativeAlgorithms.Default),
+            UserCertificateOptions.Create("ironssh live test", principals, TimeSpan.FromMinutes(5)));
+        await Assert.ThrowsAsync<SshException>(
+            () => ConnectAsync(new SshClientOptions(Config([AuthMethodKind.PublicKey], key))));
+        await using var client = await ConnectAsync(new SshClientOptions(
+            Config([AuthMethodKind.PublicKey], key.WithCertificate(line, NativeAlgorithms.Default))));
+        await CheckAsync(client);
+    }
+
+    private static SshKerberosOptions Kerberos(string kdc)
+    {
+        var realm = Live.Require("IRONSSH_TEST_KERBEROS_REALM").ToUpperInvariant();
+        var account = User[(User.IndexOf('\\') + 1)..];
+        return new SshKerberosOptions(
+            new NetworkCredential($"{account}@{realm}", Live.Require("RDP_PASSWORD")),
+            Live.Require("IRONSSH_TEST_KERBEROS_HOST"))
+        { KdcUrl = new Uri(kdc) };
+    }
+
+    [SkippableTheory]
+    [InlineData("IRONSSH_TEST_KDC")]
+    [InlineData("IRONSSH_TEST_KDC_PROXY")]
+    public async Task KerberosLogins(string variable)
+    {
+        var options = new SshClientOptions(Config([AuthMethodKind.GssapiWithMic])) { Kerberos = Kerberos(Live.Require(variable)) };
+        await using var client = await ConnectAsync(options);
+        await CheckAsync(client);
+    }
+
+    // ---- Sessions ----
+
+    [SkippableFact]
+    public async Task Commands()
+    {
+        await using var client = await ConnectAsync();
+        var result = await client.ExecuteAsync("echo out & echo err 1>&2 & exit 7");
+        Assert.Equal(7u, result.Exit.Status);
+        Assert.Contains("out", Encoding.UTF8.GetString(result.Output));
+        Assert.Contains("err", Encoding.UTF8.GetString(result.ErrorOutput));
+
+        var several = await Task.WhenAll(Enumerable.Range(0, 4).Select(i => client.ExecuteAsync($"echo channel{i}")));
+        Assert.All(several.Index(), item => Assert.Contains($"channel{item.Index}", Encoding.UTF8.GetString(item.Item.Output)));
+        client.Rekey();
+        await CheckAsync(client);
+    }
+
+    /// <summary>
+    /// Input and output at once. OpenSSH for Windows (9.5) often hangs for good, for the Rust client too, once 128 KiB of output
+    /// wait while it still has input: larger exchanges are only tested with the servers of this repository.
+    /// </summary>
+    [SkippableFact]
+    public async Task InputAndOutputAtOnce()
+    {
+        var lines = string.Concat(Enumerable.Range(0, 5000).Select(i => $"line {i} ironssh\r\n"));
+        await using var client = await ConnectAsync();
+        using var channel = await client.StartAsync("findstr ironssh");
+        var output = channel.StandardOutput.ReadToEndAsync();
+        await channel.StandardInput.WriteAsync(Encoding.UTF8.GetBytes(lines));
+        channel.EndInput();
+        Assert.Equal(lines, await output);
+        Assert.Equal(0u, (await channel.WaitForExitAsync()).Status);
+    }
+
+    /// <summary>The server stops at the window while nobody reads.</summary>
+    [SkippableFact]
+    public async Task LargeOutputReadSlowly()
+    {
+        const int Length = 8 << 20;
+        await using var client = await ConnectAsync();
+        using var channel = await client.StartAsync(
+            $"powershell -NoProfile -Command \"[Console]::Out.Write('x' * {Length}); [Console]::Out.Flush()\"");
+        await Task.Delay(2000);
+        var output = await channel.StandardOutput.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(120));
+        Assert.Equal(Length, output.Length);
+        Assert.Equal('x', Assert.Single(output.Distinct()));
+        Assert.Equal(0u, (await channel.WaitForExitAsync()).Status);
+    }
+
+    [SkippableFact]
+    public async Task AShell()
+    {
+        await using var client = await ConnectAsync();
+        using var channel = await client.StartShellAsync(new SshTerminal("xterm", 200, 50));
+        var shell = new SshExpect(channel.AsStream());
+        Assert.NotNull(await shell.ExpectAsync(">", TimeSpan.FromSeconds(30)));
+        await shell.SendAsync("set /a 6*7\r");
+        Assert.NotNull(await shell.ExpectAsync(new Regex(@"\b42\b"), TimeSpan.FromSeconds(30)));
+        channel.Resize(100, 30);
+        await shell.SendAsync("exit\r");
+        Assert.Equal(0u, (await channel.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30))).Status);
+    }
+
+    // ---- Files and forwardings ----
+
+    [SkippableFact]
+    public async Task Files()
+    {
+        await using var client = await ConnectAsync();
+        await using var sftp = await client.OpenSftpAsync();
+        var directory = $"{await sftp.GetRealPathAsync(".")}/ironssh-{Guid.NewGuid():N}";
+        await sftp.CreateDirectoryAsync(directory);
+        try
+        {
+            var data = new byte[5_000_001];
+            Random.Shared.NextBytes(data);
+            await sftp.WriteFileAsync($"{directory}/données.bin", data);
+            Assert.Equal(data, await sftp.ReadFileAsync($"{directory}/données.bin"));
+            await sftp.RenameAsync($"{directory}/données.bin", $"{directory}/b");
+            Assert.Equal((ulong)data.Length, (await sftp.GetAttributesAsync($"{directory}/b")).Size);
+            Assert.Equal(["b"], (await sftp.ListDirectoryAsync(directory)).Select(entry => entry.FileName));
+            await sftp.DeleteFileAsync($"{directory}/b");
+            var error = await Assert.ThrowsAsync<SshException>(() => sftp.ReadFileAsync($"{directory}/b"));
+            Assert.Equal(SftpStatus.NoSuchFile, error.SftpStatus);
+        }
+        finally
+        {
+            foreach (var entry in await sftp.ListDirectoryAsync(directory))
+            {
+                await sftp.DeleteFileAsync($"{directory}/{entry.FileName}");
+            }
+
+            await sftp.DeleteDirectoryAsync(directory);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Forwardings()
+    {
+        var port = Live.Server().Port;
+        await using var client = await ConnectAsync();
+
+        // To the server itself, whose first line comes back; then through that tunnel, a second login.
+        using var local = client.ForwardLocal(new IPEndPoint(IPAddress.Loopback, 0), "127.0.0.1", port);
+        await using (var inner = await SshClient.ConnectAsync(
+            "127.0.0.1", ((IPEndPoint)local.LocalEndPoint!).Port, new SshClientOptions(Config(PasswordOnly))))
+        {
+            await CheckAsync(inner);
+        }
+
+        // A port of the server that comes back here, reached from the server.
+        using var listener = await client.ListenAsync("127.0.0.1", 0);
+        using var direct = await client.OpenDirectTcpAsync("127.0.0.1", (int)listener.Port);
+        var connection = (await listener.AcceptAsync().WaitAsync(TimeSpan.FromSeconds(30)))!;
+        await connection.Channel.StandardInput.WriteAsync("round trip"u8.ToArray());
+        Assert.Equal("round trip"u8.ToArray(), await direct.StandardOutput.ReadBytesAsync(10));
+
+        // OpenSSH refuses a port where nothing listens; on Windows, it accepts, then closes the channel.
+        try
+        {
+            using var refused = await client.OpenDirectTcpAsync("127.0.0.1", 1);
+            Assert.Equal("", await refused.StandardOutput.ReadToEndAsync());
+        }
+        catch (SshException e) when (e.Error == SshError.ChannelRefused)
+        {
+        }
+
+        await CheckAsync(client);
+    }
+
+    // ---- The proxy ----
+
+    /// <summary>The proxy logs in with the real account, which its client does not know; with Kerberos too, if it is set up.</summary>
+    [SkippableTheory]
+    [InlineData(null)]
+    [InlineData("IRONSSH_TEST_KDC_PROXY")]
+    public async Task TheProxy(string? kdc)
+    {
+        var (host, port) = Live.Server();
+        var config = Config(kdc is null ? PasswordOnly : [AuthMethodKind.GssapiWithMic]);
+        var kerberos = kdc is null ? null : Kerberos(Live.Require(kdc));
+        var filter = new Injecting(async token => new ProxyUpstream(
+            (await TcpStreamConnector.Instance.ConnectAsync(host, port, token)).Stream, config)
+        {
+            Kerberos = kerberos is null ? null : kerberos.CreateContext,
+        });
+        using var proxy = new TcpServer(stream => new SshProxy(new ServerConfig(ClientFixture.HostKey)
+        {
+            Algorithms = NativeAlgorithms.Default,
+        }).ServeAsync(stream, new PolicyFilter(ProxyPolicy.AllowAll, filter)));
+        await using var client = await SshClient.ConnectAsync("127.0.0.1", proxy.Port, new SshClientOptions(
+            new ClientCredentials("anyone") { Password = "proxy-pass" }, new HostKeyPolicy.AcceptAny()));
+        await CheckAsync(client);
+        await using var sftp = await client.OpenSftpAsync();
+        Assert.NotEmpty(await sftp.GetRealPathAsync("."));
+    }
+
+    private sealed class Injecting(Func<CancellationToken, Task<ProxyUpstream>> connect) : ProxyFilter
+    {
+        public override async ValueTask<ProxyUpstream?> AuthenticateAsync(
+            string userName, AuthAttempt attempt, CancellationToken cancellationToken) =>
+            attempt is AuthAttempt.Password { Value: "proxy-pass" } ? await connect(cancellationToken) : null;
+    }
+}

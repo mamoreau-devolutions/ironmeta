@@ -25,7 +25,8 @@ namespace Devolutions.IronSsh.Server;
 /// </summary>
 /// <param name="config">Who may log in, and what is allowed. Not <see cref="ServerConfig.Delegate"/>.</param>
 /// <param name="subsystems">
-/// Serves a subsystem over a stream, in the background; false for one that it does not know.
+/// Serves a subsystem over a stream, in the background; false for one that it does not know. It is also asked for the target of
+/// a direct connection, as <c>direct-tcpip HOST:PORT</c>, before the server answers it itself.
 /// </param>
 public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? subsystems = null)
 {
@@ -208,6 +209,9 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
         {
             switch (received)
             {
+                case ServerEvent.ChannelOpened { Type: ChannelType.DirectTcpip target } opened
+                    when StartSubsystem(opened.Channel, $"direct-tcpip {target.Host}:{target.Port}"):
+                    break;
                 case ServerEvent.ChannelOpened { Type: ChannelType.DirectTcpip or ChannelType.DirectStreamlocal } opened:
                     _cats.Add(opened.Channel);
                     break;
@@ -289,7 +293,11 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                     Print(channel, "$ ");
                     break;
                 case ChannelRequestKind.Subsystem subsystem:
-                    StartSubsystem(channel, subsystem.SubsystemId);
+                    if (!StartSubsystem(channel, subsystem.SubsystemId))
+                    {
+                        Exit(channel, 127);
+                    }
+
                     break;
                 case ChannelRequestKind.Env env:
                     GetShell(channel).Environment[env.Variable] = env.Value;
@@ -388,14 +396,13 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
             _displays.Add(display, channel);
         }
 
-        private void StartSubsystem(ChannelId channel, string name)
+        private bool StartSubsystem(ChannelId channel, string name)
         {
             var (ours, theirs) = DuplexStream.Create();
             if (subsystems is null || !subsystems(name, theirs))
             {
                 ours.Dispose();
-                Exit(channel, 127);
-                return;
+                return false;
             }
 
             _subsystems.Add(channel, ours);
@@ -420,6 +427,7 @@ public sealed class SshServer(ServerConfig config, Func<string, Stream, bool>? s
                 {
                 }
             });
+            return true;
         }
 
         private void HandleOutput(ChannelId channel, ReadOnlySpan<byte> data)
