@@ -1161,6 +1161,202 @@ public class ServerPairTests
         return output.Take(output.Length);
     }
 
+    private static readonly GlobalRequestKind.Other KeepaliveRequest = new("keepalive@openssh.com", []);
+
+    /// <summary>
+    /// A disconnect during a key exchange waited for the end of it, which nobody waits for: the client never heard why
+    /// (RFC 4253 section 7.1 allows the message then).
+    /// </summary>
+    [Fact]
+    public void ADisconnectDoesNotWaitForTheKeyExchange()
+    {
+        // Before the first one.
+        using (var pair = new Pair())
+        {
+            pair.Server.Disconnect(DisconnectReason.ByApplication, "too late");
+            AssertDisconnected(pair, "too late");
+        }
+
+        // In a later one.
+        using (var pair = Pair.LoggedIn())
+        {
+            pair.Server.Rekey();
+            pair.Server.Disconnect(DisconnectReason.ByApplication, "going down");
+            AssertDisconnected(pair, "going down");
+        }
+
+        static void AssertDisconnected(Pair pair, string reason)
+        {
+            var error = Assert.Throws<SshConnectionException>(() => pair.Client.Receive(pair.Server.TakeOutput()));
+            Assert.Equal(SshConnectionError.Disconnected, error.Error);
+            Assert.Contains(reason, error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>The client's answers to the server's channel requests ended the connection.</summary>
+    [Fact]
+    public void TheClientAnswersTheServersRequests()
+    {
+        using var pair = Pair.LoggedIn();
+        pair.OpenSession();
+        var channel = Assert.IsType<ServerEvent.ChannelOpened>(pair.ServerEvents[^1]).Channel;
+        pair.ServerEvents.Clear();
+        pair.Server.SendChannelRequest(channel, new ChannelRequestKind.Other("keepalive@openssh.com", []), wantReply: true);
+        pair.Pump();
+        Assert.Equal([new ServerEvent.ChannelRequestResult(channel, false)], pair.ServerEvents);
+
+        // One answer per request.
+        pair.Client.SendRaw(new ChannelSuccess(channel.Number).ToArray());
+        Assert.Throws<SshConnectionException>(() => pair.Server.Receive(pair.Client.TakeOutput()));
+    }
+
+    /// <summary>
+    /// The answers to requests that come during a key exchange wait for its end: a peer that starts one, or never answers ours,
+    /// and goes on asking, made them pile up without bound.
+    /// </summary>
+    [Fact]
+    public void AnswersHeldByAKeyExchangeAreBounded()
+    {
+        using (var pair = Pair.LoggedIn())
+        {
+            // The client does not see it, and goes on.
+            pair.Server.Rekey();
+            Assert.Throws<SshConnectionException>(() => Ask(
+                () => pair.Client.SendGlobalRequest(KeepaliveRequest, true),
+                () => pair.Server.Receive(pair.Client.TakeOutput())));
+        }
+
+        using (var pair = Pair.LoggedIn())
+        {
+            pair.Client.Rekey();
+            var request = new GlobalRequest(true, KeepaliveRequest).ToArray();
+            Assert.Throws<SshConnectionException>(() => Ask(
+                () => pair.Server.SendRaw(request), () => pair.Client.Receive(pair.Server.TakeOutput())));
+        }
+
+        static void Ask(Action request, Action exchange)
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                for (var j = 0; j < 100; j++)
+                {
+                    request();
+                }
+
+                exchange();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Some servers answer a request that they do not know with <c>SSH_MSG_UNIMPLEMENTED</c>: it is an answer, or those that
+    /// follow go to the wrong requests.
+    /// </summary>
+    [Fact]
+    public void AnUnimplementedRequestIsRefused()
+    {
+        using var pair = Pair.LoggedIn(server: config => config with { Delegate = true });
+        pair.Client.SendGlobalRequest(KeepaliveRequest, true);
+        pair.Client.SendGlobalRequest(new GlobalRequestKind.TcpipForward("localhost", 0), true);
+        pair.Server.Receive(pair.Client.TakeOutput());
+
+        // About something else: no answer. A strict key exchange starts the numbers again at 0: the service request, the
+        // `none` request, the login.
+        pair.Server.SendRaw(new Unimplemented(77).ToArray());
+        pair.Server.SendRaw(new Unimplemented(3).ToArray());
+        byte[] port = [0, 0, 0x9c, 0x56];
+        pair.Server.ReplyToGlobalRequest(port);
+        pair.Client.Receive(pair.Server.TakeOutput());
+        var results = pair.Drain().OfType<ClientEvent.GlobalRequestResult>().ToArray();
+        Assert.Equal([false, true], results.Select(result => result.Success));
+        Assert.Equal(port, results[1].Data);
+    }
+
+    /// <summary>
+    /// Many channels that echo, while both sides start key exchanges all the time and the bytes arrive in slices of any size.
+    /// </summary>
+    [Fact]
+    public void ManyChannelsThroughConstantRekeys()
+    {
+        const int Channels = 40;
+        const int Length = 300_000;
+        using var pair = new Pair(
+            config => config with { RekeyAfterBytes = 150_000 }, config => config with { RekeyAfterBytes = 200_000 });
+        var (client, server) = (pair.Client, pair.Server);
+        var random = new Random(5);
+        var (toServer, toClient) = (new ByteQueue(), new ByteQueue());
+        var (sent, received) = (new Dictionary<ChannelId, int>(), new Dictionary<ChannelId, int>());
+        var (closed, rekeys) = (0, 0);
+        for (var step = 0; closed < Channels; step++)
+        {
+            Assert.True(step < 1_000_000, $"stuck: {closed} closed");
+            toServer.Append(client.TakeOutput());
+            toClient.Append(server.TakeOutput());
+            server.Receive(toServer.Take(Math.Min(random.Next(60_000), toServer.Length)));
+            while (server.TryGetEvent(out var value))
+            {
+                switch (value)
+                {
+                    case ServerEvent.ChannelData data:
+                        server.SendData(data.Channel, data.Data.Span);
+                        break;
+                    case ServerEvent.ChannelEof eof:
+                        server.CloseChannel(eof.Channel);
+                        break;
+                    case ServerEvent.KeyExchangeDone:
+                        rekeys++;
+                        break;
+                }
+            }
+
+            client.Receive(toClient.Take(Math.Min(random.Next(60_000), toClient.Length)));
+            while (client.TryGetEvent(out var value))
+            {
+                switch (value)
+                {
+                    case ClientEvent.Authenticated:
+                        for (var i = 0; i < Channels; i++)
+                        {
+                            client.OpenChannel(new ChannelType.Session());
+                        }
+
+                        break;
+                    case ClientEvent.ChannelOpened opened:
+                        (sent[opened.Channel], received[opened.Channel]) = (0, 0);
+                        break;
+                    case ClientEvent.ChannelData data:
+                        var at = received[data.Channel];
+                        Assert.True(data.Data.Span.SequenceEqual(Data(data.Channel, at, data.Data.Length)), $"{data.Channel}");
+                        received[data.Channel] = at + data.Data.Length;
+                        break;
+                    case ClientEvent.ChannelClosed end:
+                        Assert.Equal(Length, received[end.Channel]);
+                        closed++;
+                        break;
+                }
+            }
+
+            foreach (var (channel, at) in sent.Where(pair => pair.Value < Length).ToArray())
+            {
+                if (random.Next(4) == 0)
+                {
+                    var count = Math.Min(1 + random.Next(20_000), Length - at);
+                    client.SendData(channel, Data(channel, at, count));
+                    sent[channel] = at + count;
+                    if (at + count == Length)
+                    {
+                        client.SendEof(channel);
+                    }
+                }
+            }
+        }
+
+        Assert.True(rekeys > 20, $"{rekeys} key exchanges");
+
+        static byte[] Data(ChannelId channel, int start, int count) =>
+            [.. Enumerable.Range(start, count).Select(at => (byte)((at * 7L + channel.Number * 13) % 251))];
+    }
+
     private static void LargeTransfers(Pair pair, int length)
     {
         // Down, with a rekey of the server's queued first.

@@ -30,7 +30,7 @@ public sealed class ServerConnector : IDisposable
     private readonly Queue<ServerEvent> _events = new();
 
     /// <summary>The messages held back while a key exchange runs.</summary>
-    private readonly List<byte[]> _deferred = [];
+    private readonly DeferredMessages _deferred = new();
 
     private readonly SortedDictionary<uint, Channel> _channels = [];
 
@@ -162,7 +162,11 @@ public sealed class ServerConnector : IDisposable
     }
 
     /// <summary>Sends <c>SSH_MSG_DISCONNECT</c>. Close the connection once the output is written.</summary>
-    public void Disconnect(DisconnectReason reason, string description = "") => Send(new Disconnect(reason, description));
+    public void Disconnect(DisconnectReason reason, string description = "")
+    {
+        // At once, also during a key exchange (RFC 4253 section 7.1): nobody waits for its end.
+        _packets.Send(new Disconnect(reason, description).ToArray(), _output);
+    }
 
     /// <summary>Sends a payload as is, for tests: nothing checks it.</summary>
     internal void SendRaw(byte[] payload)
@@ -366,8 +370,7 @@ public sealed class ServerConnector : IDisposable
         _isInitialKexDone = true;
         var authenticatedAfter = _deferredUntilAuthenticated;
         _deferredUntilAuthenticated = null;
-        var deferred = _deferred.ToArray();
-        _deferred.Clear();
+        var deferred = _deferred.TakeAll();
         for (var i = 0; i < deferred.Length; i++)
         {
             _bytesSinceKex += deferred[i].Length;
@@ -766,7 +769,7 @@ public sealed class ServerConnector : IDisposable
             if (++_authFailures >= Config.MaxAuthTries)
             {
                 const string Reason = "too many authentication failures";
-                Send(new Disconnect(DisconnectReason.NoMoreAuthMethodsAvailable, Reason));
+                Disconnect(DisconnectReason.NoMoreAuthMethodsAvailable, Reason);
                 throw SshConnectionException.Protocol(Reason);
             }
         }
@@ -967,9 +970,20 @@ public sealed class ServerConnector : IDisposable
         Send(success ? new ChannelSuccess(remoteId) : new ChannelFailure(remoteId));
     }
 
-    /// <summary>Sends a channel request, such as the exit status of a program.</summary>
-    public void SendChannelRequest(ChannelId id, ChannelRequestKind request, bool wantReply = false) =>
-        Send(new ChannelRequest(GetRemoteId(id), wantReply, request));
+    /// <summary>
+    /// Sends a channel request, such as the exit status of a program. With <paramref name="wantReply"/>,
+    /// <see cref="ServerEvent.ChannelRequestResult"/> follows, unless the client closes the channel first.
+    /// </summary>
+    public void SendChannelRequest(ChannelId id, ChannelRequestKind request, bool wantReply = false)
+    {
+        var remoteId = GetRemoteId(id);
+        if (wantReply)
+        {
+            GetUsableChannel(id).OutstandingRequests++;
+        }
+
+        Send(new ChannelRequest(remoteId, wantReply, request));
+    }
 
     /// <summary>Queues data, which goes out as the client's window allows.</summary>
     public void SendData(ChannelId id, ReadOnlySpan<byte> data)
@@ -1132,9 +1146,27 @@ public sealed class ServerConnector : IDisposable
                 _channels.Remove(m.RecipientChannel);
                 _events.Enqueue(new ServerEvent.ChannelClosed(new ChannelId(m.RecipientChannel)));
                 break;
+            case ChannelSuccess m:
+                HandleRequestResult(m.RecipientChannel, true);
+                break;
+            case ChannelFailure m:
+                HandleRequestResult(m.RecipientChannel, false);
+                break;
             default:
                 throw SshConnectionException.Protocol($"unexpected message {message.Number} from the client");
         }
+    }
+
+    private void HandleRequestResult(uint id, bool success)
+    {
+        var channel = GetConfirmedChannel(id);
+        if (channel.OutstandingRequests == 0)
+        {
+            throw SshConnectionException.Protocol("channel request answer without a request");
+        }
+
+        channel.OutstandingRequests--;
+        _events.Enqueue(new ServerEvent.ChannelRequestResult(new ChannelId(id), success));
     }
 
     private void HandleChannelOpen(ChannelOpen open)
@@ -1386,6 +1418,9 @@ public sealed class ServerConnector : IDisposable
         public bool IsCloseRequested { get; set; }
 
         public bool IsCloseSent { get; set; }
+
+        /// <summary>Our requests that the client has yet to answer.</summary>
+        public uint OutstandingRequests { get; set; }
 
         public void Confirm(uint remoteId, uint window, uint maxPacket)
         {

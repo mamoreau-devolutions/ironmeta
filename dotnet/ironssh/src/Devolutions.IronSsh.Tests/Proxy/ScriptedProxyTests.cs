@@ -536,6 +536,33 @@ public class ScriptedProxyTests
     }
 
     /// <summary>
+    /// What a client asks for reaches a server that reads nothing (or is slower) only in the memory of the proxy, which had no
+    /// bound: channel data waits for the server's window, and requests for nothing.
+    /// </summary>
+    [Fact]
+    public async Task RequestsForAStalledServerHoldTheClientBack()
+    {
+        var stalled = new TaskCompletionSource();
+        using var client = await SlowClient.LogInAsync(Before(
+            (_, received) => received is ServerEvent.ChannelOpened ? stalled.Task : Task.CompletedTask));
+        client.Connector.OpenChannel(new ChannelType.Session());
+        await client.SendAsync();
+        var request = new GlobalRequestKind.Other("flood@example.com", new byte[128 * 1024]);
+        var sent = 0;
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+        {
+            // 48 MB.
+            for (; sent < 384; sent++)
+            {
+                client.Connector.SendGlobalRequest(request, false);
+                await client.SendAsync(TimeSpan.FromSeconds(3));
+            }
+        });
+        stalled.SetResult();
+        Assert.InRange(sent, 100, 200);
+    }
+
+    /// <summary>
     /// Rust, round 6: the opening of a channel, or a request, of a known type with malformed fields ended the connection. It is
     /// refused, and not passed on as an unknown one, whatever the policy says of these.
     /// </summary>

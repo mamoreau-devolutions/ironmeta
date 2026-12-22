@@ -42,10 +42,15 @@ public sealed class ClientConnector : IDisposable
     private readonly Queue<ClientEvent> _events = new();
 
     /// <summary>The messages held back while a key exchange runs.</summary>
-    private readonly List<byte[]> _deferred = [];
+    private readonly DeferredMessages _deferred = new();
 
     private readonly SortedDictionary<uint, Channel> _channels = [];
     private readonly LinkedList<PendingGlobal> _pendingGlobal = new();
+
+    /// <summary>
+    /// The sequence numbers of those that went out, in the same order: the others wait for a key exchange.
+    /// </summary>
+    private readonly Queue<uint> _globalRequestSequences = new();
 
     /// <summary>The ports the server listens on for us: channels to others are refused.</summary>
     private readonly List<uint> _forwardedPorts = [];
@@ -140,7 +145,18 @@ public sealed class ClientConnector : IDisposable
     internal long BytesSinceKex => _bytesSinceKex;
 
     /// <summary>The bytes to write to the server.</summary>
-    public byte[] TakeOutput() => _output.Take(_output.Length);
+    public byte[] TakeOutput()
+    {
+        ControlOutputLength = 0;
+        return _output.Take(_output.Length);
+    }
+
+    /// <summary>
+    /// The bytes that <see cref="TakeOutput"/> would return besides channel data, most of them answers. Data waits for the
+    /// server's window, but nothing holds the answers to a server that asks and does not read them: stop reading from it while
+    /// too many are not written yet.
+    /// </summary>
+    public int ControlOutputLength { get; private set; }
 
     public bool TryGetEvent([NotNullWhen(true)] out ClientEvent? value) =>
         _events.TryDequeue(out value);
@@ -187,9 +203,42 @@ public sealed class ClientConnector : IDisposable
             return;
         }
 
-        CountBytes(payload);
-        _packets.Send(payload, _output);
+        Transmit(payload);
         RekeyIfDue();
+    }
+
+    /// <summary>Sends anything but channel data, whatever the state.</summary>
+    private void Transmit(byte[] payload)
+    {
+        CountBytes(payload);
+        if (IsGlobalRequestToAnswer(payload))
+        {
+            _globalRequestSequences.Enqueue(_packets.NextSequenceNumber);
+        }
+
+        var before = _output.Length;
+        _packets.Send(payload, _output);
+        ControlOutputLength += _output.Length - before;
+    }
+
+    /// <summary>Whether this is a <c>SSH_MSG_GLOBAL_REQUEST</c> that wants an answer.</summary>
+    private static bool IsGlobalRequestToAnswer(byte[] payload)
+    {
+        if (payload[0] != MessageNumber.GlobalRequest)
+        {
+            return false;
+        }
+
+        try
+        {
+            var reader = new WireReader(payload.AsSpan(1));
+            reader.ReadSshBytes();
+            return reader.ReadByte() != 0;
+        }
+        catch (WireFormatException)
+        {
+            return false;
+        }
     }
 
     public void Dispose()
@@ -475,12 +524,9 @@ public sealed class ClientConnector : IDisposable
         _kex = null;
         var isFirst = !_isInitialKexDone;
         _isInitialKexDone = true;
-        var deferred = _deferred.ToArray();
-        _deferred.Clear();
-        foreach (var payload in deferred)
+        foreach (var payload in _deferred.TakeAll())
         {
-            CountBytes(payload);
-            _packets.Send(payload, _output);
+            Transmit(payload);
         }
 
         foreach (var id in _channels.Keys.ToArray())
@@ -510,6 +556,14 @@ public sealed class ClientConnector : IDisposable
                 if (!_isInitialKexDone && _isStrictKex)
                 {
                     throw SshConnectionException.Protocol("unexpected message during a strict key exchange");
+                }
+
+                // Some servers answer the global requests they do not know with this. They answer in order.
+                if (message is Unimplemented unimplemented
+                    && _globalRequestSequences.TryPeek(out var asked)
+                    && asked == unimplemented.SequenceNumber)
+                {
+                    HandleGlobalResult(false, []);
                 }
 
                 return;
@@ -1009,6 +1063,7 @@ public sealed class ClientConnector : IDisposable
         }
 
         _pendingGlobal.RemoveFirst();
+        _globalRequestSequences.TryDequeue(out _);
         var pending = first.Value;
         if (pending.KeysToProve is not null)
         {

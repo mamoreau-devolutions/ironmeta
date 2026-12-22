@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
 using Devolutions.IronSsh.Connector;
+using Devolutions.IronSsh.Pdu;
 using Devolutions.IronSsh.Server;
 using Xunit;
 
@@ -76,6 +77,42 @@ public class HuntTests
         }
 
         Assert.Equal(Length, output.Length);
+    }
+
+    /// <summary>The answers to a server that asks and reads nothing filled the memory of the client.</summary>
+    [Fact]
+    public async Task AnswersThatTheServerDoesNotReadAreBounded()
+    {
+        var (near, far) = DuplexStream.Create(256 * 1024);
+        await using var stream = far;
+        using var server = new ServerConnector(ClientFixture.ServerConfig() with { RekeyAfterBytes = null });
+        var connecting = SshClient.ConnectAsync(near, ClientFixture.Options());
+        var buffer = new byte[64 * 1024];
+        while (!server.IsAuthenticated)
+        {
+            await stream.WriteAsync(server.TakeOutput());
+            var count = await stream.ReadAsync(buffer).AsTask().WaitAsync(ClientFixture.Limit);
+            server.Receive(buffer.AsSpan(0, count));
+        }
+
+        await stream.WriteAsync(server.TakeOutput());
+        await using var client = await connecting.WaitAsync(ClientFixture.Limit);
+        var request = new GlobalRequest(true, new GlobalRequestKind.Other("x", [])).ToArray();
+        var sent = 0;
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+        {
+            // About 24 MB.
+            for (; sent < 500; sent++)
+            {
+                for (var i = 0; i < 1000; i++)
+                {
+                    server.SendRaw(request);
+                }
+
+                await stream.WriteAsync(server.TakeOutput()).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            }
+        });
+        Assert.InRange(sent, 10, 400);
     }
 
     /// <summary>What arrives as the time runs out: no answer or an answer, but never an exception.</summary>

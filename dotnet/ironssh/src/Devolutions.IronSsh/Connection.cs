@@ -23,6 +23,12 @@ internal sealed class Connection
     /// <summary>The bytes queued on a channel, for lack of window, above which writers wait.</summary>
     internal const int WriteHighWater = 256 * 1024;
 
+    /// <summary>
+    /// The answers and the like that may wait for the server to read them before nothing more is read from it: it asks without
+    /// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
+    /// </summary>
+    private const int MaxUnreadAnswers = 4 << 20;
+
     private readonly SshClientOptions _options;
     private readonly Stream _stream;
     private readonly ClientConnector _connector;
@@ -37,6 +43,12 @@ internal sealed class Connection
     private readonly TaskCompletionSource<IReadOnlyList<byte[]>?> _hostKeys = CreateSource<IReadOnlyList<byte[]>?>();
     private readonly CancellationTokenSource _stopping = new();
     private TaskCompletionSource _outputReady = CreateSource();
+
+    /// <summary>Completes when what is being written is, or nothing is any more.</summary>
+    private TaskCompletionSource _written = CreateSource();
+
+    /// <summary>The part of what is being written that is no channel data.</summary>
+    private int _answersInFlight;
     private Task _finished = Task.CompletedTask;
     private Task _closing = Task.CompletedTask;
     private bool _isRunning;
@@ -289,6 +301,12 @@ internal sealed class Connection
         {
             while (true)
             {
+                if (WaitForAnswersToGoOut() is { } written)
+                {
+                    await written.ConfigureAwait(false);
+                    continue;
+                }
+
                 var count = await _stream.ReadAsync(buffer).ConfigureAwait(false);
                 if (count == 0)
                 {
@@ -326,6 +344,37 @@ internal sealed class Connection
         }
     }
 
+    /// <summary>What to wait for before the server is read again, if it is far behind with the answers it asked for.</summary>
+    private Task? WaitForAnswersToGoOut()
+    {
+        lock (Gate)
+        {
+            if (_error is not null)
+            {
+                return null;
+            }
+
+            if (_isWritingBroken)
+            {
+                // Nothing goes there any more.
+                _connector.TakeOutput();
+                return null;
+            }
+
+            if (_answersInFlight + _connector.ControlOutputLength < MaxUnreadAnswers)
+            {
+                return null;
+            }
+
+            if (_written.Task.IsCompleted)
+            {
+                _written = CreateSource();
+            }
+
+            return _written.Task;
+        }
+    }
+
     private async Task WriteAsync()
     {
         try
@@ -338,6 +387,8 @@ internal sealed class Connection
                 lock (Gate)
                 {
                     isLast = _error is not null;
+                    _answersInFlight = isLast ? 0 : _connector.ControlOutputLength;
+                    _written.TrySetResult();
                     output = isLast ? Interlocked.Exchange(ref _lastOutput, null) ?? [] : _connector.TakeOutput();
                     if (_outputReady.Task.IsCompleted)
                     {
@@ -364,6 +415,12 @@ internal sealed class Connection
         }
         catch (Exception e)
         {
+            lock (Gate)
+            {
+                _isWritingBroken = true;
+                _written.TrySetResult();
+            }
+
             // What the server sent before it left can still be read, and may say why.
             await Task.WhenAny(_ended.Task, Task.Delay(_options.LastWrites)).ConfigureAwait(false);
             End(e);
@@ -489,6 +546,7 @@ internal sealed class Connection
             _connector.Dispose();
             _hostKeys.TrySetResult(null);
             _outputReady.TrySetResult();
+            _written.TrySetResult();
             _ended.TrySetResult(isOurs ? null : _error);
             _closing = Task.Run(() => CloseStreamAsync(isOurs));
         }

@@ -366,6 +366,7 @@ internal sealed class RelaySession(
             }
 
             _up = new Upside(side, new ClientConnector(config), upstream);
+            down.Target = side;
         }
         catch (Exception e)
         {
@@ -421,6 +422,7 @@ internal sealed class RelaySession(
     private void RefuseLogin(Upside up, Exception error)
     {
         _up = null;
+        down.Target = null;
         up.Dispose();
         filter.OnUpstreamLoginFailed(
             up.Kerberos.Error is { } kerberos ? $"{error.Message} (Kerberos: {kerberos})" : error.Message);

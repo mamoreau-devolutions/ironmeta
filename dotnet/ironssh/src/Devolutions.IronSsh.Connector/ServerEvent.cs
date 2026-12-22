@@ -105,6 +105,11 @@ public abstract record ServerEvent
     /// <summary>The client refused a channel that this side opened.</summary>
     public sealed record ChannelRefused(ChannelId Channel) : ServerEvent;
 
+    /// <summary>
+    /// The client's answer to a <see cref="ServerConnector.SendChannelRequest"/> that wanted one, in their order.
+    /// </summary>
+    public sealed record ChannelRequestResult(ChannelId Channel, bool Success) : ServerEvent;
+
     public sealed record ChannelData(ChannelId Channel, ReadOnlyMemory<byte> Data) : ServerEvent;
 
     public sealed record ChannelExtendedData(ChannelId Channel, uint DataType, ReadOnlyMemory<byte> Data) : ServerEvent;

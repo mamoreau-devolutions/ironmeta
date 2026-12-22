@@ -31,6 +31,9 @@ internal sealed class PacketLayer : IDisposable
     /// <summary>Whether the keys protected so many packets that they must be replaced.</summary>
     public bool AreKeysWorn => Math.Max(_outgoing.Packets, _incoming.Packets) >= MaxPacketsPerKey;
 
+    /// <summary>The sequence number of the next packet to go out.</summary>
+    public uint NextSequenceNumber => _outgoing.SequenceNumber;
+
     /// <summary>For tests of <see cref="AreKeysWorn"/>.</summary>
     internal void SetPacketCounts(long sent, long received)
     {

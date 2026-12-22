@@ -34,6 +34,14 @@ internal sealed class RelaySide(Stream stream) : IDisposable
 
     private bool IsFull => _queued + _inFlight >= MaxUnread;
 
+    /// <summary>
+    /// The side that gets what this one asks for: nothing more is read from here while too much waits there. Channel data waits
+    /// for a window, but requests for nothing.
+    /// </summary>
+    public RelaySide? Target { get; set; }
+
+    private bool IsHeld => IsFull || Target is { IsFull: true };
+
     public void Send(byte[] output)
     {
         if (output.Length != 0 && _failure is null)
@@ -61,7 +69,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
             tasks.Add(failure.Deadline);
         }
 
-        if (!IsFull)
+        if (!IsHeld)
         {
             _reading ??= stream.ReadAsync(_buffer).AsTask();
             tasks.Add(_reading);
@@ -95,7 +103,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// <summary>Takes what a read gave, empty at the end of the stream; null when there is none. Fails as the read did.</summary>
     public async ValueTask<ReadOnlyMemory<byte>?> TakeReadAsync()
     {
-        if (IsFull || _reading is not { IsCompleted: true } reading)
+        if (IsHeld || _reading is not { IsCompleted: true } reading)
         {
             return null;
         }
