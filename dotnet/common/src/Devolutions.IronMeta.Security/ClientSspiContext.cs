@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Devolutions.IronMeta.Security.Native;
 
 namespace Devolutions.IronMeta.Security;
@@ -21,6 +22,7 @@ internal sealed class ClientSspiContext : SspiContext
     private bool _started;
     private bool _isNtlmPreferred;
     private bool _hasAnswered;
+    private byte[]? _ntlmNegotiate;
 
     internal ClientSspiContext(ClientSecurityOptions options)
     {
@@ -91,9 +93,61 @@ internal sealed class ClientSspiContext : SspiContext
             throw new SecurityContextException(SecurityError.LogonDenied, "the server refused the authentication");
         }
 
-        var input = response is null ? token : response.Value.Encode();
+        // The mechanism's own token, which SPNEGO wraps. Only NTLM's challenge changes on the way to the library.
+        var received = response is null ? token.ToArray() : response.Value.ResponseToken;
+        var given = _ntlmNegotiate is null ? null : NtlmTargetName.AddTo(received, _targetName);
+        var input = response is null
+            ? given ?? received!
+            : (response.Value with { ResponseToken = given ?? received }).Encode();
+        var status = Initialize(input, out var output);
+
+        if (_package == SecurityPackage.Kerberos)
+        {
+            return new SecurityStep(output, status == SspiStatus.Ok);
+        }
+
+        var isComplete = status == SspiStatus.Ok;
+        var sent = output;
+        if (_package == SecurityPackage.Negotiate)
+        {
+            if (response is null)
+            {
+                (var mechanisms, sent) = NegotiationToken.ParseInit(output);
+                _isNtlmPreferred = mechanisms[0] == NegotiationToken.NtlmOid;
+            }
+            else if (output.Length != 0)
+            {
+                sent = NegotiationResponse.Parse(output).ResponseToken;
+            }
+            else if (!isComplete && response is { State: NegotiationState.AcceptCompleted, MechListMic: null })
+            {
+                CheckUnprotectedNegotiation();
+                isComplete = true;
+            }
+
+            _hasAnswered = received is not null && output.Length != 0;
+        }
+
+        switch (NtlmAuthenticateMessage.TypeOf(sent))
+        {
+            case 1:
+                _ntlmNegotiate = sent;
+                break;
+            case 3 when given is not null:
+                CorrectMic(output.AsSpan(output.AsSpan().IndexOf(sent), sent!.Length), received, given);
+                break;
+            default:
+                break;
+        }
+
+        return new SecurityStep(output, isComplete);
+    }
+
+    /// <summary>One step of the library's, successful.</summary>
+    private uint Initialize(byte[] input, out byte[] output)
+    {
         var status = SspiCalls.Initialize(
-            _credentials, Context, _targetName, _requirements, input.Span, _channelBindings, out var output);
+            _credentials, Context, _targetName, _requirements, input, _channelBindings, out output);
         if (status is SspiStatus.CompleteNeeded or SspiStatus.CompleteAndContinue)
         {
             var completion = SspiCalls.CompleteAuthToken(Context);
@@ -101,28 +155,20 @@ internal sealed class ClientSspiContext : SspiContext
                 : status == SspiStatus.CompleteNeeded ? SspiStatus.Ok : SspiStatus.ContinueNeeded;
         }
 
-        if (status is not (SspiStatus.Ok or SspiStatus.ContinueNeeded))
+        return status is SspiStatus.Ok or SspiStatus.ContinueNeeded ? status : throw SspiStatus.StepFailed(status);
+    }
+
+    private void CorrectMic(Span<byte> authenticate, ReadOnlySpan<byte> challenge, ReadOnlySpan<byte> givenChallenge)
+    {
+        var key = SspiCalls.QuerySessionKey(Context);
+        try
         {
-            throw SspiStatus.StepFailed(status);
+            NtlmTargetName.ReplaceMic(authenticate, key, _ntlmNegotiate, givenChallenge, challenge);
         }
-
-        var isComplete = status == SspiStatus.Ok;
-        if (_package == SecurityPackage.Negotiate && !isComplete)
+        finally
         {
-            if (response is null)
-            {
-                _isNtlmPreferred = NegotiationToken.ParseInit(output).Mechanisms[0] == NegotiationToken.NtlmOid;
-            }
-            else if (output.Length == 0 && response is { State: NegotiationState.AcceptCompleted, MechListMic: null })
-            {
-                CheckUnprotectedNegotiation();
-                isComplete = true;
-            }
-
-            _hasAnswered = response?.ResponseToken is not null && output.Length != 0;
+            CryptographicOperations.ZeroMemory(key);
         }
-
-        return new SecurityStep(output, isComplete);
     }
 
     /// <summary>

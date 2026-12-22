@@ -301,6 +301,27 @@ public sealed class SecurityContextTests
         }
     }
 
+    /// <summary>
+    /// Servers with Extended Protection want the target's name in AUTHENTICATE. The other tests tell that its MIC and its
+    /// proof stay right.
+    /// </summary>
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task NtlmNamesItsTarget(SecurityPackage package)
+    {
+        using var client = Client(package);
+        using var server = Server(package);
+        var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+        var answer = (await client.StepAsync(challenge.Token)).Token.ToArray();
+        var name = Encoding.Unicode.GetBytes("host/192.0.2.1");
+        byte[] pair = [9, 0, (byte)name.Length, 0, .. name];
+        Assert.True(answer.AsSpan().IndexOf(pair) >= 0);
+        Assert.False(challenge.Token.Span.IndexOf(pair) >= 0);
+        _ = await server.StepAsync(answer);
+        Assert.True(server.IsComplete);
+    }
+
     [Fact]
     public async Task ReportsMisuse()
     {
