@@ -1,0 +1,436 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Devolutions.IronPosh.Psrp;
+using Devolutions.IronWmi.WinRm;
+using Devolutions.IronWmi.WsMan;
+
+namespace Devolutions.IronPosh.WinRm;
+
+/// <summary>
+/// A session in a WinRM shell: PowerShell remoting to Windows, over HTTP or HTTPS. Give it to
+/// <see cref="RunspacePool.OpenAsync"/>.
+/// </summary>
+/// <remarks>
+/// <para>WinRM gives output only to requests that wait for it, and a connection does one request at a time. With several
+/// connections, one is always left for requests that send. With only one, the client waits for output for a second at a
+/// time, and for that of the session only when it expects an answer.</para>
+/// <para>A request that waits for output is never canceled: that would lose its connection, and maybe the output.</para>
+/// </remarks>
+public sealed class WinRmShellTransport : IPsrpTransport
+{
+    /// <summary>What the envelope takes besides the data, amply.</summary>
+    private const int EnvelopeOverhead = 4096;
+
+    /// <summary>How long the server waits for output before it answers that there is none.</summary>
+    private const uint LongPoll = 20, MediumPoll = 2, ShortPoll = 1;
+
+    /// <summary>What a request may take longer than the time the server has for it.</summary>
+    private static readonly TimeSpan s_grace = TimeSpan.FromSeconds(30);
+
+    /// <summary>With a single connection: how often it is used, so that nobody on the way closes it.</summary>
+    private static readonly TimeSpan s_keepAlive = TimeSpan.FromSeconds(30);
+
+    private readonly WinRmShellOptions _options;
+    private readonly WinRmTransport _connections;
+    private readonly bool _isSingle;
+    private readonly bool _pollsSession;
+    private readonly Channel<PsrpBlock> _received = Channel.CreateUnbounded<PsrpBlock>(new() { SingleReader = true });
+
+    /// <summary>For the requests that wait for output: all connections but one, if there is more than one.</summary>
+    private readonly SemaphoreSlim _polls;
+    private readonly int _maxPolls;
+    private readonly ConcurrentDictionary<Guid, Pipeline> _pipelines = new();
+    private readonly CancellationTokenSource _closing = new();
+    private readonly SemaphoreSlim _sessionDataExpected = new(0, 1);
+    private volatile bool _expectsSessionData;
+    private Task _sessionPoll = Task.CompletedTask;
+    private List<(string Name, string Value)> _shell = [];
+
+    /// <summary>How many polls run, or wait for their turn.</summary>
+    private int _pollers;
+    private int _requests;
+    private long _lastRequest;
+    private int _isDisposed;
+
+    /// <summary>A pipeline, which WinRM calls a command.</summary>
+    private sealed class Pipeline(Guid id)
+    {
+        public Guid Id { get; } = id;
+
+        /// <summary>The number the server uses; old ones choose their own.</summary>
+        public string CommandId { get; set; } = Shell.Format(id);
+
+        public volatile bool IsClosed;
+    }
+
+    /// <exception cref="ArgumentException">The options contradict each other.</exception>
+    public WinRmShellTransport(WinRmShellOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        _options = options;
+        _connections = new WinRmTransport(options.Connection);
+        _isSingle = options.Connection.MaxConnections == 1;
+        _pollsSession = options.Connection.MaxConnections > 2;
+        _maxPolls = Math.Max(1, options.Connection.MaxConnections - 1);
+        _polls = new SemaphoreSlim(_maxPolls);
+    }
+
+    public int MaxFragmentSize => (_options.MaxEnvelopeSize - EnvelopeOverhead) / 4 * 3;
+
+    public bool ExpectsSessionData
+    {
+        get => _expectsSessionData;
+        set
+        {
+            _expectsSessionData = value;
+            if (value)
+            {
+                WakeSessionPoll();
+            }
+        }
+    }
+
+    /// <inheritdoc cref="WinRmTransport.SendAsync" path="/exception"/>
+    /// <exception cref="WinRmFaultException">The server refused to create the session.</exception>
+    public async Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    {
+        // Nothing is lost here by canceling: there is no session yet.
+        var body = await ExchangeAsync(
+            Shell.CreateRequest(_options, poolId, block.Span), _options.OpenTimeout, cancellationToken).ConfigureAwait(false);
+        var selectors = body.Path("ResourceCreated", "ReferenceParameters", "SelectorSet")?.ChildrenNamed("Selector")
+            .Select(s => (Name: s.Attribute("Name") ?? "", Value: s.Text.Trim())).ToList() ?? [];
+        if (selectors.Count == 0)
+        {
+            var id = body.Path("Shell", "ShellId")?.Text.Trim()
+                ?? throw new WsManException(WsManErrorKind.Protocol, "the server did not say which shell it created");
+            selectors = [("ShellId", id)];
+        }
+
+        _shell = selectors;
+        _sessionPoll = PollSessionAsync();
+    }
+
+    public Task SendAsync(
+        Guid pipelineId, PsrpStream stream, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    {
+        string? commandId = null;
+        if (pipelineId != Guid.Empty)
+        {
+            if (!_pipelines.TryGetValue(pipelineId, out var pipeline))
+            {
+                // It has been closed in the meantime.
+                return Task.CompletedTask;
+            }
+
+            commandId = pipeline.CommandId;
+        }
+
+        return RequestAsync(Shell.SendRequest(commandId, stream, block.Span), cancellationToken);
+    }
+
+    public Task CreatePipelineAsync(Guid pipelineId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    {
+        var pipeline = new Pipeline(pipelineId);
+        _pipelines[pipelineId] = pipeline;
+        var request = Shell.CommandRequest(pipelineId, block.Span);
+        return CreateAsync().WaitAsync(cancellationToken);
+
+        async Task CreateAsync()
+        {
+            Element body;
+            try
+            {
+                body = await RequestAsync(request, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                _pipelines.TryRemove(pipelineId, out _);
+                throw;
+            }
+
+            if (body.Path("CommandResponse", "CommandId")?.Text.Trim() is { Length: > 0 } id)
+            {
+                pipeline.CommandId = id;
+            }
+
+            _ = PollPipelineAsync(pipeline);
+        }
+    }
+
+    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
+        _pipelines.TryGetValue(pipelineId, out var pipeline)
+            ? IgnoreGoneAsync(RequestAsync(Shell.SignalRequest(pipeline.CommandId, Shell.StopCode), cancellationToken))
+            : Task.CompletedTask;
+
+    public Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
+    {
+        if (!_pipelines.TryRemove(pipelineId, out var pipeline))
+        {
+            return Task.CompletedTask;
+        }
+
+        pipeline.IsClosed = true;
+        return IgnoreGoneAsync(RequestAsync(Shell.SignalRequest(pipeline.CommandId, Shell.TerminateCode), cancellationToken));
+    }
+
+    /// <summary>A pipeline that ended may be gone: the request was for nothing then.</summary>
+    private static async Task IgnoreGoneAsync(Task request)
+    {
+        try
+        {
+            await request.ConfigureAwait(false);
+        }
+        catch (WinRmFaultException)
+        {
+            // If the shell is gone as well, the polls tell.
+        }
+    }
+
+    public async Task CloseAsync(CancellationToken cancellationToken)
+    {
+        // The polls end with the shell.
+        await _closing.CancelAsync().ConfigureAwait(false);
+        if (_shell.Count > 0)
+        {
+            await IgnoreGoneAsync(RequestAsync(new Request("", Actions.Delete), cancellationToken)).ConfigureAwait(false);
+        }
+
+        _received.Writer.TryComplete();
+    }
+
+    public async ValueTask<PsrpBlock?> ReceiveAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _received.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException e) when (e.InnerException is null)
+        {
+            return null;
+        }
+        catch (ChannelClosedException e)
+        {
+            throw e.InnerException is IOException
+                ? new IOException(e.InnerException.Message, e.InnerException)
+                : e.InnerException!;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _isDisposed, 1) != 0)
+        {
+            return;
+        }
+
+        await _closing.CancelAsync().ConfigureAwait(false);
+        await _connections.DisposeAsync().ConfigureAwait(false);
+        await _sessionPoll.ConfigureAwait(false);
+        _received.Writer.TryComplete();
+    }
+
+    #region Requests
+
+    /// <summary>
+    /// Sends a request for the shell. Canceling only stops waiting for it: canceled for real, it would take a connection
+    /// with it.
+    /// </summary>
+    private Task<Element> RequestAsync(Request request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        request.ResourceUri = _options.ResourceUri;
+        request.Selectors = _shell;
+        return SendAsync().WaitAsync(cancellationToken);
+
+        async Task<Element> SendAsync()
+        {
+            Interlocked.Increment(ref _requests);
+            try
+            {
+                return await ExchangeAsync(request, _options.OperationTimeout, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref _lastRequest, Environment.TickCount64);
+                Interlocked.Decrement(ref _requests);
+            }
+        }
+    }
+
+    /// <exception cref="WinRmFaultException">The server refused it.</exception>
+    private async Task<Element> ExchangeAsync(Request request, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var settings = new Settings(_connections.Endpoint)
+        {
+            MaxEnvelopeSize = (uint)_options.MaxEnvelopeSize,
+            OperationTimeout = (uint)timeout.TotalSeconds,
+            Locale = _options.Locale,
+        };
+        var response = await _connections.SendAsync(
+            request.Envelope(settings, WinRmTransport.NewMessageId()), timeout + s_grace, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return Response.Body(response);
+        }
+        catch (WsManFaultException e)
+        {
+            throw new WinRmFaultException(e);
+        }
+    }
+
+    #endregion
+
+    #region Output
+
+    private void WakeSessionPoll()
+    {
+        lock (_sessionDataExpected)
+        {
+            if (_sessionDataExpected.CurrentCount == 0)
+            {
+                _sessionDataExpected.Release();
+            }
+        }
+    }
+
+    private async Task PollSessionAsync()
+    {
+        try
+        {
+            while (!_closing.IsCancellationRequested)
+            {
+                if (!_pollsSession && !_expectsSessionData)
+                {
+                    var isExpected = await _sessionDataExpected.WaitAsync(s_keepAlive, _closing.Token).ConfigureAwait(false);
+                    if (isExpected ? !_expectsSessionData : !_pipelines.IsEmpty)
+                    {
+                        continue;
+                    }
+                }
+
+                await PollAsync(null).ConfigureAwait(false);
+            }
+        }
+        catch (Exception) when (_closing.IsCancellationRequested)
+        {
+            // The request did not outlive the shell.
+        }
+        catch (Exception e)
+        {
+            _received.Writer.TryComplete(e);
+        }
+    }
+
+    private async Task PollPipelineAsync(Pipeline pipeline)
+    {
+        try
+        {
+            while (!pipeline.IsClosed && !_closing.IsCancellationRequested)
+            {
+                if (await PollAsync(pipeline).ConfigureAwait(false))
+                {
+                    // The messages before this one said how it ended, unless the server broke down.
+                    Fail(new RunspacePoolException("the server ended the pipeline without a word"));
+                    return;
+                }
+            }
+        }
+        catch (Exception) when (pipeline.IsClosed || _closing.IsCancellationRequested)
+        {
+            // The request did not outlive the command.
+        }
+        catch (WinRmFaultException e) when (e.Fault.WsManCode != Shell.ShellNotFound)
+        {
+            Fail(e);
+        }
+        catch (Exception e)
+        {
+            _received.Writer.TryComplete(e);
+        }
+
+        void Fail(PowerShellException e) => _received.Writer.TryWrite(new PsrpBlock(pipeline.Id, default) { Failure = e });
+    }
+
+    /// <summary>Waits for output once.</summary>
+    /// <returns>Whether the pipeline is over.</returns>
+    private async Task<bool> PollAsync(Pipeline? pipeline)
+    {
+        var pollers = Interlocked.Increment(ref _pollers);
+        try
+        {
+            await _polls.WaitAsync(_closing.Token).ConfigureAwait(false);
+            try
+            {
+                if (_isSingle)
+                {
+                    await LetRequestsPassAsync().ConfigureAwait(false);
+                }
+
+                // Long only when the next pipeline does not have to wait for it.
+                pollers = Math.Max(pollers, Volatile.Read(ref _pollers));
+                var seconds = _isSingle || pollers > _maxPolls ? ShortPoll : pollers == _maxPolls ? MediumPoll : LongPoll;
+                var request = Shell.ReceiveRequest(pipeline?.CommandId);
+                request.ResourceUri = _options.ResourceUri;
+                request.Selectors = _shell;
+                var body = await ExchangeAsync(request, TimeSpan.FromSeconds(seconds), CancellationToken.None).ConfigureAwait(false);
+                return Read(body, pipeline);
+            }
+            catch (WinRmFaultException e) when (Shell.IsTimeout(e.Fault))
+            {
+                return false;
+            }
+            finally
+            {
+                _polls.Release();
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pollers);
+        }
+    }
+
+    /// <summary>
+    /// Requests often come one after the other, and each would have to wait for a poll: lets them all pass, but for no more
+    /// than a second, as the server may wait for its output to be read.
+    /// </summary>
+    private async Task LetRequestsPassAsync()
+    {
+        const int Pause = 30;
+        var start = Environment.TickCount64;
+        while (Environment.TickCount64 - start < 1000
+            && (Volatile.Read(ref _requests) > 0 || Environment.TickCount64 - Volatile.Read(ref _lastRequest) < Pause))
+        {
+            await Task.Delay(Pause / 2, _closing.Token).ConfigureAwait(false);
+        }
+    }
+
+    private bool Read(Element body, Pipeline? pipeline)
+    {
+        var response = body.Child("ReceiveResponse")
+            ?? throw new WsManException(WsManErrorKind.Protocol, "expected rsp:ReceiveResponse");
+        foreach (var stream in response.ChildrenNamed("Stream"))
+        {
+            byte[] data;
+            try
+            {
+                data = Convert.FromBase64String(stream.Text);
+            }
+            catch (FormatException e)
+            {
+                throw new WsManException(WsManErrorKind.Protocol, "output that is not base64", e);
+            }
+
+            if (data.Length > 0)
+            {
+                _received.Writer.TryWrite(new PsrpBlock(pipeline?.Id ?? Guid.Empty, data));
+            }
+        }
+
+        return pipeline is not null && response.Child("CommandState")?.Attribute("State") == Shell.Done;
+    }
+
+    #endregion
+}

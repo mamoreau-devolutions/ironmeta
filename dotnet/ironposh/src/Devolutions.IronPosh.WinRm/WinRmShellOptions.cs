@@ -1,0 +1,64 @@
+using Devolutions.IronWmi.WinRm;
+
+namespace Devolutions.IronPosh.WinRm;
+
+/// <summary>How a <see cref="WinRmShellTransport"/> opens its session.</summary>
+public sealed record WinRmShellOptions
+{
+    /// <summary>The configuration that servers have for Windows PowerShell, and the default one.</summary>
+    public const string DefaultConfigurationName = "Microsoft.PowerShell";
+
+    /// <summary>
+    /// The server, the account and the connections. <see cref="WinRmOptions.MaxConnections"/> is one unless it is set,
+    /// which works, but slowly: while the client waits for output it cannot send, for up to a second. Three or more also
+    /// let it notice at once when the server ends the session. Give it one more for each pipeline that runs at the same
+    /// time.
+    /// </summary>
+    public required WinRmOptions Connection { get; init; }
+
+    /// <summary>The session configuration: its name, such as <c>PowerShell.7</c>, or its whole URI.</summary>
+    public string ConfigurationName { get; init; } = DefaultConfigurationName;
+
+    /// <summary>The name of the session, which administrators see on the server.</summary>
+    public string Name { get; init; } = "IronPosh";
+
+    /// <summary>The largest message, in bytes. WinRM servers take 500 KB unless configured otherwise.</summary>
+    public int MaxEnvelopeSize { get; init; } = 512_000;
+
+    /// <summary>Does not load the profile of the user on the server.</summary>
+    public bool NoProfile { get; init; }
+
+    /// <summary>The culture of the messages of the server.</summary>
+    public string Locale { get; init; } = "en-US";
+
+    /// <summary>
+    /// The time after which the server ends a session whose client is gone; null for its default, two hours.
+    /// </summary>
+    public TimeSpan? IdleTimeout { get; init; }
+
+    /// <summary>The time the server has to create the session.</summary>
+    public TimeSpan OpenTimeout { get; init; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>The time the server has for any other request. A pipeline may run for as long as it wants.</summary>
+    public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromMinutes(1);
+
+    internal string ResourceUri => ConfigurationName.Contains("://", StringComparison.Ordinal)
+        ? ConfigurationName
+        : $"{Shell.PowerShellNamespace}/{ConfigurationName}";
+
+    internal void Validate()
+    {
+        ArgumentNullException.ThrowIfNull(Connection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ConfigurationName);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxEnvelopeSize, 8 * 1024);
+        ArgumentOutOfRangeException.ThrowIfLessThan(OpenTimeout, TimeSpan.FromSeconds(1));
+        ArgumentOutOfRangeException.ThrowIfLessThan(OperationTimeout, TimeSpan.FromSeconds(1));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(OpenTimeout, TimeSpan.FromDays(1));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(OperationTimeout, TimeSpan.FromDays(1));
+        if (IdleTimeout is { } idle)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(idle, TimeSpan.FromMinutes(1), nameof(IdleTimeout));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(idle, TimeSpan.FromDays(24), nameof(IdleTimeout));
+        }
+    }
+}

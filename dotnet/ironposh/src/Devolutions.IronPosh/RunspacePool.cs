@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Authentication;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronPosh.Psrp;
 
@@ -204,7 +205,7 @@ public sealed class RunspacePool : IAsyncDisposable
         {
             // An item that cannot be sent, or an error of the caller's enumerator: without its input the pipeline would
             // wait forever.
-            running.FailInput(e);
+            running.Fail(e);
         }
     }
 
@@ -539,6 +540,16 @@ public sealed class RunspacePool : IAsyncDisposable
         {
             while (await _transport.ReceiveAsync(_closing.Token).ConfigureAwait(false) is { } block)
             {
+                if (block.Failure is { } failure)
+                {
+                    if (_pipelines.TryGetValue(block.PipelineId, out var pipeline))
+                    {
+                        pipeline.Fail(failure);
+                    }
+
+                    continue;
+                }
+
                 // Data of a pipeline that is over may still come.
                 if (block.PipelineId != Guid.Empty && !_pipelines.ContainsKey(block.PipelineId))
                 {
@@ -567,7 +578,7 @@ public sealed class RunspacePool : IAsyncDisposable
         }
         catch (Exception e)
         {
-            Fail(e is RunspacePoolException failure ? failure : new RunspacePoolException(Describe(e), e));
+            Fail(e is RunspacePoolException known ? known : new RunspacePoolException(Describe(e), e));
         }
 
         static string Describe(Exception e) => e switch
@@ -726,7 +737,7 @@ public sealed class RunspacePool : IAsyncDisposable
     /// <summary>The errors of a transport, and of a session that is over.</summary>
     internal static bool IsExpected(Exception e) =>
         e is IOException or OperationCanceledException or ObjectDisposedException or PowerShellException
-            or WireFormatException or TimeoutException;
+            or WireFormatException or TimeoutException or AuthenticationException;
 
     /// <summary>What a failed operation throws: why the session is over, if it is.</summary>
     private Exception Translate(Exception e) => e switch

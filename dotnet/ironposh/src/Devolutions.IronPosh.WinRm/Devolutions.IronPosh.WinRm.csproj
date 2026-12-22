@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>PowerShell remoting over WinRM: the transport of Devolutions.IronPosh for HTTP and HTTPS.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Server" />
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
+    <ProjectReference Include="..\..\..\ironwmi\src\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
+    <ProjectReference Include="..\..\..\ironwmi\src\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+  </ItemGroup>
+
+</Project>

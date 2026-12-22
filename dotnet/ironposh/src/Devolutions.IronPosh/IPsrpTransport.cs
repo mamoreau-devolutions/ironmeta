@@ -5,7 +5,14 @@ namespace Devolutions.IronPosh;
 /// <summary>Fragments that a transport received.</summary>
 /// <param name="PipelineId">The pipeline whose stream they came on; empty for that of the session.</param>
 /// <param name="Data">Whole fragments.</param>
-public readonly record struct PsrpBlock(Guid PipelineId, ReadOnlyMemory<byte> Data);
+public readonly record struct PsrpBlock(Guid PipelineId, ReadOnlyMemory<byte> Data)
+{
+    /// <summary>
+    /// Why nothing more comes for the pipeline, when the transport knows and the session goes on. It does not matter for a
+    /// pipeline whose messages said that it ended.
+    /// </summary>
+    public PowerShellException? Failure { get; init; }
+}
 
 /// <summary>
 /// Carries the fragments of one runspace pool: over WinRM, or the standard streams of a process. It knows nothing of the
@@ -15,6 +22,8 @@ public readonly record struct PsrpBlock(Guid PipelineId, ReadOnlyMemory<byte> Da
 /// <para>The methods may run at the same time, for different pipelines and for the two streams of one. The caller sends the
 /// blocks of one stream one after the other.</para>
 /// <para>A canceled call may leave the session unusable: whoever gives up on a pipeline signals it.</para>
+/// <para>An <see cref="IOException"/> means that the session is lost, a <see cref="PowerShellException"/> that only this
+/// request failed.</para>
 /// </remarks>
 public interface IPsrpTransport : IAsyncDisposable
 {
@@ -52,6 +61,6 @@ public interface IPsrpTransport : IAsyncDisposable
     /// The next fragments; null once the server has ended the session. One caller at a time, from the moment
     /// <see cref="OpenAsync"/> is called.
     /// </summary>
-    /// <exception cref="IOException">The connection is lost.</exception>
+    /// <exception cref="IOException">The connection is lost. Any other exception ends the session, too.</exception>
     ValueTask<PsrpBlock?> ReceiveAsync(CancellationToken cancellationToken);
 }

@@ -238,8 +238,8 @@ public sealed class RunningPipeline : IAsyncDisposable
     internal void Fail(RunspacePoolException failure) =>
         End(PsPipelineState.Failed, new RunspacePoolException(failure.Message, failure.InnerException, failure.ErrorRecord));
 
-    /// <summary>The input cannot be sent.</summary>
-    internal void FailInput(Exception e) => End(PsPipelineState.Failed, e);
+    /// <summary>The input cannot be sent, or the transport can receive nothing more.</summary>
+    internal void Fail(Exception e) => End(PsPipelineState.Failed, e);
 
     /// <summary>Nobody is interested any more.</summary>
     internal void Abandon() => End(PsPipelineState.Stopped, new PipelineStoppedException(null));

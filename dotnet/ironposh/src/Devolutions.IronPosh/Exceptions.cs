@@ -2,16 +2,19 @@ using Devolutions.IronPosh.Psrp;
 
 namespace Devolutions.IronPosh;
 
-/// <summary>What all errors of a remote session have in common.</summary>
+/// <summary>
+/// What all errors of a remote session have in common. Transports derive from it for requests that the server refused
+/// without ending the session.
+/// </summary>
 public abstract class PowerShellException : Exception
 {
-    private protected PowerShellException(string message, Exception? innerException)
+    protected PowerShellException(string message, Exception? innerException)
         : base(message, innerException)
     {
     }
 
     /// <summary>What the server told about the error, if anything.</summary>
-    public PsErrorRecord? ErrorRecord { get; private protected init; }
+    public PsErrorRecord? ErrorRecord { get; protected init; }
 }
 
 /// <summary>A pipeline ended with an error: an exception that nothing caught, such as from <c>throw</c>.</summary>
