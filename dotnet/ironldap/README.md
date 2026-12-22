@@ -10,9 +10,10 @@ The C# implementation of [ironldap](../../ironldap/README.md): LDAP v3 (RFC 4511
 | `Devolutions.IronLdap.Connector` | `ironldap-connector` | done: binds, their acceptor, the SASL layer, StartTLS, rootDSE, the relay and its policy |
 | `Devolutions.IronLdap` | `ironldap-tokio` | done: the client, over TCP or any `Stream`, and the referral follower |
 | `Devolutions.IronLdap.Server` | `ironldap-server` | done: an in-memory server for tests, and a KDC proxy |
+| `Devolutions.IronLdap.Proxy` | `ironldap-tokio` (`proxy`) | done: a proxy that relays binds, or ends them and binds with credentials of its own |
 | `Devolutions.IronLdap.Tests` | the tests of every crate | follows |
 
-Not started: the proxy, the command-line tool.
+Not started: the command-line tool.
 
 ```sh
 dotnet test ironldap/Devolutions.IronLdap.slnx --artifacts-path ../target/dotnet/ironldap
@@ -66,6 +67,26 @@ has Active Directory's extensions: ranged values, DirSync, change notifications,
 and passwords through `unicodePwd`. `LdapServerOptions` has the limits, the certificate and the channel binding check;
 `LdapServer.Access` reads or changes the directory while it runs; `ServeAsync` serves any stream.
 
+## Proxy
+
+```csharp
+var proxy = new LdapProxy(new LdapProxyOptions
+{
+    Upstream = upstreamOptions,         // the server, and the credentials for it
+    Certificate = certificate,          // for StartTLS and LDAPS clients
+});
+var policy = new Policy { IsReadOnly = true };
+await proxy.ListenAsync(listener, (client, token) => proxy.TerminateAsync(client, authenticator, policy, cancellationToken: token));
+```
+
+- `RelayAsync` passes the client's binds to the server, and shows each message to an `IMessageFilter`. A SASL security layer
+  hides what follows the bind from it: with a filter that must hold, set `AllowSaslLayer` to false.
+- `TerminateAsync` ends the client's binds and binds to the server itself: credential injection. The
+  `LdapProxyAuthenticator` accepts or refuses the client (simple binds, NTLM through `ClientAccounts`, certificates) and
+  picks the credentials for the server by the client's identity. The filter sees every message.
+- Both take any stream for the client, and one already open to the server. The proxy opens its own connection on the
+  first request that needs one, and again when the server closed it.
+
 ## BER
 
 `System.Formats.Asn1` does not fit LDAP, so `BerReader` and `BerWriter` port the Rust layer. In its BER mode it accepts
@@ -95,6 +116,8 @@ one.
 - Data in clear behind a StartTLS response is an error; Rust drops it.
 - The test server refuses what follows a StartTLS request in clear, or a bind that asked for a security layer. It has no
   list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a `userPassword`, in any domain.
+- The relay reads each side while it writes to the other. The Rust one does not, and stops for good when a client and a
+  server both wait for their data to be read.
 - The followed searches keep what a server found before its referral.
 
 ## Left out

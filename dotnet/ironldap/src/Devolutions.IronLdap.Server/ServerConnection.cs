@@ -252,7 +252,11 @@ internal sealed partial class ServerConnection : IAsyncDisposable
 
     private async ValueTask StartTlsAsync(CancellationToken cancellationToken)
     {
-        SslStream tls = await _server.AcceptTlsAsync(_stream!, cancellationToken).ConfigureAwait(false);
+        SslStream tls = await ServerTls.AcceptAsync(
+            _stream!,
+            Options.Certificate!,
+            Options.ClientCertificateAuthorities,
+            cancellationToken).ConfigureAwait(false);
         _stream = tls;
         _isTls = true;
         _clientCertificate = tls.RemoteCertificate?.GetRawCertData();

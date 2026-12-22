@@ -1,23 +1,9 @@
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronLdap.Connector;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Server;
-
-/// <summary>
-/// What a server does with the channel binding of a client on TLS (<c>LdapEnforceChannelBinding</c>).
-/// </summary>
-public enum ChannelBindingCheck
-{
-    /// <summary>Nothing.</summary>
-    Never,
-
-    /// <summary>Refuses a wrong one.</summary>
-    WhenSupported,
-
-    /// <summary>Also refuses a bind without one.</summary>
-    Always,
-}
 
 /// <summary>How the server behaves. The limits are Active Directory's defaults.</summary>
 public sealed record LdapServerOptions

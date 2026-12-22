@@ -1,4 +1,7 @@
 using System.Buffers.Binary;
+using System.Security.Authentication;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Connector;
@@ -107,6 +110,21 @@ public sealed class Acceptor : IDisposable
         ServerSecurityOptions options,
         Func<ServerSecurityOptions, ISecurityContext>? contextFactory = null) =>
         new(Mechanism.Ntlm, options, contextFactory);
+
+    /// <summary>
+    /// The result that refuses a bind after <see cref="StepAsync"/> failed with <paramref name="error"/>; null when it
+    /// is not a failure of the client.
+    /// </summary>
+    public static LdapResult? Refusal(Exception error) => error switch
+    {
+        // As Active Directory words it.
+        SecurityContextException { Error: SecurityError.BadChannelBinding } => new LdapResult(
+            ResultCode.InvalidCredentials,
+            "80090346: LdapErr: DSID-0C09071F, comment: AcceptSecurityContext error, data 80090346, v65f4"),
+        AuthenticationException or WireFormatException or NotSupportedException =>
+            new LdapResult(ResultCode.InvalidCredentials, error.Message),
+        _ => null,
+    };
 
     /// <summary>
     /// Handles the client's next token. After a failure, the bind is refused and the acceptor of no more use.

@@ -431,42 +431,76 @@ public sealed class LdapClient : IAsyncDisposable
         ArgumentException.ThrowIfNullOrEmpty(options.ServerName);
     }
 
-    private static async Task<LdapClient> SetUpAsync(
+    /// <summary>
+    /// Opens a connection and runs TLS over it, as the options say, for a client or for a proxy that relays the binds.
+    /// </summary>
+    internal static async Task<Transport> OpenAsync(
         Func<Task<ConnectedStream>> open,
         LdapClientOptions options,
         ConnectTimeout timeout)
     {
         Stream? stream = null;
-        LdapClient? client = null;
         try
         {
             (stream, var isTls) = await open().ConfigureAwait(false);
+            if (options.Tls == LdapTlsMode.None || isTls)
+            {
+                return new Transport(stream, isTls, null, 1);
+            }
+
             var transport = stream;
 
             // Some streams do not cancel their reads.
             await using var closing = timeout.Token.Register(transport.Dispose).ConfigureAwait(false);
-            byte[]? channelBinding = null;
             var nextId = 1;
-            if (options.Tls != LdapTlsMode.None && !isTls)
+            if (options.Tls == LdapTlsMode.StartTls)
             {
-                if (options.Tls == LdapTlsMode.StartTls)
-                {
-                    await StartTlsAsync(stream, nextId++, timeout.Token).ConfigureAwait(false);
-                }
-
-                var tls = await Tls.ConnectAsync(stream, options.ServerName, options.TlsOptions, timeout)
-                    .ConfigureAwait(false);
-                stream = tls;
-                isTls = true;
-                channelBinding = tls.RemoteCertificate is { } certificate
-                    ? TlsChannelBinding.ServerEndPoint(certificate)
-                    : null;
+                await StartTlsAsync(stream, nextId++, timeout.Token).ConfigureAwait(false);
             }
 
-            var connection = new Connection(stream, nextId, options.MaxUnreadBytes);
-            client = new LdapClient(options, connection, isTls, channelBinding);
+            var tls = await Tls.ConnectAsync(stream, options.ServerName, options.TlsOptions, timeout)
+                .ConfigureAwait(false);
+            stream = tls;
+            var binding = tls.RemoteCertificate is { } certificate
+                ? TlsChannelBinding.ServerEndPoint(certificate)
+                : null;
+            return new Transport(stream, true, binding, nextId);
+        }
+        catch (Exception e)
+        {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (TimeoutError(e, options, timeout) is { } error)
+            {
+                throw error;
+            }
+
+            throw;
+        }
+    }
+
+    private static TimeoutException? TimeoutError(Exception e, LdapClientOptions options, ConnectTimeout timeout) =>
+        timeout.HasExpired && e is OperationCanceledException or IOException or ObjectDisposedException
+            ? new TimeoutException($"no LDAP connection to {options.ServerName} in time", e)
+            : null;
+
+    private static async Task<LdapClient> SetUpAsync(
+        Func<Task<ConnectedStream>> open,
+        LdapClientOptions options,
+        ConnectTimeout timeout)
+    {
+        var transport = await OpenAsync(open, options, timeout).ConfigureAwait(false);
+        var connection = new Connection(transport.Stream, transport.NextMessageId, options.MaxUnreadBytes);
+        var client = new LdapClient(options, connection, transport.IsTls, transport.ChannelBinding);
+        try
+        {
             if (options.Authentication is { } authentication)
             {
+                // Some streams do not cancel their reads.
+                await using var closing = timeout.Token.Register(transport.Stream.Dispose).ConfigureAwait(false);
                 await client.BindAsync(authentication, timeout.Token).ConfigureAwait(false);
             }
 
@@ -474,18 +508,10 @@ public sealed class LdapClient : IAsyncDisposable
         }
         catch (Exception e)
         {
-            if (client is not null)
+            await client.DisposeAsync().ConfigureAwait(false);
+            if (TimeoutError(e, options, timeout) is { } error)
             {
-                await client.DisposeAsync().ConfigureAwait(false);
-            }
-            else if (stream is not null)
-            {
-                await stream.DisposeAsync().ConfigureAwait(false);
-            }
-
-            if (timeout.HasExpired && e is OperationCanceledException or IOException)
-            {
-                throw new TimeoutException($"no LDAP connection to {options.ServerName} in time", e);
+                throw error;
             }
 
             throw;
@@ -680,3 +706,10 @@ public sealed class LdapClient : IAsyncDisposable
         }
     }
 }
+
+/// <summary>An open connection to a server.</summary>
+/// <param name="Stream">The connection.</param>
+/// <param name="IsTls">Whether TLS protects it.</param>
+/// <param name="ChannelBinding">That of the server's certificate, when TLS was run here.</param>
+/// <param name="NextMessageId">The message ID of the next request.</param>
+internal readonly record struct Transport(Stream Stream, bool IsTls, byte[]? ChannelBinding, int NextMessageId);

@@ -265,8 +265,16 @@ public class SecurityTests
         await server.Stream.WriteAsync((byte[])[.. response, .. forged[..^answer.Length]]);
         await binding.WaitAsync(ScriptedServer.Patience);
         var asking = client.ExtendedAsync(new ExtendedRequest("1.2.3"));
-        Assert.Equal(bindId + 1, await server.ReceiveAsync<ExtendedRequest>());
-        await server.Stream.WriteAsync(server.Layer.Wrap(answer));
+
+        // The client may have refused the bytes, and closed the connection, before its request left.
+        var receiving = server.ReceiveAsync<ExtendedRequest>();
+        await Task.WhenAny(receiving);
+        if (receiving.IsCompletedSuccessfully)
+        {
+            Assert.Equal(bindId + 1, await receiving);
+            await server.Stream.WriteAsync(server.Layer.Wrap(answer));
+        }
+
         var error = await Assert.ThrowsAsync<LdapConnectionClosedException>(
             () => asking.WaitAsync(ScriptedServer.Patience));
         Assert.IsAssignableFrom<WireFormatException>(error.InnerException);

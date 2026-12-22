@@ -11,6 +11,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronLdap.Proxy" />
     <InternalsVisibleTo Include="Devolutions.IronLdap.Tests" />
   </ItemGroup>
 

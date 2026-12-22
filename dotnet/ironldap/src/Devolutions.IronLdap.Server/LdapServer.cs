@@ -1,9 +1,4 @@
-using System.Diagnostics.CodeAnalysis;
-using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Authentication;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronLdap.Connector;
 
 namespace Devolutions.IronLdap.Server;
@@ -24,8 +19,6 @@ public sealed class LdapServer
 
     /// <summary>The attribute that holds a user's client certificates (DER), for <c>EXTERNAL</c> binds.</summary>
     public const string CertificateAttribute = "userCertificate";
-
-    private const string ClientAuthentication = "1.3.6.1.5.5.7.3.2";
 
     private readonly LdapDirectory _directory;
     private readonly object _lock = new();
@@ -131,51 +124,5 @@ public sealed class LdapServer
         {
             await connection.DisposeAsync().ConfigureAwait(false);
         }
-    }
-
-    /// <summary>Runs the TLS handshake over a stream, which the result owns.</summary>
-    internal async Task<SslStream> AcceptTlsAsync(Stream stream, CancellationToken cancellationToken)
-    {
-        var tls = new SslStream(stream, leaveInnerStreamOpen: false);
-        try
-        {
-            var asksCertificate = Options.ClientCertificateAuthorities is { Count: > 0 };
-            var settings = new SslServerAuthenticationOptions
-            {
-                ServerCertificateContext = Options.Certificate,
-                ClientCertificateRequired = asksCertificate,
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                RemoteCertificateValidationCallback = asksCertificate ? ValidateClient : null,
-            };
-            await tls.AuthenticateAsServerAsync(settings, cancellationToken).ConfigureAwait(false);
-            return tls;
-        }
-        catch
-        {
-            await tls.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
-    }
-
-    [SuppressMessage("Style", "IDE0060", Justification = "A callback.")]
-    private bool ValidateClient(object sender, X509Certificate? certificate, X509Chain? sent, SslPolicyErrors errors)
-    {
-        if (certificate is null)
-        {
-            return true;
-        }
-
-        using var chain = new X509Chain();
-        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-        chain.ChainPolicy.CustomTrustStore.AddRange(Options.ClientCertificateAuthorities!);
-        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ClientAuthentication));
-        if (sent is not null)
-        {
-            chain.ChainPolicy.ExtraStore.AddRange(sent.ChainPolicy.ExtraStore);
-        }
-
-        using var copy = new X509Certificate2(certificate);
-        return chain.Build(copy);
     }
 }

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>An LDAP proxy that filters messages, and can bind to the server with credentials of its own.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Devolutions.IronLdap.Server\Listening.cs" Link="Listening.cs" />
+    <Compile Include="..\Devolutions.IronLdap.Server\ServerTls.cs" Link="ServerTls.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronLdap\Devolutions.IronLdap.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronLdap.Tests" />
+  </ItemGroup>
+
+</Project>

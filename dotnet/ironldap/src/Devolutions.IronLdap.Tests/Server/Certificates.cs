@@ -12,8 +12,10 @@ internal sealed class Certificates : IDisposable
     private readonly X509Certificate2 _issuer;
     private byte _serial;
 
-    public Certificates(string name = "IronLDAP test CA")
+    public Certificates()
     {
+        // Windows finds issuers by their name: that of another test must not pass for this one.
+        var name = $"IronLDAP test CA {Guid.NewGuid():N}";
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));

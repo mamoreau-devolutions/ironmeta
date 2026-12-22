@@ -1,9 +1,7 @@
 using System.Net;
-using System.Security.Authentication;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
-using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Server;
@@ -47,13 +45,9 @@ internal sealed partial class ServerConnection
         {
             responses = Refuse(message, e.Result, e.Controls);
         }
-        catch (Exception e) when (e is AuthenticationException or WireFormatException or NotSupportedException)
+        catch (Exception e) when (Acceptor.Refusal(e) is not null)
         {
-            // A wrong or missing channel binding, as Active Directory words it.
-            var reason = e is SecurityContextException { Error: SecurityError.BadChannelBinding }
-                ? "80090346: LdapErr: DSID-0C09071F, comment: AcceptSecurityContext error, data 80090346, v65f4"
-                : e.Message;
-            responses = Refuse(message, new LdapResult(ResultCode.InvalidCredentials, reason), []);
+            responses = Refuse(message, Acceptor.Refusal(e)!, []);
         }
         finally
         {

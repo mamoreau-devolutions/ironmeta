@@ -1,0 +1,200 @@
+using System.Net.Security;
+using Devolutions.IronLdap.Connector;
+using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Proxy;
+using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Client;
+using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Core;
+using Xunit;
+using static Devolutions.IronLdap.Tests.Server.TestServer;
+
+namespace Devolutions.IronLdap.Tests.Proxy;
+
+/// <summary>The proxy that relays the client's binds to the server.</summary>
+public class RelayTests
+{
+    [Fact]
+    public async Task FiltersMessages()
+    {
+        await using var server = Start(null, TestProxy.Directory());
+        var filter = new RecordingFilter();
+        await using var proxy = TestProxy.Relay(new LdapProxyOptions { Upstream = server.Options() }, filter);
+        var options = server.Options(Simple) with { Port = proxy.Port };
+        await using var client = await LdapClient.ConnectAsync(options);
+        await filter.CheckAsync(client);
+
+        // The delete never reached the server.
+        Assert.NotNull(server.Entry($"CN=Public,{Base}"));
+
+        // Without a certificate, no StartTLS.
+        await LdapClient.ConnectAsync(options with { Tls = LdapTlsMode.StartTls })
+            .AssertFailsAsync(ResultCode.Unavailable);
+    }
+
+    /// <summary>
+    /// StartTLS forwarded to a plain server; answered by the proxy in front of a server reached over TLS; and LDAPS.
+    /// </summary>
+    [Fact]
+    public async Task TlsAtTheProxy()
+    {
+        using var certificates = new Certificates();
+        await using var server = Start(
+            new LdapServerOptions { Certificate = certificates.IssueServer() },
+            TestProxy.Directory());
+        var ldaps = server.Listen(isLdaps: true);
+        var tlsOptions = new LdapTlsOptions { CertificateAuthorities = [certificates.Authority] };
+        foreach (var (upstream, port, tls) in new[]
+        {
+            (LdapTlsMode.None, server.Port, LdapTlsMode.StartTls),
+            (LdapTlsMode.Ldaps, ldaps, LdapTlsMode.StartTls),
+            (LdapTlsMode.StartTls, server.Port, LdapTlsMode.StartTls),
+            (LdapTlsMode.StartTls, server.Port, LdapTlsMode.Ldaps),
+        })
+        {
+            var to = server.Options() with
+            {
+                ServerName = "localhost",
+                Host = "127.0.0.1",
+                Port = port,
+                Tls = upstream,
+                TlsOptions = tlsOptions,
+            };
+            var filter = new RecordingFilter();
+            await using var proxy = TestProxy.Relay(
+                new LdapProxyOptions { Upstream = to, Certificate = certificates.IssueServer() },
+                filter);
+            await using var client = await LdapClient.ConnectAsync(to with
+            {
+                Port = tls == LdapTlsMode.Ldaps ? proxy.Listen(isLdaps: true) : proxy.Port,
+                Tls = tls,
+                Authentication = Simple,
+            });
+            Assert.True(client.IsTls);
+            await filter.CheckAsync(client);
+        }
+    }
+
+    [Fact]
+    public async Task SaslLayerHidesTheMessages()
+    {
+        await using var server = Start();
+        foreach (var authentication in new[] { Ntlm(), LdapAuthentication.Sicily(Credentials()) })
+        {
+            var filter = new RecordingFilter();
+            await using var proxy = TestProxy.Relay(new LdapProxyOptions { Upstream = server.Options() }, filter);
+            await using var client = await LdapClient.ConnectAsync(
+                server.Options(authentication) with { Port = proxy.Port });
+            Assert.True(client.HasSaslLayer);
+            Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+
+            // It saw the bind, then nothing.
+            Assert.Equal("BindResponse", filter.Seen[^1]);
+            Assert.DoesNotContain("ExtendedRequest", filter.Seen);
+        }
+
+        await using var strict = TestProxy.Relay(
+            new LdapProxyOptions { Upstream = server.Options(), AllowSaslLayer = false });
+        await using var refused = await LdapClient.ConnectAsync(
+            server.Options(Ntlm()) with { Port = strict.Port });
+        await Assert.ThrowsAsync<LdapConnectionClosedException>(() => refused.WhoAmIAsync());
+    }
+
+    /// <summary>
+    /// A client on TLS binds to the proxy's certificate: a server that checks channel bindings refuses it, unless it
+    /// leaves the binding out.
+    /// </summary>
+    [Fact]
+    public async Task ChannelBindingsEndAtTheProxy()
+    {
+        using var certificates = new Certificates();
+        await using var server = Start(new LdapServerOptions { Certificate = certificates.IssueServer() });
+        var upstream = server.Options() with
+        {
+            ServerName = "localhost",
+            Host = "127.0.0.1",
+            Tls = LdapTlsMode.StartTls,
+            TlsOptions = new LdapTlsOptions { CertificateAuthorities = [certificates.Authority] },
+        };
+        await using var proxy = TestProxy.Relay(
+            new LdapProxyOptions { Upstream = upstream, Certificate = certificates.IssueServer() });
+        foreach (var authentication in new[] { Ntlm(), LdapAuthentication.Sicily(Credentials()) })
+        {
+            var options = upstream with { Port = proxy.Port, Authentication = authentication };
+            var error = await Assert.ThrowsAsync<LdapResultException>(() => LdapClient.ConnectAsync(options));
+            Assert.Contains("data 80090346", error.Result.DiagnosticMessage, StringComparison.Ordinal);
+            await using var client = await LdapClient.ConnectAsync(options with { ChannelBinding = false });
+            Assert.Equal($"dn:{Admin}", await client.WhoAmIAsync());
+        }
+    }
+
+    /// <summary>
+    /// A server that reads no more requests until its responses are taken, and a client that sends many before it
+    /// reads: the proxy takes the responses while the requests wait.
+    /// </summary>
+    [Fact]
+    public async Task LargeRequestsAndResponsesCross()
+    {
+        var (client, clientEnd) = Duplex.Create(4096);
+        var (serverEnd, server) = Duplex.Create(4096);
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(clientEnd, new ConnectedStream(serverEnd));
+        var value = new byte[8 * 1024 * 1024];
+        var request = new AddRequest(Base, [new PartialAttribute("jpegPhoto", [value])]);
+        var response = new AddResponse(new LdapResult(ResultCode.Success, new string('x', value.Length)));
+        var (up, down) = (new ScriptedServer(client), new ScriptedServer(server));
+        var receiving = up.ReceiveAsync();
+        await Task.WhenAll(up.SendAsync(1, request).AsTask(), down.SendAsync(1, response).AsTask())
+            .WaitAsync(ScriptedServer.Patience * 2);
+        Assert.IsType<AddRequest>((await down.ReceiveAsync()).ProtocolOp);
+        Assert.IsType<AddResponse>((await receiving).ProtocolOp);
+        await client.DisposeAsync();
+        await proxy.WaitAsync(ScriptedServer.Patience);
+    }
+
+    /// <summary>The TLS handshake must end in time.</summary>
+    [Fact]
+    public async Task HandshakeTimeout()
+    {
+        using var certificates = new Certificates();
+        var options = new LdapProxyOptions
+        {
+            Upstream = new() { ServerName = "localhost" },
+            Certificate = certificates.IssueServer(),
+            InitialReceiveTimeout = TimeSpan.FromMilliseconds(300),
+        };
+        foreach (var terminates in new[] { false, true })
+        {
+            var (client, end) = Duplex.Create();
+            var proxy = new LdapProxy(options);
+            var serving = terminates
+                ? proxy.TerminateAsync(end, new Authenticator(), null, isLdaps: true)
+                : proxy.RelayAsync(end, null, isLdaps: true);
+            await Assert.ThrowsAsync<TimeoutException>(() => serving.WaitAsync(ScriptedServer.Patience));
+            await client.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// What a client sends in clear behind its StartTLS request does not pass for something TLS carried.
+    /// </summary>
+    [Fact]
+    public async Task ClearRequestsAfterStartTls()
+    {
+        using var certificates = new Certificates();
+        await using var server = Start(new LdapServerOptions { Certificate = certificates.IssueServer() });
+        foreach (var terminates in new[] { false, true })
+        {
+            var proxy = new LdapProxy(
+                new LdapProxyOptions { Upstream = server.Options(), Certificate = certificates.IssueServer() });
+            var (client, end) = Duplex.Create();
+            var peer = new ScriptedServer(client);
+            await client.WriteAsync(
+                (byte[])[.. peer.Encode(1, ExtendedRequest.StartTls()), .. peer.Encode(2, ExtendedRequest.WhoAmI())]);
+            var serving = terminates
+                ? proxy.TerminateAsync(end, new Authenticator())
+                : proxy.RelayAsync(end);
+            await Assert.ThrowsAsync<LdapProtocolException>(() => serving.WaitAsync(ScriptedServer.Patience));
+        }
+    }
+}
