@@ -390,6 +390,46 @@ async fn replayed_create_returns_the_same_open() {
     }
 }
 
+/// [MS-SMB2] 3.3.5.11 to 3.3.5.22: a client that uses an open got the answer to its CREATE, which is not replayed
+/// from then on.
+#[tokio::test]
+async fn a_used_open_is_not_replayed() {
+    use ironsmb_tokio::pdu::durable::DurableRequestV2;
+    use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition};
+    use ironsmb_tokio::pdu::{CreateContext, CreateRequest, FlushRequest, HeaderFlags, RequestBody, ResponseBody};
+
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let context = DurableRequestV2 {
+        create_guid: [0x5B; 16],
+        ..DurableRequestV2::default()
+    };
+    let create = RequestBody::Create(CreateRequest {
+        desired_access: AccessMask::FILE_READ_DATA | AccessMask::FILE_WRITE_DATA,
+        share_access: ShareAccess::READ | ShareAccess::WRITE,
+        create_disposition: CreateDisposition::OPEN_IF,
+        name: "used.txt".to_owned(),
+        contexts: vec![CreateContext::new(
+            CreateContext::DURABLE_HANDLE_REQUEST_V2,
+            context.encode(),
+        )],
+        ..CreateRequest::default()
+    });
+    let send = |body, flags| tree.session().request_raw(body, tree.tree_id(), false, flags);
+    let first = send(create.clone(), HeaderFlags::empty()).await.expect("create");
+    let ResponseBody::Create(first) = first.body else {
+        panic!("CREATE response expected: {:?}", first.header.status);
+    };
+    let flush = RequestBody::Flush(FlushRequest { file_id: first.file_id });
+    let flushed = send(flush, HeaderFlags::empty()).await.expect("flush");
+    assert_eq!(flushed.header.status, NtStatus::SUCCESS);
+    let second = send(create, HeaderFlags::REPLAY_OPERATION).await.expect("create");
+    let ResponseBody::Create(second) = second.body else {
+        panic!("CREATE response expected: {:?}", second.header.status);
+    };
+    assert_ne!(second.file_id, first.file_id);
+}
+
 /// A durable handle whose connection is lost is reclaimed on its own: the tree connects again, sets up a session
 /// with the same credentials and reopens it, and the request that failed goes again ([MS-SMB2] 3.2.4.4).
 #[tokio::test]

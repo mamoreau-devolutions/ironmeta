@@ -1,5 +1,7 @@
 //! Share enumeration through srvsvc NetrShareEnum over the `\PIPE\srvsvc` named pipe ([MS-SRVS]).
 
+use std::time::Duration;
+
 use ironsmb_server::{Dialect, Share};
 use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::pdu::rpc::{STYPE_DISKTREE, STYPE_IPC, STYPE_SPECIAL};
@@ -187,4 +189,48 @@ async fn async_pipes_answer_later() {
         assert!(std::time::Instant::now() < deadline, "the pipe task ends with the open");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A pipe whose messages the test puts there, without telling the connection.
+struct Quiet(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+impl ironsmb_server::PipeHandler for Quiet {
+    fn write(&mut self, _: &[u8]) {}
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.0.lock().expect("messages").pop()
+    }
+}
+
+/// Messages go to the reads in the order these came: a new one does not overtake one that waits.
+#[tokio::test]
+async fn pipe_reads_are_answered_in_order() {
+    let messages = std::sync::Arc::default();
+    let served = std::sync::Arc::clone(&messages);
+    let fixture = Fixture::with_config(move |config| {
+        config.with_pipe(
+            "quiet",
+            std::sync::Arc::new(move || Box::new(Quiet(std::sync::Arc::clone(&served)))),
+        )
+    })
+    .await;
+    let session = fixture.session(ClientConfig::default()).await;
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let pipe = ipc.open("quiet", &OpenOptions::new().read(true).write(true)).await;
+    let pipe = pipe.expect("open");
+    let first = pipe.read_at(0, 100);
+    tokio::pin!(first);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut first).await;
+    assert!(early.is_err(), "nothing to read yet");
+    messages.lock().expect("messages").push(b"one".to_vec());
+    let second = pipe.read_at(0, 100);
+    tokio::pin!(second);
+    let answered = tokio::time::timeout(crate::common::PATIENCE, async {
+        tokio::select! {
+            read = &mut first => ("first", read),
+            read = &mut second => ("second", read),
+        }
+    });
+    let (which, read) = answered.await.expect("an answer");
+    assert_eq!((which, read.expect("read")), ("first", b"one".to_vec()));
 }

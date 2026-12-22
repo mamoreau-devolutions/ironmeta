@@ -372,3 +372,23 @@ async fn a_rename_to_the_same_name_is_no_change() {
     tree.write_file(r"dir\b.txt", b"b").await.expect("write");
     assert_eq!(collect(&watcher, 1).await, [change(FileAction::ADDED, "b.txt")]);
 }
+
+/// [MS-FSA] 2.1.5.4: a WRITE of nothing changes nothing.
+#[tokio::test]
+async fn empty_writes_are_no_change() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dir").await.expect("mkdir");
+    tree.write_file(r"dir\a.txt", b"a").await.expect("write");
+    let file = tree
+        .open(r"dir\a.txt", &OpenOptions::new().write(true))
+        .await
+        .expect("open");
+    let everything = NAMES | CompletionFilter::SIZE | CompletionFilter::LAST_WRITE;
+    let watcher = tree.watch("dir", everything, false).await.expect("watch");
+    let early = tokio::time::timeout(Duration::from_millis(50), watcher.next()).await;
+    assert!(early.is_err(), "nothing yet");
+    file.write_at(0, b"").await.expect("write");
+    tree.create_directory(r"dir\sub").await.expect("mkdir");
+    assert_eq!(collect(&watcher, 1).await, [change(FileAction::ADDED, "sub")]);
+}

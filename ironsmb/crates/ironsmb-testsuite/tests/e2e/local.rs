@@ -5,7 +5,7 @@ use std::time::Duration;
 use ironsmb_server::{Cipher, Dialect, Share, SigningAlgorithm, User};
 use ironsmb_tokio::pdu::fscc::{
     AccessMask, CreateDisposition, DirectoryEntry, FileAllInformation, FileAttributes, FileBasicInformation,
-    FileInformationClass, FileTime, InfoType, ShareAccess,
+    FileInformationClass, FileTime, FsInformationClass, InfoType, ShareAccess,
 };
 use ironsmb_tokio::pdu::{
     CompletionFilter, HeaderFlags, NtStatus, QueryDirectoryFlags, QueryDirectoryRequest, ReadCursor, RequestBody,
@@ -1075,4 +1075,115 @@ async fn directories_are_not_overwritten() {
     let error = tree.open("dir", &options).await.expect_err("not for directories");
     assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{error}");
     assert!(!fixture.path("dir").exists());
+}
+
+/// [MS-FSA] 2.1.5.8: directories have no ranges to lock.
+#[tokio::test]
+async fn directories_are_not_locked() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dir").await.expect("mkdir");
+    let reader = OpenOptions::new().read(true).directory(true);
+    let dir = tree.open("dir", &reader).await.expect("open");
+    let error = dir.lock(0, 1, true).await.expect_err("no ranges");
+    assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{error}");
+}
+
+/// [MS-SMB2] 3.3.5.11: a directory is flushed by those who may add to it.
+#[tokio::test]
+async fn readers_do_not_flush_directories() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.create_directory("dir").await.expect("mkdir");
+    let reader = OpenOptions::new().read(true).directory(true);
+    let dir = tree.open("dir", &reader).await.expect("open");
+    let error = dir.flush().await.expect_err("a reader");
+    assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
+    let writer = tree.open("dir", &reader.write(true)).await.expect("open");
+    writer.flush().await.expect("flush");
+}
+
+/// Offsets are signed ([MS-FSA] 2.1.5.3, 2.1.5.4, 2.1.5.15.5): no file goes past 2^63 - 1.
+#[tokio::test]
+async fn nothing_is_past_the_largest_file() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("a.txt", b"abc").await.expect("write");
+    let file = tree.open("a.txt", &OpenOptions::new().read(true).write(true)).await;
+    let file = file.expect("open");
+    let last = i64::MAX.cast_unsigned();
+    for (what, result) in [
+        ("read", file.read_at(last, 1).await.map(drop)),
+        ("write", file.write_at(last, b"x").await.map(drop)),
+        ("truncate", file.set_len(last + 1).await),
+    ] {
+        let error = result.expect_err(what);
+        assert_eq!(error.status(), Some(NtStatus::INVALID_PARAMETER), "{what}: {error}");
+    }
+    assert_eq!(tree.read_file("a.txt").await.expect("read"), b"abc");
+}
+
+/// [MS-SMB2] 3.3.5.20.1: the attributes are for those who may read them.
+#[tokio::test]
+async fn attributes_need_the_right_to_read_them() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    tree.write_file("a.txt", b"abc").await.expect("write");
+    let options = OpenOptions {
+        access: AccessMask::FILE_READ_DATA,
+        ..OpenOptions::new()
+    };
+    let file = tree.open("a.txt", &options).await.expect("open");
+    for class in [
+        FileInformationClass::BASIC,
+        FileInformationClass::ALL,
+        FileInformationClass::NETWORK_OPEN,
+        FileInformationClass::ATTRIBUTE_TAG,
+    ] {
+        let error = file
+            .query_info(InfoType::FILE, class.0, 4096)
+            .await
+            .expect_err("no right");
+        assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{class:?}: {error}");
+    }
+    let standard = file.query_info(InfoType::FILE, FileInformationClass::STANDARD.0, 4096);
+    standard.await.expect("needs no right");
+}
+
+/// [MS-FSA] 2.1.5.12: only the name at the end of the volume and attribute information is truncated.
+#[tokio::test]
+async fn volume_information_is_not_cut_short() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let root = tree.open("", &OpenOptions::new().directory(true)).await.expect("open");
+    for (class, fixed) in [(FsInformationClass::VOLUME, 24), (FsInformationClass::ATTRIBUTE, 12)] {
+        let error = root.query_info(InfoType::FILESYSTEM, class.0, fixed - 4).await;
+        let error = error.expect_err("less than the fixed part");
+        assert_eq!(
+            error.status(),
+            Some(NtStatus::INFO_LENGTH_MISMATCH),
+            "{class:?}: {error}"
+        );
+        let cut = root.query_info(InfoType::FILESYSTEM, class.0, fixed).await;
+        assert_eq!(cut.expect("without its name").len(), fixed as usize, "{class:?}");
+    }
+}
+
+/// [MS-FSA] 2.1.5.6.3: a pattern is the name of a file, with wildcards.
+#[tokio::test]
+async fn patterns_are_names() {
+    let fixture = Fixture::start().await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let root = tree
+        .open("", &OpenOptions::new().read(true).directory(true))
+        .await
+        .expect("open");
+    for pattern in [r"dir\*", "a:b", "a|b", "a\u{1}"] {
+        let error = root.list(pattern).await.expect_err(pattern);
+        assert_eq!(
+            error.status(),
+            Some(NtStatus::OBJECT_NAME_INVALID),
+            "{pattern:?}: {error}"
+        );
+    }
 }

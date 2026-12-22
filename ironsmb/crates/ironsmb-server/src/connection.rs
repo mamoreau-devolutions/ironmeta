@@ -14,7 +14,7 @@ use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, Signer, SigningAlgorithm,
 use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
 use ironsmb_pdu::network::NetworkInterfaceInfo;
-use ironsmb_pdu::oplock::OplockBreakResponse;
+use ironsmb_pdu::oplock::{OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
     COMPRESSION_PROTOCOL_ID, Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId,
     FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, OutputBufferResponse, ReadRequest, RequestBody,
@@ -1395,6 +1395,19 @@ impl Connection {
             Some(id) => self.verify_channel_sequence(sid, file_id(id), header, &body)?,
             None => None,
         };
+        // An open that was used is no longer one whose CREATE went unanswered: that CREATE is not replayed any more.
+        let used = match &body {
+            RequestBody::QueryDirectory(request) => Some(request.file_id),
+            RequestBody::ChangeNotify(request) => Some(request.file_id),
+            RequestBody::OplockBreak(OplockBreakRequest::Oplock(ack)) => Some(ack.file_id),
+            body => request_file_id(body),
+        };
+        if let Some(used) = used
+            && let Ok(session) = self.session(sid)
+            && let Some(open) = session.opens.get_mut(&file_id(used).volatile)
+        {
+            open.replay_guid = None;
+        }
         let result = self.dispatch_request(raw, header, body, encrypted, sid, tid, file_id);
         if let Some(counted) = counted {
             match &result {

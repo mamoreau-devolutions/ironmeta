@@ -1502,16 +1502,25 @@ impl Connection {
 
     pub(crate) fn flush(&mut self, session_id: u64, tree_id: u32, file_id: FileId) -> HandlerResult {
         let open = self.open(session_id, tree_id, file_id)?;
-        if let Some(file) = open.file.as_ref() {
-            if !open
+        // The same bits are FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY on a directory.
+        if open.pipe.is_none()
+            && !open
                 .access
                 .intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA)
-            {
-                return Err(NtStatus::ACCESS_DENIED.into());
-            }
+        {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if let Some(file) = open.file.as_ref() {
             file.sync_data().map_err(|e| status_from_io(&e))?;
         }
         Ok(Reply::ok(ResponseBody::Flush))
+    }
+
+    /// Whether earlier requests wait for a message of this pipe: the next one is theirs.
+    fn waits_for_pipe(&self, session_id: u64, file_id: FileId) -> bool {
+        self.pending_pipe_reads.iter().any(|waiting| {
+            waiting.request.session_id == session_id && waiting.request.file_id.volatile == file_id.volatile
+        })
     }
 
     pub(crate) fn read(&mut self, header: &Header, encrypted: bool, request: &ReadRequest) -> HandlerResult {
@@ -1522,6 +1531,7 @@ impl Connection {
         if request.length > max_io {
             return Err(NtStatus::INVALID_PARAMETER.into());
         }
+        let others_wait = self.waits_for_pipe(session_id, request.file_id);
         let open = self.open(session_id, tree_id, request.file_id)?;
         if !open
             .access
@@ -1530,7 +1540,7 @@ impl Connection {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
         if let Some(pipe) = open.pipe.as_mut() {
-            if let Some((data, more)) = pipe.read(request.length as usize) {
+            if !others_wait && let Some((data, more)) = pipe.read(request.length as usize) {
                 let (status, body) = pipe_read_response(data, more);
                 return Ok(Reply::with_status(status, body));
             }
@@ -1551,6 +1561,9 @@ impl Connection {
             connection: open.owner,
             file: request.file_id.volatile,
         };
+        if past_the_largest_file(request.offset, u64::from(request.length)) {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
         if locks.conflicts(&open.path, owner, request.offset, u64::from(request.length), false) {
             return Err(NtStatus::FILE_LOCK_CONFLICT.into());
         }
@@ -1599,7 +1612,15 @@ impl Connection {
             })));
         }
         let file = open.file.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
-        let offset = if request.offset == u64::MAX {
+        let at_the_end = request.offset == u64::MAX;
+        if !at_the_end && past_the_largest_file(request.offset, request.data.len() as u64) {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        // [MS-FSA] 2.1.5.4: nothing is written, so nothing changes for the others.
+        if request.data.is_empty() {
+            return Ok(Reply::ok(ResponseBody::Write(WriteResponse { count: 0, remaining: 0 })));
+        }
+        let offset = if at_the_end {
             file.metadata().map_err(|e| status_from_io(&e))?.len()
         } else {
             request.offset
@@ -1640,6 +1661,10 @@ impl Connection {
             )
         };
         let open = self.open(session_id, tree_id, file_id)?;
+        // [MS-FSA] 2.1.5.8: directories have no ranges to lock.
+        if open.is_dir {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
         if open.file.is_none() {
             return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
         }
@@ -1973,10 +1998,11 @@ impl Connection {
             fsctl::QUERY_NETWORK_INTERFACE_INFO => self.network_interfaces(request),
             fsctl::PIPE_TRANSCEIVE => {
                 let in_compound = self.in_compound;
+                let others_wait = self.waits_for_pipe(session_id, request.file_id);
                 let open = self.open(session_id, tree_id, request.file_id)?;
                 let pipe = open.pipe.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
                 pipe.write(&request.input);
-                if let Some((output, more)) = pipe.read(request.max_output_response as usize) {
+                if !others_wait && let Some((output, more)) = pipe.read(request.max_output_response as usize) {
                     let (status, body) = transceive_response(request.ctl_code, request.file_id, output, more);
                     return Ok(Reply::with_status(status, body));
                 }
@@ -2032,6 +2058,9 @@ impl Connection {
                 None if request.pattern.is_empty() => "*".to_owned(),
                 _ => request.pattern.clone(),
             };
+            if pattern.contains(['\\', '/', ':', '|']) || pattern.chars().any(char::is_control) {
+                return Err(NtStatus::OBJECT_NAME_INVALID.into());
+            }
             let entries = list_directory(open, &pattern)?;
             open.search = Some(Search {
                 pattern,
@@ -2080,10 +2109,21 @@ impl Connection {
         let delete_pending = open.delete_on_close || oplocks.is_delete_pending(&open.path);
 
         // Variable-size classes are truncated with STATUS_BUFFER_OVERFLOW; fixed-size ones fail.
-        let (buffer, variable) = match request.info_type {
+        let buffer = match request.info_type {
             InfoType::FILE => {
                 let class = FileInformationClass(request.file_info_class);
-                let buffer = match class {
+                // [MS-SMB2] 3.3.5.20.1.
+                let about_attributes = matches!(
+                    class,
+                    FileInformationClass::BASIC
+                        | FileInformationClass::ALL
+                        | FileInformationClass::NETWORK_OPEN
+                        | FileInformationClass::ATTRIBUTE_TAG
+                );
+                if about_attributes && !open.access.contains(AccessMask::FILE_READ_ATTRIBUTES) {
+                    return Err(NtStatus::ACCESS_DENIED.into());
+                }
+                match class {
                     FileInformationClass::BASIC => info_buffer(|b| {
                         attributes.basic().encode(b);
                         Ok(())
@@ -2129,8 +2169,7 @@ impl Connection {
                         return finish_query(buffer, true, request.output_buffer_length, 100);
                     }
                     _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
-                };
-                (buffer, false)
+                }
             }
             InfoType::FILESYSTEM => {
                 let class = FsInformationClass(request.file_info_class);
@@ -2142,7 +2181,8 @@ impl Connection {
                             supports_objects: false,
                             volume_label: share_name,
                         };
-                        (info_buffer(|b| info.encode(b).map_err(encode_failed))?, true)
+                        let buffer = info_buffer(|b| info.encode(b).map_err(encode_failed))?;
+                        return finish_query(buffer, true, request.output_buffer_length, 24);
                     }
                     FsInformationClass::SIZE => {
                         let info = FileFsSizeInformation {
@@ -2151,13 +2191,10 @@ impl Connection {
                             sectors_per_allocation_unit: (CLUSTER_SIZE / 512) as u32,
                             bytes_per_sector: 512,
                         };
-                        (
-                            info_buffer(|b| {
-                                info.encode(b);
-                                Ok(())
-                            })?,
-                            false,
-                        )
+                        info_buffer(|b| {
+                            info.encode(b);
+                            Ok(())
+                        })?
                     }
                     FsInformationClass::FULL_SIZE => {
                         let info = FileFsFullSizeInformation {
@@ -2167,13 +2204,10 @@ impl Connection {
                             sectors_per_allocation_unit: (CLUSTER_SIZE / 512) as u32,
                             bytes_per_sector: 512,
                         };
-                        (
-                            info_buffer(|b| {
-                                info.encode(b);
-                                Ok(())
-                            })?,
-                            false,
-                        )
+                        info_buffer(|b| {
+                            info.encode(b);
+                            Ok(())
+                        })?
                     }
                     FsInformationClass::ATTRIBUTE => {
                         let info = FileFsAttributeInformation {
@@ -2181,21 +2215,22 @@ impl Connection {
                             maximum_component_name_length: 255,
                             file_system_name: "NTFS".to_owned(),
                         };
-                        (info_buffer(|b| info.encode(b).map_err(encode_failed))?, true)
+                        let buffer = info_buffer(|b| info.encode(b).map_err(encode_failed))?;
+                        return finish_query(buffer, true, request.output_buffer_length, 12);
                     }
                     FsInformationClass::DEVICE => {
                         // FILE_DEVICE_DISK, no characteristics.
                         let mut out = 7u32.to_le_bytes().to_vec();
                         out.extend_from_slice(&0u32.to_le_bytes());
-                        (out, false)
+                        out
                     }
                     _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
                 }
             }
             _ => return Err(NtStatus::NOT_SUPPORTED.into()),
         };
-        let minimum = if variable { 0 } else { buffer.len() };
-        finish_query(buffer, variable, request.output_buffer_length, minimum)
+        let minimum = buffer.len();
+        finish_query(buffer, false, request.output_buffer_length, minimum)
     }
 
     pub(crate) fn set_info(&mut self, session_id: u64, tree_id: u32, request: &SetInfoRequest) -> HandlerResult {
@@ -2242,6 +2277,9 @@ impl Connection {
                         return Err(NtStatus::ACCESS_DENIED.into());
                     }
                     let file = open.file.as_mut().ok_or(NtStatus::INVALID_PARAMETER)?;
+                    if past_the_largest_file(size, 0) {
+                        return Err(NtStatus::INVALID_PARAMETER.into());
+                    }
                     // An allocation smaller than the file truncates it ([MS-FSA] 2.1.5.15.1), at a cluster boundary.
                     let size = if class == FileInformationClass::ALLOCATION {
                         size.checked_next_multiple_of(CLUSTER_SIZE)
@@ -2432,6 +2470,11 @@ impl Connection {
         });
         Ok(Reply::ok(ResponseBody::SetInfo))
     }
+}
+
+/// Whether a range goes beyond what a file can hold: offsets are signed ([MS-FSA] 2.1.5.3, 2.1.5.4).
+fn past_the_largest_file(offset: u64, length: u64) -> bool {
+    offset.checked_add(length).is_none_or(|end| i64::try_from(end).is_err())
 }
 
 fn finish_query(mut buffer: Vec<u8>, variable: bool, max: u32, minimum: usize) -> HandlerResult {
