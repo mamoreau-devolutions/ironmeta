@@ -10,6 +10,7 @@ mod kdc_proxy;
 mod mars;
 mod net;
 mod params;
+mod pipe;
 mod pool;
 mod prepared;
 mod raw;

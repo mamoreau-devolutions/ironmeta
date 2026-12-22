@@ -174,7 +174,8 @@ pub struct ClientConnector {
     host: String,
     /// Canonical (fully qualified) name of `host`, for the default SPN.
     canonical_host: Option<String>,
-    port: u16,
+    /// `None` over a named pipe.
+    port: Option<u16>,
     state: State,
     network: Arc<dyn NetworkClient>,
     sspi: Option<SspiSession>,
@@ -225,7 +226,7 @@ impl ClientConnector {
             config,
             host: host.into(),
             canonical_host: None,
-            port,
+            port: Some(port),
             state: State::Start,
             network: Arc::new(KdcClient),
             sspi: None,
@@ -262,6 +263,13 @@ impl ClientConnector {
     #[must_use]
     pub fn with_tls_transport(mut self, transport_is_tls: bool) -> Self {
         self.transport_is_tls = transport_is_tls;
+        self
+    }
+
+    /// Tells that the server is reached through a named pipe: the default SPN has the instance instead of the port.
+    #[must_use]
+    pub fn with_named_pipe(mut self) -> Self {
+        self.port = None;
         self
     }
 
@@ -488,17 +496,20 @@ impl ClientConnector {
     }
 
     /// SPNs to try, in order: the configured one, or `MSSQLSvc/<host>:<port>` then, for a named instance,
-    /// `MSSQLSvc/<host>:<instance>` (registered instead of the port when the instance uses dynamic ports).
+    /// `MSSQLSvc/<host>:<instance>` (registered instead of the port when the instance uses dynamic ports). Over a
+    /// named pipe, there is no port: `MSSQLSvc/<host>:<instance>`, or `MSSQLSvc/<host>` for the default instance.
     fn default_spns(&self, credentials: &crate::SspiCredentials) -> Vec<String> {
         if let Some(spn) = &credentials.spn {
             return vec![spn.clone()];
         }
         let host = self.canonical_host.as_ref().unwrap_or(&self.host);
-        let mut spns = vec![format!("MSSQLSvc/{host}:{}", self.port)];
-        if let Some(instance) = &self.config.instance {
-            spns.push(format!("MSSQLSvc/{host}:{instance}"));
-        }
-        spns
+        let by_port = self.port.map(|port| format!("MSSQLSvc/{host}:{port}"));
+        let by_instance = match &self.config.instance {
+            Some(instance) => Some(format!("MSSQLSvc/{host}:{instance}")),
+            None if self.port.is_none() => Some(format!("MSSQLSvc/{host}")),
+            None => None,
+        };
+        by_port.into_iter().chain(by_instance).collect()
     }
 
     async fn send_login(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<(State, Step)> {
@@ -861,6 +872,12 @@ mod tests {
 
         let connector = ClientConnector::new(Config::new(), String::from("db"), 1433);
         assert_eq!(connector.default_spns(&sspi(None)), ["MSSQLSvc/db:1433"]);
+        assert_eq!(connector.with_named_pipe().default_spns(&sspi(None)), ["MSSQLSvc/db"]);
+
+        let mut config = Config::new();
+        config.set_server(r"np:db\SALES").unwrap();
+        let connector = ClientConnector::new(config, String::from("db"), 1433).with_named_pipe();
+        assert_eq!(connector.default_spns(&sspi(None)), ["MSSQLSvc/db:SALES"]);
     }
 
     #[test]

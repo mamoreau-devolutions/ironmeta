@@ -3414,3 +3414,55 @@ async fn recovery_follows_a_new_route() {
         .unwrap();
     assert!(row.get::<bool>(0).unwrap());
 }
+
+/// Leads each instance of the named pipe `path` to the server.
+#[cfg(windows)]
+fn serve_pipe(server: &ServerHandle, path: String) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let address = server.server().replace(',', ":");
+    let mut pipe = ServerOptions::new().create(&path).unwrap();
+    tokio::spawn(async move {
+        while pipe.connect().await.is_ok() {
+            let mut client = core::mem::replace(&mut pipe, ServerOptions::new().create(&path).unwrap());
+            let address = address.clone();
+            tokio::spawn(async move {
+                let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+                tcp.set_nodelay(true).unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut tcp).await;
+            });
+        }
+    });
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn named_pipes() {
+    let server = start_with(numbers(), |config| config.acceptor.mars = true).await;
+    let instance = format!("SELFTEST{}", std::process::id());
+    serve_pipe(&server, format!(r"\\.\pipe\MSSQL${instance}\sql\query"));
+
+    let machine = std::env::var("COMPUTERNAME").unwrap();
+    for name in [
+        format!(r"(local)\{instance}"),
+        format!(r".\{}", instance.to_lowercase()),
+        format!(r"{machine}\{instance}"),
+        format!(r"lpc:.\{instance}"),
+        format!(r"np:\\.\pipe\MSSQL${instance}\sql\query"),
+    ] {
+        for mode in [EncryptionMode::Off, EncryptionMode::On, EncryptionMode::Strict] {
+            for mars in [false, true] {
+                let mut config = config(&server, mode);
+                config.set_server(&name).unwrap();
+                config.mars = mars;
+                config.packet_size = 32767;
+                let mut client = Client::connect(config).await.unwrap();
+                // A large request, then an interrupted one.
+                let long = format!("SELECT {}7", "0".repeat(100_000));
+                assert_eq!(scalar_i32(&mut client, &long).await, 7, "{name} {mode:?} {mars}");
+                assert_eq!(scalar_i32(&mut client, "SELECT 8").await, 8);
+                client.close().await.unwrap();
+            }
+        }
+    }
+}

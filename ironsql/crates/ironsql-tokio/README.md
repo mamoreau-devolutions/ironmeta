@@ -7,6 +7,9 @@ Asynchronous SQL Server client built on [Tokio], the sans-I/O `ironsql-connector
 - Queries with parameters (`sp_executesql`), multiple result sets, stored procedures with output parameters
 - Transactions (transaction manager requests), attention/cancellation and timeouts
 - Bulk insert, table-valued parameters, routing (Azure SQL gateway, read-only routing), SQL Browser
+- Named pipes, on Windows: an instance of this computer given without a port is reached through its pipe first, then
+  TCP. SQL Server always has that pipe for local clients, even with TCP/IP and Named Pipes off, as SQL Server Express is
+  installed. `np:` names a pipe of any computer, and `lpc:` (shared memory, whose protocol is not public) means the pipe
 - MARS sessions (`Client::new_session`) and connection pooling (`Pool`)
 
 ## Microsoft Entra ID

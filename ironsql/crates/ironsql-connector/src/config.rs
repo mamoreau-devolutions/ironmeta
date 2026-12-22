@@ -46,6 +46,18 @@ impl FromStr for EncryptionMode {
     }
 }
 
+/// How the server is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqlTransport {
+    /// TCP. For an instance of this computer given without a port, its named pipe first: SQL Server Express has
+    /// nothing else when it is installed.
+    #[default]
+    Auto,
+    Tcp,
+    /// The named pipe of [`Config::effective_pipe_name`]. A driver connects to it on Windows only.
+    NamedPipe,
+}
+
 /// Whether the application only reads (`ApplicationIntent=ReadOnly`), used for Always On read-only routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplicationIntent {
@@ -263,6 +275,9 @@ pub struct Config {
     pub port: Option<u16>,
     /// Named instance (`host\instance`).
     pub instance: Option<String>,
+    pub transport: SqlTransport,
+    /// The named pipe, without `\\host\pipe\`. When `None`, that of the instance.
+    pub pipe_name: Option<String>,
     /// Initial database.
     pub database: Option<String>,
     pub credentials: Credentials,
@@ -314,6 +329,8 @@ impl Default for Config {
             host: String::from("localhost"),
             port: None,
             instance: None,
+            transport: SqlTransport::default(),
+            pipe_name: None,
             database: None,
             credentials: Credentials::default(),
             encryption: EncryptionMode::default(),
@@ -351,6 +368,8 @@ impl Config {
         self.host.clone_from(&routing.host);
         self.port = Some(routing.port);
         self.instance = None;
+        self.transport = SqlTransport::Tcp;
+        self.pipe_name = None;
         if let Some(database) = routing.database.as_ref().filter(|d| !d.is_empty()) {
             self.database = Some(database.clone());
         }
@@ -370,7 +389,8 @@ impl Config {
     /// `Channel Binding`, `SSPI Library` (`auto`, `sspi-rs`, `system`), `Encrypt`, `TrustServerCertificate`, `HostNameInCertificate`, `ServerCertificate`,
     /// `Application Name`/`App`, `Workstation ID`/`WSID`, `Current Language`/`Language`, `Packet Size`,
     /// `ApplicationIntent`, `Connect Timeout`/`Connection Timeout`/`Timeout`, `Access Token`,
-    /// `MultipleActiveResultSets`/`MARS Connection`, `ConnectRetryCount` (0 to 255), `ConnectRetryInterval`
+    /// `Network Library`/`Network`/`Net` (`dbmssocn` for TCP, `dbnmpntw` for named pipes, unless the server says
+    /// which), `MultipleActiveResultSets`/`MARS Connection`, `ConnectRetryCount` (0 to 255), `ConnectRetryInterval`
     /// (seconds, 1 to 60), `MultiSubnetFailover`.
     /// Unknown keys are ignored. The last value of a key wins, whichever of its names is used, and an empty one
     /// (`Encrypt=;`) stands for the default, except for `Server Certificate SHA256`, where it is an error.
@@ -388,6 +408,7 @@ impl Config {
         let mut channel_binding = None;
         let mut backend = SspiBackend::default();
         let mut access_token = None;
+        let mut network_library = SqlTransport::Auto;
 
         for (key, value) in parse_pairs(s)? {
             match canonical_key(&key).as_str() {
@@ -438,6 +459,13 @@ impl Config {
                         .parse()
                         .map_err(|_| ConnectorError::config(format!("invalid packet size `{value}`")))?;
                 }
+                "networklibrary" | "network" | "net" => {
+                    network_library = match value.to_ascii_lowercase().as_str() {
+                        "dbmssocn" => SqlTransport::Tcp,
+                        "dbnmpntw" | "dbmslpcn" => SqlTransport::NamedPipe,
+                        other => return Err(ConnectorError::config(format!("unknown Network Library `{other}`"))),
+                    };
+                }
                 "applicationintent" => {
                     config.application_intent = match value.to_ascii_lowercase().as_str() {
                         "readonly" => ApplicationIntent::ReadOnly,
@@ -470,6 +498,10 @@ impl Config {
                 "multisubnetfailover" => config.multi_subnet_failover = parse_bool(&key, &value, false)?,
                 _ => tracing::debug!(key, "ignoring unknown connection string key"),
             }
+        }
+
+        if config.transport == SqlTransport::Auto {
+            config.transport = network_library;
         }
 
         let entra = authentication.as_deref().and_then(EntraMethod::from_keyword);
@@ -520,15 +552,40 @@ impl Config {
         Ok(config)
     }
 
-    /// Sets host, instance and port from a `Server` value: `[tcp:]host[\instance][,port]`.
+    /// Sets host, instance, port and transport from a `Server` value: `[tcp:]host[\instance][,port]`, or a named
+    /// pipe, `np:\\host\pipe\name`, `np:host\instance` or `lpc:host\instance`.
     pub fn set_server(&mut self, value: &str) -> ConnectorResult<()> {
         let mut value = value.trim();
+        let mut transport = SqlTransport::Auto;
         if let Some(rest) = strip_prefix_ignore_case(value, "tcp:") {
-            value = rest;
+            value = rest.trim();
+            transport = SqlTransport::Tcp;
+        } else if let Some(rest) =
+            strip_prefix_ignore_case(value, "np:").or_else(|| strip_prefix_ignore_case(value, "lpc:"))
+        {
+            // `lpc` is shared memory, whose protocol is not public. The instance's pipe is as local.
+            value = rest.trim();
+            transport = SqlTransport::NamedPipe;
         } else if value.contains(':') && !value.starts_with('[') && value.matches(':').count() == 1 {
             return Err(ConnectorError::config(format!(
-                "unsupported protocol in server `{value}` (only tcp is supported)"
+                "unsupported protocol in server `{value}` (tcp, np or lpc)"
             )));
+        }
+
+        if let Some(path) = value.strip_prefix(r"\\") {
+            let mut parts = path.splitn(3, '\\');
+            let (Some(host), Some(pipe), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(invalid_pipe());
+            };
+            if !pipe.eq_ignore_ascii_case("pipe") || name.is_empty() {
+                return Err(invalid_pipe());
+            }
+            self.host = local_host(host);
+            self.port = None;
+            self.instance = None;
+            self.transport = SqlTransport::NamedPipe;
+            self.pipe_name = Some(name.to_owned());
+            return Ok(());
         }
 
         let (rest, port) = match value.rsplit_once(',') {
@@ -548,19 +605,39 @@ impl Config {
         };
 
         let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-        self.host = match host {
-            "." | "(local)" | "" => String::from("localhost"),
-            other => other.to_owned(),
-        };
+        self.host = local_host(host);
         self.instance = instance.filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("MSSQLSERVER"));
         self.port = port;
+        self.transport = transport;
+        self.pipe_name = None;
         Ok(())
+    }
+
+    /// The named pipe to connect to, without `\\host\pipe\`: the given one, or that of the instance.
+    pub fn effective_pipe_name(&self) -> String {
+        match (&self.pipe_name, &self.instance) {
+            (Some(name), _) => name.clone(),
+            (None, Some(instance)) => format!(r"MSSQL${}\sql\query", instance.to_ascii_uppercase()),
+            (None, None) => String::from(r"sql\query"),
+        }
     }
 
     /// Host name to validate the server certificate against.
     pub fn tls_server_name(&self) -> &str {
         self.host_name_in_certificate.as_deref().unwrap_or(&self.host)
     }
+}
+
+/// The host of a `Server` value, whose names for this computer are all `localhost`.
+fn local_host(host: &str) -> String {
+    match host {
+        "." | "(local)" | "" => String::from("localhost"),
+        other => other.to_owned(),
+    }
+}
+
+fn invalid_pipe() -> ConnectorError {
+    ConnectorError::config(r"a named pipe is given as \\host\pipe\name")
 }
 
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -867,5 +944,65 @@ mod tests {
         assert_eq!(SspiBackend::Auto.resolve(&with_user), SspiBackend::Portable);
         assert_eq!("sspi-rs".parse::<SspiBackend>().unwrap(), SspiBackend::Portable);
         assert!("openssl".parse::<SspiBackend>().is_err());
+    }
+
+    #[test]
+    fn servers_by_named_pipe() {
+        for (server, host, instance, transport, pipe) in [
+            (
+                r"np:\\.\pipe\MSSQL$SALES\sql\query",
+                "localhost",
+                None,
+                SqlTransport::NamedPipe,
+                r"MSSQL$SALES\sql\query",
+            ),
+            (
+                r"\\db\pipe\sql\query",
+                "db",
+                None,
+                SqlTransport::NamedPipe,
+                r"sql\query",
+            ),
+            (
+                r"lpc:.\sqlexpress",
+                "localhost",
+                Some("sqlexpress"),
+                SqlTransport::NamedPipe,
+                r"MSSQL$SQLEXPRESS\sql\query",
+            ),
+            ("np:db", "db", None, SqlTransport::NamedPipe, r"sql\query"),
+            (
+                r"db\SALES",
+                "db",
+                Some("SALES"),
+                SqlTransport::Auto,
+                r"MSSQL$SALES\sql\query",
+            ),
+            ("tcp:db", "db", None, SqlTransport::Tcp, r"sql\query"),
+        ] {
+            let config = Config::from_connection_string(&format!("Server={server}")).unwrap();
+            assert_eq!(
+                (
+                    config.host.as_str(),
+                    config.instance.as_deref(),
+                    config.port,
+                    config.transport
+                ),
+                (host, instance, None, transport),
+                "{server}"
+            );
+            assert_eq!(config.effective_pipe_name(), pipe, "{server}");
+        }
+        for server in [r"\\db", r"\\db\share\x", r"np:\\db\pipe\", "http:db"] {
+            assert!(
+                Config::from_connection_string(&format!("Server={server}")).is_err(),
+                "{server}"
+            );
+        }
+
+        let transport = |s: &str| Config::from_connection_string(s).unwrap().transport;
+        assert_eq!(transport("Network Library=dbnmpntw;Server=db"), SqlTransport::NamedPipe);
+        assert_eq!(transport("Server=tcp:db;Network Library=dbnmpntw"), SqlTransport::Tcp);
+        assert!(Config::from_connection_string("Network Library=dbmsrpcn").is_err());
     }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 use ironsql_connector::column_encryption::{
     ColumnEncryption, ParameterEncryption, describe_parameter_encryption, executesql_statement,
 };
-use ironsql_connector::config::DEFAULT_PORT;
+use ironsql_connector::config::{DEFAULT_PORT, SqlTransport};
 use ironsql_connector::{
     ClientConnector, Config, ConnectionResult, Credentials, EncryptionMode, SessionRecovery, SspiCredentials, Step,
 };
@@ -29,7 +29,7 @@ use crate::params::{ToSql, sp_executesql};
 use crate::prepared::{PendingPrepare, PreparedHandle};
 use crate::stream::{ExecuteResult, QueryItem, QueryStream};
 use crate::transport::{BoxedStream, PacketIo, Stream, Transport};
-use crate::{Error, Result, browser, net};
+use crate::{Error, Result, browser, net, pipe};
 
 /// Reads the token stream of the current response, packet by packet.
 #[derive(Debug, Default)]
@@ -962,17 +962,8 @@ where
 {
     let mut redirections = 0u8;
     loop {
-        let port = match (config.port, &config.instance) {
-            (Some(port), _) => port,
-            (None, Some(instance)) => {
-                browser::resolve_instance_port(&config.host, instance, Duration::from_secs(5)).await?
-            }
-            (None, None) => DEFAULT_PORT,
-        };
-
-        tracing::debug!(host = %config.host, port, "connecting");
-        let tcp = net::connect(&config.host, port, config.multi_subnet_failover).await?;
-        let (io, info) = handshake(BoxedStream::new(tcp), config.clone(), port, token_provider, recovery).await?;
+        let (stream, port) = open(&config).await?;
+        let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery).await?;
 
         let Some(routing) = &info.routing else {
             return Ok((io, info, config));
@@ -986,6 +977,33 @@ where
     }
 }
 
+/// Connects to the server. The port is `None` over a named pipe.
+async fn open(config: &Config) -> Result<(BoxedStream, Option<u16>)> {
+    let local_pipe = cfg!(windows)
+        && config.transport == SqlTransport::Auto
+        && config.port.is_none()
+        && pipe::is_local(&config.host);
+    if config.transport == SqlTransport::NamedPipe || local_pipe {
+        tracing::debug!(host = %config.host, pipe = config.effective_pipe_name(), "connecting");
+        match pipe::connect(config).await {
+            Ok(pipe) => return Ok((pipe, None)),
+            Err(error) if local_pipe => tracing::debug!(%error, "no named pipe, trying TCP"),
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let port = match (config.port, &config.instance) {
+        (Some(port), _) => port,
+        (None, Some(instance)) => {
+            browser::resolve_instance_port(&config.host, instance, Duration::from_secs(5)).await?
+        }
+        (None, None) => DEFAULT_PORT,
+    };
+    tracing::debug!(host = %config.host, port, "connecting");
+    let tcp = net::connect(&config.host, port, config.multi_subnet_failover).await?;
+    Ok((BoxedStream::new(tcp), Some(port)))
+}
+
 /// Runs the connection sequence over a stream the caller opened; routing is an error.
 pub(crate) async fn handshake_over<F, Fut>(
     stream: BoxedStream,
@@ -997,7 +1015,7 @@ where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    let port = config.port.unwrap_or(DEFAULT_PORT);
+    let port = (config.transport != SqlTransport::NamedPipe).then(|| config.port.unwrap_or(DEFAULT_PORT));
     let (io, info) = handshake(stream, config.clone(), port, token_provider, recovery).await?;
     if let Some(routing) = &info.routing {
         return Err(Error::Protocol(format!(
@@ -1012,7 +1030,7 @@ where
 pub(crate) async fn handshake<F, Fut>(
     tcp: BoxedStream,
     config: Config,
-    port: u16,
+    port: Option<u16>,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
 ) -> Result<(PacketIo, ConnectionResult)>
@@ -1049,9 +1067,13 @@ where
     };
 
     let host = config.host.clone();
-    let mut connector = ClientConnector::new(config, host.clone(), port).with_network_client(Arc::new(
-        crate::kdc_proxy::KdcNetworkClient::new(kdc_proxy_ca, kdc_proxy_exclude_system_roots),
-    ));
+    let mut connector =
+        ClientConnector::new(config, host.clone(), port.unwrap_or(DEFAULT_PORT)).with_network_client(Arc::new(
+            crate::kdc_proxy::KdcNetworkClient::new(kdc_proxy_ca, kdc_proxy_exclude_system_roots),
+        ));
+    if port.is_none() {
+        connector = connector.with_named_pipe();
+    }
     if let Some(data) = recovery {
         connector = connector.with_session_recovery(data.to_vec());
     }
