@@ -143,7 +143,8 @@ DCOM:
 
 WinRM server:
 
-- No Kerberos server: such clients get a 401. NTLM works, under Negotiate or not.
+- A Kerberos client whose account has no domain must be of the realm of the service (`WinRmServerOptions.KerberosKey`). Rust
+  takes the user of that name in any realm.
 - A failed authentication gives 401, where Rust gives 500; what is not one HTTP request gives 400, 413, 431 or 501, and closes
   the connection.
 - A client that closes its side of the connection cancels its request.

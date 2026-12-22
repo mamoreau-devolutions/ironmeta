@@ -11,7 +11,7 @@ namespace Devolutions.IronWmi.WinRm.Server;
 /// </summary>
 /// <remarks>
 /// Over HTTP the messages must be encrypted, and over HTTPS TLS protects them. Clients authenticate with NTLM, alone or
-/// in SPNEGO, or with Basic when it is allowed. Kerberos is refused (401), unless the security context factory accepts it.
+/// in SPNEGO, with Kerberos when there is a <see cref="WinRmServerOptions.KerberosKey"/>, or with Basic when it is allowed.
 /// </remarks>
 public sealed class WinRmServer
 {

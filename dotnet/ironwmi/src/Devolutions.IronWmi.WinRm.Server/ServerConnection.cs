@@ -207,6 +207,11 @@ internal sealed class ServerConnection : IDisposable
             {
                 Package = scheme == Kerberos ? SecurityPackage.Kerberos : SecurityPackage.Negotiate,
                 Accounts = _options.Accounts,
+                KerberosKey = _options.KerberosKey,
+                NetBiosDomainName = _options.NetBiosDomainName,
+                NetBiosComputerName = _options.NetBiosComputerName,
+                DnsDomainName = _options.DnsDomainName,
+                DnsComputerName = _options.DnsComputerName,
                 ChannelBinding = _channelBinding,
                 RequireChannelBinding = _options.RequireChannelBinding && _isTls,
             });
@@ -223,8 +228,11 @@ internal sealed class ServerConnection : IDisposable
                 throw new SecurityContextException(SecurityError.LogonDenied, "the client has no name");
             }
 
-            var method = _security.PackageName == Kerberos ? AuthenticationMethod.Kerberos : AuthenticationMethod.Ntlm;
-            client = ClientIdentity.Of(name, _options.Accounts, method, out _);
+            // A ticket proves who the client is, not that it may come in.
+            client = _security.PackageName == Kerberos
+                ? ClientIdentity.OfPrincipal(name, _options)
+                    ?? throw new SecurityContextException(SecurityError.LogonDenied, "the Kerberos client has no account here")
+                : ClientIdentity.Of(name, _options.Accounts, AuthenticationMethod.Ntlm, out _);
         }
         catch (Exception e) when (e is SecurityContextException or NotSupportedException)
         {
@@ -411,6 +419,11 @@ internal sealed class ServerConnection : IDisposable
     private ValueTask ChallengeAsync()
     {
         var headers = new List<(string, string)> { ("WWW-Authenticate", Negotiate) };
+        if (_options.KerberosKey is not null)
+        {
+            headers.Add(("WWW-Authenticate", Kerberos));
+        }
+
         if (_isBasicAllowed)
         {
             headers.Add(("WWW-Authenticate", "Basic realm=\"WSMAN\""));

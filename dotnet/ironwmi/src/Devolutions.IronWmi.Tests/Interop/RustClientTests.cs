@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.Proxy;
 using Devolutions.IronWmi.Server;
@@ -28,11 +30,14 @@ public class RustClientTests
             RequireChannelBinding = certificates is not null,
         };
 
-    private static async Task<(int Code, string Output)> RunAsync(int port, string password, params string[] arguments)
+    private static async Task<(int Code, string Output)> RunAsync(int port, string password, params string[] arguments) =>
+        await RunAsync($"127.0.0.1:{port}", password, arguments);
+
+    private static async Task<(int Code, string Output)> RunAsync(string host, string password, string[] arguments)
     {
         var program = Environment.GetEnvironmentVariable("IRONWMI_TEST_RUST_CLI");
         Skip.If(string.IsNullOrEmpty(program), "IRONWMI_TEST_RUST_CLI is not set");
-        var start = new ProcessStartInfo(program!, [arguments[0], $"127.0.0.1:{port}", .. arguments[1..]])
+        var start = new ProcessStartInfo(program!, [arguments[0], host, .. arguments[1..]])
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -116,6 +121,40 @@ public class RustClientTests
         using var certificates = isTls ? new Certificates() : null;
         await using var server = new TestServer(new WmiService(Repository()), Options(certificates));
         await CommandsAsync(server, certificates, authentication);
+    }
+
+    [SkippableTheory]
+    [InlineData("alice", "kerberos", true)]
+    [InlineData("alice", "negotiate", true)]
+    [InlineData("bob", "kerberos", false)]
+    public async Task Kerberos(string account, string authentication, bool isAccepted)
+    {
+        var key = new KerberosServiceKey
+        {
+            ServicePrincipalName = "HTTP/localhost",
+            Realm = TestKdc.Realm,
+            Account = new("svc-winrm", "service secret"),
+        };
+        var failures = new ConcurrentQueue<Exception>();
+        await using var kdc = new TestKdc { Service = key };
+        await using var server = new TestServer(new WmiService(Repository()), new WinRmServerOptions
+        {
+            Accounts = [new(account, "unrelated", TestKdc.Realm)],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            KerberosKey = key,
+            OnFailure = failures.Enqueue,
+        });
+
+        // By name: the client negotiates NTLM with an address.
+        var (code, output) = await RunAsync(
+            $"localhost:{server.Port}",
+            TestKdc.Client.Password,
+            [
+                "query", "SELECT * FROM Win32_OperatingSystem", "-u", $"{TestKdc.Client.UserName}@{TestKdc.Realm}",
+                "-t", "winrm", "--auth", authentication, "--kdc", kdc.Url.ToString().TrimEnd('/'),
+            ]);
+        Assert.True(isAccepted == (code == 0), $"{output}{string.Join('\n', failures)}");
+        Assert.Equal(isAccepted, output.Contains("ironwmi test OS", StringComparison.Ordinal));
     }
 
     [SkippableTheory]

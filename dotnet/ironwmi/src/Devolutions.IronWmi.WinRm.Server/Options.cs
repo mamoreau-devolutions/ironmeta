@@ -12,15 +12,41 @@ public sealed class WinRmServerOptions
 
     /// <summary>
     /// The accounts of the clients, with their passwords. An account without a domain accepts any domain, and a client may
-    /// leave its domain out.
+    /// leave its domain out. Clients of Kerberos need an account too: see <see cref="KerberosKey"/>.
     /// </summary>
     public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
 
     /// <summary>
     /// Creates the security contexts: <c>SspiSecurityContextFactory.Instance</c> of
-    /// <c>Devolutions.IronMeta.Security</c> outside tests, which accepts NTLM only, alone or in SPNEGO.
+    /// <c>Devolutions.IronMeta.Security</c> outside tests.
     /// </summary>
     public required ISecurityContextFactory SecurityContextFactory { get; init; }
+
+    /// <summary>
+    /// The service that Kerberos clients ask for, <c>HTTP/server.example.com</c>, and its account; null to accept NTLM only.
+    /// For a proxy, the name is the one by which clients reach the proxy.
+    /// </summary>
+    /// <remarks>
+    /// A ticket is not enough: the client must also be one of <see cref="Accounts"/>, whose password Kerberos does not check.
+    /// The domain of the account is the realm of the client, or for clients of this service's realm its first label or
+    /// <see cref="NetBiosDomainName"/>. An account without a domain accepts this service's realm only: the user of that name in
+    /// a trusted realm is someone else.
+    /// </remarks>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>
+    /// The names of this server that an NTLM client gets, before it has authenticated; each null to send an empty one.
+    /// </summary>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsComputerName { get; init; }
 
     /// <summary>The server's certificate, for HTTPS.</summary>
     public SslStreamCertificateContext? Certificate { get; init; }

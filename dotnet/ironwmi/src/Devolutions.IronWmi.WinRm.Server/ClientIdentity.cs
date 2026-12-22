@@ -11,7 +11,7 @@ public enum AuthenticationMethod
     /// <summary>NTLM, alone or inside SPNEGO.</summary>
     Ntlm,
 
-    /// <summary>Kerberos, with a security context factory that accepts it.</summary>
+    /// <summary>Kerberos, alone or inside SPNEGO.</summary>
     Kerberos,
 }
 
@@ -70,6 +70,46 @@ public sealed record ClientIdentity(string User, string? Domain, AuthenticationM
 
         account = null;
         return new ClientIdentity(user, domain.Length == 0 ? null : domain, method);
+    }
+
+    /// <summary>
+    /// The identity of the Kerberos client <paramref name="principal"/>, <c>user@REALM</c>, or null when it has no account:
+    /// see <see cref="WinRmServerOptions.KerberosKey"/>.
+    /// </summary>
+    internal static ClientIdentity? OfPrincipal(string principal, WinRmServerOptions options)
+    {
+        var at = principal.LastIndexOf('@');
+        if (at <= 0 || at == principal.Length - 1)
+        {
+            return null;
+        }
+
+        var (user, realm) = (principal[..at], principal[(at + 1)..]);
+        var isOwnRealm = Same(realm, options.KerberosKey?.Realm);
+        foreach (var candidate in options.Accounts)
+        {
+            var (accountUser, domain) = candidate.Domain.Length == 0
+                ? Split(candidate.UserName)
+                : (candidate.UserName, candidate.Domain);
+            if (domain.Length == 0 && accountUser.LastIndexOf('@') is > 0 and var separator)
+            {
+                (accountUser, domain) = (accountUser[..separator], accountUser[(separator + 1)..]);
+            }
+
+            if (Same(user, accountUser)
+                && (Same(realm, domain)
+                    || (isOwnRealm
+                        && (domain.Length == 0
+                            || Same(domain, options.NetBiosDomainName)
+                            || Same(domain, realm.Split('.')[0])))))
+            {
+                return new ClientIdentity(accountUser, realm, AuthenticationMethod.Kerberos);
+            }
+        }
+
+        return null;
+
+        static bool Same(string text, string? other) => text.Equals(other, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>A domain that either side leaves out matches any.</summary>
