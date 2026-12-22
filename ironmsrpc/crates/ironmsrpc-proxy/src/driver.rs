@@ -569,6 +569,15 @@ enum Part {
     Closed,
 }
 
+/// How a wait for the server ended.
+enum Attended<T> {
+    Done(T),
+    /// The client orphaned the call.
+    Aborted,
+    /// The client closed the connection.
+    Closed,
+}
+
 impl Inbound<'_> {
     /// The next event to handle.
     fn pop(&mut self) -> Option<Event> {
@@ -603,16 +612,35 @@ impl Inbound<'_> {
     /// Waits for the server while reading the client: `None` if the client closes the connection first, which
     /// abandons what the server was asked for.
     async fn attend<T>(&mut self, server: impl Future<Output = T>) -> Result<Option<T>, ProxyError> {
+        Ok(match self.attend_unless(None, server).await? {
+            Attended::Done(answer) => Some(answer),
+            Attended::Aborted | Attended::Closed => None,
+        })
+    }
+
+    /// The same, until the client orphans call `call_id`.
+    async fn attend_unless<T>(
+        &mut self,
+        call_id: Option<u32>,
+        server: impl Future<Output = T>,
+    ) -> Result<Attended<T>, ProxyError> {
         let mut server = core::pin::pin!(server);
         loop {
+            if self
+                .pending
+                .iter()
+                .any(|event| matches!(event, Event::StreamAborted { call_id: id } if Some(*id) == call_id))
+            {
+                return Ok(Attended::Aborted);
+            }
             // A client that sends too much ahead waits.
             let listen = self.waiting <= MAX_WAITING;
             tokio::select! {
                 biased;
-                answer = &mut server => return Ok(Some(answer)),
+                answer = &mut server => return Ok(Attended::Done(answer)),
                 pdu = self.read(), if listen => match pdu? {
                     Some(pdu) => self.take(&pdu)?,
-                    None => return Ok(None),
+                    None => return Ok(Attended::Closed),
                 },
             }
         }
@@ -721,7 +749,7 @@ impl Inbound<'_> {
                         }
                     }
                     match sent.and_then(|()| request.finish(&[])) {
-                        Ok(response) => return self.relay_response(response, call, writer).await.map(Some),
+                        Ok(response) => return self.relay_response(response, call, writer).await,
                         Err(error) => outbound_status(&error),
                     }
                 }
@@ -744,20 +772,23 @@ impl Inbound<'_> {
         Ok(Some(Err(status)))
     }
 
-    /// Sends the response of a streamed call to the client as its fragments come from the server.
+    /// Sends the response of a streamed call to the client as its fragments come from the server: `None` if the client
+    /// abandoned it.
     async fn relay_response<S: Transport, W: TransportWriter>(
         &mut self,
         mut response: StreamingResponse<'_, S>,
         call: &IncomingCall,
         writer: &mut W,
-    ) -> Result<Result<(), u32>, ProxyError> {
+    ) -> Result<Option<Result<(), u32>>, ProxyError> {
         let protocol = |e: ironmsrpc_server::ServerError| ProxyError::Protocol(e.to_string());
         let mut stream = self.connection.start_response(call);
         let (fragments, result) = loop {
-            let part = self
-                .attend(response.next())
-                .await?
-                .ok_or(ProxyError::Transport(Error::Closed))?;
+            let part = match self.attend_unless(Some(call.call_id), response.next()).await? {
+                Attended::Done(part) => part,
+                // Dropped, the outbound call is abandoned too.
+                Attended::Aborted => return Ok(None),
+                Attended::Closed => return Err(ProxyError::Transport(Error::Closed)),
+            };
             match part {
                 Ok(Some(part)) => {
                     for fragment in self.connection.response_part(&mut stream, &part).map_err(protocol)? {
@@ -778,7 +809,7 @@ impl Inbound<'_> {
         for fragment in fragments {
             writer.send(&fragment).await?;
         }
-        Ok(result)
+        Ok(Some(result))
     }
 }
 

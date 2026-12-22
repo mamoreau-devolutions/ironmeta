@@ -164,7 +164,8 @@ internal sealed class EchoService(SyntaxId syntax) : IRpcService
 
     private async Task SendEndlesslyAsync(StubOutput output)
     {
-        while (await output.SendAsync(new byte[8]))
+        // Each part is more than a fragment: some of it is sent at once.
+        while (await output.SendAsync(new byte[8000]))
         {
             await Task.Delay(1);
         }

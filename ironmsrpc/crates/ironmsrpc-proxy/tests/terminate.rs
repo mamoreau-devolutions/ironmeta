@@ -11,8 +11,8 @@ use std::time::Duration;
 use ironmsrpc_connector::{BindConfig, Binder};
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_pdu::{AuthLevel, Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId, status};
-use ironmsrpc_proxy::{AllowAll, Filter, Policy, ProxyError, reoriginate_to};
-use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services};
+use ironmsrpc_proxy::{AllowAll, Filter, Policy, ProxyError, RequestInfo, Verdict, reoriginate_to};
+use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, StubInput, StubOutput};
 use ironmsrpc_tokio::{RpcClient, StreamTransport};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::task::JoinHandle;
@@ -21,6 +21,8 @@ const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 
 const OP_ECHO: u16 = 0;
 /// Answers once the server is released.
 const OP_WAIT: u16 = 1;
+/// Streams its answer until the client leaves, or only its start when the request is not empty.
+const OP_ENDLESS: u16 = 2;
 const LONG: Duration = Duration::from_secs(20);
 const SOON: Duration = Duration::from_millis(200);
 
@@ -39,6 +41,30 @@ impl Service for Echo {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(stub.to_vec())
+    }
+
+    fn streams(&self, opnum: u16) -> bool {
+        opnum == OP_ENDLESS
+    }
+
+    fn call_streaming(
+        &self,
+        _: &CallInfo<'_>,
+        _: u16,
+        input: &mut StubInput,
+        output: &mut StubOutput,
+    ) -> Result<(), u32> {
+        let silent = input.any(|part| !part.is_empty());
+        // Several fragments: the server and the proxy each keep the last one they have.
+        output.send(vec![1; 20_000]);
+        let start = std::time::Instant::now();
+        while start.elapsed() < LONG
+            && !self.released.load(Ordering::SeqCst)
+            && (silent || output.send(vec![1; 20_000]))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
     }
 }
 
@@ -240,4 +266,61 @@ async fn a_client_that_leaves_ends_its_call() {
     let ended = tokio::time::timeout(Duration::from_secs(5), proxy).await;
     echo.released.store(true, Ordering::SeqCst);
     assert!(ended.is_ok(), "the proxy waits for the server");
+}
+
+/// The client gives up on the answer of a call whose request it sent whole. The proxy took no notice: the call went on for
+/// ever, and the next ones waited for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_not_wanted_ends() {
+    let server = start_server(Arc::default());
+    let (mut client, ..) = connect(move || server.connect_in_memory(), AllowAll).await;
+    client.fragment(2, OP_ENDLESS, PfcFlags::SINGLE_FRAG, b"").await;
+    assert!(matches!(client.answer().await, (2, Ok(_))));
+    client.send(&Pdu::new(2, PduBody::Orphaned)).await;
+    client.fragment(3, OP_ECHO, PfcFlags::SINGLE_FRAG, b"next").await;
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let answer = client.answer().await;
+            if answer.0 == 3 {
+                break answer.1;
+            }
+        }
+    });
+    assert_eq!(next.await.expect("the call ended"), Ok(b"next".to_vec()));
+}
+
+/// Denies all but [`OP_ENDLESS`], and leaves its stub to stream.
+struct StreamsOnly;
+
+impl Filter for StreamsOnly {
+    fn on_request(&mut self, request: &RequestInfo, _: Option<&[u8]>) -> Verdict {
+        if request.opnum == OP_ENDLESS {
+            Verdict::Allow
+        } else {
+            Verdict::deny()
+        }
+    }
+}
+
+/// The same when the server has nothing more to say: the proxy denies the next call meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_answer_that_is_not_wanted_ends() {
+    let echo = Arc::new(Echo::default());
+    let server = start_server(Arc::clone(&echo));
+    let (mut client, ..) = connect(move || server.connect_in_memory(), StreamsOnly).await;
+    client.fragment(2, OP_ENDLESS, PfcFlags::SINGLE_FRAG, b"silent").await;
+    assert!(matches!(client.answer().await, (2, Ok(_))));
+    client.send(&Pdu::new(2, PduBody::Orphaned)).await;
+    client.fragment(3, OP_WAIT, PfcFlags::SINGLE_FRAG, b"").await;
+    let next = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let answer = client.answer().await;
+            if answer.0 == 3 {
+                break answer.1;
+            }
+        }
+    });
+    let next = next.await;
+    echo.released.store(true, Ordering::SeqCst);
+    assert_eq!(next.expect("the call ended"), Err(status::ERROR_ACCESS_DENIED));
 }

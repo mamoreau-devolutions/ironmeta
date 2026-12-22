@@ -135,7 +135,8 @@ pub enum Event {
     /// More stub data of a streaming call's request; `last` ends it.
     StreamPart { call_id: u32, stub: Vec<u8>, last: bool },
     /// A streaming call ends without its response: the client orphaned it, or its verification trailer failed (a
-    /// fault follows then).
+    /// fault follows then). An orphaned call whose request was whole gives one too, streaming or not, answered or not:
+    /// ignore it then, unless its answer is still being sent.
     StreamAborted { call_id: u32 },
     /// Refuse this call: send what [`ServerConnection::refuse`] returns. It is protected then, and not before, as the
     /// PDUs of an association are numbered in the order they are sent.
@@ -312,9 +313,10 @@ impl ServerConnection {
                     // The client asks for the call to end early, and waits for its answer: it goes on.
                     PduBody::CoCancel => Ok(Vec::new()),
                     PduBody::Orphaned => {
-                        // The call is abandoned; its fragments so far are dropped.
+                        // The call is abandoned; its fragments so far are dropped. One whose request is whole may be
+                        // streaming its answer.
                         let partial = self.partial.remove(&call_id);
-                        Ok(if partial.is_some_and(|p| p.streaming) {
+                        Ok(if partial.is_none_or(|p| p.streaming) {
                             vec![Event::StreamAborted { call_id }]
                         } else {
                             Vec::new()

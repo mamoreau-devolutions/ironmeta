@@ -253,6 +253,26 @@ public class ServerConnectionTests
         await _echo.Left.Task.WaitAsync(EchoService.Limit);
     }
 
+    /// <summary>
+    /// The client gives up on the answer of a call whose request it sent whole. The server took no notice: the call went on for
+    /// ever, and the next ones of the connection waited for it.
+    /// </summary>
+    [Fact]
+    public async Task AStreamingCallLearnsThatItsAnswerIsNotWanted()
+    {
+        await using var rpc = await TestServer.ConnectAsync(_echo);
+        for (var i = 0; i < 3; i++)
+        {
+            await using var call = await rpc.StartCallAsync(EchoService.First, EchoService.Endless);
+            await call.FinishAsync();
+            Assert.NotNull(await call.ReadAsync().WaitAsync(EchoService.Limit));
+        }
+
+        await _echo.Left.Task.WaitAsync(EchoService.Limit);
+        var answer = rpc.CallAsync(EchoService.First, EchoService.Echo, new byte[] { 1 });
+        Assert.Equal([1], await answer.WaitAsync(EchoService.Limit));
+    }
+
     private static Bind CreateBind(PacketType type = PacketType.Bind) => new(type)
     {
         Contexts = [new ContextElement(0, EchoService.First, SyntaxId.Ndr20)],

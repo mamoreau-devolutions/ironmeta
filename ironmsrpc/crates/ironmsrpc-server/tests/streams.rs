@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironmsrpc_connector::{BindConfig, Binder};
 use ironmsrpc_core::{Decode as _, ReadCursor, Uuid, encode_vec};
 use ironmsrpc_pdu::{Bind, ContextElement, NDR20, Pdu, PduBody, PfcFlags, Request, SyntaxId};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, PipeEndpoint, Server, Service, Services, StubInput, StubOutput};
+use ironmsrpc_tokio::RpcClient;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const INTERFACE: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -177,7 +179,7 @@ fn answers_left_unread_are_bounded() {
     assert!(pipe.is_closed(), "180 MB wait for the client to read");
 }
 
-/// Streams until the client leaves, then says so.
+/// Streams until the client leaves, then says so. Each part is more than a fragment: some of it is sent at once.
 struct Endless(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
 
 impl Service for Endless {
@@ -195,7 +197,7 @@ impl Service for Endless {
 
     fn call_streaming(&self, _: &CallInfo<'_>, _: u16, _: &mut StubInput, output: &mut StubOutput) -> Result<(), u32> {
         for _ in 0..3000 {
-            if !output.send(vec![0; 8]) {
+            if !output.send(vec![0; 8000]) {
                 self.0.lock().unwrap().send(()).unwrap();
                 break;
             }
@@ -226,4 +228,50 @@ fn a_streaming_call_learns_that_the_client_left() {
         }
         told.recv_timeout(Duration::from_secs(5)).expect("the call is told");
     }
+}
+
+/// The same over a stream: the call went on for ever, and kept a thread, as nothing told it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streaming_call_learns_that_the_client_left_its_stream() {
+    let (left, told) = std::sync::mpsc::channel();
+    let services = Services::new(vec![Arc::new(Endless(std::sync::Mutex::new(left)))]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let mut stream = server.connect_in_memory().into_inner();
+    let mut sent = bind();
+    sent.extend(request(2, OP_STREAM, PfcFlags::FIRST_FRAG, b"first..."));
+    stream.write_all(&sent).await.unwrap();
+    // Leaves without closing what it reads: the server learns it from its own reads, not from a failed write.
+    stream.shutdown().await.unwrap();
+    let told = tokio::task::spawn_blocking(move || told.recv_timeout(Duration::from_secs(5)));
+    let mut rest = Vec::new();
+    let reading = tokio::spawn(async move { stream.read_to_end(&mut rest).await });
+    told.await.unwrap().expect("the call is told");
+    reading.abort();
+}
+
+/// The client gives up on the answer of a call whose request it sent whole. The server took no notice: the call went on
+/// for ever, and the next ones of the connection waited for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streaming_call_learns_that_its_answer_is_not_wanted() {
+    let (left, told) = std::sync::mpsc::channel();
+    let services = Services::new(vec![Arc::new(Endless(std::sync::Mutex::new(left)))]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![INTERFACE])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    for _ in 0..3 {
+        let call = rpc.start_call(&INTERFACE, OP_STREAM, None).await.unwrap();
+        let mut answer = call.finish(b"").unwrap();
+        let part = tokio::time::timeout(Duration::from_secs(5), answer.next()).await;
+        assert!(part.expect("the call before ended").unwrap().is_some());
+    }
+    // Given up at once: the orphaned PDU may come before the call starts.
+    let call = rpc.start_call(&INTERFACE, OP_STREAM, None).await.unwrap();
+    drop(call.finish(b"").unwrap());
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..4 {
+            told.recv_timeout(Duration::from_secs(5)).expect("the call is told");
+        }
+    })
+    .await
+    .unwrap();
 }

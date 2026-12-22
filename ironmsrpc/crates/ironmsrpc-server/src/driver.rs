@@ -344,7 +344,7 @@ impl Server {
                     backlog.push_back(stub);
                     request_done = last;
                 }
-                Event::StreamAborted { call_id: id } if id == call_id && !request_done => {
+                Event::StreamAborted { call_id: id } if id == call_id => {
                     aborted = true;
                     request_done = true;
                 }
@@ -405,6 +405,8 @@ impl Server {
                             backlog.clear();
                             request_done = true;
                             response = None;
+                            // Tells the service, which may write for ever otherwise.
+                            output_rx.close();
                             continue;
                         }
                         Some(Err(error)) => return Err(transport_error(error)),

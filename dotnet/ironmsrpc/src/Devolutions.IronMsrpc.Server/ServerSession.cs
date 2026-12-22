@@ -300,7 +300,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
                             backlog.Enqueue(part.Stub);
                             isRequestDone = part.IsLast;
                             break;
-                        case ServerEvent.StreamAborted aborted when aborted.CallId == call.CallId && !isRequestDone:
+                        case ServerEvent.StreamAborted aborted when aborted.CallId == call.CallId:
                             isAborted = isRequestDone = true;
                             break;
                         default:

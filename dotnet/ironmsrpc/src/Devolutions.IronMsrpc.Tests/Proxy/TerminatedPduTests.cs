@@ -93,6 +93,26 @@ public class TerminatedPduTests
         Assert.Equal(3u, Assert.Single(_fixture.Filter.Requests).Info.CallId);
     }
 
+    /// <summary>An answer that the client gives up on ends, at the server too, and the next call gets its own.</summary>
+    [Fact]
+    public async Task AnOrphanedAnswerEnds()
+    {
+        await BindAsync();
+        await SendAsync(2, Whole, [], EchoService.Endless);
+        Assert.Equal(2u, (await ReceiveAsync()).CallId);
+        await _client.SendAsync(new RpcPdu(2, new EmptyBody(PacketType.Orphaned)).Encode());
+        await SendAsync(3, Whole, "b"u8.ToArray());
+        RpcPdu? next = null;
+        await UntilAsync(() => _fixture.Echo.Left.Task.IsCompleted);
+        while (next is null or { CallId: 2 })
+        {
+            next = await ReceiveAsync();
+        }
+
+        Assert.Equal(3u, next.CallId);
+        Assert.Equal("b"u8.ToArray(), next.StubData.ToArray());
+    }
+
     /// <summary>The connection to the server ends while the client sends a request: it is answered, and so are the next ones.</summary>
     [Fact]
     public async Task AServerLostDuringARequestFailsIt()

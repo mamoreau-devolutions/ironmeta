@@ -43,7 +43,8 @@ public abstract record ServerEvent
 
     /// <summary>
     /// A streaming call ends without its response: the client orphaned it, or its verification trailer failed (a refusal
-    /// follows then).
+    /// follows then). An orphaned call whose request was whole gives one too, streaming or not, answered or not: ignore it
+    /// then, unless its answer is still being sent.
     /// </summary>
     public sealed record StreamAborted(uint CallId) : ServerEvent;
 
@@ -203,7 +204,8 @@ public sealed class ServerConnection : IDisposable
                 // The client asks for the call to end early, and waits for its answer: it goes on.
                 return [];
             case PacketType.Orphaned:
-                return _partial.Remove(decoded.CallId, out var partial) && partial.IsStreaming
+                // One whose request is whole may be streaming its answer.
+                return !_partial.Remove(decoded.CallId, out var partial) || partial.IsStreaming
                     ? [new ServerEvent.StreamAborted(decoded.CallId)]
                     : [];
             default:
