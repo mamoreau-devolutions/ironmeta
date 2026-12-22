@@ -40,6 +40,34 @@ pub fn sasl_buffer_len(bytes: &[u8], max: usize) -> DecodeResult<usize> {
     Ok(SASL_HEADER_LEN + len)
 }
 
+/// The largest SASL buffer the other side accepts, from its part of the `GSSAPI` layer negotiation ([RFC 4752] 3.3): the
+/// layers, then the size in three bytes. `None` when it gives no size.
+///
+/// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
+pub(crate) fn peer_max_buffer(negotiation: [u8; 4]) -> Option<usize> {
+    let [_, size @ ..] = negotiation;
+    let size = size.iter().fold(0, |size, byte| size << 8 | usize::from(*byte));
+    (size > 0).then_some(size)
+}
+
+/// Protects `plaintext` with `seal` in SASL buffers of at most `max` bytes each (headers excluded): a message may span
+/// several.
+pub(crate) fn wrap_buffers<E>(
+    plaintext: &[u8],
+    max: usize,
+    mut seal: impl FnMut(&[u8]) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    // Even without a limit, the length must fit its four bytes.
+    let max = max.min(0x7FFF_FFFF).saturating_sub(MAX_SEAL_OVERHEAD).max(1);
+    let mut buffers = Vec::with_capacity(plaintext.len() + MAX_SEAL_OVERHEAD);
+    for chunk in plaintext.chunks(max) {
+        let token = seal(chunk)?;
+        buffers.extend_from_slice(&u32::try_from(token.len()).unwrap_or(u32::MAX).to_be_bytes());
+        buffers.extend_from_slice(&token);
+    }
+    Ok(buffers)
+}
+
 /// The security layer negotiated by a SASL bind: signs and encrypts outgoing messages, verifies and decrypts
 /// incoming ones, with the sequence numbers of the security context. Messages must go through it in the order
 /// they are sent and received.
@@ -47,6 +75,8 @@ pub fn sasl_buffer_len(bytes: &[u8], max: usize) -> DecodeResult<usize> {
 pub struct SaslLayer {
     sspi: Box<SspiSession>,
     max_buffer: usize,
+    /// The largest SASL buffer the server accepts.
+    max_send: usize,
 }
 
 impl SaslLayer {
@@ -54,7 +84,14 @@ impl SaslLayer {
         Self {
             sspi,
             max_buffer: DEFAULT_MAX_BUFFER,
+            max_send: usize::MAX,
         }
+    }
+
+    /// Limits the SASL buffers sent to what the server accepts.
+    pub(crate) fn with_max_send(mut self, max: Option<usize>) -> Self {
+        self.max_send = max.unwrap_or(usize::MAX);
+        self
     }
 
     /// The largest SASL buffer [`SaslLayer::buffer_len`] accepts, header excluded.
@@ -66,7 +103,8 @@ impl SaslLayer {
         self.max_buffer = max;
     }
 
-    /// Protects `plaintext`, one or more encoded `LDAPMessage`s, and returns the SASL buffer to send.
+    /// Protects `plaintext`, one or more encoded `LDAPMessage`s, and returns the bytes to send: one SASL buffer, or
+    /// several when a `GSSAPI` server accepts only smaller ones.
     pub fn wrap(&mut self, plaintext: &[u8]) -> ConnectorResult<Vec<u8>> {
         // Checked before sealing, which takes a sequence number: the server would refuse every message after one
         // sealed and not sent.
@@ -76,15 +114,7 @@ impl SaslLayer {
                 plaintext.len()
             )));
         }
-        let token = self.sspi.seal(plaintext)?;
-        let len = u32::try_from(token.len())
-            .ok()
-            .filter(|&len| usize::try_from(len).is_ok_and(|len| len <= self.max_buffer))
-            .ok_or_else(|| ConnectorError::config(format!("message too large: {} bytes", plaintext.len())))?;
-        let mut buffer = Vec::with_capacity(SASL_HEADER_LEN + token.len());
-        buffer.extend_from_slice(&len.to_be_bytes());
-        buffer.extend_from_slice(&token);
-        Ok(buffer)
+        wrap_buffers(plaintext, self.max_send, |chunk| self.sspi.seal(chunk))
     }
 
     /// The size of the SASL buffer at the start of `bytes` (see [`sasl_buffer_len`]).
@@ -109,6 +139,25 @@ impl SaslLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every buffer stays under the size the other side gave, and nothing is lost between them.
+    #[test]
+    fn buffers_fit_the_peer() {
+        assert_eq!(peer_max_buffer([4, 0x01, 0x00, 0x02]), Some(0x1_0002));
+        assert_eq!(peer_max_buffer([1, 0, 0, 0]), None);
+        let plaintext: Vec<u8> = (0..=255).cycle().take(5000).collect();
+        let seal = |chunk: &[u8]| Ok::<_, ()>([&[0xEE; 60], chunk].concat());
+        for (max, count) in [(1000, 7), (usize::MAX, 1)] {
+            let wrapped = wrap_buffers(&plaintext, max, seal).unwrap();
+            let (mut rest, mut plain, mut buffers) = (wrapped.as_slice(), Vec::new(), 0);
+            while !rest.is_empty() {
+                let (buffer, after) = rest.split_at(sasl_buffer_len(rest, max).unwrap());
+                plain.extend_from_slice(&buffer[SASL_HEADER_LEN + 60..]);
+                (rest, buffers) = (after, buffers + 1);
+            }
+            assert_eq!((plain == plaintext, buffers), (true, count));
+        }
+    }
 
     #[test]
     fn buffer_lengths() {

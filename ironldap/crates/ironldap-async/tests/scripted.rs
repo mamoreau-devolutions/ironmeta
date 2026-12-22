@@ -7,6 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::Compat;
+use ironldap_async::connector::ConnectorError;
 use ironldap_async::pdu::{
     AbandonRequest, BindResponse, ExtendedRequest, Filter, LdapMessage, LdapResult, PartialAttribute, ProtocolOp,
     SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, message_len,
@@ -91,6 +92,19 @@ async fn start_search_given_up() {
         response = client.who_am_i() => panic!("{response:?}"),
         () = serve => {}
     }
+}
+
+/// A page size of 0 asks for no entry: the search would succeed and find nothing.
+#[tokio::test]
+async fn page_size_zero_is_refused() {
+    let (client_side, _server) = tokio::io::duplex(64 * 1024);
+    let mut client = Client::new(Compat(client_side));
+    let result = client.search_paged(search_request(), Vec::new(), 0);
+    let result = tokio::time::timeout(Duration::from_secs(5), result).await;
+    assert!(
+        matches!(result, Ok(Err(Error::Connector(ConnectorError::Config(_))))),
+        "{result:?}"
+    );
 }
 
 /// Values that do not go on where the last ones ended would be missing or there twice.

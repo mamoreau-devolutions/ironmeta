@@ -853,12 +853,9 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         if self.sealed == Some(true)
             && let Some(layer) = self.layer.as_mut()
         {
-            let token = layer
-                .seal(&bytes)
+            bytes = layer
+                .wrap(&bytes)
                 .map_err(|e| Error::Protocol(format!("sealing for the client: {e}")))?;
-            let len = u32::try_from(token.len()).map_err(|e| Error::Protocol(e.to_string()))?;
-            bytes = len.to_be_bytes().to_vec();
-            bytes.extend(token);
         }
         Ok(self.client.write_all(&bytes).await?)
     }
@@ -954,6 +951,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                 }
                 .map(|mut acceptor| {
+                    acceptor.set_max_buffer(self.config.max_message_len);
                     if let Some((data, check)) = binding {
                         acceptor.check_channel_binding(data, check);
                     }

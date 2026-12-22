@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::sasl::{DEFAULT_MAX_BUFFER, peer_max_buffer, wrap_buffers};
 use sspi::kerberos::ServerProperties;
 use sspi::ntlm::NtlmConfig;
 use sspi::{KdcResolution, Kerberos, KerberosConfig, KerberosServerConfig, NegotiatedProtocol};
@@ -81,9 +82,6 @@ pub enum AuthStep {
 /// [RFC 4752]: https://www.rfc-editor.org/rfc/rfc4752
 const GSSAPI_LAYERS: u8 = 0x01 | 0x04;
 
-/// The largest SASL buffer a `GSSAPI` acceptor accepts, in its offer (3 bytes).
-const GSSAPI_MAX_BUFFER: u32 = 0x00FF_FFFF;
-
 /// Where a `GSSAPI` acceptance stands after its security context ([RFC 4752] 3.1).
 #[derive(Debug)]
 enum Gssapi {
@@ -113,6 +111,10 @@ pub struct Acceptor {
     binding_checked: bool,
     /// Whether the client asked for signing or sealing; `None` until a message says.
     protected: Option<bool>,
+    /// The largest SASL buffer accepted, for a `GSSAPI` offer.
+    max_buffer: usize,
+    /// The largest SASL buffer the client accepts: a `GSSAPI` client says.
+    max_send: usize,
 }
 
 enum Inner {
@@ -200,6 +202,8 @@ impl Acceptor {
             channel_binding: None,
             binding_checked: false,
             protected: None,
+            max_buffer: DEFAULT_MAX_BUFFER,
+            max_send: usize::MAX,
         })
     }
 
@@ -220,6 +224,8 @@ impl Acceptor {
             channel_binding: None,
             binding_checked: false,
             protected: None,
+            max_buffer: DEFAULT_MAX_BUFFER,
+            max_send: usize::MAX,
         })
     }
 
@@ -236,6 +242,8 @@ impl Acceptor {
             channel_binding: None,
             binding_checked: false,
             protected: None,
+            max_buffer: DEFAULT_MAX_BUFFER,
+            max_send: usize::MAX,
         }
     }
 
@@ -297,7 +305,10 @@ impl Acceptor {
             Some(Gssapi::Established(account, domain)) => {
                 // The client's response to the context's last token is empty; the offer: the layers and the
                 // largest buffer, wrapped.
-                let mut offer = GSSAPI_MAX_BUFFER.to_be_bytes();
+                let mut offer = u32::try_from(self.max_buffer)
+                    .unwrap_or(u32::MAX)
+                    .min(0x00FF_FFFF)
+                    .to_be_bytes();
                 offer[0] = GSSAPI_LAYERS;
                 let wrapped = self.seal(&offer)?;
                 self.gssapi = Some(Gssapi::Offered(account, domain));
@@ -315,6 +326,8 @@ impl Acceptor {
                     ));
                 }
                 self.protected = Some(layer != 0x01);
+                let max_send = choice.first_chunk().copied().and_then(peer_max_buffer);
+                self.max_send = max_send.unwrap_or(usize::MAX);
                 return Ok(AuthStep::Done {
                     token: Vec::new(),
                     account,
@@ -420,6 +433,18 @@ impl Acceptor {
                 format!("unexpected security status {other:?}"),
             )),
         }
+    }
+
+    /// The largest SASL buffer accepted, header excluded, which a `GSSAPI` acceptor tells the client:
+    /// [`DEFAULT_MAX_BUFFER`] unless set, and at most 16 MB. The caller must refuse larger ones.
+    pub fn set_max_buffer(&mut self, max: usize) {
+        self.max_buffer = max;
+    }
+
+    /// Protects `plaintext`, one or more encoded messages, and returns the bytes to send: one SASL buffer with its
+    /// header, or several when a `GSSAPI` client accepts only smaller ones.
+    pub fn wrap(&mut self, plaintext: &[u8]) -> sspi::Result<Vec<u8>> {
+        wrap_buffers(plaintext, self.max_send, |chunk| self.seal(chunk))
     }
 
     /// Encrypts a SASL buffer's contents: the security trailer, then the data.

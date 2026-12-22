@@ -10,11 +10,14 @@
 
 mod common;
 
-use ironldap_connector::acceptor::ChannelBindingCheck;
-use ironldap_connector::{Credentials, Direction, SaslMechanism, SecurityLayer, SspiPackage, Verdict};
+use ironldap_connector::acceptor::{Acceptor, AuthStep, ChannelBindingCheck};
+use ironldap_connector::{
+    Bind, BindStep, Credentials, Direction, KdcClient, SaslMechanism, SaslOptions, SecurityLayer, SspiPackage, Verdict,
+    sasl_buffer_len,
+};
 use ironldap_pdu::{
-    AddRequest, BindRequest, Change, Filter, LdapMessage, LdapResult, ModifyOperation, ModifyRequest, PartialAttribute,
-    SearchRequest, SearchScope,
+    AddRequest, Authentication, BindRequest, BindResponse, Change, Filter, LdapMessage, LdapResult, ModifyOperation,
+    ModifyRequest, PartialAttribute, ResultCode, SearchRequest, SearchScope,
 };
 use ironldap_server::{Directory, KerberosService, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, Authenticator, ProxyConfig};
@@ -29,10 +32,7 @@ struct Accounts(
 
 impl Authenticator for Accounts {
     fn authenticate(&mut self, _request: &BindRequest) -> Result<(), LdapResult> {
-        Err(LdapResult::new(
-            ironldap_pdu::ResultCode::INVALID_CREDENTIALS,
-            "Kerberos only",
-        ))
+        Err(LdapResult::new(ResultCode::INVALID_CREDENTIALS, "Kerberos only"))
     }
 
     fn authenticate_account(&mut self, account: &str) -> Result<(), LdapResult> {
@@ -90,6 +90,45 @@ fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
         .unwrap();
     let ca = ca.to_der().unwrap();
     (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
+}
+
+/// Binds with `GSSAPI` to an acceptor whose largest SASL buffer is 1000 bytes, and sends it 5000 bytes.
+#[expect(clippy::unwrap_used, reason = "test code")]
+fn small_buffers(credentials: &Credentials, service: &KerberosService) {
+    let options = SaslOptions {
+        mechanism: SaslMechanism::Gssapi,
+        ..SaslOptions::default()
+    };
+    let mut acceptor = Acceptor::gssapi("SRV", service).unwrap();
+    acceptor.set_max_buffer(1000);
+    let mut bind = Bind::sasl(credentials, "", &options, std::sync::Arc::new(KdcClient)).unwrap();
+    let mut request = bind.start().unwrap();
+    let mut layer = loop {
+        let Authentication::Sasl(sasl) = request.authentication else {
+            panic!("not a SASL bind");
+        };
+        let (code, token) = match acceptor.step(&sasl.credentials.unwrap_or_default()).unwrap() {
+            AuthStep::Continue(token) => (ResultCode::SASL_BIND_IN_PROGRESS, Some(token)),
+            AuthStep::Done { .. } => (ResultCode::SUCCESS, None),
+        };
+        let response = BindResponse {
+            result: LdapResult::new(code, ""),
+            server_sasl_creds: token,
+        };
+        match bind.handle_response(response).unwrap() {
+            BindStep::Send(next) => request = next,
+            BindStep::Done(bound) => break bound.security_layer.unwrap(),
+        }
+    };
+    let message = vec![7; 5000];
+    let wrapped = layer.wrap(&message).unwrap();
+    let (mut rest, mut plain) = (wrapped.as_slice(), Vec::new());
+    while !rest.is_empty() {
+        let (buffer, after) = rest.split_at(sasl_buffer_len(rest, 1000).unwrap());
+        plain.extend(acceptor.unseal(&buffer[4..]).unwrap());
+        rest = after;
+    }
+    assert!(plain == message);
 }
 
 #[tokio::test]
@@ -221,6 +260,17 @@ async fn kerberos_bind() {
             client.unbind()?;
         }
 
+        // A GSSAPI server that accepts only small SASL buffers (Cyrus SASL takes 64 KB): a longer message spans several.
+        let key = KerberosService::aes256_key(&service_password, &format!("{realm}{service_account}")).unwrap();
+        let service = KerberosService::new(&spn, key);
+        let credentials = Credentials::new(format!("{account}@{realm}"), &password)
+            .with_package(SspiPackage::Kerberos)
+            .with_kdc_url(format!("tcp://{host}:88"))
+            .with_spn(&spn);
+        tokio::task::spawn_blocking(move || small_buffers(&credentials, &service))
+            .await
+            .unwrap();
+
         // NTLM still works next to Kerberos.
         let ntlm = Credentials::new(format!("EXAMPLE\\{account}"), "Local-pa55").with_package(SspiPackage::Ntlm);
         let client = common::connect(
@@ -310,7 +360,7 @@ async fn kerberos_bind() {
                 let error = common::connect(&on_tls(port, mechanism, binding)).await.unwrap_err();
                 assert_eq!(
                     error.result_code(),
-                    Some(ironldap_pdu::ResultCode::INVALID_CREDENTIALS),
+                    Some(ResultCode::INVALID_CREDENTIALS),
                     "{mechanism:?}, binding {binding}: {error}"
                 );
             }

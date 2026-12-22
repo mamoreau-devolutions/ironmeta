@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use ironldap_connector::sspi::{self, NetworkRequest};
-use ironldap_connector::{AsyncNetworkClient, Bind, BindStep, LocalBoxFuture, RootDse, request_refusal};
+use ironldap_connector::{
+    AsyncNetworkClient, Bind, BindStep, ConnectorError, LocalBoxFuture, RootDse, request_refusal,
+};
 use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
 };
@@ -222,7 +224,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 
     /// A search in pages of `page_size` entries (the paged results control, [RFC 2696]), every page read: how to
-    /// read more entries than the server's size limit.
+    /// read more entries than the server's size limit. A page size of 0 is an error.
     ///
     /// [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
     pub async fn search_paged(
@@ -231,6 +233,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         controls: Vec<Control>,
         page_size: u32,
     ) -> Result<SearchResult> {
+        if page_size == 0 {
+            let reason = String::from("a page size of 0 asks for no entry");
+            return Err(ConnectorError::Config(reason).into());
+        }
         let mut all = SearchResult::default();
         let mut cookie = Vec::new();
         loop {
@@ -422,8 +428,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             let Some((found, returned)) = entry.ranged_attribute(attribute) else {
                 return Ok(values);
             };
-            let follows =
-                returned.low == low && returned.high.is_none_or(|high| high >= low && !found.values.is_empty());
+            // A range may come empty: a filtering proxy removes values.
+            let follows = returned.low == low && returned.high.is_none_or(|high| high >= low);
             if !follows {
                 return Err(Error::Protocol(format!(
                     "the range {returned} of {attribute} does not go on from {low}"

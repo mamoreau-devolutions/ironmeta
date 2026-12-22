@@ -508,8 +508,8 @@ impl Client {
                 // No value in this range: the attribute is empty, or the last range ended at the last value.
                 return Ok(values);
             };
-            let follows =
-                returned.low == low && returned.high.is_none_or(|high| high >= low && !found.values.is_empty());
+            // A range may come empty: a filtering proxy removes values.
+            let follows = returned.low == low && returned.high.is_none_or(|high| high >= low);
             if !follows {
                 return Err(Error::Protocol(format!(
                     "the range {returned} of {attribute} does not go on from {low}"
@@ -551,7 +551,7 @@ impl Client {
     }
 
     /// A paged search ([RFC 2696]): pages of `page_size` entries, the next one requested as the previous one
-    /// ends. `controls` go with every page.
+    /// ends. `controls` go with every page. A page size of 0 is an error, which the first read returns.
     ///
     /// [RFC 2696]: https://www.rfc-editor.org/rfc/rfc2696
     pub fn search_paged(&self, request: SearchRequest, page_size: u32, controls: Vec<Control>) -> PagedSearch {
@@ -806,6 +806,9 @@ impl PagedSearch {
         loop {
             if self.finished {
                 return Ok(None);
+            }
+            if self.page_size == 0 {
+                return Err(Error::Config(String::from("a page size of 0 asks for no entry")));
             }
             let search = match &mut self.current {
                 Some(search) => search,

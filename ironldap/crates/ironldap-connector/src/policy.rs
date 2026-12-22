@@ -21,7 +21,7 @@ use ironldap_pdu::extended::{
 };
 use ironldap_pdu::{
     Control, ExtendedRequest, ExtendedResponse, Filter, LdapMessage, LdapResult, LdapUrl, PartialAttribute, ProtocolOp,
-    ResultCode, SearchResultReference, SearchScope, find_control,
+    ResultCode, SearchResultReference, SearchScope, ValueRange, find_control,
 };
 
 use crate::relay::{Direction, MessageFilter, Verdict, result_mut};
@@ -89,6 +89,13 @@ pub const LINKED_ATTRIBUTES: &[&[&str]] = &[
     &["managedBy", "managedObjects"],
 ];
 
+/// Active Directory's replication metadata of link values: constructed attributes that list the values of every link of
+/// the entry (`member`, `manager`, ...) with the DNs they name, as XML or, with `;binary`, a structure ([MS-ADTS]
+/// 3.1.1.4.5.13).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+const LINK_METADATA: &[&str] = &["msDS-ReplValueMetaData", "msDS-ReplValueMetaDataExt"];
+
 /// The extended operations that name no entry, or whose entries the policy checks.
 const PLACED_EXTENDED_OPERATIONS: &[&str] = &[
     START_TLS_OID,
@@ -105,12 +112,10 @@ const PLACED_EXTENDED_OPERATIONS: &[&str] = &[
 /// [RFC 3876]: https://www.rfc-editor.org/rfc/rfc3876
 /// [RFC 4527]: https://www.rfc-editor.org/rfc/rfc4527
 /// [RFC 4528]: https://www.rfc-editor.org/rfc/rfc4528
-const REVEALING_CONTROLS: &[&str] = &[
-    ASSERTION_OID,
-    "1.2.826.0.1.3344810.2.3",
-    "1.3.6.1.1.13.1",
-    "1.3.6.1.1.13.2",
-];
+const REVEALING_CONTROLS: &[&str] = &[ASSERTION_OID, "1.2.826.0.1.3344810.2.3", PRE_READ_OID, POST_READ_OID];
+
+const PRE_READ_OID: &str = "1.3.6.1.1.13.1";
+const POST_READ_OID: &str = "1.3.6.1.1.13.2";
 
 fn refused(reason: &str) -> Verdict {
     Verdict::Deny(LdapResult::new(ResultCode::INSUFFICIENT_ACCESS_RIGHTS, reason))
@@ -289,6 +294,15 @@ impl Policy {
         {
             return refused("the proxy hides attributes that a control of this request can reveal");
         }
+        // Their answer is an entry in a response control, whose values the policy does not check.
+        if !self.subtrees.is_empty()
+            && message
+                .controls
+                .iter()
+                .any(|c| [PRE_READ_OID, POST_READ_OID].contains(&c.control_type.as_str()))
+        {
+            return refused("the proxy cannot check the entry that a control of this request returns");
+        }
         // Controls that name attributes: a sort (with a virtual list view, a sort on a hidden attribute finds its
         // values) and an attribute scoped query (which reads the entries a hidden DN-valued attribute names).
         let sort = find_control::<SortRequest>(&message.controls);
@@ -346,12 +360,17 @@ impl Policy {
         let mut rewritten = message.clone();
         if let ProtocolOp::SearchResultEntry(entry) = &mut rewritten.protocol_op {
             entry.attributes.retain(|a| !self.conceals(&a.attr_type));
-            for attribute in &mut entry.attributes {
-                let name = attribute.attr_type.clone();
-                attribute.values.retain(|v| !self.names_elsewhere(&name, v));
-            }
-            // An attribute whose every value named an entry elsewhere goes too.
-            entry.attributes.retain(|a| !a.values.is_empty());
+            // An attribute whose every value named an entry elsewhere goes too, but not one that came empty (as all
+            // do with `typesOnly`), nor a range that others follow: without it, the client would stop there.
+            entry.attributes.retain_mut(|attribute| {
+                if attribute.values.is_empty() {
+                    return true;
+                }
+                let name = &attribute.attr_type;
+                attribute.values.retain(|v| !self.names_elsewhere(name, v));
+                !attribute.values.is_empty()
+                    || ValueRange::parse_description(name).is_some_and(|(_, range)| range.high.is_some())
+            });
         }
         Verdict::Rewrite(rewritten)
     }
@@ -417,21 +436,24 @@ impl Policy {
         }
     }
 
-    /// `true` when the LDAP URL `url` names a DN in the allowed subtrees.
     /// `true` when a value of `attribute` in a response is a DN outside the subtrees, such as a `manager`,
     /// `memberOf` or `managedBy` naming an entry the client may not see. Active Directory does not say which
     /// attributes hold DNs, so a value counts as one when it reads as a DN of at least two RDNs whose types are
-    /// all naming attributes (`CN`, `OU`, `DC`, `O`, ...), possibly in the extended form (`<GUID=…>;dn`).
+    /// all naming attributes (`CN`, `OU`, `DC`, `O`, ...), in any of the forms of [`dn_in_value`].
+    /// [`LINK_METADATA`] counts whole: it names the other end of every link.
     /// `objectCategory` is spared: it names a class in the schema, which every client may read.
     fn names_elsewhere(&self, attribute: &str, value: &[u8]) -> bool {
         const NAMING: &[&str] = &["cn", "ou", "dc", "o", "c", "l", "st", "street", "uid"];
         if self.subtrees.is_empty() || attribute.eq_ignore_ascii_case("objectCategory") {
             return false;
         }
+        if is_link_metadata(attribute) {
+            return true;
+        }
         let Ok(value) = core::str::from_utf8(value) else {
             return false;
         };
-        let dn = value.rsplit_once(">;").map_or(value, |(_, dn)| dn);
+        let dn = dn_in_value(value);
         // `CN=Smith\\, John,OU=HR,...` has a comma in a value.
         let Some(rdns) = rdns(dn) else {
             return false;
@@ -441,9 +463,10 @@ impl Policy {
                 rdn.split_once('=')
                     .is_some_and(|(name, _)| NAMING.iter().any(|naming| name.trim().eq_ignore_ascii_case(naming)))
             });
-        is_dn && !self.in_subtrees(value)
+        is_dn && !self.in_subtrees(dn)
     }
 
+    /// `true` when the LDAP URL `url` names a DN in the allowed subtrees.
     fn url_in_subtrees(&self, url: &str) -> bool {
         LdapUrl::parse(url).is_ok_and(|url| self.in_subtrees(&url.dn))
     }
@@ -496,7 +519,7 @@ impl Policy {
     /// the proxy cannot tell apart from them. Active Directory takes an attribute by its OID (`2.5.4.20` or
     /// `OID.2.5.4.20` for `telephoneNumber`), and `anr` matches the attributes the schema marks for ambiguous name
     /// resolution, so both are refused; so is an extensible match without an attribute (named `""` here), which
-    /// would match every attribute.
+    /// would match every attribute, and `msDS-ReplValueMetaData`, which lists the values of every link attribute.
     pub fn conceals(&self, attribute: &str) -> bool {
         if self.hidden_attributes.is_empty() {
             return false;
@@ -507,6 +530,7 @@ impl Policy {
             .filter(|prefix| prefix.eq_ignore_ascii_case("oid."))
             .map_or(name, |_| name.get(4..).unwrap_or_default());
         self.is_hidden(name)
+            || is_link_metadata(name)
             || name.is_empty()
             || name.eq_ignore_ascii_case("anr")
             || oid.starts_with(|c: char| c.is_ascii_digit())
@@ -544,6 +568,39 @@ impl Policy {
             .iter()
             .any(|subtree| rdns(subtree).is_some_and(|subtree| !subtree.is_empty() && dn.ends_with(&subtree)))
     }
+}
+
+fn is_link_metadata(attribute: &str) -> bool {
+    let name = attribute.split(';').next().unwrap_or_default();
+    LINK_METADATA.iter().any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// The DN in an attribute value of Active Directory, without what may come before it: a link's time to live
+/// (`<TTL=60>,dn`, or `<TTL=60,dn>` as [MS-ADTS] 3.1.1.3.1.2.4 writes it), a binary value or a string
+/// (`B:4:0AFF:dn`, `S:3:abc:dn`), and the GUID and SID of the extended form (`<GUID=…>;<SID=…>;dn`). A value in none
+/// of these forms comes back as it is.
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn dn_in_value(value: &str) -> &str {
+    let without_ttl = || {
+        let (prefix, rest) = value.split_at_checked(5)?;
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).filter(|&digits| digits > 0)?;
+        let rest = rest.get(digits..)?;
+        if !prefix.eq_ignore_ascii_case("<TTL=") {
+            return None;
+        }
+        rest.strip_prefix(">,")
+            .or_else(|| rest.strip_prefix(',')?.strip_suffix('>'))
+    };
+    let without_prefix = || {
+        let (len, rest) = value
+            .strip_prefix("B:")
+            .or_else(|| value.strip_prefix("S:"))?
+            .split_once(':')?;
+        rest.get(len.parse::<usize>().ok()?..)?.strip_prefix(':')
+    };
+    let dn = without_ttl().or_else(without_prefix).unwrap_or(value);
+    dn.rsplit_once(">;").map_or(dn, |(_, dn)| dn)
 }
 
 /// The RDNs of a DN (RFC 4514), each in lowercase with the spaces around its separators removed, for comparisons:
@@ -1130,6 +1187,117 @@ mod tests {
         );
     }
 
+    /// The other forms Active Directory writes DNs in: with a binary value or a string before the DN, and with the time
+    /// to live of a link; and the replication metadata, which names the other end of every link.
+    #[test]
+    fn dn_values_elsewhere_in_other_forms() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        let entry = |attributes: Vec<PartialAttribute>| {
+            LdapMessage::new(
+                1,
+                ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: String::from("CN=Bob,OU=Sales,DC=example,DC=com"),
+                    attributes,
+                }),
+            )
+        };
+        let inside = "CN=Al,OU=Sales,DC=example,DC=com";
+        let kept = vec![
+            PartialAttribute::new("cn", ["Bob"]),
+            PartialAttribute::new("binary", [format!("B:4:0AFF:{inside}")]),
+            PartialAttribute::new("string", [format!("S:3:a:b:{inside}")]),
+            PartialAttribute::new("member", [format!("<TTL=60>,{inside}"), format!("<TTL=60,{inside}>")]),
+            PartialAttribute::new("description", ["B:side", "S:1", "<TTL=x>,CN=a,OU=b"]),
+        ];
+        assert_eq!(
+            policy.check(Direction::ServerToClient, &entry(kept.clone())),
+            Verdict::Forward
+        );
+        let outside = "CN=Eve,OU=IT,DC=example,DC=com";
+        for (name, value) in [
+            ("binary", format!("B:4:0AFF:{outside}")),
+            ("string", format!("S:3:a:b:{outside}")),
+            ("member", format!("<TTL=60>,{outside}")),
+            ("member", format!("<TTL=60,{outside}>")),
+            ("member", format!("<TTL=60>,<GUID=1>;<SID=S-1-5>;{outside}")),
+            (
+                "msDS-ReplValueMetaData",
+                format!("<pszObjectDn>{outside}</pszObjectDn>"),
+            ),
+            ("msds-replvaluemetadata;binary", outside.replace('=', "=\0")),
+        ] {
+            let mut attributes = kept.clone();
+            attributes.push(PartialAttribute::new(name, [value.as_str()]));
+            assert_eq!(
+                policy.check(Direction::ServerToClient, &entry(attributes)),
+                Verdict::Rewrite(entry(kept.clone())),
+                "{name} {value}"
+            );
+        }
+    }
+
+    /// The entry a pre-read or post-read control returns is in a control, where nothing would check its values.
+    #[test]
+    fn read_controls_are_refused_with_subtrees() {
+        let policy = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        for oid in [PRE_READ_OID, POST_READ_OID] {
+            let mut message = search("OU=Sales,DC=example,DC=com", Filter::present("cn"));
+            message.controls.push(Control::new(oid, false, None));
+            assert_eq!(
+                code(&policy.check(Direction::ClientToServer, &message)),
+                DENIED,
+                "{oid}"
+            );
+        }
+    }
+
+    /// Removing values keeps what is empty for another reason: the attributes of a `typesOnly` search, and a range
+    /// whose values are all elsewhere, without which the client would not ask for the next one.
+    #[test]
+    fn empty_attributes_stay() {
+        let entry = |attributes: Vec<PartialAttribute>| {
+            LdapMessage::new(
+                1,
+                ProtocolOp::SearchResultEntry(SearchResultEntry {
+                    object_name: String::from("CN=Bob,OU=Sales,DC=example,DC=com"),
+                    attributes,
+                }),
+            )
+        };
+        let empty = |name: &str| PartialAttribute::new(name, Vec::<Vec<u8>>::new());
+        let hiding = Policy {
+            hidden_attributes: vec![String::from("mail")],
+            ..Policy::default()
+        };
+        assert_eq!(
+            hiding.check(
+                Direction::ServerToClient,
+                &entry(vec![empty("cn"), empty("mail"), empty("sn")])
+            ),
+            Verdict::Rewrite(entry(vec![empty("cn"), empty("sn")]))
+        );
+        let placed = Policy {
+            subtrees: vec![String::from("OU=Sales,DC=example,DC=com")],
+            ..Policy::default()
+        };
+        let outside = ["CN=Eve,OU=IT,DC=example,DC=com"];
+        let range = |name: &str| entry(vec![empty("member"), PartialAttribute::new(name, outside)]);
+        assert_eq!(
+            placed.check(Direction::ServerToClient, &range("member;range=0-1499")),
+            Verdict::Rewrite(entry(vec![empty("member"), empty("member;range=0-1499")]))
+        );
+        assert_eq!(
+            placed.check(Direction::ServerToClient, &range("member;range=1500-*")),
+            Verdict::Rewrite(entry(vec![empty("member")]))
+        );
+    }
+
     /// Responses name no DN outside the subtrees: not in an error's matched DN or its Active Directory
     /// diagnostic, not in referrals or continuation references.
     #[test]
@@ -1218,6 +1386,14 @@ mod tests {
         };
         for attribute in ["member", "memberOf;range=0-*", "TOKENGROUPS", "msds-memberOfTransitive"] {
             assert!(policy.is_hidden(attribute), "{attribute}");
+        }
+        // The replication metadata lists the values of `member` with everything else.
+        for attribute in [
+            "msDS-ReplValueMetaData",
+            "msds-replvaluemetadata;binary",
+            "msDS-ReplValueMetaDataExt",
+        ] {
+            assert!(policy.conceals(attribute), "{attribute}");
         }
         assert!(!policy.is_hidden("manager"));
         let filter = "(memberOf:1.2.840.113556.1.4.1941:=CN=Admins,DC=example,DC=com)";

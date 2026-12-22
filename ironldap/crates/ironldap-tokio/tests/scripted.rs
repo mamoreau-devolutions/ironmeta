@@ -323,6 +323,41 @@ async fn ranged_values() {
     server_task.await.unwrap();
 }
 
+/// A page size of 0 asks for no entry: the search would succeed and find nothing.
+#[tokio::test]
+async fn page_size_zero_is_refused() {
+    let (client, _server) = connect().await;
+    let request = SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, Filter::present("cn"));
+    let entries = client.search_paged(request, 0, Vec::new()).collect();
+    let entries = tokio::time::timeout(std::time::Duration::from_secs(5), entries).await;
+    assert!(matches!(entries, Ok(Err(Error::Config(_)))), "{entries:?}");
+}
+
+/// A range without values (a filtering proxy removed them) is not the end, nor an error.
+#[tokio::test]
+async fn empty_range() {
+    let (client, mut server) = connect().await;
+    let serve = async {
+        for (returned, values) in [("member;range=0-1", vec![]), ("member;range=2-*", vec!["CN=a"])] {
+            let id = server.recv().await.message_id;
+            let entry = ProtocolOp::SearchResultEntry(SearchResultEntry {
+                object_name: String::from("CN=g,DC=example,DC=com"),
+                attributes: vec![PartialAttribute::new(returned, values)],
+            });
+            server.send(id, entry, Vec::new()).await;
+            server.send(id, done(), Vec::new()).await;
+        }
+    };
+    let read = async {
+        let values = client.read_all_values("CN=g,DC=example,DC=com", "member", None).await;
+        assert_eq!(values.unwrap(), [b"CN=a".to_vec()]);
+    };
+    tokio::select! {
+        () = async { tokio::join!(serve, read); } => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("no end"),
+    }
+}
+
 /// The client reads while it writes: a server that sends a response before it reads the next request does not
 /// block a client whose requests fill the transport too.
 #[tokio::test]

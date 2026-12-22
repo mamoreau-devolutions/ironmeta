@@ -9,7 +9,7 @@ use sspi::network_client::NetworkClient;
 
 use crate::config::{Credentials, SaslMechanism, SaslOptions, SecurityLayer};
 use crate::network::{AsyncNetworkClient, now};
-use crate::sasl::{DEFAULT_MAX_BUFFER, SaslLayer};
+use crate::sasl::{DEFAULT_MAX_BUFFER, SaslLayer, peer_max_buffer};
 use crate::sspi_auth::{Mechanism, SspiSession};
 use crate::{ConnectorError, ConnectorResult};
 
@@ -62,7 +62,8 @@ enum GssapiPhase {
     /// The context is established: the server's next token offers the security layers.
     AwaitingOffer,
     /// The client chose a security layer; the server's next answer ends the bind.
-    LayerChosen,
+    /// `max_send` is the largest SASL buffer the server accepts.
+    LayerChosen { max_send: Option<usize> },
 }
 
 /// The Sicily package name of NTLM ([MS-ADTS] 5.1.1.1.3).
@@ -356,11 +357,11 @@ impl Bind {
             return Err(refused(result));
         }
         if *mechanism == SaslMechanism::Gssapi {
-            if *phase != GssapiPhase::LayerChosen {
+            let GssapiPhase::LayerChosen { max_send } = *phase else {
                 return Err(ConnectorError::protocol(
                     "the server accepted the GSSAPI bind before the security layer negotiation",
                 ));
-            }
+            };
             let Method::Sasl {
                 sspi, security_layer, ..
             } = core::mem::replace(&mut self.method, Method::Request(None))
@@ -369,7 +370,7 @@ impl Bind {
             };
             let security_layer = match security_layer {
                 SecurityLayer::None => None,
-                SecurityLayer::Seal => Some(SaslLayer::new(sspi)),
+                SecurityLayer::Seal => Some(SaslLayer::new(sspi).with_max_send(max_send)),
             };
             return Ok(BindStep::Done(Bound { result, security_layer }));
         }
@@ -439,8 +440,9 @@ async fn gssapi_continue(
         }
         GssapiPhase::AwaitingOffer => {
             let offer = sspi.unseal(server_token)?;
-            let [offered, ..] = <[u8; 4]>::try_from(offer.as_slice())
+            let offer = <[u8; 4]>::try_from(offer.as_slice())
                 .map_err(|_| ConnectorError::protocol(format!("GSSAPI layer offer of {} bytes", offer.len())))?;
+            let [offered, ..] = offer;
             let (layer, max) = match security_layer {
                 SecurityLayer::Seal => (LAYER_CONFIDENTIALITY, u32::try_from(DEFAULT_MAX_BUFFER).unwrap_or(0)),
                 SecurityLayer::None => (LAYER_NONE, 0),
@@ -452,10 +454,12 @@ async fn gssapi_continue(
             }
             let mut answer = max.to_be_bytes();
             answer[0] = layer;
-            *phase = GssapiPhase::LayerChosen;
+            *phase = GssapiPhase::LayerChosen {
+                max_send: peer_max_buffer(offer),
+            };
             sspi.seal(&answer)
         }
-        GssapiPhase::LayerChosen => Err(ConnectorError::protocol(
+        GssapiPhase::LayerChosen { .. } => Err(ConnectorError::protocol(
             "the server continues the GSSAPI bind after the security layer negotiation",
         )),
     }

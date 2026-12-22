@@ -64,6 +64,9 @@ impl LdapUrl {
             Some((authority, path)) => (authority, Some(path)),
             None => (rest, None),
         };
+        if authority.contains('?') {
+            return Err(error("no / before the first ?"));
+        }
         let (host, port) = parse_authority(authority)?;
 
         let mut url = Self {
@@ -220,6 +223,14 @@ mod tests {
     fn percent_escape_needs_two_hex_digits() {
         assert!(LdapUrl::parse("ldap:///CN=%+f").is_err());
         assert!(LdapUrl::parse("ldap:///CN=%2Cx").is_ok());
+    }
+
+    /// RFC 4516 2: a `/` comes before the first `?`; without it, the attributes would be part of the host.
+    #[test]
+    fn query_needs_a_slash() {
+        assert!(LdapUrl::parse("ldap://dc.example.com?cn").is_err());
+        assert!(LdapUrl::parse("ldap://dc.example.com:389?cn").is_err());
+        assert!(LdapUrl::parse("ldap://dc.example.com/?cn").is_ok());
     }
 
     #[test]

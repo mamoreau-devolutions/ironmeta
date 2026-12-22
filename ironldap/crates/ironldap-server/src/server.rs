@@ -486,10 +486,7 @@ impl Connection<'_> {
         if self.sealed == Some(true)
             && let Some(layer) = self.layer.as_mut()
         {
-            let token = layer.seal(&bytes).map_err(invalid_data)?;
-            let len = u32::try_from(token.len()).map_err(invalid_data)?;
-            bytes = len.to_be_bytes().to_vec();
-            bytes.extend(token);
+            bytes = layer.wrap(&bytes).map_err(invalid_data)?;
         }
         stream.write_all(&bytes).await?;
         stream.flush().await
@@ -1259,6 +1256,7 @@ impl Connection<'_> {
                 };
                 match acceptor {
                     Ok(mut acceptor) => {
+                        acceptor.set_max_buffer(self.server.config.max_receive_buffer);
                         self.check_channel_binding(&mut acceptor);
                         acceptor
                     }
