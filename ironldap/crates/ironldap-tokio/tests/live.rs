@@ -7,7 +7,7 @@
 //! set owner, the restore of deleted objects, search and update statistics, quotas, batch requests and the
 //! controls a remote client is refused;
 //! and the LDAP proxy in front of the domain controller (filtering, StartTLS, sealed binds passed through,
-//! credential injection with Kerberos, a policy's rules inside batches).
+//! credential injection with Kerberos, a policy's rules inside batches), and the discovery of domain controllers.
 //!
 //! Skipped unless `IRONLDAP_TEST_SERVER` (`host` or `host:port`), `IRONLDAP_TEST_USER` (`DOMAIN\user`) and
 //! `IRONLDAP_TEST_PASSWORD` are set. LDAPS uses port 636 of the same host (`IRONLDAP_TEST_LDAPS_PORT`), Kerberos
@@ -21,7 +21,11 @@ use ironldap_connector::{Credentials, SaslMechanism, SspiPackage};
 use ironldap_pdu::{Filter, SearchRequest, SearchScope};
 use std::sync::Arc;
 
-use ironldap_tokio::{Auth, Client, ClientCertificate, ClientConfig, ReferralFollower, SearchItem, TlsMode};
+use ironldap_pdu::ad::DomainControllerFlags;
+use ironldap_tokio::{
+    Auth, Client, ClientCertificate, ClientConfig, DnsResolver, DomainControllerLocator, ReferralFollower, SearchItem,
+    TlsMode,
+};
 
 struct Lab {
     host: String,
@@ -3267,4 +3271,55 @@ async fn size_limits() {
         (entries, code, message.as_str()),
         (1000, ResultCode::SIZE_LIMIT_EXCEEDED, "")
     );
+}
+
+/// The domain controllers of the domain, from the DNS server of the one that the variables name: that of this machine
+/// need not know the domain.
+#[tokio::test]
+async fn domain_controller_discovery() {
+    let Some(lab) = lab() else {
+        return;
+    };
+    let config = ClientConfig::new(&lab.host).with_port(lab.port);
+    let client = Client::connect(&config).await.unwrap();
+    let ping = client.ping(None).await.unwrap().unwrap();
+    assert!(
+        ping.flags
+            .contains(DomainControllerFlags::LDAP | DomainControllerFlags::WRITABLE)
+    );
+    let (short_name, _) = lab.user.split_once('\\').unwrap();
+    assert_eq!(ping.find_dns_domain(short_name), Some(ping.dns_domain_name.as_str()));
+    assert!(client.ping(Some("no.such.domain.example")).await.unwrap().is_none());
+
+    let dns = tokio::net::lookup_host((lab.host.as_str(), 53))
+        .await
+        .unwrap()
+        .collect();
+    let locator = DomainControllerLocator {
+        resolver: Arc::new(DnsResolver {
+            servers: Some(dns),
+            ..DnsResolver::default()
+        }),
+        required: DomainControllerFlags::WRITABLE,
+        ..DomainControllerLocator::default()
+    };
+    let mut config = ClientConfig::new(&ping.dns_domain_name).with_auth(ntlm(&lab));
+    let found = locator
+        .find(&ping.dns_domain_name, Some(&ping.site_name))
+        .await
+        .unwrap();
+    assert!(found.iter().any(|name| name.eq_ignore_ascii_case(&ping.dns_host_name)));
+    let client = locator.connect(&config).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+
+    // Kerberos with TLS: the service has the controller's name, not the domain's.
+    config.tls = TlsMode::Ldaps;
+    config.tls_options.trust_server_certificate = true;
+    let (_, account) = lab.user.split_once('\\').unwrap();
+    let kerberos = Credentials::new(format!("{account}@{}", ping.dns_domain_name), &lab.password)
+        .with_package(SspiPackage::Kerberos)
+        .with_kdc_url(format!("tcp://{}:88", lab.host));
+    config.auth = Auth::Sasl(kerberos);
+    let client = locator.connect(&config).await.unwrap();
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
 }

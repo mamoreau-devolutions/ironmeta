@@ -48,11 +48,11 @@ use ironldap_pdu::{
     SearchScope, decode_exact, encode_sicily_response, encode_vec, message_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{MAX_MESSAGE_LEN, Setup};
+use crate::transport::{self, BoxedStream as Boxed};
 use crate::{Client, Error, Result, tls};
 
 /// Settings of the proxy.
@@ -180,10 +180,6 @@ impl ProxyConfig {
     }
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-type Boxed = Box<dyn Stream>;
-
 /// Serves one client connection (plain LDAP, where the client may run StartTLS) until either side closes it.
 pub async fn relay<S, F>(client: S, config: &ProxyConfig, filter: F) -> Result<()>
 where
@@ -245,10 +241,9 @@ async fn accept_tls<S: AsyncRead + AsyncWrite + Unpin>(
 /// Opens the connection to the server, with TLS as configured.
 async fn connect_upstream(upstream: &ClientConfig) -> Result<Boxed> {
     let connect = async {
-        let tcp = TcpStream::connect((upstream.host.as_str(), upstream.port())).await?;
-        tcp.set_nodelay(true)?;
+        let tcp = transport::open(upstream).await?;
         Ok::<Boxed, Error>(match upstream.tls {
-            TlsMode::None => Box::new(tcp),
+            TlsMode::None => tcp,
             TlsMode::Ldaps => Box::new(tls::connect(tcp, &upstream.host, &upstream.tls_options).await?),
             TlsMode::StartTls => {
                 let mut setup = Setup::new(tcp);

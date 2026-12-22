@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use ironldap_connector::{Credentials, SaslMechanism, SecurityLayer};
 
+use crate::transport::Connector;
+
 /// How the connection is protected by TLS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TlsMode {
@@ -134,6 +136,8 @@ pub struct ClientConfig {
     /// reading the connection until some are read, so that the server waits. `None` (the default) for no limit. With
     /// a limit, read the responses of every request: one left unread can hold up the others.
     pub max_unread_bytes: Option<usize>,
+    /// Opens the connections to the server; `None` (the default) for TCP.
+    pub connector: Option<Connector>,
     /// Settings of the KDC proxy, when a Kerberos KDC URL is `https://` or `http://` ([MS-KKDCP]).
     ///
     /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
@@ -186,6 +190,7 @@ impl ClientConfig {
             connect_timeout: Duration::from_secs(30),
             operation_timeout: Some(Duration::from_secs(120)),
             max_unread_bytes: None,
+            connector: None,
             kdc_proxy: KdcProxyOptions::default(),
         }
     }

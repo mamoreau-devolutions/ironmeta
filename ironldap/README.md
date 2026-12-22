@@ -28,7 +28,7 @@ thin driver on top.
   searches, every operation, ranged retrieval of large attributes (`member;range=…`), Active Directory
   password changes and resets (`unicodePwd`), DirSync, fast binds, TTL refreshes and batches, rebinding an open
   connection, and an opt-in follower of referrals and continuation references (LDAP URLs, [RFC 4516]);
-  Kerberos through a KDC proxy (MS-KKDCP)
+  Kerberos through a KDC proxy (MS-KKDCP); finding the domain controllers of a domain through DNS, and failover
 - Building blocks for an LDAP proxy: a sans-I/O relay that hands each message of both directions to a filter
   (forward, rewrite, deny, drop), with StartTLS, and a Tokio driver that terminates TLS at the proxy
 
@@ -45,7 +45,7 @@ Tokio client against a scripted in-memory server (multiplexing, paged searches, 
 Disconnection). `ironldap-server`'s tests run the client end to end against the test server, over TCP: simple
 binds and rebinds, NTLM `GSS-SPNEGO` and Sicily binds and rebinds with the sealing layer, LDAPS and StartTLS
 with a test CA, `EXTERNAL` with a client certificate, searches with every scope and Active Directory's bitwise
-filters, the size limit, paged and sorted searches, virtual list views, ranged retrieval, password changes and
+filters, the size limit, domain controller discovery and failover, paged and sorted searches, virtual list views, ranged retrieval, password changes and
 resets through `unicodePwd`, every write operation, and the Active Directory controls and extended operations
 the live tests pin down.
 

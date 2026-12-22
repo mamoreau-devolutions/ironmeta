@@ -8,7 +8,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   or `GSSAPI` (Kerberos); Sicily NTLM (`Auth::Sicily`); SASL `EXTERNAL` with a TLS client certificate
   (`Auth::External`, `TlsOptions::client_certificate`). Without TLS the bind negotiates a sealing SASL security
   layer; with TLS it sends the `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to
-  `ldap/<dnsHostName>` from the rootDSE.
+  `ldap/<dnsHostName>` from the rootDSE; without a verified TLS certificate, anyone could forge that name, so it only
+  completes a short host name or replaces an address.
 - Kerberos reaches the KDC over TCP or UDP (`tcp://`, `udp://`), or through a KDC proxy ([MS-KKDCP]) for
   `https://` and `http://` KDC URLs: the client posts the messages itself on the runtime, trusting the system's
   roots plus an optional CA (or that CA alone, `exclude_system_roots`), with a timeout and a cap on the response
@@ -29,10 +30,20 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - Active Directory: `Client::dirsync` runs a DirSync search in as many rounds as the server needs and returns
   the changes with the next cookie; `change_password` and `reset_password` write `unicodePwd`. A search with
   the change notification control stays open and yields the entries as they change.
+- `Client::ping`: what a domain controller is (an LDAP ping, [MS-ADTS] 6.3.3), without a bind: the names of its
+  domain, its site and the client's.
+- `DomainControllerLocator`: finds the domain controllers of a domain in DNS and connects to the first that works, in
+  the client's site when it can. It goes on to the next one only when a controller cannot be reached or does not
+  serve: a refused password or certificate ends the search. DNS proves nothing, so it uses only names in the domain.
+  `connect_to` takes a list of servers instead. `DnsResolver` asks the DNS servers of the system (Windows, or
+  `/etc/resolv.conf`) or given ones; `SrvResolver` is the trait for another resolver.
+- `ClientConfig::connector` opens the connections in place of TCP, for tunnels and gateways that must open several:
+  failover, referrals, proxies.
 - Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`
   gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches
   its references and referrals point to, with a hop limit, on connections opened from a template
-  configuration (an `ldap` URL never drops a TLS template's protection), and an optional address map.
+  configuration (an `ldap` URL never drops a TLS template's protection), an optional address map, and an
+  optional locator for URLs that name a domain, as those of Active Directory do.
 - `proxy`: an LDAP proxy for one client connection at a time (`proxy::relay`, `proxy::relay_ldaps`). It
   connects to the server (`ProxyConfig::upstream`: plain, StartTLS or LDAPS) and runs the connector's `Relay`
   between the two, so a `MessageFilter` sees each message and forwards, rewrites, denies or drops it. TLS ends
@@ -64,4 +75,5 @@ let client = Client::connect(&config).await?;
 println!("{}", client.who_am_i().await?);
 ```
 
+[MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

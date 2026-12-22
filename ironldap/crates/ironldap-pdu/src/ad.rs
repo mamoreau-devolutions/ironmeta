@@ -1048,12 +1048,16 @@ pub fn encode_unicode_pwd(password: &str) -> Vec<u8> {
 
 /// Decodes a `unicodePwd` value; `None` unless it is quoted UTF-16LE.
 pub fn decode_unicode_pwd(value: &[u8]) -> Option<String> {
+    decode_utf16(value)?
+        .strip_prefix('"')?
+        .strip_suffix('"')
+        .map(str::to_owned)
+}
+
+pub(crate) fn decode_utf16(value: &[u8]) -> Option<String> {
     let (units, rest) = value.as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    let text = String::from_utf16(&units.iter().map(|unit| u16::from_le_bytes(*unit)).collect::<Vec<_>>()).ok()?;
-    text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+    let units: Vec<u16> = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+    String::from_utf16(&units).ok().filter(|_| rest.is_empty())
 }
 
 impl crate::ModifyRequest {
@@ -1087,6 +1091,13 @@ impl crate::ModifyRequest {
         }
     }
 }
+
+pub use crate::managed_password::{LapsEncryptedPassword, LapsPassword, ManagedPassword};
+pub use crate::netlogon::{DomainControllerFlags, NetlogonResponse};
+pub(crate) use crate::values::file_time;
+pub use crate::values::{
+    UserAccountControl, format_file_time, format_generalized_time, parse_file_time, parse_generalized_time, win32_error,
+};
 
 /// The dashed string of an `objectGUID` value ([RFC 4122] 3, with the first three fields little-endian as
 /// Windows stores them), such as `bdbfd4b3-453c-42ee-98e2-7b4a698a61b8`; `None` unless it has 16 bytes.

@@ -45,6 +45,11 @@ impl Framer {
         })
     }
 
+    /// `true` when every byte received was decoded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raw.is_empty() && self.plain.is_empty()
+    }
+
     /// The buffer the next bytes from the transport go to.
     pub(crate) fn incoming(&mut self) -> &mut Vec<u8> {
         if self.layer.is_some() {
@@ -157,7 +162,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
     pub(crate) async fn start_tls(&mut self) -> Result<()> {
         let messages = self.exchange(ProtocolOp::ExtendedRequest(start_tls_request())).await?;
         match messages.into_iter().last().map(|m| m.protocol_op) {
-            Some(ProtocolOp::ExtendedResponse(response)) => Ok(check_start_tls_response(&response)?),
+            Some(ProtocolOp::ExtendedResponse(response)) => {
+                check_start_tls_response(&response)?;
+                if self.framer.is_empty() {
+                    Ok(())
+                } else {
+                    // The client speaks first in TLS: these bytes would pass for a message that TLS carried.
+                    Err(Error::Protocol(String::from(
+                        "the server sent data in clear after its StartTLS response",
+                    )))
+                }
+            }
             _ => Err(Error::Protocol(String::from(
                 "StartTLS answered with another operation",
             ))),
@@ -185,14 +200,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
 
     /// Binds as `config.auth` says. `certificate_hash` is the channel binding hash of a TLS connection.
     pub(crate) async fn bind(&mut self, config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<()> {
-        let dns_host_name = if needs_dns_host_name(&config.auth) {
-            self.root_dse().await?.dns_host_name
-        } else {
-            None
-        };
-        match new_bind(config, certificate_hash, dns_host_name)? {
+        let mut config = config.clone();
+        if needs_dns_host_name(&config) {
+            let found = self.root_dse().await?.dns_host_name;
+            set_spn(&mut config, found);
+        }
+        match new_bind(&config, certificate_hash)? {
             Some(bind) => match self.run_bind(bind).await {
-                Err(error) if bound_by_certificate(config, &error) => {
+                Err(error) if bound_by_certificate(&config, &error) => {
                     // Only if the handshake did bind the connection.
                     let messages = self
                         .exchange(ProtocolOp::ExtendedRequest(ExtendedRequest::who_am_i()))
@@ -244,18 +259,37 @@ pub(crate) fn bound_by_certificate(config: &ClientConfig, error: &Error) -> bool
         && error.result_code() == Some(ResultCode::AUTH_METHOD_NOT_SUPPORTED)
 }
 
-/// `true` when the bind needs the server's DNS name: a SASL bind without an explicit SPN (Kerberos needs the
-/// DNS name, which the rootDSE gives).
-pub(crate) fn needs_dns_host_name(auth: &Auth) -> bool {
-    matches!(auth, Auth::Sasl(credentials) if credentials.spn.is_none())
+/// `true` when the bind may take the server's full DNS name from its rootDSE: a SASL bind without an explicit SPN,
+/// for which Kerberos needs that name. On a connection that nothing authenticates yet, anyone on the network can
+/// choose the name in the rootDSE, and have the client trust another server: it then only completes a short name,
+/// or replaces an address.
+pub(crate) fn needs_dns_host_name(config: &ClientConfig) -> bool {
+    matches!(&config.auth, Auth::Sasl(credentials) if credentials.spn.is_none())
+        && (is_authenticated(config) || is_address(&config.host) || !config.host.contains('.'))
+}
+
+fn is_authenticated(config: &ClientConfig) -> bool {
+    config.tls.is_tls() && !config.tls_options.trust_server_certificate
+}
+
+fn is_address(host: &str) -> bool {
+    host.parse::<core::net::IpAddr>().is_ok()
+}
+
+/// Sets the SPN from the name `found` in the rootDSE, when [`needs_dns_host_name`].
+pub(crate) fn set_spn(config: &mut ClientConfig, found: Option<String>) {
+    let is_trusted = is_authenticated(config) || is_address(&config.host);
+    let host = found.filter(|found| {
+        let short_name = found.split('.').next().unwrap_or_default();
+        is_trusted || short_name.eq_ignore_ascii_case(&config.host)
+    });
+    if let (Some(host), Auth::Sasl(credentials)) = (host, &mut config.auth) {
+        credentials.spn = Some(format!("ldap/{host}"));
+    }
 }
 
 /// The bind `config.auth` asks for, `None` for no bind.
-pub(crate) fn new_bind(
-    config: &ClientConfig,
-    certificate_hash: Option<Vec<u8>>,
-    dns_host_name: Option<String>,
-) -> Result<Option<Bind>> {
+pub(crate) fn new_bind(config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<Option<Bind>> {
     let tls = config.tls.is_tls();
     let bind = match &config.auth {
         Auth::None => return Ok(None),
@@ -282,8 +316,7 @@ pub(crate) fn new_bind(
         Auth::Sasl(credentials) | Auth::Sicily(credentials) => {
             let mut credentials = credentials.clone();
             if credentials.spn.is_none() {
-                let host = dns_host_name.unwrap_or_else(|| config.host.clone());
-                credentials.spn = Some(format!("ldap/{host}"));
+                credentials.spn = Some(format!("ldap/{}", config.host));
             }
             let options = SaslOptions {
                 mechanism: config.sasl_mechanism,
@@ -654,4 +687,70 @@ fn dispatch(
 /// Splits the response controls off a message.
 pub(crate) fn into_parts(message: LdapMessage) -> (ProtocolOp, Vec<Control>) {
     (message.protocol_op, message.controls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironldap_connector::Credentials;
+
+    /// Only a server that TLS proved may choose the service that the client asks a ticket for.
+    #[test]
+    fn service_name() {
+        for (host, tls, trust_all, found, expected) in [
+            (
+                "dc1",
+                TlsMode::None,
+                false,
+                "DC1.example.com",
+                Some("ldap/DC1.example.com"),
+            ),
+            ("dc1", TlsMode::None, false, "evil.example.com", None),
+            ("dc1.example.com", TlsMode::None, false, "evil.example.com", None),
+            ("dc1.example.com", TlsMode::Ldaps, true, "evil.example.com", None),
+            (
+                "example.com",
+                TlsMode::StartTls,
+                false,
+                "dc1.example.com",
+                Some("ldap/dc1.example.com"),
+            ),
+            (
+                "192.0.2.1",
+                TlsMode::None,
+                false,
+                "dc1.example.com",
+                Some("ldap/dc1.example.com"),
+            ),
+        ] {
+            let mut config = ClientConfig::new(host)
+                .with_tls(tls)
+                .with_auth(Auth::Sasl(Credentials::new("user", "password")));
+            config.tls_options.trust_server_certificate = trust_all;
+            if needs_dns_host_name(&config) {
+                set_spn(&mut config, Some(found.to_owned()));
+            }
+            let Auth::Sasl(credentials) = config.auth else {
+                unreachable!();
+            };
+            assert_eq!(credentials.spn.as_deref(), expected, "{host} {tls:?}");
+        }
+    }
+
+    /// Bytes in clear behind the response would pass for what TLS carried.
+    #[tokio::test]
+    async fn data_behind_a_start_tls_response() {
+        let response = [48, 12, 2, 1, 1, 120, 7, 10, 1, 0, 4, 0, 4, 0];
+        for (extra, is_ok) in [(&[][..], true), (&response[..3], false), (&response[..], false)] {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let mut setup = Setup::new(client);
+            let answer = async {
+                let mut request = [0; 256];
+                assert_ne!(server.read(&mut request).await.unwrap(), 0);
+                server.write_all(&[&response[..], extra].concat()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(setup.start_tls(), answer);
+            assert_eq!(result.is_ok(), is_ok, "{result:?}");
+        }
+    }
 }

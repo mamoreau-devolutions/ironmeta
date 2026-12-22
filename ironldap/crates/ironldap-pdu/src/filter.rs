@@ -147,10 +147,27 @@ impl Filter {
     ///
     /// [RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515
     pub fn parse(s: &str) -> Result<Self, FilterParseError> {
+        Self::parse_text(s, false)
+    }
+
+    /// As [`Filter::parse`], for filters that users type: it also takes spaces between the components, a filter
+    /// without its outer parentheses (`&(a=1)(b=2)`), and an item without its own behind `!` (`(!cn=admin)`).
+    /// Anything else is an error, as ignoring a part would match other entries than asked.
+    pub fn parse_lenient(s: &str) -> Result<Self, FilterParseError> {
+        Self::parse_text(s, true)
+    }
+
+    fn parse_text(s: &str, lenient: bool) -> Result<Self, FilterParseError> {
         let bytes = s.trim().as_bytes();
-        let mut parser = Parser { s: bytes, pos: 0 };
+        let mut parser = Parser {
+            s: bytes,
+            pos: 0,
+            lenient,
+        };
         let filter = if bytes.first() == Some(&b'(') {
             parser.filter(0)?
+        } else if lenient && matches!(bytes.first(), Some(b'&' | b'|' | b'!')) {
+            parser.component(0)?
         } else {
             parser.pos = bytes.len();
             parse_item(bytes, 0)?
@@ -436,6 +453,7 @@ impl std::error::Error for FilterParseError {}
 struct Parser<'a> {
     s: &'a [u8],
     pos: usize,
+    lenient: bool,
 }
 
 impl Parser<'_> {
@@ -461,39 +479,65 @@ impl Parser<'_> {
             return Err(FilterParseError::new(self.pos, "filter nested too deeply"));
         }
         self.expect(b'(')?;
-        let filter = match self.peek() {
-            Some(b'&') => {
-                self.pos += 1;
-                Filter::And(self.list(depth)?)
-            }
-            Some(b'|') => {
-                self.pos += 1;
-                Filter::Or(self.list(depth)?)
-            }
-            Some(b'!') => {
-                self.pos += 1;
-                Filter::Not(Box::new(self.filter(depth + 1)?))
-            }
-            _ => {
-                let start = self.pos;
-                let len = self.s[start..]
-                    .iter()
-                    .position(|&b| b == b')')
-                    .ok_or_else(|| FilterParseError::new(start, "unterminated item"))?;
-                self.pos += len;
-                parse_item(&self.s[start..start + len], start)?
-            }
-        };
+        let filter = self.component(depth)?;
+        self.skip_spaces();
         self.expect(b')')?;
         Ok(filter)
     }
 
+    /// `filtercomp = and / or / not / item`.
+    fn component(&mut self, depth: usize) -> Result<Filter, FilterParseError> {
+        self.skip_spaces();
+        match self.peek() {
+            Some(b'&') => {
+                self.pos += 1;
+                Ok(Filter::And(self.list(depth)?))
+            }
+            Some(b'|') => {
+                self.pos += 1;
+                Ok(Filter::Or(self.list(depth)?))
+            }
+            Some(b'!') => {
+                self.pos += 1;
+                self.skip_spaces();
+                let inner = if self.lenient && !matches!(self.peek(), Some(b'(' | b'&' | b'|' | b'!')) {
+                    self.item()?
+                } else {
+                    self.filter(depth + 1)?
+                };
+                Ok(Filter::Not(Box::new(inner)))
+            }
+            _ => self.item(),
+        }
+    }
+
+    /// An item, up to the parenthesis that ends it, or the end of a text without one.
+    fn item(&mut self) -> Result<Filter, FilterParseError> {
+        let start = self.pos;
+        let rest = &self.s[start..];
+        let len = match rest.iter().position(|&b| b == b')') {
+            Some(len) => len,
+            None if self.s.first() != Some(&b'(') => rest.len(),
+            None => return Err(FilterParseError::new(start, "unterminated item")),
+        };
+        self.pos += len;
+        parse_item(&rest[..len], start)
+    }
+
     fn list(&mut self, depth: usize) -> Result<Vec<Filter>, FilterParseError> {
         let mut filters = Vec::new();
+        self.skip_spaces();
         while self.peek() == Some(b'(') {
             filters.push(self.filter(depth + 1)?);
+            self.skip_spaces();
         }
         Ok(filters)
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.lenient && matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
     }
 }
 
@@ -779,6 +823,41 @@ mod tests {
     }
 
     /// RFC 4515 3: an escape is exactly two hex digits; `\+f` is not one.
+    #[test]
+    fn lenient_filters() {
+        for (text, expected) in [
+            ("&(a=1)(b=2)", "(&(a=1)(b=2))"),
+            ("(!cn=admin)", "(!(cn=admin))"),
+            ("!cn=admin", "(!(cn=admin))"),
+            (" ( & (a=1)\n (b= 2 ) ) ", "(&(a=1)(b= 2 ))"),
+            ("|(a=1)( ! (b=2))", "(|(a=1)(!(b=2)))"),
+            ("cn=admin", "(cn=admin)"),
+            ("&", "(&)"),
+        ] {
+            assert_eq!(Filter::parse_lenient(text).unwrap().to_string(), expected, "{text}");
+        }
+        // Nothing is ignored: the filter would match other entries than its author means.
+        for text in [
+            "(&(a=1)((b=2)(!c=3)))",
+            "((a=1))",
+            "&(a=1",
+            "(&(a=1)",
+            "&(a=1)b=2",
+            "(a=1)(b=2)",
+            "!!a=1",
+            "asdf(sdf",
+            "!",
+            "",
+        ] {
+            assert!(Filter::parse_lenient(text).is_err(), "{text}");
+        }
+        for text in ["&(a=1)(b=2)", "(!a=1)", "(& (a=1))", "!(a=1)"] {
+            assert!(Filter::parse(text).is_err(), "{text}");
+        }
+        let deep = "!(".repeat(100_000);
+        assert!(Filter::parse_lenient(&deep).is_err());
+    }
+
     #[test]
     fn escape_needs_two_hex_digits() {
         assert!(Filter::parse("(cn=\\+f)").is_err());

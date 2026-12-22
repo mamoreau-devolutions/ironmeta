@@ -3,14 +3,18 @@
 pub mod ad;
 mod common;
 pub mod controls;
+pub mod dns;
 pub mod extended;
 mod filter;
+mod managed_password;
 mod message;
+mod netlogon;
 mod ops;
 mod range;
 mod result;
 pub mod sddl;
 mod url;
+mod values;
 
 pub use common::MAX_INT;
 pub use controls::{Control, ControlValue, find_control};

@@ -31,6 +31,14 @@ pub enum Error {
     Closed(String),
     /// The operation did not complete in time.
     Timeout,
+    /// No server could be connected to, or DNS has none
+    /// ([`DomainControllerLocator`](crate::DomainControllerLocator)).
+    NoServer {
+        /// The domain, or the host of the configuration.
+        wanted: String,
+        /// The servers tried, in order, and why each was not used.
+        failures: Vec<(String, Error)>,
+    },
     /// The configuration is invalid.
     Config(String),
 }
@@ -64,6 +72,16 @@ impl fmt::Display for Error {
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
             Self::Timeout => f.write_str("the operation timed out"),
+            Self::NoServer { wanted, failures } if failures.is_empty() => {
+                write!(f, "DNS has no domain controller for {wanted}")
+            }
+            Self::NoServer { wanted, failures } => {
+                write!(f, "no usable server for {wanted}")?;
+                for (index, (server, error)) in failures.iter().enumerate() {
+                    write!(f, "{} {server}: {error}", if index == 0 { ':' } else { ';' })?;
+                }
+                Ok(())
+            }
             Self::Config(reason) => write!(f, "invalid configuration: {reason}"),
         }
     }
@@ -76,6 +94,7 @@ impl core::error::Error for Error {
             Self::Connector(e) => Some(e),
             Self::Decode(e) => Some(e),
             Self::Encode(e) => Some(e),
+            Self::NoServer { failures, .. } => failures.first().map(|(_, e)| e as _),
             _ => None,
         }
     }

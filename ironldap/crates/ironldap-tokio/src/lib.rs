@@ -3,15 +3,21 @@
 mod client;
 mod config;
 mod connection;
+mod discovery;
 mod error;
 mod kdc_proxy;
 pub mod proxy;
 mod referral;
+mod srv;
 mod tls;
+mod transport;
 
 pub use client::{Client, Exchange, PagedSearch, Response, Search, SearchItem};
 pub use config::{Auth, ClientCertificate, ClientConfig, KdcProxyOptions, TlsMode, TlsOptions};
+pub use discovery::DomainControllerLocator;
 pub use error::{Error, Result};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};
+pub use srv::{DnsResolver, Resolving, SrvResolver};
 pub use tls::{certificate_hash, server_tls_config, server_tls_config_with_client_ca};
+pub use transport::Connector;
 pub use {ironldap_connector as connector, ironldap_pdu as pdu};

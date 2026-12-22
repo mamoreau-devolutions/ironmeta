@@ -16,9 +16,10 @@ use ironldap_pdu::ad::{
     LDAP_SERVER_SET_CORRELATION_ID_OID, LDAP_SERVER_SET_OWNER_OID, LDAP_SERVER_SHOW_DEACTIVATED_LINK_OID,
     LDAP_SERVER_SHOW_DELETED_OID, LDAP_SERVER_SHOW_RECYCLED_OID, LDAP_SERVER_THREAD_TRACE_OVERRIDE_OID,
     LDAP_SERVER_TREE_DELETE_EX_OID, LDAP_SERVER_TREE_DELETE_OID, LDAP_SERVER_UPDATE_STATS_OID,
-    LDAP_SERVER_VERIFY_NAME_OID, PolicyHints, PolicyHintsDeprecated, Quota, SdFlags, SearchOptions, SearchOptionsFlags,
-    SetOwner, Stat, StatName, StatValue, TreeDeleteEx, UNICODE_PWD, UpdateStat, UpdateStatsResponse, VerifyName,
-    decode_unicode_pwd, extended_dn, filter_security_descriptor, security_descriptor_with_owner, sid_from_string,
+    LDAP_SERVER_VERIFY_NAME_OID, NetlogonResponse, PolicyHints, PolicyHintsDeprecated, Quota, SdFlags, SearchOptions,
+    SearchOptionsFlags, SetOwner, Stat, StatName, StatValue, TreeDeleteEx, UNICODE_PWD, UpdateStat,
+    UpdateStatsResponse, VerifyName, decode_unicode_pwd, extended_dn, filter_security_descriptor,
+    security_descriptor_with_owner, sid_from_string,
 };
 use ironldap_pdu::controls::{
     MANAGE_DSA_IT_OID, PAGED_RESULTS_OID, PagedResults, SORT_REQUEST_OID, SortRequest, SortResponse, VLV_REQUEST_OID,
@@ -107,6 +108,10 @@ pub struct ServerConfig {
     /// (`LdapEnforceChannelBinding`): a wrong binding fails the bind with `invalidCredentials` (data `80090346`),
     /// a missing one only with [`ChannelBindingCheck::Always`]. `WhenSupported` by default.
     pub channel_binding: ChannelBindingCheck,
+    /// What the server answers to LDAP pings, as a domain controller of
+    /// [`dns_domain_name`](NetlogonResponse::dns_domain_name); the rootDSE has the name of the controller. `None`,
+    /// the default, for a server that is no domain controller.
+    pub netlogon: Option<NetlogonResponse>,
 }
 
 impl Default for ServerConfig {
@@ -126,6 +131,7 @@ impl Default for ServerConfig {
             max_notifications_per_connection: 5,
             max_batch_return_messages: 1100,
             channel_binding: ChannelBindingCheck::WhenSupported,
+            netlogon: None,
         }
     }
 }
@@ -205,26 +211,31 @@ impl Server {
     /// Accepts LDAPS connections (TLS from the first byte) until the listener fails; needs
     /// [`Server::with_tls`].
     pub async fn listen_ldaps(&self, listener: TcpListener) -> io::Result<()> {
-        let Some(acceptor) = self.tls.clone() else {
+        if self.tls.is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS is not configured"));
-        };
+        }
         loop {
             let (stream, peer) = accept(&listener).await?;
             let server = self.clone();
-            let acceptor = acceptor.clone();
             tokio::spawn(async move {
-                let result = match acceptor.accept(stream).await {
-                    Ok(stream) => {
-                        let certificate = client_certificate(&stream);
-                        server.serve_tls(Box::new(stream), Some(certificate)).await
-                    }
-                    Err(error) => Err(error),
-                };
-                if let Err(error) = result {
+                if let Err(error) = server.serve_ldaps(stream).await {
                     tracing::debug!(%peer, %error, "connection ended");
                 }
             });
         }
+    }
+
+    /// Serves one LDAPS connection; needs [`Server::with_tls`].
+    pub async fn serve_ldaps<S>(&self, stream: S) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(acceptor) = &self.tls else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "TLS is not configured"));
+        };
+        let stream = acceptor.accept(stream).await?;
+        let certificate = client_certificate(&stream);
+        self.serve_tls(Box::new(stream), Some(certificate)).await
     }
 
     /// Runs `f` on the directory, to look at it or change it from outside LDAP.
@@ -2037,7 +2048,18 @@ impl Connection<'_> {
             ));
         };
         if base.is_empty() && request.scope == SearchScope::BaseObject {
-            let root = root_dse(directory);
+            if let Some(netlogon) = &self.server.config.netlogon
+                && let [asked] = request.attributes.as_slice()
+                && asked.eq_ignore_ascii_case(NetlogonResponse::ATTRIBUTE)
+            {
+                return Ok(Selection {
+                    entries: vec![ping(netlogon, &request.filter)?],
+                    view: None,
+                    references: Vec::new(),
+                    asq: None,
+                });
+            }
+            let root = root_dse(directory, self.server.config.netlogon.as_ref());
             let entries = matching::matches(&request.filter, &root)
                 .then(|| self.project(&root, request))
                 .into_iter()
@@ -2807,7 +2829,44 @@ fn ntlm_users(directory: &Directory) -> Vec<NtlmUser> {
 }
 
 /// The rootDSE, built from the directory.
-fn root_dse(directory: &Directory) -> Entry {
+/// The answer to an LDAP ping ([MS-ADTS] 6.3.3.2). The filter is no filter here: its items are the arguments. Without
+/// the attribute, when they do not suit the server (section 6.3.3.3).
+///
+/// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+fn ping(netlogon: &NetlogonResponse, filter: &Filter) -> Result<SearchResultEntry, LdapResult> {
+    let items = if let Filter::And(items) = filter {
+        items.as_slice()
+    } else {
+        &[]
+    };
+    let argument = |name: &str| {
+        items.iter().find_map(|item| match item {
+            Filter::EqualityMatch(ava) if ava.attribute_desc.eq_ignore_ascii_case(name) => {
+                Some(ava.assertion_value.as_slice())
+            }
+            _ => None,
+        })
+    };
+    // Only the kind of response of NETLOGON_NT_VERSION_5EX.
+    let is_known = argument("NtVer")
+        .and_then(<[u8]>::first)
+        .is_some_and(|version| version & 4 != 0);
+    let is_served =
+        argument("DnsDomain").is_none_or(|domain| domain.eq_ignore_ascii_case(netlogon.dns_domain_name.as_bytes()));
+    let mut attributes = Vec::new();
+    if is_known && is_served {
+        let value = netlogon
+            .encode()
+            .map_err(|error| LdapResult::new(ResultCode::OTHER, error.to_string()))?;
+        attributes.push(PartialAttribute::new(NetlogonResponse::ATTRIBUTE, [value]));
+    }
+    Ok(SearchResultEntry {
+        object_name: String::new(),
+        attributes,
+    })
+}
+
+fn root_dse(directory: &Directory, netlogon: Option<&NetlogonResponse>) -> Entry {
     let mut attributes = vec![
         PartialAttribute::new("objectClass", ["top"]),
         PartialAttribute::new("supportedLDAPVersion", ["3"]),
@@ -2826,6 +2885,9 @@ fn root_dse(directory: &Directory) -> Entry {
         PartialAttribute::new("supportedSASLMechanisms", [GSSAPI, GSS_SPNEGO, EXTERNAL]),
         PartialAttribute::new("vendorName", ["IronLDAP test server"]),
     ];
+    if let Some(netlogon) = netlogon.filter(|netlogon| !netlogon.dns_host_name.is_empty()) {
+        attributes.push(PartialAttribute::new("dnsHostName", [netlogon.dns_host_name.as_str()]));
+    }
     let contexts = directory.naming_contexts();
     if !contexts.is_empty() {
         attributes.push(PartialAttribute::new(

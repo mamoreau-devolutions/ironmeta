@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ironldap_connector::{Bind, BindStep, RootDse, request_refusal};
 use ironldap_pdu::ad::{
-    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
+    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID, NetlogonResponse,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -16,15 +16,14 @@ use ironldap_pdu::{
     SearchResultEntry, SearchScope, ValueRange, find_control,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::connection::{
     Command, Setup, Unread, UnreadLimit, blocking, bound_by_certificate, into_parts, is_final, needs_dns_host_name,
-    new_bind, run,
+    new_bind, run, set_spn,
 };
-use crate::{Error, Result, tls};
+use crate::{Error, Result, tls, transport};
 
 /// The final result of an operation and its response controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,9 +74,7 @@ impl Client {
     }
 
     async fn connect_inner(config: &ClientConfig) -> Result<Self> {
-        let tcp = TcpStream::connect((config.host.as_str(), config.port())).await?;
-        tcp.set_nodelay(true)?;
-        Self::over(tcp, config).await
+        Self::over(transport::open(config).await?, config).await
     }
 
     /// As [`Client::connect`], over a connection to the server the caller opened (such as a gateway's outbound
@@ -91,7 +88,7 @@ impl Client {
             .map_err(|_| Error::Timeout)?
     }
 
-    async fn over<S>(tcp: S, config: &ClientConfig) -> Result<Self>
+    pub(crate) async fn over<S>(tcp: S, config: &ClientConfig) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -180,12 +177,11 @@ impl Client {
         let context = self.inner.rebind.lock().await;
         let mut config = context.config.clone();
         config.auth = auth;
-        let dns_host_name = if needs_dns_host_name(&config.auth) {
-            self.root_dse().await?.dns_host_name
-        } else {
-            None
-        };
-        let bind = new_bind(&config, context.certificate_hash.clone(), dns_host_name)?
+        if needs_dns_host_name(&config) {
+            let found = self.root_dse().await?.dns_host_name;
+            set_spn(&mut config, found);
+        }
+        let bind = new_bind(&config, context.certificate_hash.clone())?
             .ok_or_else(|| Error::Config(String::from("a rebind needs authentication (not Auth::None)")))?;
         match self.run_rebind(bind).await {
             Err(error) if bound_by_certificate(&config, &error) => match self.who_am_i().await {
@@ -545,6 +541,20 @@ impl Client {
             .first()
             .map(RootDse::from_entry)
             .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
+    }
+
+    /// Asks a domain controller what it is, with an LDAP ping ([MS-ADTS] 6.3.3), for which it needs no bind: the
+    /// names of its domain, its site and that of the client. `None` when the server does not serve `dns_domain`
+    /// (`None` for its own domain), or is no domain controller.
+    ///
+    /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
+    pub async fn ping(&self, dns_domain: Option<&str>) -> Result<Option<NetlogonResponse>> {
+        let search = self.search(NetlogonResponse::request(dns_domain), Vec::new()).await?;
+        let (entries, _) = search.collect().await?;
+        let value = entries
+            .first()
+            .and_then(|entry| entry.attribute(NetlogonResponse::ATTRIBUTE)?.values.first());
+        Ok(value.map(|value| NetlogonResponse::decode(value)).transpose()?)
     }
 
     /// Starts a search; its results arrive through the returned [`Search`]. Each must come within the operation

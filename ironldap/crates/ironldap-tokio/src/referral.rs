@@ -13,7 +13,7 @@ use std::sync::Arc;
 use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry};
 use tokio::sync::Mutex;
 
-use crate::{Client, ClientConfig, Error, Response, Result, SearchItem, TlsMode};
+use crate::{Client, ClientConfig, DomainControllerLocator, Error, Response, Result, SearchItem, TlsMode};
 
 /// Maps the host and port of a referral URL to the address to connect to (split DNS, test labs).
 pub type AddressMap = Arc<dyn Fn(&str, u16) -> (String, u16) + Send + Sync>;
@@ -32,6 +32,7 @@ pub struct ReferralFollower {
     template: ClientConfig,
     hop_limit: usize,
     address_map: Option<AddressMap>,
+    locator: Option<DomainControllerLocator>,
     clients: Mutex<HashMap<ConnectionKey, Client>>,
 }
 
@@ -67,6 +68,7 @@ impl ReferralFollower {
             template,
             hop_limit: 5,
             address_map: None,
+            locator: None,
             clients: Mutex::new(HashMap::new()),
         }
     }
@@ -82,6 +84,15 @@ impl ReferralFollower {
     #[must_use]
     pub fn with_address_map(mut self, map: AddressMap) -> Self {
         self.address_map = Some(map);
+        self
+    }
+
+    /// Finds a domain controller when the host of a URL is a domain, as in the referrals of Active Directory: its
+    /// certificate and its Kerberos service have the controller's name, not always the domain's. Without it, the
+    /// follower connects to the host as it is. An address map that changes the address of the URL goes first.
+    #[must_use]
+    pub fn with_locator(mut self, locator: DomainControllerLocator) -> Self {
+        self.locator = Some(locator);
         self
     }
 
@@ -127,9 +138,22 @@ impl ReferralFollower {
         {
             return Ok(client.clone());
         }
-        let client = Client::connect(&config).await?;
+        let client = self.connect_new(url, &config).await?;
         clients.insert(key, client.clone());
         Ok(client)
+    }
+
+    async fn connect_new(&self, url: &LdapUrl, config: &ClientConfig) -> Result<Client> {
+        // An address of its own says where the server is.
+        if let Some(locator) = &self.locator
+            && url.host.as_ref().is_none_or(|host| *host == config.host)
+        {
+            let controllers = locator.find(&config.host, locator.site_name.as_deref()).await?;
+            if !controllers.is_empty() {
+                return locator.connect_to(config, &controllers).await;
+            }
+        }
+        Client::connect(config).await
     }
 
     /// Runs `request` on `client`, then follows its continuation references and referrals. A failure of the

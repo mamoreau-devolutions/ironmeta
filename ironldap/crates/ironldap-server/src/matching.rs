@@ -2,7 +2,7 @@
 
 use core::cmp::Ordering;
 
-use ironldap_pdu::{Filter, Substring};
+use ironldap_pdu::{Filter, Substring, ad};
 
 use crate::PASSWORD_ATTRIBUTE;
 use crate::directory::{Entry, values_equal};
@@ -31,7 +31,7 @@ pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
         Filter::Not(filter) => !matches(filter, entry),
         Filter::EqualityMatch(ava) | Filter::ApproxMatch(ava) => visible(entry, &ava.attribute_desc)
             .iter()
-            .any(|v| values_equal(v, &ava.assertion_value)),
+            .any(|v| values_equal(v, &ava.assertion_value) || is_sid(v, &ava.assertion_value)),
         Filter::GreaterOrEqual(ava) => visible(entry, &ava.attribute_desc)
             .iter()
             .any(|v| compare(v, &ava.assertion_value) != Ordering::Less),
@@ -50,7 +50,9 @@ pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
             };
             let values = visible(entry, attribute);
             match assertion.matching_rule.as_deref() {
-                None => values.iter().any(|v| values_equal(v, &assertion.match_value)),
+                None => values
+                    .iter()
+                    .any(|v| values_equal(v, &assertion.match_value) || is_sid(v, &assertion.match_value)),
                 Some(rule) if rule == LDAP_MATCHING_RULE_BIT_AND_OID || rule == LDAP_MATCHING_RULE_BIT_OR_OID => {
                     let Some(mask) = integer(&assertion.match_value) else {
                         return false;
@@ -67,6 +69,15 @@ pub(crate) fn matches(filter: &Filter, entry: &Entry) -> bool {
             }
         }
     }
+}
+
+/// Whether an assertion is the text of the SID `value`, which Active Directory takes in its place: `S-1-5-18`.
+fn is_sid(value: &[u8], assertion: &[u8]) -> bool {
+    assertion.starts_with(b"S-1-")
+        && core::str::from_utf8(assertion)
+            .ok()
+            .and_then(ad::sid_from_string)
+            .is_some_and(|sid| sid == value)
 }
 
 fn integer(value: &[u8]) -> Option<i64> {
@@ -133,6 +144,7 @@ mod tests {
                 PartialAttribute::new("mail", ["alice@example.com"]),
                 PartialAttribute::new("userAccountControl", ["514"]),
                 PartialAttribute::new("logonCount", ["12"]),
+                PartialAttribute::new("objectSid", [[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]]),
             ],
         }
     }
@@ -150,9 +162,12 @@ mod tests {
             "(userAccountControl:1.2.840.113556.1.4.803:=2)",
             "(userAccountControl:1.2.840.113556.1.4.804:=3)",
             "(objectClass=*)",
+            "(objectSid=S-1-5-18)",
+            "(objectSid:=S-1-5-18)",
         ];
         let no = [
             "(cn=bob)",
+            "(objectSid=S-1-5-19)",
             "(mail=bob*)",
             "(mail=*.org)",
             "(logonCount>=100)",
