@@ -34,5 +34,8 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util"] }
+
 [lints]
 workspace = true
