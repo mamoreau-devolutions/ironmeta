@@ -79,9 +79,10 @@ public class LiveClientTests
     [SkippableFact]
     public async Task Keys()
     {
+        var passphrase = Environment.GetEnvironmentVariable("IRONSSH_TEST_KEY_PASSPHRASE");
         foreach (var path in Live.Require("IRONSSH_TEST_KEYS").Split(Path.PathSeparator))
         {
-            using var key = UserKey.Parse(await File.ReadAllTextAsync(path), null, NativeAlgorithms.Default);
+            using var key = UserKey.Parse(await File.ReadAllTextAsync(path), passphrase, NativeAlgorithms.Default);
             await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.PublicKey], key)));
             await CheckAsync(client);
         }

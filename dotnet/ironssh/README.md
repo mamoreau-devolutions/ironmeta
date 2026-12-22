@@ -51,6 +51,7 @@ Some tests need a program or a server, named by an environment variable, and are
 | `IRONSSH_TEST_SERVER` | a real server, `host` or `host:port`, with the account of `RDP_USERNAME` and `RDP_PASSWORD`; the server is Windows |
 | `IRONSSH_TEST_USER_CA` | with it: a private key of a certificate authority that the server trusts |
 | `IRONSSH_TEST_KEYS` | with it: files of private keys that the server accepts, separated as in `PATH` |
+| `IRONSSH_TEST_KEY_PASSPHRASE` | with it: their passphrase |
 | `IRONSSH_TEST_KERBEROS_HOST`, `IRONSSH_TEST_KERBEROS_REALM` | with it: Kerberos, with the KDC of `IRONSSH_TEST_KDC` or the KDC proxy of `IRONSSH_TEST_KDC_PROXY` |
 | `IRONSSH_TEST_CURRENT_USER` | with those: the tests run in a session of `runas /netonly` with the account; an elevated process needs no such session |
 | `IRONSSH_TEST_OLD_SERVER` | with a server: it has only `ssh-rsa`, `aes128-cbc`, `hmac-sha1` and the key exchanges with SHA-1, for `LegacyAlgorithms` alone |
