@@ -16,15 +16,29 @@ public sealed class ClientSecurityOptions
 {
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
-    /// <summary>The account, with its password and domain. The user name may be a UPN, with an empty domain.</summary>
-    public required NetworkCredential Credential { get; init; }
+    /// <summary>
+    /// The account, with its password and domain. The user name may be a UPN, with an empty domain, but is never empty.
+    /// Null only with <see cref="UseCurrentUser"/>.
+    /// </summary>
+    public required NetworkCredential? Credential { get; init; }
+
+    /// <summary>
+    /// Authenticates as the Windows user of the thread that creates the context, impersonated or not, instead of
+    /// <see cref="Credential"/>, which must be null. Nothing else means the current user: a missing credential or
+    /// an empty user name is an error, so that a blank form never signs in as the service's own account.
+    /// </summary>
+    /// <remarks>
+    /// Windows does it with its own security packages, and finds the KDC itself. Elsewhere, creating the context throws
+    /// <see cref="PlatformNotSupportedException"/>.
+    /// </remarks>
+    public bool UseCurrentUser { get; init; }
 
     /// <summary>The service principal name, such as <c>ldap/dc.example.com</c>.</summary>
     public required string TargetName { get; init; }
 
     /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system must
-    /// trust. Null to find the KDC through DNS.
+    /// trust. Null to find the KDC through DNS. Not for <see cref="UseCurrentUser"/>.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 

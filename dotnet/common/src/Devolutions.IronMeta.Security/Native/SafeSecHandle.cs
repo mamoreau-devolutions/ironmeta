@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
 using Devolutions.Sspi;
-using NativeSspi = Devolutions.Sspi.Sspi;
 
 namespace Devolutions.IronMeta.Security.Native;
 
@@ -10,9 +9,15 @@ namespace Devolutions.IronMeta.Security.Native;
 /// </summary>
 internal abstract unsafe class SafeSecHandle : SafeHandle
 {
-    protected SafeSecHandle()
-        : base(0, ownsHandle: true) =>
+    protected SafeSecHandle(SspiLibrary library)
+        : base(0, ownsHandle: true)
+    {
+        Library = library;
         SetHandle((nint)NativeMemory.AllocZeroed((nuint)sizeof(SecHandle)));
+    }
+
+    /// <summary>The library that fills this handle and frees it.</summary>
+    internal SspiLibrary Library { get; }
 
     public override bool IsInvalid => handle == 0;
 
@@ -49,25 +54,13 @@ internal abstract unsafe class SafeSecHandle : SafeHandle
 }
 
 /// <summary>A security context. Empty until the first authentication step.</summary>
-internal sealed unsafe class SafeContextHandle : SafeSecHandle
+internal sealed unsafe class SafeContextHandle(SspiLibrary library) : SafeSecHandle(library)
 {
-    protected override void Release(SecHandle* pointer)
-    {
-        if (pointer->dw_upper != 0)
-        {
-            _ = NativeSspi.DeleteSecurityContext(pointer);
-        }
-    }
+    protected override void Release(SecHandle* pointer) => _ = Library.DeleteContext(pointer);
 }
 
 /// <summary>Credentials registered with the native library, which keeps its own copy of them.</summary>
-internal sealed unsafe class SafeCredentialsHandle : SafeSecHandle
+internal sealed unsafe class SafeCredentialsHandle(SspiLibrary library) : SafeSecHandle(library)
 {
-    protected override void Release(SecHandle* pointer)
-    {
-        if (pointer->dw_lower != 0)
-        {
-            _ = NativeSspi.FreeCredentialsHandle(pointer);
-        }
-    }
+    protected override void Release(SecHandle* pointer) => _ = Library.FreeCredentials(pointer);
 }

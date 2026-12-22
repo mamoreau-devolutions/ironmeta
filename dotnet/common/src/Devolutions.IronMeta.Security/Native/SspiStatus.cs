@@ -14,7 +14,7 @@ internal static class SspiStatus
     private const uint OperationNotSupported = 0x8009030A;
     private const uint LogonDenied = 0x8009030C;
     private const uint UnknownCredentials = 0x8009030D;
-    private const uint NoCredentials = 0x8009030E;
+    internal const uint NoCredentials = 0x8009030E;
     private const uint MessageAltered = 0x8009030F;
     private const uint OutOfSequence = 0x80090310;
     private const uint NoAuthenticatingAuthority = 0x80090311;
@@ -25,6 +25,7 @@ internal static class SspiStatus
     private const uint NoIpAddress = 0x80090335;
     private const uint KdcInvalidRequest = 0x80090340;
     private const uint BadBindings = 0x80090346;
+    private const uint DowngradeDetected = 0x80090350;
     private const uint MutualAuthFailed = 0x80090363;
 
     /// <summary>The exception for a failed authentication step.</summary>
@@ -34,6 +35,8 @@ internal static class SspiStatus
             Failure(SecurityError.LogonDenied, "the user name or the password was refused", status),
         InvalidToken or OutOfSequence =>
             Failure(SecurityError.InvalidToken, "the peer's token is malformed or unexpected", status),
+        DowngradeDetected => Failure(
+            SecurityError.InvalidToken, "the server changed the mechanism without protecting the negotiation", status),
         MessageAltered or DecryptFailure =>
             Failure(SecurityError.MessageAltered, "the peer's token was altered", status),
         BadBindings => Failure(SecurityError.BadChannelBinding, "the client is bound to another channel", status),

@@ -6,14 +6,6 @@ namespace Devolutions.IronMeta.Security;
 /// <summary>The client side, for every mechanism.</summary>
 internal sealed class ClientSspiContext : SspiContext
 {
-    private const uint MutualAuth = 0x2;
-    private const uint ReplayDetect = 0x4;
-    private const uint SequenceDetect = 0x8;
-    private const uint Confidentiality = 0x10;
-    private const uint AllocateMemory = 0x100;
-    private const uint UseDceStyle = 0x200;
-    private const uint Integrity = 0x10000;
-
     private readonly SafeCredentialsHandle _credentials;
     private readonly SecurityPackage _package;
     private readonly string _targetName;
@@ -25,8 +17,10 @@ internal sealed class ClientSspiContext : SspiContext
     private byte[]? _ntlmNegotiate;
 
     internal ClientSspiContext(ClientSecurityOptions options)
+        : base(SspiLibrary.SspiRs)
     {
-        var name = AccountName.Of(options.Credential);
+        var credential = options.Credential ?? throw new ArgumentException("there is no credential", nameof(options));
+        var name = AccountName.Of(credential);
         if (name.User.Length == 0)
         {
             throw new ArgumentException("the credential has no user name", nameof(options));
@@ -42,21 +36,7 @@ internal sealed class ClientSspiContext : SspiContext
         _targetName = options.TargetName;
         _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
         IsConfidential = options.Encrypt;
-        _requirements = AllocateMemory | MutualAuth;
-        if (options.Sign || options.Encrypt)
-        {
-            _requirements |= Integrity | ReplayDetect | SequenceDetect;
-        }
-
-        if (options.Encrypt)
-        {
-            _requirements |= Confidentiality;
-        }
-
-        if (options.DceStyle)
-        {
-            _requirements |= UseDceStyle;
-        }
+        _requirements = ContextFlags.Of(options);
 
         // Without the list, SPNEGO would also try PKU2U for the domains of Entra ID.
         _credentials = options.Package switch
@@ -69,7 +49,7 @@ internal sealed class ClientSspiContext : SspiContext
 
         SafeCredentialsHandle Acquire(string package, string? packageList, Uri? kdcUrl) =>
             SspiCalls.AcquireCredentials(
-                package, name.User, name.Domain, options.Credential.Password, packageList, kdcUrl);
+                package, name.User, name.Domain, credential.Password, packageList, kdcUrl);
     }
 
     protected override bool IsConfidential { get; }
@@ -147,7 +127,7 @@ internal sealed class ClientSspiContext : SspiContext
     private uint Initialize(byte[] input, out byte[] output)
     {
         var status = SspiCalls.Initialize(
-            _credentials, Context, _targetName, _requirements, input, _channelBindings, out output);
+            _credentials, Context, _targetName, _requirements, input, _channelBindings, out output, out _);
         if (status is SspiStatus.CompleteNeeded or SspiStatus.CompleteAndContinue)
         {
             var completion = SspiCalls.CompleteAuthToken(Context);

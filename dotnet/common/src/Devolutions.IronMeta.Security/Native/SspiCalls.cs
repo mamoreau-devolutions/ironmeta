@@ -1,8 +1,8 @@
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using Devolutions.Sspi;
-using NativeSspi = Devolutions.Sspi.Sspi;
 
 namespace Devolutions.IronMeta.Security.Native;
 
@@ -11,11 +11,12 @@ namespace Devolutions.IronMeta.Security.Native;
 /// <param name="Length">Its length, in the storage where it follows the previous one.</param>
 internal readonly record struct BufferPart(uint Type, int Length);
 
-/// <summary>The calls of the native library, without a policy of their own.</summary>
+/// <summary>The calls of a native library, without a policy of their own.</summary>
 internal static unsafe class SspiCalls
 {
     internal const uint DataBuffer = 1;
     internal const uint TokenBuffer = 2;
+    internal const uint PaddingBuffer = 9;
     internal const uint StreamBuffer = 10;
 
     /// <summary>
@@ -24,6 +25,9 @@ internal static unsafe class SspiCalls
     /// </summary>
     internal const uint SignedDataBuffer = DataBuffer | 0x10000000;
 
+    /// <summary><c>SECQOP_WRAP_NO_ENCRYPT</c>: the message was only signed.</summary>
+    internal const uint NotEncrypted = 0x80000001;
+
     private const uint ChannelBindingsBuffer = 14;
     private const uint AuthIdentityVersion = 0x200;
     private const uint AuthIdentityUnicode = 2;
@@ -31,7 +35,9 @@ internal static unsafe class SspiCalls
     private const uint KdcUrlAttribute = 501;
     private const uint SizesAttribute = 0;
     private const uint SessionKeyAttribute = 9;
+    private const uint NegotiationInfoAttribute = 12;
     private const uint NegotiationPackageAttribute = 0x80000081;
+    private const uint OutboundCredentials = 2;
 
     /// <summary>Registers an account. The native library copies it, and our copy is cleared.</summary>
     internal static SafeCredentialsHandle AcquireCredentials(
@@ -43,7 +49,7 @@ internal static unsafe class SspiCalls
         Uri? kdcUrl)
     {
         var secret = password.ToCharArray();
-        var handle = new SafeCredentialsHandle();
+        var handle = new SafeCredentialsHandle(SspiLibrary.SspiRs);
         try
         {
             // An empty array pins to a null pointer, which the library takes as an empty string.
@@ -66,8 +72,7 @@ internal static unsafe class SspiCalls
                 };
                 Check(
                     "AcquireCredentialsHandle",
-                    NativeSspi.AcquireCredentialsHandleW(
-                        null, (ushort*)packagePointer, 0, null, &identity, null, null, handle.Pointer, null));
+                    handle.Library.AcquireCredentials((ushort*)packagePointer, 0, &identity, handle.Pointer));
             }
 
             if (kdcUrl is not null)
@@ -77,7 +82,7 @@ internal static unsafe class SspiCalls
                     var attribute = (ushort*)url;
                     Check(
                         "SetCredentialsAttributes",
-                        NativeSspi.SetCredentialsAttributesW(
+                        handle.Library.SetCredentialsAttributes(
                             handle.Pointer, KdcUrlAttribute, &attribute, (uint)sizeof(ushort*)));
                 }
             }
@@ -95,6 +100,42 @@ internal static unsafe class SspiCalls
         }
     }
 
+    /// <summary>The credentials that Windows keeps for the user of this thread.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList)
+    {
+        var handle = new SafeCredentialsHandle(SspiLibrary.Windows);
+        try
+        {
+            fixed (char* packagePointer = package, listPointer = packageList)
+            {
+                // Without a user: only the list counts.
+                var identity = new AuthIdentityEx
+                {
+                    Version = AuthIdentityVersion,
+                    Length = (uint)sizeof(AuthIdentityEx),
+                    Flags = AuthIdentityUnicode,
+                    PackageList = listPointer,
+                    PackageListLength = (uint)(packageList?.Length ?? 0),
+                };
+                Check(
+                    "AcquireCredentialsHandle",
+                    handle.Library.AcquireCredentials(
+                        (ushort*)packagePointer,
+                        OutboundCredentials,
+                        packageList is null ? null : &identity,
+                        handle.Pointer));
+            }
+
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>One step of the client. Returns the status with the token, which a failed step may also produce.</summary>
     internal static uint Initialize(
         SafeCredentialsHandle credentials,
@@ -103,8 +144,18 @@ internal static unsafe class SspiCalls
         uint requirements,
         ReadOnlySpan<byte> token,
         byte[]? channelBindings,
-        out byte[] output) =>
-        Step(isServer: false, credentials, context, targetName, requirements, token, channelBindings, out output);
+        out byte[] output,
+        out uint attributes) =>
+        Step(
+            isServer: false,
+            credentials,
+            context,
+            targetName,
+            requirements,
+            token,
+            channelBindings,
+            out output,
+            out attributes);
 
     /// <summary>One step of the server.</summary>
     internal static uint Accept(
@@ -114,7 +165,7 @@ internal static unsafe class SspiCalls
         ReadOnlySpan<byte> token,
         byte[]? channelBindings,
         out byte[] output) =>
-        Step(isServer: true, credentials, context, null, requirements, token, channelBindings, out output);
+        Step(isServer: true, credentials, context, null, requirements, token, channelBindings, out output, out _);
 
     /// <summary>Verifies the client's answer, after <see cref="Accept"/> returned that this is needed.</summary>
     internal static uint CompleteAuthToken(SafeContextHandle context)
@@ -123,7 +174,7 @@ internal static unsafe class SspiCalls
         byte dummy = 0;
         var buffer = new SecBuffer { cb_buffer = 0, buffer_type = TokenBuffer, pv_buffer = &dummy };
         var description = new SecBufferDesc { ul_version = 0, c_buffers = 1, p_buffers = &buffer };
-        return NativeSspi.CompleteAuthToken(lease.Pointer, &description);
+        return context.Library.CompleteAuthToken(lease.Pointer, &description);
     }
 
     /// <summary>
@@ -131,7 +182,16 @@ internal static unsafe class SspiCalls
     /// receives the length of the token part, which may be shorter than the room it was given.
     /// </summary>
     internal static uint Encrypt(
-        SafeContextHandle context, Span<byte> storage, ReadOnlySpan<BufferPart> parts, out int tokenLength)
+        SafeContextHandle context, Span<byte> storage, ReadOnlySpan<BufferPart> parts, out int tokenLength) =>
+        Encrypt(context, storage, parts, out tokenLength, out _);
+
+    /// <summary>The same, also with the length of the padding part.</summary>
+    internal static uint Encrypt(
+        SafeContextHandle context,
+        Span<byte> storage,
+        ReadOnlySpan<BufferPart> parts,
+        out int tokenLength,
+        out int paddingLength)
     {
         using var lease = context.Use();
         var buffers = stackalloc SecBuffer[parts.Length];
@@ -140,13 +200,18 @@ internal static unsafe class SspiCalls
         {
             Lay(storage, start, &dummy, parts, buffers);
             var description = new SecBufferDesc { ul_version = 0, c_buffers = (uint)parts.Length, p_buffers = buffers };
-            var status = NativeSspi.EncryptMessage(lease.Pointer, 0, &description, 0);
+            var status = context.Library.Encrypt(lease.Pointer, &description);
             tokenLength = 0;
+            paddingLength = 0;
             for (var i = 0; i < parts.Length; i++)
             {
                 if (parts[i].Type == TokenBuffer)
                 {
                     tokenLength = checked((int)buffers[i].cb_buffer);
+                }
+                else if (parts[i].Type == PaddingBuffer)
+                {
+                    paddingLength = checked((int)buffers[i].cb_buffer);
                 }
             }
 
@@ -156,21 +221,23 @@ internal static unsafe class SspiCalls
 
     /// <summary>
     /// <c>DecryptMessage</c> over consecutive parts of <paramref name="storage"/>, in place. The writable data part may
-    /// move within the storage: <paramref name="data"/> tells where it is afterwards.
+    /// move within the storage: <paramref name="data"/> tells where it is afterwards. <paramref name="quality"/> may be
+    /// <see cref="NotEncrypted"/>.
     /// </summary>
     internal static uint Decrypt(
-        SafeContextHandle context, Span<byte> storage, ReadOnlySpan<BufferPart> parts, out Range data)
+        SafeContextHandle context, Span<byte> storage, ReadOnlySpan<BufferPart> parts, out Range data, out uint quality)
     {
         using var lease = context.Use();
         var buffers = stackalloc SecBuffer[parts.Length];
         byte dummy = 0;
-        uint quality = 0;
+        uint protection = 0;
         data = default;
         fixed (byte* start = storage)
         {
             Lay(storage, start, &dummy, parts, buffers);
             var description = new SecBufferDesc { ul_version = 0, c_buffers = (uint)parts.Length, p_buffers = buffers };
-            var status = NativeSspi.DecryptMessage(lease.Pointer, &description, 0, &quality);
+            var status = context.Library.Decrypt(lease.Pointer, &description, &protection);
+            quality = protection;
             for (var i = 0; status == SspiStatus.Ok && i < parts.Length; i++)
             {
                 if (parts[i].Type == DataBuffer && buffers[i].cb_buffer != 0)
@@ -190,11 +257,53 @@ internal static unsafe class SspiCalls
         }
     }
 
+    /// <summary><c>MakeSignature</c> of the data part, into the token part.</summary>
+    internal static uint MakeSignature(
+        SafeContextHandle context, Span<byte> storage, int dataLength, out int tokenLength)
+    {
+        using var lease = context.Use();
+        var buffers = stackalloc SecBuffer[2];
+        byte dummy = 0;
+        fixed (byte* start = storage)
+        {
+            Lay(
+                storage,
+                start,
+                &dummy,
+                [new(DataBuffer, dataLength), new(TokenBuffer, storage.Length - dataLength)],
+                buffers);
+            var description = new SecBufferDesc { ul_version = 0, c_buffers = 2, p_buffers = buffers };
+            var status = context.Library.MakeSignature(lease.Pointer, &description);
+            tokenLength = checked((int)buffers[1].cb_buffer);
+            return status;
+        }
+    }
+
+    /// <summary><c>VerifySignature</c> of data followed by its token.</summary>
+    internal static uint VerifySignature(SafeContextHandle context, Span<byte> storage, int dataLength)
+    {
+        using var lease = context.Use();
+        var buffers = stackalloc SecBuffer[2];
+        byte dummy = 0;
+        uint quality = 0;
+        fixed (byte* start = storage)
+        {
+            Lay(
+                storage,
+                start,
+                &dummy,
+                [new(DataBuffer, dataLength), new(TokenBuffer, storage.Length - dataLength)],
+                buffers);
+            var description = new SecBufferDesc { ul_version = 0, c_buffers = 2, p_buffers = buffers };
+            return context.Library.VerifySignature(lease.Pointer, &description, &quality);
+        }
+    }
+
     internal static SecuritySizes QuerySizes(SafeContextHandle context)
     {
         using var lease = context.Use();
         ContextSizes sizes = default;
-        Check("QueryContextAttributes", NativeSspi.QueryContextAttributesW(lease.Pointer, SizesAttribute, &sizes));
+        Check("QueryContextAttributes", context.Library.QueryContextAttributes(lease.Pointer, SizesAttribute, &sizes));
         return new SecuritySizes(
             checked((int)sizes.MaxSignature), checked((int)sizes.SecurityTrailer), checked((int)sizes.BlockSize));
     }
@@ -203,11 +312,11 @@ internal static unsafe class SspiCalls
     {
         using var lease = context.Use();
         ContextSessionKey key = default;
-        Check("QueryContextAttributes", NativeSspi.QueryContextAttributesW(lease.Pointer, SessionKeyAttribute, &key));
+        Check("QueryContextAttributes", context.Library.QueryContextAttributes(lease.Pointer, SessionKeyAttribute, &key));
         var native = new Span<byte>(key.Key, checked((int)key.Length));
         var copy = native.ToArray();
         CryptographicOperations.ZeroMemory(native);
-        _ = NativeSspi.FreeContextBuffer(key.Key);
+        _ = context.Library.FreeContextBuffer(key.Key);
         return copy;
     }
 
@@ -218,9 +327,22 @@ internal static unsafe class SspiCalls
         SecPkgInfoW* info = null;
         Check(
             "QueryContextAttributes",
-            NativeSspi.QueryContextAttributesW(lease.Pointer, NegotiationPackageAttribute, &info));
+            context.Library.QueryContextAttributes(lease.Pointer, NegotiationPackageAttribute, &info));
         var name = new string((char*)info->name);
-        _ = NativeSspi.FreeContextBuffer(info);
+        _ = context.Library.FreeContextBuffer(info);
+        return name;
+    }
+
+    /// <summary>The same, from Windows, which has another attribute for it.</summary>
+    internal static string QueryNegotiationInfo(SafeContextHandle context)
+    {
+        using var lease = context.Use();
+        NegotiationInfo info = default;
+        Check(
+            "QueryContextAttributes",
+            context.Library.QueryContextAttributes(lease.Pointer, NegotiationInfoAttribute, &info));
+        var name = new string((char*)info.Package->name);
+        _ = context.Library.FreeContextBuffer(info.Package);
         return name;
     }
 
@@ -232,71 +354,71 @@ internal static unsafe class SspiCalls
         uint requirements,
         ReadOnlySpan<byte> token,
         byte[]? channelBindings,
-        out byte[] output)
+        out byte[] output,
+        out uint attributes)
     {
+        var library = context.Library;
         using var credentialsLease = credentials.Use();
         using var contextLease = context.Use();
         byte dummy = 0;
         var input = stackalloc SecBuffer[2];
+        var inputCount = 0u;
         SecBuffer result = new() { buffer_type = TokenBuffer };
         var outputDescription = new SecBufferDesc { ul_version = 0, c_buffers = 1, p_buffers = &result };
-        uint attributes = 0;
+        uint granted = 0;
         fixed (byte* tokenPointer = token, bindingsPointer = channelBindings)
         fixed (char* targetPointer = targetName)
         {
-            input[0] = new SecBuffer
+            if (!token.IsEmpty || library.TakesEmptyContext)
             {
-                cb_buffer = (uint)token.Length,
-                buffer_type = TokenBuffer,
-                pv_buffer = token.IsEmpty ? &dummy : tokenPointer,
-            };
-            input[1] = new SecBuffer
-            {
-                cb_buffer = (uint)(channelBindings?.Length ?? 0),
-                buffer_type = ChannelBindingsBuffer,
-                pv_buffer = bindingsPointer,
-            };
+                input[inputCount++] = new SecBuffer
+                {
+                    cb_buffer = (uint)token.Length,
+                    buffer_type = TokenBuffer,
+                    pv_buffer = token.IsEmpty ? &dummy : tokenPointer,
+                };
+            }
 
-            // Kerberos looks for the channel bindings on its first step, so the input is never null.
-            var inputDescription = new SecBufferDesc
+            if (channelBindings is not null)
             {
-                ul_version = 0,
-                c_buffers = channelBindings is null ? 1u : 2u,
-                p_buffers = input,
-            };
+                input[inputCount++] = new SecBuffer
+                {
+                    cb_buffer = (uint)channelBindings.Length,
+                    buffer_type = ChannelBindingsBuffer,
+                    pv_buffer = bindingsPointer,
+                };
+            }
 
-            // The same handle as the old and the new context: the library leaks one when the old one is null.
+            var inputDescription = new SecBufferDesc { ul_version = 0, c_buffers = inputCount, p_buffers = input };
+            var oldContext = token.IsEmpty && !library.TakesEmptyContext ? null : contextLease.Pointer;
             var status = isServer
-                ? NativeSspi.AcceptSecurityContext(
+                ? library.Accept(
                     credentialsLease.Pointer,
-                    contextLease.Pointer,
+                    oldContext,
                     &inputDescription,
                     requirements,
                     NativeDataRepresentation,
                     contextLease.Pointer,
                     &outputDescription,
-                    &attributes,
-                    null)
-                : NativeSspi.InitializeSecurityContextW(
+                    &granted)
+                : library.Initialize(
                     credentialsLease.Pointer,
-                    contextLease.Pointer,
+                    oldContext,
                     (ushort*)targetPointer,
                     requirements,
-                    0,
                     NativeDataRepresentation,
-                    &inputDescription,
-                    0,
+                    inputCount == 0 ? null : &inputDescription,
                     contextLease.Pointer,
                     &outputDescription,
-                    &attributes,
-                    null);
+                    &granted);
+            attributes = granted;
 
             // The library allocates the output, also when the step fails.
             output = [];
             if (result.pv_buffer != null)
             {
                 output = new ReadOnlySpan<byte>(result.pv_buffer, checked((int)result.cb_buffer)).ToArray();
-                _ = NativeSspi.FreeContextBuffer(result.pv_buffer);
+                _ = context.Library.FreeContextBuffer(result.pv_buffer);
             }
 
             return status;
@@ -356,6 +478,13 @@ internal static unsafe class SspiCalls
         internal uint MaxSignature;
         internal uint BlockSize;
         internal uint SecurityTrailer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NegotiationInfo
+    {
+        internal SecPkgInfoW* Package;
+        internal uint State;
     }
 
     [StructLayout(LayoutKind.Sequential)]

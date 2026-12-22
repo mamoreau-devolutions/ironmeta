@@ -32,6 +32,7 @@ internal sealed class ServerSspiContext : SspiContext
     private NtlmAuthenticateMessage _authenticate;
 
     internal ServerSspiContext(ServerSecurityOptions options)
+        : base(SspiLibrary.SspiRs)
     {
         if (options.Package == SecurityPackage.Kerberos)
         {
@@ -153,7 +154,7 @@ internal sealed class ServerSspiContext : SspiContext
         }
 
         var input = new NegotiationResponse(NegotiationState.AcceptCompleted, null, null, mic).Encode();
-        var status = SspiCalls.Initialize(_credentials, Context, null, AllocateMemoryClient, input, null, out _);
+        var status = SspiCalls.Initialize(_credentials, Context, null, AllocateMemoryClient, input, null, out _, out _);
         if (status != SspiStatus.Ok)
         {
             throw SspiStatus.StepFailed(status == SspiStatus.ContinueNeeded ? SspiStatus.InvalidToken : status);

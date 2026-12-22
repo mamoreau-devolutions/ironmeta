@@ -1,13 +1,28 @@
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>Creates security contexts backed by sspi-rs.</summary>
+/// <summary>Creates security contexts backed by sspi-rs, or by Windows itself for its current user.</summary>
 public static class SecurityContext
 {
     /// <summary>Creates the client side of an exchange. The first <see cref="ISecurityContext.StepAsync"/> takes an empty token.</summary>
+    /// <exception cref="PlatformNotSupportedException">
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/> is set, but this is not Windows.
+    /// </exception>
     public static ISecurityContext CreateClient(ClientSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return new ClientSspiContext(options);
+        if (!options.UseCurrentUser)
+        {
+            return new ClientSspiContext(options);
+        }
+
+        if (options.Credential is not null)
+        {
+            throw new ArgumentException("the options have a credential and also ask for the current user", nameof(options));
+        }
+
+        return OperatingSystem.IsWindows()
+            ? new CurrentUserContext(options)
+            : throw new PlatformNotSupportedException("only Windows can authenticate as its current user");
     }
 
     /// <summary>

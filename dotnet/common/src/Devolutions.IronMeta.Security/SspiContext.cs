@@ -27,7 +27,9 @@ internal abstract class SspiContext : ISecurityContext
     private ulong? _receivedSequence;
     private string? _packageName;
 
-    protected SafeContextHandle Context { get; } = new();
+    protected SspiContext(SspiLibrary library) => Context = new SafeContextHandle(library);
+
+    protected SafeContextHandle Context { get; }
 
     public bool IsComplete { get; private set; }
 
@@ -77,7 +79,7 @@ internal abstract class SspiContext : ISecurityContext
     /// <summary>Whether a step may contact a KDC, which the native library does synchronously.</summary>
     protected abstract bool MayBlock { get; }
 
-    private bool IsNtlm => _packageName == NtlmPackage;
+    protected bool IsNtlm => _packageName == NtlmPackage;
 
     public async ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default)
     {
@@ -110,13 +112,7 @@ internal abstract class SspiContext : ISecurityContext
         if (step.IsComplete)
         {
             _packageName = GetMechanism();
-            _sizes = SspiCalls.QuerySizes(Context);
-            if (!IsNtlm)
-            {
-                // The package gives the size of another token.
-                _sizes = _sizes with { MaxSignature = KerberosSignature.TokenLength };
-            }
-
+            _sizes = QuerySizes();
             IsComplete = true;
         }
 
@@ -168,7 +164,7 @@ internal abstract class SspiContext : ISecurityContext
         try
         {
             CheckTokenLength(token);
-            if (!IsNtlm && !IsSealedKerberosToken(token))
+            if (!IsNtlm && !IsSealed(token))
             {
                 throw Altered("the message is not encrypted");
             }
@@ -181,7 +177,13 @@ internal abstract class SspiContext : ISecurityContext
                     new(SspiCalls.SignedDataBuffer, signedPrefix.Length),
                     new(SspiCalls.DataBuffer, data.Length),
                     new(SspiCalls.SignedDataBuffer, signedSuffix.Length),
-                ]);
+                ],
+                out var quality);
+            if (!IsNtlm && !WasEncrypted(quality))
+            {
+                throw Altered("the message is not encrypted");
+            }
+
             if (clear.Length != data.Length)
             {
                 throw Altered("the message does not have the expected length");
@@ -202,7 +204,7 @@ internal abstract class SspiContext : ISecurityContext
         }
     }
 
-    public byte[] Sign(ReadOnlySpan<byte> data)
+    public virtual byte[] Sign(ReadOnlySpan<byte> data)
     {
         ThrowIfUnusable();
         if (!IsNtlm)
@@ -229,7 +231,7 @@ internal abstract class SspiContext : ISecurityContext
         return storage.AsSpan(data.Length, tokenLength).ToArray();
     }
 
-    public void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token)
+    public virtual void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token)
     {
         ThrowIfUnusable();
         if (!IsNtlm)
@@ -255,10 +257,11 @@ internal abstract class SspiContext : ISecurityContext
         CheckTokenLength(token);
         _ = Unprotect(
             Join(token, data),
-            [new(SspiCalls.TokenBuffer, token.Length), new(SspiCalls.SignedDataBuffer, data.Length)]);
+            [new(SspiCalls.TokenBuffer, token.Length), new(SspiCalls.SignedDataBuffer, data.Length)],
+            out _);
     }
 
-    public byte[] Wrap(ReadOnlySpan<byte> data)
+    public virtual byte[] Wrap(ReadOnlySpan<byte> data)
     {
         ThrowIfNotConfidential();
         var encrypted = data.ToArray();
@@ -274,10 +277,12 @@ internal abstract class SspiContext : ISecurityContext
         {
             if (!IsNtlm)
             {
-                // The token tells its own layout, in the clear and authenticated.
-                encrypted = IsSealedKerberosToken(token);
+                var sealedToken = IsSealed(token);
                 var data = Unprotect(
-                    storage, [new(SspiCalls.StreamBuffer, storage.Length), new(SspiCalls.DataBuffer, 0)]);
+                    storage,
+                    [new(SspiCalls.StreamBuffer, storage.Length), new(SspiCalls.DataBuffer, 0)],
+                    out var quality);
+                encrypted = sealedToken && WasEncrypted(quality);
                 CheckSequence(token);
                 return data.ToArray();
             }
@@ -291,7 +296,8 @@ internal abstract class SspiContext : ISecurityContext
                 [
                     new(SspiCalls.TokenBuffer, NtlmTokenLength),
                     new(encrypted ? SspiCalls.DataBuffer : SspiCalls.SignedDataBuffer, length),
-                ]);
+                ],
+                out _);
             return (encrypted ? clear : storage.AsSpan(NtlmTokenLength)).ToArray();
         }
         finally
@@ -315,32 +321,60 @@ internal abstract class SspiContext : ISecurityContext
     /// <summary>The mechanism of the completed exchange, <see cref="NtlmPackage"/> or <see cref="KerberosPackage"/>.</summary>
     protected abstract string GetMechanism();
 
+    /// <summary>The sizes of the tokens. sspi-rs gives that of another Kerberos token than the one <see cref="Sign"/> makes.</summary>
+    protected virtual SecuritySizes QuerySizes()
+    {
+        var sizes = SspiCalls.QuerySizes(Context);
+        return IsNtlm ? sizes : sizes with { MaxSignature = KerberosSignature.TokenLength };
+    }
+
+    /// <summary>
+    /// Whether this Kerberos token is for an encrypted message, before it is used. It tells its own layout, in the clear and
+    /// authenticated.
+    /// </summary>
+    protected virtual bool IsSealed(ReadOnlySpan<byte> token) => IsSealedKerberosToken(token);
+
+    /// <summary>Whether the library reports that the message it accepted was encrypted. sspi-rs does not tell.</summary>
+    protected virtual bool WasEncrypted(uint quality) => true;
+
+    /// <summary>Makes the context unusable, for a failure that a peer can cause.</summary>
+    protected SecurityContextException Refuse(uint status)
+    {
+        _failed = true;
+        return new SecurityContextException(
+            SecurityError.MessageAltered, $"the peer's message was altered or is out of order (0x{status:X8})", status);
+    }
+
+    /// <summary>The same, for a call that should not fail.</summary>
+    protected Exception Break(string call, uint status)
+    {
+        _failed = true;
+        return SspiStatus.CallFailed(call, status);
+    }
+
     private int Protect(Span<byte> storage, ReadOnlySpan<BufferPart> parts)
     {
         var status = SspiCalls.Encrypt(Context, storage, parts, out var tokenLength);
         if (status != SspiStatus.Ok)
         {
-            _failed = true;
-            throw SspiStatus.CallFailed("EncryptMessage", status);
+            throw Break("EncryptMessage", status);
         }
 
         return tokenLength;
     }
 
-    private Span<byte> Unprotect(Span<byte> storage, ReadOnlySpan<BufferPart> parts)
+    private Span<byte> Unprotect(Span<byte> storage, ReadOnlySpan<BufferPart> parts, out uint quality)
     {
-        var status = SspiCalls.Decrypt(Context, storage, parts, out var data);
+        var status = SspiCalls.Decrypt(Context, storage, parts, out var data, out quality);
         if (status != SspiStatus.Ok)
         {
-            _failed = true;
-            throw new SecurityContextException(
-                SecurityError.MessageAltered, $"the peer's message was altered or is out of order (0x{status:X8})", status);
+            throw Refuse(status);
         }
 
         return storage[data];
     }
 
-    private void CheckTokenLength(ReadOnlySpan<byte> token)
+    protected void CheckTokenLength(ReadOnlySpan<byte> token)
     {
         // The package takes what follows the signature for data, so it must be given nothing more.
         if (IsNtlm && token.Length != NtlmTokenLength)
@@ -354,7 +388,7 @@ internal abstract class SspiContext : ISecurityContext
     /// Refuses a Kerberos message that was authentic but was replayed, dropped or moved, which the package lets through.
     /// It does not tell the peer's first number either, so that is taken from the first message.
     /// </summary>
-    private void CheckSequence(ReadOnlySpan<byte> token)
+    protected virtual void CheckSequence(ReadOnlySpan<byte> token)
     {
         if (IsNtlm)
         {
@@ -387,7 +421,7 @@ internal abstract class SspiContext : ISecurityContext
     private static bool IsSealedKerberosToken(ReadOnlySpan<byte> token) =>
         token.Length >= KerberosHeaderLength && token[0] == 5 && token[1] == 4 && (token[2] & 2) != 0;
 
-    private void ThrowIfUnusable()
+    protected void ThrowIfUnusable()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_failed || !IsComplete)
@@ -397,7 +431,7 @@ internal abstract class SspiContext : ISecurityContext
         }
     }
 
-    private void ThrowIfNotConfidential()
+    protected void ThrowIfNotConfidential()
     {
         ThrowIfUnusable();
         if (!IsConfidential)
@@ -408,7 +442,7 @@ internal abstract class SspiContext : ISecurityContext
 
     private static SecurityContextException Altered(string message) => new(SecurityError.MessageAltered, message);
 
-    private static byte[] Join(
+    protected static byte[] Join(
         ReadOnlySpan<byte> first,
         ReadOnlySpan<byte> second,
         ReadOnlySpan<byte> third = default,
