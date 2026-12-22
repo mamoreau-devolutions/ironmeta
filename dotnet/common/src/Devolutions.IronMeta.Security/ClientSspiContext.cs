@@ -86,7 +86,18 @@ internal sealed class ClientSspiContext : SspiContext
 
         // The mechanism's own token, which SPNEGO wraps. Only NTLM's challenge changes on the way to the library.
         var received = response is null ? token.ToArray() : response.Value.ResponseToken;
-        var given = _ntlmNegotiate is null ? null : NtlmTargetName.AddTo(received, _targetName);
+        byte[]? given = null;
+        if (NtlmAuthenticateMessage.TypeOf(received) == 2)
+        {
+            if (_ntlmNegotiate is null)
+            {
+                throw new SecurityContextException(
+                    SecurityError.InvalidToken, "the server sent an NTLM challenge that the client did not ask for");
+            }
+
+            given = NtlmChallenge.KeepServerPairs(received);
+        }
+
         var input = response is null
             ? given ?? received!
             : (response.Value with { ResponseToken = given ?? received }).Encode();
@@ -166,7 +177,7 @@ internal sealed class ClientSspiContext : SspiContext
         var key = SspiCalls.QuerySessionKey(Context);
         try
         {
-            NtlmTargetName.ReplaceMic(authenticate, key, _ntlmNegotiate, givenChallenge, challenge);
+            NtlmChallenge.ReplaceMic(authenticate, key, _ntlmNegotiate, givenChallenge, challenge);
         }
         finally
         {

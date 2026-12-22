@@ -63,6 +63,7 @@ internal readonly record struct NtlmAuthenticateMessage(
             return false;
         }
 
+        bool? found = null;
         var pairs = response[AvPairsInResponse..];
         while (pairs.Length >= 4)
         {
@@ -81,14 +82,20 @@ internal readonly record struct NtlmAuthenticateMessage(
 
             if (id == channelBindings)
             {
+                // With two, which one the client meant depends on who reads them.
+                if (found is not null)
+                {
+                    throw Invalid();
+                }
+
                 // Clients without a binding send zeros.
-                return pairs[..length].ContainsAnyExcept((byte)0);
+                found = pairs[..length].ContainsAnyExcept((byte)0);
             }
 
             pairs = pairs[length..];
         }
 
-        return false;
+        return found == true;
     }
 
     private static ReadOnlySpan<byte> Field(ReadOnlySpan<byte> message, int at)

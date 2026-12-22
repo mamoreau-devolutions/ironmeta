@@ -86,4 +86,17 @@ public class WireTests
         Assert.Equal([5, 0, 9, 9, 9], writer.ToArray());
         Assert.Throws<ArgumentOutOfRangeException>(() => writer.Patch(4, 2).Length);
     }
+
+    /// <summary>Whether or not the buffer has to grow for it.</summary>
+    [Theory]
+    [InlineData(16)]
+    [InlineData(64)]
+    public void WritesItsOwnBytesAgain(int capacity)
+    {
+        var writer = new WireWriter(capacity);
+        writer.WriteBytes("0123456789"u8);
+        writer.WriteBytes(writer.WrittenSpan);
+        writer.WriteBytes(writer.WrittenSpan[5..15]);
+        Assert.Equal("012345678901234567895678901234"u8.ToArray(), writer.ToArray());
+    }
 }

@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -56,6 +57,45 @@ public sealed class ChannelBindingsTests
 
             return der;
         }
+    }
+
+    /// <summary>
+    /// The signatures with SHA-3 and the short forms of SHA-512, which other implementations hash the certificate with too.
+    /// </summary>
+    [Theory]
+    [InlineData("1.2.840.113549.1.1.15")]
+    [InlineData("1.2.840.113549.1.1.16")]
+    [InlineData("2.16.840.1.101.3.4.3.9")]
+    [InlineData("2.16.840.1.101.3.4.3.11")]
+    [InlineData("2.16.840.1.101.3.4.3.16")]
+    [InlineData("1.2.840.113549.1.1.10", "2.16.840.1.101.3.4.2.6")]
+    [InlineData("1.2.840.113549.1.1.10", "2.16.840.1.101.3.4.2.9")]
+    public void RefusesTheHashFunctionsThatItDoesNotHave(string signature, string? hash = null)
+    {
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            using (writer.PushSequence())
+            {
+            }
+
+            using (writer.PushSequence())
+            {
+                writer.WriteObjectIdentifier(signature);
+                if (hash is not null)
+                {
+                    using (writer.PushSequence())
+                    using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteObjectIdentifier(hash);
+                    }
+                }
+            }
+        }
+
+        var certificate = writer.Encode();
+        Assert.Throws<NotSupportedException>(() => ChannelBindings.TlsServerEndPoint(certificate));
     }
 
     [Fact]

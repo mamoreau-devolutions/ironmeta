@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
@@ -364,6 +365,135 @@ public sealed class SecurityContextTests
         Assert.True(server.IsComplete);
     }
 
+    /// <summary>
+    /// The names and the time in the target information are the server's to give. The channel binding, the flags and the rest
+    /// are the client's own, and what the server puts there instead is left out.
+    /// </summary>
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task AnNtlmClientDecidesOnItsOwnPairs(SecurityPackage package, bool isBound)
+    {
+        var expected = await AnswerAsync([]);
+        foreach (var (id, length) in new (ushort, int)[] { (6, 4), (8, 48), (9, 16), (10, 16), (11, 1), (0x7777, 0) })
+        {
+            Assert.Equal(expected, await AnswerAsync([(id, Enumerable.Repeat((byte)0xEE, length).ToArray())]));
+        }
+
+        async Task<List<(ushort, string)>> AnswerAsync((ushort, byte[])[] added)
+        {
+            using var client = Client(package, binding: isBound ? s_binding : null);
+            using var server = Server(package);
+            var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+            var answer = (await client.StepAsync(WithPairs(challenge.Token.ToArray(), added))).Token.ToArray();
+            var message = answer[answer.AsSpan().IndexOf("NTLMSSP\0"u8)..];
+            Assert.Equal(isBound, NtlmAuthenticateMessage.Parse(message).HasChannelBinding);
+
+            // The time is the only value that differs from one exchange to the next.
+            var response = BitConverter.ToInt32(message, 24);
+            return [.. ReadPairs(message.AsSpan(response + 44)).Select(
+                pair => (pair.Id, pair.Id == 7 ? string.Empty : Convert.ToHexString(pair.Value)))];
+        }
+    }
+
+    [Fact]
+    public async Task AnNtlmClientRefusesMalformedPairs()
+    {
+        foreach (var (id, length) in new (ushort, int)[] { (7, 4), (1, 3) })
+        {
+            await RefusesAsync(challenge => WithPairs(challenge, (id, new byte[length])));
+        }
+
+        // Longer than what is left, and nowhere.
+        await RefusesAsync(challenge =>
+        {
+            BitConverter.TryWriteBytes(challenge.AsSpan(BitConverter.ToInt32(challenge, 44) + 2), ushort.MaxValue);
+            return challenge;
+        });
+        await RefusesAsync(challenge =>
+        {
+            BitConverter.TryWriteBytes(challenge.AsSpan(44), challenge.Length);
+            return challenge;
+        });
+
+        static async Task RefusesAsync(Func<byte[], byte[]> alter)
+        {
+            using var client = Client(SecurityPackage.Ntlm);
+            using var server = Server(SecurityPackage.Ntlm);
+            var challenge = (await server.StepAsync((await client.StepAsync(default)).Token)).Token.ToArray();
+            var error = await Assert.ThrowsAsync<SecurityContextException>(
+                async () => await client.StepAsync(alter(challenge)));
+            Assert.Equal(SecurityError.InvalidToken, error.Error);
+        }
+    }
+
+    [Fact]
+    public async Task AnNtlmServerRefusesTwoChannelBindings()
+    {
+        using var client = Client(SecurityPackage.Ntlm, binding: s_binding);
+        using var server = Server(SecurityPackage.Ntlm);
+        var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+        var answer = (await client.StepAsync(challenge.Token)).Token.ToArray();
+
+        // The target name of the options has 14 characters: its pair becomes a second binding, then a name of 4.
+        var name = answer.AsSpan().IndexOf((byte[])[9, 0, 28, 0]);
+        ((byte[])[10, 0, 16, 0]).CopyTo(answer, name);
+        ((byte[])[1, 0, 8, 0]).CopyTo(answer, name + 20);
+        var error = await Assert.ThrowsAsync<SecurityContextException>(async () => await server.StepAsync(answer));
+        Assert.Equal(SecurityError.InvalidToken, error.Error);
+    }
+
+    [Fact]
+    public async Task OnlyOneOfTwoStepsAtOnceRuns()
+    {
+        for (var round = 0; round < 2000; round++)
+        {
+            using var client = Client(SecurityPackage.Ntlm);
+            using var together = new Barrier(2);
+            var errors = await Task.WhenAll(Task.Run(StepAsync), Task.Run(StepAsync));
+            var error = Assert.Single(errors, static error => error is not null);
+
+            // Refused, without harm to the other one; or a step of its own when it came later, which needs a token then.
+            if (error is InvalidOperationException)
+            {
+                error = await Record.ExceptionAsync(async () => await client.StepAsync(default));
+            }
+
+            Assert.Equal(SecurityError.InvalidToken, Assert.IsType<SecurityContextException>(error).Error);
+
+            async Task<Exception?> StepAsync()
+            {
+                together.SignalAndWait();
+                return await Record.ExceptionAsync(async () => await client.StepAsync(default));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AServerKeepsTheAccountsItWasCreatedWith()
+    {
+        var accounts = new List<NetworkCredential> { new("alice", Password, "EXAMPLE") };
+        using var client = Client(SecurityPackage.Ntlm);
+        using var server = SecurityContext.CreateServer(
+            new ServerSecurityOptions { Package = SecurityPackage.Ntlm, Accounts = accounts });
+        accounts.Clear();
+        await AuthenticateAsync(client, server);
+    }
+
+    [Theory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Kerberos)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public void RefusesATargetNameWithANullCharacter(SecurityPackage package) =>
+        Assert.Throws<ArgumentException>(() => SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
+            TargetName = "host/server\0.example.com",
+        }));
+
     [Fact]
     public async Task ReportsMisuse()
     {
@@ -504,6 +634,48 @@ public sealed class SecurityContextTests
             0x30, 0x82, (byte)(length >> 8), (byte)length,
             .. fields,
         ];
+    }
+
+    /// <summary>The challenge, alone or in SPNEGO, with these pairs before its own.</summary>
+    private static byte[] WithPairs(byte[] token, params (ushort Id, byte[] Value)[] added)
+    {
+        if (added.Length == 0)
+        {
+            return token;
+        }
+
+        if (!token.AsSpan().StartsWith("NTLMSSP\0"u8))
+        {
+            var response = NegotiationResponse.Parse(token);
+            return (response with { ResponseToken = WithPairs(response.ResponseToken!, added) }).Encode();
+        }
+
+        var info = new WireWriter();
+        foreach (var (id, value) in added)
+        {
+            info.WriteUInt16LittleEndian(id);
+            info.WriteUInt16LittleEndian((ushort)value.Length);
+            info.WriteBytes(value);
+        }
+
+        info.WriteBytes(token.AsSpan(BitConverter.ToInt32(token, 44), BitConverter.ToUInt16(token, 40)));
+        byte[] changed = [.. token, .. info.WrittenSpan];
+        BitConverter.TryWriteBytes(changed.AsSpan(40), (ushort)info.Length);
+        BitConverter.TryWriteBytes(changed.AsSpan(42), (ushort)info.Length);
+        BitConverter.TryWriteBytes(changed.AsSpan(44), token.Length);
+        return changed;
+    }
+
+    private static List<(ushort Id, byte[] Value)> ReadPairs(ReadOnlySpan<byte> list)
+    {
+        var pairs = new List<(ushort, byte[])>();
+        var reader = new WireReader(list);
+        while (reader.ReadUInt16LittleEndian() is var id && id != 0)
+        {
+            pairs.Add((id, reader.ReadBytes(reader.ReadUInt16LittleEndian()).ToArray()));
+        }
+
+        return pairs;
     }
 
     private static ISecurityContext Client(

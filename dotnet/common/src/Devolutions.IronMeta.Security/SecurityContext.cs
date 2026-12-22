@@ -13,6 +13,14 @@ public static class SecurityContext
     public static ISecurityContext CreateClient(ClientSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.TargetName, nameof(options));
+
+        // The native libraries would take the name before it, which is that of another service.
+        if (options.TargetName.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("the target name has a null character", nameof(options));
+        }
+
         if (!options.UseCurrentUser)
         {
             if (options.Delegate)

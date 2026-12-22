@@ -30,7 +30,20 @@ public sealed class WireWriter : IBufferWriter<byte>
         Length = 0;
     }
 
-    public void WriteBytes(ReadOnlySpan<byte> bytes) => bytes.CopyTo(Reserve(bytes.Length));
+    /// <summary>Writes these bytes, which may be some of those already written.</summary>
+    public void WriteBytes(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length <= _buffer.Length - Length || !bytes.Overlaps(_buffer))
+        {
+            bytes.CopyTo(Reserve(bytes.Length));
+            return;
+        }
+
+        // Growing clears the old buffer, and these bytes with it.
+        var copy = bytes.ToArray();
+        copy.CopyTo(Reserve(copy.Length));
+        copy.AsSpan().Clear();
+    }
 
     public void WriteZeros(int count) => Reserve(count).Clear();
 

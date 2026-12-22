@@ -21,7 +21,7 @@ internal abstract class SspiContext : ISecurityContext
     private const int KerberosHeaderLength = 16;
 
     private bool _failed;
-    private bool _busy;
+    private int _busy;
     private bool _disposed;
     private SecuritySizes _sizes;
     private ulong? _receivedSequence;
@@ -110,14 +110,24 @@ internal abstract class SspiContext : ISecurityContext
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
-        if (_failed || _busy || IsComplete)
+        if (IsComplete)
         {
-            throw new InvalidOperationException(
-                IsComplete ? "the authentication is already complete" : "the security context has failed or is in use");
+            throw new InvalidOperationException("the authentication is already complete");
         }
 
         // Any failure is final, and so is a cancellation: the native call may still be running then.
-        _busy = true;
+        if (Interlocked.Exchange(ref _busy, 1) != 0)
+        {
+            throw new InvalidOperationException("the security context has failed or is in use");
+        }
+
+        if (IsComplete)
+        {
+            // Another step has just ended.
+            Volatile.Write(ref _busy, 0);
+            throw new InvalidOperationException("the authentication is already complete");
+        }
+
         _failed = true;
         SecurityStep step;
         if (MayBlock)
@@ -142,7 +152,7 @@ internal abstract class SspiContext : ISecurityContext
         }
 
         _failed = false;
-        _busy = false;
+        Volatile.Write(ref _busy, 0);
         return step;
     }
 

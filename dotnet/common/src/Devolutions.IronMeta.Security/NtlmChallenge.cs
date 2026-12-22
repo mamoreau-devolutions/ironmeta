@@ -1,71 +1,80 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
-using System.Text;
 
 namespace Devolutions.IronMeta.Security;
 
 /// <summary>
-/// Puts the service principal name in the client's AUTHENTICATE (<c>MsvAvTargetName</c>, MS-NLMP 3.1.5.1.2), without which
-/// servers that enforce Extended Protection, such as SQL Server, refuse it. The native library leaves it out, but copies
-/// there what the server's CHALLENGE lists: it is given a challenge with the name added, then the MIC, which covers the
-/// three messages as they were exchanged, is computed again with the server's own.
+/// The target information of a server's CHALLENGE (MS-NLMP 2.2.1.2), which the client's AUTHENTICATE repeats, with what the
+/// client adds. The names and the time are the server's to give. The flags, the channel binding and the target name are the
+/// client's alone (3.1.5.1.2): the native library is given a challenge without them, then the MIC, which covers the three
+/// messages as they were exchanged, is computed again with the server's own.
 /// </summary>
-internal static class NtlmTargetName
+internal static class NtlmChallenge
 {
     private const int TargetInfoField = 40;
-    private const int ChallengeHeaderLength = 48;
+    private const int HeaderLength = 48;
     private const int MicOffset = 72;
     private const int MicLength = 16;
     private const ushort EndOfList = 0;
-    private const ushort TargetName = 9;
+    private const ushort LastName = 5;
+    private const ushort Timestamp = 7;
 
-    /// <summary>
-    /// The challenge with the name in its target information; null when it has none, or is malformed, which is for the
-    /// library to refuse.
-    /// </summary>
-    internal static byte[]? AddTo(ReadOnlySpan<byte> challenge, string targetName)
+    /// <summary>The challenge with only the pairs that are the server's to give; null when it has no others.</summary>
+    /// <exception cref="SecurityContextException">The target information is malformed.</exception>
+    internal static byte[]? KeepServerPairs(ReadOnlySpan<byte> challenge)
     {
-        if (NtlmAuthenticateMessage.TypeOf(challenge) != 2 || challenge.Length < ChallengeHeaderLength)
+        if (challenge.Length < HeaderLength)
         {
-            return null;
+            throw Invalid();
         }
 
         var length = BinaryPrimitives.ReadUInt16LittleEndian(challenge[TargetInfoField..]);
         var offset = BinaryPrimitives.ReadUInt32LittleEndian(challenge[(TargetInfoField + 4)..]);
-        if (length == 0 || offset > challenge.Length || length > challenge.Length - offset)
+        if (length == 0)
         {
             return null;
         }
 
-        var name = Encoding.Unicode.GetBytes(targetName);
-        var info = new List<byte>();
+        if (offset > challenge.Length || length > challenge.Length - offset)
+        {
+            throw Invalid();
+        }
+
+        var kept = new List<byte>();
+        var hasOthers = false;
         var pairs = challenge.Slice((int)offset, length);
         while (pairs.Length >= 4 && BinaryPrimitives.ReadUInt16LittleEndian(pairs) is var id && id != EndOfList)
         {
             var size = 4 + BinaryPrimitives.ReadUInt16LittleEndian(pairs[2..]);
-            if (size > pairs.Length)
+            if (size > pairs.Length
+                || (id <= LastName && size % 2 != 0)
+                || (id == Timestamp && size != 4 + sizeof(ulong)))
             {
-                return null;
+                throw Invalid();
             }
 
-            // A name that the server put there is not ours to repeat.
-            if (id != TargetName)
+            if (id is <= LastName or Timestamp)
             {
-                info.AddRange(pairs[..size]);
+                kept.AddRange(pairs[..size]);
+            }
+            else
+            {
+                hasOthers = true;
             }
 
             pairs = pairs[size..];
         }
 
-        info.AddRange([(byte)TargetName, 0, (byte)name.Length, (byte)(name.Length >> 8), .. name, 0, 0, 0, 0]);
-        if (info.Count > ushort.MaxValue)
+        if (!hasOthers)
         {
             return null;
         }
 
-        byte[] changed = [.. challenge, .. info];
-        BinaryPrimitives.WriteUInt16LittleEndian(changed.AsSpan(TargetInfoField), (ushort)info.Count);
-        BinaryPrimitives.WriteUInt16LittleEndian(changed.AsSpan(TargetInfoField + 2), (ushort)info.Count);
+        // Shorter than it was, even with an end that the server may have left out: a pair takes at least as much.
+        kept.AddRange([0, 0, 0, 0]);
+        byte[] changed = [.. challenge, .. kept];
+        BinaryPrimitives.WriteUInt16LittleEndian(changed.AsSpan(TargetInfoField), (ushort)kept.Count);
+        BinaryPrimitives.WriteUInt16LittleEndian(changed.AsSpan(TargetInfoField + 2), (ushort)kept.Count);
         BinaryPrimitives.WriteInt32LittleEndian(changed.AsSpan(TargetInfoField + 4), challenge.Length);
         return changed;
     }
@@ -102,4 +111,7 @@ internal static class NtlmTargetName
         hmac.AppendData(authenticate);
         return hmac.GetHashAndReset();
     }
+
+    private static SecurityContextException Invalid() =>
+        new(SecurityError.InvalidToken, "the server's NTLM CHALLENGE message is malformed");
 }
