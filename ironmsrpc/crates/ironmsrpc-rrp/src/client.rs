@@ -35,9 +35,10 @@ fn check(operation: &'static str, status: u32) -> Result<()> {
     }
 }
 
-/// The next data size after `ERROR_MORE_DATA`, if the server asked for more.
+/// The next data size after `ERROR_MORE_DATA`, if the server asked for more. At least twice the last one: a server that
+/// always wants a byte more would be asked millions of times.
 fn grow(current: u32, needed: u32) -> Option<u32> {
-    (needed > current && needed <= MAX_DATA_SIZE).then_some(needed)
+    (needed > current && needed <= MAX_DATA_SIZE).then(|| needed.max(current.saturating_mul(2)).min(MAX_DATA_SIZE))
 }
 
 impl<T: Transport> RegistryClient<T> {
@@ -234,8 +235,8 @@ impl<T: Transport> RegistryClient<T> {
                 })
                 .await?;
             let (descriptor, status) = get_key_security_response(syntax, &stub)?;
-            match status {
-                error::INSUFFICIENT_BUFFER if descriptor.cb_in > size => size = descriptor.cb_in,
+            match (status, grow(size, descriptor.cb_in)) {
+                (error::INSUFFICIENT_BUFFER, Some(bigger)) => size = bigger,
                 _ => {
                     check("BaseRegGetKeySecurity", status)?;
                     return Ok(descriptor.security_descriptor.map(|sd| sd.items).unwrap_or_default());

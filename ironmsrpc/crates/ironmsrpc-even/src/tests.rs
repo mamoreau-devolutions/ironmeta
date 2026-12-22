@@ -116,3 +116,20 @@ fn log_information() {
         (true, 0)
     );
 }
+
+/// The offset of no data, or of no SID, means nothing: one outside of the record failed the read of the whole log.
+#[test]
+fn a_record_without_data() {
+    let mut buffer = encode_record(&EventLogRecord {
+        record_number: 7,
+        ..EventLogRecord::default()
+    });
+    buffer[44..48].fill(0xFF);
+    buffer[48..52].fill(0);
+    buffer[52..56].fill(0xFF);
+    let records = parse_records(&buffer).unwrap();
+    assert_eq!(records[0].record_number, 7);
+    assert!(records[0].data.is_empty());
+    buffer[48] = 1;
+    assert!(parse_records(&buffer).is_err());
+}

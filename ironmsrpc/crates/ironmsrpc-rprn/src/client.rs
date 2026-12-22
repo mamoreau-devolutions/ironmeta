@@ -21,6 +21,10 @@ pub struct PrintClient<T: Transport> {
 /// The largest buffer a server may ask for: the request carries one of that size.
 const MAX_BUFFER: u32 = 64 * 1024 * 1024;
 
+/// How many sizes a call is made with. A server that always wants a byte more would be asked for ever; one whose data
+/// grows between two calls is asked again.
+const MAX_ATTEMPTS: u32 = 8;
+
 fn buffer_size(operation: &str, needed: u32) -> Result<u32> {
     if needed > MAX_BUFFER {
         return Err(Error::Protocol(format!(
@@ -69,11 +73,15 @@ impl<T: Transport> PrintClient<T> {
         stub: impl Fn(ironmsrpc_ndr::NdrSyntax, u32) -> ironmsrpc_core::EncodeResult<Vec<u8>>,
     ) -> Result<(Vec<u8>, u32)> {
         let mut size = 0;
+        let mut attempt = 0;
         loop {
+            attempt += 1;
             let (syntax, bytes) = self.call(opnum, |s| stub(s, size)).await?;
             let (buffer, needed, count, status) = enum_response(syntax, &bytes)?;
             match status {
-                error::INSUFFICIENT_BUFFER if needed > size => size = buffer_size(operation, needed)?,
+                error::INSUFFICIENT_BUFFER if needed > size && attempt < MAX_ATTEMPTS => {
+                    size = buffer_size(operation, needed)?
+                }
                 _ => {
                     check(operation, status)?;
                     return Ok((buffer, count));
@@ -134,13 +142,17 @@ impl<T: Transport> PrintClient<T> {
     /// `RpcGetPrinter`: asks the size, then fetches the buffer of a level.
     pub async fn get_printer_raw(&self, handle: &ContextHandle, level: u32) -> Result<Vec<u8>> {
         let mut size = 0;
+        let mut attempt = 0;
         loop {
+            attempt += 1;
             let (syntax, stub) = self
                 .call(OPNUM_GET_PRINTER, |s| get_printer_stub(s, handle, level, size))
                 .await?;
             let (buffer, needed, status) = get_printer_response(syntax, &stub)?;
             match status {
-                error::INSUFFICIENT_BUFFER if needed > size => size = buffer_size("RpcGetPrinter", needed)?,
+                error::INSUFFICIENT_BUFFER if needed > size && attempt < MAX_ATTEMPTS => {
+                    size = buffer_size("RpcGetPrinter", needed)?
+                }
                 _ => {
                     check("RpcGetPrinter", status)?;
                     return Ok(buffer);

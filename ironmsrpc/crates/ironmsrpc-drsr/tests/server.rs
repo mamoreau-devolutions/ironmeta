@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_drsr::{
     CrackReply, CrackReplyV1, CrackRequest, DRSUAPI, DcInfo1, DcInfo2, DcInfoReply, DcInfoReplyV1, DcInfoReplyV2,
@@ -20,7 +20,8 @@ use ironmsrpc_drsr::{
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, Transport, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, sspi_binder};
+use tokio::io::DuplexStream;
 
 const DOMAIN: &str = "contoso.example";
 const SITE: &str = "Default-First-Site-Name";
@@ -561,4 +562,69 @@ async fn bind_crack_names_and_domain_controllers() {
         exercise(&client, &drs).await;
         client.into_rpc().close().await.unwrap();
     }
+}
+
+/// Answers every call with the stub that a function makes of the request, and counts them.
+struct Scripted {
+    calls: AtomicU32,
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+}
+
+impl Service for Scripted {
+    fn interface(&self) -> SyntaxId {
+        DRSUAPI
+    }
+
+    fn call(&self, call: &CallInfo<'_>, _opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut e = NdrEncoder::new(call.syntax);
+        (self.answer)(&mut NdrDecoder::new(call.syntax, stub), &mut e);
+        Ok(e.into_inner())
+    }
+}
+
+async fn scripted(
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+) -> (DrsClient<StreamTransport<DuplexStream>>, Arc<Scripted>) {
+    let service = Arc::new(Scripted {
+        calls: AtomicU32::new(0),
+        answer,
+    });
+    let services = Services::new(vec![Arc::clone(&service) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![DRSUAPI])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    (DrsClient::new(rpc), service)
+}
+
+/// The results are for the names by position: a server that leaves one out gave them to other names.
+#[tokio::test(flavor = "multi_thread")]
+async fn crack_names_with_another_number_of_results() {
+    let (client, service) = scripted(|_, e| {
+        let item = NameResultItem {
+            status: 0,
+            domain: None,
+            name: Some(WideString::from("bob")),
+        };
+        let result = NameResult {
+            count: 1,
+            items: Some(vec![item]),
+        };
+        e.write_value(&1u32).unwrap();
+        e.write_value(&CrackReply::V1(CrackReplyV1 { result: Some(result) }))
+            .unwrap();
+        e.write_value(&0u32).unwrap();
+    })
+    .await;
+    let binding = DrsBinding {
+        handle: ContextHandle::default(),
+        server_extensions: DrsExtensions::default(),
+    };
+    let crack = async |names: &[&str]| client.crack_names(&binding, 0, 1, names).await;
+    assert_eq!(crack(&["bob"]).await.unwrap().len(), 1);
+    assert!(matches!(crack(&["alice", "bob"]).await, Err(Error::Protocol(_))));
+
+    // The protocol has no request without a name.
+    assert!(crack(&[]).await.unwrap().is_empty());
+    assert_eq!(service.calls.load(Ordering::Relaxed), 2);
 }

@@ -339,9 +339,13 @@ pub fn lookup_names_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) -> 
     let _mapped: u32 = d.read_value()?;
     let status = d.read_value()?;
     let domains = domains(list);
-    let translations = sids
-        .sids
-        .unwrap_or_default()
+    let mut found = sids.sids.unwrap_or_default();
+    found.resize_with(names.len(), || TranslatedSid {
+        sid_type: NdrEnum(sid_type::UNKNOWN),
+        domain_index: -1,
+        ..TranslatedSid::default()
+    });
+    let translations = found
         .into_iter()
         .zip(names)
         .map(|(t, &name)| {
@@ -392,9 +396,13 @@ pub fn lookup_sids_response(syntax: NdrSyntax, stub: &[u8], sids: &[RpcSid]) -> 
     let _mapped: u32 = d.read_value()?;
     let status = d.read_value()?;
     let domains = domains(list);
-    let translations = names
-        .names
-        .unwrap_or_default()
+    let mut found = names.names.unwrap_or_default();
+    found.resize_with(sids.len(), || TranslatedName {
+        sid_type: NdrEnum(sid_type::UNKNOWN),
+        domain_index: -1,
+        ..TranslatedName::default()
+    });
+    let translations = found
         .into_iter()
         .zip(sids)
         .map(|(t, sid)| Translation {
@@ -498,9 +506,13 @@ pub fn lookup_names3_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) ->
     let _mapped: u32 = d.read_value()?;
     let status = d.read_value()?;
     let domains = domains(list);
-    let translations = sids
-        .sids
-        .unwrap_or_default()
+    let mut found = sids.sids.unwrap_or_default();
+    found.resize_with(names.len(), || TranslatedSidEx2 {
+        sid_type: NdrEnum(sid_type::UNKNOWN),
+        domain_index: -1,
+        ..TranslatedSidEx2::default()
+    });
+    let translations = found
         .into_iter()
         .zip(names)
         .map(|(t, &name)| Translation {
@@ -543,9 +555,13 @@ pub fn lookup_sids2_response(syntax: NdrSyntax, stub: &[u8], sids: &[RpcSid]) ->
     let _mapped: u32 = d.read_value()?;
     let status = d.read_value()?;
     let domains = domains(list);
-    let translations = names
-        .names
-        .unwrap_or_default()
+    let mut found = names.names.unwrap_or_default();
+    found.resize_with(sids.len(), || TranslatedNameEx {
+        sid_type: NdrEnum(sid_type::UNKNOWN),
+        domain_index: -1,
+        ..TranslatedNameEx::default()
+    });
+    let translations = found
         .into_iter()
         .zip(sids)
         .map(|(t, sid)| Translation {

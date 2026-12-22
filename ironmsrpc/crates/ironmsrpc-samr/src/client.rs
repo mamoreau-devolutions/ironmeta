@@ -7,7 +7,7 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 use crate::password::{EncryptedPassword, UserPassword};
 use crate::stubs::{
     AliasGeneralInformation, AliasInfoBuffer, AliasInfoUpdate, DomainInfoBuffer, Entry, EnumerationResponse,
-    GroupGeneralInformation, GroupInfoBuffer, GroupMembership, LookedUp, OPNUM_ADD_MEMBER_TO_ALIAS,
+    GroupGeneralInformation, GroupInfoBuffer, GroupMembership, LookedUp, MAX_LOOKUP, OPNUM_ADD_MEMBER_TO_ALIAS,
     OPNUM_ADD_MEMBER_TO_GROUP, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_CREATE_ALIAS_IN_DOMAIN,
     OPNUM_CREATE_GROUP_IN_DOMAIN, OPNUM_CREATE_USER2_IN_DOMAIN, OPNUM_DELETE_ALIAS, OPNUM_DELETE_GROUP,
     OPNUM_DELETE_USER, OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
@@ -183,25 +183,33 @@ impl<T: Transport> SamClient<T> {
         .await
     }
 
-    /// `SamrLookupNamesInDomain`: a RID and type for each name (at most 1000), in order; names that are not
+    /// `SamrLookupNamesInDomain`: a RID and type for each name, in order; names that are not
     /// found have [`sid_type::UNKNOWN`](crate::sid_type::UNKNOWN).
     pub async fn lookup_names(&self, domain: &ContextHandle, names: &[&str]) -> Result<Vec<LookedUp>> {
-        let (syntax, stub) = self
-            .call(OPNUM_LOOKUP_NAMES_IN_DOMAIN, |s| lookup_names_stub(s, domain, names))
-            .await?;
-        let (found, status) = lookup_names_response(syntax, &stub, names)?;
-        check_lookup("SamrLookupNamesInDomain", status)?;
-        Ok(found)
+        let mut all = Vec::with_capacity(names.len());
+        for names in names.chunks(MAX_LOOKUP) {
+            let (syntax, stub) = self
+                .call(OPNUM_LOOKUP_NAMES_IN_DOMAIN, |s| lookup_names_stub(s, domain, names))
+                .await?;
+            let (found, status) = lookup_names_response(syntax, &stub, names)?;
+            check_lookup("SamrLookupNamesInDomain", status)?;
+            all.extend(found);
+        }
+        Ok(all)
     }
 
-    /// `SamrLookupIdsInDomain`: a name and type for each RID (at most 1000), in order.
+    /// `SamrLookupIdsInDomain`: a name and type for each RID, in order.
     pub async fn lookup_ids(&self, domain: &ContextHandle, rids: &[u32]) -> Result<Vec<LookedUp>> {
-        let (syntax, stub) = self
-            .call(OPNUM_LOOKUP_IDS_IN_DOMAIN, |s| lookup_ids_stub(s, domain, rids))
-            .await?;
-        let (found, status) = lookup_ids_response(syntax, &stub, rids)?;
-        check_lookup("SamrLookupIdsInDomain", status)?;
-        Ok(found)
+        let mut all = Vec::with_capacity(rids.len());
+        for rids in rids.chunks(MAX_LOOKUP) {
+            let (syntax, stub) = self
+                .call(OPNUM_LOOKUP_IDS_IN_DOMAIN, |s| lookup_ids_stub(s, domain, rids))
+                .await?;
+            let (found, status) = lookup_ids_response(syntax, &stub, rids)?;
+            check_lookup("SamrLookupIdsInDomain", status)?;
+            all.extend(found);
+        }
+        Ok(all)
     }
 
     /// `SamrOpenUser`.

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_ndr::{ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -21,7 +21,8 @@ use ironmsrpc_rrp::{
     error, key_options, security_information,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, sspi_binder};
+use tokio::io::DuplexStream;
 
 /// The size of every key's security descriptor: more than the client's first buffer of 512 bytes.
 const SECURITY_DESCRIPTOR_SIZE: usize = 600;
@@ -625,4 +626,58 @@ async fn winreg_against_the_test_server() {
     }
     assert!(winreg.handles.lock().unwrap().is_empty(), "every handle closed");
     assert!(winreg.calls.load(Ordering::Relaxed) > 50);
+}
+
+/// Answers every call with the stub that a function makes of the request, and counts them.
+struct Scripted {
+    calls: AtomicU32,
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+}
+
+impl Service for Scripted {
+    fn interface(&self) -> SyntaxId {
+        WINREG
+    }
+
+    fn call(&self, call: &CallInfo<'_>, _opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut e = NdrEncoder::new(call.syntax);
+        (self.answer)(&mut NdrDecoder::new(call.syntax, stub), &mut e);
+        Ok(e.into_inner())
+    }
+}
+
+async fn scripted(
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+) -> (RegistryClient<StreamTransport<DuplexStream>>, Arc<Scripted>) {
+    let service = Arc::new(Scripted {
+        calls: AtomicU32::new(0),
+        answer,
+    });
+    let services = Services::new(vec![Arc::clone(&service) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![WINREG])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    (RegistryClient::new(rpc), service)
+}
+
+/// A server that always wants one byte more: the client followed it for thousands of calls, or millions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_always_wants_more() {
+    let (client, service) = scripted(|d, e| {
+        let _key: ContextHandle = d.read_value().unwrap();
+        let _information: u32 = d.read_value().unwrap();
+        let mut descriptor: RpcSecurityDescriptor = d.read_value().unwrap();
+        descriptor.cb_in += 1;
+        e.write_value(&descriptor).unwrap();
+        e.write_value(&error::INSUFFICIENT_BUFFER).unwrap();
+    })
+    .await;
+    let handle = ContextHandle::default();
+    let asking = client.key_security(&handle, 4);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), asking)
+        .await
+        .expect("the client gives up");
+    assert_eq!(status_of(error.unwrap_err()), error::INSUFFICIENT_BUFFER);
+    assert!(service.calls.load(Ordering::Relaxed) < 30);
 }

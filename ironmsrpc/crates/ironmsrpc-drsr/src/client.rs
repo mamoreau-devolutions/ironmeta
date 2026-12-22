@@ -87,14 +87,25 @@ impl<T: Transport> DrsClient<T> {
         desired: u32,
         names: &[&str],
     ) -> Result<Vec<CrackedName>> {
+        if names.is_empty() {
+            // The protocol has no request without a name.
+            return Ok(Vec::new());
+        }
         let (syntax, stub) = self
             .call(OPNUM_CRACK_NAMES, |s| {
                 crack_names_stub(s, &binding.handle, 0, offered, desired, names)
             })
             .await?;
-        let (names, status) = crack_names_response(syntax, &stub)?;
+        let (found, status) = crack_names_response(syntax, &stub)?;
         check("IDL_DRSCrackNames", status)?;
-        Ok(names)
+        if found.len() != names.len() {
+            return Err(Error::Protocol(format!(
+                "IDL_DRSCrackNames returned {} names for {}",
+                found.len(),
+                names.len()
+            )));
+        }
+        Ok(found)
     }
 
     /// `IDL_DRSDomainControllerInfo`: the domain controllers of `domain` (its DNS or NetBIOS name).

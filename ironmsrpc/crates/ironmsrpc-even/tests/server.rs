@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_even::{
     EVENTLOG, EventLogClient, EventLogRecord, NewEvent, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
@@ -19,7 +19,8 @@ use ironmsrpc_even::{
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, ndr_struct};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, sspi_binder};
+use tokio::io::DuplexStream;
 
 /// Records per `ElfrReadELW` response at most, so that reading takes several calls.
 const BATCH: usize = 3;
@@ -477,4 +478,60 @@ async fn eventlog_against_the_test_server() {
         even.into_rpc().close().await.unwrap();
     }
     assert!(logs.handles.lock().unwrap().is_empty(), "every handle closed");
+}
+
+/// Answers every call with the stub that a function makes of the request, and counts them.
+struct Scripted {
+    calls: AtomicU32,
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+}
+
+impl Service for Scripted {
+    fn interface(&self) -> SyntaxId {
+        EVENTLOG
+    }
+
+    fn call(&self, call: &CallInfo<'_>, _opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut e = NdrEncoder::new(call.syntax);
+        (self.answer)(&mut NdrDecoder::new(call.syntax, stub), &mut e);
+        Ok(e.into_inner())
+    }
+}
+
+async fn scripted(
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+) -> (EventLogClient<StreamTransport<DuplexStream>>, Arc<Scripted>) {
+    let service = Arc::new(Scripted {
+        calls: AtomicU32::new(0),
+        answer,
+    });
+    let services = Services::new(vec![Arc::clone(&service) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![EVENTLOG])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    (EventLogClient::new(rpc), service)
+}
+
+/// A server that always wants one byte more: the client followed it for thousands of calls, or millions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_always_wants_more() {
+    let (client, service) = scripted(|d, e| {
+        let _log: ContextHandle = d.read_value().unwrap();
+        let _flags: u32 = d.read_value().unwrap();
+        let _record: u32 = d.read_value().unwrap();
+        let size: u32 = d.read_value().unwrap();
+        e.write_value(&Vec::<u8>::new()).unwrap();
+        e.write_value(&0u32).unwrap();
+        e.write_value(&(size + 1)).unwrap();
+        e.write_value(&even_status::BUFFER_TOO_SMALL).unwrap();
+    })
+    .await;
+    let handle = ContextHandle::default();
+    let asking = client.read(&handle, 0, 0);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), asking)
+        .await
+        .expect("the client gives up");
+    assert_eq!(status_of(error.unwrap_err()), even_status::BUFFER_TOO_SMALL);
+    assert!(service.calls.load(Ordering::Relaxed) < 30);
 }

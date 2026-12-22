@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -18,7 +18,8 @@ use ironmsrpc_rprn::{
     OPNUM_START_DOC_PRINTER, PrintClient, SPOOLSS, SystemTime, access, attributes, enum_flags, error, job_status,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::{Error, RpcClient, Transport, sspi_binder};
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, sspi_binder};
+use tokio::io::DuplexStream;
 
 const SERVER: &str = "\\\\TESTSERVER";
 /// `ERROR_INVALID_HANDLE`.
@@ -739,4 +740,59 @@ async fn printers_drivers_ports_and_jobs() {
         exercise(&client, &spooler).await;
         client.into_rpc().close().await.unwrap();
     }
+}
+
+/// Answers every call with the stub that a function makes of the request, and counts them.
+struct Scripted {
+    calls: AtomicU32,
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+}
+
+impl Service for Scripted {
+    fn interface(&self) -> SyntaxId {
+        SPOOLSS
+    }
+
+    fn call(&self, call: &CallInfo<'_>, _opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut e = NdrEncoder::new(call.syntax);
+        (self.answer)(&mut NdrDecoder::new(call.syntax, stub), &mut e);
+        Ok(e.into_inner())
+    }
+}
+
+async fn scripted(
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+) -> (PrintClient<StreamTransport<DuplexStream>>, Arc<Scripted>) {
+    let service = Arc::new(Scripted {
+        calls: AtomicU32::new(0),
+        answer,
+    });
+    let services = Services::new(vec![Arc::clone(&service) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![SPOOLSS])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    (PrintClient::new(rpc), service)
+}
+
+/// A server that always wants one byte more: the client followed it for thousands of calls, or millions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_always_wants_more() {
+    let (client, service) = scripted(|d, e| {
+        let _printer: ContextHandle = d.read_value().unwrap();
+        let _level: u32 = d.read_value().unwrap();
+        let _buffer: Option<Vec<u8>> = d.read_value().unwrap();
+        let size: u32 = d.read_value().unwrap();
+        e.write_value(&None::<Vec<u8>>).unwrap();
+        e.write_value(&(size + 1)).unwrap();
+        e.write_value(&error::INSUFFICIENT_BUFFER).unwrap();
+    })
+    .await;
+    let handle = ContextHandle::default();
+    let asking = client.get_printer_raw(&handle, 2);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), asking)
+        .await
+        .expect("the client gives up");
+    assert_eq!(status_of(error.unwrap_err()), error::INSUFFICIENT_BUFFER);
+    assert!(service.calls.load(Ordering::Relaxed) < 30);
 }

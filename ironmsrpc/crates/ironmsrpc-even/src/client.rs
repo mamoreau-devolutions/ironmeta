@@ -15,6 +15,10 @@ use crate::stubs::{
 /// The first room for records; reads grow it to fit a record that does not.
 const FIRST_READ: u32 = 0x1_0000;
 
+/// How many sizes a call is made with. A server that always wants a byte more would be asked for ever; one whose data
+/// grows between two calls is asked again.
+const MAX_ATTEMPTS: u32 = 8;
+
 /// An event log client on a connection bound to [`EVENTLOG`].
 #[derive(Debug)]
 pub struct EventLogClient<T: Transport> {
@@ -90,6 +94,7 @@ impl<T: Transport> EventLogClient<T> {
     /// `record_number`); empty at the end of the log.
     pub async fn read(&self, handle: &ContextHandle, flags: u32, record_number: u32) -> Result<Vec<EventLogRecord>> {
         let mut size = FIRST_READ;
+        let mut attempt = 1;
         loop {
             let (syntax, stub) = self
                 .call(OPNUM_READ_ELW, |s| read_elw_stub(s, handle, flags, record_number, size))
@@ -98,9 +103,12 @@ impl<T: Transport> EventLogClient<T> {
             match response.status {
                 status::END_OF_FILE => return Ok(Vec::new()),
                 status::BUFFER_TOO_SMALL
-                    if response.min_bytes_needed > size && response.min_bytes_needed <= MAX_READ =>
+                    if attempt < MAX_ATTEMPTS
+                        && response.min_bytes_needed > size
+                        && response.min_bytes_needed <= MAX_READ =>
                 {
                     size = response.min_bytes_needed;
+                    attempt += 1;
                 }
                 status => {
                     check("ElfrReadELW", status)?;

@@ -252,3 +252,37 @@ fn privileges_of_an_account() {
     };
     assert_eq!(set, Some(expected));
 }
+
+/// One result for each name or SID, also when the server leaves them out.
+#[test]
+fn lookups_that_find_nothing() {
+    use crate::{TranslatedNamesEx, TranslatedSidsEx2};
+
+    fn stub<T: ironmsrpc_ndr::NdrEncode>(syntax: NdrSyntax, found: &T) -> Vec<u8> {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&None::<ReferencedDomainList>).unwrap();
+        e.write_value(found).unwrap();
+        e.write_value(&0u32).unwrap();
+        e.write_value(&status::NONE_MAPPED).unwrap();
+        e.into_inner()
+    }
+
+    let names = ["a", r"D\b"];
+    let sids: Vec<RpcSid> = vec![RpcSid::new(5, vec![18]), RpcSid::new(5, vec![19])];
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        for (found, _) in [
+            lookup_names_response(syntax, &stub(syntax, &TranslatedSids::default()), &names).unwrap(),
+            crate::lookup_names3_response(syntax, &stub(syntax, &TranslatedSidsEx2::default()), &names).unwrap(),
+        ] {
+            assert_eq!(found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+            assert!(found.iter().all(|f| f.sid_type == sid_type::UNKNOWN && f.sid.is_none()));
+        }
+        for (found, _) in [
+            lookup_sids_response(syntax, &stub(syntax, &TranslatedNames::default()), &sids).unwrap(),
+            crate::lookup_sids2_response(syntax, &stub(syntax, &TranslatedNamesEx::default()), &sids).unwrap(),
+        ] {
+            assert_eq!(found.iter().filter_map(|f| f.sid.clone()).collect::<Vec<_>>(), sids);
+            assert!(found.iter().all(|f| f.sid_type == sid_type::UNKNOWN));
+        }
+    }
+}

@@ -416,16 +416,18 @@ pub fn lookup_names_response(syntax: NdrSyntax, stub: &[u8], names: &[&str]) -> 
     let rids: UlongArray = d.read_value()?;
     let uses: UlongArray = d.read_value()?;
     let status = d.read_value()?;
-    let found = rids
-        .element
-        .unwrap_or_default()
-        .into_iter()
-        .zip(uses.element.unwrap_or_default())
-        .zip(names)
-        .map(|((rid, sid_type), &name)| LookedUp {
-            rid,
-            name: name.to_owned(),
-            sid_type,
+    // A server that finds none may return empty arrays.
+    let found = rids.element.unwrap_or_default().into_iter();
+    let mut found = found.zip(uses.element.unwrap_or_default());
+    let found = names
+        .iter()
+        .map(|&name| {
+            let (rid, sid_type) = found.next().unwrap_or((0, sid_type::UNKNOWN));
+            LookedUp {
+                rid,
+                name: name.to_owned(),
+                sid_type,
+            }
         })
         .collect();
     Ok((found, status))
@@ -451,16 +453,21 @@ pub fn lookup_ids_response(syntax: NdrSyntax, stub: &[u8], rids: &[u32]) -> Deco
     let names: ReturnedUstringArray = d.read_value()?;
     let uses: UlongArray = d.read_value()?;
     let status = d.read_value()?;
-    let found = names
-        .element
-        .unwrap_or_default()
-        .into_iter()
-        .zip(uses.element.unwrap_or_default())
-        .zip(rids)
-        .map(|((name, sid_type), &rid)| LookedUp {
-            rid,
-            name: name.0.unwrap_or_default(),
-            sid_type,
+    let found = names.element.unwrap_or_default().into_iter();
+    let mut found = found.zip(uses.element.unwrap_or_default());
+    let found = rids
+        .iter()
+        .map(|&rid| {
+            let (name, sid_type) = found.next().unwrap_or_default();
+            LookedUp {
+                rid,
+                sid_type: if name.0.is_none() && sid_type == 0 {
+                    sid_type::UNKNOWN
+                } else {
+                    sid_type
+                },
+                name: name.0.unwrap_or_default(),
+            }
         })
         .collect();
     Ok((found, status))

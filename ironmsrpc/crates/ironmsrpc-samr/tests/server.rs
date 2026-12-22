@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_ndr::{
     ConformantVaryingArray, ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, RpcSid, RpcUnicodeString, WideString,
@@ -1606,7 +1606,7 @@ async fn a_password_is_set_with_the_session_key() {
             _ => unreachable!("a user"),
         }
     };
-    let binder = || ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SAMR])).unwrap();
+    let binder = || Binder::new(BindConfig::new(vec![SAMR])).unwrap();
     let transport = Keyed(rpc_server.connect_in_memory());
     let client = SamClient::new(RpcClient::bind(transport, binder()).await.unwrap());
     let server = client.connect(access::SAM_SERVER_CONNECT).await.unwrap();
@@ -1629,4 +1629,83 @@ async fn a_password_is_set_with_the_session_key() {
     let refused = SamClient::new(rpc).set_password(&user, "x", false).await.unwrap_err();
     assert!(matches!(refused, Error::Protocol(_)), "{refused:?}");
     assert_eq!(password_of_alice(), "N\u{e9}w Passw0rd!");
+}
+
+/// Answers every call with the stub that a function makes of the request, and counts them.
+struct Scripted {
+    calls: AtomicU32,
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+}
+
+impl Service for Scripted {
+    fn interface(&self) -> SyntaxId {
+        SAMR
+    }
+
+    fn call(&self, call: &CallInfo<'_>, _opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let mut e = NdrEncoder::new(call.syntax);
+        (self.answer)(&mut NdrDecoder::new(call.syntax, stub), &mut e);
+        Ok(e.into_inner())
+    }
+}
+
+async fn scripted(
+    answer: fn(&mut NdrDecoder<'_>, &mut NdrEncoder),
+) -> (SamClient<StreamTransport<DuplexStream>>, Arc<Scripted>) {
+    let service = Arc::new(Scripted {
+        calls: AtomicU32::new(0),
+        answer,
+    });
+    let services = Services::new(vec![Arc::clone(&service) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![SAMR])).unwrap();
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
+    (SamClient::new(rpc), service)
+}
+
+/// A request takes 1000 names or RIDs: the others were left out, without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_lookups_than_a_request_takes() {
+    let (client, service) = scripted(|d, e| {
+        let _domain: ContextHandle = d.read_value().unwrap();
+        let count: u32 = d.read_value().unwrap();
+        let rids = UlongArray {
+            count,
+            element: Some((0..count).collect()),
+        };
+        let uses = UlongArray {
+            count,
+            element: Some(vec![sid_type::USER; count as usize]),
+        };
+        e.write_value(&rids).unwrap();
+        e.write_value(&uses).unwrap();
+        e.write_value(&status::SUCCESS).unwrap();
+    })
+    .await;
+    let names: Vec<String> = (0..2500).map(|i| format!("user{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let found = client.lookup_names(&ContextHandle::default(), &names).await.unwrap();
+    assert_eq!(found.len(), 2500);
+    assert_eq!((found[2400].name.as_str(), found[2400].rid), ("user2400", 400));
+    assert_eq!(service.calls.load(Ordering::Relaxed), 3);
+}
+
+/// One result for each name or RID, also when the server leaves them out.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookups_that_find_nothing() {
+    let (client, _) = scripted(|_, e| {
+        // Empty arrays of names or RIDs, and of types.
+        for _ in 0..2 {
+            e.write_value(&UlongArray::default()).unwrap();
+        }
+        e.write_value(&status::NONE_MAPPED).unwrap();
+    })
+    .await;
+    let domain = ContextHandle::default();
+    let found = client.lookup_names(&domain, &["a", "b"]).await.unwrap();
+    assert_eq!(found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert!(found.iter().all(|f| f.sid_type == sid_type::UNKNOWN));
+    let found = client.lookup_ids(&domain, &[500, 501]).await.unwrap();
+    assert_eq!(found.iter().map(|f| f.rid).collect::<Vec<_>>(), [500, 501]);
 }

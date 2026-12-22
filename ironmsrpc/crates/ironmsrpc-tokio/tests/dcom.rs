@@ -487,3 +487,56 @@ async fn a_resolver_connection_closed_while_idle() {
     second.release().await.unwrap();
     first.release().await.unwrap();
 }
+
+/// The resolver forgets the ping set, as when it restarts: a new one takes the objects at once, on the same connection.
+/// The pinger took it for a failure, dropped the connection, and left the objects without a ping for one more period.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forgotten_ping_set() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let services = Services::new(server.services());
+    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
+        .spawn_local()
+        .await
+        .unwrap();
+    server.set_endpoint("testserver", address.port());
+    // The resolver behind a forwarder that counts its connections.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let forwarder = tokio::spawn({
+        let accepted = Arc::clone(&accepted);
+        async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        }
+    });
+    let dcom = DcomClient::unauthenticated("127.0.0.1")
+        .with_resolver_port(port)
+        .with_ping_period(Duration::from_secs(2));
+    let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    let pinged = async || {
+        while !server.pinged_oids().contains(&adder.oid()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, pinged()).await.expect("the first set");
+    let connections = accepted.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The set expires; the object does not, as it is called.
+    server.set_ping_timeout(Duration::from_secs(1));
+    while server.pinged_oids().contains(&adder.oid()) {
+        adder.call(OPNUM_ADD, &add_stub(1, 1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.set_ping_timeout(Duration::from_secs(600));
+    tokio::time::timeout(limit, pinged()).await.expect("the second set");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), connections);
+    forwarder.abort();
+}

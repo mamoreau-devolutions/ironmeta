@@ -42,6 +42,8 @@ use ironmsrpc_connector::sspi::network_client::NetworkClient;
 /// `ComplexPing`'s answer when an OID added to a set that exists is unknown; a new set ignores those ([MS-DCOM]
 /// 3.1.2.5.1.3).
 const OR_INVALID_OID: u32 = 1911;
+/// The resolver does not know the ping set, as after it restarted.
+const OR_INVALID_SET: u32 = 1912;
 
 /// How often the pinger pings by default: objects are collected after three missed periods of 120 s.
 pub const PING_PERIOD: Duration = Duration::from_secs(120);
@@ -710,8 +712,11 @@ impl PingState {
                 },
                 _ = interval.tick() => {
                     let mut result = self.ping().await;
-                    if self.set_id != 0 && matches!(result, Err(Error::Status { status: OR_INVALID_OID, .. })) {
-                        // An object is gone. A new set takes the others, without waiting for the next period.
+                    if self.set_id != 0 && matches!(
+                        result,
+                        Err(Error::Status { status: OR_INVALID_OID | OR_INVALID_SET, .. })
+                    ) {
+                        // An object or the set is gone. A new set takes the others, without waiting for the next period.
                         self.restart_set();
                         result = self.ping().await;
                     }

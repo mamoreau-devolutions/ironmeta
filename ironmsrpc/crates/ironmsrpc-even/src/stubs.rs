@@ -208,9 +208,14 @@ fn u32_at(b: &[u8], at: usize) -> DecodeResult<u32> {
 }
 
 fn slice(b: &[u8], offset: u32, len: u32) -> DecodeResult<&[u8]> {
+    if len == 0 {
+        // The offset of nothing means nothing.
+        return Ok(&[]);
+    }
     let (start, len) = (offset as usize, len as usize);
-    b.get(start..start + len)
-        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), start + len))
+    let end = start.saturating_add(len);
+    b.get(start..end)
+        .ok_or_else(|| DecodeError::not_enough_bytes(CTX, b.len(), end))
 }
 
 /// Reads null-terminated UTF-16 strings from `b`: `count` of them, or all when `None`, and where they end.
