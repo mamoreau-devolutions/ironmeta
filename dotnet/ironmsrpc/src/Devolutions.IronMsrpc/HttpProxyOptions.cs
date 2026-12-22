@@ -1,0 +1,243 @@
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+
+namespace Devolutions.IronMsrpc;
+
+/// <summary>How a client authenticates to an RPC proxy.</summary>
+public enum HttpProxyAuthentication
+{
+    /// <summary>SPNEGO: Kerberos when possible, otherwise NTLM.</summary>
+    Negotiate,
+
+    /// <summary>Kerberos, under the scheme <c>Negotiate</c>.</summary>
+    Kerberos,
+    Ntlm,
+
+    /// <summary>The password itself, which only goes over TLS.</summary>
+    Basic,
+}
+
+/// <summary>An RPC proxy (IIS and its <c>rpcproxy.dll</c>), and the server to reach through it.</summary>
+public sealed record HttpProxyOptions
+{
+    private const string DefaultPath = "/rpc/rpcproxy.dll";
+
+    /// <summary>What Windows clients send as the body of an echo request (MS-RPCH 2.1.2.1.5); IIS refuses an empty one.</summary>
+    private static readonly byte[] EchoBody = [0xF8, 0xE8, 0x18, 0x08];
+
+    /// <summary>
+    /// The proxy: <c>https://gateway.example.com</c>. The path is <c>/rpc/rpcproxy.dll</c> unless there is one.
+    /// </summary>
+    public required Uri Proxy { get; init; }
+
+    /// <summary>The server, by the name that the proxy resolves.</summary>
+    public required string Server { get; init; }
+
+    /// <summary>The <c>ncacn_http</c> port of the server: 593 for its endpoint mapper.</summary>
+    public int Port { get; init; } = 593;
+
+    /// <summary>The account for the proxy; null if it takes anonymous clients.</summary>
+    public NetworkCredential? Credential { get; init; }
+
+    public HttpProxyAuthentication Authentication { get; init; } = HttpProxyAuthentication.Negotiate;
+
+    /// <summary>The service principal name of the proxy: <c>HTTP/</c> and its host by default.</summary>
+    public string? TargetName { get; init; }
+
+    /// <inheritdoc cref="RpcConnectionOptions.KdcUrl"/>
+    public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// Opens the connections to the proxy: two at first, then one for each channel that is recycled. When it did TLS
+    /// itself, the authentication is not bound to the certificate of the proxy, which some proxies refuse.
+    /// </summary>
+    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+
+    /// <summary>
+    /// Decides whether to trust the certificate of the proxy; by default, as the system does. It may block, to ask the user.
+    /// </summary>
+    public RemoteCertificateValidationCallback? CertificateValidationCallback { get; init; }
+
+    /// <summary>Creates the security contexts; sspi-rs by default.</summary>
+    public ISecurityContextFactory SecurityContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
+
+    /// <summary>
+    /// The content length of the requests that open an IN channel, which is recycled when it is used up: 1 GiB as in Windows,
+    /// and 128 KiB at least.
+    /// </summary>
+    public uint ChannelLifetime { get; init; } = 0x4000_0000;
+
+    /// <summary>How long the virtual connection may take to open, with the authentication of its channels.</summary>
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long the proxy may take for each step of the recycling of a channel, before the virtual connection fails.
+    /// </summary>
+    public TimeSpan RecycleTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    private bool IsHttps => Proxy.Scheme == Uri.UriSchemeHttps;
+
+    internal void Validate()
+    {
+        if (!Proxy.IsAbsoluteUri || (!IsHttps && Proxy.Scheme != Uri.UriSchemeHttp))
+        {
+            throw new ArgumentException("the RPC proxy needs an http or https URL");
+        }
+
+        // It goes in the request line.
+        if (Uri.CheckHostName(Server) == UriHostNameType.Unknown)
+        {
+            throw new ArgumentException("the name of the server behind the RPC proxy is not valid");
+        }
+
+        ArgumentOutOfRangeException.ThrowIfLessThan(ChannelLifetime, 128u * 1024);
+        ArgumentOutOfRangeException.ThrowIfLessThan(Port, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(Port, ushort.MaxValue);
+    }
+
+    /// <summary>
+    /// Opens a connection to the proxy and authenticates it, unless with Basic, which goes with each request.
+    /// </summary>
+    internal async Task<Stream> OpenAsync(string method, CancellationToken cancellationToken)
+    {
+        var connected = await Connector.ConnectAsync(Proxy.IdnHost, Proxy.Port, cancellationToken).ConfigureAwait(false);
+        var stream = connected.Stream;
+        try
+        {
+            byte[]? binding = null;
+            if (IsHttps && !connected.IsTlsTerminated)
+            {
+                var tls = new SslStream(stream);
+                stream = tls;
+                await tls.AuthenticateAsClientAsync(
+                    new SslClientAuthenticationOptions
+                    {
+                        TargetHost = Proxy.IdnHost,
+                        RemoteCertificateValidationCallback = CertificateValidationCallback,
+
+                        // Neither HTTP/2 nor renegotiation: two half-duplex HTTP/1.1 requests carry the channels.
+                        ApplicationProtocols = [SslApplicationProtocol.Http11],
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                binding = ChannelBindings.TlsServerEndPoint(
+                    tls.RemoteCertificate?.GetRawCertData() ?? throw new IOException("the RPC proxy sent no certificate"));
+            }
+
+            if (Credential is not null)
+            {
+                if (Authentication != HttpProxyAuthentication.Basic)
+                {
+                    await AuthenticateAsync(stream, method, binding, cancellationToken).ConfigureAwait(false);
+                }
+                else if (!IsHttps)
+                {
+                    throw new InvalidOperationException("Basic authentication to the RPC proxy needs an https URL");
+                }
+            }
+
+            return stream;
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>The request that opens a channel, without its body.</summary>
+    internal byte[] Request(string method, uint contentLength)
+    {
+        string? authorization = null;
+        if (Credential is not null && Authentication == HttpProxyAuthentication.Basic)
+        {
+            var user = Credential.Domain.Length == 0 ? Credential.UserName : $@"{Credential.Domain}\{Credential.UserName}";
+            authorization = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{Credential.Password}"));
+        }
+
+        return Head(method, contentLength, authorization);
+    }
+
+    /// <summary>
+    /// NTLM and Negotiate authenticate a connection, not a request (MS-NTHT): the tokens are exchanged in echo requests, then
+    /// the request for the channel goes on the same connection.
+    /// </summary>
+    private async Task AuthenticateAsync(
+        Stream stream, string method, byte[]? binding, CancellationToken cancellationToken)
+    {
+        // The limit on the legs ends an exchange that never completes: NTLM takes two, and SPNEGO a few more.
+        const int MaxLegs = 8;
+        var scheme = Authentication == HttpProxyAuthentication.Ntlm ? "NTLM" : "Negotiate";
+        using var context = SecurityContextFactory.CreateClient(new ClientSecurityOptions
+        {
+            Credential = Credential!,
+            Package = Authentication switch
+            {
+                HttpProxyAuthentication.Ntlm => SecurityPackage.Ntlm,
+                HttpProxyAuthentication.Kerberos => SecurityPackage.Kerberos,
+                _ => SecurityPackage.Negotiate,
+            },
+            TargetName = TargetName ?? $"HTTP/{Proxy.IdnHost}",
+            KdcUrl = KdcUrl,
+            ChannelBinding = binding,
+            Sign = false,
+            Encrypt = false,
+        });
+        var token = ReadOnlyMemory<byte>.Empty;
+        for (var leg = 0; leg < MaxLegs; leg++)
+        {
+            var step = await context.StepAsync(token, cancellationToken).ConfigureAwait(false);
+            var authorization = $"{scheme} {Convert.ToBase64String(step.Token.Span)}";
+            byte[] echo = [.. Head(method, (uint)EchoBody.Length, authorization), .. EchoBody];
+            await stream.WriteAsync(echo, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            var head = await HttpHead.ReadAsync(stream, cancellationToken).ConfigureAwait(false)
+                ?? throw new EndOfStreamException("the RPC proxy closed the connection during the authentication");
+            await head.SkipBodyAsync(stream, cancellationToken).ConfigureAwait(false);
+            var answer = head.Challenge(scheme);
+            switch (head.Status)
+            {
+                case 200:
+                    // The last token of a mutual authentication, if the context waits for it.
+                    if (answer is not null && !step.IsComplete)
+                    {
+                        await context.StepAsync(answer, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    return;
+                case 401 when answer is not null:
+                    token = answer;
+                    break;
+                case 401:
+                    throw new HttpRequestException(
+                        $"the RPC proxy refused the {scheme} authentication", null, HttpStatusCode.Unauthorized);
+                default:
+                    throw new HttpRequestException(
+                        $"the RPC proxy answered the authentication with status {head.Status}",
+                        null,
+                        (HttpStatusCode)head.Status);
+            }
+        }
+
+        throw new HttpRequestException("the authentication to the RPC proxy does not complete");
+    }
+
+    private byte[] Head(string method, uint contentLength, string? authorization)
+    {
+        var path = Proxy.AbsolutePath == "/" ? DefaultPath : Proxy.AbsolutePath;
+        var head = new StringBuilder()
+            .Append(method).Append(' ').Append(path).Append('?').Append(Server).Append(':').Append(Port)
+            .Append(" HTTP/1.1\r\nAccept: application/rpc\r\nCache-Control: no-cache\r\nConnection: Keep-Alive\r\n")
+            .Append("Content-Length: ").Append(contentLength).Append("\r\nHost: ").Append(Proxy.Authority)
+            .Append("\r\nPragma: No-cache\r\nUser-Agent: MSRPC\r\n");
+        if (authorization is not null)
+        {
+            head.Append("Authorization: ").Append(authorization).Append("\r\n");
+        }
+
+        return Encoding.ASCII.GetBytes(head.Append("\r\n").ToString());
+    }
+}

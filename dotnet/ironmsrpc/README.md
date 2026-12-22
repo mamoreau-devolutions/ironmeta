@@ -9,12 +9,13 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Ndr` | `ironmsrpc-ndr` | done: NDR 2.0 and NDR64, pipes, streaming |
 | `Devolutions.IronMsrpc.Pdu` | `ironmsrpc-core`, `ironmsrpc-pdu` | done: every connection-oriented PDU, verification trailers, RTS |
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
-| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution. Next: RPC over HTTP, named pipes |
+| `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy). Next: named pipes |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
 | `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`) |
+| `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | in progress: the server and RPC proxy ends of RPC over HTTP |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the other interfaces, the test server, the proxy.
+Not started: the other interfaces, the dispatch of the test server, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
@@ -108,3 +109,7 @@ var (state, status) = await rpc.CallAsync(GetState, session, cancellationToken);
 - `TerminalServices` also logs off and disconnects sessions, shows messages, and gives their client, its address, the last
   input time, the processes and the shutdown of the server, which the Rust crate does not. These calls are served on named
   pipes only, so they are not tested against Windows yet.
+- `HttpTransport` opens its connections itself, through an `IStreamConnector`, and always recycles its channels through a
+  proxy; Rust can also take two open streams, and then does not recycle. Basic authentication needs an `https` URL.
+- `HttpProxyChannels` takes accounts and an `ISecurityContextFactory` where Rust has `HttpAuthenticator` and
+  `HttpAcceptor`.
