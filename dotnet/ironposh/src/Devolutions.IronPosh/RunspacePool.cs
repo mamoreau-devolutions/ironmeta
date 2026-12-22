@@ -374,6 +374,17 @@ public sealed class RunspacePool : IAsyncDisposable
     /// <summary>Canceled when the pool is disposed of.</summary>
     internal CancellationToken Closing => _closing.Token;
 
+    private bool IsKeyComing
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _keyExchange is not null && !_key.Task.IsCompleted;
+            }
+        }
+    }
+
     internal SessionKey? Key => _key.Task.IsCompletedSuccessfully ? _key.Task.Result : null;
 
     /// <summary>Sends a message of a pipeline, or an answer to a host call.</summary>
@@ -468,11 +479,11 @@ public sealed class RunspacePool : IAsyncDisposable
             return null;
         }
 
-        if (Key is { } known)
-        {
-            return known;
-        }
+        return Key ?? await ExchangeKeyAsync(cancellationToken).ConfigureAwait(false);
+    }
 
+    private async Task<SessionKey> ExchangeKeyAsync(CancellationToken cancellationToken)
+    {
         ExpectSessionData(1);
         try
         {
@@ -536,15 +547,22 @@ public sealed class RunspacePool : IAsyncDisposable
         // On its own from the first line: the caller goes on to open the transport.
         await Task.Yield();
         var defragmenters = new Dictionary<Guid, Defragmenter>();
+
+        // The key comes with the messages of the session, which may overtake those of the pipelines or be overtaken.
+        var waitingForKey = new Dictionary<Guid, List<Action>>();
         try
         {
             while (await _transport.ReceiveAsync(_closing.Token).ConfigureAwait(false) is { } block)
             {
                 if (block.Failure is { } failure)
                 {
-                    if (_pipelines.TryGetValue(block.PipelineId, out var pipeline))
+                    if (waitingForKey.TryGetValue(block.PipelineId, out var before))
                     {
-                        pipeline.Fail(failure);
+                        before.Add(() => FailPipeline(block.PipelineId, failure));
+                    }
+                    else
+                    {
+                        FailPipeline(block.PipelineId, failure);
                     }
 
                     continue;
@@ -570,7 +588,28 @@ public sealed class RunspacePool : IAsyncDisposable
 
                 foreach (var message in defragmenter.Add(block.Data))
                 {
+                    if (waitingForKey.TryGetValue(message.PipelineId, out var waiting))
+                    {
+                        waiting.Add(() => Handle(message));
+                        continue;
+                    }
+
+                    if (message.PipelineId != Guid.Empty && message.HasSecureString && IsKeyComing)
+                    {
+                        waitingForKey.Add(message.PipelineId, [() => Handle(message)]);
+                        continue;
+                    }
+
                     Handle(message);
+                    if (message.Type == PsrpMessageType.EncryptedSessionKey)
+                    {
+                        foreach (var action in waitingForKey.Values.SelectMany(a => a))
+                        {
+                            action();
+                        }
+
+                        waitingForKey.Clear();
+                    }
                 }
             }
 
@@ -587,6 +626,14 @@ public sealed class RunspacePool : IAsyncDisposable
             WireFormatException => $"the session is over, because of an unexpected message: {e.Message}",
             _ => $"the session is lost: {e.Message}",
         };
+    }
+
+    private void FailPipeline(Guid id, PowerShellException failure)
+    {
+        if (_pipelines.TryGetValue(id, out var pipeline))
+        {
+            pipeline.Fail(failure);
+        }
     }
 
     private void Handle(PsrpMessage message)
@@ -677,7 +724,12 @@ public sealed class RunspacePool : IAsyncDisposable
     {
         try
         {
-            await SendPublicKeyAsync(_closing.Token).ConfigureAwait(false);
+            _ = await ExchangeKeyAsync(_closing.Token).ConfigureAwait(false);
+        }
+        catch (TimeoutException e)
+        {
+            // The server has encrypted something with a key that nobody will ever have.
+            Fail(new RunspacePoolException($"the session is over: {e.Message}", e));
         }
         catch (Exception e) when (IsExpected(e))
         {

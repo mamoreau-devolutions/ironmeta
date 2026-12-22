@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>What a proxy for PowerShell remoting needs: checks the pipelines of a client before the server gets them.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+  </ItemGroup>
+
+</Project>

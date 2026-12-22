@@ -8,6 +8,8 @@ nothing here needs `System.Management.Automation`.
 | `Devolutions.IronPosh.Psrp` | messages, CLIXML values, fragmentation, session keys and the out-of-process framing, without I/O |
 | `Devolutions.IronPosh` | the client: runspace pools, pipelines, host calls; PowerShell on this computer or behind any stream |
 | `Devolutions.IronPosh.WinRm` | its transport for WinRM, over the WinRM packages of [ironwmi](../ironwmi/README.md) |
+| `Devolutions.IronPosh.Server` | the server side: WinRM shells in front of any session, and a session whose commands are written in .NET |
+| `Devolutions.IronPosh.Proxy` | for proxies: checks what a client runs before the server gets it |
 
 ## Usage
 
@@ -59,6 +61,49 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing and requests to the pool have time limits.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.
+
+## Server
+
+`WinRmShellService` offers sessions in WinRM shells, to be served by ironwmi's `WinRmServer`, which has the accounts, TLS
+and the encryption of messages. What runs in a shell is any transport of the client:
+
+```csharp
+// PowerShell of this computer, under the account of this process: whoever may sign in can do what it can.
+await using var service = new WinRmShellService(() => LocalPowerShell.Start(new()));
+
+// Or commands written in .NET, without PowerShell.
+await using var service = new WinRmShellService(() => new SimulatedPowerShell(async (pipeline, cancellationToken) =>
+    await pipeline.WriteAsync($"you asked for {pipeline.Text}")));
+
+var server = new WinRmServer(options, service);
+await server.ListenAsync(listener, useTls: true, cancellationToken);
+```
+
+A session belongs to the user who opened it, on any connection, until it is deleted or idle for too long. A
+`SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network.
+
+`OutOfProcessServer` offers a session over a stream instead, as `pwsh -s` does: for the `powershell` subsystem of an SSH
+server, or a named pipe.
+
+## Proxy
+
+A proxy is a server whose sessions are those of another server, opened with credentials that the client does not have.
+`FilteredTransport` checks each pipeline in between:
+
+```csharp
+await using var service = new WinRmShellService(async (request, cancellationToken) =>
+{
+    var target = await FindTargetAsync(request.Client, cancellationToken); // null refuses the client
+    return target is null ? null : new FilteredTransport(
+        new WinRmShellTransport(target with { ConfigurationName = request.ConfigurationName }),
+        new AllowedCommandsPolicy("Get-Service", "Get-EventLog"));
+});
+```
+
+- A pipeline that the policy refuses never reaches the server: the client gets it back as failed, with the reason.
+- The server gets the pipeline that the policy saw, and not the bytes of the client.
+- Secure strings stay encrypted from the client to the server, so a policy cannot read them.
+- Either side may be WinRM or a stream, such as an SSH channel.
 
 ## Tests
 

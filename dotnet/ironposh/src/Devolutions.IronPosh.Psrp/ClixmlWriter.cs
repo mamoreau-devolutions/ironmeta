@@ -12,7 +12,8 @@ public static class ClixmlWriter
     /// <param name="value">The value.</param>
     /// <param name="key">The session key, which a value with a <see cref="PsSecureString"/> in it needs.</param>
     /// <exception cref="InvalidOperationException">
-    /// A secure string is to be written without a key, or was received encrypted.
+    /// A secure string is to be written without a key, or was received encrypted and there is a key now. Without a key,
+    /// those that were received encrypted are written as they came: a proxy passes them on.
     /// </exception>
     public static byte[] WriteBytes(PsValue value, SessionKey? key = null)
     {
@@ -73,6 +74,9 @@ public static class ClixmlWriter
             {
                 case PsPrimitive primitive:
                     WritePrimitive(primitive, name);
+                    break;
+                case PsSecureString { IsEncrypted: true } received when key is null:
+                    WriteElement("SS", name, Convert.ToBase64String(received.RawBytes));
                     break;
                 case PsSecureString secret:
                     var protector = key ?? throw new InvalidOperationException(

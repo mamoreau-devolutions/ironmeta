@@ -30,6 +30,12 @@ public sealed class WinRmShellTransport : IPsrpTransport
     /// <summary>With a single connection: how often it is used, so that nobody on the way closes it.</summary>
     private static readonly TimeSpan s_keepAlive = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// With few connections: the milliseconds between two polls for the session's own messages while a pipeline is silent.
+    /// It may wait for one, such as the key for a secure string that it returns.
+    /// </summary>
+    private const long SilentInterval = 3000;
+
     private readonly WinRmShellOptions _options;
     private readonly WinRmTransport _connections;
     private readonly bool _isSingle;
@@ -43,6 +49,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
     private readonly CancellationTokenSource _closing = new();
     private readonly SemaphoreSlim _sessionDataExpected = new(0, 1);
     private volatile bool _expectsSessionData;
+    private volatile bool _isPipelineSilent;
     private Task _sessionPoll = Task.CompletedTask;
     private List<(string Name, string Value)> _shell = [];
 
@@ -297,20 +304,24 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
     private async Task PollSessionAsync()
     {
+        var last = Environment.TickCount64;
         try
         {
             while (!_closing.IsCancellationRequested)
             {
                 if (!_pollsSession && !_expectsSessionData)
                 {
-                    var isExpected = await _sessionDataExpected.WaitAsync(s_keepAlive, _closing.Token).ConfigureAwait(false);
-                    if (isExpected ? !_expectsSessionData : !_pipelines.IsEmpty)
+                    var isWoken = await _sessionDataExpected.WaitAsync(s_keepAlive, _closing.Token).ConfigureAwait(false);
+                    var isDue = _isPipelineSilent && Environment.TickCount64 - last >= SilentInterval;
+                    if (isWoken && !_expectsSessionData && !isDue)
                     {
                         continue;
                     }
                 }
 
                 await PollAsync(null).ConfigureAwait(false);
+                last = Environment.TickCount64;
+                _isPipelineSilent = false;
             }
         }
         catch (Exception) when (_closing.IsCancellationRequested)
@@ -379,6 +390,12 @@ public sealed class WinRmShellTransport : IPsrpTransport
             }
             catch (WinRmFaultException e) when (Shell.IsTimeout(e.Fault))
             {
+                if (pipeline is not null && !_pollsSession)
+                {
+                    _isPipelineSilent = true;
+                    WakeSessionPoll();
+                }
+
                 return false;
             }
             finally

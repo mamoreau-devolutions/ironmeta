@@ -7,6 +7,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Proxy" />
+    <InternalsVisibleTo Include="Devolutions.IronPosh.Server" />
     <InternalsVisibleTo Include="Devolutions.IronPosh.Tests" />
     <ProjectReference Include="..\Devolutions.IronPosh.Psrp\Devolutions.IronPosh.Psrp.csproj" />
   </ItemGroup>

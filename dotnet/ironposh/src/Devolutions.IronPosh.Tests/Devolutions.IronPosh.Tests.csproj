@@ -20,6 +20,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
     <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Proxy\Devolutions.IronPosh.Proxy.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Server\Devolutions.IronPosh.Server.csproj" />
     <ProjectReference Include="..\Devolutions.IronPosh.WinRm\Devolutions.IronPosh.WinRm.csproj" />
   </ItemGroup>
 

@@ -74,6 +74,10 @@ public sealed record PsrpMessage(
         SessionKey? key = null) =>
         new(destination, type, poolId, pipelineId, value is null ? default(ReadOnlyMemory<byte>) : ClixmlWriter.WriteBytes(value, key));
 
+    /// <summary>Whether there is a secure string in it, for which <see cref="ReadValue"/> needs the session key.</summary>
+    public bool HasSecureString =>
+        Data.Span.IndexOf("<SS>"u8) >= 0 || Data.Span.IndexOf("<SS "u8) >= 0;
+
     /// <summary>Reads the data.</summary>
     /// <param name="key">The session key, for the secure strings in it.</param>
     /// <exception cref="PsrpException">The data is not CLIXML.</exception>

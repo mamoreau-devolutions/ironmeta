@@ -1,6 +1,8 @@
 <Solution>
   <Project Path="src/Devolutions.IronPosh.Psrp/Devolutions.IronPosh.Psrp.csproj" />
   <Project Path="src/Devolutions.IronPosh/Devolutions.IronPosh.csproj" />
+  <Project Path="src/Devolutions.IronPosh.Proxy/Devolutions.IronPosh.Proxy.csproj" />
+  <Project Path="src/Devolutions.IronPosh.Server/Devolutions.IronPosh.Server.csproj" />
   <Project Path="src/Devolutions.IronPosh.WinRm/Devolutions.IronPosh.WinRm.csproj" />
   <Project Path="src/Devolutions.IronPosh.Tests/Devolutions.IronPosh.Tests.csproj" />
 </Solution>

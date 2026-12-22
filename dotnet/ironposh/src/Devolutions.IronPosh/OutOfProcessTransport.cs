@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Threading.Channels;
@@ -17,9 +16,6 @@ namespace Devolutions.IronPosh;
 /// </remarks>
 public class OutOfProcessTransport : IPsrpTransport
 {
-    /// <summary>A line of PowerShell has 32 KB of data at most, in base64.</summary>
-    private const int MaxLineLength = 4 << 20;
-
     private readonly Stream _input;
     private readonly Stream _output;
     private readonly bool _leaveOpen;
@@ -302,51 +298,6 @@ public class OutOfProcessTransport : IPsrpTransport
             {
                 // What was still to be written cannot be.
             }
-        }
-    }
-
-    /// <summary>Reads lines of UTF-8, of limited length.</summary>
-    private sealed class LineReader(Stream stream)
-    {
-        private readonly byte[] _buffer = new byte[64 * 1024];
-        private readonly ArrayBufferWriter<byte> _line = new();
-        private int _start;
-        private int _end;
-
-        public async ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken)
-        {
-            _line.ResetWrittenCount();
-            while (true)
-            {
-                var available = _buffer.AsMemory(_start, _end - _start);
-                var index = available.Span.IndexOf((byte)'\n');
-                _line.Write((index < 0 ? available : available[..index]).Span);
-                if (index >= 0)
-                {
-                    _start += index + 1;
-                    return Text();
-                }
-
-                if (_line.WrittenCount > MaxLineLength)
-                {
-                    throw new PsrpException("PowerShell sent a line that is too long to be a packet");
-                }
-
-                _start = 0;
-                _end = await stream.ReadAsync(_buffer, cancellationToken).ConfigureAwait(false);
-                if (_end == 0)
-                {
-                    return _line.WrittenCount > 0 ? Text() : null;
-                }
-            }
-        }
-
-        private string Text()
-        {
-            // Windows PowerShell may start with a byte order mark.
-            var bytes = _line.WrittenSpan;
-            return Encoding.UTF8.GetString(
-                bytes.StartsWith(Encoding.UTF8.Preamble) ? bytes[Encoding.UTF8.Preamble.Length..] : bytes).TrimEnd('\r');
         }
     }
 }
