@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>The WMI object encoding (MS-WMIO): classes, instances, qualifiers, object paths and WQL class names.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
+  </ItemGroup>
+
+</Project>

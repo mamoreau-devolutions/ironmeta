@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/common/">
+    <Project Path="../common/src/Devolutions.IronMeta.Core/Devolutions.IronMeta.Core.csproj" />
+  </Folder>
+  <Folder Name="/ironwmi/">
+    <Project Path="src/Devolutions.IronWmi.Wmio/Devolutions.IronWmi.Wmio.csproj" />
+    <Project Path="src/Devolutions.IronWmi.WsMan/Devolutions.IronWmi.WsMan.csproj" />
+    <Project Path="src/Devolutions.IronWmi.Tests/Devolutions.IronWmi.Tests.csproj" />
+  </Folder>
+</Solution>

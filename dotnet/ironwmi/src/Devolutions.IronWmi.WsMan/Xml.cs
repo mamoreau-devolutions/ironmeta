@@ -1,0 +1,289 @@
+using System.Text;
+using System.Xml;
+
+namespace Devolutions.IronWmi.WsMan;
+
+/// <summary>
+/// An XML element of the minimal tree WS-Management responses are read into: element and attribute names are kept by
+/// local name (prefixes dropped), which is unambiguous in the messages WinRM sends.
+/// </summary>
+public sealed class Element
+{
+    /// <summary>Local name.</summary>
+    public string Name { get; set; } = "";
+
+    /// <summary>The prefix of the name, if any.</summary>
+    public string? Prefix { get; set; }
+
+    /// <summary>Attributes by local name, in document order.</summary>
+    public List<(string Name, string Value)> Attributes { get; set; } = [];
+
+    /// <summary>Character data directly in this element, concatenated.</summary>
+    public string Text { get; set; } = "";
+
+    /// <summary>The child elements, in document order.</summary>
+    public List<Element> Children { get; set; } = [];
+
+    /// <summary>The first child named <paramref name="name"/> (local name, ASCII case-sensitive).</summary>
+    public Element? Child(string name)
+    {
+        foreach (var child in Children)
+        {
+            if (child.Name == name)
+            {
+                return child;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The children named <paramref name="name"/>.</summary>
+    public IEnumerable<Element> ChildrenNamed(string name) => Children.Where(c => c.Name == name);
+
+    /// <summary>Follows a path of child names.</summary>
+    public Element? Path(params ReadOnlySpan<string> names)
+    {
+        var element = this;
+        foreach (var name in names)
+        {
+            element = element.Child(name);
+            if (element is null)
+            {
+                return null;
+            }
+        }
+
+        return element;
+    }
+
+    /// <summary>The value of the attribute with local name <paramref name="name"/>.</summary>
+    public string? Attribute(string name)
+    {
+        foreach (var (n, v) in Attributes)
+        {
+            if (n == name)
+            {
+                return v;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary><c>xsi:nil="true"</c>.</summary>
+    public bool IsNil => Attribute("nil") is "true" or "1";
+
+    /// <summary>The text of this element and of its descendants, in document order.</summary>
+    internal string DeepText()
+    {
+        var text = new StringBuilder();
+        AppendDeepText(text);
+        return text.ToString();
+    }
+
+    private void AppendDeepText(StringBuilder text)
+    {
+        // Recursion bounded by Xml.MaxDepth.
+        text.Append(Text);
+        foreach (var child in Children)
+        {
+            child.AppendDeepText(text);
+        }
+    }
+}
+
+/// <summary>Reading and escaping of XML.</summary>
+public static class Xml
+{
+    /// <summary>
+    /// The deepest element nesting <see cref="Parse"/> accepts. WS-Management envelopes, embedded instances included,
+    /// stay far below it; a deeper document would make the recursive handling of the tree overflow the stack.
+    /// </summary>
+    public const int MaxDepth = 256;
+
+    /// <summary>The longest document <see cref="Parse"/> accepts, in characters: the largest HTTP body a client reads.</summary>
+    public const int MaxCharacters = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// Parses a document into its root element. A DTD is refused, and nothing outside the document is ever read.
+    /// </summary>
+    /// <exception cref="WsManException">The document is not well-formed, holds a DTD, or is too deep or too long.</exception>
+    public static Element Parse(string document)
+    {
+        if (document.Length > MaxCharacters)
+        {
+            throw WsManException.Xml($"document longer than {MaxCharacters} characters");
+        }
+
+        try
+        {
+            return ParseCore(document);
+        }
+        catch (XmlException e)
+        {
+            throw new WsManException(WsManErrorKind.Xml, e.Message, e);
+        }
+    }
+
+    private static Element ParseCore(string document)
+    {
+        // XmlTextReader, not XmlReader.Create: names are kept as written, without namespace processing, as WinRM's
+        // messages are read by local name and a missing namespace declaration must not fail them.
+        using var reader = new XmlTextReader(new StringReader(document))
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            Namespaces = false,
+            Normalization = true,
+            WhitespaceHandling = WhitespaceHandling.All,
+            EntityHandling = EntityHandling.ExpandEntities,
+        };
+        var stack = new List<(Element Element, StringBuilder Text)>();
+        while (reader.Read())
+        {
+            switch (reader.NodeType)
+            {
+                case XmlNodeType.Element:
+                    {
+                        var element = Start(reader);
+                        if (reader.IsEmptyElement)
+                        {
+                            if (stack.Count == 0)
+                            {
+                                return element;
+                            }
+
+                            stack[^1].Element.Children.Add(element);
+                        }
+                        else
+                        {
+                            if (stack.Count >= MaxDepth)
+                            {
+                                throw WsManException.Xml($"elements nested deeper than {MaxDepth}");
+                            }
+
+                            stack.Add((element, new StringBuilder()));
+                        }
+
+                        break;
+                    }
+
+                case XmlNodeType.EndElement:
+                    {
+                        if (stack.Count == 0)
+                        {
+                            throw WsManException.Xml("unbalanced end tag");
+                        }
+
+                        var (element, text) = stack[^1];
+                        stack.RemoveAt(stack.Count - 1);
+                        element.Text = text.ToString();
+                        if (stack.Count == 0)
+                        {
+                            return element;
+                        }
+
+                        stack[^1].Element.Children.Add(element);
+                        break;
+                    }
+
+                case XmlNodeType.Text:
+                case XmlNodeType.CDATA:
+                case XmlNodeType.Whitespace:
+                case XmlNodeType.SignificantWhitespace:
+                    if (stack.Count > 0)
+                    {
+                        stack[^1].Text.Append(reader.Value);
+                    }
+
+                    break;
+
+                case XmlNodeType.EntityReference:
+                    throw WsManException.Xml($"unknown entity &{reader.Name};");
+
+                case XmlNodeType.DocumentType:
+                    throw WsManException.Xml("a document type declaration is not allowed");
+
+                default:
+                    break;
+            }
+        }
+
+        throw WsManException.Xml("document ended inside an element");
+    }
+
+    private static (string? Prefix, string Local) SplitName(string raw)
+    {
+        var colon = raw.IndexOf(':', StringComparison.Ordinal);
+        return colon < 0 ? (null, raw) : (raw[..colon], raw[(colon + 1)..]);
+    }
+
+    private static Element Start(XmlTextReader reader)
+    {
+        var (prefix, name) = SplitName(reader.Name);
+        var element = new Element { Name = name, Prefix = prefix };
+        if (reader.MoveToFirstAttribute())
+        {
+            do
+            {
+                var (attributePrefix, local) = SplitName(reader.Name);
+                if (attributePrefix == "xmlns" || (attributePrefix is null && local == "xmlns"))
+                {
+                    continue;
+                }
+
+                element.Attributes.Add((local, reader.Value));
+            }
+            while (reader.MoveToNextAttribute());
+
+            reader.MoveToElement();
+        }
+
+        return element;
+    }
+
+    /// <summary>Escapes text for element content and attribute values.</summary>
+    public static string Escape(string text)
+    {
+        var escaped = new StringBuilder(text.Length);
+        foreach (var c in text)
+        {
+            switch (c)
+            {
+                case '<':
+                    escaped.Append("&lt;");
+                    break;
+                case '>':
+                    escaped.Append("&gt;");
+                    break;
+                case '&':
+                    escaped.Append("&amp;");
+                    break;
+                case '"':
+                    escaped.Append("&quot;");
+                    break;
+                case '\'':
+                    escaped.Append("&apos;");
+                    break;
+
+                // As character references: a parser normalizes literal CR (and CR LF) to LF, and tab and LF to spaces
+                // in attribute values (XML 1.0 2.11, 3.3.3).
+                case '\r':
+                    escaped.Append("&#13;");
+                    break;
+                case '\n':
+                    escaped.Append("&#10;");
+                    break;
+                case '\t':
+                    escaped.Append("&#9;");
+                    break;
+                default:
+                    escaped.Append(c);
+                    break;
+            }
+        }
+
+        return escaped.ToString();
+    }
+}
