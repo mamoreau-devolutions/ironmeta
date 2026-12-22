@@ -23,8 +23,9 @@ Each Rust crate has a C# counterpart with the matching name, so reviewers can go
 
 `<Project>` is `IronSql`, `IronSmb`, `IronLdap`, `IronMsrpc`, `IronSsh`, `IronWmi` or `IronPosh`. A project may reference
 another one only as in Rust: `IronMsrpc` uses `IronSmb` for named pipes, and `IronWmi` uses `IronMsrpc`. There is one
-exception: `IronPosh` uses `Devolutions.IronWmi.WsMan` and `Devolutions.IronWmi.WinRm`, so that WinRM is written once; these
-two packages stay free of WMI types. Name each file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
+exception: `IronPosh` uses `Devolutions.IronWmi.WsMan`, `Devolutions.IronWmi.WinRm` and, for its test server and proxy,
+`Devolutions.IronWmi.WinRm.Server`, so that WinRM is written once; these three packages stay free of WMI types. Name each
+file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
 
 ## Design
 
