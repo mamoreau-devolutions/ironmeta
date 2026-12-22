@@ -286,3 +286,38 @@ async fn referral_alternatives() {
     // Both references, once each.
     assert_eq!(far, [expected.as_str(), expected.as_str(), REMOTE, REMOTE]);
 }
+
+/// What a server found before its size limit is kept, whichever alternative it is.
+#[tokio::test]
+async fn part_of_a_followed_search() {
+    let halfway = Server::new(
+        remote(),
+        ServerConfig {
+            size_limit: 1,
+            ..ServerConfig::default()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { halfway.listen(listener).await });
+
+    for hosts in [["bad", "none"], ["none", "bad"]] {
+        let urls = hosts.map(|host| format!("ldap://{host}.example.com/{REMOTE}"));
+        let directory = Directory::new()
+            .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+            .with_entry(
+                format!("OU=one,{BASE}"),
+                [("objectClass", vec![String::from("referral")]), ("ref", urls.to_vec())],
+            );
+        let local = start(admin_entry(directory)).await;
+        let client = common::connect(&config(local)).await.unwrap();
+        let follower = ReferralFollower::new(config(local)).with_address_map(Arc::new(move |host, _| {
+            (String::from("127.0.0.1"), if host.starts_with("bad") { bad } else { 1 })
+        }));
+        let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+        let found = follower.search(&client, request, Vec::new()).await.unwrap();
+        assert_eq!(found.failed.len(), 1, "{:?}", found.failed);
+        let of_remote = found.entries.iter().filter(|e| e.object_name.ends_with(REMOTE));
+        assert_eq!(of_remote.count(), 1, "{hosts:?}");
+    }
+}

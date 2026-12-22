@@ -165,27 +165,12 @@ one.
 - Messages are records, but values are arrays: `==` compares them by reference. Compare encoded messages, or filters as
   strings.
 - `LdapUrl.Filter` is the parsed filter, not its text.
-- Decimal numbers in URLs, value ranges and SIDs have digits only; Rust also accepts a leading `+`.
-- `Sddl.SecurityDescriptor` refuses ACLs and descriptors shorter than their headers; Rust accepts some.
 - The acceptor cannot tell whether a Kerberos client in SPNEGO asked for signing and sealing, so `Acceptor.IsProtected` is
   true for it.
-- `Policy` is stricter: it checks every sort and attribute scoped query control of a request, where Rust checks the first; it
-  scrubs the result of a batch response, not only the responses inside, and recognizes one without its optional name; the
-  length in a DN with a string (`S:n:...`) may count bytes, UTF-16 units or characters.
-
-- The service principal name does not come from the rootDSE of a server that nothing authenticates, as anyone on the
-  network could choose it: without TLS, the rootDSE only completes a short host name, or replaces an IP address. To reach
-  *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`.
-- A bind that the server accepts and the client does not (the server failed to authenticate itself) closes the connection.
-- Data in clear behind a StartTLS response is an error; Rust drops it.
-- The test server refuses what follows a StartTLS request in clear, or a bind that asked for a security layer. It has no
-  list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a `userPassword`, in any domain.
-- The relay reads each side while it writes to the other. The Rust one does not, and stops for good when a client and a
-  server both wait for their data to be read.
-- `ironldap search --page` also prints that an attribute scoped query was partial, and a wrong option or a missing argument
-  always exits with 2.
-- The followed searches keep what a server found before its referral.
-- Finding a domain controller, lenient filters, dates and managed passwords are only here.
+- To reach *any* controller of a domain by the domain's name without TLS, set `LdapCredentials.ServicePrincipalName`, or use
+  `DomainControllerLocator`.
+- The test server has no list of accounts of its own: NTLM accepts the entries with a `sAMAccountName` and a
+  `userPassword`, in any domain.
 
 ## Left out
 

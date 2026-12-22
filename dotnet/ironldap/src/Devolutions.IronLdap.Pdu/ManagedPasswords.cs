@@ -58,6 +58,9 @@ public sealed record LapsPassword
                         break;
                 }
             }
+
+            // Throws when something follows the object.
+            _ = reader.Read();
         }
         catch (Exception e) when (e is JsonException or InvalidOperationException)
         {

@@ -61,19 +61,102 @@ public static partial class ActiveDirectory
     /// </summary>
     public static DateTimeOffset? ParseGeneralizedTime(string? value)
     {
-        string[] formats =
-        [
-            "yyyyMMddHHmmss'Z'", "yyyyMMddHHmmss.FFFFFFF'Z'", "yyyyMMddHHmmsszzz", "yyyyMMddHHmmss.FFFFFFFzzz",
-            "yyyyMMddHHmm'Z'", "yyyyMMddHH'Z'",
-        ];
-        return DateTimeOffset.TryParseExact(
-            value,
-            formats,
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.AssumeUniversal,
-            out var time)
-            ? time.ToUniversalTime()
-            : null;
+        ReadOnlySpan<char> rest = value;
+        if (Digits(ref rest, 4) is not (>= 1 and var year)
+            || Digits(ref rest, 2) is not (>= 1 and <= 12 and var month)
+            || Digits(ref rest, 2) is not (>= 1 and var day)
+            || day > DateTime.DaysInMonth(year, month)
+            || Digits(ref rest, 2) is not (< 24 and var hour))
+        {
+            return null;
+        }
+
+        // The fraction is one of the smallest unit written.
+        var ticks = new DateTime(year, month, day, hour, 0, 0, DateTimeKind.Utc).Ticks;
+        var unit = TimeSpan.TicksPerHour;
+        if (rest is [>= '0' and <= '9', ..])
+        {
+            if (Digits(ref rest, 2) is not (< 60 and var minute))
+            {
+                return null;
+            }
+
+            ticks += minute * TimeSpan.TicksPerMinute;
+            unit = TimeSpan.TicksPerMinute;
+            if (rest is [>= '0' and <= '9', ..])
+            {
+                // 60 is a leap second.
+                if (Digits(ref rest, 2) is not (<= 60 and var second))
+                {
+                    return null;
+                }
+
+                ticks += second * TimeSpan.TicksPerSecond;
+                unit = TimeSpan.TicksPerSecond;
+            }
+        }
+
+        if (rest is ['.' or ',', ..])
+        {
+            rest = rest[1..];
+            var length = rest.IndexOfAnyExceptInRange('0', '9');
+            if (length <= 0)
+            {
+                return null;
+            }
+
+            // Further digits change nothing.
+            var numerator = Int128.Zero;
+            var denominator = Int128.One;
+            foreach (var digit in rest[..Math.Min(length, 12)])
+            {
+                numerator = (numerator * 10) + (digit - '0');
+                denominator *= 10;
+            }
+
+            ticks += (long)(numerator * unit / denominator);
+            rest = rest[length..];
+        }
+
+        if (Offset(rest) is not { } offset)
+        {
+            return null;
+        }
+
+        ticks -= offset * TimeSpan.TicksPerMinute;
+        return ticks >= 0 && ticks <= DateTime.MaxValue.Ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
+
+        // In minutes.
+        static int? Offset(ReadOnlySpan<char> zone)
+        {
+            if (zone is "Z")
+            {
+                return 0;
+            }
+
+            if (zone is not ['+' or '-', _, _] and not ['+' or '-', _, _, _, _])
+            {
+                return null;
+            }
+
+            var sign = zone[0] == '-' ? -1 : 1;
+            zone = zone[1..];
+            var hours = Digits(ref zone, 2);
+            var minutes = zone.IsEmpty ? 0 : Digits(ref zone, 2);
+            return hours < 24 && minutes < 60 ? sign * ((hours * 60) + minutes) : null;
+        }
+
+        static int? Digits(ref ReadOnlySpan<char> text, int count)
+        {
+            if (text.Length < count || text[..count].ContainsAnyExceptInRange('0', '9'))
+            {
+                return null;
+            }
+
+            var number = int.Parse(text[..count], NumberStyles.None, CultureInfo.InvariantCulture);
+            text = text[count..];
+            return number;
+        }
     }
 
     /// <summary>

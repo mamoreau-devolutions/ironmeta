@@ -157,6 +157,12 @@ public sealed record LdapUrl
         else
         {
             var colon = authority.LastIndexOf(':');
+            if (colon != authority.IndexOf(':', StringComparison.Ordinal))
+            {
+                // Its last group is not a port.
+                throw new LdapUrlException("an IPv6 address goes in brackets");
+            }
+
             host = Decode(colon < 0 ? authority : authority[..colon]);
             port = colon < 0 ? null : authority[(colon + 1)..];
         }

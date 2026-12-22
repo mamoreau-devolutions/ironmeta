@@ -121,6 +121,29 @@ public class ReferralTests
                 .Order(StringComparer.Ordinal));
     }
 
+    /// <summary>What a server found before its size limit is kept, whichever alternative it is.</summary>
+    [Theory]
+    [InlineData("bad.example.com", "none.example.com")]
+    [InlineData("none.example.com", "bad.example.com")]
+    public async Task PartOfAFollowedSearch(params string[] hosts)
+    {
+        await using var bad = Start(new LdapServerOptions { SizeLimit = 1 }, Elsewhere());
+        string[] urls = [.. hosts.Select(host => $"ldap://{host}/{Remote}")];
+        await using var local = Start(null, WithAdmin(new LdapDirectory()
+            .PutNamingContext(Base, new PartialAttribute("objectClass", "domain"))
+            .Put($"OU=one,{Base}", new("objectClass", "referral"), new("ref", urls))));
+        await using var client = await local.ConnectAsync(Simple);
+        await using var follower = new ReferralFollower(local.Options(Simple))
+        {
+            AddressMap = (host, port) => host == "bad.example.com" ? ("127.0.0.1", bad.Port) : ("127.0.0.1", 1),
+        };
+        var found = await follower.SearchAsync(
+            client,
+            new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll));
+        Assert.Equal(urls.Select(url => $"{url}??sub"), Assert.Single(found.Failed).Uris);
+        Assert.Single(found.Entries, e => e.ObjectName.EndsWith(Remote, StringComparison.Ordinal));
+    }
+
     /// <summary>The domain scope leaves references out; the phantom root searches every naming context.</summary>
     [Fact]
     public async Task SearchScoping()

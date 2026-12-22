@@ -16,6 +16,7 @@ public class LdapUrlTests
     [InlineData("ldap://host/%ff")]
     [InlineData("ldap://[::1/")]
     [InlineData("ldap://[::1]x/")]
+    [InlineData("ldap://fe80::1/")] // not the port 1 of a host "fe80:"
     [InlineData("ldap:///CN=%+f")] // RFC 4516 2.1: exactly two hex digits
     [InlineData("ldap://dc.example.com?cn")] // a `/` comes before the first `?`, or the attributes join the host
     [InlineData("ldap://dc.example.com:389?cn")]

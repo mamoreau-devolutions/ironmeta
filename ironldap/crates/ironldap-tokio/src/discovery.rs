@@ -92,7 +92,13 @@ impl DomainControllerLocator {
             }
         };
         let (of_site, of_all) = tokio::join!(of_site, of_all);
-        for server in servers(of_site?, domain)?.into_iter().chain(servers(of_all?, domain)?) {
+        let (of_site, of_all) = match (of_site, of_all) {
+            // The site's controllers are among those of the domain: either answer will do.
+            (Err(_), Ok(records)) if !records.is_empty() => (Vec::new(), records),
+            (Ok(records), Err(_)) if !records.is_empty() => (records, Vec::new()),
+            (of_site, of_all) => (of_site?, of_all?),
+        };
+        for server in servers(of_site, domain)?.into_iter().chain(servers(of_all, domain)?) {
             if !found.iter().any(|known| known.eq_ignore_ascii_case(&server)) {
                 found.push(server);
             }
@@ -133,6 +139,11 @@ impl DomainControllerLocator {
                 Err(Failure::Next(error)) => {
                     tracing::debug!(%server, %error, "server not used");
                     failures.push((server, error));
+                    continue;
+                }
+                // The first controller does, whatever is wrong with one that is only closer.
+                Err(Failure::End(error)) if connected.is_some() => {
+                    tracing::debug!(%server, %error, "closer server not used");
                     continue;
                 }
                 Err(Failure::End(error)) => return Err(error),

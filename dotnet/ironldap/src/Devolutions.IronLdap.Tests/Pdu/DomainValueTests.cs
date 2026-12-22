@@ -142,7 +142,27 @@ public class DomainValueTests
             Assert.Equal(time, ActiveDirectory.ParseGeneralizedTime(text));
         }
 
-        Assert.Equal(time.AddSeconds(-1), ActiveDirectory.ParseGeneralizedTime("202612221745Z"));
+        // The other forms of RFC 4517: a comma, an offset in hours, a fraction of a minute or an hour, a leap second.
+        foreach (var (text, seconds) in new[]
+        {
+            ("202612221745Z", 0), ("20261222174501,000000000Z", 1), ("20261222124501-05", 1), ("202612221245-0500", 0),
+            ("2026122217.75Z", 0), ("202612221745.5Z", 30), ("202612221744,25+00", -45), ("20261222174460Z", 0),
+        })
+        {
+            Assert.Equal(time.AddSeconds(seconds - 1), ActiveDirectory.ParseGeneralizedTime(text));
+        }
+
+        foreach (var bad in new[]
+        {
+            "", "20261222174501", "20261222174501.Z", "20261222174501z", "20261222174501+5", "20261222174501+24",
+            "20261222174501+0560", "20261222174501Z ", " 20261222174501Z", "20261322174501Z", "20260229174501Z",
+            "2026122224Z", "202612221760Z", "20261222174561Z", "2026122217450Z", "00000101000000Z",
+            "00010101000000+01", "99991231235959-01",
+        })
+        {
+            Assert.Null(ActiveDirectory.ParseGeneralizedTime(bad));
+        }
+
         Assert.Null(ActiveDirectory.ParseGeneralizedTime("2026-12-22"));
         Assert.Null(ActiveDirectory.ParseGeneralizedTime(null));
     }
@@ -171,7 +191,8 @@ public class DomainValueTests
         var other = LapsPassword.Parse("""{"x":[1,{"p":"no"}],"p":"é\"","n":"a"}"""u8);
         Assert.Equal(("a", "é\"", null), (other.AccountName, other.Password, other.UpdateTime));
         foreach (var bad in new[] { "", "[]", "{", """{"n":"a"}""",
-            """{"n":"a","p":1}""", """{"n":"a","p":"secret""", "null" })
+            """{"n":"a","p":1}""", """{"n":"a","p":"secret""", "null",
+            """{"n":"a","p":"secret"}x""", """{"n":"a","p":"secret"}{}""" })
         {
             var error = Assert.Throws<LdapFormatException>(() => LapsPassword.Parse(Encoding.UTF8.GetBytes(bad)));
             Assert.DoesNotContain("secret", error.ToString(), StringComparison.Ordinal);

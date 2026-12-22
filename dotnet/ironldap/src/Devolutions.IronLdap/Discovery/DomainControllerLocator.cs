@@ -84,12 +84,23 @@ public sealed class DomainControllerLocator
             names.Insert(0, $"_ldap._tcp.{siteName}._sites.dc._msdcs.{domain}");
         }
 
-        var answers = await Task.WhenAll(names.Select(name => Resolver.ResolveAsync(name, cancellationToken).AsTask()))
-            .ConfigureAwait(false);
+        var answers = names.ConvertAll(name => ResolveAsync(name, cancellationToken));
+        var all = Task.WhenAll(answers);
+        try
+        {
+            await all.ConfigureAwait(false);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested
+            && answers.Exists(answer => answer is { IsCompletedSuccessfully: true, Result.Count: > 0 }))
+        {
+            // The site's controllers are among those of the domain: either answer will do.
+        }
+
         return
         [
             .. answers
-                .SelectMany(Order)
+                .Where(answer => answer.IsCompletedSuccessfully)
+                .SelectMany(answer => Order(answer.Result))
                 .Select(record => record.Target.TrimEnd('.'))
                 .Where(target => IsIn(target, domain))
                 .Distinct(StringComparer.OrdinalIgnoreCase),
@@ -138,6 +149,10 @@ public sealed class DomainControllerLocator
             throw new ArgumentException("Host names one server: leave it out to choose among several", nameof(options));
         }
     }
+
+    /// <summary>The records of a name; a resolver that throws at once fails like any other.</summary>
+    private async Task<IReadOnlyList<SrvRecord>> ResolveAsync(string name, CancellationToken cancellationToken) =>
+        await Resolver.ResolveAsync(name, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Whether a name is one of a host in the domain.</summary>
     private static bool IsIn(string host, string domain) =>
@@ -192,9 +207,21 @@ public sealed class DomainControllerLocator
                     continue;
                 }
 
-                var (found, ping, error) =
-                    await TryAsync(options with { ServerName = server }, domain, cancellationToken)
-                    .ConfigureAwait(false);
+                LdapClient? found;
+                NetlogonResponse? ping;
+                Exception? error;
+                try
+                {
+                    (found, ping, error) =
+                        await TryAsync(options with { ServerName = server }, domain, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception) when (client is not null && !cancellationToken.IsCancellationRequested)
+                {
+                    // The first controller does, whatever is wrong with one that is only closer.
+                    continue;
+                }
+
                 if (found is null)
                 {
                     failures.Add((server, error!));

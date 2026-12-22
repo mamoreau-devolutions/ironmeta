@@ -245,6 +245,58 @@ public class LocatorTests
         Assert.Equal("far.example.com", await HostAsync(locator));
     }
 
+    /// <summary>A controller that answered is not given up for one of the site whose certificate is refused.</summary>
+    [Fact]
+    public async Task ClosestSiteWithoutTrust()
+    {
+        using var certificates = new Certificates();
+        LdapServerOptions Of(string host, string certificate, DomainControllerFlags flags) =>
+            new() { Netlogon = Ping(host, flags), Certificate = certificates.IssueServer(certificate) };
+        await using var far = TestServer.Start(
+            Of("far.example.com", "far.example.com", DomainControllerFlags.Writable));
+        await using var near = TestServer.Start(Of("near.example.com", "other.example.com", Closest));
+        var connector = new RecordingConnector((host, _) => At(host[0] == 'f' ? far : near));
+        var locator = new DomainControllerLocator
+        {
+            Resolver = new Records
+            {
+                [Service] = [Record("far.example.com")],
+                ["_ldap._tcp.Here._sites.dc._msdcs.example.com"] = [Record("near.example.com")],
+            },
+        };
+        await using var client = await locator.ConnectAsync(Options with
+        {
+            Connector = connector,
+            Tls = LdapTlsMode.StartTls,
+            TlsOptions = new LdapTlsOptions { CertificateAuthorities = [certificates.Authority] },
+        });
+        Assert.Equal("far.example.com", (await client.PingAsync())!.DnsHostName);
+        Assert.Equal(["far.example.com:389", "near.example.com:389"], connector.Calls);
+    }
+
+    /// <summary>DNS may fail for the site or for the domain, when the other answer has controllers.</summary>
+    [Fact]
+    public async Task HalfOfTheAnswers()
+    {
+        const string SiteService = "_ldap._tcp.Here._sites.dc._msdcs.example.com";
+        var resolver = new Records
+        {
+            [Service] = [Record("dc.example.com")],
+            [SiteService] = [Record("near.example.com")],
+        };
+        var locator = new DomainControllerLocator { Resolver = resolver };
+        resolver.Failing.Add(SiteService);
+        Assert.Equal(["dc.example.com"], await locator.FindAsync("example.com", "Here"));
+        resolver.Failing.Add(Service);
+        await Assert.ThrowsAsync<IOException>(() => locator.FindAsync("example.com", "Here"));
+        resolver.Failing.Remove(SiteService);
+        Assert.Equal(["near.example.com"], await locator.FindAsync("example.com", "Here"));
+
+        // No controller in the site: that is no answer.
+        resolver.Remove(SiteService);
+        await Assert.ThrowsAsync<IOException>(() => locator.FindAsync("example.com", "Here"));
+    }
+
     /// <summary>A list of servers of any kind, without DNS.</summary>
     [Fact]
     public async Task ListOfServers()

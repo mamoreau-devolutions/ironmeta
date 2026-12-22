@@ -177,6 +177,8 @@ fn parse_authority(authority: &str) -> Result<(Option<String>, Option<u16>), Url
         (host.to_owned(), port)
     } else {
         match authority.rsplit_once(':') {
+            // Its last group is not a port.
+            Some((host, _)) if host.contains(':') => return Err(error("an IPv6 address goes in brackets")),
             Some((host, port)) => (decode(host)?, Some(port)),
             None => (decode(authority)?, None),
         }
@@ -299,6 +301,7 @@ mod tests {
             "ldap://host/dc=x???(cn=",
             "ldap://host/%zz",
             "ldap://[::1/",
+            "ldap://fe80::1/",
         ] {
             assert!(LdapUrl::parse(bad).is_err(), "{bad}");
         }

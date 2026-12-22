@@ -288,24 +288,30 @@ async fn refused_password_ends_the_search() {
     assert_eq!(network.calls(), ["dc1.example.com:389"]);
 }
 
-/// So does a certificate that is refused; one that is trusted has the controller's name, not the domain's.
-#[tokio::test]
-async fn refused_certificate_ends_the_search() {
+/// An LDAPS server and its certificate, which is its own authority.
+fn ldaps(name: &str, flags: DomainControllerFlags) -> (Host, Vec<u8>) {
     let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
     let certificate = CertificateBuilder::new()
         .validity(UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap())
-        .self_signed(DirectoryName::new_common_name("dc1"), &key)
-        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("dc1.example.com").unwrap()))
+        .self_signed(DirectoryName::new_common_name(name), &key)
+        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name(name).unwrap()))
         .signature_hash_type(SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256))
         .build()
         .unwrap()
         .to_der()
         .unwrap();
-    let server = server(Some(ping("dc1.example.com", CLOSEST)))
+    let server = server(Some(ping(name, flags)))
         .with_tls(vec![certificate.clone()], key.to_pkcs8().unwrap(), None)
         .unwrap();
+    (Host::Ldaps(Box::new(server)), certificate)
+}
+
+/// So does a certificate that is refused; one that is trusted has the controller's name, not the domain's.
+#[tokio::test]
+async fn refused_certificate_ends_the_search() {
+    let (server, certificate) = ldaps("dc1.example.com", CLOSEST);
     let network = Network::default();
-    network.add("dc1.example.com", Host::Ldaps(Box::new(server)));
+    network.add("dc1.example.com", server);
     let mut config = network.config().with_tls(TlsMode::Ldaps);
     let error = two_controllers().connect(&config).await.unwrap_err();
     assert!(matches!(error, Error::Io(_)), "{error}");
@@ -348,6 +354,46 @@ async fn closest_site() {
         host(&locator([(SERVICE, all), (SITE_SERVICE, None)])).await,
         "far.example.com"
     );
+}
+
+/// A controller that answered is not given up for one of the site whose certificate is refused.
+#[tokio::test]
+async fn closest_site_without_trust() {
+    let network = Network::default();
+    let (far, authority) = ldaps("far.example.com", DomainControllerFlags::WRITABLE);
+    network.add("far.example.com", far);
+    network.add("near.example.com", ldaps("near.example.com", CLOSEST).0);
+    let mut config = network.config().with_tls(TlsMode::Ldaps);
+    config.tls_options.ca_certificate = Some(authority);
+    let locator = locator([
+        (SERVICE, Some(vec![record("far.example.com", 0, 0)])),
+        (SITE_SERVICE, Some(vec![record("near.example.com", 0, 0)])),
+    ]);
+    let client = locator.connect(&config).await.unwrap();
+    assert_eq!(
+        client.ping(None).await.unwrap().unwrap().dns_host_name,
+        "far.example.com"
+    );
+    assert_eq!(network.calls(), ["far.example.com:636", "near.example.com:636"]);
+}
+
+/// DNS may fail for the site or for the domain, when the other answer has controllers.
+#[tokio::test]
+async fn half_of_the_answers() {
+    let all = || Some(vec![record("dc.example.com", 0, 0)]);
+    let near = || Some(vec![record("near.example.com", 0, 0)]);
+    for (of_all, of_site, expected) in [
+        (all(), None, Some("dc.example.com")),
+        (None, near(), Some("near.example.com")),
+        (None, None, None),
+        // No controller in the site: that is no answer.
+        (None, Some(Vec::new()), None),
+    ] {
+        let found = locator([(SERVICE, of_all), (SITE_SERVICE, of_site)])
+            .find("example.com", Some("Here"))
+            .await;
+        assert_eq!(found.ok(), expected.map(|name| vec![name.to_owned()]));
+    }
 }
 
 /// A list of servers of any kind, without DNS.

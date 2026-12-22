@@ -172,16 +172,16 @@ impl ReferralFollower {
             failed: Vec::new(),
         };
         let mut queue = VecDeque::new();
-        match run(client, &request, &controls, &mut out.entries).await {
-            Ok((references, done)) => {
-                out.done = Some(done);
-                queue.extend(references.into_iter().map(|urls| (urls, 1)));
-            }
+        let mut first = Found::default();
+        match first.run(client, &request, &controls).await {
+            Ok(done) => out.done = Some(done),
             Err(error) => match error.referrals() {
-                Some(urls) => queue.push_back((urls.to_vec(), 1)),
+                Some(urls) => first.references.push(urls.to_vec()),
                 None => return Err(error),
             },
         }
+        out.entries = first.entries;
+        queue.extend(first.references.into_iter().map(|urls| (urls, 1)));
 
         let mut visited = HashSet::new();
         let mut unreachable = HashSet::new();
@@ -192,7 +192,8 @@ impl ReferralFollower {
                 continue;
             }
             let mut last_error = None;
-            let mut entries = Vec::new();
+            // What a server found before it failed, with `sizeLimitExceeded` say, when no other gives it all.
+            let mut kept = Found::default();
             for uri in &urls {
                 if !visited.insert(uri.clone()) {
                     if unreachable.contains(uri) {
@@ -203,29 +204,34 @@ impl ReferralFollower {
                     last_error = None;
                     break;
                 }
-                entries.clear();
-                match self.follow(uri, &request, &controls, &mut entries).await {
-                    Ok(references) => {
+                let mut found = Found::default();
+                match self.follow(uri, &request, &controls, &mut found).await {
+                    Ok(()) => {
                         out.followed.push(uri.clone());
-                        queue.extend(references.into_iter().map(|urls| (urls, depth + 1)));
+                        kept = found;
                         last_error = None;
                         break;
                     }
                     Err(error) => match error.referrals() {
                         Some(next) => {
-                            queue.push_back((next.to_vec(), depth + 1));
+                            found.references.push(next.to_vec());
+                            kept = found;
                             last_error = None;
                             break;
                         }
                         None => {
                             tracing::debug!(%uri, %error, "referral not followed");
                             unreachable.insert(uri.clone());
+                            if found.entries.len() > kept.entries.len() {
+                                kept = found;
+                            }
                             last_error = Some(error);
                         }
                     },
                 }
             }
-            out.entries.append(&mut entries);
+            out.entries.append(&mut kept.entries);
+            queue.extend(kept.references.into_iter().map(|urls| (urls, depth + 1)));
             if let Some(error) = last_error {
                 out.failed.push((urls, error));
             }
@@ -233,43 +239,38 @@ impl ReferralFollower {
         Ok(out)
     }
 
-    async fn follow(
-        &self,
-        uri: &str,
-        original: &SearchRequest,
-        controls: &[Control],
-        entries: &mut Vec<SearchResultEntry>,
-    ) -> Result<Vec<Vec<String>>> {
+    async fn follow(&self, uri: &str, original: &SearchRequest, controls: &[Control], found: &mut Found) -> Result<()> {
         let url = LdapUrl::parse(uri).map_err(|e| Error::Config(e.to_string()))?;
         let request = url
             .continue_search(original)
             .map_err(|e| Error::Config(e.to_string()))?;
         let client = self.connect(&url).await?;
-        let (references, _) = run(&client, &request, controls, entries).await?;
-        Ok(references)
+        found.run(&client, &request, controls).await?;
+        Ok(())
     }
 }
 
-/// Runs one search: its entries go to `entries`, its references are returned.
-async fn run(
-    client: &Client,
-    request: &SearchRequest,
-    controls: &[Control],
-    entries: &mut Vec<SearchResultEntry>,
-) -> Result<(Vec<Vec<String>>, Response)> {
-    let mut search = client.search(request.clone(), controls.to_vec()).await?;
-    let mut references = Vec::new();
-    while let Some(item) = search.next().await? {
-        match item {
-            SearchItem::Entry(entry) => entries.push(entry),
-            SearchItem::Reference(urls) => references.push(urls),
+/// What a search found, until its end or its failure.
+#[derive(Default)]
+struct Found {
+    entries: Vec<SearchResultEntry>,
+    references: Vec<Vec<String>>,
+}
+
+impl Found {
+    async fn run(&mut self, client: &Client, request: &SearchRequest, controls: &[Control]) -> Result<Response> {
+        let mut search = client.search(request.clone(), controls.to_vec()).await?;
+        while let Some(item) = search.next().await? {
+            match item {
+                SearchItem::Entry(entry) => self.entries.push(entry),
+                SearchItem::Reference(urls) => self.references.push(urls),
+            }
         }
+        search
+            .done()
+            .cloned()
+            .ok_or_else(|| Error::Protocol(String::from("search without a result")))
     }
-    let done = search
-        .done()
-        .cloned()
-        .ok_or_else(|| Error::Protocol(String::from("search without a result")))?;
-    Ok((references, done))
 }
 
 impl Error {

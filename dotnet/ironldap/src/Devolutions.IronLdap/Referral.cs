@@ -179,6 +179,7 @@ public sealed class ReferralFollower : IAsyncDisposable
 
             // Any of the URLs will do.
             Exception? error = null;
+            LdapSearchResults? partial = null;
             foreach (var uri in uris)
             {
                 if (!visited.Add(uri))
@@ -214,11 +215,23 @@ public sealed class ReferralFollower : IAsyncDisposable
                 {
                     unreachable.Add(uri);
                     error = e;
+                    if (e is LdapSearchException { Results: var part }
+                        && (partial is null || part.Entries.Count > partial.Entries.Count))
+                    {
+                        partial = part;
+                    }
                 }
             }
 
             if (error is not null)
             {
+                // What a server found before it failed, with sizeLimitExceeded say, when no other gave it all.
+                if (partial is not null)
+                {
+                    entries.AddRange(partial.Entries);
+                    Enqueue(partial.References, depth + 1);
+                }
+
                 failed.Add((uris, error));
             }
         }
