@@ -45,18 +45,32 @@ impl Service for Echo {
     }
 }
 
+/// Its exchange takes two tokens from the client.
+#[derive(Debug)]
+struct TwoLegs;
+
+impl Authenticator for TwoLegs {
+    fn acceptor(&self, _: AuthType) -> Option<Box<dyn ServerSecurityProvider>> {
+        Some(Box::new(Numbering { sent: 0, legs: 2 }))
+    }
+}
+
 #[derive(Debug)]
 struct Numbers;
 
 impl Authenticator for Numbers {
     fn acceptor(&self, _: AuthType) -> Option<Box<dyn ServerSecurityProvider>> {
-        Some(Box::new(Numbering(0)))
+        Some(Box::new(Numbering { sent: 0, legs: 1 }))
     }
 }
 
 /// Its tokens are the numbers of the PDUs.
 #[derive(Debug)]
-struct Numbering(u32);
+struct Numbering {
+    sent: u32,
+    /// The client's tokens still to come.
+    legs: u32,
+}
 
 impl ServerSecurityProvider for Numbering {
     fn auth_type(&self) -> AuthType {
@@ -64,9 +78,10 @@ impl ServerSecurityProvider for Numbering {
     }
 
     fn accept(&mut self, _: &[u8]) -> ServerResult<SecurityToken> {
+        self.legs -= 1;
         Ok(SecurityToken {
             token: vec![0xAA; 4],
-            complete: true,
+            complete: self.legs == 0,
         })
     }
 
@@ -79,8 +94,8 @@ impl ServerSecurityProvider for Numbering {
     }
 
     fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ServerResult<()> {
-        pdu.token.copy_from_slice(&self.0.to_le_bytes());
-        self.0 += 1;
+        pdu.token.copy_from_slice(&self.sent.to_le_bytes());
+        self.sent += 1;
         Ok(())
     }
 
@@ -179,5 +194,39 @@ fn an_alter_context_cannot_start_authenticating() {
     match &answers(&mut pipe).pop().unwrap().body {
         PduBody::Fault(fault) => assert_eq!(fault.status, status::ERROR_ACCESS_DENIED),
         other => panic!("{other:?}"),
+    }
+}
+
+/// The second leg of an exchange names the security context and the level of the first: one that names others was
+/// taken for it, and the association went on at the first level.
+#[test]
+fn a_leg_of_another_context_is_refused() {
+    let leg = |body, auth_level, context_id| {
+        let mut pdu = Pdu::new(1, body).with_flags(PfcFlags::SINGLE_FRAG);
+        pdu.auth = Some(AuthVerifier {
+            auth_type: AuthType::WINNT,
+            auth_level,
+            pad_length: 0,
+            context_id,
+            token: vec![0; 4],
+        });
+        encode_vec(&pdu).unwrap()
+    };
+    for (level, context_id, accepted) in [
+        (AuthLevel::PKT, 0, true),
+        (AuthLevel::PKT_PRIVACY, 0, false),
+        (AuthLevel::PKT, 5, false),
+    ] {
+        let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(TwoLegs));
+        let mut pipe = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), config).open();
+        pipe.write(&leg(PduBody::Bind(bind()), AuthLevel::PKT, 0));
+        pipe.write(&leg(PduBody::AlterContext(bind()), level, context_id));
+        let answers = answers(&mut pipe);
+        let altered = matches!(answers[1].body, PduBody::AlterContextResponse(_));
+        assert_eq!(
+            altered, accepted,
+            "level {level:?}, context {context_id}: {:?}",
+            answers[1].body
+        );
     }
 }

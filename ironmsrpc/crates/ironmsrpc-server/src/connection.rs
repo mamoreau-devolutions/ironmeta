@@ -476,7 +476,12 @@ impl ServerConnection {
             tracing::debug!("authentication leg on an unauthenticated association");
             return None;
         };
-        if security.complete || security.failed || auth.auth_type != security.provider.auth_type() {
+        // The legs of an exchange are those of one security context: a client that names another one, or another level,
+        // would have a proxy believe that its calls are protected as they are not.
+        let same = auth.auth_type == security.provider.auth_type()
+            && auth.auth_level == security.level
+            && auth.context_id == security.context_id;
+        if security.complete || security.failed || !same {
             security.failed = true;
             return None;
         }

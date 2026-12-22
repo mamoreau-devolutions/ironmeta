@@ -538,13 +538,22 @@ impl<F: Filter> Relay<F> {
                     self.max_server_recv = ack.max_recv_frag;
                 }
                 if let Some(offered) = self.offers.remove(&call_id) {
+                    // The protection is what both say it is: a client may claim more than the server applies.
+                    let answered = decoded.auth.as_ref().map(|auth| auth.auth_level);
+                    let auth = offered.auth.map(|(context_id, auth_type, auth_level)| {
+                        let level = answered.map_or(auth_level, |answered| answered.min(auth_level));
+                        (context_id, (auth_type, level))
+                    });
                     if offered.bind {
-                        self.auth = offered.auth.map(|(_, auth_type, auth_level)| (auth_type, auth_level));
+                        self.auth = auth.map(|(_, auth)| auth);
                         self.auth_contexts.clear();
                     }
-                    if let Some((context_id, auth_type, auth_level)) = offered.auth {
-                        // A further leg of a context's exchange does not change its level.
-                        self.auth_contexts.entry(context_id).or_insert((auth_type, auth_level));
+                    // A further leg of a context's exchange does not change its level. And a new context has a token
+                    // from the server: without one, the server took the leg for the end of another's exchange.
+                    if let Some((context_id, auth)) = auth
+                        && (offered.bind || answered.is_some())
+                    {
+                        self.auth_contexts.entry(context_id).or_insert(auth);
                     }
                     for (element, result) in offered.contexts.iter().zip(&ack.results) {
                         if result.is_accepted() {
@@ -756,6 +765,49 @@ mod tests {
         with_auth(Pdu::new(call_id, PduBody::Request(request)), AuthLevel::PKT_PRIVACY, 5)
     }
 
+    fn altered() -> PduBody {
+        PduBody::AlterContextResponse(ironmsrpc_pdu::BindAck {
+            max_xmit_frag: 4280,
+            max_recv_frag: 4280,
+            assoc_group_id: 1,
+            secondary_address: String::new(),
+            results: Vec::new(),
+        })
+    }
+
+    /// The last leg of an exchange at a level that leaves the stubs clear names another context, sealed: a server that
+    /// takes it for the leg it waits for goes on at the first level, and the filter was told that the stubs are sealed.
+    #[test]
+    fn a_level_the_server_does_not_apply_hides_nothing() {
+        let bind = || ironmsrpc_pdu::Bind {
+            max_xmit_frag: 4280,
+            max_recv_frag: 4280,
+            assoc_group_id: 0,
+            contexts: Vec::new(),
+        };
+        let answers = [
+            with_auth(Pdu::new(2, altered()), AuthLevel::PKT, 0),
+            encode_vec(&Pdu::new(2, altered())).unwrap(),
+        ];
+        for answer in answers {
+            let mut relay = Relay::new(Seen::default());
+            relay
+                .from_client(&with_auth(Pdu::new(1, PduBody::Bind(bind())), AuthLevel::PKT, 0))
+                .unwrap();
+            let ack = PduBody::BindAck(ironmsrpc_pdu::BindAck::default());
+            relay
+                .from_server(&with_auth(Pdu::new(1, ack), AuthLevel::PKT, 0))
+                .unwrap();
+            let leg = Pdu::new(2, PduBody::AlterContext(bind()));
+            relay.from_client(&with_auth(leg, AuthLevel::PKT_PRIVACY, 5)).unwrap();
+            relay.from_server(&answer).unwrap();
+            relay.from_client(&sealed_request(3)).unwrap();
+            let (level, stub) = &relay.filter().0[0];
+            assert_eq!(*level, AuthLevel::PKT);
+            assert!(stub.is_some(), "the filter does not see the stub");
+        }
+    }
+
     /// A security context added by an alter_context protects the requests that name it, once the server accepted
     /// it: their stubs were given to the filter as clear ones. One the server refused hides nothing.
     #[test]
@@ -779,17 +831,7 @@ mod tests {
                 ))
                 .unwrap();
             let answer = if accepted {
-                encode_vec(&Pdu::new(
-                    2,
-                    PduBody::AlterContextResponse(ironmsrpc_pdu::BindAck {
-                        max_xmit_frag: 4280,
-                        max_recv_frag: 4280,
-                        assoc_group_id: 1,
-                        secondary_address: String::new(),
-                        results: Vec::new(),
-                    }),
-                ))
-                .unwrap()
+                with_auth(Pdu::new(2, altered()), AuthLevel::PKT_PRIVACY, 5)
             } else {
                 fault(2, 0, ironmsrpc_pdu::status::ERROR_ACCESS_DENIED).unwrap()
             };
