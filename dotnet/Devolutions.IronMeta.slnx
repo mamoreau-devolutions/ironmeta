@@ -4,4 +4,8 @@
     <Project Path="common/src/Devolutions.IronMeta.Security/Devolutions.IronMeta.Security.csproj" />
     <Project Path="common/src/Devolutions.IronMeta.Common.Tests/Devolutions.IronMeta.Common.Tests.csproj" />
   </Folder>
+  <Folder Name="/ironldap/">
+    <Project Path="ironldap/src/Devolutions.IronLdap.Pdu/Devolutions.IronLdap.Pdu.csproj" />
+    <Project Path="ironldap/src/Devolutions.IronLdap.Tests/Devolutions.IronLdap.Tests.csproj" />
+  </Folder>
 </Solution>
