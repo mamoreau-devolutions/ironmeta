@@ -20,8 +20,8 @@
 //!
 //! Once the traffic is encrypted end to end, the relay passes it through ([`Output::Opaque`]), or closes the
 //! connection when [`RelayOptions::allow_opaque`] is off. MARS ([MC-SMP]) also hides the TDS messages inside SMP
-//! packets: unless [`RelayOptions::allow_mars`] is set, the relay turns the server's MARS acknowledgment off in
-//! its PRELOGIN response, so clients run one request at a time and stay visible.
+//! packets: unless [`RelayOptions::allow_mars`] is set, the relay turns MARS off in both PRELOGIN messages, so clients
+//! run one request at a time and stay visible.
 //!
 //! A proxy that must see every message whatever the client asks terminates the connection instead: it is the
 //! server for the client (with its own certificate) and a client of the real server, with credentials of its own
@@ -266,8 +266,8 @@ pub struct RelayOptions {
     /// Pass through traffic the relay cannot see (TLS end to end, MARS). When `false`, the relay fails once the
     /// traffic is hidden.
     pub allow_opaque: bool,
-    /// Let MARS be negotiated. When `false`, the server's PRELOGIN response is rewritten to refuse MARS, so the
-    /// messages stay visible.
+    /// Let MARS be negotiated. When `false`, the PRELOGIN messages are rewritten without it: the server is not asked for
+    /// it (it would otherwise expect SMP packets), and the messages stay visible.
     pub allow_mars: bool,
     /// Hand server responses to the filter. Responses are then buffered whole (up to `max_message_len`); when
     /// `false` (the default), they stream through packet by packet once the login is over.
@@ -679,15 +679,19 @@ impl<F: MessageFilter> Relay<F> {
     }
 
     /// Follows the connection state from a message that goes out; returns a replacement when the relay itself
-    /// changes the message (the MARS acknowledgment).
+    /// changes the message (MARS).
     fn track(&mut self, direction: Direction, message: Message, forwarded: bool) -> ConnectorResult<Option<Message>> {
         let replacement = if forwarded { None } else { Some(message.clone()) };
         match (self.phase, direction) {
             (Phase::PreLogin, Direction::ClientToServer) if message.ty == PacketType::PreLogin => {
-                let prelogin = decode::<PreLogin>(&message.payload)
+                let mut prelogin = decode::<PreLogin>(&message.payload)
                     .ok_or_else(|| ConnectorError::protocol("malformed PRELOGIN request"))?;
                 self.client_encryption = Some(prelogin.encryption);
                 self.client_prelogin_seen = true;
+                if prelogin.mars && !self.options.allow_mars {
+                    prelogin.mars = false;
+                    return Ok(Some(message.with_payload(&prelogin)?));
+                }
                 Ok(replacement)
             }
             (Phase::PreLogin, Direction::ServerToClient) if self.client_prelogin_seen => {
@@ -969,9 +973,14 @@ mod tests {
     #[test]
     fn clears_mars_and_follows_tls() {
         let mut relay = Relay::new(ForwardAll, RelayOptions::default());
-        relay
-            .from_client(&Message::new(PacketType::PreLogin, prelogin(Encryption::On, true)).to_packets(4096))
-            .unwrap();
+        // Asked for, the server would expect SMP packets.
+        let request = Message::new(PacketType::PreLogin, prelogin(Encryption::On, true)).to_packets(4096);
+        assert_eq!(
+            relay.from_client(&request).unwrap(),
+            [Output::ToServer(
+                Message::new(PacketType::PreLogin, prelogin(Encryption::On, false)).to_packets(4096)
+            )]
+        );
         let outputs = relay
             .from_server(&Message::new(PacketType::TabularResult, prelogin(Encryption::Off, true)).to_packets(4096))
             .unwrap();

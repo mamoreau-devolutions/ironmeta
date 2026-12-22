@@ -101,7 +101,7 @@ TDS negotiates encryption in PRELOGIN ([MS-TDS] 2.2.6.5). The relay follows that
 
 Once the traffic is opaque, the relay copies bytes, or ends the connection when `RelayOptions::allow_opaque` is
 off. MARS ([MC-SMP]) would hide messages inside SMP packets too: unless `RelayOptions::allow_mars` is set, the
-relay clears the MARS flag of the server's PRELOGIN response, so clients run one request at a time. A server that
+relay clears the MARS flag of both PRELOGIN messages, so clients run one request at a time. A server that
 routes clients (Azure SQL gateways, read-only routing) sends them to another address, which bypasses the relay.
 
 The terminating proxy sees everything: TLS ends at the proxy on both sides. It breaks what binds the client to the

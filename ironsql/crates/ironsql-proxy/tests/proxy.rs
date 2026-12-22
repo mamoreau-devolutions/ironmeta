@@ -351,7 +351,16 @@ async fn relay_refuses_opaque_traffic_when_asked() {
 
 #[tokio::test]
 async fn relay_turns_mars_off() {
-    let server = server(Echo::default()).await;
+    let mut config = ServerConfig {
+        tls: Some(tls()),
+        ..ServerConfig::default()
+    };
+    config.acceptor.mars = true;
+    let server = Server::bind("127.0.0.1:0", config, Echo::default())
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
     let (proxy, _) = relay_proxy(server.local_addr(), RelayOptions::default()).await;
     let mut config = client_config(&proxy, EncryptionMode::NotSupported, SERVER_USER, SERVER_PASSWORD);
     config.mars = true;

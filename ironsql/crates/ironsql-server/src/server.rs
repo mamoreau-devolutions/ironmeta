@@ -322,8 +322,10 @@ impl Session {
         self.prepared.len()
     }
 
-    fn reset(&mut self) {
-        self.set_transaction(0);
+    fn reset(&mut self, keep_transaction: bool) {
+        if !keep_transaction {
+            self.set_transaction(0);
+        }
         self.database.clone_from(&self.initial_database);
         self.language.clone_from(&self.initial_language);
         self.prepared.clear();
@@ -739,7 +741,7 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
         .status
         .intersects(PacketStatus::RESET_CONNECTION | PacketStatus::RESET_CONNECTION_SKIP_TRAN)
     {
-        session.reset();
+        session.reset(incoming.status.contains(PacketStatus::RESET_CONNECTION_SKIP_TRAN));
         response.write(&Reply::EnvChange(EnvChange::ResetConnectionAck))?;
     }
 

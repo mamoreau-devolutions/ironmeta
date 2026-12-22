@@ -13,6 +13,11 @@ use ironsql_pdu::types::{SqlValue, TypeInfo, param_type_info};
 
 use crate::{Error, Result};
 
+/// `CurCmd` of a SELECT, whose count is not one of rows affected.
+const SELECT: u16 = 0xC1;
+/// `CurCmd` of an INSERT.
+const INSERT: u16 = 0xC3;
+
 /// One part of a response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -167,7 +172,7 @@ impl ResponseWriter {
                 for row in rows {
                     encode_row(&mut self.buf, columns, row, row.iter().any(SqlValue::is_null))?;
                 }
-                self.statement_done(DoneStatus::COUNT, rows.len() as u64);
+                self.statement_done(SELECT, DoneStatus::COUNT, rows.len() as u64);
                 return Ok(());
             }
             Reply::EncryptedRows { keys, columns, rows } => {
@@ -180,7 +185,7 @@ impl ResponseWriter {
                 for row in rows {
                     encode_row(&mut self.buf, columns, row, row.iter().any(SqlValue::is_null))?;
                 }
-                self.statement_done(DoneStatus::COUNT, rows.len() as u64);
+                self.statement_done(SELECT, DoneStatus::COUNT, rows.len() as u64);
                 return Ok(());
             }
             Reply::Rows { columns, rows } => {
@@ -188,15 +193,15 @@ impl ResponseWriter {
                 for row in rows {
                     encode_row(&mut self.buf, columns, row, row.iter().any(SqlValue::is_null))?;
                 }
-                self.statement_done(DoneStatus::COUNT, rows.len() as u64);
+                self.statement_done(SELECT, DoneStatus::COUNT, rows.len() as u64);
                 return Ok(());
             }
             Reply::Count(count) => {
-                self.statement_done(DoneStatus::COUNT, *count);
+                self.statement_done(INSERT, DoneStatus::COUNT, *count);
                 return Ok(());
             }
             Reply::Done => {
-                self.statement_done(DoneStatus::empty(), 0);
+                self.statement_done(SELECT, DoneStatus::empty(), 0);
                 return Ok(());
             }
             Reply::Error(message) => {
@@ -215,7 +220,7 @@ impl ResponseWriter {
         Ok(())
     }
 
-    fn statement_done(&mut self, status: DoneStatus, row_count: u64) {
+    fn statement_done(&mut self, cur_cmd: u16, status: DoneStatus, row_count: u64) {
         let mut status = status | DoneStatus::MORE;
         if core::mem::take(&mut self.error) {
             status |= DoneStatus::ERROR;
@@ -227,7 +232,7 @@ impl ResponseWriter {
         self.last_done = (self.scope == Scope::Batch).then_some(self.buf.len() + 1);
         Done {
             status,
-            cur_cmd: 0xC1,
+            cur_cmd,
             row_count,
         }
         .encode_as(&mut self.buf, token);
@@ -358,15 +363,15 @@ mod tests {
         let dones = tokens
             .iter()
             .filter_map(|t| match t {
-                Token::Done(done) => Some(done.status),
+                Token::Done(done) => Some((done.cur_cmd, done.status)),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
             dones,
             [
-                DoneStatus::MORE | DoneStatus::COUNT,
-                DoneStatus::ERROR | DoneStatus::COUNT
+                (SELECT, DoneStatus::MORE | DoneStatus::COUNT),
+                (INSERT, DoneStatus::ERROR | DoneStatus::COUNT)
             ]
         );
     }

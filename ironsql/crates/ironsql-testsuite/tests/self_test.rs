@@ -1579,6 +1579,51 @@ async fn reset_returns_to_the_initial_session() {
     assert_eq!((database.as_str(), x, recovered), ("master", -1, true));
 }
 
+/// `RESETCONNECTIONSKIPTRAN` resets the session and keeps its transaction, unlike `RESETCONNECTION`.
+#[tokio::test]
+async fn a_reset_that_skips_the_transaction_keeps_it() {
+    use ironsql_server::pdu::headers::AllHeaders;
+    use ironsql_server::pdu::packet::{PacketStatus, PacketType};
+    use ironsql_server::pdu::sql_batch::SqlBatch;
+
+    let started = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let begun = Arc::clone(&started);
+    let server = start(Mock::new(move |session, query| match query.sql.as_str() {
+        "BEGIN" => {
+            let change = session.begin_transaction();
+            begun.store(session.transaction().unwrap(), Ordering::SeqCst);
+            vec![change, Reply::Done]
+        }
+        _ => vec![Reply::Count(1)],
+    }))
+    .await;
+    let mut raw = ironsql_tokio::RawConnection::connect(config(&server, EncryptionMode::On))
+        .await
+        .unwrap();
+    // The number of the error 3989: the transaction of the request is not that of the session.
+    let mismatch = 3989i32.to_le_bytes();
+    for (sql, transaction, status, accepted) in [
+        ("BEGIN", false, PacketStatus::empty(), true),
+        ("x", true, PacketStatus::RESET_CONNECTION_SKIP_TRAN, true),
+        ("x", true, PacketStatus::empty(), true),
+        ("x", false, PacketStatus::RESET_CONNECTION, true),
+        ("x", true, PacketStatus::empty(), false),
+    ] {
+        let batch = SqlBatch {
+            headers: AllHeaders {
+                transaction_descriptor: if transaction { started.load(Ordering::SeqCst) } else { 0 },
+                ..AllHeaders::default()
+            },
+            sql: sql.into(),
+        };
+        let payload = ironsql_server::pdu::encode_vec(&batch).unwrap();
+        raw.send(PacketType::SqlBatch, status, &payload).await.unwrap();
+        let (_, _, response) = raw.read_message().await.unwrap();
+        let refused = response.windows(4).any(|window| window == mismatch);
+        assert_eq!(refused, !accepted, "{sql} {transaction} {status:?}");
+    }
+}
+
 /// A reset brings back the login's language on the test server too, as `sp_reset_connection` does.
 #[tokio::test]
 async fn reset_returns_to_the_initial_language() {
