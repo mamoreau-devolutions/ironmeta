@@ -11,18 +11,19 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc.Connector` | `ironmsrpc-connector` | done: bind, NTLM, Kerberos and SPNEGO, packet protection, calls, endpoint mapper |
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | in progress: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy). Next: named pipes |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only) |
-| `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done but for DCOM: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | in progress, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (MS-RSP, C# only), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`) |
+| `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
 
-Not started: the other interfaces, the server's side of DCOM, the proxy.
+Not started: the other interfaces, the proxy.
 
 ```sh
 dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotnet/ironmsrpc
 ```
 
 Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
-`IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`.
+`IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. Those of `Services` also need
+`IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP.
 
 ## Calling a server
 
@@ -107,6 +108,8 @@ await server.ListenAsync(listener, cancellationToken);
 A service throws `RpcException.Fault` to fail a call. `OpenPipe` gives the server end of a named pipe, for an SMB server to
 join to its own.
 
+`DcomServer` adds classes and their objects: give its `CreateServices` to an `RpcServer`, and its endpoint to `SetEndpoint`.
+
 ## Differences from Rust
 
 - Decoding fails with `WireFormatException`, and with its subclass `NdrIncompleteException` when stub data ends early.
@@ -131,3 +134,7 @@ join to its own.
 - A service of `RpcServer` is asynchronous, and a named pipe takes the same path as the other connections. A streaming service
   learns that its client left on every transport; in Rust, on named pipes only. The server authenticates clients with NTLM,
   alone or in SPNEGO, and not with Kerberos yet.
+- `Services` also changes the password of a service's account, over a connection with `PacketPrivacy` that is not a named pipe:
+  there, the server expects it encrypted with the session key of SMB, which is not supported yet.
+- `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time
+  of the server; Rust documents it as UTC. No password can be given for the account of a task.

@@ -1,0 +1,488 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronMsrpc.Ndr;
+using Devolutions.IronMsrpc.Pdu;
+
+namespace Devolutions.IronMsrpc.Interfaces.Services;
+
+/// <summary>
+/// The service control manager of a server, on a connection bound to <see cref="ServiceControl.Interface"/>:
+/// <code>
+/// var client = new ServiceControlClient(rpc);
+/// await using var manager = await client.OpenManagerAsync();
+/// await using var service = await manager.OpenServiceAsync("Spooler", ServiceAccess.Start);
+/// await service.StartAsync();
+/// </code>
+/// </summary>
+/// <param name="rpc">The connection, which the client does not own.</param>
+public sealed class ServiceControlClient(RpcClient rpc)
+{
+    public RpcClient Rpc { get; } = rpc ?? throw new ArgumentNullException(nameof(rpc));
+
+    /// <summary>Opens the active database.</summary>
+    public async Task<ServiceManager> OpenManagerAsync(
+        ServiceManagerAccess access = ServiceManagerAccess.Connect | ServiceManagerAccess.EnumerateServices,
+        CancellationToken cancellationToken = default)
+    {
+        var (handle, error) = await Rpc
+            .CallAsync(ServiceControl.OpenManager, (null, null, (uint)access), cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.OpenManager.Name, error);
+        return new ServiceManager(Rpc, handle);
+    }
+}
+
+/// <summary>
+/// An open handle of the service control manager. Disposing it closes the handle; the server also closes those of a
+/// connection that ends.
+/// </summary>
+public abstract class ServiceObject : IAsyncDisposable
+{
+    /// <summary>
+    /// How many buffers a query tries. The size needed may grow between two calls, but a server could ask for a little
+    /// more each time.
+    /// </summary>
+    private const int MaxAttempts = 8;
+
+    private readonly ContextHandle _handle;
+    private int _isDisposed;
+
+    private protected ServiceObject(RpcClient rpc, ContextHandle handle) => (Rpc, _handle) = (rpc, handle);
+
+    public RpcClient Rpc { get; }
+
+    /// <summary>The context handle, for the operations of <see cref="ServiceControl"/>.</summary>
+    public ContextHandle Handle
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_isDisposed != 0, this);
+            return _handle;
+        }
+    }
+
+    /// <summary>
+    /// The self-relative security descriptor, with the parts asked for. It takes <c>ReadControl</c> access. Zeros may
+    /// follow the descriptor.
+    /// </summary>
+    public Task<byte[]> GetSecurityAsync(
+        ServiceSecurityInformation parts, CancellationToken cancellationToken = default) =>
+        ReadBufferAsync(
+            ServiceControl.QueryServiceObjectSecurity,
+            size => (Handle, (uint)parts, size),
+            ServiceControl.MaxSecurityBuffer,
+            cancellationToken);
+
+    /// <summary>
+    /// Replaces parts of the security descriptor. It takes <c>WriteDac</c> access for the DACL, and <c>WriteOwner</c>
+    /// for the owner and the group.
+    /// </summary>
+    /// <param name="parts">The parts to replace.</param>
+    /// <param name="descriptor">A self-relative security descriptor.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    public async Task SetSecurityAsync(
+        ServiceSecurityInformation parts, byte[] descriptor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        var error = await Rpc.CallAsync(
+            ServiceControl.SetServiceObjectSecurity,
+            (Handle, (uint)parts, descriptor, (uint)descriptor.Length),
+            cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.SetServiceObjectSecurity.Name, error);
+    }
+
+    /// <summary>Closes the handle. A failure to do so is ignored.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _isDisposed, 1) == 0)
+        {
+            await Rpc.CloseAsync(ServiceControl.CloseServiceHandle, _handle).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Reads a buffer, grown to the size that the server asks for.</summary>
+    private protected async Task<byte[]> ReadBufferAsync<TRequest>(
+        RpcOperation<TRequest, (byte[] Buffer, uint Needed, uint Error)> operation,
+        Func<uint, TRequest> request,
+        uint maximum,
+        CancellationToken cancellationToken)
+    {
+        var size = 512u;
+        for (var attempt = 1; ; attempt++)
+        {
+            var (buffer, needed, error) = await Rpc.CallAsync(operation, request(size), cancellationToken)
+                .ConfigureAwait(false);
+            if (CanGrow(error == ServiceError.InsufficientBuffer, needed, maximum, attempt, ref size))
+            {
+                continue;
+            }
+
+            RpcException.ThrowIfFailed(operation.Name, error);
+            return buffer;
+        }
+    }
+
+    private protected static bool CanGrow(bool isTooSmall, uint needed, uint maximum, int attempt, ref uint size)
+    {
+        if (!isTooSmall || needed <= size || needed > maximum || attempt >= MaxAttempts)
+        {
+            return false;
+        }
+
+        size = needed;
+        return true;
+    }
+}
+
+/// <summary>The service control manager: see <see cref="ServiceControlClient.OpenManagerAsync"/>.</summary>
+public sealed class ServiceManager : ServiceObject
+{
+    internal ServiceManager(RpcClient rpc, ContextHandle handle)
+        : base(rpc, handle)
+    {
+    }
+
+    /// <summary>
+    /// The services of these types and states. It takes <see cref="ServiceManagerAccess.EnumerateServices"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<ServiceEntry>> GetServicesAsync(
+        ServiceType types = ServiceType.Win32,
+        ServiceStateFilter states = ServiceStateFilter.All,
+        CancellationToken cancellationToken = default)
+    {
+        var services = new List<ServiceEntry>();
+        var resume = 0u;
+        while (true)
+        {
+            var response = await Rpc.CallAsync(
+                ServiceControl.EnumServicesStatus,
+                (Handle, (uint)types, (uint)states, ServiceControl.MaxEnumerationBuffer, resume),
+                cancellationToken).ConfigureAwait(false);
+            if (response.Error is not (0 or ServiceError.MoreData))
+            {
+                RpcException.ThrowIfFailed(ServiceControl.EnumServicesStatus.Name, response.Error);
+            }
+
+            var page = ServiceEntry.DecodeAll(response.Buffer, response.Count);
+            services.AddRange(page);
+            if (response.Error == 0)
+            {
+                return services;
+            }
+
+            // The index only grows: a server that goes back would be asked for ever.
+            if (page.Count == 0 || response.ResumeIndex is not { } next || next <= resume)
+            {
+                RpcException.ThrowIfFailed(ServiceControl.EnumServicesStatus.Name, response.Error);
+            }
+            else
+            {
+                resume = next;
+            }
+        }
+    }
+
+    public async Task<RemoteService> OpenServiceAsync(
+        string serviceName, ServiceAccess access, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(serviceName);
+        var (service, error) = await Rpc
+            .CallAsync(ServiceControl.OpenService, (Handle, serviceName, (uint)access), cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.OpenService.Name, error);
+        return new RemoteService(Rpc, service);
+    }
+
+    /// <summary>Creates a service. It takes <see cref="ServiceManagerAccess.CreateService"/>.</summary>
+    /// <param name="service">The service.</param>
+    /// <param name="access">The access to the service that is returned.</param>
+    /// <param name="cancellationToken">Cancels the call; the service may exist then.</param>
+    public async Task<RemoteService> CreateServiceAsync(
+        NewService service, ServiceAccess access = ServiceAccess.All, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(service);
+        var request = new CreateServiceRequest
+        {
+            Manager = Handle,
+            ServiceName = service.ServiceName,
+            DisplayName = service.DisplayName,
+            DesiredAccess = access,
+            ServiceType = service.ServiceType,
+            StartType = service.StartType,
+            ErrorControl = service.ErrorControl,
+            BinaryPath = service.BinaryPath,
+            AccountName = service.AccountName,
+        };
+        var (_, handle, error) = await Rpc.CallAsync(ServiceControl.CreateService, request, cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.CreateService.Name, error);
+        return new RemoteService(Rpc, handle);
+    }
+
+    /// <summary>The display name of the service <paramref name="serviceName"/>.</summary>
+    public Task<string> GetDisplayNameAsync(string serviceName, CancellationToken cancellationToken = default) =>
+        TranslateAsync(ServiceControl.GetServiceDisplayName, serviceName, cancellationToken);
+
+    /// <summary>The name of the service that is displayed as <paramref name="displayName"/>.</summary>
+    public Task<string> GetServiceNameAsync(string displayName, CancellationToken cancellationToken = default) =>
+        TranslateAsync(ServiceControl.GetServiceKeyName, displayName, cancellationToken);
+
+    private async Task<string> TranslateAsync(
+        RpcOperation<(ContextHandle, string, uint), (string Name, uint Length, uint Error)> operation,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        var response = await Rpc
+            .CallAsync(operation, (Handle, name, ServiceControl.MaxNameLength), cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(operation.Name, response.Error);
+        return response.Name;
+    }
+}
+
+/// <summary>A service: see <see cref="ServiceManager.OpenServiceAsync"/>.</summary>
+public sealed class RemoteService : ServiceObject
+{
+    internal RemoteService(RpcClient rpc, ContextHandle handle)
+        : base(rpc, handle)
+    {
+    }
+
+    /// <summary>The status. It takes <see cref="ServiceAccess.QueryStatus"/>.</summary>
+    public async Task<ServiceStatus> GetStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var (status, error) = await Rpc.CallAsync(ServiceControl.QueryServiceStatus, Handle, cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.QueryServiceStatus.Name, error);
+        return status;
+    }
+
+    /// <summary>The status and the process. It takes <see cref="ServiceAccess.QueryStatus"/>.</summary>
+    public async Task<ServiceProcessStatus> GetProcessStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var (buffer, _, error) = await Rpc
+            .CallAsync(
+                ServiceControl.QueryServiceStatusEx,
+                (Handle, (ushort)0, (uint)ServiceProcessStatus.Size),
+                cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.QueryServiceStatusEx.Name, error);
+        return ServiceProcessStatus.Decode(buffer);
+    }
+
+    /// <summary>The configuration. It takes <see cref="ServiceAccess.QueryConfiguration"/>.</summary>
+    public async Task<ServiceConfiguration> GetConfigurationAsync(CancellationToken cancellationToken = default)
+    {
+        var (configuration, _, error) = await Rpc
+            .CallAsync(
+                ServiceControl.QueryServiceConfig, (Handle, ServiceControl.MaxConfigurationBuffer), cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.QueryServiceConfig.Name, error);
+        return configuration;
+    }
+
+    /// <summary>
+    /// The buffer of <c>RQueryServiceConfig2W</c> at a level (MS-SCMR 3.1.4.37). It takes
+    /// <see cref="ServiceAccess.QueryConfiguration"/>.
+    /// </summary>
+    public Task<byte[]> GetConfigurationAsync(
+        ServiceConfigurationLevel level, CancellationToken cancellationToken = default) =>
+        ReadBufferAsync(
+            ServiceControl.QueryServiceConfig2,
+            size => (Handle, (uint)level, size),
+            ServiceControl.MaxConfigurationBuffer,
+            cancellationToken);
+
+    /// <summary>
+    /// The description; null if there is none. It takes <see cref="ServiceAccess.QueryConfiguration"/>.
+    /// </summary>
+    public async Task<string?> GetDescriptionAsync(CancellationToken cancellationToken = default) => DecodeDescription(
+        await GetConfigurationAsync(ServiceConfigurationLevel.Description, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// Whether the service, when it is automatic, starts after the others. It takes
+    /// <see cref="ServiceAccess.QueryConfiguration"/>.
+    /// </summary>
+    public async Task<bool> IsDelayedAutoStartAsync(CancellationToken cancellationToken = default) =>
+        DecodeDelayedAutoStart(
+            await GetConfigurationAsync(ServiceConfigurationLevel.DelayedAutoStart, cancellationToken)
+                .ConfigureAwait(false));
+
+    /// <summary>
+    /// The services that depend on this one. It takes <see cref="ServiceAccess.EnumerateDependents"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<ServiceEntry>> GetDependentServicesAsync(
+        ServiceStateFilter states = ServiceStateFilter.All, CancellationToken cancellationToken = default)
+    {
+        var size = 4096u;
+        for (var attempt = 1; ; attempt++)
+        {
+            var (buffer, needed, count, error) = await Rpc
+                .CallAsync(ServiceControl.EnumDependentServices, (Handle, (uint)states, size), cancellationToken)
+                .ConfigureAwait(false);
+            if (CanGrow(
+                error == ServiceError.MoreData, needed, ServiceControl.MaxEnumerationBuffer, attempt, ref size))
+            {
+                continue;
+            }
+
+            RpcException.ThrowIfFailed(ServiceControl.EnumDependentServices.Name, error);
+            return ServiceEntry.DecodeAll(buffer, count);
+        }
+    }
+
+    /// <summary>
+    /// Starts the service, which may still be starting after that. It takes <see cref="ServiceAccess.Start"/>.
+    /// </summary>
+    public async Task StartAsync(
+        IReadOnlyCollection<string>? arguments = null, CancellationToken cancellationToken = default)
+    {
+        string[]? values = arguments is { Count: > 0 } ? [.. arguments] : null;
+        var error = await Rpc
+            .CallAsync(ServiceControl.StartService, (Handle, (uint)(values?.Length ?? 0), values), cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.StartService.Name, error);
+    }
+
+    /// <summary>
+    /// Sends a control, which takes <see cref="ServiceAccess.Stop"/>, <see cref="ServiceAccess.PauseContinue"/> or
+    /// <see cref="ServiceAccess.Interrogate"/>; returns the status, whose change may still be pending.
+    /// </summary>
+    public async Task<ServiceStatus> ControlAsync(
+        ServiceControlCode control, CancellationToken cancellationToken = default)
+    {
+        var (status, error) = await Rpc
+            .CallAsync(ServiceControl.ControlService, (Handle, (uint)control), cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.ControlService.Name, error);
+        return status;
+    }
+
+    /// <summary>
+    /// Changes the configuration (<c>RChangeServiceConfigW</c>, MS-SCMR 3.1.4.11). It takes
+    /// <see cref="ServiceAccess.ChangeConfiguration"/>. A service that runs keeps its old configuration until it
+    /// restarts, but for its display name.
+    /// </summary>
+    /// <remarks>
+    /// The password travels in clear text inside the call, so only the protection of the connection hides it. Over a
+    /// named pipe the server expects it encrypted with the session key of SMB instead, which is not supported yet.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">
+    /// There is a password, and the connection does not have <see cref="AuthLevel.PacketPrivacy"/>. Nothing is sent.
+    /// </exception>
+    /// <exception cref="NotSupportedException">
+    /// There is a password, and the connection is a named pipe. Nothing is sent.
+    /// </exception>
+    public async Task ChangeConfigurationAsync(
+        ServiceConfigurationChange change, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        var password = change.Password is null ? null : EncodePassword(change.Password);
+        try
+        {
+            var request = new ChangeServiceConfigRequest
+            {
+                Service = Handle,
+                ServiceType = (uint?)change.ServiceType ?? ChangeServiceConfigRequest.NoChange,
+                StartType = (uint?)change.StartType ?? ChangeServiceConfigRequest.NoChange,
+                ErrorControl = (uint?)change.ErrorControl ?? ChangeServiceConfigRequest.NoChange,
+                BinaryPath = change.BinaryPath,
+                AccountName = change.AccountName,
+                Password = password,
+                DisplayName = change.DisplayName,
+            };
+            var (_, error) = await Rpc.CallAsync(ServiceControl.ChangeServiceConfig, request, cancellationToken)
+                .ConfigureAwait(false);
+            RpcException.ThrowIfFailed(ServiceControl.ChangeServiceConfig.Name, error);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(password);
+        }
+    }
+
+    /// <summary>
+    /// Changes the description, or removes it if it is null or empty. It takes
+    /// <see cref="ServiceAccess.ChangeConfiguration"/>.
+    /// </summary>
+    public Task SetDescriptionAsync(string? description, CancellationToken cancellationToken = default) =>
+        ChangeConfigurationAsync(
+            new ServiceConfigInfo.Description(new ServiceConfigInfo.DescriptionValue { Text = description ?? "" }),
+            cancellationToken);
+
+    /// <summary>
+    /// Whether the service, when it is automatic, starts after the others. It takes
+    /// <see cref="ServiceAccess.ChangeConfiguration"/>.
+    /// </summary>
+    public Task SetDelayedAutoStartAsync(bool isDelayed, CancellationToken cancellationToken = default) =>
+        ChangeConfigurationAsync(
+            new ServiceConfigInfo.DelayedAutoStart(
+                new ServiceConfigInfo.DelayedAutoStartValue { IsDelayed = isDelayed }),
+            cancellationToken);
+
+    /// <summary>
+    /// Deletes the service, which goes once it is stopped and every handle to it is closed. It takes
+    /// <see cref="ServiceAccess.Delete"/>.
+    /// </summary>
+    public async Task DeleteAsync(CancellationToken cancellationToken = default)
+    {
+        var error = await Rpc.CallAsync(ServiceControl.DeleteService, Handle, cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.DeleteService.Name, error);
+    }
+
+    /// <summary>
+    /// The description in a buffer: a <c>SERVICE_DESCRIPTION_WOW64</c>, which is the offset of the string, or 0.
+    /// </summary>
+    internal static string? DecodeDescription(ReadOnlySpan<byte> buffer)
+    {
+        var offset = ReadUInt32(buffer);
+        return offset == 0 ? null : BufferText.Read(buffer, offset);
+    }
+
+    internal static bool DecodeDelayedAutoStart(ReadOnlySpan<byte> buffer) => ReadUInt32(buffer) != 0;
+
+    private static uint ReadUInt32(ReadOnlySpan<byte> buffer) =>
+        BinaryPrimitives.TryReadUInt32LittleEndian(buffer, out var value)
+            ? value
+            : throw new WireFormatException($"a service configuration of {buffer.Length} bytes");
+
+    private async Task ChangeConfigurationAsync(ServiceConfigInfo info, CancellationToken cancellationToken)
+    {
+        var error = await Rpc
+            .CallAsync(
+                ServiceControl.ChangeServiceConfig2,
+                (Handle, new ServiceConfigInfo.LeveledInfo(info)),
+                cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServiceControl.ChangeServiceConfig2.Name, error);
+    }
+
+    /// <summary>
+    /// The password in UTF-16 with its NUL, which <c>dwPwSize</c> counts. Throws unless the connection hides it.
+    /// </summary>
+    private byte[] EncodePassword(string password)
+    {
+        if (Rpc.AuthLevel != AuthLevel.PacketPrivacy)
+        {
+            throw new InvalidOperationException(
+                $"the password of a service is only sent with {AuthLevel.PacketPrivacy}, not {Rpc.AuthLevel}");
+        }
+
+        // The secondary address of a connection over SMB is the pipe.
+        if (Rpc.SecondaryAddress.StartsWith(@"\PIPE\", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException("the password of a service cannot be sent over a named pipe yet");
+        }
+
+        if ((password.Length + 1) * 2 > ServiceControl.MaxPasswordSize || password.Contains('\0'))
+        {
+            throw new ArgumentException("the password of the service is too long, or has a NUL");
+        }
+
+        var bytes = new byte[(password.Length + 1) * 2];
+        Encoding.Unicode.GetBytes(password, bytes);
+        return bytes;
+    }
+}
