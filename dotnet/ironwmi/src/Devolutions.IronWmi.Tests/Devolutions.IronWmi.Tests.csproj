@@ -15,6 +15,9 @@
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
     <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WsCim\Devolutions.IronWmi.WsCim.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi\Devolutions.IronWmi.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WinRm\Devolutions.IronWmi.WinRm.csproj" />
   </ItemGroup>
 
   <!-- The Rust test vectors, linked, not copied. -->

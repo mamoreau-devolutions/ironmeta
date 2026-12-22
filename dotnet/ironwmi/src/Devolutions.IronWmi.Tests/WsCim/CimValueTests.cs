@@ -1,9 +1,9 @@
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
-using Cim = Devolutions.IronWmi.WsMan.Cim;
 
-namespace Devolutions.IronWmi.Tests.WsMan;
+namespace Devolutions.IronWmi.Tests.WsCim;
 
 public class CimValueTests
 {
@@ -28,7 +28,7 @@ public class CimValueTests
     [Fact]
     public void PropertiesRoundtrip()
     {
-        var x = Cim.PropertiesXml(
+        var x = CimXml.PropertiesXml(
             "Create_INPUT",
             "http://r/Win32_Process",
             [

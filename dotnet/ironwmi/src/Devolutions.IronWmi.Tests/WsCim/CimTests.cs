@@ -1,26 +1,27 @@
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 
-namespace Devolutions.IronWmi.Tests.WsMan;
+namespace Devolutions.IronWmi.Tests.WsCim;
 
 public partial class CimTests
 {
     [Fact]
     public void AnOutOfRangeUtcOffsetIsRefused()
     {
-        Assert.Null(Cim.DatetimeToDmtf("2026-01-01T00:00:00+99999999:00"));
-        Assert.Null(Cim.DatetimeToDmtf("2026-01-01T00:00:00+17:00"));
-        Assert.Equal("20260101000000.000000-300", Cim.DatetimeToDmtf("2026-01-01T00:00:00-05:00"));
+        Assert.Null(CimXml.DatetimeToDmtf("2026-01-01T00:00:00+99999999:00"));
+        Assert.Null(CimXml.DatetimeToDmtf("2026-01-01T00:00:00+17:00"));
+        Assert.Equal("20260101000000.000000-300", CimXml.DatetimeToDmtf("2026-01-01T00:00:00-05:00"));
     }
 
     [Fact]
     public void Datetimes()
     {
-        Assert.Equal("20261220084529.557429-300", Cim.DatetimeToDmtf("2026-12-20T08:45:29.557429-05:00"));
-        Assert.Equal("20261220084529.000000+000", Cim.DatetimeToDmtf("2026-12-20T08:45:29Z"));
-        Assert.Equal("20261220084529.500000+330", Cim.DatetimeToDmtf("2026-12-20T08:45:29.5+05:30"));
-        Assert.Equal("2026-12-20T08:45:29.557429-05:00", Cim.DmtfToDatetime("20261220084529.557429-300"));
-        Assert.Null(Cim.DmtfToDatetime("00000001000000.000000:000"));
+        Assert.Equal("20261220084529.557429-300", CimXml.DatetimeToDmtf("2026-12-20T08:45:29.557429-05:00"));
+        Assert.Equal("20261220084529.000000+000", CimXml.DatetimeToDmtf("2026-12-20T08:45:29Z"));
+        Assert.Equal("20261220084529.500000+330", CimXml.DatetimeToDmtf("2026-12-20T08:45:29.5+05:30"));
+        Assert.Equal("2026-12-20T08:45:29.557429-05:00", CimXml.DmtfToDatetime("20261220084529.557429-300"));
+        Assert.Null(CimXml.DmtfToDatetime("00000001000000.000000:000"));
     }
 
     [Theory]
@@ -37,7 +38,7 @@ public partial class CimTests
     [InlineData("2026-12-20T08:45:29+0x:30")]
     public void MalformedDatetimesAreRefused(string text)
     {
-        Assert.Null(Cim.DatetimeToDmtf(text));
+        Assert.Null(CimXml.DatetimeToDmtf(text));
     }
 
     [Theory]
@@ -49,18 +50,18 @@ public partial class CimTests
     [InlineData("20261220084529.******+000")]
     public void MalformedDmtfDatetimesAreRefused(string text)
     {
-        Assert.Null(Cim.DmtfToDatetime(text));
+        Assert.Null(CimXml.DmtfToDatetime(text));
     }
 
     [Fact]
     public void DatetimeEdges()
     {
         // Seven fraction digits are truncated; extra parts after the third are ignored, as in Rust.
-        Assert.Equal("20261220084529.123456+000", Cim.DatetimeToDmtf("2026-12-20T08:45:29.1234567Z"));
-        Assert.Equal("20261220084529.000000+000", Cim.DatetimeToDmtf("2026-12-20-x-y-zT08:45:29:99Z"));
-        Assert.Equal("20261220084529.000000+000", Cim.DatetimeToDmtf("2026-12-20T08:45:29-00:00"));
-        Assert.Equal("20261220084529.000000+999", Cim.DatetimeToDmtf("2026-12-20T08:45:29+16:39"));
-        Assert.Equal("2026-12-20T08:45:29.000000+16:39", Cim.DmtfToDatetime("20261220084529.000000+999"));
+        Assert.Equal("20261220084529.123456+000", CimXml.DatetimeToDmtf("2026-12-20T08:45:29.1234567Z"));
+        Assert.Equal("20261220084529.000000+000", CimXml.DatetimeToDmtf("2026-12-20-x-y-zT08:45:29:99Z"));
+        Assert.Equal("20261220084529.000000+000", CimXml.DatetimeToDmtf("2026-12-20T08:45:29-00:00"));
+        Assert.Equal("20261220084529.000000+999", CimXml.DatetimeToDmtf("2026-12-20T08:45:29+16:39"));
+        Assert.Equal("2026-12-20T08:45:29.000000+16:39", CimXml.DmtfToDatetime("20261220084529.000000+999"));
     }
 
     [Fact]
@@ -107,7 +108,7 @@ public partial class CimTests
     [Fact]
     public void PropertiesRoundtrip()
     {
-        var x = Cim.PropertiesXml(
+        var x = CimXml.PropertiesXml(
             "Create_INPUT",
             "http://r/Win32_Process",
             [
@@ -127,7 +128,7 @@ public partial class CimTests
     {
         var startup = Instance.New("Win32_ProcessStartup", "http://r/Win32_ProcessStartup")
             .With("PriorityClass", Value.Text("16384"));
-        var x = Cim.PropertiesXml(
+        var x = CimXml.PropertiesXml(
             "Create_INPUT",
             "http://r/Win32_Process",
             [("ProcessStartupInformation", new Value.InstanceValue(startup))]);
@@ -141,7 +142,7 @@ public partial class CimTests
     {
         var reference = Reference.New("root\\cimv2", "Win32_Service", [("Name", "a\"b")]);
         var nested = new Instance { ClassName = "N" }.With("V", Value.Text("1"));
-        var x = Cim.PropertiesXml(
+        var x = CimXml.PropertiesXml(
             "M_INPUT",
             "u",
             [

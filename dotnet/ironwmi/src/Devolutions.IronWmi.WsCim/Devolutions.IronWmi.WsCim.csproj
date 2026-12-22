@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>WMI over WS-Management: requests on classes and instances, CIM instances as XML, class definitions and request inspection.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.WsMan\Devolutions.IronWmi.WsMan.csproj" />
+    <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
+  </ItemGroup>
+
+</Project>

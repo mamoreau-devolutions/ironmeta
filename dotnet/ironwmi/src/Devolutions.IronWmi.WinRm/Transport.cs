@@ -1,0 +1,245 @@
+using Devolutions.IronWmi.WsMan;
+
+namespace Devolutions.IronWmi.WinRm;
+
+/// <summary>
+/// Sends WS-Management envelopes to one WinRM server, whatever they are about: WMI, PowerShell remoting. It opens and
+/// authenticates connections as needed, up to <see cref="WinRmOptions.MaxConnections"/>, and replaces the ones that are
+/// lost. Safe for concurrent use.
+/// </summary>
+public sealed class WinRmTransport : IAsyncDisposable, IDisposable
+{
+    private readonly object _gate = new();
+    private readonly Stack<Connection> _idle = new();
+    private readonly SemaphoreSlim _slots;
+    private readonly CancellationTokenSource _disposal = new();
+    private bool _disposed;
+
+    /// <summary>Connects nowhere yet: the first request, or <see cref="ConnectAsync"/>, does.</summary>
+    /// <exception cref="ArgumentException">The options contradict each other.</exception>
+    public WinRmTransport(WinRmOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        Options = options;
+        _slots = new SemaphoreSlim(options.MaxConnections);
+    }
+
+    public WinRmOptions Options { get; }
+
+    /// <summary>The address of the service, for the <c>a:To</c> of requests.</summary>
+    public string Endpoint => Options.Endpoint;
+
+    /// <summary>A message ID for a new request: a random <c>uuid:</c>.</summary>
+    public static string NewMessageId() => $"uuid:{Guid.NewGuid():D}";
+
+    /// <summary>
+    /// What the server on <paramref name="options"/> is, asked without authenticating, with a connection of its own. It
+    /// gives no details of the operating system then.
+    /// </summary>
+    /// <exception cref="WinRmException">The server refuses it.</exception>
+    public static async Task<Identity> IdentifyAsync(WinRmOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        // No authentication, so nothing to check of it.
+        (options with { Authentication = WinRmAuthentication.Basic }).Validate();
+        return Identity.Decode(await Connection.IdentifyAsync(options, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Makes sure that a connection is open and authenticated, to fail early. <see cref="SendAsync"/> does it otherwise.
+    /// </summary>
+    /// <inheritdoc cref="SendAsync" path="/exception"/>
+    public async Task ConnectAsync(CancellationToken cancellationToken = default)
+    {
+        using var linked = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        Connection? connection = null;
+        try
+        {
+            connection = TakeIdle() ?? await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(WinRmTransport));
+        }
+        finally
+        {
+            await LeaveAsync(connection).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Sends an envelope and returns that of the response, SOAP faults included: <see cref="Response.Body"/> throws for
+    /// them.
+    /// </summary>
+    /// <remarks>
+    /// A server closes connections that stay idle. When one turns out to be closed before any byte of the response, the
+    /// server did not process the request, which is sent once more on a new connection. A request that was canceled or
+    /// timed out loses its connection, and the server may have processed it.
+    /// </remarks>
+    /// <param name="envelope">The envelope, whose <c>a:To</c> is <see cref="Endpoint"/>.</param>
+    /// <param name="timeout">
+    /// The time to wait for the response, once connected; null for <see cref="WinRmOptions.RequestTimeout"/>.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <exception cref="WinRmException">The server refused the credentials, or its response is not a message.</exception>
+    /// <exception cref="IOException">The connection failed.</exception>
+    /// <exception cref="TimeoutException">The server did not answer in time.</exception>
+    /// <exception cref="System.Security.Authentication.AuthenticationException">
+    /// The server's certificate was refused, or, as <see cref="Devolutions.IronMeta.Security.SecurityContextException"/>,
+    /// the authentication failed.
+    /// </exception>
+    public async Task<string> SendAsync(
+        string envelope,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        using var linked = await EnterAsync(cancellationToken).ConfigureAwait(false);
+        Connection? connection = null;
+        try
+        {
+            while (TakeIdle() is { } idle)
+            {
+                connection = idle;
+                try
+                {
+                    return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
+                }
+                catch (ClosedBeforeReplyException)
+                {
+                    // Every idle connection may be closed: try them all, then a new one.
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                    connection = null;
+                }
+            }
+
+            connection = await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
+            return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(WinRmTransport));
+        }
+        finally
+        {
+            await LeaveAsync(connection).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string> SendAsync(
+        Connection connection,
+        string envelope,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        using var timer = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timer.CancelAfter(timeout ?? Options.RequestTimeout);
+        try
+        {
+            return await connection.SendAsync(envelope, timer.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{Endpoint} did not answer in time", e);
+        }
+    }
+
+    /// <summary>Waits for a slot; the result cancels when the caller does, or when the transport is disposed.</summary>
+    private async Task<CancellationTokenSource> EnterAsync(CancellationToken cancellationToken)
+    {
+        CancellationTokenSource linked;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposal.Token);
+        }
+
+        try
+        {
+            await _slots.WaitAsync(linked.Token).ConfigureAwait(false);
+            return linked;
+        }
+        catch (OperationCanceledException)
+        {
+            linked.Dispose();
+            ObjectDisposedException.ThrowIf(_disposal.IsCancellationRequested, this);
+            throw;
+        }
+    }
+
+    private Connection? TakeIdle()
+    {
+        lock (_gate)
+        {
+            return _idle.TryPop(out var connection) ? connection : null;
+        }
+    }
+
+    private async ValueTask LeaveAsync(Connection? connection)
+    {
+        try
+        {
+            if (connection is not null)
+            {
+                lock (_gate)
+                {
+                    if (connection.IsUsable && !_disposed)
+                    {
+                        _idle.Push(connection);
+                        return;
+                    }
+                }
+
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _slots.Release();
+        }
+    }
+
+    /// <summary>Closes the connections. Requests under way fail with <see cref="ObjectDisposedException"/>.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var connection in Close())
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The same, without waiting for anything.</summary>
+    public void Dispose()
+    {
+        foreach (var connection in Close())
+        {
+            // Not awaited: a stream may write to the network when it closes.
+            _ = connection.DisposeAsync().AsTask().ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+        }
+    }
+
+    private Connection[] Close()
+    {
+        Connection[] idle;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return [];
+            }
+
+            _disposed = true;
+            idle = [.. _idle];
+            _idle.Clear();
+        }
+
+        _disposal.Cancel();
+        return idle;
+    }
+}

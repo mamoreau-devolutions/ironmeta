@@ -1,0 +1,181 @@
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+
+namespace Devolutions.IronWmi.WinRm;
+
+/// <summary>How the client authenticates.</summary>
+public enum WinRmAuthentication
+{
+    /// <summary>SPNEGO: Kerberos when possible, otherwise NTLM.</summary>
+    Negotiate,
+
+    /// <summary>Kerberos only: <see cref="WinRmOptions.ServerName"/> must be the server's full name.</summary>
+    Kerberos,
+
+    /// <summary>NTLM only.</summary>
+    Ntlm,
+
+    /// <summary>
+    /// The user name and password with each request. The server must allow it, and the connection must be HTTPS unless
+    /// <see cref="WinRmOptions.AllowCleartextPassword"/> is set.
+    /// </summary>
+    Basic,
+}
+
+/// <summary>TLS settings. By default, the system must trust the server's certificate.</summary>
+public sealed record WinRmTlsOptions
+{
+    /// <summary>
+    /// Decides on the server's certificate instead of the result of the validation, which it receives. It may wait for
+    /// the user: the timeouts do not run meanwhile. Null to accept only a valid certificate.
+    /// </summary>
+    public RemoteCertificateValidationCallback? CertificateValidationCallback { get; init; }
+
+    /// <summary>Accepts any certificate. Insecure: for development and test labs only.</summary>
+    public bool TrustServerCertificate { get; init; }
+
+    /// <summary>Certificate authorities to trust besides the system's.</summary>
+    public X509Certificate2Collection? CertificateAuthorities { get; init; }
+
+    /// <summary>Trusts only <see cref="CertificateAuthorities"/>.</summary>
+    public bool ExcludeSystemRoots { get; init; }
+}
+
+/// <summary>Where a <see cref="WinRmTransport"/> connects, and how.</summary>
+public sealed record WinRmOptions
+{
+    /// <summary>The default port of WinRM over HTTP.</summary>
+    public const int HttpPort = 5985;
+
+    /// <summary>The default port of WinRM over HTTPS.</summary>
+    public const int HttpsPort = 5986;
+
+    /// <summary>
+    /// The server's name: the <c>Host</c> header, the service principal name (<c>HTTP/server</c>), and the name its
+    /// certificate must have. Kerberos needs the full name.
+    /// </summary>
+    public required string ServerName { get; init; }
+
+    /// <summary>Where to connect, when it is not <see cref="ServerName"/>: an address, or the end of a tunnel.</summary>
+    public string? Host { get; init; }
+
+    /// <summary>The port; null for 5985, or 5986 with <see cref="UseTls"/>.</summary>
+    public int? Port { get; init; }
+
+    /// <summary>
+    /// HTTPS, which then protects the messages. Without it, WinRM message encryption does, except with
+    /// <see cref="WinRmAuthentication.Basic"/>.
+    /// </summary>
+    public bool UseTls { get; init; }
+
+    public WinRmTlsOptions TlsOptions { get; init; } = new();
+
+    /// <summary>Opens the connections: directly over TCP by default.</summary>
+    public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
+
+    /// <summary>
+    /// Creates the security contexts; <c>SspiSecurityContextFactory.Instance</c> of
+    /// <c>Devolutions.IronMeta.Security</c> outside tests. Not needed for <see cref="WinRmAuthentication.Basic"/>.
+    /// </summary>
+    public ISecurityContextFactory? SecurityContextFactory { get; init; }
+
+    public WinRmAuthentication Authentication { get; init; }
+
+    /// <summary>The account. Null only with <see cref="UseCurrentUser"/>, or when the connector gives one.</summary>
+    public NetworkCredential? Credential { get; init; }
+
+    /// <summary>Authenticates as the current Windows user: see <see cref="ClientSecurityOptions.UseCurrentUser"/>.</summary>
+    public bool UseCurrentUser { get; init; }
+
+    /// <summary>The KDC or the KDC proxy: see <see cref="ClientSecurityOptions.KdcUrl"/>.</summary>
+    public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// Binds the authentication to the server's TLS certificate, which a server can require
+    /// (<c>CbtHardeningLevel</c> <c>Strict</c>).
+    /// </summary>
+    public bool ChannelBinding { get; init; } = true;
+
+    /// <summary>
+    /// The <c>tls-server-end-point</c> hash of the server's certificate, for when someone else does TLS to the server
+    /// (<see cref="ConnectedStream.IsTlsTerminated"/>) and the client knows the certificate all the same. It is the
+    /// SHA-256 thumbprint, or the SHA-384 or SHA-512 one of a certificate signed with that hash.
+    /// </summary>
+    public byte[]? TlsServerEndPointHash { get; init; }
+
+    /// <summary>Allows <see cref="WinRmAuthentication.Basic"/> on a connection on which the client does no TLS.</summary>
+    public bool AllowCleartextPassword { get; init; }
+
+    /// <summary>
+    /// The most connections at the same time; more requests wait. One by default: Devolutions Gateway's tokens open one
+    /// connection each. A client that waits for output with one request while it sends others needs two or more.
+    /// </summary>
+    public int MaxConnections { get; init; } = 1;
+
+    /// <summary>The time to connect, do TLS and authenticate.</summary>
+    public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The time to wait for a response, unless <see cref="WinRmTransport.SendAsync"/> is told another. More than the
+    /// <c>w:OperationTimeout</c> of the request, so that the server's own timeout comes first.
+    /// </summary>
+    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(90);
+
+    /// <summary>The largest response the client reads, in bytes.</summary>
+    public int MaxResponseSize { get; init; } = Http.MaxBody;
+
+    /// <summary>The path of the service; <c>/wsman</c> for WinRM.</summary>
+    public string Path { get; init; } = "/wsman";
+
+    public string UserAgent { get; init; } = "ironwmi";
+
+    /// <summary><see cref="Port"/>, or the default one.</summary>
+    public int PortOrDefault => Port ?? (UseTls ? HttpsPort : HttpPort);
+
+    /// <summary>The address of the service, for the <c>a:To</c> of requests: <c>http://server:5985/wsman</c>.</summary>
+    public string Endpoint => $"{(UseTls ? "https" : "http")}://{Authority}{Path}";
+
+    /// <summary>The <c>Host</c> header.</summary>
+    internal string Authority => string.Create(
+        System.Globalization.CultureInfo.InvariantCulture,
+        $"{(ServerName.Contains(':', StringComparison.Ordinal) && !ServerName.StartsWith('[') ? $"[{ServerName}]" : ServerName)}:{PortOrDefault}");
+
+    internal void Validate()
+    {
+        CheckHeaderText(ServerName, nameof(ServerName));
+        CheckHeaderText(Path, nameof(Path));
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxConnections, 1, nameof(MaxConnections));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxResponseSize, nameof(MaxResponseSize));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxResponseSize, Http.MaxBody, nameof(MaxResponseSize));
+        if (UserAgent.AsSpan().ContainsAny('\r', '\n'))
+        {
+            throw new ArgumentException("the user agent has a line break", nameof(UserAgent));
+        }
+
+        if (Authentication != WinRmAuthentication.Basic && SecurityContextFactory is null)
+        {
+            throw new ArgumentException($"{Authentication} needs a security context factory", nameof(SecurityContextFactory));
+        }
+    }
+
+    /// <summary>Nothing that ends the header or the request line.</summary>
+    private static void CheckHeaderText(string text, string name)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(text, name);
+        if (text.Any(c => c <= ' ' || c == 0x7F))
+        {
+            throw new ArgumentException("white space or a control character is not allowed", name);
+        }
+    }
+
+    /// <summary>What <see cref="object.ToString"/> shows: nothing of the credential or the KDC.</summary>
+    private bool PrintMembers(StringBuilder builder)
+    {
+        builder.Append($"{nameof(Endpoint)} = {Endpoint}, {nameof(Authentication)} = {Authentication}");
+        return true;
+    }
+}

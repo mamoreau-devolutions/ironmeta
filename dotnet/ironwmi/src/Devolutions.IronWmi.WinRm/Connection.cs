@@ -1,0 +1,396 @@
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Devolutions.IronWmi.WsMan;
+
+namespace Devolutions.IronWmi.WinRm;
+
+/// <summary>One authenticated HTTP connection, for one request at a time.</summary>
+internal sealed class Connection : IAsyncDisposable
+{
+    private const string SoapType = "application/soap+xml;charset=UTF-8";
+
+    /// <summary>The most round trips of an authentication; Kerberos and NTLM take one to three.</summary>
+    private const int MaxAuthenticationSteps = 8;
+
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private readonly WinRmOptions _options;
+    private readonly Stream _stream;
+    private ISecurityContext? _security;
+
+    /// <summary>The protocol of the message encryption; null when TLS protects the messages.</summary>
+    private Encryption.Protocol? _encryption;
+    private string? _basic;
+
+    private Connection(WinRmOptions options, Stream stream)
+    {
+        _options = options;
+        _stream = stream;
+    }
+
+    /// <summary>
+    /// False once the connection failed, the server announced that it closes it, or a request was abandoned half way:
+    /// its response would be read as that of the next one.
+    /// </summary>
+    public bool IsUsable { get; private set; } = true;
+
+    public static async ValueTask<Connection> OpenAsync(WinRmOptions options, CancellationToken cancellationToken)
+    {
+        using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+        Stream? stream = null;
+        Connection? connection = null;
+        try
+        {
+            var connected = await options.Connector
+                .ConnectAsync(options.Host ?? options.ServerName, options.PortOrDefault, timeout.Token)
+                .ConfigureAwait(false);
+            stream = connected.Stream;
+            byte[]? binding = null;
+            var isTls = connected.IsTlsTerminated;
+            if (options.UseTls && !isTls)
+            {
+                var tls = await Tls.ConnectAsync(stream, options.ServerName, options.TlsOptions, timeout).ConfigureAwait(false);
+                stream = tls;
+                binding = Binding(tls, options);
+                isTls = true;
+            }
+            else if (options is { ChannelBinding: true, TlsServerEndPointHash: { } hash } && isTls)
+            {
+                binding = [.. "tls-server-end-point:"u8, .. hash];
+            }
+
+            connection = new Connection(options, stream);
+            await connection.AuthenticateAsync(connected, isTls, binding, timeout.Token).ConfigureAwait(false);
+            return connection;
+        }
+        catch (Exception e)
+        {
+            if (connection is not null)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            else if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            if (timeout.HasExpired && e is (OperationCanceledException or IOException or ObjectDisposedException))
+            {
+                throw new TimeoutException($"connecting to {options.Endpoint} timed out", e);
+            }
+
+            throw;
+        }
+    }
+
+    private static byte[]? Binding(SslStream tls, WinRmOptions options)
+    {
+        if (!options.ChannelBinding || tls.RemoteCertificate is not { } certificate)
+        {
+            return null;
+        }
+
+        return ChannelBindings.TlsServerEndPoint(certificate.GetRawCertData());
+    }
+
+    private async ValueTask AuthenticateAsync(
+        ConnectedStream connected,
+        bool isTls,
+        byte[]? binding,
+        CancellationToken cancellationToken)
+    {
+        if (_options.Authentication == WinRmAuthentication.Basic)
+        {
+            // TLS that someone else does protects only a part of the way: it needs the option too.
+            if (!(_options.UseTls && !connected.IsTlsTerminated) && !_options.AllowCleartextPassword)
+            {
+                throw new InvalidOperationException(
+                    "Basic authentication would send the password in clear: use TLS, or allow it");
+            }
+
+            _basic = "Basic " + BasicCredential(connected.Credential ?? _options.Credential);
+            return;
+        }
+
+        var package = _options.Authentication switch
+        {
+            WinRmAuthentication.Kerberos => SecurityPackage.Kerberos,
+            WinRmAuthentication.Ntlm => SecurityPackage.Ntlm,
+            _ => SecurityPackage.Negotiate,
+        };
+
+        // Bare Kerberos tokens have a scheme of their own; bare NTLM ones go under Negotiate too.
+        var (scheme, protocol) = package == SecurityPackage.Kerberos
+            ? ("Kerberos", Encryption.Protocol.Kerberos)
+            : ("Negotiate", Encryption.Protocol.Spnego);
+        var security = new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = _options.Credential,
+            UseCurrentUser = _options.UseCurrentUser,
+            TargetName = $"HTTP/{_options.ServerName}",
+            KdcUrl = _options.KdcUrl,
+            ChannelBinding = binding,
+        };
+        _security = _options.SecurityContextFactory!.CreateClient(security.For(connected));
+        ReadOnlyMemory<byte> token = default;
+        for (var i = 0; i < MaxAuthenticationSteps; i++)
+        {
+            var step = await _security.StepAsync(token, cancellationToken).ConfigureAwait(false);
+            if (step.Token.IsEmpty && step.IsComplete)
+            {
+                break;
+            }
+
+            var reply = await ExchangeAsync(
+                [("Authorization", $"{scheme} {Convert.ToBase64String(step.Token.Span)}")],
+                ReadOnlyMemory<byte>.Empty,
+                cancellationToken).ConfigureAwait(false);
+            var answer = reply.AuthenticationToken(scheme);
+            if (reply.Status == 401)
+            {
+                if (_security.IsComplete || answer is null)
+                {
+                    throw i > 0 || reply.Offers(scheme)
+                        ? new WinRmException(WinRmError.AuthenticationFailed, "the server refused the credentials (401)", 401)
+                        : new WinRmException(WinRmError.AuthenticationNotOffered, $"the server does not offer {scheme}", 401);
+                }
+
+                token = answer;
+                continue;
+            }
+
+            if (reply.Status is < 200 or >= 300)
+            {
+                throw new WinRmException(
+                    WinRmError.HttpStatus,
+                    $"HTTP {reply.Status} during the authentication",
+                    reply.Status);
+            }
+
+            // Mutual authentication: the last token comes with the success.
+            if (answer is not null && !_security.IsComplete)
+            {
+                await _security.StepAsync(answer, cancellationToken).ConfigureAwait(false);
+            }
+
+            break;
+        }
+
+        if (!_security.IsComplete)
+        {
+            throw WinRmException.Protocol("the authentication did not complete");
+        }
+
+        _encryption = isTls ? null : protocol;
+    }
+
+    private static string BasicCredential(NetworkCredential? credential)
+    {
+        if (credential is null || string.IsNullOrEmpty(credential.UserName))
+        {
+            throw new InvalidOperationException("Basic authentication needs a credential with a user name");
+        }
+
+        var user = credential.Domain.Length > 0 ? $"{credential.Domain}\\{credential.UserName}" : credential.UserName;
+        if (user.Contains(':', StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Basic authentication cannot carry a user name with a colon");
+        }
+
+        var bytes = Encoding.UTF8.GetBytes($"{user}:{credential.Password}");
+        try
+        {
+            return Convert.ToBase64String(bytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
+    /// <summary>Sends an envelope and returns that of the response.</summary>
+    public async ValueTask<string> SendAsync(string envelope, CancellationToken cancellationToken)
+    {
+        var plain = Encoding.UTF8.GetBytes(envelope);
+        if (_encryption is not { } protocol)
+        {
+            var headers = new List<(string, string)> { ("Content-Type", SoapType) };
+            if (_basic is not null)
+            {
+                headers.Insert(0, ("Authorization", _basic));
+            }
+
+            return ReadPlain(await ExchangeAsync(headers, plain, cancellationToken).ConfigureAwait(false));
+        }
+
+        byte[] body;
+        try
+        {
+            var signature = _security!.Seal(default, plain, default);
+            body = Encryption.Encode(protocol, plain.Length, signature, plain);
+        }
+        catch
+        {
+            IsUsable = false;
+            throw;
+        }
+
+        var reply = await ExchangeAsync([("Content-Type", Encryption.ContentType(protocol))], body, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return ReadEncrypted(reply);
+        }
+        catch
+        {
+            // The sequence numbers may not match any more.
+            IsUsable = false;
+            throw;
+        }
+    }
+
+    private string ReadPlain(HttpReply reply)
+    {
+        if (reply.Status == 401)
+        {
+            IsUsable = false;
+            throw _basic is not null && !reply.Offers("Basic")
+                ? new WinRmException(WinRmError.AuthenticationNotOffered, "the server does not offer Basic", 401)
+                : new WinRmException(WinRmError.AuthenticationFailed, "the server refused the credentials (401)", 401);
+        }
+
+        // A fault comes with status 500 and an envelope.
+        if (!IsSoap(reply))
+        {
+            throw NoMessage(reply);
+        }
+
+        return Text(reply.Body);
+    }
+
+    private string ReadEncrypted(HttpReply reply)
+    {
+        if (reply.Header("content-type")?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            if (reply.Status == 401)
+            {
+                throw new WinRmException(WinRmError.AuthenticationFailed, "the server dropped the authentication (401)", 401);
+            }
+
+            throw IsSoap(reply)
+                ? new WinRmException(WinRmError.NotEncrypted, $"unencrypted HTTP {reply.Status} response", reply.Status)
+                : NoMessage(reply);
+        }
+
+        var part = Encryption.Decode(reply.Body);
+        var data = part.Sealed.ToArray();
+        _security!.Unseal(default, data, default, part.Signature.Span);
+        return Text(data.AsSpan(0, (int)Math.Min(data.Length, part.PlainLength)));
+    }
+
+    private static bool IsSoap(HttpReply reply) => reply.Body.Length > 0
+        && (reply.Status is >= 200 and < 300
+            || reply.Header("content-type")?.Contains("xml", StringComparison.OrdinalIgnoreCase) == true);
+
+    private static WinRmException NoMessage(HttpReply reply) =>
+        new(WinRmError.HttpStatus, $"HTTP {reply.Status} without a WS-Management message", reply.Status);
+
+    private static string Text(ReadOnlySpan<byte> body)
+    {
+        try
+        {
+            return StrictUtf8.GetString(body);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw WinRmException.Protocol("the response is not UTF-8");
+        }
+    }
+
+    private async ValueTask<HttpReply> ExchangeAsync(
+        IReadOnlyList<(string Name, string Value)> headers,
+        ReadOnlyMemory<byte> body,
+        CancellationToken cancellationToken)
+    {
+        var message = Http.Request(_options.Path, _options.Authority, _options.UserAgent, headers, body.Span);
+
+        // Not usable until the response was read: see IsUsable.
+        IsUsable = false;
+        try
+        {
+            await _stream.WriteAsync(message, cancellationToken).ConfigureAwait(false);
+            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException e)
+        {
+            throw new ClosedBeforeReplyException(e);
+        }
+        finally
+        {
+            if (_basic is not null)
+            {
+                CryptographicOperations.ZeroMemory(message);
+            }
+        }
+
+        var reply = await Http.ReadReplyAsync(_stream, _options.MaxResponseSize, cancellationToken).ConfigureAwait(false);
+        IsUsable = !reply.Closes;
+        return reply;
+    }
+
+    /// <summary>What a server is, asked on a new connection without authenticating.</summary>
+    public static async ValueTask<string> IdentifyAsync(WinRmOptions options, CancellationToken cancellationToken)
+    {
+        using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
+        Stream? stream = null;
+        try
+        {
+            var connected = await options.Connector
+                .ConnectAsync(options.Host ?? options.ServerName, options.PortOrDefault, timeout.Token)
+                .ConfigureAwait(false);
+            stream = connected.Stream;
+            if (options.UseTls && !connected.IsTlsTerminated)
+            {
+                stream = await Tls.ConnectAsync(stream, options.ServerName, options.TlsOptions, timeout).ConfigureAwait(false);
+            }
+
+            await using var connection = new Connection(options, stream);
+            var reply = await connection.ExchangeAsync(
+                [("WSMANIDENTIFY", "unauthenticated"), ("Content-Type", SoapType)],
+                Encoding.UTF8.GetBytes(Request.IdentifyEnvelope()),
+                timeout.Token).ConfigureAwait(false);
+            if (reply.Status == 401)
+            {
+                throw new WinRmException(
+                    WinRmError.AuthenticationFailed,
+                    "the server refuses Identify requests without authentication (401)",
+                    401);
+            }
+
+            return IsSoap(reply) ? Text(reply.Body) : throw NoMessage(reply);
+        }
+        catch (Exception e) when (timeout.HasExpired && e is (OperationCanceledException or IOException))
+        {
+            throw new TimeoutException($"{options.Endpoint} did not answer in time", e);
+        }
+        finally
+        {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        IsUsable = false;
+        _security?.Dispose();
+        await _stream.DisposeAsync().ConfigureAwait(false);
+    }
+}

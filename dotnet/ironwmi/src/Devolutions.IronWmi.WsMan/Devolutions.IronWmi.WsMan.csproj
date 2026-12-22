@@ -3,12 +3,16 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
-    <Description>WS-Management for WMI (WinRM): request envelopes, responses, CIM instances as XML, message encryption framing and request inspection.</Description>
+    <Description>WS-Management messages (WinRM): request envelopes, responses, faults and message encryption framing.</Description>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
-    <ProjectReference Include="..\Devolutions.IronWmi.Wmio\Devolutions.IronWmi.Wmio.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.WsCim" />
+    <InternalsVisibleTo Include="Devolutions.IronWmi.WinRm" />
   </ItemGroup>
 
 </Project>

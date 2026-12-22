@@ -70,6 +70,10 @@ picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"
 picky-asn1 = "0.10"
 
 [[example]]
+name = "wmi_test_server"
+required-features = ["dcom"]
+
+[[example]]
 name = "gateway_standin"
 required-features = ["dcom"]
 

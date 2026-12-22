@@ -1,9 +1,10 @@
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 
-namespace Devolutions.IronWmi.Tests.WsMan;
+namespace Devolutions.IronWmi.Tests.WsCim;
 
 public class SchemaTests
 {

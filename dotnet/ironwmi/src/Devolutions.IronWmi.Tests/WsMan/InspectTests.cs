@@ -1,3 +1,4 @@
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 
@@ -12,7 +13,7 @@ public class InspectTests
     [Fact]
     public void DuplicateBlocksAreRefused()
     {
-        var service = Request.WmiResourceUri("root\\cimv2", "Win32_Service");
+        var service = WmiRequest.WmiResourceUri("root\\cimv2", "Win32_Service");
         var get = Envelope(Request.Get(service, [("Name", "WinRM")]));
         var foreign = "<x:Action xmlns:x=\"urn:x\">http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</x:Action>";
         var smuggled = ReplaceFirst(get, "<a:Action", foreign + "<a:Action");
@@ -32,8 +33,8 @@ public class InspectTests
     [Fact]
     public void ADmtfCimUriNamesItsClass()
     {
-        var uri = $"{Inspect.CimResourcePrefix}Win32_Process";
-        var create = RequestInfo.Parse(Envelope(Request.Invoke(uri, [], "Create", [])));
+        var uri = $"{WmiInspect.CimResourcePrefix}Win32_Process";
+        var create = RequestInfo.Parse(Envelope(WmiRequest.Invoke(uri, [], "Create", [])));
         Assert.Equal(["Win32_Process"], create.Classes());
         Assert.Equal("root/cimv2", create.Namespace);
         var other = RequestInfo.Parse(Envelope(Request.Get(uri, [("__cimnamespace", "root/StandardCimv2")])));
@@ -42,18 +43,18 @@ public class InspectTests
         // Part of the namespace in the URI: the server serves Win32_Process of root/cimv2, which a class policy used not
         // to see (no class).
         var split = RequestInfo.Parse(Envelope(Request.Get(
-            $"{Inspect.CimResourcePrefix}cimv2/Win32_Process",
+            $"{WmiInspect.CimResourcePrefix}cimv2/Win32_Process",
             [("__cimnamespace", "root"), ("Handle", "4")])));
         Assert.Equal(["Win32_Process"], split.Classes());
         Assert.Equal("root/cimv2", split.Namespace);
 
         // The definition of a class names it in a selector, which a class policy used not to see.
-        var schema = RequestInfo.Parse(Envelope(Request.GetClass("root\\cimv2", "Win32_Process")));
+        var schema = RequestInfo.Parse(Envelope(WmiRequest.GetClass("root\\cimv2", "Win32_Process")));
         Assert.Equal(["Win32_Process"], schema.Classes());
         Assert.Equal("root/cimv2", schema.Namespace);
 
         // The bare prefix names no class.
-        var bare = RequestInfo.Parse(Envelope(Request.Get(Inspect.CimResourcePrefix)));
+        var bare = RequestInfo.Parse(Envelope(Request.Get(WmiInspect.CimResourcePrefix)));
         Assert.Null(bare.Class);
         Assert.Empty(bare.Classes());
     }
@@ -61,7 +62,7 @@ public class InspectTests
     [Fact]
     public void Operations()
     {
-        var service = Request.WmiResourceUri("root\\cimv2", "Win32_Service");
+        var service = WmiRequest.WmiResourceUri("root\\cimv2", "Win32_Service");
         var get = RequestInfo.Parse(Envelope(Request.Get(service, [("Name", "WinRM")])));
         Assert.Equal(new Operation(OperationKind.Get), get.Operation);
         Assert.Equal("Win32_Service", get.Class);
@@ -71,8 +72,8 @@ public class InspectTests
         Assert.Equal("http://proxy:5985/wsman", get.To);
         Assert.True(get.Operation.IsReadOnly);
 
-        var process = Request.WmiResourceUri("root\\cimv2", "Win32_Process");
-        var invoke = RequestInfo.Parse(Envelope(Request.Invoke(
+        var process = WmiRequest.WmiResourceUri("root\\cimv2", "Win32_Process");
+        var invoke = RequestInfo.Parse(Envelope(WmiRequest.Invoke(
             process,
             [],
             "Create",
@@ -82,14 +83,14 @@ public class InspectTests
         Assert.Equal(["Win32_Process"], invoke.Classes());
         Assert.False(invoke.Operation.IsReadOnly);
 
-        var environment = Request.WmiResourceUri("root\\cimv2", "Win32_Environment");
+        var environment = WmiRequest.WmiResourceUri("root\\cimv2", "Win32_Environment");
         var delete = RequestInfo.Parse(Envelope(Request.Delete(
             environment,
             [("Name", "X"), ("UserName", "<SYSTEM>")])));
         Assert.Equal(OperationKind.Delete, delete.Operation.Kind);
         Assert.Equal("<SYSTEM>", delete.Selector("UserName"));
 
-        var subscribe = RequestInfo.Parse(Envelope(Request.SubscribeWql(
+        var subscribe = RequestInfo.Parse(Envelope(WmiRequest.SubscribeWql(
             "root\\cimv2",
             "SELECT * FROM __InstanceCreationEvent WITHIN 1")));
         Assert.Equal(OperationKind.Subscribe, subscribe.Operation.Kind);
@@ -119,13 +120,13 @@ public class InspectTests
         {
             Options =
             [
-                WsOption.WmiInt("__ProviderArchitecture", 32),
+                WmiOption.Int("__ProviderArchitecture", 32),
                 WsOption.Typed("wmiarray:Tags", "a", "xs:string"),
                 WsOption.Typed("wmiarray:Tags", "b", "xs:string"),
             ],
         };
-        var process = Request.WmiResourceUri("root\\cimv2", "Win32_Process");
-        var invoke = Request.Invoke(process, [], "Create", []);
+        var process = WmiRequest.WmiResourceUri("root\\cimv2", "Win32_Process");
+        var invoke = WmiRequest.Invoke(process, [], "Create", []);
         var info = RequestInfo.Parse(invoke.Envelope(settings, "uuid:1"));
         Assert.Equal(("msftwinrm:UsePreciseArrays", "true"), info.Options[0]);
         Assert.Equal(4, info.Options.Count);
@@ -136,7 +137,7 @@ public class InspectTests
         // A later wmi: option replaces an earlier one, and moves to the end.
         Assert.Equal(
             [("B", "2"), ("A", "3")],
-            Inspect.WmiContext([("wmi:A", "1"), ("wmi:B", "2"), ("other", "x"), ("wmi:A", "3")]));
+            WmiInspect.WmiContext([("wmi:A", "1"), ("wmi:B", "2"), ("other", "x"), ("wmi:A", "3")]));
     }
 
     [Fact]
@@ -144,7 +145,7 @@ public class InspectTests
     {
         var obj = Reference.New("root\\cimv2", "Win32_Service", [("Name", "Winmgmt")]);
         var filter = new AssociationFilter { AssociationClass = "Win32_DependentService", Role = "Dependent" };
-        var request = Request.EnumerateAssociated("root\\cimv2", obj, AssociationKind.Associators, filter, 10);
+        var request = WmiRequest.EnumerateAssociated("root\\cimv2", obj, AssociationKind.Associators, filter, 10);
         var info = RequestInfo.Parse(Envelope(request));
         Assert.Equal(["Win32_Service", "Win32_DependentService"], info.Classes());
         var association = Assert.IsType<RequestFilter.Association>(info.Filter);
@@ -152,7 +153,7 @@ public class InspectTests
         Assert.Equal(obj.ToPath(), association.Object.ToPath());
         Assert.Equal(filter, association.Filter);
 
-        var references = Request.EnumerateAssociated(
+        var references = WmiRequest.EnumerateAssociated(
             "root\\cimv2",
             obj,
             AssociationKind.References,
@@ -162,7 +163,7 @@ public class InspectTests
         Assert.Equal(AssociationKind.References, read.Kind);
         Assert.Equal("Win32_DependentService", read.Filter.ResultClass);
 
-        var otherDialect = Request.Enumerate(Request.WmiResourceUri("root/cimv2", "*"), 1);
+        var otherDialect = Request.Enumerate(WmiRequest.WmiResourceUri("root/cimv2", "*"), 1);
         otherDialect.Body = "<n:Enumerate><w:Filter Dialect=\"urn:x\">a<b>c</b></w:Filter></n:Enumerate>";
         Assert.Equal(new RequestFilter.Other("urn:x", "ac"), RequestInfo.Parse(Envelope(otherDialect)).Filter);
     }
@@ -176,7 +177,7 @@ public class InspectTests
         Assert.Equal("not allowed <here>", fault.Reason);
         Assert.Equal(5U, fault.WsManCode);
 
-        var original = Envelope(Request.EnumerateWql("root\\cimv2", "SELECT * FROM Win32_Process", 5));
+        var original = Envelope(WmiRequest.EnumerateWql("root\\cimv2", "SELECT * FROM Win32_Process", 5));
         string[] filter = ["Body", "Enumerate", "Filter"];
         var rewritten = Inspect.ReplaceText(original, filter, "SELECT Name FROM Win32_Process WHERE Handle = '4'")!;
         var info = RequestInfo.Parse(rewritten);

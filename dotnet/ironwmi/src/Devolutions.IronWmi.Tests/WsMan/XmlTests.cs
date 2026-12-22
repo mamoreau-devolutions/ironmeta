@@ -1,4 +1,5 @@
 using Devolutions.IronMeta.Core;
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 

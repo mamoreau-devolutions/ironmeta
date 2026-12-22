@@ -1,4 +1,5 @@
 using Devolutions.IronMeta.Core;
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 
@@ -111,7 +112,7 @@ public class ResponseTests
 
         var timedOut = Envelope
             + "<s:Fault><s:Code><s:Value>s:Receiver</s:Value><s:Subcode><s:Value>w:TimedOut</s:Value></s:Subcode></s:Code><s:Reason><s:Text>timed out</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>";
-        var page = Response.Events(timedOut, "uuid:C9");
+        var page = WmiResponse.Events(timedOut, "uuid:C9");
         Assert.Empty(page.Items);
         Assert.Equal("uuid:C9", page.Context);
 
@@ -140,7 +141,7 @@ public class ResponseTests
         // Hexadecimal codes, and the message of a WMI error.
         var wmi = Envelope
             + "<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text>x</s:Text></s:Reason><s:Detail><f:WSManFault Code=\"0x80041002\"/><p:MSFT_WmiError><p:Message> Not found </p:Message></p:MSFT_WmiError></s:Detail></s:Fault></s:Body></s:Envelope>";
-        fault = Assert.Throws<WsManFaultException>(() => Response.Instance(wmi)).Fault;
+        fault = Assert.Throws<WsManFaultException>(() => WmiResponse.Instance(wmi)).Fault;
         Assert.Equal(0x80041002U, fault.WsManCode);
         Assert.Equal("Not found", fault.Message);
         Assert.Null(fault.Subcode);
@@ -156,14 +157,14 @@ public class ResponseTests
     public void InstancesAndOutputs()
     {
         var get = Envelope + "<p:Win32_Service xmlns:p=\"u\"><p:Name>WinRM</p:Name></p:Win32_Service></s:Body></s:Envelope>";
-        Assert.Equal("WinRM", Response.Instance(get).Text("name"));
+        Assert.Equal("WinRM", WmiResponse.Instance(get).Text("name"));
         var output = Envelope + "<p:Create_OUTPUT xmlns:p=\"u\"><p:ReturnValue>0</p:ReturnValue></p:Create_OUTPUT></s:Body></s:Envelope>";
-        Assert.Equal("0", Response.MethodOutput(output).Text("ReturnValue"));
-        Assert.Throws<WsManException>(() => Response.Instance(Envelope + "</s:Body></s:Envelope>"));
+        Assert.Equal("0", WmiResponse.MethodOutput(output).Text("ReturnValue"));
+        Assert.Throws<WsManException>(() => WmiResponse.Instance(Envelope + "</s:Body></s:Envelope>"));
         var created = Envelope
             + "<t:ResourceCreated><a:Address>x</a:Address><a:ReferenceParameters><w:ResourceURI>http://r/C</w:ResourceURI><w:SelectorSet><w:Selector Name=\"K\">1</w:Selector></w:SelectorSet></a:ReferenceParameters></t:ResourceCreated></s:Body></s:Envelope>";
-        Assert.Equal("C.K=\"1\"", Response.Created(created).ToPath());
-        Assert.Throws<WsManException>(() => Response.Created(Envelope + "</s:Body></s:Envelope>"));
+        Assert.Equal("C.K=\"1\"", WmiResponse.Created(created).ToPath());
+        Assert.Throws<WsManException>(() => WmiResponse.Created(Envelope + "</s:Body></s:Envelope>"));
     }
 
     [Theory]

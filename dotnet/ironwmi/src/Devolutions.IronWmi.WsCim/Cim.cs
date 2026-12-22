@@ -1,8 +1,9 @@
 using System.Globalization;
 using System.Text;
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsMan;
 
-namespace Devolutions.IronWmi.WsMan;
+namespace Devolutions.IronWmi.WsCim;
 
 /// <summary>A property value as WS-Management carries it: text, with no type unless the schema is known.</summary>
 public abstract partial record Value
@@ -115,7 +116,7 @@ public sealed record Instance
     public Reference? Reference { get; set; }
 
     /// <summary>An empty instance of <paramref name="className"/>, whose resource URI is <paramref name="resourceUri"/>
-    /// (see <see cref="Request.WmiResourceUri"/>), to fill with <see cref="With"/> and send as an embedded
+    /// (see <see cref="WmiRequest.WmiResourceUri"/>), to fill with <see cref="With"/> and send as an embedded
     /// instance.</summary>
     public static Instance New(string className, string resourceUri) =>
         new() { ClassName = className, ResourceUri = resourceUri };
@@ -221,7 +222,7 @@ public sealed record Reference
         new()
         {
             Address = Anonymous,
-            ResourceUri = Request.WmiResourceUri(ns, className),
+            ResourceUri = WmiRequest.WmiResourceUri(ns, className),
             Selectors = selectors is null ? [] : [.. selectors],
         };
 
@@ -315,7 +316,7 @@ public sealed record Reference
 }
 
 /// <summary>CIM instances as WS-Management XML ([MS-WSMV] 2.2.4.13, DSP0230).</summary>
-public static partial class Cim
+public static partial class CimXml
 {
     /// <summary>The namespace of <c>cim:Datetime</c> and <c>cim:Interval</c>.</summary>
     public const string CimCommon = "http://schemas.dmtf.org/wbem/wscim/1/common";
@@ -596,7 +597,7 @@ public abstract partial record Value
         switch (this)
         {
             case DateTimeValue datetime:
-                return Cim.DatetimeToDmtf(datetime.Content) is { } dmtf ? new CimValue.DateTime(dmtf) : null;
+                return CimXml.DatetimeToDmtf(datetime.Content) is { } dmtf ? new CimValue.DateTime(dmtf) : null;
             case IntervalValue interval:
                 return new CimValue.DateTime(interval.Content);
             case ReferenceValue reference:
@@ -628,7 +629,7 @@ public abstract partial record Value
                 _ => null,
             },
             CimBaseType.Char16 => CimText.Char16(trimmed) is { } c ? new CimValue.Char16(c) : null,
-            CimBaseType.DateTime => new CimValue.DateTime(Cim.DatetimeToDmtf(trimmed) ?? trimmed),
+            CimBaseType.DateTime => new CimValue.DateTime(CimXml.DatetimeToDmtf(trimmed) ?? trimmed),
             CimBaseType.Reference => new CimValue.Reference(text),
             CimBaseType.String => new CimValue.String(text),
             _ => null,
@@ -701,7 +702,7 @@ public abstract partial record Value
                     }
 
                     var className = instance.ClassName;
-                    var embedded = Instance.New(className, Request.WmiResourceUri(ns, className));
+                    var embedded = Instance.New(className, WmiRequest.WmiResourceUri(ns, className));
                     foreach (var (name, propertyValue) in instance.Properties())
                     {
                         if (propertyValue is null)
@@ -721,7 +722,7 @@ public abstract partial record Value
                 }
 
             case CimValue.DateTime datetime:
-                return Cim.DmtfToDatetime(datetime.Value) is { } text
+                return CimXml.DmtfToDatetime(datetime.Value) is { } text
                     ? new DateTimeValue(text)
                     : new TextValue(datetime.Value);
             case CimValue.Boolean b:

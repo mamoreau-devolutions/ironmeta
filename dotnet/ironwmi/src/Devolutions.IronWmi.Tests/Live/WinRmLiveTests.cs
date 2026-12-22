@@ -1,0 +1,128 @@
+using System.Net;
+using Devolutions.IronWmi.WinRm;
+using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
+using Devolutions.IronWmi.WsMan;
+using Xunit;
+
+namespace Devolutions.IronWmi.Tests.Live;
+
+/// <summary>
+/// The client against Windows, with the variables of the Rust tests: <c>IRONWMI_WINRM_SERVER</c> (the full name),
+/// <c>IRONWMI_WINRM_HTTPS_SERVER</c>, <c>IRONWMI_TEST_USER</c>, <c>IRONWMI_TEST_PASSWORD</c>, <c>IRONWMI_TEST_KDC</c>.
+/// </summary>
+public class WinRmLiveTests
+{
+    private static string Variable(string name)
+    {
+        var value = Environment.GetEnvironmentVariable(name);
+        Skip.If(string.IsNullOrEmpty(value), $"{name} is not set");
+        return value!;
+    }
+
+    private static WinRmOptions Options(string server = "IRONWMI_WINRM_SERVER")
+    {
+        var user = Variable("IRONWMI_TEST_USER").Split('\\', 2);
+        return new WinRmOptions
+        {
+            ServerName = Variable(server).Split(':')[0],
+            Credential = new NetworkCredential(user[^1], Variable("IRONWMI_TEST_PASSWORD"), user.Length > 1 ? user[0] : ""),
+        };
+    }
+
+    private static async Task CheckAsync(WinRmOptions options)
+    {
+        await using var client = new WinRmClient(options);
+        var os = Assert.Single(await client.QueryTypedAsync("SELECT * FROM Win32_OperatingSystem").ToListAsync());
+        Assert.IsType<CimValue.String>(os.Get("Caption"));
+        Assert.IsType<CimValue.DateTime>(os.Get("LastBootUpTime"));
+        Assert.IsType<CimValue.Uint32>(os.Get("NumberOfUsers"));
+    }
+
+    [SkippableTheory]
+    [InlineData(WinRmAuthentication.Ntlm)]
+    [InlineData(WinRmAuthentication.Negotiate)]
+    public async Task Http(WinRmAuthentication authentication) =>
+        await CheckAsync(Options() with { Authentication = authentication });
+
+    [SkippableTheory]
+    [InlineData(WinRmAuthentication.Kerberos)]
+    [InlineData(WinRmAuthentication.Negotiate)]
+    public async Task Kerberos(WinRmAuthentication authentication) => await CheckAsync(Options() with
+    {
+        Authentication = authentication,
+        KdcUrl = new Uri(Variable("IRONWMI_TEST_KDC")),
+    });
+
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Https(bool binding) => await CheckAsync(Options("IRONWMI_WINRM_HTTPS_SERVER") with
+    {
+        UseTls = true,
+        ChannelBinding = binding,
+        TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
+    });
+
+    [SkippableFact]
+    public async Task WrongPassword()
+    {
+        var options = Options();
+        await using var client = new WinRmClient(options with
+        {
+            Credential = new NetworkCredential("ironwmi-nobody", "wrong", options.Credential!.Domain),
+        });
+        var error = await Assert.ThrowsAsync<WinRmException>(() => client.ConnectAsync());
+        Assert.Equal(WinRmError.AuthenticationFailed, error.Error);
+    }
+
+    [SkippableFact]
+    public async Task Services()
+    {
+        await using var client = new WinRmClient(Options()) { BatchSize = 20, MaxEnvelopeSize = 65536 };
+        var services = await client.QueryTypedAsync("SELECT Name, StartName, State FROM Win32_Service").ToListAsync();
+        Assert.True(services.Count > 50);
+        Assert.Contains(services, s => Equals(s.Get("Name"), new CimValue.String("WinRM")));
+
+        // An early stop releases the enumeration; the client goes on.
+        await client.QueryAsync("SELECT * FROM Win32_Service").FirstAsync();
+        var spooler = await client.GetAsync("Win32_Service", [("Name", "WinRM")]);
+        Assert.Equal("Running", spooler.Text("State"));
+        var output = await client.InvokeTypedAsync("Win32_Service", [("Name", "WinRM")], "InterrogateService");
+        Assert.Equal("ReturnValue", output[0].Name);
+    }
+
+    [SkippableFact]
+    public async Task EmbeddedInstancesAndEvents()
+    {
+        await using var client = new WinRmClient(Options());
+        await using var events = await client.SubscribeAsync(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name = 'PING.EXE'");
+        var startup = Instance.New("Win32_ProcessStartup", WmiRequest.WmiResourceUri(client.Namespace, "Win32_ProcessStartup"))
+            .With("ShowWindow", Value.Text("0"));
+        var created = await client.InvokeAsync(
+            "Win32_Process",
+            null,
+            "Create",
+            [("CommandLine", Value.Text("ping.exe -n 8 127.0.0.1")), ("ProcessStartupInformation", new Value.InstanceValue(startup))]);
+        Assert.Equal("0", created.Text("ReturnValue"));
+        IReadOnlyList<Instance> found = [];
+        for (var i = 0; i < 5 && found.Count == 0; i++)
+        {
+            found = await events.NextAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.NotEmpty(found);
+        Assert.IsType<Value.InstanceValue>(found[0].Get("TargetInstance"));
+    }
+
+    [SkippableFact]
+    public async Task Faults()
+    {
+        await using var client = new WinRmClient(Options());
+        var fault = await Assert.ThrowsAsync<WsManFaultException>(
+            async () => await client.QueryAsync("SELECT * FROM Win32_NoSuchClass").ToListAsync());
+        Assert.NotEmpty(fault.Fault.Message!);
+        Assert.NotEmpty((await client.IdentifyAsync()).ProductVersion);
+    }
+}

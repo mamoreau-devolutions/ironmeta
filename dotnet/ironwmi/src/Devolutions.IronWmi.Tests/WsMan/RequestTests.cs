@@ -1,3 +1,4 @@
+using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 using Xunit;
 
@@ -9,16 +10,16 @@ public class RequestTests
     public void EnvelopeIsWellFormed()
     {
         var settings = new Settings("http://server:5985/wsman");
-        var request = Request.EnumerateWql("root\\cimv2", "SELECT * FROM Win32_Service WHERE Name = 'a<b'", 50);
+        var request = WmiRequest.EnumerateWql("root\\cimv2", "SELECT * FROM Win32_Service WHERE Name = 'a<b'", 50);
         Assert.Equal("http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/*", request.ResourceUri);
         var envelope = Xml.Parse(request.Envelope(settings, "uuid:00000000-0000-0000-0000-000000000001"));
         Assert.Equal(Actions.Enumerate, envelope.Path("Header", "Action")!.Text);
         Assert.Equal(
             "SELECT * FROM Win32_Service WHERE Name = 'a<b'",
             envelope.Path("Body", "Enumerate", "Filter")!.Text);
-        Assert.Equal(Request.WqlDialect, envelope.Path("Body", "Enumerate", "Filter")!.Attribute("Dialect"));
+        Assert.Equal(WmiRequest.WqlDialect, envelope.Path("Body", "Enumerate", "Filter")!.Attribute("Dialect"));
 
-        var get = Request.Get(Request.WmiResourceUri("root/cimv2", "Win32_Service"), [("Name", "Winmgmt")]);
+        var get = Request.Get(WmiRequest.WmiResourceUri("root/cimv2", "Win32_Service"), [("Name", "Winmgmt")]);
         envelope = Xml.Parse(get.Envelope(settings, "uuid:1"));
         var selector = envelope.Path("Header", "SelectorSet", "Selector")!;
         Assert.Equal(("Name", "Winmgmt"), (selector.Attribute("Name"), selector.Text));
@@ -28,7 +29,7 @@ public class RequestTests
     [Fact]
     public void EnvelopeBytesMatchRust()
     {
-        var get = Request.Get(Request.WmiResourceUri("root/cimv2", "Win32_Service"), [("Name", "Winmgmt")]);
+        var get = Request.Get(WmiRequest.WmiResourceUri("root/cimv2", "Win32_Service"), [("Name", "Winmgmt")]);
         Assert.Equal(
             "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
             + "xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\" xmlns:p=\"http://schemas.microsoft.com/wbem/wsman/1/wsman.xsd\" "
@@ -44,8 +45,8 @@ public class RequestTests
             + "</s:Header><s:Body></s:Body></s:Envelope>",
             get.Envelope(new Settings("http://server:5985/wsman"), "uuid:1"));
 
-        var settings = new Settings("http://h/wsman") { Options = [WsOption.WmiBool("Flag", true)] };
-        var invoke = Request.Invoke(
+        var settings = new Settings("http://h/wsman") { Options = [WmiOption.Bool("Flag", true)] };
+        var invoke = WmiRequest.Invoke(
             "http://r/Win32_Process",
             [("Handle", "4")],
             "Terminate",
@@ -80,13 +81,13 @@ public class RequestTests
             Request.Enumerate("http://r/X", 3).Body);
         Assert.Equal(
             "<e:Subscribe xmlns:e=\"http://schemas.xmlsoap.org/ws/2004/08/eventing\"><e:Delivery Mode=\"http://schemas.dmtf.org/wbem/wsman/1/wsman/Pull\"></e:Delivery><e:Expires>PT60.000S</e:Expires><w:Filter Dialect=\"http://schemas.microsoft.com/wbem/wsman/1/WQL\">SELECT * FROM __InstanceCreationEvent WITHIN 1</w:Filter></e:Subscribe>",
-            Request.SubscribeWqlExpiring("root\\cimv2", "SELECT * FROM __InstanceCreationEvent WITHIN 1", 60_000).Body);
+            WmiRequest.SubscribeWqlExpiring("root\\cimv2", "SELECT * FROM __InstanceCreationEvent WITHIN 1", 60_000).Body);
         Assert.Equal(
             "http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_Process",
-            Request.WmiResourceUri("\\root\\cimv2\\", "Win32_Process"));
+            WmiRequest.WmiResourceUri("\\root\\cimv2\\", "Win32_Process"));
 
-        var schema = Request.GetClass("root\\cimv2", "Win32_Process");
-        Assert.Equal(Request.CimXmlSchemaUri, schema.ResourceUri);
+        var schema = WmiRequest.GetClass("root\\cimv2", "Win32_Process");
+        Assert.Equal(WmiRequest.CimXmlSchemaUri, schema.ResourceUri);
         Assert.Equal([("__cimnamespace", "root/cimv2"), ("ClassName", "Win32_Process")], schema.Selectors);
         Assert.Equal(2, schema.Options.Count);
 
@@ -106,7 +107,7 @@ public class RequestTests
             renew.Headers);
         Assert.Equal([("A", "1")], renew.Selectors);
 
-        Assert.Equal("<p:C xmlns:p=\"u\"><p:A>1</p:A></p:C>", Request.Create("u", Cim.InstanceXml("C", "u", [("A", Value.Text("1"))])).Body);
+        Assert.Equal("<p:C xmlns:p=\"u\"><p:A>1</p:A></p:C>", Request.Create("u", CimXml.InstanceXml("C", "u", [("A", Value.Text("1"))])).Body);
         Assert.Equal(Actions.Put, Request.Put("u", [("A", "1")], "<x/>").Action);
         Assert.Equal(Actions.Delete, Request.Delete("u", [("A", "1")]).Action);
     }
@@ -119,11 +120,11 @@ public class RequestTests
         {
             Options =
             [
-                WsOption.WmiInt("__ProviderArchitecture", 32),
+                WmiOption.Int("__ProviderArchitecture", 32),
                 new WsOption("msftwinrm:UsePreciseArrays", "false"),
             ],
         };
-        var request = Request.Invoke(Request.WmiResourceUri("root/cimv2", "Win32_Process"), [], "Create", []);
+        var request = WmiRequest.Invoke(WmiRequest.WmiResourceUri("root/cimv2", "Win32_Process"), [], "Create", []);
         var envelope = Xml.Parse(request.Envelope(settings, "uuid:1"));
         var options = envelope.Path("Header", "OptionSet")!.ChildrenNamed("Option")
             .Select(o => (o.Attribute("Name"), o.Attribute("Type"), o.Text))
@@ -134,7 +135,7 @@ public class RequestTests
                 ("wmi:__ProviderArchitecture", "xs:int", "32"),
             ],
             options);
-        var plain = Request.Get(Request.WmiResourceUri("root/cimv2", "Win32_Service"));
+        var plain = Request.Get(WmiRequest.WmiResourceUri("root/cimv2", "Win32_Service"));
         Assert.DoesNotContain("OptionSet", plain.Envelope(new Settings("http://s/wsman"), "uuid:2"), StringComparison.Ordinal);
     }
 
@@ -158,14 +159,14 @@ public class RequestTests
             Wql = "SELECT * FROM A WHERE B < 1",
             ExpiresMs = 30_000,
         };
-        var body = Request.EnumerateWith(Request.WmiResourceUri("root/cimv2", "*"), options).Body;
+        var body = WmiRequest.EnumerateWith(WmiRequest.WmiResourceUri("root/cimv2", "*"), options).Body;
         Assert.Equal(
             "<n:Enumerate><n:Expires>PT30.000S</n:Expires><w:EnumerationMode>EnumerateEPR</w:EnumerationMode>"
-            + $"<w:Filter Dialect=\"{Request.WqlDialect}\">SELECT * FROM A WHERE B &lt; 1</w:Filter></n:Enumerate>",
+            + $"<w:Filter Dialect=\"{WmiRequest.WqlDialect}\">SELECT * FROM A WHERE B &lt; 1</w:Filter></n:Enumerate>",
             body);
         Assert.Equal(
             "<n:Enumerate><w:OptimizeEnumeration/><w:MaxElements>32</w:MaxElements><w:EnumerationMode>EnumerateObjectAndEPR</w:EnumerationMode></n:Enumerate>",
-            Request.EnumerateWith("u", new EnumerateOptions { Mode = EnumerationMode.ObjectsAndReferences }).Body);
+            WmiRequest.EnumerateWith("u", new EnumerateOptions { Mode = EnumerationMode.ObjectsAndReferences }).Body);
     }
 
     [Fact]

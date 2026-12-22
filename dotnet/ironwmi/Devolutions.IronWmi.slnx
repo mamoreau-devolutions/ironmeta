@@ -5,6 +5,9 @@
   <Folder Name="/ironwmi/">
     <Project Path="src/Devolutions.IronWmi.Wmio/Devolutions.IronWmi.Wmio.csproj" />
     <Project Path="src/Devolutions.IronWmi.WsMan/Devolutions.IronWmi.WsMan.csproj" />
+    <Project Path="src/Devolutions.IronWmi.WsCim/Devolutions.IronWmi.WsCim.csproj" />
+    <Project Path="src/Devolutions.IronWmi.WinRm/Devolutions.IronWmi.WinRm.csproj" />
+    <Project Path="src/Devolutions.IronWmi/Devolutions.IronWmi.csproj" />
     <Project Path="src/Devolutions.IronWmi.Tests/Devolutions.IronWmi.Tests.csproj" />
   </Folder>
 </Solution>

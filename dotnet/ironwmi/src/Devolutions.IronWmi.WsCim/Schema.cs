@@ -1,6 +1,7 @@
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsMan;
 
-namespace Devolutions.IronWmi.WsMan;
+namespace Devolutions.IronWmi.WsCim;
 
 /// <summary>A property or a method parameter.</summary>
 public sealed record PropertySchema
@@ -242,7 +243,7 @@ public sealed record TypedInstance
     }
 }
 
-/// <summary>Class definitions in CIM-XML (DSP0201), as WinRM returns them for <see cref="Request.GetClass"/>, and the
+/// <summary>Class definitions in CIM-XML (DSP0201), as WinRM returns them for <see cref="WmiRequest.GetClass"/>, and the
 /// typing of <see cref="Instance"/> values with them.</summary>
 public static class Schema
 {
@@ -288,7 +289,7 @@ public static class Schema
         return null;
     }
 
-    /// <summary>The class definition in the response of <see cref="Request.GetClass"/>.</summary>
+    /// <summary>The class definition in the response of <see cref="WmiRequest.GetClass"/>.</summary>
     /// <exception cref="WsManException">The response is a fault, or holds no well-formed class.</exception>
     public static ClassSchema DecodeClass(string document)
     {
