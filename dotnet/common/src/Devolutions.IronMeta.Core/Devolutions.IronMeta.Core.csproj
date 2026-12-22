@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
-    <Description>Shared primitives of the ironmeta protocol libraries: bounds-checked binary readers and writers.</Description>
+    <Description>Shared primitives of the ironmeta protocol libraries: bounds-checked binary readers and writers, and the authentication interface.</Description>
   </PropertyGroup>
 
 </Project>

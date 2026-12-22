@@ -46,7 +46,7 @@ internal sealed class ServerSspiContext : SspiContext
 
         _isNegotiate = options.Package == SecurityPackage.Negotiate;
         _accounts = options.Accounts;
-        _channelBindings = ChannelBindings.Encode(options.ChannelBinding);
+        _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
         _requireChannelBinding = options.RequireChannelBinding;
         _requirements = AllocateMemory | (options.DceStyle ? UseDceStyle : 0);
 

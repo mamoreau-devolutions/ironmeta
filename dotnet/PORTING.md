@@ -28,9 +28,15 @@ its Rust module (`login7.rs` becomes `Login7.cs`).
 ## Design
 
 - **Layers as in Rust.** PDUs and connection sequences do no I/O; the client drives them over a `Stream`.
-- **`Devolutions.IronMeta.Core`** has the cursors (`WireReader`, `WireWriter`). Add there only what two projects need.
-- **`Devolutions.IronMeta.Security`** is the only place that calls `Devolutions.Sspi`. Protocol code depends on
-  `ISecurityContext`, never on the package.
+- **`Devolutions.IronMeta.Core`** has the cursors (`WireReader`, `WireWriter`) and the authentication interface
+  (`ISecurityContext`, its options and `ISecurityContextFactory`, in the namespace `Devolutions.IronMeta.Security`). It has
+  no native code. Add there only what two projects need.
+- **`Devolutions.IronMeta.Security`** implements that interface, and is the only place that calls `Devolutions.Sspi`, whose
+  native files need special handling on some platforms. The PDU, connector, server and proxy projects reference `Core`
+  only, and take an `ISecurityContext` or an `ISecurityContextFactory`. Only the client package (`Devolutions.<Project>`),
+  the command-line tool and the tests reference `Security`.
+- **Every platform.** The libraries run on Windows, macOS, Linux, iOS and Android, also with NativeAOT: assume no desktop
+  system.
 - **Hostile input never crashes.** Whatever a peer sends fails with `WireFormatException` (or a protocol exception derived
   from it): no `IndexOutOfRangeException`, no unbounded allocation from a length field, no unbounded recursion. Every fix
   of the Rust bug hunts applies here too: port its test.

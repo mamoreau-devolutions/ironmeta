@@ -98,7 +98,7 @@ public sealed class ChannelBindingsTests
 
         // It comes as a whole SEC_CHANNEL_BINDINGS, with the application data after the header.
         Assert.Equal(native[32..], ChannelBindings.TlsServerEndPoint(certificate));
-        Assert.Equal(native, ChannelBindings.Encode(ChannelBindings.TlsServerEndPoint(certificate)));
+        Assert.Equal(native, NativeChannelBindings.Encode(ChannelBindings.TlsServerEndPoint(certificate)));
     }
 
     private static X509Certificate2 CreateCertificate(string algorithm, string hash)

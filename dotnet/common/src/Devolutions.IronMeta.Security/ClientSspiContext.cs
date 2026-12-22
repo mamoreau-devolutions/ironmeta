@@ -40,7 +40,7 @@ internal sealed class ClientSspiContext : SspiContext
 
         _package = options.Package;
         _targetName = options.TargetName;
-        _channelBindings = ChannelBindings.Encode(options.ChannelBinding);
+        _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
         IsConfidential = options.Encrypt;
         _requirements = AllocateMemory | MutualAuth;
         if (options.Sign || options.Encrypt)
