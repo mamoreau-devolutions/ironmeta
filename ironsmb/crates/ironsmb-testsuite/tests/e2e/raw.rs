@@ -8,7 +8,7 @@ use std::time::Duration;
 use ironsmb_tokio::connector::codec::{SessionCrypto, open_frame};
 use ironsmb_tokio::connector::{KdcClient, Negotiator, SessionSetup, SessionStep};
 use ironsmb_tokio::pdu::{
-    Command, Header, Message, RequestBody, ResponseBody, chain_compound, transport_frame, transport_frame_len,
+    Command, Header, Message, NtStatus, RequestBody, ResponseBody, chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{ClientConfig, ConnectionInfo, Credentials};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -18,7 +18,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 pub(crate) struct RawClient {
     stream: TcpStream,
-    info: ConnectionInfo,
+    pub(crate) info: ConnectionInfo,
     crypto: Option<SessionCrypto>,
     pub(crate) session_id: u64,
     next_message_id: u64,
@@ -79,6 +79,29 @@ impl RawClient {
         header.session_id = self.session_id;
         self.next_message_id += 1;
         header
+    }
+
+    /// Sends a request in clear, unsigned.
+    pub(crate) async fn send_clear(&mut self, header: Header, body: RequestBody) {
+        let message = Message::request(header, body).encode().expect("encode");
+        write(&mut self.stream, &message).await;
+    }
+
+    /// Starts authenticating new sessions, none to the end, until the server refuses one; returns how many it took.
+    pub(crate) async fn start_sessions(&mut self, credentials: &Credentials, most: usize) -> usize {
+        for started in 0..most {
+            let mut setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient)).expect("setup");
+            let request = setup.start().expect("first token");
+            let mut header = self.header(Command::SessionSetup);
+            header.session_id = 0;
+            self.send_clear(header, RequestBody::SessionSetup(request)).await;
+            let response = self.receive().await.expect("a response").remove(0);
+            if response.header.status != NtStatus::MORE_PROCESSING_REQUIRED {
+                assert_eq!(response.header.status, NtStatus::INSUFFICIENT_RESOURCES);
+                return started;
+            }
+        }
+        most
     }
 
     /// Sends the requests as one encrypted chain, in the session of this client whatever their headers say.

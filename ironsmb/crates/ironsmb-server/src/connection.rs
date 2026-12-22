@@ -18,8 +18,8 @@ use ironsmb_pdu::oplock::OplockBreakResponse;
 use ironsmb_pdu::{
     COMPRESSION_PROTOCOL_ID, Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId,
     FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, OutputBufferResponse, ReadRequest, RequestBody,
-    ResponseBody, SecurityMode, SessionSetupFlags, UNSOLICITED_MESSAGE_ID, chain_compound, split_compound,
-    transport_frame, transport_frame_len,
+    ResponseBody, SecurityMode, SequenceWindow, SessionSetupFlags, UNSOLICITED_MESSAGE_ID, chain_compound,
+    split_compound, transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -366,7 +366,8 @@ pub(crate) struct Connection {
     pub(crate) pipe_wake: Arc<Notify>,
     /// Local address of the connection, reported as the server's network interface.
     pub(crate) local_addr: Option<SocketAddr>,
-    credits: u32,
+    /// The message ids the client may use: its credits.
+    window: SequenceWindow,
     /// Sessions logged off by the current frame, removed once its responses are sealed.
     pub(crate) logged_off: Vec<u64>,
     /// Identifies the connection in the lock table.
@@ -570,7 +571,7 @@ impl Connection {
             negotiated: None,
             preauth: PreauthHash::default(),
             sessions: HashMap::new(),
-            credits: 1,
+            window: SequenceWindow::default(),
             logged_off: Vec::new(),
         }
     }
@@ -990,7 +991,7 @@ impl Connection {
             .filter(|header| header.command() != Some(Command::Cancel))
             .map(|header| u32::from(header.credit_charge.max(1)))
             .sum();
-        if charged > self.credits {
+        if charged > self.window.credits() {
             return Err(Disconnect("requests beyond the credits granted"));
         }
         self.in_compound = messages.len() > 1;
@@ -1075,11 +1076,11 @@ impl Connection {
     /// The credits granted with the response to `header`, whose charge its request already spent.
     fn grant_credits(&mut self, header: &Header) -> u16 {
         let requested = u32::from(header.credits.max(1));
-        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.credits));
-        if self.credits + grant == 0 {
+        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.window.credits()));
+        if self.window.credits() + grant == 0 {
             grant = 1;
         }
-        self.credits += grant;
+        self.window.grant(grant);
         u16::try_from(grant).unwrap_or(u16::MAX)
     }
 
@@ -1123,11 +1124,14 @@ impl Connection {
         }
         // [MS-SMB2] 3.3.5.2.3: a request spends the credits it is charged (CANCEL spends none); a client spending
         // credits it was not granted is ended, so it cannot pile up requests (pending ones especially).
-        let charge = u32::from(header.credit_charge.max(1));
-        if charge > self.credits {
-            return Err(Disconnect("a request beyond the credits granted"));
+        // The message ids it takes must be granted, and new.
+        if !self.window.take(header.message_id, header.credit_charge) {
+            return Err(Disconnect("a message id not granted, or used before"));
         }
-        self.credits -= charge;
+        // [MS-SMB2] 3.3.5.2.6.
+        if command.is_none() {
+            return Err(Disconnect("unknown command"));
+        }
         if self.negotiated.is_none() && command != Some(Command::Negotiate) {
             return Err(Disconnect("request before NEGOTIATE"));
         }
@@ -1136,6 +1140,29 @@ impl Connection {
             None => Err(Fail::Status(NtStatus::INVALID_PARAMETER)),
             Some(_) if related && state.failed.is_some() => {
                 Err(Fail::Status(state.failed.unwrap_or(NtStatus::INVALID_PARAMETER)))
+            }
+            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload.
+            Some(body)
+                if body.credit_charge() > header.credit_charge.max(1)
+                    && self.negotiated.as_ref().is_some_and(|n| n.dialect >= Dialect::SMB_2_1) =>
+            {
+                Err(Fail::Status(NtStatus::INVALID_PARAMETER))
+            }
+            // [MS-SMB2] 3.3.5.2.4: nothing to sign a NEGOTIATE with.
+            Some(RequestBody::Negotiate(_)) if signed => Err(Fail::Status(NtStatus::INVALID_PARAMETER)),
+            // [MS-SMB2] 3.3.5.15, 3.3.5.18, 3.3.5.19, 3.3.5.20: no response larger than `MaxTransactSize`.
+            Some(
+                body @ (RequestBody::Ioctl(_)
+                | RequestBody::QueryDirectory(_)
+                | RequestBody::QueryInfo(_)
+                | RequestBody::ChangeNotify(_)
+                | RequestBody::SetInfo(_)),
+            ) if self
+                .negotiated
+                .as_ref()
+                .is_some_and(|n| body.payload_size() > n.max_io as usize) =>
+            {
+                Err(Fail::Status(NtStatus::INVALID_PARAMETER))
             }
             Some(body) => self.check_and_dispatch(raw, &header, body, encrypted, signed, state),
         };
@@ -1307,7 +1334,11 @@ impl Connection {
         if needs_session {
             let session = self
                 .channel_session(header.session_id)
-                .filter(|s| s.is_valid())
+                // [MS-SMB2] 3.3.5.2.9: these three go on during a reauthentication.
+                .filter(|s| {
+                    let goes_on = matches!(body, RequestBody::Logoff | RequestBody::Close(_) | RequestBody::Lock(_));
+                    s.is_valid() || (goes_on && s.is_reauthenticating())
+                })
                 .ok_or(NtStatus::USER_SESSION_DELETED)?;
             let needs_tree = !matches!(body, RequestBody::Logoff | RequestBody::TreeConnect(_));
             if needs_tree {

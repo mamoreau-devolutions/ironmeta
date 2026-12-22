@@ -375,21 +375,6 @@ pub struct RawResponse {
     pub encrypted: bool,
 }
 
-/// The largest of what a request sends and what its response may carry, for its credit charge.
-fn payload_size(body: &RequestBody) -> usize {
-    let len = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-    match body {
-        RequestBody::Read(r) => len(r.length),
-        RequestBody::Write(w) => w.data.len(),
-        RequestBody::Ioctl(i) => i.input.len().max(len(i.max_output_response)),
-        RequestBody::QueryDirectory(q) => len(q.output_buffer_length),
-        RequestBody::ChangeNotify(c) => len(c.output_buffer_length),
-        RequestBody::QueryInfo(q) => q.input.len().max(len(q.output_buffer_length)),
-        RequestBody::SetInfo(s) => s.buffer.len(),
-        _ => 0,
-    }
-}
-
 /// An authenticated session.
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -588,7 +573,7 @@ impl Session {
         encrypt: bool,
         flags: HeaderFlags,
     ) -> Result<RawResponse> {
-        let payload_size = payload_size(&body);
+        let payload_size = body.payload_size();
         let response = self
             .send_with_flags(body, tree_id, encrypt, payload_size, flags)
             .await?;

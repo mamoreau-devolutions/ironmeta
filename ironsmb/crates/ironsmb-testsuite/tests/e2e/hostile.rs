@@ -1,10 +1,13 @@
 //! Clients that break the rules on purpose, against the test server.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use ironsmb_tokio::connector::{KdcClient, SessionSetup};
 use ironsmb_tokio::pdu::{
-    Capabilities, Command, Dialect, Header, Message, NegotiateRequest, RequestBody, SecurityMode, chain_compound,
+    Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, Header, Message,
+    NegotiateRequest, NtStatus, QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, chain_compound,
     transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, Error, OpenOptions};
@@ -44,17 +47,20 @@ async fn receive(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(frame)
 }
 
-/// A connection that negotiated SMB 3.0.2 (one credit granted).
-async fn negotiated(fixture: &Fixture) -> TcpStream {
-    let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
-    let negotiate = RequestBody::Negotiate(NegotiateRequest {
+fn negotiate() -> RequestBody {
+    RequestBody::Negotiate(NegotiateRequest {
         security_mode: SecurityMode::SIGNING_ENABLED,
         capabilities: Capabilities::LARGE_MTU,
         client_guid: [7; 16],
         dialects: vec![Dialect::SMB_3_0_2],
         contexts: Vec::new(),
-    });
-    send(&mut stream, &request(0, 1, negotiate)).await;
+    })
+}
+
+/// A connection that negotiated SMB 3.0.2 (one credit granted).
+async fn negotiated(fixture: &Fixture) -> TcpStream {
+    let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
+    send(&mut stream, &request(0, 1, negotiate())).await;
     receive(&mut stream).await.expect("NEGOTIATE response");
     stream
 }
@@ -137,4 +143,121 @@ async fn forged_responses_are_refused() {
     forging.store(true, Ordering::SeqCst);
     let result = file.read_at(0, 4).await;
     assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+}
+
+async fn raw_session(fixture: &Fixture) -> RawClient {
+    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    client.authenticate(&credentials()).await;
+    client
+}
+
+/// Sends one encrypted request and returns the status of its response.
+async fn status(client: &mut RawClient, header: Header, body: RequestBody) -> NtStatus {
+    client.send_encrypted(vec![(header, body)]).await;
+    client.receive().await.expect("a response")[0].header.status
+}
+
+/// [MS-SMB2] 3.3.5.2.3: a message id is good for one request; a replayed one ends the connection.
+#[tokio::test]
+async fn a_replayed_message_id_ends_the_connection() {
+    let fixture = Fixture::start().await;
+    let mut client = raw_session(&fixture).await;
+    let header = client.header(Command::Echo);
+    let first = status(&mut client, header.clone(), RequestBody::Echo).await;
+    assert_eq!(first, NtStatus::SUCCESS);
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_none(), "the same message again");
+}
+
+/// [MS-SMB2] 3.3.5.2.5: a request pays for the payload it moves.
+#[tokio::test]
+async fn undercharged_requests_are_refused() {
+    let fixture = Fixture::start().await;
+    let mut client = raw_session(&fixture).await;
+    for (charge, expected) in [(1, NtStatus::INVALID_PARAMETER), (2, NtStatus::NETWORK_NAME_DELETED)] {
+        // It has no tree: that is what the server says once the charge is right.
+        let mut header = client.header(Command::Read);
+        header.credit_charge = charge;
+        let body = RequestBody::Read(ReadRequest {
+            length: 65537,
+            ..ReadRequest::default()
+        });
+        assert_eq!(status(&mut client, header, body).await, expected, "{charge} credits");
+    }
+}
+
+/// [MS-SMB2] 3.3.5.18: no directory listing larger than `MaxTransactSize`.
+#[tokio::test]
+async fn responses_are_not_larger_than_negotiated() {
+    let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        max_io_size: 65536,
+        ..config
+    })
+    .await;
+    let mut client = raw_session(&fixture).await;
+    let mut header = client.header(Command::QueryDirectory);
+    header.credit_charge = 2;
+    let body = RequestBody::QueryDirectory(QueryDirectoryRequest {
+        output_buffer_length: 65537,
+        ..QueryDirectoryRequest::default()
+    });
+    assert_eq!(status(&mut client, header, body).await, NtStatus::INVALID_PARAMETER);
+}
+
+/// [MS-SMB2] 3.3.5.2.9: CLOSE, LOCK and LOGOFF go on while the session reauthenticates.
+#[tokio::test]
+async fn closes_go_on_during_a_reauthentication() {
+    let fixture = Fixture::start().await;
+    let mut client = raw_session(&fixture).await;
+    let mut setup = SessionSetup::new(&client.info, &credentials(), Arc::new(KdcClient)).expect("setup");
+    let request = setup.start().expect("first token");
+    let header = client.header(Command::SessionSetup);
+    let started = status(&mut client, header, RequestBody::SessionSetup(request)).await;
+    assert_eq!(started, NtStatus::MORE_PROCESSING_REQUIRED);
+    // It has no tree: the CLOSE gets past the session, a CREATE does not.
+    let header = client.header(Command::Close);
+    let close = RequestBody::Close(CloseRequest {
+        flags: CloseFlags::empty(),
+        file_id: FileId::default(),
+    });
+    assert_eq!(status(&mut client, header, close).await, NtStatus::NETWORK_NAME_DELETED);
+    let header = client.header(Command::Create);
+    let create = RequestBody::Create(CreateRequest::default());
+    assert_eq!(
+        status(&mut client, header, create).await,
+        NtStatus::USER_SESSION_DELETED
+    );
+}
+
+/// Sessions nobody authenticated do not pile up on a connection.
+#[tokio::test]
+async fn sessions_being_set_up_are_limited() {
+    let fixture = Fixture::start().await;
+    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    let started = client.start_sessions(&credentials(), 200).await;
+    assert!((1..200).contains(&started), "{started}");
+}
+
+/// [MS-SMB2] 3.3.5.2.6: a command that does not exist ends the connection.
+#[tokio::test]
+async fn an_unknown_command_ends_the_connection() {
+    let fixture = Fixture::start().await;
+    let mut stream = negotiated(&fixture).await;
+    let mut message = request(1, 1, RequestBody::Echo);
+    message[12] = 0x50;
+    send(&mut stream, &message).await;
+    assert!(receive(&mut stream).await.is_none());
+}
+
+/// [MS-SMB2] 3.3.5.2.4: a NEGOTIATE that claims to be signed is refused.
+#[tokio::test]
+async fn a_signed_negotiate_is_refused() {
+    let fixture = Fixture::start().await;
+    let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
+    let mut message = request(0, 1, negotiate());
+    message[FLAGS_OFFSET] |= 0x08;
+    send(&mut stream, &message).await;
+    let response = receive(&mut stream).await.expect("a response");
+    let response = Message::decode_response(&response).expect("decode");
+    assert_eq!(response.header.status, NtStatus::INVALID_PARAMETER);
 }

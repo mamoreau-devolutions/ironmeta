@@ -273,6 +273,14 @@ impl Connection {
         }
 
         let session_id = if header.session_id == 0 {
+            let authenticating = self
+                .sessions
+                .iter()
+                .filter(|(_, s)| s.keys.is_none() && s.channels.contains_key(&self.id))
+                .count();
+            if authenticating >= MAX_AUTHENTICATING {
+                return Err(NtStatus::INSUFFICIENT_RESOURCES.into());
+            }
             let acceptor = Acceptor::new(&self.config).map_err(|e| {
                 debug!(%e, "failed to create the security context");
                 NtStatus::INSUFFICIENT_RESOURCES
@@ -2356,6 +2364,9 @@ pub(crate) fn close_lost_durable(
         finish_open(locks, changes, oplocks, parked.owner.file, parked.open);
     }
 }
+
+/// Sessions a connection may be setting up at the same time: they cost memory before anybody authenticated.
+const MAX_AUTHENTICATING: usize = 64;
 
 /// The longest a version 2 durable handle waits for its client ([MS-SMB2] 3.3.5.9.10).
 const MAX_DURABLE_TIMEOUT: Duration = Duration::from_secs(300);

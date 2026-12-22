@@ -20,6 +20,7 @@ mod session;
 mod status;
 mod transform;
 mod tree;
+mod window;
 
 pub use create::{
     CloseFlags, CloseRequest, CloseResponse, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, FileId,
@@ -50,3 +51,4 @@ pub use transform::{
     TransformHeader,
 };
 pub use tree::{ShareCapabilities, ShareFlags, ShareType, TreeConnectRequest, TreeConnectResponse};
+pub use window::SequenceWindow;

@@ -9,12 +9,14 @@ use ironsmb_pdu::fscc::fsctl;
 use ironsmb_pdu::{
     Capabilities, CipherId, Command, Dialect, ErrorResponse, FLAGS_OFFSET, FrameKind, HashAlgorithm, Header,
     HeaderFlags, IoctlResponse, Message, NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus, ReadCursor,
-    RequestBody, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags, SessionSetupRequest,
+    RequestBody, ResponseBody, SecurityMode, SequenceWindow, SessionFlags, SessionSetupFlags, SessionSetupRequest,
     SessionSetupResponse, ValidateNegotiateInfoResponse, chain_compound, split_compound,
 };
 
 /// Credits a client may hold at once.
 const MAX_CREDITS: u32 = 512;
+/// Sessions a client may be setting up at the same time: they cost memory before anybody authenticated.
+const MAX_AUTHENTICATING: usize = 64;
 
 /// One step of an inbound authentication.
 #[derive(Debug)]
@@ -160,7 +162,8 @@ pub struct Terminator {
     sessions: HashMap<u64, InSession>,
     next_session_id: u64,
     next_async_id: u64,
-    credits: u32,
+    /// The message ids the client may use: its credits.
+    window: SequenceWindow,
     /// The session a SESSION_SETUP being answered created.
     pending_session: Option<u64>,
 }
@@ -187,7 +190,7 @@ impl Terminator {
             sessions: HashMap::new(),
             next_session_id: 0x0000_1000_0000_0041,
             next_async_id: 1,
-            credits: 1,
+            window: SequenceWindow::default(),
             pending_session: None,
         }
     }
@@ -239,7 +242,7 @@ impl Terminator {
                 charged = charged.saturating_add(u32::from(header.credit_charge.max(1)));
             }
         }
-        if charged > self.credits {
+        if charged > self.window.credits() {
             return Err("requests beyond the credits granted");
         }
         for raw in messages {
@@ -261,6 +264,12 @@ impl Terminator {
                 });
                 continue;
             }
+            if !self.window.take(header.message_id, header.credit_charge) {
+                return Err("a message id not granted, or used before");
+            }
+            if header.command().is_none() {
+                return Err("unknown command");
+            }
             let credits = self.grant(&header);
             let body = match Message::decode_request(raw) {
                 Ok(message) => message.body,
@@ -274,6 +283,18 @@ impl Terminator {
                     continue;
                 }
             };
+            // [MS-SMB2] 3.3.5.2.5: the charge covers the payload.
+            if body.credit_charge() > header.credit_charge.max(1)
+                && self.negotiated.is_some_and(|n| n.dialect >= Dialect::SMB_2_1)
+            {
+                events.push(Event::Send(self.error(
+                    &header,
+                    credits,
+                    NtStatus::INVALID_PARAMETER,
+                    encrypted,
+                )?));
+                continue;
+            }
             match self.local(raw, &header, &body, encrypted) {
                 Local::Answer(result) => {
                     let logoff = matches!(body, RequestBody::Logoff) && result.is_ok();
@@ -303,14 +324,12 @@ impl Terminator {
     }
 
     fn grant(&mut self, header: &Header) -> u16 {
-        let charge = u32::from(header.credit_charge.max(1));
-        self.credits = self.credits.saturating_sub(charge);
         let requested = u32::from(header.credits.max(1));
-        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.credits));
-        if self.credits + grant == 0 {
+        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.window.credits()));
+        if self.window.credits() + grant == 0 {
             grant = 1;
         }
-        self.credits += grant;
+        self.window.grant(grant);
         u16::try_from(grant).unwrap_or(u16::MAX)
     }
 
@@ -460,6 +479,9 @@ impl Terminator {
             return Err(NtStatus::REQUEST_NOT_ACCEPTED);
         }
         let session_id = if header.session_id == 0 {
+            if self.sessions.values().filter(|s| s.keys.is_none()).count() >= MAX_AUTHENTICATING {
+                return Err(NtStatus::INSUFFICIENT_RESOURCES);
+            }
             let id = self.next_session_id;
             self.next_session_id += 1;
             let authenticator = (self.config.authenticator)().map_err(|e| {

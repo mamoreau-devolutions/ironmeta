@@ -39,6 +39,26 @@ pub enum RequestBody {
 }
 
 impl RequestBody {
+    /// The largest of what the request sends and what its response may carry, in bytes.
+    pub fn payload_size(&self) -> usize {
+        let len = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        match self {
+            Self::Read(r) => len(r.length),
+            Self::Write(w) => w.data.len(),
+            Self::Ioctl(i) => i.input.len().max(len(i.max_output_response)),
+            Self::QueryDirectory(q) => len(q.output_buffer_length),
+            Self::ChangeNotify(c) => len(c.output_buffer_length),
+            Self::QueryInfo(q) => q.input.len().max(len(q.output_buffer_length)),
+            Self::SetInfo(s) => s.buffer.len(),
+            _ => 0,
+        }
+    }
+
+    /// The credits the request costs when the connection has multi-credit requests ([MS-SMB2] 3.1.5.2).
+    pub fn credit_charge(&self) -> u16 {
+        u16::try_from(self.payload_size().saturating_sub(1) / 65536 + 1).unwrap_or(u16::MAX)
+    }
+
     pub fn command(&self) -> Command {
         match self {
             Self::Negotiate(_) => Command::Negotiate,

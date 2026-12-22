@@ -908,3 +908,54 @@ fn path_prefixes_hold_for_dfs_names() {
         "as it is for another share"
     );
 }
+
+/// [MS-SMB2] 3.3.5.2.3: a message id is good for one request.
+#[tokio::test]
+async fn reoriginate_ends_clients_that_replay_a_message() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, _) = raw_client(proxy).await;
+    let header = client.header(Command::Echo);
+    client.send_encrypted(vec![(header.clone(), RequestBody::Echo)]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_none(), "the same message again");
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// [MS-SMB2] 3.3.5.2.5: a request pays for the payload it moves.
+#[tokio::test]
+async fn reoriginate_refuses_undercharged_requests() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (mut client, tree) = raw_client(proxy).await;
+    let header = on_tree(&mut client, tree, Command::Read, false);
+    let body = RequestBody::Read(ReadRequest {
+        length: 65537,
+        ..ReadRequest::default()
+    });
+    client.send_encrypted(vec![(header, body)]).await;
+    assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::INVALID_PARAMETER]);
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// Sessions nobody authenticated do not pile up in the proxy.
+#[tokio::test]
+async fn reoriginate_limits_sessions_being_set_up() {
+    let backend = backend(|c| c).await;
+    let policy = Policy::new().allow_any_share();
+    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
+    let started = client
+        .start_sessions(&credentials(PROXY_USER, PROXY_PASSWORD), 200)
+        .await;
+    assert!((1..200).contains(&started), "{started}");
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
