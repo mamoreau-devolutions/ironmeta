@@ -55,6 +55,13 @@ SQL Server ends a session when a TLS record does not hold exactly one TDS packet
 at once and is never larger than a record: 16,383 bytes, or 16,368 with MARS, whatever `Packet Size` asks for. On Android,
 `SslStream` cuts writes at 2,048 bytes, so packets are no larger there. The test server refuses anything else.
 
+### Named pipes
+
+An instance of this computer given without a port is reached through its named pipe first, then TCP. SQL Server always has
+that pipe for local clients, even with TCP/IP and Named Pipes off, as SQL Server Express is installed. SQL Browser is not
+needed. SqlClient uses shared memory there, whose protocol is not public: `lpc:` means the pipe too. `np:` names a pipe of any
+computer. All of it needs Windows.
+
 ## Reading a stream of tokens
 
 `TokenDecoder.Decode` throws `IncompleteDataException` when a token is not all there, and `WireFormatException` when it is

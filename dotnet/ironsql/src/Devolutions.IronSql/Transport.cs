@@ -102,9 +102,18 @@ internal sealed partial class StreamTransport(Stream stream, Stream connection, 
             // It was going away anyway.
         }
 
-        if (!ReferenceEquals(stream, connection))
+        if (ReferenceEquals(stream, connection))
+        {
+            return;
+        }
+
+        try
         {
             stream.Dispose(); // Only its keys are left.
+        }
+        catch (ObjectDisposedException)
+        {
+            // TLS flushes the connection when it closes, which a closed pipe does not accept.
         }
     }
 
