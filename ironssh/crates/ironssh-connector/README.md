@@ -17,7 +17,7 @@ The sans-I/O SSH client sequence. Implemented so far:
 - Strict key exchange (`kex-strict-c-v00@openssh.com`), `ext-info-c` and the server's `server-sig-algs`
   ([RFC 8308]), rekeying started by either side.
 - OpenSSH client configuration files (`SshConfig`, `ssh_config(5)`): `Host` sections with wildcards and
-  negation, first value wins, `%h` / `%n` / `%p` / `%r` tokens; `SshConfig::resolve(host)` gives a
+  negation (case-sensitive), quoting and escapes as OpenSSH's, first value wins, `%h` / `%n` / `%p` / `%r` tokens; `SshConfig::resolve(host)` gives a
   `HostConfig` (host name, port, user, identity and certificate files, `ProxyJump`, known hosts files,
   keepalives, algorithm lists, ...), and `HostConfig::apply` sets what maps onto `Config` (algorithm lists
   with the `+` / `-` / `^` modifiers, `PreferredAuthentications`, `GSSAPIAuthentication`, keepalives,
@@ -25,8 +25,9 @@ The sans-I/O SSH client sequence. Implemented so far:
   OpenSSH does, 16 levels deep at most); `Match` takes `all`, `host` (against
   the `HostName` set so far, as OpenSSH's does), `originalhost`, `user` and `localuser` (case-sensitive,
   against the users of a `MatchContext` given to `resolve_with`: the remote user is the caller's, else `User`
-  so far, else the local one), `tagged` (against `Tag` so far, else the caller's tag), and `canonical` /
-  `final` (which bring about a second pass, matching `Host` against the host name, and hold only in it), each
+  so far, else the local one), `tagged` (against the caller's tag, else `Tag` so far), `final`
+  (which brings about a second pass, matching `Host` against the host name, and holds only in it) and
+  `canonical` (which holds in it too), each
   negatable with `!`; a `Match exec` is reported and its section skipped.
 - `ServerConnector`: a sans-I/O SSH server for tests (every key exchange method of the client, Ed25519,
   ECDSA and RSA host keys, OpenSSH host certificates (`host_certificates`, offered first as OpenSSH's sshd

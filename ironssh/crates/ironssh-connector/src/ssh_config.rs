@@ -1,12 +1,12 @@
 //! OpenSSH client configuration files (`~/.ssh/config`, `ssh_config(5)`): the options of a host, and their
 //! application to a [`Config`].
 //!
-//! Supported: `Host` sections with `*` / `?` wildcards and `!` negation (case-insensitive), `Keyword value` and
+//! Supported: `Host` sections with `*` / `?` wildcards and `!` negation (case-sensitive, as in OpenSSH; `Match host` is not), `Keyword value` and
 //! `Keyword=value`, double-quoted arguments, comments, and the first-value-wins rule. The `%h`, `%n`, `%p`,
 //! `%r` and `%%` tokens are expanded in `HostName`, `IdentityFile`, `CertificateFile` and
 //! `UserKnownHostsFile`; a leading `~` is left to the caller, which knows the home directory. `Match` takes
 //! `all`, `host`, `originalhost`, `user`, `localuser`, `tagged` (with `Tag`; see [`MatchContext`]), and
-//! `canonical` / `final` (a second pass); a `Match` with another criterion (`exec`) is skipped with a warning, as are keywords this module does not know. `Include` is
+//! `final` (a second pass) and `canonical` (which holds in it); a `Match` with another criterion (`exec`) is skipped with a warning, as are keywords this module does not know. `Include` is
 //! followed by [`SshConfig::parse_with_includes`].
 
 use crate::known_hosts::wildcard_match;
@@ -49,9 +49,12 @@ enum CriterionKind {
     User(Vec<String>),
     /// Against the local user.
     LocalUser(Vec<String>),
-    /// Against the tag: `Tag` from the sections before, else the caller's.
+    /// Against the tag: the caller's, else `Tag` from the sections before.
     Tagged(Vec<String>),
-    /// `canonical` and `final`: hold in the second pass only, which their presence brings about.
+    /// `canonical`: holds in the second pass only, which it does not bring about (OpenSSH makes one after
+    /// canonicalizing the host name, which this module does not do).
+    Canonical,
+    /// `final`: holds in the second pass only, which its presence brings about, unless negated.
     Final,
 }
 
@@ -63,7 +66,7 @@ pub struct MatchContext<'a> {
     pub user: Option<&'a str>,
     /// The local user name.
     pub local_user: Option<&'a str>,
-    /// The tag given on the command line (`ssh -P tag`), for `Match tagged` when no `Tag` is set.
+    /// The tag given on the command line (`ssh -P tag`), for `Match tagged`, which wins over `Tag`.
     pub tag: Option<&'a str>,
 }
 
@@ -76,8 +79,14 @@ fn parse_criteria(args: &[String]) -> Result<Vec<Criterion>, String> {
             Some(name) => (true, name),
             None => (false, arg.as_str()),
         };
+        // The patterns are the next argument, or follow a `=`.
+        let (name, inline) = match name.split_once('=') {
+            Some((name, patterns)) => (name, Some(patterns)),
+            None => (name, None),
+        };
         let mut list = |name: &str| {
-            args.next()
+            inline
+                .or_else(|| args.next().map(String::as_str))
                 .map(|patterns| patterns.split(',').map(str::to_owned).collect::<Vec<_>>())
                 .ok_or_else(|| format!("`Match {name}` without patterns"))
         };
@@ -88,9 +97,18 @@ fn parse_criteria(args: &[String]) -> Result<Vec<Criterion>, String> {
             "user" => CriterionKind::User(list(name)?),
             "localuser" => CriterionKind::LocalUser(list(name)?),
             "tagged" => CriterionKind::Tagged(list(name)?),
-            "canonical" | "final" => CriterionKind::Final,
+            "canonical" => CriterionKind::Canonical,
+            "final" => CriterionKind::Final,
             other => return Err(format!("`Match {other}` is not supported: section skipped")),
         };
+        if inline.is_some()
+            && matches!(
+                kind,
+                CriterionKind::All | CriterionKind::Canonical | CriterionKind::Final
+            )
+        {
+            return Err(format!("`Match {name}` takes no argument: section skipped"));
+        }
         criteria.push(Criterion { negated, kind });
     }
     if criteria.is_empty() {
@@ -109,6 +127,7 @@ enum Keyword {
     CertificateFile,
     IdentitiesOnly,
     ProxyJump,
+    ProxyCommand,
     UserKnownHostsFile,
     StrictHostKeyChecking,
     ServerAliveInterval,
@@ -136,6 +155,7 @@ impl Keyword {
             "certificatefile" => Self::CertificateFile,
             "identitiesonly" => Self::IdentitiesOnly,
             "proxyjump" => Self::ProxyJump,
+            "proxycommand" => Self::ProxyCommand,
             "userknownhostsfile" => Self::UserKnownHostsFile,
             "stricthostkeychecking" => Self::StrictHostKeyChecking,
             "serveraliveinterval" => Self::ServerAliveInterval,
@@ -172,14 +192,15 @@ pub struct SshConfigWarning {
 /// The options of one host, as [`SshConfig::resolve`] gives them. `None` (or empty) means not set.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostConfig {
-    /// The name to connect to (`HostName`), or the host as given.
+    /// The name to connect to (`HostName`, or the host as given), in lower case.
     pub host_name: String,
     pub port: Option<u16>,
     pub user: Option<String>,
     pub identity_files: Vec<String>,
     pub certificate_files: Vec<String>,
     pub identities_only: Option<bool>,
-    /// `ProxyJump`: jump hosts in order (`[user@]host[:port]`), or empty (also for `none`).
+    /// `ProxyJump`: jump hosts in order (`[user@]host[:port]`, without the `ssh://` they may have), or empty (also
+    /// for `none`, and when a `ProxyCommand`, `none` or not, comes first).
     pub proxy_jump: Vec<String>,
     pub user_known_hosts_files: Vec<String>,
     /// `yes`, `no`, `ask`, `accept-new` or `off`, as written.
@@ -310,9 +331,14 @@ impl Parser {
                 }
                 _ => match Keyword::parse(&keyword) {
                     Some(_) if args.is_empty() => warn(format!("`{keyword}` without a value")),
-                    Some(keyword) => {
+                    Some(parsed) => {
+                        if parsed == Keyword::ProxyCommand
+                            && !args.first().is_some_and(|command| command.eq_ignore_ascii_case("none"))
+                        {
+                            warn("`ProxyCommand` is not supported: no command runs".to_owned());
+                        }
                         if let Some(section) = self.sections.last_mut() {
-                            section.options.push((keyword, args));
+                            section.options.push((parsed, args));
                         }
                     }
                     None => warn(format!("`{keyword}` is not supported: ignored")),
@@ -377,7 +403,7 @@ impl SshConfig {
             if section
                 .patterns
                 .as_ref()
-                .is_some_and(|patterns| !patterns_match(patterns, host))
+                .is_some_and(|patterns| !patterns_match_case(patterns, host))
             {
                 continue;
             }
@@ -392,7 +418,7 @@ impl SshConfig {
                         .map(String::as_str)
                 };
                 let remote_user = context.user.or_else(|| set(Keyword::User)).or(context.local_user);
-                let tag = set(Keyword::Tag).or(context.tag);
+                let tag = context.tag.or_else(|| set(Keyword::Tag));
                 let name_matches = |patterns: &[String], name: Option<&str>| {
                     name.is_some_and(|name| patterns_match_case(patterns, name))
                 };
@@ -403,8 +429,12 @@ impl SshConfig {
                         CriterionKind::OriginalHost(patterns) => patterns_match(patterns, original),
                         CriterionKind::User(patterns) => name_matches(patterns, remote_user),
                         CriterionKind::LocalUser(patterns) => name_matches(patterns, context.local_user),
-                        CriterionKind::Tagged(patterns) => name_matches(patterns, tag),
-                        CriterionKind::Final => final_pass,
+                        CriterionKind::Tagged(patterns) => match tag {
+                            // `Match tagged ""` holds without a tag, and no pattern does (OpenSSH 10).
+                            None | Some("") => patterns.iter().all(String::is_empty),
+                            Some(tag) => patterns_match_case(patterns, tag),
+                        },
+                        CriterionKind::Canonical | CriterionKind::Final => final_pass,
                     };
                     matched != criterion.negated
                 });
@@ -416,6 +446,10 @@ impl SshConfig {
                 *applies = true;
             }
             for (keyword, args) in &section.options {
+                // The first pass settled the host name.
+                if final_pass && *keyword == Keyword::HostName {
+                    continue;
+                }
                 if keyword.accumulates() || !values.iter().any(|(k, _)| k == keyword) {
                     values.push((*keyword, args));
                 }
@@ -434,18 +468,18 @@ impl SshConfig {
     pub fn resolve_with(&self, host: &str, context: &MatchContext<'_>) -> HostConfig {
         let mut values: Vec<(Keyword, &[String])> = Vec::new();
         self.pass(host, host, context, false, &mut values);
-        // `Match canonical` / `Match final` ask for a second pass over every section, as OpenSSH's does (with
-        // no hostname canonicalization here, both hold in that pass only). It matches `Host` against the host
+        // `Match final` asks for a second pass over every section, as OpenSSH's does (`Match
+        // canonical` holds in it too). It matches `Host` against the host
         // name the first pass found; the values of the first pass stay first.
         let wants_final = self.sections.iter().any(|section| {
             section
                 .criteria
                 .iter()
                 .flatten()
-                .any(|criterion| criterion.kind == CriterionKind::Final)
+                .any(|criterion| criterion.kind == CriterionKind::Final && !criterion.negated)
         });
         if wants_final {
-            let host_name = host_name(&values, host);
+            let host_name = host_name(&values, host).to_ascii_lowercase();
             self.pass(&host_name, host, context, true, &mut values);
         }
         let first = |keyword: Keyword| values.iter().find(|(k, _)| *k == keyword).map(|(_, args)| *args);
@@ -453,8 +487,8 @@ impl SshConfig {
         let flag = |keyword| word(keyword).and_then(|value| parse_flag(&value));
         let number = |keyword| word(keyword).and_then(|value| value.parse::<u64>().ok());
 
-        let host_name =
-            word(Keyword::HostName).map_or_else(|| host.to_owned(), |name| expand(&name, host, host, None, None));
+        // In lower case, as OpenSSH connects to it and expands `%h`; `%n` stays as given.
+        let host_name = host_name(&values, host).to_ascii_lowercase();
         let port = word(Keyword::Port).and_then(|port| port.parse().ok());
         let user = context.user.map(str::to_owned).or_else(|| word(Keyword::User));
         let expand_path = |path: &str| expand(path, host, &host_name, port, user.as_deref());
@@ -481,7 +515,17 @@ impl SshConfig {
             identities_only: flag(Keyword::IdentitiesOnly),
             proxy_jump: word(Keyword::ProxyJump)
                 .filter(|jump| !jump.eq_ignore_ascii_case("none"))
-                .map(|jump| jump.split(',').map(str::to_owned).collect())
+                .filter(|_| {
+                    // The two exclude each other: the first one set wins.
+                    let proxy = |(keyword, _): &&(Keyword, &[String])| {
+                        matches!(keyword, Keyword::ProxyJump | Keyword::ProxyCommand)
+                    };
+                    values
+                        .iter()
+                        .find(proxy)
+                        .is_some_and(|(keyword, _)| *keyword == Keyword::ProxyJump)
+                })
+                .map(|jump| jump.split(',').map(jump_host).collect())
                 .unwrap_or_default(),
             user_known_hosts_files: first(Keyword::UserKnownHostsFile)
                 .map(|paths| paths.iter().map(|path| expand_path(path)).collect())
@@ -655,44 +699,45 @@ fn split_line(line: &str) -> Option<(String, Result<Vec<String>, String>)> {
     Some((keyword, split_args(rest)))
 }
 
-/// Whitespace-separated arguments, with double quotes around arguments that contain spaces.
+/// Whitespace-separated arguments, split as OpenSSH does: single or double quotes anywhere in an argument keep
+/// its spaces, `\\` takes a following quote or backslash literally (and a space outside quotes) and stands for itself
+/// otherwise, and `#` at the start of an argument begins a comment.
 fn split_args(text: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut chars = text.chars().peekable();
     loop {
         while chars.next_if(|c| c.is_whitespace()).is_some() {}
-        let Some(&first) = chars.peek() else {
-            return Ok(args);
-        };
-        if first == '#' {
+        if matches!(chars.peek(), None | Some('#')) {
             return Ok(args);
         }
         let mut arg = String::new();
-        if first == '"' {
-            chars.next();
-            loop {
-                match chars.next() {
-                    Some('"') => break,
-                    Some(c) => arg.push(c),
-                    None => return Err("unterminated quote".to_owned()),
-                }
+        let mut quote = None;
+        while let Some(c) = chars.next_if(|c| quote.is_some() || !c.is_whitespace()) {
+            match c {
+                '\\' => arg.push(
+                    chars
+                        .next_if(|&next| matches!(next, '\'' | '"' | '\\') || (quote.is_none() && next == ' '))
+                        .unwrap_or(c),
+                ),
+                '\'' | '"' if quote.is_none() => quote = Some(c),
+                _ if quote == Some(c) => quote = None,
+                _ => arg.push(c),
             }
-        } else {
-            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
-                arg.push(c);
-            }
+        }
+        if quote.is_some() {
+            return Err("unterminated quote".to_owned());
         }
         args.push(arg);
     }
 }
 
-/// Whether `host` matches a `Host` pattern list: one positive pattern matches and no negated one does.
+/// Whether `host` matches a `Match host` pattern list, whatever its case: one positive pattern matches and no negated one does.
 fn patterns_match(patterns: &[String], host: &str) -> bool {
     let patterns: Vec<String> = patterns.iter().map(|pattern| pattern.to_ascii_lowercase()).collect();
     patterns_match_case(&patterns, &host.to_ascii_lowercase())
 }
 
-/// [`patterns_match`], case-sensitive: user names (as OpenSSH compares them).
+/// [`patterns_match`], case-sensitive: `Host` patterns, user names and tags (as OpenSSH compares them).
 fn patterns_match_case(patterns: &[String], name: &str) -> bool {
     let mut matched = false;
     for pattern in patterns {
@@ -742,6 +787,17 @@ fn expand(text: &str, original: &str, host_name: &str, port: Option<u16>, user: 
     expanded
 }
 
+/// One host of `ProxyJump`: `[user@]host[:port]`, also as an `ssh://` URI.
+fn jump_host(jump: &str) -> String {
+    match jump.get(..6) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("ssh://") => {
+            let rest = jump.get(6..).unwrap_or_default();
+            rest.strip_suffix('/').unwrap_or(rest).to_owned()
+        }
+        _ => jump.to_owned(),
+    }
+}
+
 fn parse_flag(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "yes" | "true" => Some(true),
@@ -773,7 +829,8 @@ fn parse_time(value: &str) -> Option<u64> {
     (!value.is_empty()).then_some(total)
 }
 
-/// `RekeyLimit`'s first argument: bytes with an optional `K`, `M` or `G` suffix; `default`, and 0 as OpenSSH
+/// `RekeyLimit`'s first argument: bytes with an optional `K`, `M` or `G` suffix, and then maybe a fraction
+/// (`1.5G`); `default`, and 0 as OpenSSH
 /// reads it, are `None`.
 fn parse_size(value: &str) -> Option<u64> {
     let multiplier = match value.chars().last()?.to_ascii_uppercase() {
@@ -788,11 +845,21 @@ fn parse_size(value: &str) -> Option<u64> {
     } else {
         value.get(..value.len() - 1)?
     };
-    digits
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(multiplier)
-        .filter(|&size| size > 0)
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = whole.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    // Truncated to whole bytes; digits past the tenth would not change the result.
+    let mut numerator = 0u64;
+    let mut denominator = 1u64;
+    for (index, digit) in fraction.chars().enumerate() {
+        let digit = u64::from(digit.to_digit(10)?);
+        if index < 10 {
+            numerator = numerator * 10 + digit;
+            denominator *= 10;
+        }
+    }
+    let part = u128::from(numerator) * u128::from(multiplier) / u128::from(denominator);
+    let size = whole.checked_add(u64::try_from(part).ok()?)?;
+    (size > 0).then_some(size)
 }
 
 #[cfg(test)]
@@ -866,8 +933,8 @@ Host *
         assert_eq!(web.forward_agent, Some(true));
         assert_eq!(web.strict_host_key_checking, None);
 
-        // Negated out of the first section; case-insensitive.
-        let test = config.resolve("WEB-TEST");
+        // Negated out of the first section.
+        let test = config.resolve("web-test");
         assert_eq!(test.host_name, "test.example.com");
         assert_eq!(test.user.as_deref(), Some("nobody"));
         assert_eq!(test.port, None);
@@ -1197,5 +1264,111 @@ Host *
             config.resolve("web").identity_files,
             ["~/.ssh/a", "~/.ssh/b", "~/.ssh/c"]
         );
+    }
+
+    // Round 10 bugs, found by comparing random files with `ssh -G` (tests/ssh_config_openssh.rs).
+
+    fn resolve(text: &str, host: &str) -> HostConfig {
+        SshConfig::parse(text).0.resolve(host)
+    }
+
+    #[test]
+    fn quotes_and_escapes_anywhere_in_an_argument() {
+        for (written, path) in [
+            (r#"/k/"in the"/middle"#, "/k/in the/middle"),
+            ("'/k/single quotes'", "/k/single quotes"),
+            (r"/k/escaped\ space", "/k/escaped space"),
+            (r#""/k/a \"b\"""#, r#"/k/a "b""#),
+            (r"C:\keys\id", r"C:\keys\id"),
+            (r#""it's""#, "it's"),
+            ("/k/a#b # comment", "/k/a#b"),
+        ] {
+            assert_eq!(
+                resolve(&format!("IdentityFile {written}\n"), "h").identity_files,
+                [path]
+            );
+        }
+        let (_, warnings) = SshConfig::parse("IdentityFile /k/\"open\n");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn the_command_line_tag_wins_and_an_empty_pattern_is_no_tag() {
+        let text = "Tag file\nMatch tagged cli\n Port 1\nMatch tagged file\n Port 2\n";
+        let context = MatchContext {
+            tag: Some("cli"),
+            ..MatchContext::default()
+        };
+        assert_eq!(SshConfig::parse(text).0.resolve_with("h", &context).port, Some(1));
+        assert_eq!(resolve(text, "h").port, Some(2));
+        assert_eq!(resolve("Match tagged *\n Port 1\n", "h").port, None);
+        assert_eq!(resolve("Match !tagged *\n Port 1\n", "h").port, Some(1));
+        assert_eq!(resolve("Match tagged \"\"\n Port 1\n", "h").port, Some(1));
+        assert_eq!(resolve("Tag x\nMatch tagged \"\"\n Port 1\n", "h").port, None);
+    }
+
+    #[test]
+    fn host_patterns_are_case_sensitive_and_match_host_is_not() {
+        assert_eq!(resolve("Host web-*\n Port 1\n", "Web-1").port, None);
+        assert_eq!(resolve("Match host web-*\n Port 1\n", "Web-1").port, Some(1));
+        // The name to connect to is in lower case, `%n` as given.
+        let resolved = resolve("HostName %h.Example\nIdentityFile /k/%h/%n\n", "Web");
+        assert_eq!(resolved.host_name, "web.example");
+        assert_eq!(resolved.identity_files, ["/k/web.example/Web"]);
+    }
+
+    #[test]
+    fn the_final_pass_does_not_change_the_host_name() {
+        let resolved = resolve("Match final\n HostName other\n Port 1\n", "h");
+        assert_eq!((resolved.host_name.as_str(), resolved.port), ("h", Some(1)));
+        // It matches `Host` against the name in lower case.
+        let text = "HostName DB\nMatch final\nHost DB\n Port 1\nHost db\n Port 2\n";
+        assert_eq!(resolve(text, "h").port, Some(2));
+    }
+
+    #[test]
+    fn only_final_brings_about_the_second_pass() {
+        assert_eq!(resolve("Match canonical\n Port 1\n", "h").port, None);
+        assert_eq!(resolve("Match canonical\n Port 1\nMatch final\n", "h").port, Some(1));
+        // The second pass would match `Host` against the name in lower case.
+        assert_eq!(resolve("Match !final\nHost web\n Port 1\n", "Web").port, None);
+    }
+
+    #[test]
+    fn match_criteria_with_an_equals_sign() {
+        let text = "Match host=web,!db originalhost=*\n Port 1\n";
+        assert_eq!(resolve(text, "web").port, Some(1));
+        assert_eq!(resolve(text, "db").port, None);
+        let (_, warnings) = SshConfig::parse("Match all=x\n Port 1\n");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn proxy_jump_uris_and_proxy_command() {
+        assert_eq!(
+            resolve("ProxyJump ssh://a@b:23,c,SSH://d/\n", "h").proxy_jump,
+            ["a@b:23", "c", "d"]
+        );
+        // A jump host reached directly, although the rule for every host comes later.
+        let text = "Host jump\n ProxyCommand none\nHost *\n ProxyJump jump\n";
+        assert!(resolve(text, "jump").proxy_jump.is_empty());
+        assert_eq!(resolve(text, "h").proxy_jump, ["jump"]);
+        assert!(SshConfig::parse(text).1.is_empty());
+        let (config, warnings) = SshConfig::parse("ProxyJump jump\nProxyCommand nc %h %p\n");
+        assert_eq!(config.resolve("h").proxy_jump, ["jump"]);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn fractional_rekey_limits() {
+        for (written, bytes) in [("1.5G", 1_610_612_736), ("1.234M", 1_293_942), ("1.05k", 1075)] {
+            assert_eq!(
+                resolve(&format!("RekeyLimit {written}\n"), "h").rekey_limit,
+                Some(bytes)
+            );
+        }
+        for bad in ["1.x", "1.5.2K", ".", "-1"] {
+            assert_eq!(resolve(&format!("RekeyLimit {bad}\n"), "h").rekey_limit, None, "{bad}");
+        }
     }
 }

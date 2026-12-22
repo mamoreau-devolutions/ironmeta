@@ -126,6 +126,11 @@ from its directory; Git for Windows ships them all). It checks the server side w
 IRONSSH_TEST_OPENSSH=/usr/bin/ssh cargo test -p ironssh-tokio --test openssh_client
 ```
 
+`ironssh-connector`'s `tests/ssh_config_openssh.rs` reads random `ssh_config` files (sections, `Match`, `Include`,
+quoting, algorithm lists) and compares every option with what `ssh -G` prints, with the same variable;
+`IRONSSH_SSH_CONFIGS` sets how many files. `ironssh-tokio`'s `tests/simulation.rs` runs random sessions between the
+client and server connectors, directly and through the proxy (`IRONSSH_SIMULATIONS`), and needs nothing.
+
 Windows OpenSSH lists `keyboard-interactive` but has no device behind it (no PAM), so it rejects the method
 without prompting; the prompts are tested against the in-memory server of `ironssh-connector`'s
 `mock_server` test. The SFTP client is also tested against an in-memory SFTP server (`ironssh-tokio`'s
