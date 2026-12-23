@@ -3591,6 +3591,33 @@ async fn recovery_follows_a_new_route() {
     assert!(row.get::<bool>(0).unwrap());
 }
 
+/// A server that takes over but does not recover sessions: the request does not run in a new session, without the database
+/// and the settings of the old one.
+#[tokio::test]
+async fn fails_when_the_session_is_not_recovered() {
+    let first = start_on_sockets(stateful()).await;
+    let second = start_on_sockets_with(stateful(), |config| config.acceptor.session_recovery = false).await;
+    let port = Arc::new(AtomicUsize::new(usize::from(first.local_addr().port())));
+    let target = Arc::clone(&port);
+    let gateway = start_on_sockets(numbers().login(move |_| {
+        LoginDecision::Route(RoutingInfo {
+            host: String::from("127.0.0.1"),
+            port: u16::try_from(target.load(Ordering::Relaxed)).unwrap(),
+            database: None,
+        })
+    }))
+    .await;
+
+    let mut client = dial(config(&gateway, EncryptionMode::On)).await.unwrap();
+    client.execute("SET X 5", &[]).await.unwrap();
+    port.store(usize::from(second.local_addr().port()), Ordering::Relaxed);
+    outage(&first).await;
+    let error = client.query("STATE", &[]).await.map(drop).unwrap_err();
+    assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+    assert!(client.is_broken());
+    assert_eq!(client.reconnections(), 0);
+}
+
 /// Leads each instance of the named pipe `path` to the server.
 #[cfg(windows)]
 fn serve_pipe(server: &MemoryServer, path: String) {

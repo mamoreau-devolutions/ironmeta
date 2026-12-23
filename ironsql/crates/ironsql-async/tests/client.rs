@@ -1595,6 +1595,37 @@ async fn recovers_the_session() {
 /// With a reconnector, a request that finds the connection closed while idle recovers the session first, with no
 /// call from the caller; a failed attempt is retried up to `ConnectRetryCount` times.
 #[tokio::test]
+async fn a_server_that_does_not_recover_sessions() {
+    let server = MemoryServer::start(ServerConfig::default(), Stateful);
+    let other = ServerConfig {
+        acceptor: AcceptorConfig {
+            session_recovery: false,
+            ..AcceptorConfig::default()
+        },
+        ..ServerConfig::default()
+    };
+    let other = MemoryServer::start(other, Stateful);
+    let open = || net::connect(other.address().port()).unwrap().compat();
+    for reset in [false, true] {
+        let mut client = connect(&server, config_for(&server), None).await.unwrap();
+        client.simple_query("USE inventory").await.unwrap();
+        outage(&server, &mut client).await;
+        assert!(!client.check_alive());
+        if reset {
+            // Nothing of the session was to be kept.
+            client.reset_connection();
+            client.recover(open(), ConnectOptions::default()).await.unwrap();
+            assert_eq!(client.database(), Some("master"));
+        } else {
+            let result = client.recover(open(), ConnectOptions::default()).await;
+            assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+            assert!(client.simple_query("STATE").await.is_err());
+            assert_eq!(client.reconnections(), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn reconnects_before_a_request() {
     use std::cell::Cell;
     use std::rc::Rc;

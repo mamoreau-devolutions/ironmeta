@@ -303,7 +303,16 @@ impl Client {
                     "the server recovered the session with another TDS version",
                 )));
             }
+            if info.encryption != self.info.encryption {
+                return Err(Error::Protocol(String::from(
+                    "the server recovered the session with another encryption",
+                )));
+            }
             if info.feature(feature_id::SESSION_RECOVERY).is_none() {
+                // A session of its own: that is what a reset asks for, but the database and the settings of this one are lost.
+                if !self.reset_pending {
+                    return Err(Error::Protocol(String::from("the server did not recover the session")));
+                }
                 self.recovery = None;
             }
             let mut decoder = TokenDecoder::new(info.tds_version());

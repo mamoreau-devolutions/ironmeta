@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::login7::Login7;
@@ -395,6 +395,20 @@ pub trait Handler: Send + Sync + 'static {
 /// SQL Server keeps the lower ones for itself.
 const FIRST_SESSION_ID: u16 = 51;
 
+/// Numbers the connections. After the last id, the first one comes again, not those below.
+struct SessionIds(AtomicU32);
+
+impl SessionIds {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    fn next(&self) -> u16 {
+        let offset = self.0.fetch_add(1, Ordering::Relaxed) % u32::from(u16::MAX - FIRST_SESSION_ID + 1);
+        FIRST_SESSION_ID + u16::try_from(offset).unwrap_or_default()
+    }
+}
+
 /// A listening server.
 #[derive(Debug)]
 pub struct Server<H> {
@@ -422,12 +436,12 @@ impl<H: Handler> Server<H> {
     /// Accepts connections until the future is dropped, which also closes them. A connection that cannot be accepted
     /// (the client gave up, the process has no file descriptor left) does not stop the server.
     pub async fn run(self) -> io::Result<()> {
-        let next_id = AtomicU16::new(FIRST_SESSION_ID);
+        let ids = SessionIds::new();
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
                 (tcp, peer) = accept_next(|| self.listener.accept()) => {
-                    let id = next_id.fetch_add(1, Ordering::Relaxed);
+                    let id = ids.next();
                     let config = Arc::clone(&self.config);
                     let handler = Arc::clone(&self.handler);
                     let mut dropped = self.drop_connections.subscribe();
@@ -526,8 +540,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler,
 {
-    static NEXT_ID: AtomicU16 = AtomicU16::new(FIRST_SESSION_ID);
-    serve(stream, config, handler, NEXT_ID.fetch_add(1, Ordering::Relaxed)).await
+    static IDS: SessionIds = SessionIds::new();
+    serve(stream, config, handler, IDS.next()).await
 }
 
 /// Runs a connection: login, then requests.
@@ -1089,6 +1103,16 @@ mod tests {
     use core::cell::RefCell;
 
     use super::*;
+
+    #[test]
+    fn session_ids_start_again_from_the_first() {
+        let ids = SessionIds::new();
+        let all: Vec<u16> = (0..=u16::MAX).map(|_| ids.next()).collect();
+        assert_eq!(all[0], FIRST_SESSION_ID);
+        let last = all.iter().position(|id| *id == u16::MAX).unwrap();
+        assert_eq!(all[last + 1], FIRST_SESSION_ID);
+        assert!(all.iter().all(|id| *id >= FIRST_SESSION_ID));
+    }
 
     #[tokio::test]
     async fn accept_errors_do_not_stop_the_server() {
