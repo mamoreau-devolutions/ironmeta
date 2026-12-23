@@ -156,9 +156,11 @@ each protection level.
 
 A socket that is closed before everything was read, or that gets something afterwards, resets the connection and drops what
 is still on its way. So whoever ends a connection after a write that nobody answers ends its sending half, and reads until the
-peer closes too, as long as something moves (five seconds at most without anything, thirty in all): the relay in both directions, the terminated session once the calls that the
-server answers by itself are answered (those that wait for others are cancelled), and the test server, which also waits for a
-QUIC client to close the connection. The clients need none of this: every request gets an answer, and the connection stays
+peer closes too, as long as something moves (five seconds at most without anything, thirty in all): the relay in both
+directions, the terminated session once the calls that the server answers by itself are answered (those that wait for others
+are cancelled), and the test server, which also waits for a QUIC client to close the connection. Once the client left and the
+server answered every request, the relay does not wait for the server to close; it cannot tell when the client sent anything
+encrypted. The clients need none of this: every request gets an answer, and the connection stays
 until a dropped `File` has that of its CLOSE.
 
 ## ironsmb-server

@@ -1,6 +1,7 @@
 //! The Tokio driver of the relay.
 
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -102,19 +103,35 @@ where
             ended.notify_one();
         }
     };
+    // Once the server has nothing more to say, nobody waits for it to close the connection.
+    let (has_client_left, is_over, over) = (AtomicBool::new(false), AtomicBool::new(false), Notify::new());
+    let end_if_answered = || {
+        let answered = shared.lock().unwrap_or_else(PoisonError::into_inner).is_answered();
+        if answered && has_client_left.load(Ordering::Relaxed) {
+            is_over.store(true, Ordering::Relaxed);
+            over.notify_one();
+        }
+    };
     let requests = async {
         let step =
             |frame: &[u8]| with_relay(&|relay| relay.from_client(frame)).map(|output| (output.to_server, output.close));
-        end(pump(&mut client_read, &mut server_write, step).await);
+        end(pump(&mut client_read, &mut server_write, step, None, || {}).await);
+        has_client_left.store(true, Ordering::Relaxed);
+        end_if_answered();
         let _ = server_write.shutdown().await;
         drain(&mut client_read).await;
     };
     let responses = async {
         let step =
             |frame: &[u8]| with_relay(&|relay| relay.from_server(frame)).map(|output| (output.to_client, output.close));
-        end(pump(&mut server_read, &mut client_write, step).await);
+        end(pump(&mut server_read, &mut client_write, step, Some(&over), end_if_answered).await);
         let _ = client_write.shutdown().await;
-        drain(&mut server_read).await;
+        if !is_over.load(Ordering::Relaxed) {
+            tokio::select! {
+                () = drain(&mut server_read) => {}
+                () = over.notified() => {}
+            }
+        }
     };
     {
         let mut both = pin!(async { tokio::join!(requests, responses) });
@@ -129,11 +146,14 @@ where
     first.into_inner().unwrap_or(Ok(())).map(|()| relay)
 }
 
-/// Forwards the frames of one direction, until its end or until `step` says to close.
+/// Forwards the frames of one direction, until its end, until `step` says to close, or until `over` is notified, which
+/// leaves no frame half written. Calls `forwarded_some` after what it wrote.
 async fn pump<R, W>(
     from: &mut R,
     to: &mut W,
     mut step: impl FnMut(&[u8]) -> RelayResult<(Vec<Vec<u8>>, bool)>,
+    over: Option<&Notify>,
+    forwarded_some: impl Fn(),
 ) -> Result<(), ProxyError>
 where
     R: AsyncRead + Unpin,
@@ -142,7 +162,17 @@ where
     let mut frames = FrameReader::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = read(from, &mut buf).await;
+        let is_over = async {
+            match over {
+                Some(over) => over.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        let n = tokio::select! {
+            biased;
+            () = is_over => 0,
+            n = read(from, &mut buf) => n,
+        };
         if n == 0 {
             return Ok(());
         }
@@ -152,6 +182,7 @@ where
             if !write_frames(to, forwarded).await? || close {
                 return Ok(());
             }
+            forwarded_some();
         }
     }
 }

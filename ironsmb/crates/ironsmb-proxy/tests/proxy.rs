@@ -2631,6 +2631,38 @@ async fn the_last_answers_get_to_a_slow_client() {
     expect_the_last_answers(None).await;
 }
 
+/// A client that leaves gets its last answer, after which the relay does not wait for the server to close the connection.
+#[tokio::test]
+async fn the_relay_ends_with_the_last_answer() {
+    let (mut client, client_side) = tokio::io::duplex(4096);
+    let (server_side, mut server) = tokio::io::duplex(4096);
+    let relaying = tokio::spawn(relay_streams(client_side, server_side, Relay::new(Policy::new())));
+    let mut header = Header::new(Command::Echo);
+    header.message_id = 1;
+    let request = Message::request(header.clone(), RequestBody::Echo).encode().unwrap();
+    let request = ironsmb_tokio::pdu::transport_frame(&request).unwrap();
+    client.write_all(&request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    server.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, request);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!relaying.is_finished(), "the server did not answer yet");
+
+    let started = std::time::Instant::now();
+    header.flags |= HeaderFlags::SERVER_TO_REDIR;
+    let response = Message::response(header, ResponseBody::Echo).encode().unwrap();
+    let response = ironsmb_tokio::pdu::transport_frame(&response).unwrap();
+    server.write_all(&response).await.unwrap();
+    received.clear();
+    client.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, response);
+    drop(client);
+    assert!(finish(relaying).await.is_ok());
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_millis(4500), "{took:?}");
+}
+
 /// A client that takes longer for its answers than a peer may do nothing (five seconds), but goes on reading.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_answers_get_to_a_very_slow_client() {

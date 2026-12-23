@@ -151,6 +151,10 @@ pub struct Relay<F> {
     opens: HashMap<FileId, OpenInfo>,
     pending: PendingRequests,
     encrypted_sessions: HashSet<u64>,
+    /// The client sent something that cannot be read: no telling whether it is answered.
+    is_opaque: bool,
+    /// An SMB1 message went to the server, which has said nothing since.
+    is_negotiating: bool,
 }
 
 impl<F: Filter> Relay<F> {
@@ -161,7 +165,15 @@ impl<F: Filter> Relay<F> {
             opens: HashMap::new(),
             pending: PendingRequests::new(MAX_PENDING),
             encrypted_sessions: HashSet::new(),
+            is_opaque: false,
+            is_negotiating: false,
         }
+    }
+
+    /// The server answered every request, as far as the relay can tell: nothing more is due to the client.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn is_answered(&self) -> bool {
+        self.pending.requests.is_empty() && !self.is_opaque && !self.is_negotiating
     }
 
     pub fn filter(&self) -> &F {
@@ -202,6 +214,7 @@ impl<F: Filter> Relay<F> {
                     session_id: None,
                     encrypted: false,
                 };
+                self.is_negotiating = true;
                 if frame.get(4) == Some(&SMB1_NEGOTIATE) || self.filter.on_opaque(&opaque) {
                     output.to_server.push(frame.to_vec());
                 } else {
@@ -209,6 +222,7 @@ impl<F: Filter> Relay<F> {
                 }
             }
             kind @ (FrameKind::Transform | FrameKind::Compressed) => {
+                self.is_opaque = true;
                 let opaque = OpaqueFrame {
                     session_id: (kind == FrameKind::Transform)
                         .then(|| ironsmb_crypto::transform_session_id(frame))
@@ -396,6 +410,7 @@ impl<F: Filter> Relay<F> {
 
     /// A frame from the server (without its 4-byte header).
     pub fn from_server(&mut self, original: &[u8]) -> RelayResult<Output> {
+        self.is_negotiating = false;
         let mut output = Output::default();
         let decompressed;
         let frame = match FrameKind::detect(original).map_err(error)? {
