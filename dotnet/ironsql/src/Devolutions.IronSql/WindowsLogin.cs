@@ -39,7 +39,10 @@ internal sealed class WindowsLogin : IDisposable
     {
         for (var i = 0; ; i++)
         {
-            var login = Create(credentials, servicePrincipalNames[i], certificate, binding, options);
+            var name = servicePrincipalNames[i];
+            var login = CurrentUser.Run(
+                new SqlCredentials.Integrated(credentials),
+                () => Create(credentials, name, certificate, binding, options));
             try
             {
                 return (login, await login.Step(async, [], cancellationToken).ConfigureAwait(false));

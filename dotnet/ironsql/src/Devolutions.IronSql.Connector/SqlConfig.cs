@@ -1,5 +1,6 @@
 using System.Globalization;
 using Devolutions.IronSql.Pdu;
+using Microsoft.Win32.SafeHandles;
 
 namespace Devolutions.IronSql.Connector;
 
@@ -128,6 +129,12 @@ public sealed record SspiCredentials
     /// account.
     /// </summary>
     public bool UseCurrentUser { get; init; }
+
+    /// <summary>
+    /// Who the current user was when the connection started, for all its logins: null until then, and the invalid handle for the
+    /// user that runs the application.
+    /// </summary>
+    internal SafeAccessTokenHandle? UserToken { get; init; }
 
     public string Password { get; init; } = "";
 

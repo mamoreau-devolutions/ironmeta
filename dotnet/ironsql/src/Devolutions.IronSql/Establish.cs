@@ -47,6 +47,7 @@ internal static class Establish
         byte[]? recovery,
         Deadline deadline)
     {
+        config = CurrentUser.Keep(config);
         if (string.IsNullOrEmpty(config.FailoverPartner))
         {
             return await ConnectTo(async, config, options, recovery, deadline).ConfigureAwait(false);
@@ -79,6 +80,7 @@ internal static class Establish
         byte[]? recovery,
         Deadline deadline)
     {
+        config = CurrentUser.Keep(config);
         var endpoint = new Endpoint(stream, config.Port ?? SqlConfig.DefaultPort, "Stream");
         var established = await Login(async, endpoint, config, options, recovery, deadline).ConfigureAwait(false);
         if (established.Result.Routing is { } routing)
@@ -374,11 +376,16 @@ internal static class Establish
             var limit = deadline.Remaining is { } left ? (int)Math.Min(int.MaxValue, left.TotalMilliseconds) : Timeout.Infinite;
             if (async)
             {
-                await pipe.ConnectAsync(limit, deadline.Token).ConfigureAwait(false);
+                // Windows logs in to the computer of a remote pipe as the user of the thread.
+                await CurrentUser.Run(config.Credentials, () => pipe.ConnectAsync(limit, deadline.Token)).ConfigureAwait(false);
             }
             else
             {
-                pipe.Connect(limit);
+                _ = CurrentUser.Run(config.Credentials, () =>
+                {
+                    pipe.Connect(limit);
+                    return true;
+                });
             }
 
             return new Endpoint(new ConnectedStream(pipe), null, PipeProvider);

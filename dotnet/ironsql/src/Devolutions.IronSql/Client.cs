@@ -31,9 +31,6 @@ public sealed class Client : IAsyncDisposable, IDisposable
     private readonly Dictionary<PreparedStatement, PreparedHandle> _prepared = [];
     private readonly Watch _watch;
 
-    /// <summary>Who logged in, when that was the current user.</summary>
-    private readonly string? _user;
-
     private SmpMux? _mux;
     private PacketChannel _channel;
     private TokenDecoder _decoder;
@@ -57,7 +54,6 @@ public sealed class Client : IAsyncDisposable, IDisposable
         _options = options;
         _shared = shared;
         _watch = new Watch(this);
-        _user = CurrentUser.Find(config.Credentials);
         CommandTimeout = config.CommandTimeout;
         (_channel, _decoder) = Adopt(established);
         Info = established.Result;
@@ -124,7 +120,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken = default)
     {
         options ??= new();
-        config = config with { ConnectRetryCount = 0 };
+        config = CurrentUser.Keep(config with { ConnectRetryCount = 0 });
         using var deadline = new Deadline(config.ConnectTimeout, cancellationToken);
         var established = await Establish.Over(async: true, stream, config, options, null, deadline).ConfigureAwait(false);
         return new Client(config, options, established, new SharedState());
@@ -138,6 +134,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken,
         TimeSpan? timeout = null)
     {
+        config = CurrentUser.Keep(config);
         using var deadline = new Deadline(timeout ?? config.ConnectTimeout, cancellationToken);
         var established = await Establish.Connect(async, config, options, null, deadline).ConfigureAwait(false);
         return new Client(config, options, established, new SharedState());
@@ -656,14 +653,13 @@ public sealed class Client : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Whether the session can be made again on another connection without anyone noticing. A token may have expired, and a
-    /// transaction is lost. The current user may be another one by now, for whom this session is not.
+    /// transaction is lost. The current user may be another one by now, but the login is for the one who connected.
     /// </summary>
     private bool CanRecover() =>
         _config.ConnectRetryCount > 0
         && !InTransaction
         && !_config.Credentials.IsFederated
-        && (_resetPending || _recovery is { IsRecoverable: true })
-        && _user == CurrentUser.Find(_config.Credentials);
+        && (_resetPending || _recovery is { IsRecoverable: true });
 
     private async ValueTask Reconnect(bool async, CancellationToken cancellationToken)
     {

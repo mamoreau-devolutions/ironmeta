@@ -68,6 +68,9 @@ one user, and a connection that was lost is not made again for another; here, a 
 system finds the KDC of the current user; `KDC Proxy` is for given accounts. As with SqlClient, a server that the domain
 trusts for delegation can go on as the current user, for its linked servers.
 
+That user is the current one when the connection opens. All its logins are theirs, whichever thread goes on with it:
+redirections, the failover partner, and session recovery later. A pool only gives the connection to that user.
+
 An `IStreamConnector` can give the account and the KDC of one connection. They win over those of the connection string,
 whether of a Windows or a SQL Server login. When the security package fails, the `SqlException` has its status in
 `SecurityStatus`, and the `SecurityContextException`, with the kind of error, as its `InnerException`.

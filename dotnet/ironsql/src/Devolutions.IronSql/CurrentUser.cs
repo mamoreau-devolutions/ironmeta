@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using Devolutions.IronSql.Connector;
+using Microsoft.Win32.SafeHandles;
 
 namespace Devolutions.IronSql;
 
@@ -25,6 +26,30 @@ internal static partial class CurrentUser
         using var identity = WindowsIdentity.GetCurrent();
         return Name(identity);
     }
+
+    /// <summary>
+    /// Notes who the current user is, for the logins of a connection that starts, unless it was done. Later, another thread may
+    /// go on with it, or the application may impersonate another user.
+    /// </summary>
+    public static SqlConfig Keep(SqlConfig config)
+    {
+        if (!OperatingSystem.IsWindows()
+            || config.Credentials is not SqlCredentials.Integrated { Options: { UseCurrentUser: true, UserToken: null } options })
+        {
+            return config;
+        }
+
+        // Not disposed of: the token is used for as long as the connection.
+        var token = WindowsIdentity.GetCurrent(ifImpersonating: true)?.AccessToken ?? SafeAccessTokenHandle.InvalidHandle;
+        return config with { Credentials = new SqlCredentials.Integrated(options with { UserToken = token }) };
+    }
+
+    /// <summary>Runs <paramref name="action"/> as the user that <see cref="Keep"/> noted, if it did.</summary>
+    public static T Run<T>(SqlCredentials credentials, Func<T> action) =>
+        OperatingSystem.IsWindows()
+        && credentials is SqlCredentials.Integrated { Options: { UseCurrentUser: true, UserToken: { } token } }
+            ? WindowsIdentity.RunImpersonated(token, action)
+            : action();
 
     /// <summary>What tells <paramref name="identity"/> from those that log in to servers as others.</summary>
     [SupportedOSPlatform("windows")]

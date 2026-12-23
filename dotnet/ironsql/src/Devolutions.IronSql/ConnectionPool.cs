@@ -68,7 +68,8 @@ internal sealed class ConnectionPool
 
     /// <summary>Takes a connection at rest, or makes one, within the connect timeout.</summary>
     /// <exception cref="InvalidOperationException">All of them stay in use: what SqlClient throws.</exception>
-    public async ValueTask<PooledClient> Rent(bool async, CancellationToken cancellationToken)
+    /// <param name="config">The settings, with the user who asks (<see cref="CurrentUser.Keep"/>).</param>
+    public async ValueTask<PooledClient> Rent(bool async, SqlConfig config, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         var timeout = _config.ConnectTimeout > TimeSpan.Zero ? _config.ConnectTimeout : Timeout.InfiniteTimeSpan;
@@ -102,7 +103,7 @@ internal sealed class ConnectionPool
                 left = left > TimeSpan.FromMilliseconds(1) ? left : TimeSpan.FromMilliseconds(1);
             }
 
-            var client = await Client.Connect(async, _config, _options, cancellationToken, left).ConfigureAwait(false);
+            var client = await Client.Connect(async, config, _options, cancellationToken, left).ConfigureAwait(false);
             return new PooledClient(client, this, generation, Stopwatch.GetTimestamp());
         }
         catch

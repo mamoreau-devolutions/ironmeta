@@ -396,6 +396,12 @@ public sealed class SqlConnection : DbConnection, ICloneable
             throw new InvalidOperationException("The ConnectionString property has not been initialized.");
         }
 
+        // Before anything is waited for: another thread may go on.
+        var key = PoolKey;
+        var config = CurrentUser.Keep(_accessToken is null
+            ? _config
+            : _config with { Credentials = new SqlCredentials.AccessToken(_accessToken) });
+
         // What the server closed is out of the way first.
         if (CurrentClient is { IsBroken: true })
         {
@@ -418,11 +424,8 @@ public sealed class SqlConnection : DbConnection, ICloneable
 
         try
         {
-            var config = _accessToken is null
-                ? _config
-                : _config with { Credentials = new SqlCredentials.AccessToken(_accessToken) };
             var pooled = config.Pooling
-                ? await ConnectionPool.Get(PoolKey, config).Rent(async, opening.Token).ConfigureAwait(false)
+                ? await ConnectionPool.Get(key, config).Rent(async, config, opening.Token).ConfigureAwait(false)
                 : new PooledClient(
                     await Client.Connect(async, config, _options, opening.Token).ConfigureAwait(false),
                     null,

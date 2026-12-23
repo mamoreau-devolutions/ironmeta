@@ -441,7 +441,7 @@ public sealed class AdoTests
         var config = SqlConfig.FromConnectionString(Settings());
         var key = new ConnectionPool.Key(Settings(), "token", null, Options);
         var pool = ConnectionPool.Get(key, config);
-        var rented = await pool.Rent(async: true, default);
+        var rented = await pool.Rent(async: true, config, default);
         pool.Prune(TimeSpan.Zero);
         Assert.Same(pool, ConnectionPool.Get(key, config));
 
@@ -453,7 +453,7 @@ public sealed class AdoTests
         Assert.NotSame(pool, ConnectionPool.Get(key, config));
 
         // It still serves whoever has it, and keeps nothing.
-        rented = await pool.Rent(async: true, default);
+        rented = await pool.Rent(async: true, config, default);
         await pool.Return(async: true, rented);
         Assert.True(rented.Client.IsBroken);
     }

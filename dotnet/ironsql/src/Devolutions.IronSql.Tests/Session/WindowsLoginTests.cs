@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Net;
 using System.Reflection;
@@ -209,6 +210,77 @@ public sealed class WindowsLoginTests
         Assert.Equal(before, IronSql.CurrentUser.Find(current));
     }
 
+    /// <summary>
+    /// A connection is that of the user who opened it, whatever thread logs in, and also when it is made again later. The
+    /// application impersonates with Windows' own functions, which .NET does not carry from one thread to another.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Logs_in_and_reconnects_as_the_user_who_opened(bool async)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows impersonates");
+        }
+
+        await using var server = SqlServer.Start(new DelegateHandler((session, _) => [Reply.Scalar("id", (int)session.Id)])
+        {
+            OnLogin = _ => new LoginDecision.Accept(),
+        });
+        var users = new ConcurrentQueue<string>();
+        var options = new ClientOptions
+        {
+            SecurityContextFactory = new Factory(_ =>
+            {
+                users.Enqueue(OperatingSystem.IsWindows() ? CurrentSid() : "");
+                return DispatchProxy.Create<ISecurityContext, Accepted>();
+            }),
+        };
+        await using var connection = new SqlConnection(
+            $"Server={server.DataSource};Integrated Security=True;Encrypt=Optional;Connect Retry Count=1")
+        {
+            Options = options,
+        };
+        using var command = new SqlCommand("ID", connection);
+
+        // First as whoever runs the tests: the anonymous user may not read the assemblies that .NET loads on the way.
+        await Open();
+        var own = command.ExecuteScalar();
+        await connection.CloseAsync();
+        var self = Assert.Single(users);
+
+        await AsAnonymous(() => Open());
+        Assert.Equal([self, "S-1-5-7"], users);
+        server.DropConnections();
+        await ProxyFixture.UntilClosedAsync(connection.CurrentClient!);
+        var id = async ? await command.ExecuteScalarAsync() : command.ExecuteScalar();
+        Assert.NotEqual(own, id);
+        Assert.Equal([self, "S-1-5-7", "S-1-5-7"], users);
+        Assert.Equal(1, connection.CurrentClient!.Reconnections);
+        await connection.CloseAsync();
+
+        // The pool keeps it for that user.
+        await Open();
+        Assert.NotEqual(id, command.ExecuteScalar());
+        await connection.CloseAsync();
+        Assert.Equal([self, "S-1-5-7", "S-1-5-7", self], users);
+        await AsAnonymous(() => Open());
+        Assert.Equal(id, command.ExecuteScalar());
+        Assert.Equal(4, users.Count);
+
+        Task Open()
+        {
+            if (async)
+            {
+                return connection.OpenAsync();
+            }
+
+            connection.Open();
+            return Task.CompletedTask;
+        }
+    }
+
     /// <summary><c>runas /netonly</c> keeps the user's name, but logs in to servers as another.</summary>
     [SkippableFact]
     public void Tells_apart_the_accounts_for_the_network()
@@ -325,6 +397,13 @@ public sealed class WindowsLoginTests
     }
 
     [SupportedOSPlatform("windows")]
+    private static string CurrentSid()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User!.Value;
+    }
+
+    [SupportedOSPlatform("windows")]
     private static T AsAnonymous<T>(Func<T> action)
     {
         if (!ImpersonateAnonymousToken(GetCurrentThread()))
@@ -370,6 +449,15 @@ public sealed class WindowsLoginTests
         public ISecurityContext CreateClient(ClientSecurityOptions options) => create(options);
 
         public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+    }
+
+    /// <summary>A security context that has one token to send.</summary>
+    internal class Accepted : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod!.Name == nameof(ISecurityContext.StepAsync)
+                ? new ValueTask<SecurityStep>(new SecurityStep(new byte[] { 1 }, true))
+                : null;
     }
 
     /// <summary>A security context whose first step does not find the server.</summary>
