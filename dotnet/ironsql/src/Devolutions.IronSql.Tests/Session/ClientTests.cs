@@ -378,7 +378,7 @@ public sealed class ClientTests
         Assert.Equal("inventory 5 False", await State());
 
         server.DropConnections();
-        await Task.Delay(100);
+        await ProxyFixture.UntilClosedAsync(client);
         Assert.Equal("inventory 5 True", await State());
         Assert.Equal("inventory", client.Database);
         Assert.Equal(1, client.Reconnections);
@@ -386,7 +386,7 @@ public sealed class ClientTests
         // What the server cannot restore is lost with the connection.
         await Run("UNSAFE");
         server.DropConnections();
-        await Task.Delay(100);
+        await ProxyFixture.UntilClosedAsync(client);
         var error = await Assert.ThrowsAsync<SqlException>(State);
         Assert.True(error.IsConnectionError);
         Assert.True(client.IsBroken);

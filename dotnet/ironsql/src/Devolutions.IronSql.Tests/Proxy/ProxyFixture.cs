@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
@@ -149,6 +150,18 @@ internal static class ProxyFixture
 
     /// <summary>TDS 8.0 ignores <see cref="SqlConfig.TrustServerCertificate"/>.</summary>
     public static ClientOptions TrustAnyCertificate { get; } = new() { CertificateValidation = (_, _, _, _) => true };
+
+    /// <summary>
+    /// Waits until <paramref name="client"/> can tell that its connection is closed: the end of a connection takes its time to
+    /// get to the other side.
+    /// </summary>
+    public static async Task UntilClosedAsync(Client client)
+    {
+        for (var waited = Stopwatch.StartNew(); client.IsAlive(); await Task.Delay(10))
+        {
+            Xunit.Assert.True(waited.Elapsed < TimeSpan.FromMinutes(1), "the client does not see the end of its connection");
+        }
+    }
 
     public static async Task<string> ScalarAsync(Client client, string sql) =>
         (await (await client.QueryAsync(sql)).ToListAsync().WaitAsync(Limit))[0][0][0].AsString();

@@ -12,6 +12,7 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
 {
     private readonly CancellationTokenSource _stop = new();
     private readonly ConcurrentQueue<Task> _connections = new();
+    private CancellationTokenSource _drop = new();
 
     /// <summary>How the connections ended, in the order they came.</summary>
     public IReadOnlyCollection<Task> Connections => _connections;
@@ -24,8 +25,17 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
     {
         var up = new Pipe();
         var down = new Pipe();
-        _connections.Enqueue(Task.Run(() => serve(new End(up.Reader, down.Writer), _stop.Token)));
+        _connections.Enqueue(Task.Run(() => ServeAsync(new End(up.Reader, down.Writer), _drop.Token)));
         return new End(down.Reader, up.Writer);
+    }
+
+    /// <summary>Stops serving the present connections, as <c>SqlServer.DropConnections</c>, and waits for their end.</summary>
+    public async Task DropConnectionsAsync()
+    {
+        using var drop = _drop;
+        _drop = new CancellationTokenSource();
+        await drop.CancelAsync();
+        await Task.WhenAll(_connections).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     public async ValueTask DisposeAsync()
@@ -33,6 +43,13 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
         await _stop.CancelAsync();
         await Task.WhenAll(_connections).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _stop.Dispose();
+        _drop.Dispose();
+    }
+
+    private async Task ServeAsync(Stream stream, CancellationToken drop)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, drop);
+        await serve(stream, stop.Token);
     }
 
     private sealed class End(PipeReader reader, PipeWriter writer) : Stream

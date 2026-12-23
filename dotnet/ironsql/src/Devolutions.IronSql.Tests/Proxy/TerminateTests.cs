@@ -302,7 +302,7 @@ public class TerminateTests
 
         await using (var proxy = Terminate(options, accounts: Accounts("alice", TestTdsClient.Certificate)))
         {
-            await using var client = await ConnectAsync(To(proxy));
+            await using var client = await ConnectWithKerberosAsync(To(proxy));
             Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
             Assert.Equal(new ClientIdentity(LoginMethod.Kerberos, "alice", TestKdc.Realm), Assert.Single(identities));
             Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
@@ -311,19 +311,19 @@ public class TerminateTests
         // Another user of the domain, and a login bound to another channel.
         await using (var proxy = Terminate(options, accounts: Accounts("bob", TestTdsClient.Certificate)))
         {
-            Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(To(proxy))));
+            Assert.Equal(18456, await ErrorAsync(() => ConnectWithKerberosAsync(To(proxy))));
         }
 
         using var other = TestTdsClient.CreateCertificate();
         await using (var proxy = Terminate(options, accounts: Accounts("alice", other)))
         {
-            Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(To(proxy))));
+            Assert.Equal(18452, await ErrorAsync(() => ConnectWithKerberosAsync(To(proxy))));
         }
 
         // Without a key for the service, a ticket is worth nothing.
         await using (var proxy = Terminate(options, accounts: Accounts(null, TestTdsClient.Certificate)))
         {
-            Assert.Equal(18452, await ErrorAsync(() => ConnectAsync(To(proxy))));
+            Assert.Equal(18452, await ErrorAsync(() => ConnectWithKerberosAsync(To(proxy))));
         }
 
         Assert.Single(identities);
@@ -402,13 +402,13 @@ public class TerminateTests
         };
         if (isAccepted)
         {
-            await using var client = await ConnectAsync(config);
+            await using var client = await ConnectWithKerberosAsync(config);
             Assert.Equal("SELECT 1", await ScalarAsync(client, "SELECT 1"));
             Assert.Empty(asked);
         }
         else
         {
-            Assert.Equal(18456, await ErrorAsync(() => ConnectAsync(config)));
+            Assert.Equal(18456, await ErrorAsync(() => ConnectWithKerberosAsync(config)));
             Assert.Equal(new ClientIdentity(LoginMethod.Kerberos, "alice", TestKdc.Realm), Assert.Single(asked));
         }
 
@@ -473,18 +473,33 @@ public class TerminateTests
 
     /// <summary>
     /// The server drops its connections, as in a failover. The client's next request connects to the proxy again, which
-    /// passes on what the client says of its session, with the injected credentials.
+    /// passes on what the client says of its session, with the injected credentials. In memory, the client learns of the end
+    /// of its connection when the test says so.
     /// </summary>
     [Fact]
     public async Task Lets_session_recovery_through()
     {
         await using var server = new EchoServer();
-        await using var proxy = Terminate(server.Address);
-        await using var client = await ConnectAsync(
-            ClientConfig(proxy.Address, EncryptionMode.NotSupported) with { ConnectRetryCount = 1 });
+        await using var target = new MemoryListener(server.Server.ServeAsync);
+        using var terminator = new SqlProxy(new SqlProxyOptions
+        {
+            Upstream = UpstreamConfig(server.Address),
+            Certificate = TestTdsClient.Certificate,
+            Client = TrustAnyCertificate with { StreamConnector = target },
+        });
+        await using var proxy = new MemoryListener(async (near, token) =>
+        {
+            using var authenticator = new LoginAuthenticator(Accounts);
+            await terminator.TerminateAsync(near, authenticator, null, token);
+        });
+        var streams = new KeptStreams(proxy);
+        await using var client = await Client.ConnectAsync(
+            ClientConfig(server.Address, EncryptionMode.NotSupported) with { ConnectRetryCount = 1 },
+            TrustAnyCertificate with { StreamConnector = streams }).WaitAsync(Limit);
         Assert.Equal("no", await ScalarAsync(client, "RECOVERED"));
-        server.Server.DropConnections();
+        await target.DropConnectionsAsync().WaitAsync(Limit);
         await Task.WhenAny(proxy.Connections).WaitAsync(Limit);
+        await streams.Last!.DisposeAsync();
         Assert.Equal("yes", await ScalarAsync(client, "RECOVERED"));
         Assert.Equal(1, client.Reconnections);
         Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
@@ -734,6 +749,11 @@ public class TerminateTests
         Assert.Equal(EchoServer.UserName, server.TakeLogin().UserName);
     }
 
+    /// <summary>Connects with a ticket, or fails: see <see cref="KerberosContextFactory"/>. Several tries take their time.</summary>
+    private static Task<Client> ConnectWithKerberosAsync(SqlConfig config) => Client.ConnectAsync(
+        config with { ConnectTimeout = TimeSpan.FromMinutes(1) },
+        TrustAnyCertificate with { SecurityContextFactory = KerberosContextFactory.Instance });
+
     private static SqlConfig Windows(
         IPEndPoint address,
         EncryptionMode mode,
@@ -752,6 +772,18 @@ public class TerminateTests
                 ChannelBinding = binds,
             }),
         };
+
+    /// <summary>The connections of a client, for a test to close them on its side.</summary>
+    private sealed class KeptStreams(MemoryListener listener) : IStreamConnector
+    {
+        public Stream? Last { get; private set; }
+
+        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
+        {
+            Last = listener.Connect();
+            return new(new ConnectedStream(Last));
+        }
+    }
 
     private sealed class AccountConnector : IStreamConnector
     {

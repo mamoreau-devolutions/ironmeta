@@ -92,12 +92,7 @@ public class InteropTests
             await ErrorAsync(() => other.ExecuteAsync("DROP CONNECTIONS"));
         }
 
-        // The client only sees that the connection is closed once that has reached it.
-        for (var i = 0; i < 100 && client.IsAlive(); i++)
-        {
-            await Task.Delay(100);
-        }
-
+        await UntilClosedAsync(client);
         Assert.Equal("1", (await FirstAsync(client, "RECOVERED")).ToString());
         Assert.Equal(1, client.Reconnections);
     }
