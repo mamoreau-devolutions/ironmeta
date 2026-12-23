@@ -221,9 +221,10 @@ impl SftpClient {
     async fn session(&self) -> Result<futures_util::lock::MutexGuard<'_, Session>> {
         let mut session = self.shared.session.lock().await;
         session.settle();
-        let mut handles = core::mem::take(&mut *self.shared.to_close.lock().unwrap_or_else(PoisonError::into_inner));
-        handles.append(&mut session.stray);
-        for handle in handles {
+        let dropped = core::mem::take(&mut *self.shared.to_close.lock().unwrap_or_else(PoisonError::into_inner));
+        session.stray.extend(dropped);
+        // One at a time: if this call is given up, the next one closes the rest.
+        while let Some(handle) = session.stray.pop() {
             let id = session.send(&Request::Close { handle }).await?;
             session.forget(id);
         }
@@ -301,6 +302,8 @@ impl SftpClient {
                 handle: directory.handle.clone(),
             };
             match session.call(&request).await {
+                // Some servers end with an answer without names rather than `EOF`.
+                Ok(Response::Name(names)) if names.is_empty() => break Ok(()),
                 Ok(Response::Name(names)) => match listed(names) {
                     Ok(names) => entries.extend(names),
                     Err(e) => break Err(e),
@@ -499,6 +502,10 @@ impl SftpFile {
 
     /// Writes `data` at `offset` in pieces, keeping several writes in flight.
     pub async fn write_all(&self, offset: u64, data: &[u8]) -> Result<()> {
+        // Checked first, so that nothing is written.
+        if offset.checked_add(data.len() as u64).is_none() {
+            return Err(protocol_error("offset overflow"));
+        }
         let mut session = self.client.session().await?;
         let mut in_flight = VecDeque::new();
         let mut position = offset;

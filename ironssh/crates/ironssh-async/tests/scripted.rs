@@ -237,6 +237,73 @@ async fn handles_of_calls_given_up_are_closed() {
     assert_eq!(next(&mut requests).await, Request::Close { handle });
 }
 
+/// Round 18 bug: when the call that closes dropped files was given up, only the first of them was closed.
+#[tokio::test]
+async fn every_dropped_file_is_closed() {
+    let (sftp, mut requests) = sftp(|request| match request {
+        Request::Open { path, .. } => (Response::Handle(path.clone().into_bytes()), 0, Duration::ZERO),
+        Request::Stat { .. } => (Response::Attrs(FileAttributes::default()), 0, Duration::ZERO),
+        _ => (status(StatusCode::OK), 0, Duration::ZERO),
+    })
+    .await;
+    let mut files = Vec::new();
+    for path in ["1", "2", "3"] {
+        files.push(sftp.open(path, OpenFlags::READ).await.unwrap());
+    }
+    drop(files);
+    assert!(futures_util::FutureExt::now_or_never(sftp.stat("/")).is_none());
+    sftp.stat("/").await.unwrap();
+    let mut closed = Vec::new();
+    loop {
+        match next(&mut requests).await {
+            Request::Close { handle } => closed.push(handle),
+            Request::Stat { .. } => break,
+            _ => {}
+        }
+    }
+    closed.sort();
+    assert_eq!(closed, [b"1", b"2", b"3"]);
+}
+
+/// Round 18 bug: a server that ends a listing with an answer without names was asked again forever.
+#[tokio::test]
+async fn an_answer_without_names_ends_a_listing() {
+    let (sftp, _requests) = sftp(|request| {
+        let response = match request {
+            Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
+            Request::Readdir { .. } => Response::Name(Vec::new()),
+            _ => status(StatusCode::OK),
+        };
+        (response, 0, Duration::ZERO)
+    })
+    .await;
+    let entries = tokio::time::timeout(Duration::from_secs(60), sftp.read_dir("/"))
+        .await
+        .expect("asked again forever")
+        .unwrap();
+    assert!(entries.is_empty());
+}
+
+/// Round 18 bug: writing past the last offset there is panicked, or wrapped around to the start of the file.
+#[tokio::test]
+async fn a_write_past_the_last_offset_fails() {
+    let (sftp, mut requests) = sftp(|request| {
+        let response = match request {
+            Request::Open { .. } => Response::Handle(b"f".to_vec()),
+            _ => status(StatusCode::OK),
+        };
+        (response, 0, Duration::ZERO)
+    })
+    .await;
+    let file = sftp.open("/f", OpenFlags::WRITE).await.unwrap();
+    file.write_all(u64::MAX - 1000, &[0; 40 * 1024])
+        .await
+        .expect_err("no such offset");
+    file.close().await.unwrap();
+    assert!(matches!(next(&mut requests).await, Request::Open { .. }));
+    assert!(matches!(next(&mut requests).await, Request::Close { .. }));
+}
+
 /// Round 9 bug: a channel or a forward whose answer had come when the call waiting for it was dropped stayed
 /// open for good.
 #[tokio::test]
