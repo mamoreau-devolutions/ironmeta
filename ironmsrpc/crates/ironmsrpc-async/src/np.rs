@@ -13,9 +13,8 @@
 //! [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
 
 use ironmsrpc_connector::sspi::{self, NetworkRequest};
-use ironmsrpc_connector::{AsyncNetworkClient, AuthPackage, Binder, Credentials, LocalBoxFuture};
+use ironmsrpc_connector::{AsyncNetworkClient, AuthPackage, Binder, Credentials, LocalBoxFuture, SspiBackend};
 pub use ironsmb_async as smb;
-use ironsmb_async::connector::{SspiBackend, SspiPackage};
 use ironsmb_async::{Client, Pipe, Tree};
 
 use crate::{AsyncRpcClient, Result};
@@ -33,18 +32,29 @@ impl ironsmb_async::AsyncNetworkClient for SmbNetwork<'_> {
     }
 }
 
-/// The SMB credentials of the same user and security package, with sspi-rs (which runs in a browser too).
-pub fn smb_credentials(credentials: &Credentials) -> ironsmb_async::Credentials {
+/// The SMB credentials of the same user, with the same security package and library.
+///
+/// The SMB session has its own login: this gives it the choice of [`Credentials::backend`], and fails when the library cannot
+/// do what the credentials ask for.
+pub fn smb_credentials(credentials: &Credentials) -> Result<ironsmb_async::Credentials> {
     let mut smb = ironsmb_async::Credentials::new(credentials.username.clone(), credentials.password.clone());
-    smb.backend = SspiBackend::Portable;
+    smb.backend = match credentials.checked_backend()? {
+        SspiBackend::System => ironsmb_async::connector::SspiBackend::System,
+        _ => ironsmb_async::connector::SspiBackend::Portable,
+    };
     smb.domain.clone_from(&credentials.domain);
     smb.kdc_url.clone_from(&credentials.kdc_url);
     smb.package = match credentials.package {
-        AuthPackage::Ntlm => SspiPackage::Ntlm,
-        AuthPackage::Kerberos => SspiPackage::Kerberos,
-        _ => SspiPackage::Negotiate,
+        AuthPackage::Ntlm => ironsmb_async::connector::SspiPackage::Ntlm,
+        AuthPackage::Kerberos => ironsmb_async::connector::SspiPackage::Kerberos,
+        AuthPackage::Negotiate => ironsmb_async::connector::SspiPackage::Negotiate,
     };
-    smb
+    Ok(match &credentials.logon {
+        Some(logon) if credentials.is_current_user() => logon
+            .run(|| smb.with_current_logon())?
+            .map_err(ironsmb_async::Error::from)?,
+        _ => smb,
+    })
 }
 
 /// Authenticates an SMB session on `client` and connects to `IPC$`.
@@ -53,7 +63,7 @@ pub async fn connect_ipc(
     credentials: &Credentials,
     network: Option<&dyn AsyncNetworkClient>,
 ) -> Result<Tree> {
-    let credentials = smb_credentials(credentials);
+    let credentials = smb_credentials(credentials)?;
     let session = match network {
         Some(network) => client.authenticate(&credentials, &SmbNetwork(network)).await?,
         None => client.authenticate(&credentials, &ironsmb_async::NoNetwork).await?,

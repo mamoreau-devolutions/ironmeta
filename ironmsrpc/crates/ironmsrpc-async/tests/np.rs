@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::Compat;
-use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
+use ironmsrpc_async::connector::{
+    AuthPackage, BindConfig, Binder, Credentials, KdcClient, SecurityUse, SspiBackend, security_provider,
+};
 use ironmsrpc_async::np::{self, smb};
 use ironmsrpc_async::{AsyncRpcClient, Error};
 use ironmsrpc_core::Uuid;
@@ -94,7 +96,7 @@ async fn start_server() -> ironsmb_server::ServerHandle {
 }
 
 /// An SMB session in memory with `server`, whose own listener nobody connects to.
-async fn ipc(server: &ironsmb_server::ServerHandle) -> smb::Tree {
+async fn ipc(server: &ironsmb_server::ServerHandle, library: SspiBackend) -> smb::Tree {
     let (stream, served) = tokio::io::duplex(64 * 1024);
     server.serve_stream(served, None);
     let (client, driver) = smb::Client::connect(Compat(stream), "localhost", smb::ClientConfig::default())
@@ -103,6 +105,7 @@ async fn ipc(server: &ironsmb_server::ServerHandle) -> smb::Tree {
     tokio::spawn(driver);
     let mut credentials = Credentials::new("alice", SMB_PASSWORD);
     credentials.package = AuthPackage::Ntlm;
+    credentials.backend = library;
     np::connect_ipc(&client, &credentials, None)
         .await
         .expect("SMB session and IPC$")
@@ -143,8 +146,19 @@ where
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_a_named_pipe() {
+    rpc_over_a_named_pipe_with(SspiBackend::Portable).await;
+}
+
+/// Windows' own SSPI, for the SMB session and inside the pipe.
+#[cfg(windows)]
+#[tokio::test]
+async fn rpc_over_a_named_pipe_with_the_system_library() {
+    rpc_over_a_named_pipe_with(SspiBackend::System).await;
+}
+
+async fn rpc_over_a_named_pipe_with(library: SspiBackend) {
     let server = start_server().await;
-    let ipc = ipc(&server).await;
+    let ipc = ipc(&server, library).await;
 
     // No RPC security: the SMB session authenticated the client.
     let binder = Binder::new(BindConfig::new(vec![ECHO]).with_ndr64(false)).unwrap();
@@ -157,9 +171,10 @@ async fn rpc_over_a_named_pipe() {
     // NTLM at packet privacy over the same IPC$ tree, on a second open of the pipe.
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
-    let provider = SspiProvider::new(&credentials, "host/testserver", Arc::new(KdcClient)).unwrap();
+    credentials.backend = library;
+    let provider = security_provider(&credentials, "host/testserver", Arc::new(KdcClient), SecurityUse::Rpc).unwrap();
     let config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
-    let binder = Binder::with_security(config, Box::new(provider)).unwrap();
+    let binder = Binder::with_security(config, provider).unwrap();
     let mut rpc = np::bind_pipe(&ipc, "echorpc", binder, None)
         .await
         .expect("authenticated bind");

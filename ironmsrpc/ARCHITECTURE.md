@@ -92,6 +92,13 @@ parses the body before it. The PDU layer stays a codec:
   signed-only ones (`PKT_INTEGRITY`) through `EncryptMessage` with read-only buffers for NTLM, and through
   `MakeSignature` / `VerifySignature` (an RFC 4121 MIC token over the `Data` buffers) for Kerberos and SPNEGO.
   The test server's `SspiAcceptor` does the same.
+- `security_provider` makes the provider that `Credentials::backend` names: `SspiProvider`, or on Windows
+  `SystemProvider`, which calls Windows' own SSPI through the `system-sspi` crate. The choice is made at run time
+  (`SspiBackend`), sspi-rs unless the caller says otherwise. What the system's library cannot do, such as
+  a KDC URL or another system than Windows, is an error and never a change of library. The current user is that of the
+  thread that calls; `DcomClient` and `ProxyAuth` capture it when they are made, as their logins run on other threads
+  later. Windows' Negotiate sends raw NTLM messages, without SPNEGO, when only NTLM can do: `SspiAcceptor`
+  accepts both.
 - `Association::request` assigns the call ID, splits the stub into fragments that fit `max_xmit_frag` (a
   multiple of 16 bytes when protected, so that only the last fragment is padded), and protects each fragment in
   place. Fragments carry sequence numbers and are sent in order.

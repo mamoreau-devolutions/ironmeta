@@ -10,13 +10,15 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
   (with HTTP authentication through an `http::HttpAuthenticator`); `http::ProxyAuth` authenticates the client to
   a proxy with NTLM, SPNEGO or Kerberos, and `HttpTransport::connect_proxy` recycles the channels of
   long-lived virtual connections;
-- `RpcClient`: bind (with sspi-rs authentication, Kerberos steps on a blocking thread), alter_context, calls,
+- `RpcClient`: bind (with sspi-rs, or Windows' own SSPI by choice, on a blocking thread), alter_context, calls,
   and streaming calls (`start_call`) whose request and response go fragment by fragment, for pipes;
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings
   the live objects; `DcomClient::unauthenticated` (or `with_auth_level(AuthLevel::NONE)`) binds without
   authentication, for servers and object sinks that allow it; `DcomClient::with_connector` opens its connections
   with a `Connector`, such as a tunnel or a server in memory, instead of TCP;
+- `smb_credentials` (feature `smb`): the credentials of an RPC connection for the SMB session of its named pipe, with
+  the same choice of security library;
 - `kdc_proxy` (feature `kdc-proxy`, on by default): Kerberos through a KDC proxy ([MS-KKDCP]). A KDC URL such as
   `https://gateway.example.com/KdcProxy` in `Credentials::kdc_url` works for every bind (`sspi_binder`,
   `DcomClient`): `KdcNetworkClient` POSTs the `KDC-PROXY-MESSAGE`s sspi-rs makes on the Tokio runtime, over

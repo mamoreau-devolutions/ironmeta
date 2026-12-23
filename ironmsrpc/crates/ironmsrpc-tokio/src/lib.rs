@@ -11,6 +11,8 @@ mod http_proxy;
 mod http_server;
 #[cfg(feature = "kdc-proxy")]
 pub mod kdc_proxy;
+#[cfg(feature = "smb")]
+mod np;
 mod pending;
 mod transport;
 
@@ -18,6 +20,8 @@ pub use client::{RpcClient, StreamingCall, StreamingResponse, default_network_cl
 pub use error::{Error, MAX_ENTRIES, Result, check_entries};
 #[cfg(feature = "smb")]
 pub use ironsmb_tokio as smb;
+#[cfg(feature = "smb")]
+pub use np::smb_credentials;
 pub use transport::{
     ByteStream, Connecting, Connector, SessionKey, StreamReader, StreamTransport, StreamWriter, TcpConnector,
     TcpTransport, Transport, TransportReader, TransportWriter,

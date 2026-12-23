@@ -15,6 +15,13 @@ pub enum ConnectorError {
     Encode(EncodeError),
     /// The SSPI provider (NTLM, Kerberos, Negotiate) failed, or a PDU failed its integrity check.
     Sspi(sspi::Error),
+    /// Windows' own SSPI failed ([`SspiBackend::System`](crate::SspiBackend::System)).
+    SystemSspi {
+        /// The function, such as `InitializeSecurityContextW`.
+        function: &'static str,
+        /// Its status, such as `SEC_E_LOGON_DENIED` (0x8009030C).
+        status: i32,
+    },
     /// The server refused the association (bind_nak).
     BindNak(RejectReason),
     /// The server accepted none of the presentation contexts.
@@ -45,6 +52,11 @@ impl fmt::Display for ConnectorError {
             Self::Decode(e) => write!(f, "decode error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Sspi(e) => write!(f, "SSPI error: {e}"),
+            Self::SystemSspi { function, status } => write!(
+                f,
+                "{function} failed with 0x{status:08X}: {}",
+                std::io::Error::from_raw_os_error(*status)
+            ),
             Self::BindNak(reason) => write!(f, "bind rejected (reason {})", reason.0),
             Self::NoContextAccepted => write!(f, "the server accepted none of the presentation contexts"),
             Self::Fault { call_id, status } => match status::name(*status) {
@@ -84,5 +96,16 @@ impl From<EncodeError> for ConnectorError {
 impl From<sspi::Error> for ConnectorError {
     fn from(e: sspi::Error) -> Self {
         Self::Sspi(e)
+    }
+}
+
+#[cfg(windows)]
+impl From<system_sspi::Error> for ConnectorError {
+    fn from(e: system_sspi::Error) -> Self {
+        match e {
+            system_sspi::Error::Windows { function, status } => Self::SystemSspi { function, status },
+            system_sspi::Error::NotEstablished => Self::InvalidState("the security context is not established"),
+            other => Self::Protocol(other.to_string()),
+        }
     }
 }

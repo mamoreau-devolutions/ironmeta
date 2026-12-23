@@ -47,6 +47,10 @@ rustls = { version = "0.23.48", default-features = false, features = ["std", "aw
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 
+# A process with other credentials, for `tests/system_sspi_live.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 # The client that the tests of the C# port run.
 [[example]]
 name = "echo"

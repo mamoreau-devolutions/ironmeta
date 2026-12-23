@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::{
-    Association, BindConfig, BindStep, Binder, Credentials, PresentationContext, Received, RequestStream, SspiProvider,
+    Association, BindConfig, BindStep, Binder, Credentials, PresentationContext, Received, RequestStream, SecurityUse,
+    security_provider,
 };
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
@@ -18,7 +19,8 @@ use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, o
 use crate::transport::{SessionKey, TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
 
-/// A binder that authenticates with sspi-rs, to `spn` (`host/server.example.com` for most servers).
+/// A binder that authenticates to `spn` (`host/server.example.com` for most servers), with sspi-rs or Windows' own SSPI as
+/// [`Credentials::backend`] says.
 ///
 /// The KDC is reached through [`default_network_client`]: with the `kdc-proxy` feature, `credentials.kdc_url`
 /// may be a KDC proxy URL (`https://gateway.example.com/KdcProxy`), requested on the current Tokio runtime.
@@ -34,8 +36,8 @@ pub fn sspi_binder_with(
     spn: &str,
     network: Arc<dyn NetworkClient + Send + Sync>,
 ) -> Result<Binder> {
-    let provider = SspiProvider::new(credentials, spn, network)?;
-    Ok(Binder::with_security(config, Box::new(provider))?)
+    let provider = security_provider(credentials, spn, network, SecurityUse::Rpc)?;
+    Ok(Binder::with_security(config, provider)?)
 }
 
 /// The client that reaches the KDC by default: KDC proxy URLs on the current Tokio runtime with the `kdc-proxy`

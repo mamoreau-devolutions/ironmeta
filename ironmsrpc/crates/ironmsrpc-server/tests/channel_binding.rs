@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SecurityProvider, SspiProvider};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SecurityUse, SspiBackend, security_provider};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
@@ -204,7 +204,7 @@ enum Client {
     OtherChannel,
 }
 
-fn proxy_auth(package: AuthPackage, client: Client, other_certificate: &[u8]) -> ProxyAuth {
+fn proxy_auth(library: SspiBackend, package: AuthPackage, client: Client, other_certificate: &[u8]) -> ProxyAuth {
     let other = tls_server_end_point(other_certificate);
     ProxyAuth::bound(
         if package == AuthPackage::Ntlm {
@@ -214,13 +214,17 @@ fn proxy_auth(package: AuthPackage, client: Client, other_certificate: &[u8]) ->
         },
         move |bindings| {
             let network = ironmsrpc_tokio::default_network_client();
-            let provider = SspiProvider::new(&credentials(package), "HTTP/proxy.example.com", network)?.for_http();
-            let provider = match client {
-                Client::Bound => provider.with_channel_bindings(bindings.expect("a TLS connection").to_vec()),
-                Client::Unbound => provider,
-                Client::OtherChannel => provider.with_channel_bindings(other.clone()),
+            let channel_bindings = match client {
+                Client::Bound => Some(bindings.expect("a TLS connection").to_vec()),
+                Client::Unbound => None,
+                Client::OtherChannel => Some(other.clone()),
             };
-            Ok(Box::new(provider) as Box<dyn SecurityProvider>)
+            security_provider(
+                &credentials(package).with_backend(library),
+                "HTTP/proxy.example.com",
+                network,
+                SecurityUse::Http { channel_bindings },
+            )
         },
     )
 }
@@ -250,7 +254,7 @@ async fn https_key_exchange_is_post_quantum_when_available() {
         let proxy = HttpsProxy::new(tls, ChannelBinding::Required, &certificate);
         let handshakes = Arc::clone(&proxy.handshakes);
         let connector = TlsProxyConnector::new("127.0.0.1", proxy.listen().await).with_ca_certificate(ca, true);
-        let auth = proxy_auth(AuthPackage::Ntlm, Client::Bound, &certificate);
+        let auth = proxy_auth(SspiBackend::Portable, AuthPackage::Ntlm, Client::Bound, &certificate);
         call(Arc::new(connector), auth).await.expect("RPC over HTTPS");
         let handshakes = handshakes.lock().unwrap();
         // The IN and OUT channels.
@@ -266,6 +270,17 @@ async fn https_key_exchange_is_post_quantum_when_available() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn channel_binding_policies() {
+    channel_binding_policies_with(SspiBackend::Portable).await;
+}
+
+/// The bindings of Windows' own SSPI are those that the server expects.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_binding_policies_of_the_system_library() {
+    channel_binding_policies_with(SspiBackend::System).await;
+}
+
+async fn channel_binding_policies_with(library: SspiBackend) {
     let (ca, certificate, tls) = test_pki();
     let (_, other_certificate, _) = test_pki();
     for policy in [
@@ -279,7 +294,7 @@ async fn channel_binding_policies() {
             for client in [Client::Bound, Client::Unbound, Client::OtherChannel] {
                 let result = call(
                     Arc::clone(&connector) as Arc<dyn ProxyConnector>,
-                    proxy_auth(package, client, &other_certificate),
+                    proxy_auth(library, package, client, &other_certificate),
                 )
                 .await;
                 let admitted = match (policy, client) {

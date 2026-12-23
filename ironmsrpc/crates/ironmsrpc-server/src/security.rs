@@ -224,6 +224,7 @@ impl Authenticator for SspiAuthenticator {
         let acceptor = match auth_type {
             AuthType::WINNT => SspiAcceptor::ntlm(&self.computer_name, Arc::clone(&self.users)),
             AuthType::GSS_NEGOTIATE => SspiAcceptor::negotiate(&self.computer_name, &self.users).map(|mut acceptor| {
+                acceptor.unwrapped_ntlm = Some((self.computer_name.clone(), Arc::clone(&self.users)));
                 acceptor.kerberos = self.kerberos.clone().map(|k| (k, self.computer_name.clone()));
                 acceptor.kerberos_users = self.kerberos.clone().map(|k| (k, Arc::clone(&self.users)));
                 acceptor
@@ -250,6 +251,8 @@ pub struct SspiAcceptor {
     auth_type: AuthType,
     /// The users of raw NTLM: its AUTHENTICATE message picks the one the credentials handle names.
     ntlm_users: Option<Arc<Vec<User>>>,
+    /// Negotiate before its first token: the context becomes raw NTLM if the client starts with that.
+    unwrapped_ntlm: Option<(String, Arc<Vec<User>>)>,
     /// SPNEGO before its first token: if the client prefers Kerberos, the context becomes SPNEGO with Kerberos.
     kerberos: Option<(KerberosService, String)>,
     /// The service of Kerberos clients, and the users that they may be.
@@ -289,6 +292,7 @@ impl SspiAcceptor {
             credentials: None,
             auth_type: AuthType::WINNT,
             ntlm_users: Some(users),
+            unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: None,
             client: None,
@@ -305,6 +309,7 @@ impl SspiAcceptor {
             credentials: None,
             auth_type: AuthType::GSS_KERBEROS,
             ntlm_users: None,
+            unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: Some((service.clone(), users)),
             client: None,
@@ -352,6 +357,7 @@ impl SspiAcceptor {
             credentials,
             auth_type: AuthType::GSS_NEGOTIATE,
             ntlm_users: None,
+            unwrapped_ntlm: None,
             kerberos: None,
             kerberos_users: None,
             client: None,
@@ -429,7 +435,23 @@ impl SspiAcceptor {
         buffers
     }
 
+    /// Windows' Negotiate leaves SPNEGO out when only NTLM can do, as for an account of a machine: raw NTLM messages, under
+    /// the name of Negotiate.
+    fn unwrap_ntlm(&mut self, first_token: &[u8]) -> ServerResult<()> {
+        if let Some((computer_name, users)) = self.unwrapped_ntlm.take()
+            && first_token.starts_with(b"NTLMSSP\0")
+        {
+            *self = Self {
+                auth_type: self.auth_type,
+                channel_bindings: self.channel_bindings.take(),
+                ..Self::ntlm(&computer_name, users)?
+            };
+        }
+        Ok(())
+    }
+
     fn accept_unguarded(&mut self, client_token: &[u8]) -> ServerResult<SecurityToken> {
+        self.unwrap_ntlm(client_token)?;
         if let Some((service, computer_name)) = self.kerberos.take()
             && prefers_kerberos(client_token)
         {

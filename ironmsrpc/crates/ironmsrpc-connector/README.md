@@ -5,7 +5,11 @@ preferred, bind time feature negotiation), authentication through [sspi-rs] (NTL
 integrity and privacy with header signing, fragmentation and reassembly, call IDs. It also holds the endpoint
 mapper client (`epm`).
 
-This crate performs no I/O: `Binder` and `Association` take the PDUs received and return the PDUs to send.
+On Windows, `Credentials::with_backend(SspiBackend::System)` logs in with Windows' own SSPI instead, and
+`Credentials::current_user()` as the current user, without a password. That library finds the KDC itself: with a KDC URL, or on
+another system, the choice is an error.
+
+This crate performs no I/O, except that Windows' SSPI may ask a domain controller during a step: `Binder` and `Association` take the PDUs received and return the PDUs to send.
 
 The bind negotiates the first interface; the others are added with one alter_context each, because Windows
 accepts at most one of the presentation contexts offered together.

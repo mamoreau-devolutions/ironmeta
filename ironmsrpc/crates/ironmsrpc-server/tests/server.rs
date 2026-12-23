@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SspiBackend};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::verification::{CLIENT_SUPPORT_HEADER_SIGNING, Header2};
@@ -199,6 +199,13 @@ fn credentials(package: AuthPackage, password: &str) -> Credentials {
     credentials
 }
 
+/// sspi-rs, and Windows' own SSPI where there is one.
+fn libraries() -> Vec<SspiBackend> {
+    let mut libraries = vec![SspiBackend::Portable];
+    libraries.extend(SspiBackend::system_available().then_some(SspiBackend::System));
+    libraries
+}
+
 async fn connect(server: &Server, binder: Binder) -> Result<RpcClient<StreamTransport<DuplexStream>>, Error> {
     RpcClient::bind(server.connect_in_memory(), binder).await
 }
@@ -288,14 +295,26 @@ async fn alter_context_and_transfer_syntaxes() {
 }
 
 async fn authenticated_round_trip(package: AuthPackage, level: AuthLevel) {
+    for library in libraries() {
+        for header_signing in [true, false] {
+            round_trip_with(library, package, level, header_signing).await;
+        }
+    }
+}
+
+async fn round_trip_with(library: SspiBackend, package: AuthPackage, level: AuthLevel, header_signing: bool) {
     let server = start(ConnectionConfig::new(Vec::new()).with_authenticator(authenticator()));
     // Small fragments both ways: the stubs below span many of them.
     let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
     config.max_xmit_frag = MIN_MAX_FRAG;
     config.max_recv_frag = MIN_MAX_FRAG;
-    let rpc = connect(&server, authenticated(config, package, "Passw0rd!"))
+    config.header_signing = header_signing;
+    // Without header signing, each request would have one, and the raw stubs its padding.
+    config.verification_trailer = header_signing;
+    let credentials = credentials(package, "Passw0rd!").with_backend(library);
+    let rpc = connect(&server, sspi_binder(config, &credentials, "host/testserver").unwrap())
         .await
-        .unwrap_or_else(|e| panic!("{package:?} at {level:?}: {e}"));
+        .unwrap_or_else(|e| panic!("{library:?} {package:?} at {level:?}: {e}"));
     assert_eq!(rpc.association().auth_level(), level);
     let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
     assert_eq!(
@@ -377,6 +396,23 @@ async fn spnego_integrity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn spnego_privacy() {
     authenticated_round_trip(AuthPackage::Negotiate, AuthLevel::PKT_PRIVACY).await;
+}
+
+/// The library that the credentials ask for refuses what it cannot do: nothing is sent with the other one.
+#[tokio::test]
+async fn a_library_that_cannot_do_it_is_an_error() {
+    let refusal = |credentials: Credentials| {
+        let refused = sspi_binder(BindConfig::new(vec![ECHO]), &credentials, "host/testserver");
+        refused.expect_err("an error").to_string()
+    };
+    let system = credentials(AuthPackage::Negotiate, "Passw0rd!").with_backend(SspiBackend::System);
+    let with_kdc = refusal(system.clone().with_kdc_url("https://gw.example.com/KdcProxy"));
+    if SspiBackend::system_available() {
+        assert!(with_kdc.contains("takes no KDC URL"), "{with_kdc}");
+    } else {
+        assert!(refusal(system).contains("only Windows has one"));
+    }
+    assert!(refusal(Credentials::new("", "")).contains("needs a user name"));
 }
 
 /// Whether each call carried a verification trailer that the server checked.

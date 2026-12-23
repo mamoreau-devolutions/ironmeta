@@ -1,6 +1,7 @@
 //! Authentication and packet protection ([MS-RPCE] 3.3.1.5.2), through a [`SecurityProvider`].
 //!
-//! [`SspiProvider`] implements it with sspi-rs; tests and other security libraries can bring their own.
+//! [`SspiProvider`] implements it with sspi-rs, and [`security_provider`] also with Windows' own SSPI, as the credentials
+//! ask; tests and other security libraries can bring their own.
 
 use core::fmt;
 use core::future::Future;
@@ -21,7 +22,7 @@ use sspi::{
     SecurityBuffer, SecurityBufferFlags, SecurityBufferRef, SecurityStatus, Sspi as _, SspiImpl as _, Username,
 };
 
-use crate::config::{AuthPackage, Credentials};
+use crate::config::{AuthPackage, Credentials, SspiBackend};
 use crate::{ConnectorError, ConnectorResult};
 
 /// The size of the MIC token of Kerberos with AES (RFC 4121 4.2.6.1): a header, and an HMAC-SHA1 cut to 96 bits. The
@@ -106,6 +107,45 @@ pub trait SecurityProvider: fmt::Debug + Send {
     fn unprotect(&mut self, pdu: ProtectedPdu<'_>) -> ConnectorResult<()>;
 }
 
+/// What a security context is for.
+#[derive(Debug, Clone, Default)]
+pub enum SecurityUse {
+    /// An RPC bind, in DCE style.
+    #[default]
+    Rpc,
+    /// HTTP authentication, to an RPC over HTTP proxy, bound to the `SEC_CHANNEL_BINDINGS` of its TLS connection if it has
+    /// some ([`tls_server_end_point_bindings`]).
+    Http { channel_bindings: Option<Vec<u8>> },
+}
+
+/// The client security context that `credentials` ask for, with the library of [`Credentials::backend`], to `target`, the
+/// server's SPN (`host/server.example.com` for most RPC servers, `HTTP/proxy.example.com` for a proxy).
+///
+/// `network` reaches the KDC for sspi-rs; Windows' own SSPI reaches it by itself, and blocks meanwhile.
+pub fn security_provider(
+    credentials: &Credentials,
+    target: &str,
+    network: Arc<dyn NetworkClient + Send + Sync>,
+    usage: SecurityUse,
+) -> ConnectorResult<Box<dyn SecurityProvider>> {
+    #[cfg(windows)]
+    if credentials.checked_backend()? == SspiBackend::System {
+        return Ok(Box::new(crate::system::SystemProvider::new(
+            credentials,
+            target,
+            usage,
+        )?));
+    }
+    let provider = SspiProvider::new(credentials, target, network)?;
+    Ok(Box::new(match usage {
+        SecurityUse::Rpc => provider,
+        SecurityUse::Http { channel_bindings: None } => provider.for_http(),
+        SecurityUse::Http {
+            channel_bindings: Some(bindings),
+        } => provider.for_http().with_channel_bindings(bindings),
+    }))
+}
+
 /// A [`SecurityProvider`] backed by sspi-rs: NTLM, Kerberos or SPNEGO.
 pub struct SspiProvider {
     context: SspiContext,
@@ -132,12 +172,18 @@ impl fmt::Debug for SspiProvider {
 impl SspiProvider {
     /// A client context for `target`, the server's SPN (`host/server.example.com` for most RPC servers).
     ///
-    /// `network` reaches the KDC for Kerberos; [`KdcClient`] does it over TCP and UDP.
+    /// `network` reaches the KDC for Kerberos; [`KdcClient`] does it over TCP and UDP. Fails for credentials that ask for the
+    /// system's library: [`security_provider`] takes both.
     pub fn new(
         credentials: &Credentials,
         target: impl Into<String>,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> ConnectorResult<Self> {
+        if credentials.checked_backend()? != SspiBackend::Portable {
+            return Err(ConnectorError::config(
+                "the credentials ask for the system's SSPI library, and this security context is of sspi-rs",
+            ));
+        }
         let username = parse_username(&credentials.username, credentials.domain.as_deref())?;
         let identity = AuthIdentity {
             username,

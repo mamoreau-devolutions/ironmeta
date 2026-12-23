@@ -160,13 +160,14 @@ impl fmt::Debug for DcomClient {
 }
 
 impl DcomClient {
-    /// A client of `host`, authenticating as `credentials` to `host/<host>` at `PKT_PRIVACY`.
+    /// A client of `host`, authenticating as `credentials` to `host/<host>` at `PKT_PRIVACY`. The current user is that of
+    /// the calling thread, for every connection.
     pub fn new(host: impl Into<String>, credentials: Credentials) -> Self {
         let host = host.into();
         Self::with_settings(Settings {
             spn: format!("host/{host}"),
             host,
-            credentials: Some(credentials),
+            credentials: Some(credentials.with_current_logon()),
             auth_level: AuthLevel::PKT_PRIVACY,
             network: default_network_client(),
             resolver_port: OBJECT_RESOLVER_PORT,

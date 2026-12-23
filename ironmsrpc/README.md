@@ -25,7 +25,9 @@ service for servers and proxies.
 - PDUs: bind, bind ack and nak, alter context, request, response, fault, auth3, shutdown; fragmentation
 - Marshaling: NDR20 and NDR64, with the interface definitions written on top
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet integrity and privacy; the KDC directly
-  (`tcp://`, `udp://`) or through a KDC proxy (`https://.../KdcProxy`, [MS-KKDCP])
+  (`tcp://`, `udp://`) or through a KDC proxy (`https://.../KdcProxy`, [MS-KKDCP]). On Windows, the caller can choose
+  Windows' own SSPI instead, for an account or for the current user (`Credentials::with_backend`,
+  `Credentials::current_user`): over TCP, RPC over HTTP, DCOM and the SMB session of named pipes
 - DCOM ([MS-DCOM]): ORPC headers, object references, activation, OXID resolution, `IRemUnknown`, pinging
 - Transports: `ncacn_ip_tcp` with the endpoint mapper, `ncacn_np` over SMB named pipes (with [ironsmb]),
   `ncacn_http` ([MS-RPCH])
@@ -57,7 +59,8 @@ over HTTP v2 through an IIS RPC proxy (`IRONMSRPC_TEST_RPC_PROXY`: plain HTTP, N
 then a sealed bind to the server, recycling IN channels of 128 KiB; with `IRONMSRPC_TEST_RPC_PROXY_HTTPS`, a port, over
 HTTPS with channel binding, which IIS with Extended Protection set to Require accepts while it refuses an unbound
 client), and the DCOM client: activation (also through `IActivation`), concurrent `QueryInterface`, pings (`ComplexPing`
-then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change, query and delete a demand-start service that
+then `SimplePing`) and release. On Windows, `system_sspi_live.rs` does the same logins with Windows' own SSPI, as the account
+and as a current user who has it for the network. Those of `ironmsrpc-scmr` create, change, query and delete a demand-start service that
 never runs, and read its DACL and write it back, and enumerate the services and query `RpcSs` over the `svcctl` named
 pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows Firewall blocks svcctl's dynamic port unless the "Remote
 Service Management (RPC)" rule is enabled), and restart and stop a service that they create over the program of the RPC

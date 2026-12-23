@@ -8,14 +8,16 @@ mod config;
 pub mod epm;
 mod error;
 mod security;
+#[cfg(windows)]
+mod system;
 
 pub use association::{Association, Call, MAX_STUB_SIZE, PresentationContext, Received, RequestStream};
 pub use bind::{BindStep, Binder};
-pub use config::{AuthPackage, BindConfig, Credentials, url_host};
+pub use config::{AuthPackage, BindConfig, Credentials, CurrentLogon, SspiBackend, url_host};
 pub use error::{ConnectorError, ConnectorResult};
 pub use security::{
     AsyncNetworkClient, KERBEROS_MIC_SIZE, KdcClient, LocalBoxFuture, ProtectedPdu, SecurityProvider, SecurityToken,
-    SspiProvider, tls_server_end_point_bindings,
+    SecurityUse, SspiProvider, security_provider, tls_server_end_point_bindings,
 };
 pub use {ironmsrpc_ndr as ndr, ironmsrpc_pdu as pdu, sspi};
 

@@ -1,8 +1,11 @@
 //! Bind settings and credentials.
 
 use core::fmt;
+use core::str::FromStr;
 
 use ironmsrpc_pdu::{AuthLevel, BindTimeFeatures, DEFAULT_MAX_FRAG, SyntaxId};
+
+use crate::{ConnectorError, ConnectorResult};
 
 /// The settings of a bind.
 #[derive(Debug, Clone)]
@@ -98,19 +101,103 @@ pub enum AuthPackage {
     Kerberos,
 }
 
+/// The security library that authenticates, chosen for each connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SspiBackend {
+    /// The system's when no user name is given (to log in as the current user), the platform has one and no KDC is given;
+    /// sspi-rs otherwise.
+    Auto,
+    /// sspi-rs: portable, needs a user name and a password.
+    #[default]
+    Portable,
+    /// Windows' own SSPI. It uses the Kerberos tickets, the KDC discovery and the policies of the machine, so it takes no
+    /// [`Credentials::kdc_url`]. An error on other systems.
+    System,
+}
+
+impl SspiBackend {
+    /// `true` when this platform has a system security library.
+    pub const fn system_available() -> bool {
+        cfg!(windows)
+    }
+
+    /// The library that `Auto` stands for with these credentials.
+    pub fn resolve(self, credentials: &Credentials) -> Self {
+        match self {
+            Self::Auto
+                if credentials.username.is_empty() && credentials.kdc_url.is_none() && Self::system_available() =>
+            {
+                Self::System
+            }
+            Self::Auto => Self::Portable,
+            other => other,
+        }
+    }
+}
+
+impl FromStr for SspiBackend {
+    type Err = ConnectorError;
+
+    fn from_str(s: &str) -> ConnectorResult<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sspi-rs" | "sspirs" | "portable" | "rust" => Ok(Self::Portable),
+            "system" | "native" | "windows" | "sspi" => Ok(Self::System),
+            other => Err(ConnectorError::config(format!("unknown SSPI library `{other}`"))),
+        }
+    }
+}
+
+/// The logon session of a Windows user: an application may impersonate one user after another
+/// ([`Credentials::with_current_logon`]).
+#[derive(Clone)]
+pub struct CurrentLogon(
+    /// Why Windows did not tell, for the connection to fail with.
+    #[cfg(windows)]
+    pub(crate) Result<system_sspi::CurrentUser, system_sspi::Error>,
+    #[cfg(not(windows))] core::convert::Infallible,
+);
+
+impl CurrentLogon {
+    /// Runs `f` on the calling thread as this user.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> ConnectorResult<T> {
+        #[cfg(windows)]
+        {
+            let _impersonation = self.0.as_ref().map_err(Clone::clone)?.impersonate()?;
+            Ok(f())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = f;
+            match self.0 {}
+        }
+    }
+}
+
+impl fmt::Debug for CurrentLogon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentLogon").finish_non_exhaustive()
+    }
+}
+
 /// The user to authenticate as.
 #[derive(Clone)]
 pub struct Credentials {
-    /// `DOMAIN\user`, `user@REALM` or `user`.
+    /// `DOMAIN\user`, `user@REALM` or `user`. With the system's library, empty for the current user.
     pub username: String,
     pub password: String,
     /// The domain of a plain `user`.
     pub domain: Option<String>,
     pub package: AuthPackage,
-    /// The KDC for Kerberos (`tcp://kdc.example.com:88`), found through DNS when `None`.
+    /// The security library: sspi-rs by default.
+    pub backend: SspiBackend,
+    /// The KDC for Kerberos (`tcp://kdc.example.com:88`), found through DNS when `None`. sspi-rs only.
     pub kdc_url: Option<String>,
-    /// The workstation name sent with NTLM and Kerberos.
+    /// The workstation name sent with NTLM and Kerberos. sspi-rs only: Windows sends the name of the machine.
     pub client_name: String,
+    /// Who the current user is ([`Credentials::with_current_logon`]). When missing, the user of the thread that makes the
+    /// security context.
+    pub logon: Option<CurrentLogon>,
 }
 
 impl Credentials {
@@ -120,9 +207,70 @@ impl Credentials {
             password: password.into(),
             domain: None,
             package: AuthPackage::default(),
+            backend: SspiBackend::default(),
             kdc_url: None,
             client_name: default_client_name(),
+            logon: None,
         }
+    }
+
+    /// The current Windows user, without a password, through the system's library.
+    ///
+    /// Set the package too: this keeps the default one, NTLM, while a domain usually wants
+    /// [`AuthPackage::Negotiate`].
+    pub fn current_user() -> Self {
+        Self::new("", "").with_backend(SspiBackend::System)
+    }
+
+    #[must_use]
+    pub fn with_backend(mut self, backend: SspiBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// When these stand for the current user, makes them stand for the user of the calling thread from now on, on any
+    /// thread. Does nothing for other credentials, or when it was done already.
+    ///
+    /// A caller that impersonates its users calls this while it does. A DCOM client and an authentication to an RPC over
+    /// HTTP proxy, which open connections long after, do it when they are made.
+    #[must_use]
+    pub fn with_current_logon(self) -> Self {
+        #[cfg(windows)]
+        if self.logon.is_none() && self.is_current_user() {
+            return Self {
+                logon: Some(CurrentLogon(system_sspi::CurrentUser::new())),
+                ..self
+            };
+        }
+        self
+    }
+
+    /// Whether these stand for the current user.
+    pub fn is_current_user(&self) -> bool {
+        self.username.is_empty() && self.backend.resolve(self) == SspiBackend::System
+    }
+
+    /// The library to use, `Portable` or `System`; an error when it cannot do what these ask for.
+    pub fn checked_backend(&self) -> ConnectorResult<SspiBackend> {
+        let backend = self.backend.resolve(self);
+        if backend == SspiBackend::System {
+            if !SspiBackend::system_available() {
+                return Err(ConnectorError::config(
+                    "the system's SSPI library was asked for, and only Windows has one: choose sspi-rs",
+                ));
+            }
+            if self.kdc_url.is_some() {
+                return Err(ConnectorError::config(
+                    "the system's SSPI library finds the KDC by itself: it takes no KDC URL. Choose sspi-rs, or remove the URL",
+                ));
+            }
+        } else if self.username.is_empty() {
+            return Err(ConnectorError::config(
+                "sspi-rs needs a user name: only the system's SSPI library of Windows, without a KDC URL, logs in as the \
+                 current user",
+            ));
+        }
+        Ok(backend)
     }
 
     #[must_use]
@@ -145,8 +293,10 @@ impl fmt::Debug for Credentials {
             .field("password", &"<redacted>")
             .field("domain", &self.domain)
             .field("package", &self.package)
+            .field("backend", &self.backend)
             .field("kdc_url", &self.kdc_url.as_deref().map(url_host))
             .field("client_name", &self.client_name)
+            .field("logon", &self.logon)
             .finish()
     }
 }
@@ -183,5 +333,46 @@ mod tests {
         assert_eq!(url_host("tcp://[2001:db8::1]:88"), "[2001:db8::1]:88");
         assert_eq!(url_host("kdc.example.com"), "kdc.example.com");
         assert_eq!(url_host(""), "");
+    }
+
+    #[test]
+    fn names_of_the_libraries() {
+        for (name, backend) in [
+            ("auto", SspiBackend::Auto),
+            ("sspi-rs", SspiBackend::Portable),
+            ("system", SspiBackend::System),
+            ("System", SspiBackend::System),
+        ] {
+            assert_eq!(name.parse::<SspiBackend>().unwrap(), backend);
+        }
+        assert!("gssapi".parse::<SspiBackend>().is_err());
+    }
+
+    /// What was asked for, or an error: never the other library without a word.
+    #[test]
+    fn the_library_of_credentials() {
+        let refusal = |credentials: &Credentials| credentials.checked_backend().unwrap_err().to_string();
+        let account = Credentials::new("EXAMPLE\\alice", "x");
+        assert_eq!(account.checked_backend().unwrap(), SspiBackend::Portable);
+        let auto = account.clone().with_backend(SspiBackend::Auto);
+        assert_eq!(auto.checked_backend().unwrap(), SspiBackend::Portable);
+        assert!(refusal(&Credentials::new("", "")).contains("needs a user name"));
+
+        let url = "https://gw.example.com/KdcProxy";
+        let anyone = Credentials::new("", "").with_backend(SspiBackend::Auto);
+        assert!(refusal(&anyone.clone().with_kdc_url(url)).contains("without a KDC URL"));
+        let system = account.with_backend(SspiBackend::System);
+        if SspiBackend::system_available() {
+            assert_eq!(system.checked_backend().unwrap(), SspiBackend::System);
+            assert_eq!(anyone.checked_backend().unwrap(), SspiBackend::System);
+            assert!(anyone.is_current_user() && Credentials::current_user().is_current_user());
+            assert!(!system.is_current_user());
+            assert!(refusal(&system.with_kdc_url(url)).contains("takes no KDC URL"));
+            assert!(refusal(&Credentials::current_user().with_kdc_url(url)).contains("takes no KDC URL"));
+        } else {
+            assert!(refusal(&system).contains("only Windows has one"));
+            assert!(refusal(&Credentials::current_user()).contains("only Windows has one"));
+            assert!(refusal(&anyone).contains("needs a user name"));
+        }
     }
 }

@@ -21,6 +21,9 @@ ironmsrpc-pdu = { workspace = true } # public
 sspi = { version = "0.24", default-features = false } # public
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+[target.'cfg(windows)'.dependencies]
+system-sspi = { workspace = true }
+
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
 

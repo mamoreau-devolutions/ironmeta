@@ -1355,6 +1355,7 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "sspi",
+ "system-sspi",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1647,6 +1648,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

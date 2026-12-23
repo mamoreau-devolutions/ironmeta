@@ -10,7 +10,9 @@
 use std::sync::Arc;
 
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
-use ironmsrpc_connector::{AuthPackage, ConnectorResult, Credentials, SecurityProvider, SspiProvider};
+use ironmsrpc_connector::{
+    AuthPackage, ConnectorResult, Credentials, SecurityProvider, SecurityUse, security_provider,
+};
 use ironmsrpc_pdu::AuthType;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
@@ -66,7 +68,7 @@ impl ProxyAuth {
     }
 
     /// Authentication with contexts from `make`, which binds them to the `SEC_CHANNEL_BINDINGS` it is given (the
-    /// TLS connection's, see [`SspiProvider::with_channel_bindings`]).
+    /// TLS connection's, see [`SspiProvider::with_channel_bindings`](ironmsrpc_connector::SspiProvider::with_channel_bindings)).
     pub fn bound(
         scheme: impl Into<String>,
         make: impl Fn(Option<&[u8]>) -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync + 'static,
@@ -79,7 +81,7 @@ impl ProxyAuth {
 
     /// Authentication with sspi-rs contexts from `make`: the scheme follows their package (`NTLM` for NTLM,
     /// `Negotiate` for SPNEGO and Kerberos). Their target is the proxy's SPN, `HTTP/proxy`, and they are made
-    /// [`for_http`](SspiProvider::for_http).
+    /// [`for_http`](ironmsrpc_connector::SspiProvider::for_http).
     pub fn sspi(
         package: AuthType,
         make: impl Fn() -> ConnectorResult<Box<dyn SecurityProvider>> + Send + Sync + 'static,
@@ -94,7 +96,8 @@ impl ProxyAuth {
 
     /// Authentication with `credentials` (NTLM, Kerberos or SPNEGO, after their package) to the proxy's SPN
     /// (`HTTP/proxy.example.com`), the KDC reached through `network` (such as
-    /// [`default_network_client`](crate::default_network_client)).
+    /// [`default_network_client`](crate::default_network_client)), with the library of [`Credentials::backend`]. The current
+    /// user is that of the calling thread, for every connection.
     pub fn with_credentials(
         credentials: Credentials,
         spn: impl Into<String>,
@@ -106,12 +109,12 @@ impl ProxyAuth {
             "Negotiate"
         };
         let spn = spn.into();
+        let credentials = credentials.with_current_logon();
         Self::bound(scheme, move |bindings| {
-            let mut provider = SspiProvider::new(&credentials, spn.clone(), Arc::clone(&network))?.for_http();
-            if let Some(bindings) = bindings {
-                provider = provider.with_channel_bindings(bindings.to_vec());
-            }
-            Ok(Box::new(provider) as Box<dyn SecurityProvider>)
+            let usage = SecurityUse::Http {
+                channel_bindings: bindings.map(<[u8]>::to_vec),
+            };
+            security_provider(&credentials, &spn, Arc::clone(&network), usage)
         })
     }
 
