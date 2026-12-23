@@ -18,7 +18,8 @@ public class EndlessEnumerationTests
     /// <summary>So that a few pages get to the limit.</summary>
     private const int Page = 1 << 17;
 
-    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(1);
+    /// <summary>A million entries take a few seconds, but minutes when the machine is busy.</summary>
+    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(5);
     private static readonly ContextHandle Handle = new(0, new Guid(1, 2, 3, [4, 4, 4, 4, 4, 4, 4, 4]));
 
     [Fact]
