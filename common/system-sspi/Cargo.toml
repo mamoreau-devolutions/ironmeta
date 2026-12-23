@@ -1,0 +1,30 @@
+[package]
+name = "system-sspi"
+version = "0.1.0"
+readme = "README.md"
+description = "Client security contexts of Windows' own SSPI: NTLM, Kerberos and Negotiate"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["sspi", "windows", "kerberos", "ntlm", "authentication"]
+categories = ["authentication", "os::windows-apis"]
+
+[lib]
+doctest = false
+
+# Empty elsewhere.
+[target.'cfg(windows)'.dependencies]
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

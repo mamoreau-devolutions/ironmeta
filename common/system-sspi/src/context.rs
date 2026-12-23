@@ -1,0 +1,449 @@
+use core::fmt;
+use core::ptr;
+
+use windows_sys::Win32::Foundation::{
+    SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED,
+};
+use windows_sys::Win32::Security::Authentication::Identity::{
+    CompleteAuthToken, DecryptMessage, DeleteSecurityContext, EncryptMessage, FreeContextBuffer,
+    ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_CONFIDENTIALITY, ISC_REQ_DELEGATE, ISC_REQ_INTEGRITY, ISC_REQ_MUTUAL_AUTH,
+    ISC_REQ_NO_INTEGRITY, ISC_REQ_REPLAY_DETECT, ISC_REQ_SEQUENCE_DETECT, ISC_REQ_USE_DCE_STYLE,
+    ISC_RET_CONFIDENTIALITY, ISC_RET_DELEGATE, ISC_RET_INTEGRITY, ISC_RET_MUTUAL_AUTH, InitializeSecurityContextW,
+    MakeSignature, QueryContextAttributesW, SECBUFFER_DATA, SECBUFFER_STREAM, SECBUFFER_TOKEN, SECPKG_ATTR,
+    SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_SESSION_KEY, SECPKG_ATTR_SIZES, SECURITY_NATIVE_DREP,
+    SecPkgContext_NegotiationInfoW, SecPkgContext_SessionKey, SecPkgContext_Sizes, VerifySignature,
+};
+use windows_sys::Win32::Security::Credentials::SecHandle;
+
+use crate::buffer::{Allocated, Input, describe, empty, raw, raw_buffers, to_usize};
+use crate::credentials::{SharedCredentials, wide};
+use crate::{Buffer, Error, Identity, Lengths, Package};
+
+/// What the messages after the login need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Protection {
+    /// Nothing, as over TLS. NTLM signs unless it is told not to, which Active Directory refuses on a TLS connection.
+    None,
+    /// Signatures.
+    Integrity,
+    /// Signatures and encryption, in order and without replays.
+    #[default]
+    IntegrityAndPrivacy,
+}
+
+/// What the protocol asks of a context.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    protection: Protection,
+    dce_style: bool,
+    delegate: bool,
+    channel_bindings: Option<Vec<u8>>,
+}
+
+impl Options {
+    pub fn new(protection: Protection) -> Self {
+        Self {
+            protection,
+            ..Self::default()
+        }
+    }
+
+    /// The three legs of RPC: the client answers the server's last token too.
+    #[must_use]
+    pub fn with_dce_style(mut self, dce_style: bool) -> Self {
+        self.dce_style = dce_style;
+        self
+    }
+
+    /// Lets the server act as the user on other machines, if the domain allows it: see [`Attributes::delegation`].
+    #[must_use]
+    pub fn with_delegation(mut self, delegate: bool) -> Self {
+        self.delegate = delegate;
+        self
+    }
+
+    /// Binds the login to its connection: a whole `SEC_CHANNEL_BINDINGS`, given to every step.
+    #[must_use]
+    pub fn with_channel_bindings(mut self, channel_bindings: Option<Vec<u8>>) -> Self {
+        self.channel_bindings = channel_bindings;
+        self
+    }
+
+    fn requirements(&self) -> u32 {
+        let mut flags = ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_MUTUAL_AUTH;
+        flags |= match self.protection {
+            Protection::None => ISC_REQ_NO_INTEGRITY,
+            Protection::Integrity => ISC_REQ_INTEGRITY,
+            Protection::IntegrityAndPrivacy => {
+                ISC_REQ_INTEGRITY | ISC_REQ_CONFIDENTIALITY | ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT
+            }
+        };
+        if self.dce_style {
+            flags |= ISC_REQ_USE_DCE_STYLE;
+        }
+        if self.delegate {
+            flags |= ISC_REQ_DELEGATE;
+        }
+        flags
+    }
+}
+
+/// What a step gives.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Step {
+    /// For the server; may be empty.
+    pub token: Vec<u8>,
+    /// The client is done. The server may still have to accept the token.
+    pub complete: bool,
+}
+
+impl fmt::Debug for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Step")
+            .field("token_len", &self.token.len())
+            .field("complete", &self.complete)
+            .finish()
+    }
+}
+
+/// What Windows granted, which may be less than what was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Attributes {
+    /// The server proved who it is. NTLM never does.
+    pub mutual_authentication: bool,
+    pub integrity: bool,
+    pub privacy: bool,
+    pub delegation: bool,
+}
+
+/// The sizes of what protection adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sizes {
+    /// The longest token of [`Context::sign`].
+    pub signature: usize,
+    /// The longest token of [`Context::encrypt`].
+    pub security_trailer: usize,
+    /// The longest padding of [`Context::encrypt`].
+    pub block: usize,
+}
+
+/// A client security context: a login, then the protection of messages.
+pub struct Context {
+    /// Dropped after the context.
+    credentials: SharedCredentials,
+    package: Package,
+    handle: Option<SecHandle>,
+    target: Vec<u16>,
+    options: Options,
+    attributes: Attributes,
+    is_complete: bool,
+}
+
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Context")
+            .field("package", &self.package)
+            .field("is_complete", &self.is_complete)
+            .field("attributes", &self.attributes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Context {
+    /// A login to `target_name`, the service principal name of the server (`ldap/server.example.com`).
+    pub fn new(identity: Identity<'_>, package: Package, target_name: &str, options: Options) -> Result<Self, Error> {
+        Ok(Self {
+            credentials: SharedCredentials::acquire(identity, package)?,
+            package,
+            handle: None,
+            target: wide(target_name),
+            options,
+            attributes: Attributes::default(),
+            is_complete: false,
+        })
+    }
+
+    /// Gives [`Options::with_channel_bindings`] later, before the first step.
+    pub fn set_channel_bindings(&mut self, channel_bindings: Option<Vec<u8>>) {
+        self.options.channel_bindings = channel_bindings;
+    }
+
+    /// Runs one step with the token of the server, none for the first. Blocks: Windows may ask a domain controller.
+    pub fn step(&mut self, server_token: Option<&[u8]>) -> Result<Step, Error> {
+        let mut input = Input::new(server_token, self.options.channel_bindings.as_deref());
+        let mut input_buffers = input.raw()?;
+        let input = describe(&mut input_buffers)?;
+        let mut output = Allocated(empty(SECBUFFER_TOKEN));
+        let output_desc = &mut describe(core::slice::from_mut(&mut output.0))?;
+
+        let mut new_handle = self.handle.unwrap_or_default();
+        let mut attributes = 0u32;
+        let mut expiry = 0i64;
+        let first_step = self.handle.is_none().then(|| self.credentials.first_step());
+        // SAFETY: the handles come from earlier SSPI calls, `target` is NUL-terminated, the input buffers point
+        // to vectors alive for the call, and SSPI allocates the output token (ISC_REQ_ALLOCATE_MEMORY).
+        let status = unsafe {
+            InitializeSecurityContextW(
+                &self.credentials.handle,
+                self.handle.as_ref().map_or(ptr::null(), ptr::from_ref),
+                self.target.as_ptr(),
+                self.options.requirements(),
+                0,
+                SECURITY_NATIVE_DREP,
+                if input_buffers.is_empty() { ptr::null() } else { &input },
+                0,
+                &mut new_handle,
+                output_desc,
+                &mut attributes,
+                &mut expiry,
+            )
+        };
+        drop(first_step);
+        if status < 0 {
+            tracing::debug!(
+                status = format_args!("0x{status:08X}"),
+                package = ?self.package,
+                first_step = self.handle.is_none(),
+                server_token_len = server_token.map(<[u8]>::len),
+                "InitializeSecurityContextW failed"
+            );
+            return Err(Error::Windows {
+                function: "InitializeSecurityContextW",
+                status,
+            });
+        }
+        self.handle = Some(new_handle);
+
+        if status == SEC_I_COMPLETE_NEEDED || status == SEC_I_COMPLETE_AND_CONTINUE {
+            // SAFETY: the context was just initialized and the description still covers the token that SSPI allocated.
+            let completed = unsafe { CompleteAuthToken(&new_handle, output_desc) };
+            check("CompleteAuthToken", completed)?;
+        }
+        let complete = match status {
+            SEC_E_OK | SEC_I_COMPLETE_NEEDED => true,
+            SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE => false,
+            other => return Err(Error::UnexpectedStatus(other)),
+        };
+        self.attributes = Attributes {
+            mutual_authentication: attributes & ISC_RET_MUTUAL_AUTH != 0,
+            integrity: attributes & ISC_RET_INTEGRITY != 0,
+            privacy: attributes & ISC_RET_CONFIDENTIALITY != 0,
+            delegation: attributes & ISC_RET_DELEGATE != 0,
+        };
+        self.is_complete = complete;
+        Ok(Step {
+            token: output.to_vec(),
+            complete,
+        })
+    }
+
+    /// What the last step granted: final once the login is complete.
+    pub fn attributes(&self) -> Attributes {
+        self.attributes
+    }
+
+    /// The package that protects the messages: what Negotiate chose, or the one that was asked for.
+    pub fn package(&self) -> Result<Package, Error> {
+        let handle = self.established()?;
+        if self.package != Package::Negotiate {
+            return Ok(self.package);
+        }
+        let mut info = SecPkgContext_NegotiationInfoW {
+            PackageInfo: ptr::null_mut(),
+            NegotiationState: 0,
+        };
+        // SAFETY: `info` is the structure of this attribute.
+        unsafe { query(handle, SECPKG_ATTR_NEGOTIATION_INFO, &mut info) }?;
+        if info.PackageInfo.is_null() {
+            return Err(Error::UnknownPackage(String::new()));
+        }
+        // SAFETY: SSPI returned a valid structure, freed below.
+        let name = unsafe { (*info.PackageInfo).Name };
+        // SAFETY: the name is a string of that structure, or null.
+        let name = unsafe { read_name(name) };
+        // SAFETY: SSPI allocated the structure, which is freed once.
+        let _ = unsafe { FreeContextBuffer(info.PackageInfo.cast()) };
+        if name.eq_ignore_ascii_case("NTLM") {
+            Ok(Package::Ntlm)
+        } else if name.eq_ignore_ascii_case("Kerberos") {
+            Ok(Package::Kerberos)
+        } else {
+            Err(Error::UnknownPackage(name))
+        }
+    }
+
+    /// The key that both sides share. For the caller to wipe.
+    pub fn session_key(&self) -> Result<Vec<u8>, Error> {
+        let handle = self.established()?;
+        let mut key = SecPkgContext_SessionKey {
+            SessionKeyLength: 0,
+            SessionKey: ptr::null_mut(),
+        };
+        // SAFETY: `key` is the structure of this attribute.
+        unsafe { query(handle, SECPKG_ATTR_SESSION_KEY, &mut key) }?;
+        if key.SessionKey.is_null() {
+            return Ok(Vec::new());
+        }
+        let len = to_usize(key.SessionKeyLength);
+        // SAFETY: SSPI allocated that many bytes, which nobody else has.
+        let shared = unsafe { core::slice::from_raw_parts_mut(key.SessionKey, len) };
+        let bytes = shared.to_vec();
+        shared.fill(0);
+        core::hint::black_box(&*shared);
+        // SAFETY: SSPI allocated the key, which is freed once and not used after that.
+        let _ = unsafe { FreeContextBuffer(key.SessionKey.cast()) };
+        Ok(bytes)
+    }
+
+    /// The sizes to leave room for.
+    pub fn sizes(&self) -> Result<Sizes, Error> {
+        let handle = self.established()?;
+        let mut sizes = SecPkgContext_Sizes {
+            cbMaxToken: 0,
+            cbMaxSignature: 0,
+            cbBlockSize: 0,
+            cbSecurityTrailer: 0,
+        };
+        // SAFETY: `sizes` is the structure of this attribute.
+        unsafe { query(handle, SECPKG_ATTR_SIZES, &mut sizes) }?;
+        Ok(Sizes {
+            signature: to_usize(sizes.cbMaxSignature),
+            security_trailer: to_usize(sizes.cbSecurityTrailer),
+            block: to_usize(sizes.cbBlockSize),
+        })
+    }
+
+    /// Signs the buffers into their [`Buffer::Token`] (`MakeSignature`).
+    pub fn sign(&mut self, buffers: &mut [Buffer<'_>]) -> Result<Lengths, Error> {
+        let handle = self.established()?;
+        let mut buffers = raw_buffers(buffers)?;
+        let message = describe(&mut buffers)?;
+        // SAFETY: the context is valid, and the buffers are those borrowed, of the lengths given.
+        let status = unsafe { MakeSignature(&handle, 0, &message, 0) };
+        check("MakeSignature", status)?;
+        Ok(Lengths::of(&buffers))
+    }
+
+    /// Verifies what [`sign`](Self::sign) of the server did (`VerifySignature`).
+    pub fn verify(&mut self, buffers: &mut [Buffer<'_>]) -> Result<(), Error> {
+        let handle = self.established()?;
+        let mut buffers = raw_buffers(buffers)?;
+        let message = describe(&mut buffers)?;
+        let mut qop = 0u32;
+        // SAFETY: the context is valid, and the buffers are those borrowed, of the lengths given.
+        let status = unsafe { VerifySignature(&handle, &message, 0, &mut qop) };
+        check("VerifySignature", status)
+    }
+
+    /// Signs the buffers into their [`Buffer::Token`], and encrypts [`Buffer::Data`] in place (`EncryptMessage`).
+    pub fn encrypt(&mut self, buffers: &mut [Buffer<'_>]) -> Result<Lengths, Error> {
+        let handle = self.established()?;
+        let mut buffers = raw_buffers(buffers)?;
+        let message = describe(&mut buffers)?;
+        // SAFETY: the context is valid, and the buffers are those borrowed, of the lengths given: SSPI encrypts in
+        // place, and only shortens the lengths.
+        let status = unsafe { EncryptMessage(&handle, 0, &message, 0) };
+        check("EncryptMessage", status)?;
+        Ok(Lengths::of(&buffers))
+    }
+
+    /// Verifies and decrypts what [`encrypt`](Self::encrypt) of the server did, in place (`DecryptMessage`).
+    pub fn decrypt(&mut self, buffers: &mut [Buffer<'_>]) -> Result<(), Error> {
+        let handle = self.established()?;
+        let mut buffers = raw_buffers(buffers)?;
+        let message = describe(&mut buffers)?;
+        let mut qop = 0u32;
+        // SAFETY: the context is valid, and the buffers are those borrowed, of the lengths given.
+        let status = unsafe { DecryptMessage(&handle, &message, 0, &mut qop) };
+        check("DecryptMessage", status)
+    }
+
+    /// Signs and encrypts `plaintext` into one token: the signature, the data and the padding.
+    pub fn wrap(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        let sizes = self.sizes()?;
+        let mut token = vec![0u8; sizes.security_trailer];
+        let mut data = plaintext.to_vec();
+        let mut padding = vec![0u8; sizes.block];
+        let lengths = self.encrypt(&mut [
+            Buffer::Token(&mut token),
+            Buffer::Data(&mut data),
+            Buffer::Padding(&mut padding),
+        ])?;
+        token.truncate(lengths.token);
+        token.append(&mut data);
+        token.extend_from_slice(padding.get(..lengths.padding).unwrap_or(&padding));
+        Ok(token)
+    }
+
+    /// Verifies and decrypts what [`wrap`](Self::wrap) of the server did.
+    pub fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, Error> {
+        let handle = self.established()?;
+        let mut stream = token.to_vec();
+        let mut buffers = [raw(SECBUFFER_STREAM, &mut stream)?, empty(SECBUFFER_DATA)];
+        let message = describe(&mut buffers)?;
+        let mut qop = 0u32;
+        // SAFETY: the stream buffer points to a vector alive for the call; SSPI decrypts in place and points the
+        // data buffer into it.
+        let status = unsafe { DecryptMessage(&handle, &message, 0, &mut qop) };
+        check("DecryptMessage", status)?;
+        let [_, data] = buffers;
+        if data.pvBuffer.is_null() {
+            return Ok(Vec::new());
+        }
+        let start = data.pvBuffer.addr().wrapping_sub(stream.as_ptr().addr());
+        stream
+            .get(start..start.saturating_add(to_usize(data.cbBuffer)))
+            .map(<[u8]>::to_vec)
+            .ok_or(Error::TooLarge)
+    }
+
+    fn established(&self) -> Result<SecHandle, Error> {
+        self.handle.filter(|_| self.is_complete).ok_or(Error::NotEstablished)
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: the context handle came from InitializeSecurityContextW and is deleted once.
+            let _ = unsafe { DeleteSecurityContext(&handle) };
+        }
+    }
+}
+
+/// Reads an attribute of a context.
+///
+/// # Safety
+///
+/// `T` is the structure of `attribute`.
+unsafe fn query<T>(handle: SecHandle, attribute: SECPKG_ATTR, value: &mut T) -> Result<(), Error> {
+    // SAFETY: the context is valid, and the caller gives the structure that this attribute fills.
+    let status = unsafe { QueryContextAttributesW(&handle, attribute, ptr::from_mut(value).cast()) };
+    check("QueryContextAttributesW", status)
+}
+
+/// # Safety
+///
+/// `next` is null, or a NUL-terminated string.
+unsafe fn read_name(mut next: *const u16) -> String {
+    let mut name = Vec::new();
+    while !next.is_null() {
+        // SAFETY: inside the string, up to its NUL.
+        let unit = unsafe { *next };
+        if unit == 0 {
+            break;
+        }
+        name.push(unit);
+        // SAFETY: the string goes on at least to its NUL.
+        next = unsafe { next.add(1) };
+    }
+    String::from_utf16_lossy(&name)
+}
+
+pub(crate) fn check(function: &'static str, status: i32) -> Result<(), Error> {
+    if status == SEC_E_OK {
+        Ok(())
+    } else {
+        Err(Error::Windows { function, status })
+    }
+}

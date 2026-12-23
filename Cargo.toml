@@ -9,6 +9,7 @@ members = [
     "ironmsrpc/crates/*",
     "ironwmi/crates/*",
     "ironssh/crates/*",
+    "common/*",
 ]
 # ironposh, sspi-rs, ironrdp and picky-rs are git submodules with their own workspaces and CI (see the README).
 exclude = ["ironsql/fuzz", "ironldap/fuzz", "ironwmi/fuzz", "ironposh", "sspi-rs", "ironrdp", "picky-rs", "devolutions-gateway"]
@@ -97,6 +98,9 @@ ironwmi = { path = "ironwmi/crates/ironwmi", version = "0.1.0" }
 
 # == ironldap, ironmsrpc, ironwmi, ironssh == #
 # Skeletons: their crates are added here once one of them depends on another.
+
+# == common == #
+system-sspi = { path = "common/system-sspi", version = "0.1.0" }
 
 # == Shared dev-dependencies == #
 expect-test = "1"
