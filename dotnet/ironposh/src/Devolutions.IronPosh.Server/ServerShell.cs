@@ -59,6 +59,9 @@ internal sealed class ServerShell : IAsyncDisposable
         /// <summary>Finds the end of the pipeline, which WinRM tells apart from the messages.</summary>
         public Defragmenter Messages { get; } = new();
 
+        /// <summary>Whether a message said how it ended. Only used by the loop that receives.</summary>
+        public bool HasEnded { get; set; }
+
         /// <summary>Whether a request has told the client that the command is over.</summary>
         public bool IsDoneTold { get; private set; }
 
@@ -341,6 +344,31 @@ internal sealed class ServerShell : IAsyncDisposable
         ? output
         : throw WinRmShellService.Refuse("w:InvalidParameter", $"there is no command {id}");
 
+    private async Task AddAsync(Output output, PsrpBlock block)
+    {
+        // All are read, for the parts of a message that are in different blocks.
+        foreach (var message in output.Messages.Add(block.Data))
+        {
+            output.HasEnded |= message.Type == PsrpMessageType.PipelineState
+                && PipelineStateMessage.Read(message.ReadValue()).IsFinal;
+        }
+
+        var data = block.Data;
+        if (_clientPoolId != _poolId || output.ClientId != block.PipelineId)
+        {
+            var copy = data.ToArray();
+            MessageIds.Write(copy, _clientPoolId, output.ClientId);
+            data = copy;
+        }
+
+        var waiting = Interlocked.Add(ref _waiting, output.Add(data, output.HasEnded));
+        while (waiting > _service.Options.MaxWaitingOutput && Volatile.Read(ref _urgent) == 0)
+        {
+            await _changed.WaitAsync(_closing.Token).ConfigureAwait(false);
+            waiting = Interlocked.Read(ref _waiting);
+        }
+    }
+
     private async Task ReceiveAsync()
     {
         await Task.Yield();
@@ -356,27 +384,21 @@ internal sealed class ServerShell : IAsyncDisposable
                         _answers.Received(block.Data);
                     }
 
-                    // All are read, for the parts of a message that are in different blocks.
-                    var isDone = block.Failure is not null;
-                    foreach (var message in output.Messages.Add(block.Data))
+                    if (block.Failure is not { } failure)
                     {
-                        isDone |= message.Type == PsrpMessageType.PipelineState
-                            && PipelineStateMessage.Read(message.ReadValue()).IsFinal;
+                        await AddAsync(output, block).ConfigureAwait(false);
                     }
-
-                    var data = block.Data;
-                    if (_clientPoolId != _poolId || output.ClientId != block.PipelineId)
+                    else if (output.HasEnded)
                     {
-                        var copy = data.ToArray();
-                        MessageIds.Write(copy, _clientPoolId, output.ClientId);
-                        data = copy;
+                        output.Add(default, isDone: true);
                     }
-
-                    var waiting = Interlocked.Add(ref _waiting, output.Add(data, isDone));
-                    while (waiting > _service.Options.MaxWaitingOutput && Volatile.Read(ref _urgent) == 0)
+                    else
                     {
-                        await _changed.WaitAsync(_closing.Token).ConfigureAwait(false);
-                        waiting = Interlocked.Read(ref _waiting);
+                        // Why it failed is in the messages only.
+                        foreach (var part in PipelineFailure.Blocks(_poolId, block.PipelineId, failure))
+                        {
+                            await AddAsync(output, part).ConfigureAwait(false);
+                        }
                     }
                 }
             }

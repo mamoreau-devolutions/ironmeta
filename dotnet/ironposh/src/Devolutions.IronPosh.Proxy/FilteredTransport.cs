@@ -60,6 +60,8 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
 
         /// <summary>The server has it, or is getting it.</summary>
         Created,
+
+        /// <summary>The server never gets it: the policy refused it, or the client stopped it first.</summary>
         Refused,
     }
 
@@ -149,11 +151,18 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
             return;
         }
 
+        // The state is read once for each message: a signal may change it at any time.
         var isPrompt = stream == PsrpStream.PromptResponse;
         foreach (var message in (isPrompt ? pipeline.PromptResponse : pipeline.Default).Add(block))
         {
             Check(message, pipelineId);
-            if (pipeline.State == PipelineState.New)
+            var state = pipeline.State;
+            if (state == PipelineState.Refused)
+            {
+                return;
+            }
+
+            if (state == PipelineState.New)
             {
                 if (isPrompt)
                 {
@@ -162,10 +171,6 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
 
                 var judged = await JudgeAsync(message, cancellationToken).ConfigureAwait(false);
                 await CreateAsync(pipeline, judged, pipelineId, cancellationToken).ConfigureAwait(false);
-                if (pipeline.State == PipelineState.Refused)
-                {
-                    return;
-                }
             }
             else if (message.Type is PsrpMessageType.PipelineInput or PsrpMessageType.EndOfPipelineInput
                 or PsrpMessageType.PipelineHostResponse)
@@ -179,10 +184,35 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         }
     }
 
-    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
-        _pipelines.TryGetValue(pipelineId, out var pipeline) && pipeline.State == PipelineState.Created
-            ? _server.SignalAsync(pipelineId, cancellationToken)
-            : Task.CompletedTask;
+    public async Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
+    {
+        if (!_pipelines.TryGetValue(pipelineId, out var pipeline))
+        {
+            return;
+        }
+
+        PipelineState state;
+        lock (pipeline)
+        {
+            state = pipeline.State;
+            if (state == PipelineState.New)
+            {
+                pipeline.State = PipelineState.Refused;
+            }
+        }
+
+        if (state == PipelineState.Created)
+        {
+            await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+        }
+        else if (state == PipelineState.New)
+        {
+            foreach (var block in PipelineFailure.Stopped(_poolId, pipelineId))
+            {
+                await _toClient.Writer.WriteAsync(block, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
 
     public Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
     {
@@ -318,7 +348,8 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
             return null;
         }
 
-        return PsrpMessage.Create(message.Destination, message.Type, message.PoolId, message.PipelineId, value);
+        return PsrpMessage.Create(
+            message.Destination, message.Type, message.PoolId, message.PipelineId, value, maxSize: MaxMessageSize - PsrpMessage.HeaderSize);
     }
 
     private async Task CreateAsync(Pipeline pipeline, PsrpMessage? message, Guid pipelineId, CancellationToken cancellationToken)
@@ -326,7 +357,9 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         lock (pipeline)
         {
             // Whoever closes or signals it from here on turns to the server.
-            pipeline.State = message is null || pipeline.IsClosed ? PipelineState.Refused : PipelineState.Created;
+            pipeline.State = message is null || pipeline.IsClosed || pipeline.State == PipelineState.Refused
+                ? PipelineState.Refused
+                : PipelineState.Created;
         }
 
         if (message is null || pipeline.State == PipelineState.Refused)

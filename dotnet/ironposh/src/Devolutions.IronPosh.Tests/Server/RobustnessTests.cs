@@ -8,7 +8,7 @@ using Xunit;
 namespace Devolutions.IronPosh.Tests.Server;
 
 /// <summary>What must not go wrong when calls are canceled, connections break, or the other side does not behave.</summary>
-public class RobustnessTests
+public partial class RobustnessTests
 {
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
@@ -22,6 +22,8 @@ public class RobustnessTests
         public Func<Task> OnSignal { get; init; } = () => Task.CompletedTask;
 
         public Func<Task> OnClose { get; init; } = () => Task.CompletedTask;
+
+        public Func<Task> OnClosed { get; init; } = () => Task.CompletedTask;
 
         public long Received;
 
@@ -57,6 +59,7 @@ public class RobustnessTests
         {
             await OnClose().WaitAsync(cancellationToken);
             await inner.CloseAsync(cancellationToken);
+            await OnClosed().WaitAsync(cancellationToken);
         }
 
         public async ValueTask<PsrpBlock?> ReceiveAsync(CancellationToken cancellationToken)

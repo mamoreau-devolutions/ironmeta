@@ -47,38 +47,65 @@ public sealed record PsCommand(string Text, bool IsScript = false)
     public bool? UseLocalScope { get; init; }
 
     /// <summary>Whether errors go to the output, as <c>2&gt;&amp;1</c> does.</summary>
-    public bool MergeErrors { get; init; }
+    public bool MergeErrors
+    {
+        get => ToResult != PsResultStreams.None || ErrorTo != PsResultStreams.None;
+        init
+        {
+            MyResult = value ? PsResultStreams.Error : PsResultStreams.None;
+            ToResult = ErrorTo = OutputIf(value);
+        }
+    }
 
     /// <summary>Whether warnings, verbose, debug and information records go to the output as well.</summary>
-    public bool MergeOtherStreams { get; init; }
+    public bool MergeOtherStreams
+    {
+        get => (WarningTo | VerboseTo | DebugTo | InformationTo) != PsResultStreams.None;
+        init => WarningTo = VerboseTo = DebugTo = InformationTo = OutputIf(value);
+    }
 
     /// <summary>
     /// Whether the errors of the commands before go into this one, as <c>MergeUnclaimedPreviousCommandResults</c> does.
     /// <c>Out-Default</c> is used with it.
     /// </summary>
-    public bool MergePreviousResults { get; init; }
-
-    internal PsObject ToValue()
+    public bool MergePreviousResults
     {
-        var none = PsEnums.ResultTypes(PsResultStreams.None);
-        var output = PsEnums.ResultTypes(PsResultStreams.Output);
-        var other = MergeOtherStreams ? output : none;
-        return PsObject.Create(
-            ("Cmd", Text),
-            ("IsScript", IsScript),
-            ("UseLocalScope", UseLocalScope is { } local ? local : PsValue.Null),
-            ("MergeMyResult", MergeErrors ? PsEnums.ResultTypes(PsResultStreams.Error) : none),
-            ("MergeToResult", MergeErrors ? output : none),
-            ("MergePreviousResults", MergePreviousResults
-                ? PsEnums.ResultTypes(PsResultStreams.Output | PsResultStreams.Error)
-                : none),
-            ("Args", PsCollection.ArrayList(Parameters.Select(p => (PsValue)p.ToValue()))),
-            ("MergeError", MergeErrors ? output : none),
-            ("MergeWarning", other),
-            ("MergeVerbose", other),
-            ("MergeDebug", other),
-            ("MergeInformation", other));
+        get => PreviousResults != PsResultStreams.None;
+        init => PreviousResults = value ? PsResultStreams.Output | PsResultStreams.Error : PsResultStreams.None;
     }
+
+    // As they came, for a proxy that writes the command again: other clients may merge some streams only, or drop one.
+    private PsResultStreams MyResult { get; init; }
+
+    private PsResultStreams ToResult { get; init; }
+
+    private PsResultStreams PreviousResults { get; init; }
+
+    private PsResultStreams ErrorTo { get; init; }
+
+    private PsResultStreams WarningTo { get; init; }
+
+    private PsResultStreams VerboseTo { get; init; }
+
+    private PsResultStreams DebugTo { get; init; }
+
+    private PsResultStreams InformationTo { get; init; }
+
+    private static PsResultStreams OutputIf(bool isMerged) => isMerged ? PsResultStreams.Output : PsResultStreams.None;
+
+    internal PsObject ToValue() => PsObject.Create(
+        ("Cmd", Text),
+        ("IsScript", IsScript),
+        ("UseLocalScope", UseLocalScope is { } local ? local : PsValue.Null),
+        ("MergeMyResult", PsEnums.ResultTypes(MyResult)),
+        ("MergeToResult", PsEnums.ResultTypes(ToResult)),
+        ("MergePreviousResults", PsEnums.ResultTypes(PreviousResults)),
+        ("Args", PsCollection.ArrayList(Parameters.Select(p => (PsValue)p.ToValue()))),
+        ("MergeError", PsEnums.ResultTypes(ErrorTo)),
+        ("MergeWarning", PsEnums.ResultTypes(WarningTo)),
+        ("MergeVerbose", PsEnums.ResultTypes(VerboseTo)),
+        ("MergeDebug", PsEnums.ResultTypes(DebugTo)),
+        ("MergeInformation", PsEnums.ResultTypes(InformationTo)));
 
     internal static PsCommand Read(PsValue value)
     {
@@ -86,13 +113,17 @@ public sealed record PsCommand(string Text, bool IsScript = false)
         {
             UseLocalScope = value.Optional("UseLocalScope")?.AsBoolean(),
             Parameters = [.. value.Optional("Args").Items().Select(PsCommandParameter.Read)],
-            MergeErrors = IsSet("MergeToResult") || IsSet("MergeError"),
-            MergeOtherStreams =
-                IsSet("MergeWarning") || IsSet("MergeVerbose") || IsSet("MergeDebug") || IsSet("MergeInformation"),
-            MergePreviousResults = IsSet("MergePreviousResults"),
+            MyResult = Streams("MergeMyResult"),
+            ToResult = Streams("MergeToResult"),
+            PreviousResults = Streams("MergePreviousResults"),
+            ErrorTo = Streams("MergeError"),
+            WarningTo = Streams("MergeWarning"),
+            VerboseTo = Streams("MergeVerbose"),
+            DebugTo = Streams("MergeDebug"),
+            InformationTo = Streams("MergeInformation"),
         };
 
-        bool IsSet(string name) => (value.OptionalInt32(name) ?? 0) != 0;
+        PsResultStreams Streams(string name) => (PsResultStreams)(value.OptionalInt32(name) ?? 0);
     }
 
     /// <summary>Not the values of the parameters, which may be secrets.</summary>
@@ -225,7 +256,8 @@ public sealed record GetCommandMetadata(IReadOnlyList<string> Names) : IPsrpBody
         Arguments = value.Optional("ArgumentList")?.Items(),
     };
 
-    private static string Text(PsValue value) => value.ToString()!;
+    private static string Text(PsValue value) =>
+        value.AsString() ?? throw new PsrpException("the name of a command or a module is not a string");
 
     private static PsCollection Strings(IEnumerable<string> items) =>
         PsCollection.Create(StringArray, items.Select(i => (PsValue)i));

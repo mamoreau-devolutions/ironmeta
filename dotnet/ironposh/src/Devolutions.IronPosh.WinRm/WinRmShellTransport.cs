@@ -166,6 +166,14 @@ public sealed class WinRmShellTransport : IPsrpTransport
     {
         var pipeline = new Pipeline(pipelineId);
         _pipelines[pipelineId] = pipeline;
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // Looked at only now: whoever cancels and then closes it may already have been here, and found nothing to close.
+            _pipelines.TryRemove(pipelineId, out _);
+            pipeline.Created.TrySetResult();
+            return Task.FromCanceled(cancellationToken);
+        }
+
         var request = Shell.CommandRequest(pipelineId, block.Span);
         return CreateAsync().WaitAsync(cancellationToken);
 

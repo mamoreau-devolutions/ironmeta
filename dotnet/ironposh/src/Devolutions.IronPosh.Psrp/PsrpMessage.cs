@@ -69,10 +69,16 @@ public sealed record PsrpMessage(
     /// <param name="pipelineId">The pipeline; empty for a message of the pool.</param>
     /// <param name="value">The data; null for a message without any, as END_OF_PIPELINE_INPUT is.</param>
     /// <param name="key">The session key, which data with a <see cref="PsSecureString"/> in it needs.</param>
+    /// <param name="maxSize">
+    /// The largest size of the data. A value that was received may take far more than it did: the same object may be in it
+    /// many times.
+    /// </param>
+    /// <exception cref="PsrpException">The data is larger.</exception>
     public static PsrpMessage Create(
         PsrpDestination destination, PsrpMessageType type, Guid poolId, Guid pipelineId, PsValue? value,
-        SessionKey? key = null) =>
-        new(destination, type, poolId, pipelineId, value is null ? default(ReadOnlyMemory<byte>) : ClixmlWriter.WriteBytes(value, key));
+        SessionKey? key = null, int maxSize = int.MaxValue) => new(
+            destination, type, poolId, pipelineId,
+            value is null ? default(ReadOnlyMemory<byte>) : ClixmlWriter.WriteBytes(value, key, maxSize));
 
     /// <summary>Whether there is a secure string in it, for which <see cref="ReadValue"/> needs the session key.</summary>
     public bool HasSecureString =>

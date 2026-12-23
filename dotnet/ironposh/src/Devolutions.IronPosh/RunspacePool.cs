@@ -654,7 +654,8 @@ public sealed class RunspacePool : IAsyncDisposable
         };
     }
 
-    private void FailPipeline(Guid id, PowerShellException failure)
+    /// <summary>Nothing more comes for a pipeline, or its script waits for something that it will not get.</summary>
+    internal void FailPipeline(Guid id, Exception failure)
     {
         if (_pipelines.TryGetValue(id, out var pipeline))
         {
@@ -771,6 +772,12 @@ public sealed class RunspacePool : IAsyncDisposable
             if (_failure is not null)
             {
                 return;
+            }
+
+            if (_isClosing)
+            {
+                // The server says so as well, and how is not why.
+                failure = new RunspacePoolException("the session is closed", failure);
             }
 
             _failure = failure;

@@ -116,6 +116,35 @@ public class MessageTests
         Assert.Null(read.Statements[0][0].Parameters[0].Name);
     }
 
+    /// <summary>A proxy writes again what it has read: each stream must go where the client wants it.</summary>
+    [Fact]
+    public void Streams_go_where_they_did()
+    {
+        string[] names =
+        [
+            "MergeMyResult", "MergeToResult", "MergePreviousResults", "MergeError", "MergeWarning", "MergeVerbose", "MergeDebug",
+            "MergeInformation",
+        ];
+        for (var i = 0; i < names.Length; i++)
+        {
+            var pipeline = new CreatePipeline([[new PsCommand("a")]]).ToValue();
+            var command = ((PsCollection)pipeline["PowerShell"]!["Cmds"]!)[0];
+            ((PsObject)command).Properties.Set(names[i], PsEnums.ResultTypes(PsResultStreams.Null));
+
+            var written = CreatePipeline.Read(pipeline).ToValue();
+
+            Assert.True(PsValue.DeepEquals(pipeline, written), names[i]);
+        }
+    }
+
+    /// <summary>A list may have the same text many times, and its own text would have it as often.</summary>
+    [Fact]
+    public void Names_of_commands_are_strings()
+    {
+        var names = PsCollection.Array([PsCollection.Array("a", "b")]);
+        Assert.Throws<PsrpException>(() => GetCommandMetadata.Read(PsObject.Create(("Name", names), ("CommandType", 1))));
+    }
+
     [Fact]
     public void Host_call_of_a_real_session_is_read()
     {

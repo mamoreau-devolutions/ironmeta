@@ -157,6 +157,33 @@ public class OutOfProcessTransport : IPsrpTransport
             return;
         }
 
+        if (answer is not (OutOfProcessPacketKind.SignalAck or OutOfProcessPacketKind.CloseAck))
+        {
+            await WriteAndWaitAsync(packet, answer, ack, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Others may wait for the same answer, so whoever asked first may only stop waiting.
+        _ = WriteForAllAsync();
+        await ack.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        async Task WriteForAllAsync()
+        {
+            try
+            {
+                await WriteAndWaitAsync(packet, answer, ack, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                ack.TrySetException(e);
+                _ = ack.Task.Exception;
+            }
+        }
+    }
+
+    private async Task WriteAndWaitAsync(
+        OutOfProcessPacket packet, OutOfProcessPacketKind answer, TaskCompletionSource ack, CancellationToken cancellationToken)
+    {
         try
         {
             if (_failure is { } failure)
@@ -169,7 +196,7 @@ public class OutOfProcessTransport : IPsrpTransport
         }
         finally
         {
-            _acks.TryRemove((answer, packet.Id), out _);
+            _acks.TryRemove(new((answer, packet.Id), ack));
         }
     }
 

@@ -47,8 +47,20 @@ public static class OutOfProcessServer
         private readonly ConcurrentDictionary<Task, bool> _running = new();
         private readonly SessionAnswers _answers = new(shell);
 
-        /// <summary>The commands announced, and whether they were created: their first fragments come after.</summary>
-        private readonly ConcurrentDictionary<Guid, bool> _pipelines = new();
+        private enum PipelineState
+        {
+            /// <summary>Its first fragments come after.</summary>
+            Announced,
+
+            /// <summary>The shell has it.</summary>
+            Created,
+
+            /// <summary>The client stopped it before: the shell never gets it.</summary>
+            Stopped,
+        }
+
+        /// <summary>The commands that the client did not close.</summary>
+        private readonly ConcurrentDictionary<Guid, PipelineState> _pipelines = new();
 
         /// <summary>Ends with the first failure, or when the session was closed.</summary>
         private readonly TaskCompletionSource _end = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -141,7 +153,7 @@ public static class OutOfProcessServer
                             throw new PsrpException($"the client has more than {MaxPipelines} pipelines");
                         }
 
-                        if (packet.Id == Guid.Empty || !_pipelines.TryAdd(packet.Id, false))
+                        if (packet.Id == Guid.Empty || !_pipelines.TryAdd(packet.Id, PipelineState.Announced))
                         {
                             throw new PsrpException($"the client announced the pipeline {packet.Id} again");
                         }
@@ -149,15 +161,15 @@ public static class OutOfProcessServer
                         await AnswerAsync(OutOfProcessPacketKind.CommandAck).ConfigureAwait(false);
                         break;
                     case OutOfProcessPacketKind.Signal:
-                        if (_pipelines.TryGetValue(packet.Id, out var isCreated) && isCreated)
+                        if (_pipelines.TryGetValue(packet.Id, out var state))
                         {
-                            await shell.SignalAsync(packet.Id, _ending.Token).ConfigureAwait(false);
+                            await SignalAsync(packet.Id, state).ConfigureAwait(false);
                         }
 
                         await AnswerAsync(OutOfProcessPacketKind.SignalAck).ConfigureAwait(false);
                         break;
                     case OutOfProcessPacketKind.Close when packet.Id != Guid.Empty:
-                        if (_pipelines.TryRemove(packet.Id, out isCreated) && isCreated)
+                        if (_pipelines.TryRemove(packet.Id, out state) && state == PipelineState.Created)
                         {
                             await shell.ClosePipelineAsync(packet.Id, _ending.Token).ConfigureAwait(false);
                         }
@@ -190,6 +202,20 @@ public static class OutOfProcessServer
             Task AnswerAsync(OutOfProcessPacketKind kind) => WriteAsync(new OutOfProcessPacket(kind, packet.Id));
         }
 
+        private async Task SignalAsync(Guid id, PipelineState state)
+        {
+            if (state == PipelineState.Created)
+            {
+                await shell.SignalAsync(id, _ending.Token).ConfigureAwait(false);
+            }
+            else if (state == PipelineState.Announced)
+            {
+                // Packets are handled one after the other up to here, so its fragments find this.
+                _pipelines[id] = PipelineState.Stopped;
+                await WriteAsync(PipelineFailure.Stopped(_poolId, id)).ConfigureAwait(false);
+            }
+        }
+
         private async Task SendAsync(OutOfProcessPacket packet)
         {
             if (packet.Id == Guid.Empty)
@@ -199,21 +225,21 @@ public static class OutOfProcessServer
                 return;
             }
 
-            if (!_pipelines.TryGetValue(packet.Id, out var isCreated))
+            if (!_pipelines.TryGetValue(packet.Id, out var state) || state == PipelineState.Stopped)
             {
-                // It was closed in the meantime.
+                // It was closed or stopped in the meantime.
                 return;
             }
 
             try
             {
-                if (isCreated)
+                if (state == PipelineState.Created)
                 {
                     await shell.SendAsync(packet.Id, packet.Stream, packet.Data, _ending.Token).ConfigureAwait(false);
                     return;
                 }
 
-                _pipelines[packet.Id] = true;
+                _pipelines[packet.Id] = PipelineState.Created;
                 await shell.CreatePipelineAsync(packet.Id, packet.Data, _ending.Token).ConfigureAwait(false);
             }
             catch (PowerShellException e)
@@ -259,13 +285,15 @@ public static class OutOfProcessServer
             }
         }
 
-        private async Task FailAsync(Guid pipelineId, PowerShellException failure)
+        private Task FailAsync(Guid pipelineId, PowerShellException failure) =>
+            WriteAsync(PipelineFailure.Blocks(_poolId, pipelineId, failure));
+
+        private async Task WriteAsync(IEnumerable<PsrpBlock> blocks)
         {
-            var error = new PsErrorRecord(failure.Message) { Category = PsErrorCategory.ConnectionError };
-            foreach (var block in PipelineFailure.Blocks(_poolId, pipelineId, error))
+            foreach (var block in blocks)
             {
                 await WriteAsync(new OutOfProcessPacket(
-                    OutOfProcessPacketKind.Data, pipelineId, PsrpStream.Default, block.Data)).ConfigureAwait(false);
+                    OutOfProcessPacketKind.Data, block.PipelineId, PsrpStream.Default, block.Data)).ConfigureAwait(false);
             }
         }
 

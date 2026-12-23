@@ -85,7 +85,16 @@ public sealed class RunningPipeline : IAsyncDisposable
     {
         ThrowIfNoInput();
         _isInputComplete = true;
-        await SendInputAsync(PsrpMessageType.EndOfPipelineInput, null, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await SendInputAsync(PsrpMessageType.EndOfPipelineInput, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // It was not sent, and the pipeline still waits for it.
+            _isInputComplete = false;
+            throw;
+        }
     }
 
     private void ThrowIfNoInput()

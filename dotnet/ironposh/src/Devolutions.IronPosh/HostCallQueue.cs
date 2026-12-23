@@ -90,6 +90,11 @@ internal sealed class HostCallQueue
             // Whatever a host throws, the script gets it: it decides what happens.
             response = Failed(call, e);
         }
+        catch (Exception)
+        {
+            // Nobody waits for it any more, whatever it is.
+            return;
+        }
 
         if (!call.NeedsResponse)
         {
@@ -104,7 +109,27 @@ internal sealed class HostCallQueue
         {
             // The answer cannot be written, or the key for the secret in it did not come. Nothing was sent, and the script
             // waits.
-            await AnswerAsync(Failed(call, e), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await AnswerAsync(Failed(call, e), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception x)
+            {
+                NotAnswered(x);
+            }
+        }
+        catch (Exception e)
+        {
+            NotAnswered(e);
+        }
+
+        void NotAnswered(Exception e)
+        {
+            // The script would wait for ever: its pipeline ends instead, if it has not.
+            if (!cancellationToken.IsCancellationRequested)
+            {
+                _pool.FailPipeline(_pipelineId, e);
+            }
         }
     }
 

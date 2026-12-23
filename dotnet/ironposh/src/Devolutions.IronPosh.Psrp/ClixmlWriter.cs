@@ -11,13 +11,15 @@ public static class ClixmlWriter
     /// <summary>Writes a value in UTF-8.</summary>
     /// <param name="value">The value.</param>
     /// <param name="key">The session key, which a value with a <see cref="PsSecureString"/> in it needs.</param>
+    /// <param name="maxSize">The most bytes to write.</param>
+    /// <exception cref="PsrpException">It takes more bytes.</exception>
     /// <exception cref="InvalidOperationException">
     /// A secure string is to be written without a key, or was received encrypted and there is a key now. Without a key,
     /// those that were received encrypted are written as they came: a proxy passes them on.
     /// </exception>
-    public static byte[] WriteBytes(PsValue value, SessionKey? key = null)
+    public static byte[] WriteBytes(PsValue value, SessionKey? key = null, int maxSize = int.MaxValue)
     {
-        using var stream = new MemoryStream();
+        using var stream = new LimitedStream(maxSize);
         using (var xml = XmlWriter.Create(stream, Settings()))
         {
             new Writer(xml, key).Write(value, null);
@@ -26,8 +28,24 @@ public static class ClixmlWriter
         return stream.ToArray();
     }
 
+    private sealed class LimitedStream(int maxSize) : MemoryStream
+    {
+        /// <summary>In a class derived from <see cref="MemoryStream"/>, the overload for spans calls this one.</summary>
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (Length + count > maxSize)
+            {
+                throw new PsrpException($"a message is larger than {maxSize} bytes");
+            }
+
+            base.Write(buffer, offset, count);
+        }
+    }
+
     /// <summary>The same, as a string.</summary>
-    /// <inheritdoc cref="WriteBytes"/>
+    /// <param name="value">The value.</param>
+    /// <param name="key">The session key.</param>
+    /// <inheritdoc cref="WriteBytes" path="/exception"/>
     public static string Write(PsValue value, SessionKey? key = null) => Encoding.UTF8.GetString(WriteBytes(value, key));
 
     /// <summary>
