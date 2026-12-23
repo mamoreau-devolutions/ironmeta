@@ -123,6 +123,10 @@ cleared, which is why even the groups that OpenSSH still offers are in the old s
 The account may come with the connection instead (`ConnectedStream.Credential`), as Devolutions Gateway gives it: it then
 replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
 
+A connection over TLS is best given as the `TlsStream` of `Devolutions.IronMeta.Core`, to the client as well as to the proxy: it
+can end its writing while it is read, so the peer learns at once that nothing more comes. A mere `SslStream` works too, but is
+only closed, once the peer closes or a few seconds later.
+
 `gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
 (`--current-user` with the tool): the one of the thread that calls `ConnectAsync`, impersonated or not. A KDC proxy whose
 certificate comes from a private authority needs that one in `KdcCertificateAuthorities` (`--kdc-ca`).

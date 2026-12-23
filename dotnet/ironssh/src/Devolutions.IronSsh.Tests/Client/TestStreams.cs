@@ -91,6 +91,37 @@ internal sealed class SlowReads(Stream inner) : StubbornStream(inner)
     }
 }
 
+/// <summary>
+/// Goes on for a while before it closes, though the peer said that nothing more comes, and says how that <see cref="Ended"/>: well,
+/// unless the peer closed the connection without waiting.
+/// </summary>
+internal sealed class LastWords(Stream inner) : StubbornStream(inner)
+{
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Ended => _ended.Task;
+
+    public override async ValueTask DisposeAsync()
+    {
+        try
+        {
+            for (var i = 0; i < 20; i++)
+            {
+                await WriteAsync(new byte[1000]);
+                await Task.Delay(20);
+            }
+
+            _ended.TrySetResult();
+        }
+        catch (Exception e)
+        {
+            _ended.TrySetException(e);
+        }
+
+        await base.DisposeAsync();
+    }
+}
+
 /// <summary>Reports the end of what the peer sent.</summary>
 internal sealed class EndReport(Stream inner, TaskCompletionSource end) : StubbornStream(inner)
 {

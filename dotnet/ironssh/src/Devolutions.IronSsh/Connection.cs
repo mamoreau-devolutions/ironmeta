@@ -366,6 +366,17 @@ internal sealed class Connection
         catch (Exception e)
         {
             End(e);
+            bool isAllWritten;
+            lock (Gate)
+            {
+                isAllWritten = _isAllWritten;
+            }
+
+            if (isAllWritten && _stream is TlsStream && e is not SshException)
+            {
+                // TLS that ended its writing may read no more, and the server is not done yet.
+                await IronMeta.Core.LastWrites.DropRawAsync(_stream, static () => { }, _givingUp.Token).ConfigureAwait(false);
+            }
         }
 
         _readingEnded.TrySetResult();
@@ -472,7 +483,8 @@ internal sealed class Connection
 
     /// <summary>
     /// After the goodbye. The server closes the connection then; until it does, or for the time that a server which takes nothing
-    /// gets, what it sends is read: see <see cref="LastWrites.EndWritingAsync"/>.
+    /// gets, what it sends is read: a socket that is closed before all of it was read resets the connection, and what was just
+    /// written may not get there.
     /// </summary>
     private async Task WaitForTheServerToCloseAsync()
     {
@@ -485,7 +497,7 @@ internal sealed class Connection
 
         if (lastWrites is not null)
         {
-            await LastWrites.EndWritingAsync(_stream).ConfigureAwait(false);
+            await IronMeta.Core.LastWrites.EndWritingAsync(_stream, _givingUp.Token).ConfigureAwait(false);
             await lastWrites.WaitAsync(_readingEnded.Task, _givingUp.Token).ConfigureAwait(false);
         }
     }

@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronSsh.Proxy;
 
@@ -145,7 +146,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
 
             await WriteQueuedAsync().ConfigureAwait(false);
             _isAllWritten = true;
-            if (await LastWrites.EndWritingAsync(stream).ConfigureAwait(false))
+            if (await IronMeta.Core.LastWrites.EndWritingAsync(stream, CancellationToken.None).ConfigureAwait(false))
             {
                 await draining.ConfigureAwait(false);
             }
@@ -212,6 +213,11 @@ internal sealed class RelaySide(Stream stream) : IDisposable
                     LastWrites?.OnMoved();
                 }
             }
+        }
+        catch (Exception) when (_isAllWritten && stream is TlsStream)
+        {
+            // TLS that ended its writing may read no more, and the peer is not done yet. Ends with the stream at the latest.
+            await IronMeta.Core.LastWrites.DropRawAsync(stream, static () => { }, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception)
         {

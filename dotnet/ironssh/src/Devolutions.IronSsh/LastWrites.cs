@@ -1,11 +1,8 @@
-using System.Net.Security;
-using System.Net.Sockets;
-
 namespace Devolutions.IronSsh;
 
 /// <summary>
 /// The time that the end of a connection gives the peer for what is still queued: as long as it goes on, up to a limit. The proxy
-/// is built with this file too.
+/// is built with this file too. What tells the peer that nothing more comes is <see cref="IronMeta.Core.LastWrites"/>.
 /// </summary>
 internal sealed class LastWrites(TimeProvider clock, TimeSpan longest)
 {
@@ -20,25 +17,6 @@ internal sealed class LastWrites(TimeProvider clock, TimeSpan longest)
 
     /// <summary>To call when something went out or came in, from any thread.</summary>
     public void OnMoved() => Interlocked.Exchange(ref _lastMove, clock.GetTimestamp());
-
-    /// <summary>
-    /// Tells the peer that nothing more comes, where the stream can, and returns whether it did. The peer can still send: a socket
-    /// that is closed before all of it was read resets the connection, and what was just written may not get there.
-    /// </summary>
-    public static async Task<bool> EndWritingAsync(Stream stream)
-    {
-        switch (stream)
-        {
-            case NetworkStream network:
-                network.Socket.Shutdown(SocketShutdown.Send);
-                return true;
-            case SslStream tls:
-                await tls.ShutdownAsync().ConfigureAwait(false);
-                return true;
-            default:
-                return false;
-        }
-    }
 
     /// <summary>
     /// Waits for a task, and returns whether it completed in time. Does not fail, neither as the task nor when it is cancelled.
