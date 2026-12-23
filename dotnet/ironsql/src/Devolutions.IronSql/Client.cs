@@ -21,6 +21,15 @@ public sealed class Client : IAsyncDisposable, IDisposable
     /// </summary>
     private const int LargeToken = 64 * 1024;
 
+    /// <summary>
+    /// How much text, in characters, the errors of a response may hold. What comes after so many tells nothing more, and a
+    /// server may send them without an end.
+    /// </summary>
+    internal const int MaxErrorsLength = 16 * 1024 * 1024;
+
+    /// <summary>What an error takes in memory besides its text, in characters.</summary>
+    internal const int MessageOverhead = 128;
+
     private readonly SqlConfig _config;
     private readonly ClientOptions _options;
 
@@ -28,6 +37,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
     private readonly SharedState _shared;
     private readonly ByteQueue _buffer = new();
     private readonly List<ServerMessage> _errors = [];
+
+    /// <summary>How long the texts of <see cref="_errors"/> are together.</summary>
+    private long _errorsLength;
     private readonly Dictionary<PreparedStatement, PreparedHandle> _prepared = [];
     private readonly Watch _watch;
 
@@ -421,7 +433,12 @@ public sealed class Client : IAsyncDisposable, IDisposable
                     ThrowIfErrors();
                     return null;
                 case MessageToken { IsError: true } message:
-                    _errors.Add(message.Message);
+                    if (_errorsLength < MaxErrorsLength)
+                    {
+                        _errors.Add(message.Message);
+                        _errorsLength += message.Message.Message.Length + MessageOverhead;
+                    }
+
                     if (message.Message.IsFatal)
                     {
                         IsBroken = true;
@@ -560,7 +577,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
             }
         }
 
-        _errors.Clear();
+        ClearErrors();
     }
 
     private static bool IsTransportError(Exception e) =>
@@ -752,7 +769,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken,
         PacketStatus status = PacketStatus.None)
     {
-        _errors.Clear();
+        ClearErrors();
         _buffer.Clear();
         _decoder.Reset();
         _endOfMessage = false;
@@ -810,6 +827,11 @@ public sealed class Client : IAsyncDisposable, IDisposable
                     _endOfMessage = false;
                 }
 
+                if (_buffer.Length > _options.MaxTokenLength - ushort.MaxValue)
+                {
+                    throw new SqlProtocolException($"a row or a value is larger than {_options.MaxTokenLength} bytes");
+                }
+
                 using var watching = _watch.Start(CommandTimeout, cancellationToken);
                 var header = await _channel.ReadPacket(async, _buffer).ConfigureAwait(false);
                 if (header.Type != PacketType.TabularResult)
@@ -865,7 +887,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         {
             case DoneToken done when (done.Status & DoneStatus.Attention) != 0:
                 _watch.Acknowledged();
-                _errors.Clear();
+                ClearErrors();
                 break;
             case EnvChangeToken.Transaction transaction:
                 _shared.Transaction = transaction.Kind == EnvChangeToken.TransactionKind.Begin ? transaction.Descriptor : 0;
@@ -888,15 +910,21 @@ public sealed class Client : IAsyncDisposable, IDisposable
         if (_watch.Reason != Interruption.None && !IsBroken)
         {
             // What fails now fails because it was interrupted, which the end of the response tells.
-            _errors.Clear();
+            ClearErrors();
         }
 
         if (_errors.Count != 0)
         {
             var error = SqlErrors.Server(_errors);
-            _errors.Clear();
+            ClearErrors();
             throw error;
         }
+    }
+
+    private void ClearErrors()
+    {
+        _errors.Clear();
+        _errorsLength = 0;
     }
 
     private void ThrowIfInterrupted(CancellationToken cancellationToken)

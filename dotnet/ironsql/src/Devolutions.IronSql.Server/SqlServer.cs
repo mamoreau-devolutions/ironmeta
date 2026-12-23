@@ -34,6 +34,9 @@ public sealed record SqlServerOptions
     /// </summary>
     public bool RequireOnePacketPerTlsRecord { get; init; } = true;
 
+    /// <summary>How long a client has to log in, from the start of its connection; zero for no limit.</summary>
+    public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
     /// <summary>The largest request to accept.</summary>
     public int MaxMessageLength { get; init; } = 256 * 1024 * 1024;
 
@@ -128,28 +131,34 @@ public sealed class SqlServer : IAsyncDisposable
 
     /// <summary>
     /// Serves one connection until it ends, then disposes of <paramref name="stream"/>. Throws when the connection
-    /// fails, or when the client breaks the protocol.
+    /// fails, when the client breaks the protocol, or when it does not log in within
+    /// <see cref="SqlServerOptions.LoginTimeout"/>.
     /// </summary>
     public async Task ServeAsync(Stream stream, CancellationToken cancellationToken = default)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         using var transport = new ServerTransport(stream, _options);
 
-        // TDS 8.0 starts with TLS, TDS 7.x with PRELOGIN.
-        if (await transport.PeekAsync(stop.Token).ConfigureAwait(false) is not { } first)
-        {
-            return;
-        }
-
-        var strict = first == ServerTransport.TlsHandshakeRecord;
-        if (strict)
-        {
-            await transport.AcceptTlsAsync(_certificate, inPreLogin: false, stop.Token).ConfigureAwait(false);
-        }
-
         var writer = new PacketWriter(transport);
         using var authenticator = _handler.CreateAuthenticator();
-        var login = await LogInAsync(transport, writer, strict, authenticator, stop.Token).ConfigureAwait(false);
+        LoginInfo? login;
+        using (var limit = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+        {
+            if (_options.LoginTimeout > TimeSpan.Zero)
+            {
+                limit.CancelAfter(_options.LoginTimeout);
+            }
+
+            try
+            {
+                login = await LogInAsync(transport, writer, authenticator, limit.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (limit.IsCancellationRequested && !stop.IsCancellationRequested)
+            {
+                throw new TimeoutException("the client did not log in in time", e);
+            }
+        }
+
         if (login is not { } info)
         {
             return;
@@ -239,10 +248,21 @@ public sealed class SqlServer : IAsyncDisposable
     private async ValueTask<LoginInfo?> LogInAsync(
         ServerTransport transport,
         PacketWriter writer,
-        bool strict,
         ILoginAuthenticator? authenticator,
         CancellationToken cancellationToken)
     {
+        // TDS 8.0 starts with TLS, TDS 7.x with PRELOGIN.
+        if (await transport.PeekAsync(cancellationToken).ConfigureAwait(false) is not { } first)
+        {
+            return null;
+        }
+
+        var strict = first == ServerTransport.TlsHandshakeRecord;
+        if (strict)
+        {
+            await transport.AcceptTlsAsync(_certificate, inPreLogin: false, cancellationToken).ConfigureAwait(false);
+        }
+
         var options = _options.Acceptor;
         if (_certificate is null)
         {

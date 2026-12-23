@@ -1541,6 +1541,63 @@ async fn a_server_that_goes_silent_in_the_login_is_given_up() {
     }
 }
 
+/// A server that stops reading: a request too large for the buffers in between is given up at the command timeout.
+#[tokio::test]
+async fn a_server_that_stops_reading_is_given_up() {
+    let server = start(Mock::new(|_, _| vec![Reply::scalar("x", 1)]));
+    let (near, mut far) = tokio::io::duplex(4096);
+    let mut upstream = net::connect(server.address().port()).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let tunnel = tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut far, &mut upstream) => {}
+            _ = stopped => {}
+        }
+        // Open, and nothing is read any more.
+        core::future::pending::<()>().await;
+        drop((far, upstream));
+    });
+    let mut client = Client::connect_over(near, config(&server, EncryptionMode::NotSupported))
+        .await
+        .unwrap();
+    client.execute("SELECT 1", &[]).await.unwrap();
+    client.set_command_timeout(Some(Duration::from_millis(300)));
+    stop.send(()).unwrap();
+
+    let text = "x".repeat(1_000_000);
+    let sent = tokio::time::timeout(Duration::from_secs(20), client.execute("SELECT @P1", &[&text])).await;
+    let error = sent.expect("no limit").unwrap_err();
+    assert!(matches!(error, Error::Timeout), "{error:?}");
+    assert!(client.is_broken());
+    tunnel.abort();
+}
+
+/// A client that stops anywhere before the end of its login does not hold its connection for ever; one that logged in
+/// has no such limit.
+#[tokio::test]
+async fn the_server_gives_up_on_a_client_that_does_not_log_in() {
+    use tokio::io::AsyncWriteExt as _;
+
+    for sent in [&[][..], &[0x12, 1, 0, 47, 0], &[0x16, 3, 1]] {
+        let config = server_config(|config| config.login_timeout = Duration::from_millis(300));
+        let (mut client, server) = tokio::io::duplex(4096);
+        client.write_all(sent).await.unwrap();
+        let handler = Arc::new(Mock::new(|_, _| Vec::new()));
+        let served = ironsql_server::serve_stream(server, &config, handler);
+        let error = tokio::time::timeout(Duration::from_secs(10), served)
+            .await
+            .unwrap_or_else(|_| panic!("still waiting after {} bytes", sent.len()))
+            .unwrap_err();
+        assert!(error.to_string().contains("did not log in in time"), "{error}");
+    }
+
+    let handler = Mock::new(|_, _| vec![Reply::scalar("x", 1)]);
+    let server = start_with(handler, |config| config.login_timeout = Duration::from_secs(2));
+    let mut client = dial(config(&server, EncryptionMode::On)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    client.simple_query("SELECT 1").await.unwrap().into_row().await.unwrap();
+}
+
 /// Logs in without encryption with a LOGIN7 larger than [MS-TDS] 2.2.6.4 allows (128K-1 bytes), sent in packets
 /// without END_OF_MESSAGE: `true` when the peer closes the connection instead of buffering the message.
 async fn refuses_oversized_login(port: u16) -> bool {

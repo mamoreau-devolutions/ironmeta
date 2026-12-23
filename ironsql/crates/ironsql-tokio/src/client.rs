@@ -416,7 +416,8 @@ impl Client {
         })
     }
 
-    /// Maximum time to wait for each part of a response; on expiry the request is cancelled.
+    /// Maximum time to send a request (or each part of a bulk insert), and to wait for each part of a response. On expiry
+    /// the request is cancelled; one that is not all sent cannot be, and the connection is closed.
     pub fn set_command_timeout(&mut self, timeout: Option<Duration>) {
         self.command_timeout = timeout;
     }
@@ -679,6 +680,14 @@ impl Client {
         result
     }
 
+    /// Closes the connection when a message could not be sent in time: part of it may be on the wire.
+    fn close_if_timed_out(&mut self, sent: &Result<()>) {
+        if matches!(sent, Err(Error::Timeout)) {
+            self.broken = true;
+            self.io.transport = Transport::Closed;
+        }
+    }
+
     /// Checks, without waiting, that the server has not closed an idle connection.
     pub(crate) fn check_idle_alive(&mut self) -> bool {
         if self.is_broken() {
@@ -744,8 +753,9 @@ impl Client {
             PacketStatus::empty()
         };
         self.writing = true;
-        let sent = self.io.send(ty, payload, status).await;
+        let sent = within(self.command_timeout, self.io.send(ty, payload, status)).await;
         self.writing = false;
+        self.close_if_timed_out(&sent);
         self.track(sent)?;
         self.reader.start();
         Ok(())
@@ -754,8 +764,9 @@ impl Client {
     /// Sends the start of a message (packets without EOM) for streamed requests such as bulk load.
     pub(crate) async fn send_partial(&mut self, ty: PacketType, payload: &[u8], last: bool) -> Result<()> {
         self.writing = true;
-        let sent = self.io.send_packets(ty, payload, last).await;
+        let sent = within(self.command_timeout, self.io.send_packets(ty, payload, last)).await;
         self.writing = false;
+        self.close_if_timed_out(&sent);
         self.track(sent)?;
         // A streamed message stays incomplete until its last packet: between whole packets it can be abandoned.
         self.unfinished = (!last).then_some(ty);
@@ -765,15 +776,15 @@ impl Client {
         Ok(())
     }
 
-    /// Reads and discards the rest of the current response.
     /// Reads the rest of an unfinished response (one whose stream was dropped). Past the command timeout, the
     /// response is cancelled instead.
     pub(crate) async fn finish_response(&mut self) -> Result<()> {
         if let Some(ty) = self.unfinished.take() {
             // A bulk insert dropped before `finalize`: the server inserts none of it.
             self.writing = true;
-            let sent = self.io.send_ignore(ty).await;
+            let sent = within(self.command_timeout, self.io.send_ignore(ty)).await;
             self.writing = false;
+            self.close_if_timed_out(&sent);
             self.track(sent)?;
             self.reader.start();
         }
@@ -946,6 +957,16 @@ impl Client {
             }
         }
         true
+    }
+}
+
+/// Runs an exchange within `timeout`, if there is one.
+async fn within<T>(timeout: Option<Duration>, exchange: impl Future<Output = Result<T>>) -> Result<T> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, exchange)
+            .await
+            .unwrap_or(Err(Error::Timeout)),
+        None => exchange.await,
     }
 }
 

@@ -162,6 +162,7 @@ fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> MemoryS
             ..AcceptorConfig::default()
         },
         tls,
+        ..ServerConfig::default()
     };
     MemoryServer::start(config, Echo)
 }
@@ -1212,6 +1213,7 @@ async fn mars_sessions() {
             ..AcceptorConfig::default()
         },
         tls: None,
+        ..ServerConfig::default()
     };
     let handle = MemoryServer::start(server_config, Echo);
     let mut config = config(&address(&handle), EncryptionMode::NotSupported);
@@ -1289,6 +1291,7 @@ async fn mars_session_outlives_an_abandoned_poll() {
             ..AcceptorConfig::default()
         },
         tls: None,
+        ..ServerConfig::default()
     };
     let handle = MemoryServer::start(server_config, Echo);
     let mut config = config_for(&handle);
@@ -1481,6 +1484,7 @@ async fn pool_finds_out_what_the_server_closed() {
                 ..AcceptorConfig::default()
             },
             tls: None,
+            ..ServerConfig::default()
         };
         let handle = MemoryServer::start(server_config, Echo);
         let (address, mut config) = (handle.address(), config_for(&handle));
@@ -1978,6 +1982,7 @@ async fn requests_fit_in_tls_records() {
             ..AcceptorConfig::default()
         },
         tls: Some(tls().1),
+        ..ServerConfig::default()
     };
     let handle = MemoryServer::start(server_config, Lengths);
     let rustls = rustls();

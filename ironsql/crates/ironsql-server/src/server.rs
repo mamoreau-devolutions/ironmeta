@@ -6,6 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use ironsql_pdu::headers::{AllHeaders, QueryNotification};
 use ironsql_pdu::login7::Login7;
@@ -32,11 +33,23 @@ use crate::response::{Reply, ResponseWriter, Scope, message_with};
 use crate::{Error, Result};
 
 /// Server settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub acceptor: AcceptorConfig,
     /// Certificate and key; without them, clients that ask for encryption are turned away.
     pub tls: Option<ServerTlsConfig>,
+    /// How long a client has to log in, from the start of its connection (two minutes by default; zero for no limit).
+    pub login_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            acceptor: AcceptorConfig::default(),
+            tls: None,
+            login_timeout: Duration::from_secs(120),
+        }
+    }
 }
 
 /// A query to answer: a batch, a `sp_executesql` call or a prepared statement run.
@@ -478,7 +491,7 @@ impl<H: Handler> Server<H> {
 }
 
 /// How long to wait after an `accept` that failed for want of resources, which would fail again at once.
-const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// The next connection `accept` gives, whatever errors come before it. Cancel safe if `accept` is.
 async fn accept_next<T, F>(accept: impl Fn() -> F) -> T
@@ -550,12 +563,43 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler,
 {
+    let login = log_in(stream, config, &*handler);
+    let logged_in = if config.login_timeout.is_zero() {
+        login.await?
+    } else {
+        tokio::time::timeout(config.login_timeout, login)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the client did not log in in time"))??
+    };
+    let Some((conn, info, mut writer)) = logged_in else {
+        return Ok(());
+    };
+    writer.packet_size = usize::try_from(info.packet_size).unwrap_or(4096);
+    let mars = info.mars;
+    let session = Session::new(id, *info, &config.acceptor.initial_session_state);
+    if mars {
+        return crate::mars::serve(conn, handler, session, writer.packet_size).await;
+    }
+    let (read_half, write_half) = tokio::io::split(conn);
+    run_session(&*handler, session, read_half, write_half, writer).await
+}
+
+/// Runs the login of a connection; `None` when it ends there.
+async fn log_in<S, H>(
+    stream: S,
+    config: &ServerConfig,
+    handler: &H,
+) -> Result<Option<(Conn<BufReader<S>>, Box<LoginInfo>, PacketWriter)>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Handler,
+{
     // Only to look at the first byte: larger reads go past the buffer.
     let mut stream = BufReader::with_capacity(1, stream);
     // TDS 8.0 starts with a TLS ClientHello instead of PRELOGIN.
     let strict = match stream.fill_buf().await?.first() {
         Some(first) => *first == 0x16,
-        None => return Ok(()),
+        None => return Ok(None),
     };
     let tls_config = || {
         config
@@ -577,7 +621,7 @@ where
     let mut authenticator = handler.authenticator();
     let mut writer = PacketWriter::new(4096);
     let mut input = None;
-    let info = loop {
+    loop {
         match acceptor.step(input.take())? {
             Step::Receive => {
                 let message = if acceptor.tls_ends_after_first_packet() {
@@ -586,7 +630,7 @@ where
                     read_message(&mut conn, MAX_LOGIN_MESSAGE_SIZE).await?
                 };
                 let Some(Incoming { ty, payload, .. }) = message else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 input = Some(Message { ty, payload });
             }
@@ -607,19 +651,11 @@ where
             }
             Step::Close => {
                 let _ = conn.shutdown().await;
-                return Ok(());
+                return Ok(None);
             }
-            Step::Accepted(info) => break info,
+            Step::Accepted(info) => return Ok(Some((conn, info, writer))),
         }
-    };
-    writer.packet_size = usize::try_from(info.packet_size).unwrap_or(4096);
-    let mars = info.mars;
-    let session = Session::new(id, *info, &config.acceptor.initial_session_state);
-    if mars {
-        return crate::mars::serve(conn, handler, session, writer.packet_size).await;
     }
-    let (read_half, write_half) = tokio::io::split(conn);
-    run_session(&*handler, session, read_half, write_half, writer).await
 }
 
 /// Answers the requests read from `read` on `write`, until the client closes.

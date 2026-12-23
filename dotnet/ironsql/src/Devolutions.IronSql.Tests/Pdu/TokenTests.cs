@@ -13,6 +13,36 @@ public class TokenTests
 
     public static TheoryData<string> TokenStreams() => new(Corpus("token_stream").Select(path => Path.GetFileName(path)));
 
+    /// <summary>
+    /// The options of FEDAUTHINFO may overlap: decoding each would take far too long for a message of the size a login accepts.
+    /// </summary>
+    [Fact]
+    public void FedAuthInfoDecodesEachValueOnce()
+    {
+        static byte[] Token(params byte[] ids)
+        {
+            var body = new WireWriter();
+            body.WriteUInt32LittleEndian((uint)ids.Length);
+            foreach (var id in ids)
+            {
+                // Odd for others than the known ones: no text.
+                body.WriteByte(id);
+                body.WriteUInt32LittleEndian(id <= 2 ? 2u : 1u);
+                body.WriteUInt32LittleEndian(0);
+            }
+
+            var token = new WireWriter();
+            token.WriteByte(0xEE);
+            token.WriteUInt32LittleEndian((uint)body.Length);
+            token.WriteBytes(body.ToArray());
+            return token.ToArray();
+        }
+
+        Assert.IsType<FedAuthInfoToken>(Assert.Single(DecodeAll(Token(1, 3, 2, 3))));
+        Assert.Throws<WireFormatException>(() => DecodeAll(Token(1, 1)));
+        Assert.Throws<WireFormatException>(() => DecodeAll(Token(1, 2, 2)));
+    }
+
     [Fact]
     public void TokensRoundTrip()
     {

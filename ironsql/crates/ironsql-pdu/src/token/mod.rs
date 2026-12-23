@@ -248,6 +248,30 @@ mod tests {
         tokens
     }
 
+    /// The options of FEDAUTHINFO may overlap: decoding each would take far too long for a message of the size a login
+    /// accepts.
+    #[test]
+    fn fed_auth_info_decodes_each_value_once() {
+        let decode = |ids: &[u8]| {
+            let mut body = WriteBuf::new();
+            body.write_u32(u32::try_from(ids.len()).unwrap());
+            for &id in ids {
+                // Odd for others than the known ones: no text.
+                body.write_u8(id);
+                body.write_u32(if id <= 2 { 2 } else { 1 });
+                body.write_u32(0);
+            }
+            let mut token = WriteBuf::new();
+            token.write_u8(token_type::FEDAUTHINFO);
+            token.write_u32(u32::try_from(body.len()).unwrap());
+            token.write_slice(body.as_slice());
+            TokenDecoder::new(TdsVersion::V7_4).decode(&mut ReadCursor::new(token.as_slice()))
+        };
+        assert!(matches!(decode(&[1, 3, 2, 3]), Ok(Token::FedAuthInfo(_))));
+        assert!(decode(&[1, 1]).is_err());
+        assert!(decode(&[1, 2, 2]).is_err());
+    }
+
     #[test]
     fn encoders_round_trip() {
         let mut dst = WriteBuf::new();

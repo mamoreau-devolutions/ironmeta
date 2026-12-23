@@ -44,4 +44,7 @@ public sealed record ClientOptions
     /// How long the server has to acknowledge that a command was cancelled, or timed out, before the connection closes.
     /// </summary>
     public TimeSpan CancelTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>The most of a response that is held at once, which a row or a value has to fit in: an array holds no more.</summary>
+    internal int MaxTokenLength { get; init; } = Array.MaxLength;
 }

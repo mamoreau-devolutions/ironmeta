@@ -246,6 +246,46 @@ public class SqlServerTests
         await handler.Ended.Task.WaitAsync(Timeout);
     }
 
+    /// <summary>A client that stops anywhere before the end of its login does not hold its connection for ever.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("1201002F00")]
+    [InlineData("160301")]
+    public async Task GivesUpOnAClientThatDoesNotLogIn(string sent)
+    {
+        await using var server = new SqlServer(
+            new DelegateHandler((_, _) => []),
+            new() { Certificate = TestTdsClient.Certificate, LoginTimeout = TimeSpan.FromMilliseconds(300) });
+        var ended = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var listener = new MemoryListener(async (stream, token) =>
+        {
+            try
+            {
+                await server.ServeAsync(stream, token);
+                ended.SetResult(null);
+            }
+            catch (Exception e)
+            {
+                ended.SetResult(e);
+            }
+        });
+        await using var client = listener.Connect();
+        await client.WriteAsync(Convert.FromHexString(sent));
+        Assert.IsType<TimeoutException>(await ended.Task.WaitAsync(Timeout));
+    }
+
+    /// <summary>The limit is on the login only.</summary>
+    [Fact]
+    public async Task KeepsAClientThatLoggedIn()
+    {
+        await using var server = Start(
+            new DelegateHandler((_, _) => [Reply.Scalar("x", 1)]),
+            new() { LoginTimeout = TimeSpan.FromSeconds(2) });
+        using var client = await TestTdsClient.ConnectAsync(server);
+        await Task.Delay(TimeSpan.FromSeconds(2.5));
+        Assert.Equal(1, Scalar(await client.BatchAsync("SELECT 1").WaitAsync(Timeout)).AsInt());
+    }
+
     /// <summary>A client that does not read makes the rows wait, instead of piling up in memory.</summary>
     [Fact]
     public async Task RowsAreMadeAsTheClientReadsThem()

@@ -145,6 +145,7 @@ async fn main() {
             ..AcceptorConfig::default()
         },
         tls: Some(tls()),
+        ..ServerConfig::default()
     };
     let server = Server::bind("127.0.0.1:0", config, Echo)
         .await

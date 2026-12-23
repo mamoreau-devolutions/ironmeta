@@ -329,15 +329,18 @@ public sealed record FedAuthInfoToken(string? StsUrl, string? Spn) : Token
                 throw new WireFormatException($"{Name}: data out of bounds");
             }
 
-            var value = TdsStrings.DecodeUtf16(body.Slice((int)offset, (int)length));
+            // Each could name all of the body: only as many are decoded as there are values to give.
+            var data = body.Slice((int)offset, (int)length);
             switch (id)
             {
-                case InfoStsUrl:
-                    stsUrl = value;
+                case InfoStsUrl when stsUrl is null:
+                    stsUrl = TdsStrings.DecodeUtf16(data);
                     break;
-                case InfoSpn:
-                    spn = value;
+                case InfoSpn when spn is null:
+                    spn = TdsStrings.DecodeUtf16(data);
                     break;
+                case InfoStsUrl or InfoSpn:
+                    throw new WireFormatException($"{Name}: the option {id} comes twice");
             }
         }
 

@@ -389,6 +389,63 @@ public sealed class ClientTests
         }
     }
 
+    /// <summary>Errors that never end do not fill the memory: the first ones tell enough, and the connection stays usable.</summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Keeps_a_part_of_endless_errors(bool async, bool ofOneStatement)
+    {
+        const int Sent = 800;
+        var text = new string('x', 30_000);
+        var errors = new WireWriter();
+        for (var i = 0; i < Sent; i++)
+        {
+            new MessageToken(new ServerMessage(50_000, 1, 16, text), IsError: true).Encode(errors);
+            if (!ofOneStatement)
+            {
+                new DoneToken(DoneKind.Statement, DoneStatus.More | DoneStatus.Error).Encode(errors);
+            }
+        }
+
+        await using var server = TestServer.Start(new DelegateHandler((_, query) => query.Sql == "errors"
+            ? [new Reply.Raw(errors.ToArray()), new Reply.Done()]
+            : [Reply.Scalar("x", 1)]));
+        await using var connection = new SqlConnection(
+            $"Server={server.DataSource};User Id=a;Password=b;Encrypt=Optional;TrustServerCertificate=True;Pooling=False")
+        {
+            Options = InMemory,
+        };
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "errors";
+        var error = await Assert.ThrowsAsync<SqlException>(
+            async () => _ = async ? await command.ExecuteNonQueryAsync() : command.ExecuteNonQuery());
+        Assert.InRange(error.Errors.Count, 400, Sent - 1);
+        command.CommandText = "x";
+        Assert.Equal(1, async ? await command.ExecuteScalarAsync() : command.ExecuteScalar());
+    }
+
+    /// <summary>A value without an end breaks the connection at the most that the client can hold.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Gives_up_on_a_value_that_is_too_large(bool async)
+    {
+        await using var server = TestServer.Start(new DelegateHandler((_, _) => [Reply.Scalar("x", new string('x', 1_000_000))]));
+        await using var client = await Client.Connect(async, Config(server), InMemory with { MaxTokenLength = 500_000 }, NoToken);
+        await client.SendBatch(async, "x", NoToken);
+        var error = await Assert.ThrowsAsync<SqlException>(async () =>
+        {
+            while (await client.Next(async, NoToken) is not null)
+            {
+            }
+        });
+        Assert.IsType<SqlProtocolException>(error.InnerException);
+        Assert.True(client.IsBroken);
+    }
+
     /// <summary>
     /// A server that goes silent at any point of the login, between answers or inside of one: connecting ends at its timeout.
     /// </summary>

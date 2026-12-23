@@ -351,6 +351,7 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     internal async ValueTask Complete(bool async, CancellationToken cancellationToken, SqlException? error = null)
     {
         List<SqlError> errors = [.. (IEnumerable<SqlError>?)error?.Errors ?? []];
+        var errorsLength = 0L;
         while (true)
         {
             try
@@ -364,7 +365,12 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
             catch (SqlException e)
             {
                 error ??= e;
-                errors.AddRange(e.Errors);
+                if (errorsLength < Client.MaxErrorsLength)
+                {
+                    errors.AddRange(e.Errors);
+                    errorsLength += e.Errors.Sum(static one => (long)one.Message.Length + Client.MessageOverhead);
+                }
+
                 if (_client is not { HasPendingResponse: true, IsBroken: false })
                 {
                     // Lost, or interrupted: nothing more comes.

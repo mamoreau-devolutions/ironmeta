@@ -88,6 +88,7 @@ async fn main() -> Result<(), Error> {
             ..AcceptorConfig::default()
         },
         tls: Some(tls.clone()),
+        ..ServerConfig::default()
     };
     let handler = Echo {
         accounts: accounts.clone(),

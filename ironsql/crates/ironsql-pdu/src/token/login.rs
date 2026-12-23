@@ -151,12 +151,20 @@ impl FedAuthInfo {
             let data = body
                 .get(offset..offset.saturating_add(data_len))
                 .ok_or_else(|| DecodeError::invalid_field("FEDAUTHINFO", "FedAuthInfoDataOffset", "out of bounds"))?;
-            let value = decode_utf16(data)?;
-            match id {
-                0x01 => info.sts_url = Some(value),
-                0x02 => info.spn = Some(value),
-                _ => {}
+            let value = match id {
+                0x01 => &mut info.sts_url,
+                0x02 => &mut info.spn,
+                _ => continue,
+            };
+            // Each could name all of the body: only as many are decoded as there are values to give.
+            if value.is_some() {
+                return Err(DecodeError::invalid_field(
+                    "FEDAUTHINFO",
+                    "FedAuthInfoID",
+                    "comes twice",
+                ));
             }
+            *value = Some(decode_utf16(data)?);
         }
         Ok(info)
     }
