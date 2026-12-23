@@ -97,7 +97,8 @@ SASL binds use `GSS-SPNEGO` by default, the mechanism Windows clients use with A
 of the sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the
 server answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
 sspi-rs code is a copy of that of `ironsmb-connector`, as is
-`KdcClient`, the blocking KDC transport; `Bind::may_block` tells the driver a step can talk to the KDC.
+`KdcClient`, the blocking KDC transport; `Bind::may_block` tells the driver a step can talk to the KDC, or goes through the
+system library, where the logins of an account wait for one another, also with NTLM.
 
 The context requirements follow the security layer, because Active Directory expects a layer whenever the context
 has integrity: with `SecurityLayer::Seal` the client asks for integrity and confidentiality; with
@@ -167,7 +168,8 @@ Kerberos `EncryptMessage` always encrypts, and sealing satisfies the policy that
 handshake, then the bind. A SASL bind without an explicit SPN first reads the rootDSE for `dnsHostName`
 (Kerberos needs the DNS name, not the address the client connected to). On TLS connections the bind carries the
 `tls-server-end-point` channel binding: the certificate is hashed with the hash of its signature algorithm
-(picky parses it), SHA-256 for MD5 and SHA-1. Bind steps that may talk to the KDC run on the blocking pool.
+(picky parses it), SHA-256 for MD5 and SHA-1. Bind steps that may block run on the blocking pool, and with the
+system library the creation of the bind too.
 sspi-rs calls its network client synchronously from that step: the client's network client sends `tcp://` and
 `udp://` requests with the connector's blocking `KdcClient`, and posts KDC proxy requests (`http://`,
 `https://`, MS-KKDCP) as a task on the runtime, which the blocking thread waits for, so the proxy's TLS uses the

@@ -114,7 +114,13 @@ impl Credentials {
 
     /// `true` for [`Credentials::current_user`].
     pub fn is_current_user(&self) -> bool {
-        self.username.is_empty() && self.backend.resolve(self) == SspiBackend::System
+        self.username.is_empty() && self.uses_system_library()
+    }
+
+    /// `true` when a bind goes through the system security library, where also creating it may block: see
+    /// [`Bind::may_block`](crate::Bind::may_block).
+    pub fn uses_system_library(&self) -> bool {
+        self.backend.resolve(self) == SspiBackend::System
     }
 
     /// Makes [`Credentials::current_user`] stand for `logon`, unless they stand for someone already. Does nothing to

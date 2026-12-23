@@ -211,7 +211,8 @@ impl Client {
             let found = self.root_dse().await?.dns_host_name;
             set_spn(&mut config, found);
         }
-        let bind = new_bind(&config, context.certificate_hash.clone())?
+        let bind = new_bind(&config, context.certificate_hash.clone())
+            .await?
             .ok_or_else(|| Error::Config(String::from("a rebind needs authentication (not Auth::None)")))?;
         match self.run_rebind(bind).await {
             Err(error) if bound_by_certificate(&config, &error) => match self.who_am_i().await {

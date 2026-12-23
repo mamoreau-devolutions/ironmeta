@@ -74,7 +74,7 @@ pub(crate) struct SspiSession {
     channel_bindings: Option<Vec<u8>>,
     network: Arc<dyn NetworkClient + Send + Sync>,
     complete: bool,
-    kerberos_possible: bool,
+    may_block: bool,
 }
 
 impl core::fmt::Debug for SspiSession {
@@ -133,7 +133,7 @@ impl SspiSession {
             let options = ContextOptions {
                 seal,
                 channel_bindings,
-                kerberos_possible: false,
+                may_block: false,
                 wrapped_negotiation: false,
             };
             return Self::from_provider(Provider::Ntlm(Box::new(provider), handle), target, options, network);
@@ -153,7 +153,7 @@ impl SspiSession {
             let options = ContextOptions {
                 seal,
                 channel_bindings,
-                kerberos_possible: true,
+                may_block: true,
                 wrapped_negotiation: true,
             };
             return Self::from_provider(Provider::Kerberos(Box::new(provider), handle), target, options, network);
@@ -186,7 +186,7 @@ impl SspiSession {
         let options = ContextOptions {
             seal,
             channel_bindings,
-            kerberos_possible: credentials.package != SspiPackage::Ntlm,
+            may_block: credentials.package != SspiPackage::Ntlm,
             wrapped_negotiation: false,
         };
         Self::from_provider(
@@ -242,8 +242,8 @@ impl SspiSession {
             channel_bindings: None,
             network,
             complete: false,
-            // The system library talks to the KDC itself, blocking.
-            kerberos_possible: mechanism != Mechanism::Ntlm,
+            // It talks to the KDC itself, and its steps wait for one another, also those of NTLM.
+            may_block: true,
         })
     }
 
@@ -256,7 +256,7 @@ impl SspiSession {
         let ContextOptions {
             seal,
             channel_bindings,
-            kerberos_possible,
+            may_block,
             wrapped_negotiation,
         } = options;
         // No USE_SESSION_KEY: sspi-rs would start Kerberos user-to-user, which servers reject.
@@ -277,7 +277,7 @@ impl SspiSession {
             channel_bindings: channel_bindings.map(sec_channel_bindings).transpose()?,
             network,
             complete: false,
-            kerberos_possible,
+            may_block,
         })
     }
 
@@ -285,9 +285,9 @@ impl SspiSession {
         self.complete
     }
 
-    /// `true` when a step may talk to the KDC (and block).
+    /// `true` when a step may block: to talk to the KDC, or in the system library.
     pub(crate) fn may_block(&self) -> bool {
-        self.kerberos_possible
+        self.may_block
     }
 
     /// Runs one `InitializeSecurityContext` round with the server token (none for the first round) and returns
@@ -398,7 +398,7 @@ impl SspiSession {
 struct ContextOptions<'a> {
     seal: bool,
     channel_bindings: Option<&'a [u8]>,
-    kerberos_possible: bool,
+    may_block: bool,
     /// The mechanism wraps its own messages (GSSAPI): request integrity and confidentiality even without a
     /// security layer.
     wrapped_negotiation: bool,

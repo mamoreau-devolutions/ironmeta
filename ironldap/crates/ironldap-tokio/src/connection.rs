@@ -216,7 +216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
             let found = self.root_dse().await?.dns_host_name;
             set_spn(&mut config, found);
         }
-        match new_bind(&config, certificate_hash)? {
+        match new_bind(&config, certificate_hash).await? {
             Some(bind) => match self.run_bind(bind).await {
                 Err(error) if bound_by_certificate(&config, &error) => {
                     // Only if the handshake did bind the connection.
@@ -235,7 +235,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
     }
 
     async fn run_bind(&mut self, mut bind: Bind) -> Result<()> {
-        // Steps that may talk to the KDC block: they run on the blocking pool.
         let (returned, request) = blocking(bind, Bind::start).await?;
         bind = returned;
         let mut request = request?;
@@ -300,7 +299,17 @@ pub(crate) fn set_spn(config: &mut ClientConfig, found: Option<String>) {
 }
 
 /// The bind `config.auth` asks for, `None` for no bind.
-pub(crate) fn new_bind(config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<Option<Bind>> {
+pub(crate) async fn new_bind(config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<Option<Bind>> {
+    match &config.auth {
+        Auth::Sasl(credentials) | Auth::Sicily(credentials) if credentials.uses_system_library() => {
+            let config = config.clone();
+            on_blocking_pool(true, move || create_bind(&config, certificate_hash)).await?
+        }
+        _ => create_bind(config, certificate_hash),
+    }
+}
+
+fn create_bind(config: &ClientConfig, certificate_hash: Option<Vec<u8>>) -> Result<Option<Bind>> {
     let tls = config.tls.is_tls();
     let bind = match &config.auth {
         Auth::None => return Ok(None),
@@ -362,16 +371,23 @@ pub(crate) async fn blocking<T: Send + 'static>(
     mut bind: Bind,
     f: impl FnOnce(&mut Bind) -> T + Send + 'static,
 ) -> Result<(Bind, T)> {
-    if !bind.may_block() {
-        let out = f(&mut bind);
-        return Ok((bind, out));
-    }
-    tokio::task::spawn_blocking(move || {
+    on_blocking_pool(bind.may_block(), move || {
         let out = f(&mut bind);
         (bind, out)
     })
     .await
-    .map_err(|e| Error::Protocol(format!("bind task failed: {e}")))
+}
+
+/// Runs `f`, on the blocking pool when it may block.
+async fn on_blocking_pool<T: Send + 'static>(may_block: bool, f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    #[cfg(all(test, windows))]
+    let f = tests::held_up(f);
+    if !may_block {
+        return Ok(f());
+    }
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Protocol(format!("bind task failed: {e}")))
 }
 
 /// `true` for the last message of an operation's response.
@@ -829,6 +845,98 @@ mod tests {
             };
             let (result, ()) = tokio::join!(setup.start_tls(), answer);
             assert_eq!(result.is_ok(), is_ok, "{result:?}");
+        }
+    }
+
+    /// Holds up what runs on behalf of a task: tells that it has begun, then waits.
+    #[cfg(windows)]
+    struct Hold {
+        begun: mpsc::UnboundedSender<()>,
+        go_on: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[cfg(windows)]
+    tokio::task_local! {
+        static HOLD: Arc<Hold>;
+    }
+
+    #[cfg(windows)]
+    pub(super) fn held_up<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let hold = HOLD.try_with(Arc::clone).ok();
+        move || {
+            if let Some(hold) = hold {
+                hold.begun.send(()).unwrap();
+                hold.go_on
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("nothing else ran meanwhile");
+            }
+            f()
+        }
+    }
+
+    /// The steps of Windows' library may wait, also with NTLM: the only thread of the runtime serves the others then.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn logins_held_up_in_the_system_library() {
+        use ironldap_connector::{SspiBackend, SspiPackage};
+        use ironldap_pdu::{BindResponse, LdapResult};
+
+        async fn answer(server: &mut tokio::io::DuplexStream, code: ResultCode, dn: &str) {
+            let mut request = [0; 4096];
+            assert_ne!(server.read(&mut request).await.unwrap(), 0);
+            let response = BindResponse {
+                result: LdapResult {
+                    result_code: code,
+                    matched_dn: dn.to_owned(),
+                    ..LdapResult::default()
+                },
+                server_sasl_creds: Some(b"no token".to_vec()),
+            };
+            let message = LdapMessage::new(1, ProtocolOp::BindResponse(response));
+            server.write_all(&encode_vec(&message).unwrap()).await.unwrap();
+        }
+
+        let credentials = Credentials::new("EXAMPLE\\held-up", "password")
+            .with_backend(SspiBackend::System)
+            .with_package(SspiPackage::Ntlm)
+            .with_spn("ldap/dc.example.com");
+        for (auth, code) in [
+            (Auth::Sasl(credentials.clone()), ResultCode::SASL_BIND_IN_PROGRESS),
+            (Auth::Sicily(credentials), ResultCode::SUCCESS),
+        ] {
+            let (begun, mut has_begun) = mpsc::unbounded_channel();
+            let (go_on, waits) = std::sync::mpsc::channel();
+            let hold = Arc::new(Hold {
+                begun,
+                go_on: std::sync::Mutex::new(waits),
+            });
+            let (stream, mut server) = tokio::io::duplex(4096);
+            let login = tokio::spawn(HOLD.scope(hold, async move {
+                let config = ClientConfig::new("dc.example.com").with_auth(auth);
+                Setup::new(stream).bind(&config, None).await
+            }));
+
+            // Its creation, its first step, and the one after the server's answer.
+            for step in 0..3 {
+                if step == 2 {
+                    answer(&mut server, code, "no token").await;
+                }
+                has_begun.recv().await.unwrap();
+                let (stream, mut other_server) = tokio::io::duplex(4096);
+                let config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+                let mut other = Setup::new(stream);
+                let (result, ()) = tokio::join!(
+                    other.bind(&config, None),
+                    answer(&mut other_server, ResultCode::SUCCESS, "")
+                );
+                result.unwrap();
+                assert!(!login.is_finished());
+                go_on.send(()).unwrap();
+            }
+            let error = login.await.unwrap().unwrap_err();
+            assert!(matches!(error, Error::Connector(_)), "{error:?}");
         }
     }
 }

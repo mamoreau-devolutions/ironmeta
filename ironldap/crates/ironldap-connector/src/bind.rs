@@ -207,15 +207,19 @@ impl Bind {
         }
     }
 
-    /// `true` when a step may block while talking to the KDC (Kerberos): run it outside an async executor.
+    /// `true` when a step may block: run it outside an async executor. It is so for Kerberos, which talks to the KDC,
+    /// and for the system library, also with NTLM: the steps of an account wait for one another there. Creating
+    /// a bind may block too then ([`Credentials::uses_system_library`]).
     pub fn may_block(&self) -> bool {
-        matches!(&self.method, Method::Sasl { sspi, .. } if sspi.may_block())
+        match &self.method {
+            Method::Sasl { sspi, .. } | Method::Sicily { sspi, .. } => sspi.may_block(),
+            Method::Request(_) => false,
+        }
     }
 
     /// The first bind request.
     ///
-    /// For Kerberos, this may block while talking to the KDC ([`Bind::may_block`]); [`Bind::start_async`] does
-    /// not.
+    /// This may block ([`Bind::may_block`]). [`Bind::start_async`] does not for sspi-rs's Kerberos.
     pub fn start(&mut self) -> ConnectorResult<BindRequest> {
         now(self.start_with(None)).unwrap_or_else(|| Err(pending()))
     }
@@ -248,8 +252,7 @@ impl Bind {
 
     /// Handles the response to the last request.
     ///
-    /// For Kerberos, this may block while talking to the KDC ([`Bind::may_block`]);
-    /// [`Bind::handle_response_async`] does not.
+    /// This may block ([`Bind::may_block`]). [`Bind::handle_response_async`] does not for sspi-rs's Kerberos.
     pub fn handle_response(&mut self, response: BindResponse) -> ConnectorResult<BindStep> {
         now(self.handle_response_with(response, None)).unwrap_or_else(|| Err(pending()))
     }
