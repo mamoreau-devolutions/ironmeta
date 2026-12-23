@@ -826,7 +826,7 @@ public sealed class KerberosServerTests
 
             _listener ??= new KdcListener(_kdc);
             return SspiSecurityContextFactory.Instance.CreateClient(
-                Options(package, binding, dceStyle, sign, encrypt, _listener.Url));
+                Options(package, binding, dceStyle, sign, encrypt, _listener.GetSharedUrl()));
         }
 
         public ValueTask DisposeAsync() => _listener?.DisposeAsync() ?? default;

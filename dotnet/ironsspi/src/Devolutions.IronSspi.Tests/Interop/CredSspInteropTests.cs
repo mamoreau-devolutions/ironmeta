@@ -41,7 +41,7 @@ public sealed class CredSspInteropTests
     public async Task ServesTheClientOfRustWithKerberos()
     {
         using var kdc = KeyDistributionCenterTests.CreateForServer(out var service, out var user);
-        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        await using var listener = new KdcListener(kdc.Answer);
         using var peer = Client(false, user, service.ServicePrincipalName, listener.Url);
         using var acceptor = IronSspiSecurityContextFactory.Instance.CreateServer(
             new ServerSecurityOptions { Accounts = [], KerberosKey = service },

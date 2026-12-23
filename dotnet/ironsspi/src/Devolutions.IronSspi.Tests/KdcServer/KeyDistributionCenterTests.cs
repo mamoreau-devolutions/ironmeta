@@ -141,7 +141,7 @@ public sealed class KeyDistributionCenterTests
     public async Task ServesClientsAndServers(SecurityPackage package, bool isClientOurs)
     {
         using var kdc = CreateForServer(out var service, out var client);
-        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        await using var listener = new KdcListener(kdc.Answer);
         ISecurityContextFactory factory =
             isClientOurs ? IronSspiSecurityContextFactory.Instance : SspiSecurityContextFactory.Instance;
         using var initiator = factory.CreateClient(new ClientSecurityOptions
@@ -149,7 +149,7 @@ public sealed class KeyDistributionCenterTests
             Package = package,
             Credential = client,
             TargetName = service.ServicePrincipalName,
-            KdcUrl = listener.Url,
+            KdcUrl = isClientOurs ? listener.Url : listener.GetSharedUrl(),
         });
         using var acceptor = IronSspiSecurityContextFactory.Instance.CreateServer(
             new ServerSecurityOptions { Package = package, Accounts = [], KerberosKey = service });
@@ -187,13 +187,13 @@ public sealed class KeyDistributionCenterTests
             TicketGrantingKey = RandomNumberGenerator.GetBytes(KeyDistributionCenter.KeyLength),
             ServiceKey = KeyDistributionCenter.DeriveKey(service.Account.Password, salt),
         });
-        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        await using var listener = new KdcListener(kdc.Answer);
         using var initiator = Factory(isClientOurs).CreateClient(new ClientSecurityOptions
         {
             Package = SecurityPackage.Kerberos,
             Credential = new NetworkCredential("Élise", Peers.Password, Realm),
             TargetName = service.ServicePrincipalName,
-            KdcUrl = listener.Url,
+            KdcUrl = isClientOurs ? listener.Url : listener.GetSharedUrl(),
         });
         using var acceptor = Factory(isServerOurs).CreateServer(
             new ServerSecurityOptions { Package = SecurityPackage.Kerberos, Accounts = [], KerberosKey = service });

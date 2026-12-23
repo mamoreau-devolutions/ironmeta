@@ -91,6 +91,11 @@ internal sealed class TestKdc : IKdcClient
     {
         await Task.Yield();
         cancellationToken.ThrowIfCancellationRequested();
+        return Answer(realm, isHome, message);
+    }
+
+    internal byte[] Answer(string realm, bool isHome, ReadOnlyMemory<byte> message)
+    {
         var type = KerberosAsn.GetMessageType(message.Span) ?? 0;
         return Alter(type, Answer(realm, isHome, type, message));
     }

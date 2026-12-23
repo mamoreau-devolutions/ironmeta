@@ -72,7 +72,7 @@ public sealed class UserToUserTests : IDisposable
     [InlineData("Negotiate")]
     public async Task AcceptsTheClientOfSspiRs(string package)
     {
-        await using var listener = new KdcListener(message => new(_kdc.Answer(message)));
+        await using var listener = new KdcListener(_kdc.Answer);
         using var client = new SspiPeer(
             false, package, _account, _service.ServicePrincipalName, SspiPeer.UseSessionKey, listener.Url);
         using var server = Server(Enum.Parse<SecurityPackage>(package), binding: null);

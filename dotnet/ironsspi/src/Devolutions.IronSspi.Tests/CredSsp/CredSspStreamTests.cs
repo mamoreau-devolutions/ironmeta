@@ -48,10 +48,10 @@ public sealed class CredSspStreamTests
     public async Task UsesKerberos(SecurityPackage package, bool isUserToUser)
     {
         using var kdc = KeyDistributionCenterTests.CreateForServer(out var service, out var user);
-        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        await using var listener = new KdcListener(kdc.Answer);
         using var tls = await TlsPair.CreateAsync();
         using var initiator = IronSspiSecurityContextFactory.Instance.CreateClient(
-            KerberosClient(package, user, service, listener), new KerberosClientOptions { UserToUser = isUserToUser });
+            KerberosClient(package, user, service, listener.Url), new KerberosClientOptions { UserToUser = isUserToUser });
         using var acceptor = IronSspiSecurityContextFactory.Instance.CreateServer(
             new ServerSecurityOptions { Package = package, Accounts = [], KerberosKey = service },
             new KerberosServerOptions { AcceptUserToUser = isUserToUser },
@@ -72,9 +72,10 @@ public sealed class CredSspStreamTests
     public async Task TakesTheContextsOfRust(SecurityPackage package, bool isClientOurs)
     {
         using var kdc = KeyDistributionCenterTests.CreateForServer(out var service, out var user);
-        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        await using var listener = new KdcListener(kdc.Answer);
         using var tls = await TlsPair.CreateAsync();
-        using var initiator = Factory(isClientOurs).CreateClient(KerberosClient(package, user, service, listener));
+        using var initiator = Factory(isClientOurs).CreateClient(
+            KerberosClient(package, user, service, isClientOurs ? listener.Url : listener.GetSharedUrl()));
         using var acceptor = Factory(!isClientOurs).CreateServer(
             new ServerSecurityOptions { Package = package, Accounts = [], KerberosKey = service });
 
@@ -192,12 +193,12 @@ public sealed class CredSspStreamTests
     }
 
     private static ClientSecurityOptions KerberosClient(
-        SecurityPackage package, NetworkCredential user, KerberosServiceKey service, KdcListener listener) => new()
+        SecurityPackage package, NetworkCredential user, KerberosServiceKey service, Uri? kdcUrl) => new()
         {
             Package = package,
             Credential = user,
             TargetName = service.ServicePrincipalName,
-            KdcUrl = listener.Url,
+            KdcUrl = kdcUrl,
         };
 
     private static async Task<NetworkCredential?> RunAsync(

@@ -396,8 +396,9 @@ public sealed class PkinitTests
         {
             var error = await Record.ExceptionAsync(() => RunAsync(answer =>
             {
+                // It is not always as long as the last one, as the signatures are not.
                 whole = answer.Length;
-                return answer[..Math.Min(length, whole)];
+                return answer[..Math.Min(length, whole - 1)];
             }));
             Assert.IsType<SecurityContextException>(error);
         }
