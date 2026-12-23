@@ -379,9 +379,9 @@ public sealed class RunspacePool : IAsyncDisposable
         {
             await CloseAsync().ConfigureAwait(false);
         }
-        catch (Exception e) when (IsExpected(e) || e is TimeoutException)
+        catch (Exception)
         {
-            // It is as closed as it can be.
+            // It is as closed as it can be. What an application gave for new connections may throw anything.
         }
 
         await _closing.CancelAsync().ConfigureAwait(false);
@@ -465,7 +465,7 @@ public sealed class RunspacePool : IAsyncDisposable
         {
             await _transport.ClosePipelineAsync(pipeline.Id, timeout.Token).ConfigureAwait(false);
         }
-        catch (Exception e) when (IsExpected(e))
+        catch (Exception)
         {
         }
     }

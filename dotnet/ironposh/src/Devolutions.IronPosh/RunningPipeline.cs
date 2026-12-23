@@ -188,7 +188,7 @@ public sealed class RunningPipeline : IAsyncDisposable
         {
             await StopAsync().ConfigureAwait(false);
         }
-        catch (Exception e) when (RunspacePool.IsExpected(e))
+        catch (Exception)
         {
             // Closing it ends it too.
         }

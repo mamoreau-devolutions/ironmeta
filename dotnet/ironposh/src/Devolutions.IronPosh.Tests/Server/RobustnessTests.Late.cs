@@ -82,6 +82,24 @@ public partial class RobustnessTests
         await isStopped.Task.WaitAsync(Limit);
     }
 
+    /// <summary>
+    /// Ending something may take a new connection, and what an application gives for that may throw anything.
+    /// </summary>
+    [Fact]
+    public async Task Disposing_goes_on_after_any_error()
+    {
+        var isBroken = false;
+        Task Break() => isBroken ? throw new ArithmeticException("not a transport's") : Task.CompletedTask;
+        var shell = new SimulatedPowerShell(Exercise.RunAsync);
+        var pool = await RunspacePool.OpenAsync(new Hooked(shell) { OnSignal = Break, OnClose = Break });
+        var running = await pool.StartAsync(Exercise.Command("sleep"));
+        isBroken = true;
+        await running.DisposeAsync().AsTask().WaitAsync(Limit);
+        Assert.True(running.Completion.IsCompleted);
+        await pool.DisposeAsync().AsTask().WaitAsync(Limit);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => shell.SendAsync(Guid.Empty, PsrpStream.Default, default, default));
+    }
+
     /// <summary>The script would wait for ever.</summary>
     [Fact]
     public async Task Answer_that_the_server_refuses_ends_the_pipeline()
