@@ -187,7 +187,9 @@ public sealed class ReferralFollower : IAsyncDisposable
     /// <summary>
     /// Runs a search on <paramref name="client"/>, then follows its continuation references and referrals. A failure of
     /// the first search other than a referral throws; those of the followed searches are in
-    /// <see cref="FollowedSearch.Failed"/>.
+    /// <see cref="FollowedSearch.Failed"/>. <see cref="LdapClientOptions.MaxResults"/> and
+    /// <see cref="LdapClientOptions.MaxResultBytes"/> of the client and of the template, the stricter ones, are for all
+    /// the searches together: past them, the whole throws.
     /// </summary>
     public async Task<FollowedSearch> SearchAsync(
         LdapClient client,
@@ -202,10 +204,12 @@ public sealed class ReferralFollower : IAsyncDisposable
         using var user = CurrentUser.Capture();
         var queue = new Queue<(IReadOnlyList<string> Uris, int Depth)>();
         var entries = new List<SearchResultEntry>();
+        var tally = new ResultTally(client.Options, _template);
         LdapResponse? response = null;
         try
         {
-            var first = await client.SearchAsync(request, controls, cancellationToken).ConfigureAwait(false);
+            var first = await client.SearchAsync(request, controls, tally, cancellationToken)
+                .ConfigureAwait(false);
             entries.AddRange(first.Entries);
             response = new LdapResponse(first.Result, first.Controls);
             Enqueue(first.References, 1);
@@ -255,7 +259,7 @@ public sealed class ReferralFollower : IAsyncDisposable
 
                 try
                 {
-                    var results = await FollowAsync(uri, request, controls, user, cancellationToken)
+                    var results = await FollowAsync(uri, request, controls, user, tally, cancellationToken)
                         .ConfigureAwait(false);
                     entries.AddRange(results.Entries);
                     followed.Add(uri);
@@ -270,7 +274,9 @@ public sealed class ReferralFollower : IAsyncDisposable
                     error = null;
                     break;
                 }
-                catch (Exception e) when (!cancellationToken.IsCancellationRequested && !_isDisposed)
+                catch (Exception e) when (e is not LdapLimitExceededException // Another server would not make it less.
+                    && !cancellationToken.IsCancellationRequested
+                    && !_isDisposed)
                 {
                     unreachable.Add(visit);
                     error = e;
@@ -359,11 +365,12 @@ public sealed class ReferralFollower : IAsyncDisposable
         SearchRequest original,
         IReadOnlyList<Control>? controls,
         CapturedUser? user,
+        ResultTally tally,
         CancellationToken cancellationToken)
     {
         var url = LdapUrl.Parse(uri);
         var client = await ConnectAsync(url, user, cancellationToken).ConfigureAwait(false);
-        return await client.SearchAsync(url.ContinueSearch(original), controls, cancellationToken)
+        return await client.SearchAsync(url.ContinueSearch(original), controls, tally, cancellationToken)
             .ConfigureAwait(false);
     }
 

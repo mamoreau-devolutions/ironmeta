@@ -3,7 +3,7 @@
 use core::fmt;
 use std::io;
 
-use ironldap_connector::ConnectorError;
+use ironldap_connector::{ConnectorError, LimitExceeded};
 use ironldap_pdu::{Control, DecodeError, EncodeError, LdapResult, ResultCode};
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -27,6 +27,8 @@ pub enum Error {
     Encode(EncodeError),
     /// The server sent something that does not follow the protocol.
     Protocol(String),
+    /// The results are more than the [`ResultLimits`](ironldap_connector::ResultLimits) of the client.
+    LimitExceeded(LimitExceeded),
     /// The connection is closed; the reason, such as the server's Notice of Disconnection.
     Closed(String),
 }
@@ -58,6 +60,7 @@ impl fmt::Display for Error {
             Self::Decode(e) => write!(f, "decode error: {e}"),
             Self::Encode(e) => write!(f, "encode error: {e}"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
+            Self::LimitExceeded(e) => e.fmt(f),
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
         }
     }
@@ -70,6 +73,7 @@ impl core::error::Error for Error {
             Self::Connector(e) => Some(e),
             Self::Decode(e) => Some(e),
             Self::Encode(e) => Some(e),
+            Self::LimitExceeded(e) => Some(e),
             _ => None,
         }
     }
@@ -90,6 +94,12 @@ impl From<ConnectorError> for Error {
 impl From<DecodeError> for Error {
     fn from(e: DecodeError) -> Self {
         Self::Decode(e)
+    }
+}
+
+impl From<LimitExceeded> for Error {
+    fn from(e: LimitExceeded) -> Self {
+        Self::LimitExceeded(e)
     }
 }
 

@@ -18,6 +18,7 @@ pub use config::{
 };
 pub use discovery::{DomainController, DomainControllerLocator};
 pub use error::{Error, Result};
+pub use ironldap_connector::{LimitExceeded, ResultLimits};
 pub use referral::{AddressMap, FollowedSearch, ReferralFollower};
 pub use srv::{DnsResolver, Resolving, SrvResolver};
 pub use tls::{certificate_hash, server_tls_config, server_tls_config_with_client_ca};

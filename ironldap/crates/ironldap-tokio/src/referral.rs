@@ -12,7 +12,7 @@ use core::pin::Pin;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use ironldap_connector::{CurrentLogon, normalize_dn};
+use ironldap_connector::{CurrentLogon, ResultTally, normalize_dn};
 use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry, SearchScope};
 use tokio::sync::Mutex;
 
@@ -205,7 +205,8 @@ impl ReferralFollower {
 
     /// Runs `request` on `client`, then follows its continuation references and referrals. A failure of the
     /// first search other than a referral is an error; failures of followed searches are in
-    /// [`FollowedSearch::failed`].
+    /// [`FollowedSearch::failed`]. The [`ClientConfig::result_limits`] of `client` and of the template, the stricter
+    /// ones, are for all the searches together: past them, the whole fails.
     pub async fn search(
         &self,
         client: &Client,
@@ -221,8 +222,9 @@ impl ReferralFollower {
             failed: Vec::new(),
         };
         let mut queue = VecDeque::new();
+        let mut tally = ResultTally::new(client.result_limits().min(self.template.result_limits));
         let mut first = Found::default();
-        match first.run(client, &request, &controls).await {
+        match first.run(client, &request, &controls, &mut tally).await {
             Ok(done) => out.done = Some(done),
             Err(error) => match error.referrals() {
                 Some(urls) => first.references.push(urls.to_vec()),
@@ -259,13 +261,16 @@ impl ReferralFollower {
                     break;
                 }
                 let mut found = Found::default();
-                match self.follow(uri, &request, &controls, logon.clone(), &mut found).await {
+                let followed = self.follow(uri, &request, &controls, logon.clone(), &mut found, &mut tally);
+                match followed.await {
                     Ok(()) => {
                         out.followed.push(uri.clone());
                         kept = found;
                         last_error = None;
                         break;
                     }
+                    // Another server would not make it less.
+                    Err(error @ Error::LimitExceeded(_)) => return Err(error),
                     Err(error) => match error.referrals() {
                         Some(next) => {
                             found.references.push(next.to_vec());
@@ -326,13 +331,14 @@ impl ReferralFollower {
         controls: &[Control],
         logon: Option<CurrentLogon>,
         found: &mut Found,
+        tally: &mut ResultTally,
     ) -> Result<()> {
         let url = LdapUrl::parse(uri).map_err(|e| Error::Config(e.to_string()))?;
         let request = url
             .continue_search(original)
             .map_err(|e| Error::Config(e.to_string()))?;
         let client = self.connect_as(&url, logon).await?;
-        found.run(&client, &request, controls).await?;
+        found.run(&client, &request, controls, tally).await?;
         Ok(())
     }
 }
@@ -345,9 +351,15 @@ struct Found {
 }
 
 impl Found {
-    async fn run(&mut self, client: &Client, request: &SearchRequest, controls: &[Control]) -> Result<Response> {
+    async fn run(
+        &mut self,
+        client: &Client,
+        request: &SearchRequest,
+        controls: &[Control],
+        tally: &mut ResultTally,
+    ) -> Result<Response> {
         let mut search = client.search(request.clone(), controls.to_vec()).await?;
-        while let Some(item) = search.next().await? {
+        while let Some(item) = search.next_within(tally).await? {
             match item {
                 SearchItem::Entry(entry) => self.entries.push(entry),
                 SearchItem::Reference(urls) => self.references.push(urls),

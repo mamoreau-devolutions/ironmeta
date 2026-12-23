@@ -19,6 +19,12 @@ public sealed class LdapConnectionClosedException : IOException
     }
 }
 
+/// <summary>
+/// The results are more than <see cref="LdapClientOptions.MaxResults"/> or <see cref="LdapClientOptions.MaxResultBytes"/>:
+/// the call gave the search up, and what it had gathered is lost.
+/// </summary>
+public sealed class LdapLimitExceededException(string message) : Exception(message);
+
 /// <summary>A search ended with a result other than success, with what it found before.</summary>
 public sealed class LdapSearchException : LdapResultException
 {

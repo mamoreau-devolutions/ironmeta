@@ -593,4 +593,116 @@ public class ClientTests
                 InClear with { Authentication = Admin },
                 source.Token)));
     }
+
+    /// <summary>
+    /// Every call that gathers results, against a server that sends more than the limit and never an end: it throws, and
+    /// gives the search up. A caller that reads the results one by one decides itself.
+    /// </summary>
+    [Theory]
+    [InlineData(3, null)]
+    [InlineData(null, 200)]
+    public async Task LimitsOnGatheredResults(int? maxResults, int? maxBytes)
+    {
+        var options = InClear with { MaxResults = maxResults, MaxResultBytes = maxBytes };
+        var (client, server) = await ScriptedServer.ConnectAsync(options);
+        await using var closing = client;
+        foreach (var call in new Func<Task>[]
+        {
+            () => client.SearchAsync(Everything),
+            () => client.Search(Everything).ToResultsAsync(),
+            () => client.SearchPaged(Everything, 2).ToResultsAsync(),
+            () => client.DirSyncAsync(Everything, DirSyncFlags.None),
+            () => client.ReadAllValuesAsync("CN=g", "member"),
+            () => client.FindPrincipalsAsync("DC=example", "x"),
+        })
+        {
+            var calling = call();
+            var id = await server.ReceiveAsync<SearchRequest>();
+            await server.SendAsync(id, new SearchResultReference(["ldap://other.example.com/"]));
+            for (var i = 0; i < 6; i++)
+            {
+                await server.SendAsync(id, Entry("x"));
+            }
+
+            await Assert.ThrowsAsync<LdapLimitExceededException>(() => Soon(calling));
+            var abandon = Assert.IsType<AbandonRequest>((await server.ReceiveAsync()).ProtocolOp);
+            Assert.Equal(id, abandon.MessageId);
+        }
+
+        // As many as the limit, and one by one more than that.
+        using var search = client.Search(Everything);
+        var searching = await server.ReceiveAsync<SearchRequest>();
+        for (var i = 0; i < 6; i++)
+        {
+            await server.SendAsync(searching, Entry("x"));
+            Assert.NotNull(await search.ReadAsync());
+        }
+
+        if (maxResults is { } count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                await server.SendAsync(searching, Entry("x"));
+            }
+
+            await server.SendAsync(searching, Done);
+            Assert.Equal(count, (await Soon(search.ToResultsAsync())).Entries.Count);
+        }
+    }
+
+    /// <summary>The limits are for all the pages together, also when every page is empty.</summary>
+    [Theory]
+    [InlineData(10, null)]
+    [InlineData(null, 1000)]
+    public async Task LimitsOnPagesWithoutEnd(int? maxResults, int? maxBytes)
+    {
+        var options = InClear with { MaxResults = maxResults, MaxResultBytes = maxBytes };
+        var (client, server) = await ScriptedServer.ConnectAsync(options);
+        await using var closing = client;
+        var searching = client.SearchPaged(Everything, 2).ToResultsAsync();
+        for (var page = 1; page <= 100 && !searching.IsCompleted; page++)
+        {
+            var asked = server.ReceiveAsync<SearchRequest>();
+            if (await Task.WhenAny(asked, searching) == searching)
+            {
+                break;
+            }
+
+            var id = await asked;
+            if (maxResults is not null)
+            {
+                await server.SendAsync(id, Entry("x"));
+            }
+
+            await server.SendAsync(id, Done, Control.Create(new PagedResults(0, [(byte)page])));
+        }
+
+        await Assert.ThrowsAsync<LdapLimitExceededException>(() => Soon(searching));
+    }
+
+    /// <summary>
+    /// Of two controls that say whether there is another page, one says that there is not: entries would be missing
+    /// without a word.
+    /// </summary>
+    [Fact]
+    public async Task DoubledControlsInAnAnswer()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync();
+        await using var closing = client;
+        Task searching = client.SearchPaged(Everything, 2).ToResultsAsync();
+        await server.SendAsync(
+            await server.ReceiveAsync<SearchRequest>(),
+            Done,
+            Control.Create(new PagedResults(0, [])),
+            Control.Create(new PagedResults(0, [1])));
+        await Assert.ThrowsAsync<LdapFormatException>(() => Soon(searching));
+
+        searching = client.DirSyncAsync(Everything, DirSyncFlags.None);
+        await server.SendAsync(
+            await server.ReceiveAsync<SearchRequest>(),
+            Done,
+            Control.Create(new DirSyncResponse(false, [1])),
+            Control.Create(new DirSyncResponse(true, [1])));
+        await Assert.ThrowsAsync<LdapFormatException>(() => Soon(searching));
+    }
 }

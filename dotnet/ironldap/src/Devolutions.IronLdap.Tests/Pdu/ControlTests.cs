@@ -59,6 +59,8 @@ public class ControlTests
         Control[] controls = [Control.Create(new ManageDsaIt()), Control.Create(PagedResults.FirstPage(10))];
         Assert.Equal(10, controls.Find<PagedResults>()!.Size);
         Assert.Null(controls.Find<SortResponse>());
+        Assert.Throws<LdapFormatException>(() => controls.Concat(controls).Find<PagedResults>());
+        Assert.Null(controls.Concat(controls).Find<SortResponse>());
         Assert.Null(controls[0].ValueAs<PagedResults>());
         Assert.False(PagedResults.FirstPage(1).HasMore);
 

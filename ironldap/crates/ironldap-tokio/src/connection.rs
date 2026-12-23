@@ -425,7 +425,7 @@ impl UnreadLimit {
         self.count.bytes.fetch_add(size, Ordering::AcqRel);
         Unread {
             message,
-            _held: Held {
+            held: Held {
                 size,
                 count: Arc::clone(&self.count),
             },
@@ -437,12 +437,13 @@ impl UnreadLimit {
 #[derive(Debug)]
 pub(crate) struct Unread {
     message: LdapMessage,
-    _held: Held,
+    held: Held,
 }
 
 impl Unread {
-    pub(crate) fn read(self) -> LdapMessage {
-        self.message
+    /// The message, and the size it came with.
+    pub(crate) fn read(self) -> (LdapMessage, usize) {
+        (self.message, self.held.size)
     }
 }
 

@@ -452,3 +452,48 @@ async fn part_of_a_followed_search() {
         assert_eq!(of_remote.count(), 1, "{hosts:?}");
     }
 }
+
+/// The limits of the client, or of the template, are for the searches on all the servers together. Another server is
+/// not tried for less.
+#[tokio::test]
+async fn limits_on_a_followed_search() {
+    use ironldap_tokio::{Error, ResultLimits};
+
+    let far = start(remote()).await;
+    let directory = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(
+            format!("OU=one,{BASE}"),
+            [
+                ("objectClass", vec![String::from("referral")]),
+                ("ref", vec![format!("ldap://far.example.com/{REMOTE}")]),
+            ],
+        );
+    let template = config(start(admin_entry(directory)).await);
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    // The domain, the administrator, a reference, and the two entries of the other server.
+    for (max_results, in_client) in [(5, true), (4, true), (4, false)] {
+        let limits = ResultLimits {
+            max_results: Some(max_results),
+            max_bytes: None,
+        };
+        let mut own = template.clone();
+        let mut followed = template.clone();
+        if in_client {
+            own.result_limits = limits;
+        } else {
+            followed.result_limits = limits;
+        }
+        let client = Client::connect(&own).await.unwrap();
+        let follower = ReferralFollower::new(followed)
+            .with_address_map(Arc::new(move |_: &str, _| (String::from("127.0.0.1"), far)));
+        let found = follower.search(&client, request.clone(), Vec::new()).await;
+        if max_results == 5 {
+            let found = found.unwrap();
+            assert_eq!(found.entries.len(), 4);
+            assert!(found.failed.is_empty(), "{:?}", found.failed);
+        } else {
+            assert!(matches!(found, Err(Error::LimitExceeded(_))), "{found:?}");
+        }
+    }
+}

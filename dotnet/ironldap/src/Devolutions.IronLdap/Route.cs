@@ -49,9 +49,9 @@ internal sealed class Route(int messageId, UnreadLimit unread)
     }
 
     /// <summary>
-    /// Waits for the next response. Nothing is lost on <see cref="TimeoutException"/> or cancellation.
+    /// Waits for the next response, and gives its encoded size too. Nothing is lost on <see cref="TimeoutException"/> or cancellation.
     /// </summary>
-    public async ValueTask<LdapMessage> ReadAsync(TimeSpan? timeout, CancellationToken cancellationToken)
+    public async ValueTask<(LdapMessage Message, int Size)> ReadAsync(TimeSpan? timeout, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (!_messages.Reader.TryRead(out var received))
@@ -81,7 +81,7 @@ internal sealed class Route(int messageId, UnreadLimit unread)
         }
 
         unread.Release(received.Size);
-        return received.Message;
+        return received;
     }
 }
 

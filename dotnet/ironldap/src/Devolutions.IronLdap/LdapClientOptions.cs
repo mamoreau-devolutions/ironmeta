@@ -106,6 +106,23 @@ public sealed record LdapClientOptions
     /// </summary>
     public int? MaxUnreadBytes { get; init; }
 
+    /// <summary>
+    /// The most entries and references that a call gathers before it returns, all its pages and rounds together:
+    /// <see cref="LdapClient.SearchAsync"/>, <see cref="LdapSearch.ToResultsAsync"/>,
+    /// <see cref="LdapPagedSearch.ToResultsAsync"/>, the other calls of <see cref="LdapClient"/> that search, and
+    /// <see cref="ReferralFollower"/>. Past it, the call gives the search up and throws
+    /// <see cref="LdapLimitExceededException"/>. Null (the default) for no limit: set it, and
+    /// <see cref="MaxResultBytes"/>, for a server you do not trust. A caller that reads the results one by one decides
+    /// itself when to stop.
+    /// </summary>
+    public int? MaxResults { get; init; }
+
+    /// <summary>
+    /// The most bytes of encoded messages that a call gathers, as <see cref="MaxResults"/>. Decoded, they take several
+    /// times that when their values are short. Null (the default) for no limit.
+    /// </summary>
+    public long? MaxResultBytes { get; init; }
+
     /// <summary><see cref="Port"/>, or the default one of the TLS mode.</summary>
     public int PortOrDefault => Port ?? (Tls == LdapTlsMode.Ldaps ? 636 : 389);
 }

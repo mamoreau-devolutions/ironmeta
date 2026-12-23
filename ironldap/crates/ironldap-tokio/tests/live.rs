@@ -3396,3 +3396,35 @@ async fn principals() {
         }
     }
 }
+
+/// The limits on what a call gathers stop a paged search of a real directory, and the connection goes on. The domain
+/// controller refuses a control that is there twice, as `ironldap-server` does.
+#[tokio::test]
+async fn result_limits_and_doubled_controls() {
+    use ironldap_pdu::ResultCode;
+    use ironldap_pdu::ad::{SdFlags, SecurityInformation};
+    use ironldap_tokio::Error;
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let mut config = ClientConfig::new(&lab.host).with_port(lab.port).with_auth(ntlm(&lab));
+    config.result_limits.max_results = Some(4);
+    let client = Client::connect(&config).await.unwrap();
+    let base = client.root_dse().await.unwrap().default_naming_context.unwrap();
+    let request = SearchRequest::new(&base, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let found = client.search_paged(request, 3, Vec::new()).collect().await;
+    assert!(matches!(found, Err(Error::LimitExceeded(_))), "{found:?}");
+    assert_identity(&client.who_am_i().await.unwrap(), &lab);
+
+    let flags = SdFlags {
+        flags: SecurityInformation::OWNER,
+    };
+    let control = ironldap_pdu::Control::from_value(&flags, true).unwrap();
+    let request = SearchRequest::new(&base, SearchScope::BaseObject, Filter::present("objectClass"));
+    let once = client.search(request.clone(), vec![control.clone()]).await.unwrap();
+    assert_eq!(once.collect().await.unwrap().0.len(), 1);
+    let twice = client.search(request, vec![control.clone(), control]).await.unwrap();
+    let refused = twice.collect().await.unwrap_err();
+    assert_eq!(refused.result_code(), Some(ResultCode::PROTOCOL_ERROR));
+}

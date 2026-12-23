@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use ironldap_connector::{Credentials, CurrentLogon, SaslMechanism, SecurityLayer};
+use ironldap_connector::{Credentials, CurrentLogon, ResultLimits, SaslMechanism, SecurityLayer};
 
 use crate::Result;
 use crate::transport::Connector;
@@ -215,6 +215,12 @@ pub struct ClientConfig {
     /// reading the connection until some are read, so that the server waits. `None` (the default) for no limit. With
     /// a limit, read the responses of every request: one left unread can hold up the others.
     pub max_unread_bytes: Option<usize>,
+    /// Limits on each call that gathers results: [`Search::collect`](crate::Search::collect),
+    /// [`PagedSearch::collect`](crate::PagedSearch::collect), a [`ReferralFollower`](crate::ReferralFollower) and the
+    /// calls of [`Client`](crate::Client) that search. Past one, the call gives the search up and fails with
+    /// [`Error::LimitExceeded`](crate::Error::LimitExceeded). None by default: set them for a server you do not trust. A
+    /// caller of [`Search::next`](crate::Search::next) decides itself when to stop.
+    pub result_limits: ResultLimits,
     /// Opens the connections to the server; `None` (the default) for TCP.
     pub connector: Option<Connector>,
     /// Settings of the KDC proxy, when a Kerberos KDC URL is `https://` or `http://` ([MS-KKDCP]).
@@ -269,6 +275,7 @@ impl ClientConfig {
             connect_timeout: Duration::from_secs(30),
             operation_timeout: Some(Duration::from_secs(120)),
             max_unread_bytes: None,
+            result_limits: ResultLimits::default(),
             connector: None,
             kdc_proxy: KdcProxyOptions::default(),
         }

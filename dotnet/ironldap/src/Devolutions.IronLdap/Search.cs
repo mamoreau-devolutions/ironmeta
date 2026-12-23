@@ -60,15 +60,22 @@ public sealed class LdapExchange : IDisposable
     /// The next response, the final one last; null after it. After <see cref="TimeoutException"/> or a cancellation the
     /// request is still in progress: call this again to go on waiting.
     /// </summary>
-    public async ValueTask<LdapMessage?> ReadAsync(CancellationToken cancellationToken = default)
+    public ValueTask<LdapMessage?> ReadAsync(CancellationToken cancellationToken = default) =>
+        ReadAsync(null, cancellationToken);
+
+    /// <summary>
+    /// The next response, counted. Past the limits the request is still in progress: dispose this.
+    /// </summary>
+    internal async ValueTask<LdapMessage?> ReadAsync(ResultTally? tally, CancellationToken cancellationToken)
     {
         if (_isOver)
         {
             return null;
         }
 
-        var message = await _route.ReadAsync(Timeout, cancellationToken).ConfigureAwait(false);
+        var (message, size) = await _route.ReadAsync(Timeout, cancellationToken).ConfigureAwait(false);
         _isOver = message.ProtocolOp.IsFinalResponse();
+        tally?.Add(message, size);
         return message;
     }
 
@@ -88,8 +95,13 @@ public sealed class LdapExchange : IDisposable
 public sealed class LdapSearch : IAsyncEnumerable<SearchItem>, IDisposable
 {
     private readonly LdapExchange _exchange;
+    private readonly LdapClientOptions _options;
 
-    internal LdapSearch(LdapExchange exchange) => _exchange = exchange;
+    internal LdapSearch(LdapExchange exchange, LdapClientOptions options)
+    {
+        _exchange = exchange;
+        _options = options;
+    }
 
     /// <inheritdoc cref="LdapExchange.MessageId"/>
     public int MessageId => _exchange.MessageId;
@@ -111,7 +123,7 @@ public sealed class LdapSearch : IAsyncEnumerable<SearchItem>, IDisposable
     /// </summary>
     public async ValueTask<SearchItem?> ReadAsync(CancellationToken cancellationToken = default)
     {
-        var item = await ReadAnyAsync(cancellationToken).ConfigureAwait(false);
+        var item = await ReadAnyAsync(null, cancellationToken).ConfigureAwait(false);
         return item is null && Response is { Result.IsSuccess: false } failed
             ? throw new LdapResultException("search", failed.Result) { Controls = failed.Controls }
             : item;
@@ -119,14 +131,18 @@ public sealed class LdapSearch : IAsyncEnumerable<SearchItem>, IDisposable
 
     /// <summary>
     /// Reads the rest of the search. Throws <see cref="LdapSearchException"/>, with what was found, when it ends with a
-    /// result other than success, such as <c>sizeLimitExceeded</c>.
+    /// result other than success, such as <c>sizeLimitExceeded</c>, and <see cref="LdapLimitExceededException"/> past
+    /// <see cref="LdapClientOptions.MaxResults"/>.
     /// </summary>
-    public async Task<LdapSearchResults> ToResultsAsync(CancellationToken cancellationToken = default)
+    public Task<LdapSearchResults> ToResultsAsync(CancellationToken cancellationToken = default) =>
+        ToResultsAsync(new ResultTally(_options), cancellationToken);
+
+    internal async Task<LdapSearchResults> ToResultsAsync(ResultTally tally, CancellationToken cancellationToken)
     {
         using (this)
         {
             var collector = new SearchCollector();
-            while (await ReadAnyAsync(cancellationToken).ConfigureAwait(false) is { } item)
+            while (await ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
             {
                 collector.Add(item);
             }
@@ -149,9 +165,9 @@ public sealed class LdapSearch : IAsyncEnumerable<SearchItem>, IDisposable
     public void Dispose() => _exchange.Dispose();
 
     /// <summary>The next result; null at the end, whatever the final result.</summary>
-    internal async ValueTask<SearchItem?> ReadAnyAsync(CancellationToken cancellationToken)
+    internal async ValueTask<SearchItem?> ReadAnyAsync(ResultTally? tally, CancellationToken cancellationToken)
     {
-        while (await _exchange.ReadAsync(cancellationToken).ConfigureAwait(false) is { } message)
+        while (await _exchange.ReadAsync(tally, cancellationToken).ConfigureAwait(false) is { } message)
         {
             switch (message.ProtocolOp)
             {
@@ -206,19 +222,23 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
     /// </summary>
     public async ValueTask<SearchItem?> ReadAsync(CancellationToken cancellationToken = default)
     {
-        var item = await ReadAnyAsync(cancellationToken).ConfigureAwait(false);
+        var item = await ReadAnyAsync(null, cancellationToken).ConfigureAwait(false);
         return item is null && Response is { Result.IsSuccess: false } failed
             ? throw new LdapResultException("search", failed.Result) { Controls = failed.Controls }
             : item;
     }
 
-    /// <summary>Reads every page left. Throws <see cref="LdapSearchException"/> as a search does.</summary>
+    /// <summary>
+    /// Reads every page left. Throws <see cref="LdapSearchException"/> and <see cref="LdapLimitExceededException"/> as a
+    /// search does: the limits are for all the pages together.
+    /// </summary>
     public async Task<LdapSearchResults> ToResultsAsync(CancellationToken cancellationToken = default)
     {
         using (this)
         {
             var collector = new SearchCollector();
-            while (await ReadAnyAsync(cancellationToken).ConfigureAwait(false) is { } item)
+            var tally = new ResultTally(_client.Options);
+            while (await ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
             {
                 collector.Add(item);
             }
@@ -244,14 +264,14 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
         _current?.Dispose();
     }
 
-    private async ValueTask<SearchItem?> ReadAnyAsync(CancellationToken cancellationToken)
+    private async ValueTask<SearchItem?> ReadAnyAsync(ResultTally? tally, CancellationToken cancellationToken)
     {
         while (!_isOver)
         {
             _current ??= _client.Search(
                 _request,
                 [.. _controls, Control.Create(new PagedResults(_pageSize, _cookie), true)]);
-            if (await _current.ReadAnyAsync(cancellationToken).ConfigureAwait(false) is { } item)
+            if (await _current.ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
             {
                 return item;
             }

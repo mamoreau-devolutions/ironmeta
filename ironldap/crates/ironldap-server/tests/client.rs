@@ -2744,3 +2744,43 @@ async fn passwords_cannot_be_probed() {
     let error = client.compare(compare, Vec::new()).await.unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::NO_SUCH_ATTRIBUTE));
 }
+
+/// As a domain controller does: one control twice is a protocol error, critical or not and also with the same value,
+/// unless the server does not know it. The first problem in the order of the controls is the answer.
+#[tokio::test]
+async fn doubled_controls() {
+    use ironldap_pdu::Control;
+
+    let (_server, port) = start(ServerConfig::default()).await;
+    let client = connect(port, admin()).await.unwrap();
+    let sd_flags = |critical| {
+        let mut control = Control::from_value(
+            &ironldap_pdu::ad::SdFlags {
+                flags: ironldap_pdu::ad::SecurityInformation::OWNER,
+            },
+            true,
+        )
+        .unwrap();
+        control.criticality = critical;
+        control
+    };
+    let unknown = |critical| Control::new("1.2.3.4", critical, None);
+    for (controls, expected) in [
+        (vec![sd_flags(true)], None),
+        (vec![sd_flags(true), sd_flags(true)], Some(ResultCode::PROTOCOL_ERROR)),
+        (vec![sd_flags(false), sd_flags(false)], Some(ResultCode::PROTOCOL_ERROR)),
+        (vec![unknown(false), unknown(false)], None),
+        (
+            vec![sd_flags(true), sd_flags(true), unknown(true)],
+            Some(ResultCode::PROTOCOL_ERROR),
+        ),
+        (
+            vec![unknown(true), sd_flags(true), sd_flags(true)],
+            Some(ResultCode::UNAVAILABLE_CRITICAL_EXTENSION),
+        ),
+    ] {
+        let request = SearchRequest::new(BASE, SearchScope::BaseObject, Filter::present("objectClass"));
+        let answer = client.search(request, controls.clone()).await.unwrap().collect().await;
+        assert_eq!(answer.err().and_then(|e| e.result_code()), expected, "{controls:?}");
+    }
+}

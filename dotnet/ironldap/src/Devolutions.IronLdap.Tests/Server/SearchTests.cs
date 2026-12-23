@@ -552,4 +552,27 @@ public class SearchTests
             return (found.Entries.Count, found.Controls.Find<GetStatsResponse>()!.Stats);
         }
     }
+
+    /// <summary>
+    /// As a domain controller does: one control twice is a protocol error, critical or not and also with the same value,
+    /// unless the server does not know it. The first problem in the order of the controls is the answer.
+    /// </summary>
+    [Fact]
+    public async Task DoubledControls()
+    {
+        await using var server = Start();
+        await using var client = await server.ConnectAsync(Simple);
+        static Control Flags(bool critical) => Control.Create(new SdFlags(SecurityInformation.Owner), critical);
+        static Control Unknown(bool critical) => new("1.2.3.4", critical);
+        await SearchAsync(Flags(true));
+        await SearchAsync(Unknown(false), Unknown(false));
+        await SearchAsync(Flags(true), Flags(true)).AssertFailsAsync(ResultCode.ProtocolError);
+        await SearchAsync(Flags(false), Flags(false)).AssertFailsAsync(ResultCode.ProtocolError);
+        await SearchAsync(Flags(true), Flags(true), Unknown(true)).AssertFailsAsync(ResultCode.ProtocolError);
+        await SearchAsync(Unknown(true), Flags(true), Flags(true))
+            .AssertFailsAsync(ResultCode.UnavailableCriticalExtension);
+
+        Task SearchAsync(params Control[] controls) =>
+            client.SearchAsync(new SearchRequest(Base, SearchScope.BaseObject, Filter.MatchAll), controls);
+    }
 }

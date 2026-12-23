@@ -72,9 +72,25 @@ public sealed record Control(string ControlType, bool Criticality = false, byte[
 
 public static class ControlExtensions
 {
-    /// <summary>Finds the first control of kind <typeparamref name="T"/> and decodes its value.</summary>
+    /// <summary>Finds the control of kind <typeparamref name="T"/> and decodes its value.</summary>
+    /// <exception cref="LdapFormatException">
+    /// The value is malformed, or there are two of them. Neither says which one counts, and one page of a search can say
+    /// that there is another while the other says that it is the last.
+    /// </exception>
     public static T? Find<T>(this IEnumerable<Control> controls)
-        where T : class, IControlValue<T> => controls.FirstOrDefault(c => c.Is<T>())?.ValueAs<T>();
+        where T : class, IControlValue<T>
+    {
+        ArgumentNullException.ThrowIfNull(controls);
+        Control? found = null;
+        foreach (var control in controls.Where(c => c.Is<T>()))
+        {
+            found = found is null
+                ? control
+                : throw new LdapFormatException($"the control {control.ControlType} is there twice");
+        }
+
+        return found?.ValueAs<T>();
+    }
 }
 
 /// <summary>The OIDs of the controls defined by RFCs, and of the virtual list view.</summary>

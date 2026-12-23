@@ -46,6 +46,8 @@ public sealed class LdapClient : IAsyncDisposable
     public bool IsClosed => _connection.IsClosed;
 
     /// <summary>The server and port of the options it connected with.</summary>
+    internal LdapClientOptions Options => _options;
+
     internal (string ServerName, int Port) Server => (_options.ServerName, _options.PortOrDefault);
 
     /// <summary>Connects, starts TLS and binds, as the options say.</summary>
@@ -176,7 +178,7 @@ public sealed class LdapClient : IAsyncDisposable
             exchange.Timeout = null;
         }
 
-        return new LdapSearch(exchange);
+        return new LdapSearch(exchange, _options);
     }
 
     /// <summary>Runs a search to its end. <inheritdoc cref="LdapSearch.ToResultsAsync" path="/summary"/></summary>
@@ -184,6 +186,14 @@ public sealed class LdapClient : IAsyncDisposable
         SearchRequest request,
         IReadOnlyList<Control>? controls = null,
         CancellationToken cancellationToken = default) => Search(request, controls).ToResultsAsync(cancellationToken);
+
+    /// <summary>For a call of several searches, whose limits are for all of them together.</summary>
+    internal Task<LdapSearchResults> SearchAsync(
+        SearchRequest request,
+        IReadOnlyList<Control>? controls,
+        ResultTally tally,
+        CancellationToken cancellationToken) =>
+        Search(request, controls).ToResultsAsync(tally, cancellationToken);
 
     /// <summary>
     /// The users, computers and groups that a text may mean, for a user to choose from: see
@@ -206,22 +216,19 @@ public sealed class LdapClient : IAsyncDisposable
     {
         using var search = Search(Principal.Request(baseObject, text, kinds, limit));
         var found = new List<Principal>();
-        try
+        var tally = new ResultTally(_options);
+        while (await search.ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
         {
-            while (await search.ReadAsync(cancellationToken).ConfigureAwait(false) is { } item)
+            if (item is SearchItem.Entry { Value: var entry } && Principal.FromEntry(entry) is { } principal)
             {
-                if (item is SearchItem.Entry { Value: var entry } && Principal.FromEntry(entry) is { } principal)
-                {
-                    found.Add(principal);
-                }
+                found.Add(principal);
             }
+        }
 
-            return (found, false);
-        }
-        catch (LdapResultException e) when (e.ResultCode == ResultCode.SizeLimitExceeded)
-        {
-            return (found, true);
-        }
+        var hasMore = search.Response?.Result.ResultCode == ResultCode.SizeLimitExceeded;
+        return !hasMore && search.Response is { Result.IsSuccess: false } failed
+            ? throw new LdapResultException("search", failed.Result) { Controls = failed.Controls }
+            : (found, hasMore);
     }
 
     /// <summary>
@@ -452,11 +459,12 @@ public sealed class LdapClient : IAsyncDisposable
         // With this control, a last page that ends exactly at the last value is not an error.
         Control[] controls = [new Control(AdControlOids.RangeOption)];
         var values = new List<byte[]>();
+        var tally = new ResultTally(_options);
         for (var low = 0u; ;)
         {
             var range = pageSize is { } count ? ValueRange.Sized(low, (uint)count) : ValueRange.From(low);
             var request = new SearchRequest(dn, SearchScope.BaseObject, Filter.MatchAll, range.Describe(attribute));
-            var results = await SearchAsync(request, controls, cancellationToken).ConfigureAwait(false);
+            var results = await SearchAsync(request, controls, tally, cancellationToken).ConfigureAwait(false);
             if (results.Entries is not [var entry, ..])
             {
                 throw new LdapProtocolException($"no entry {dn}");
@@ -497,10 +505,11 @@ public sealed class LdapClient : IAsyncDisposable
     {
         cookie ??= [];
         var entries = new List<SearchResultEntry>();
+        var tally = new ResultTally(_options);
         while (true)
         {
             var control = Control.Create(new DirSyncRequest(new DirSyncRequestValue(flags, 0, cookie)), true);
-            var round = await SearchAsync(request, [control], cancellationToken).ConfigureAwait(false);
+            var round = await SearchAsync(request, [control], tally, cancellationToken).ConfigureAwait(false);
             entries.AddRange(round.Entries);
             var response = round.Controls.Find<DirSyncResponse>()
                 ?? throw new LdapProtocolException("a DirSync search answered without its control");
@@ -923,7 +932,7 @@ public sealed class LdapClient : IAsyncDisposable
                 var route = _connection.Send(request, [], isBind: true);
                 isWaiting = true;
                 ClearCredentials(request);
-                var message = await route.ReadAsync(_options.OperationTimeout, cancellationToken).ConfigureAwait(false);
+                var (message, _) = await route.ReadAsync(_options.OperationTimeout, cancellationToken).ConfigureAwait(false);
                 var response = message.ProtocolOp as BindResponse
                     ?? throw new LdapProtocolException($"bind answered with {message.ProtocolOp.Name}");
                 isWaiting = false;

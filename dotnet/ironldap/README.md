@@ -69,6 +69,22 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - `Filter.ParseLenient` takes the filters that users type: spaces between components, `&(a=1)(b=2)`, `(!a=1)`. What it does
   not understand is an error, never ignored.
 
+### Servers you do not trust
+
+A call that gathers results (`SearchAsync`, `ToResultsAsync`, `DirSyncAsync`, `ReadAllValuesAsync`, `ReferralFollower`, and
+the others of the client that search) returns once the server ends the search. Without a limit, a server that never does fills
+the memory: `OperationTimeout` is for each response, and the size limit of a request is for the server to respect. For a
+server you do not trust, whose certificate is not checked, or to which referrals lead:
+
+- Set `LdapClientOptions.MaxResults` and `MaxResultBytes` to the most that makes sense, such as 100,000 entries and 256 MiB.
+  They hold for each call, with all its pages, rounds and followed servers together. Past one, the call gives the search up
+  and throws `LdapLimitExceededException`. An entry takes more memory decoded than encoded, several times as much when its
+  values are short.
+- Or read the results one by one, with `await foreach` or `ReadAsync` on `Search` or `SearchPaged`, and stop when you want:
+  leaving the loop, or disposing the search, abandons it.
+- Set `MaxUnreadBytes` too, for the responses that come faster than they are read.
+- Give the whole call a `CancellationToken` with a timeout: a server can also send little, slowly, without end.
+
 ### Finding a domain controller
 
 ```csharp

@@ -32,6 +32,23 @@ thin driver on top.
 - Building blocks for an LDAP proxy: a sans-I/O relay that hands each message of both directions to a filter
   (forward, rewrite, deny, drop), with StartTLS, and a Tokio driver that terminates TLS at the proxy
 
+## Servers you do not trust
+
+A call that gathers results (`collect` of a search or of a paged one, `dirsync`, `read_all_values`, `ReferralFollower`, and
+the others of the client that search) returns once the server ends the search. Without a limit, a server that never does fills
+the memory: the operation timeout is for each response, and the size limit of a request is for the server to respect.
+For a server you do not trust, whose certificate is not checked, or to which referrals lead:
+
+- Set `ClientConfig::result_limits` (`Client::set_result_limits` in `ironldap-async`) to the most entries and bytes that
+  make sense, such as 100,000 entries and 256 MiB. They hold for each call, with all its pages, rounds and followed
+  servers together. Past one, the call gives the search up and fails with `Error::LimitExceeded`. An entry takes more
+  memory decoded than encoded, several times as much when its values are short.
+- Or read the results one by one, with `Search::next`, `PagedSearch::next` or `Client::next_response`, and stop when you want:
+  dropping a search abandons it (`Client::abandon` for `next_response`).
+- Set `ClientConfig::max_unread_bytes` too, for the responses that come faster than they are read (`ironldap-async` has such a
+  limit by default).
+- Put a timeout around the whole call: a server can also send little, slowly, without end.
+
 ## Testing
 
 ```sh

@@ -12,7 +12,7 @@ use common::{WsClient, start_gateway};
 use ironldap_async::connector::{Bind, Credentials, KdcClient, SaslOptions, SspiPackage};
 use ironldap_async::pdu::{Filter, SearchRequest, SearchScope};
 use ironldap_async::tls::{TlsOptions, peer_certificate_hash};
-use ironldap_async::{Client, NoNetwork};
+use ironldap_async::{Client, Error, NoNetwork, ResultLimits};
 use ironldap_server::{Server, ServerConfig};
 
 #[tokio::test]
@@ -52,6 +52,21 @@ async fn start_tls_through_jet_fwd_tcp() {
         );
         client.unbind().await.unwrap();
     }
+
+    // The limits set before are those of the client over TLS too.
+    let socket = WsClient::connect(gateway, "/jet/fwd/tcp/0d5e4f0a?token=t")
+        .await
+        .unwrap();
+    let client = Client::new(socket);
+    client.set_result_limits(ResultLimits {
+        max_results: Some(USERS - 1),
+        max_bytes: None,
+    });
+    let mut client = client.start_tls("localhost", &options).await.unwrap();
+    client.simple_bind(ADMIN, PASSWORD).await.unwrap();
+    let users = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::parse("(cn=User*)").unwrap());
+    let found = client.search_paged(users, Vec::new(), 3).await;
+    assert!(matches!(found, Err(Error::LimitExceeded(_))), "{found:?}");
 
     // An unknown CA fails the handshake.
     let (other_ca, _, _) = certificates();

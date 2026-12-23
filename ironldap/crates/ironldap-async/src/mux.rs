@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
-use ironldap_connector::{ReceiveBuffer, SaslLayer};
+use ironldap_connector::{ReceiveBuffer, ResultLimits, SaslLayer};
 use ironldap_pdu::extended::NOTICE_OF_DISCONNECTION_OID;
 use ironldap_pdu::{LdapMessage, ProtocolOp, decode_exact, encode_vec, message_len};
 
@@ -58,6 +58,8 @@ pub(crate) struct Mux<S> {
     unflushed: bool,
     /// The most a request may have received and not read.
     pub(crate) max_unread: usize,
+    /// The most a call gathers.
+    pub(crate) result_limits: ResultLimits,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
@@ -74,6 +76,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             written: 0,
             unflushed: false,
             max_unread: MAX_UNREAD_BYTES,
+            result_limits: ResultLimits::default(),
         }
     }
 
@@ -91,6 +94,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             written: self.written,
             unflushed: self.unflushed,
             max_unread: self.max_unread,
+            result_limits: self.result_limits,
         }
     }
 
@@ -212,8 +216,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         Poll::Ready(Ok(()))
     }
 
-    /// The next message answering `id`, moving the bytes of every request meanwhile.
-    pub(crate) fn poll_next(&mut self, id: u32, cx: &mut Context<'_>) -> Poll<Result<LdapMessage>> {
+    /// The next message answering `id` and its encoded size, moving the bytes of every request meanwhile.
+    pub(crate) fn poll_next(&mut self, id: u32, cx: &mut Context<'_>) -> Poll<Result<(LdapMessage, usize)>> {
         let mut buffer = [0; 16 * 1024];
         loop {
             let Some(route) = self.routes.get_mut(&id) else {
@@ -231,7 +235,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                 route.unread -= len;
                 // This request may have been watching the transport: hand it over.
                 self.wake_others(id);
-                return Poll::Ready(Ok(message));
+                return Poll::Ready(Ok((message, len)));
             }
             if let Some(reason) = &self.closed {
                 return Poll::Ready(Err(Error::Closed(reason.clone())));

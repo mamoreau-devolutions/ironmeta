@@ -885,3 +885,166 @@ async fn many_intermediate_responses() {
     assert_eq!(entries.len(), 1);
     serving.await.unwrap();
 }
+
+/// Every call that gathers results, against a server that sends more than the limit and never an end: it fails, and
+/// gives the search up. A caller that reads the results one by one decides itself.
+#[tokio::test]
+async fn limits_on_gathered_results() {
+    use ironldap_pdu::ad::{DirSyncFlags, PrincipalKind};
+    use ironldap_tokio::{LimitExceeded, ResultLimits};
+
+    let by_count = ResultLimits {
+        max_results: Some(3),
+        max_bytes: None,
+    };
+    let by_size = ResultLimits {
+        max_results: None,
+        max_bytes: Some(200),
+    };
+    for limits in [by_count, by_size] {
+        let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+        config.result_limits = limits;
+        let (client, mut server) = connect_with(config).await;
+        for call in 0..5 {
+            let calling = async {
+                match call {
+                    0 => {
+                        let search = client.search(search_request(), Vec::new()).await?;
+                        search.collect().await.map(drop)
+                    }
+                    1 => client
+                        .search_paged(search_request(), 2, Vec::new())
+                        .collect()
+                        .await
+                        .map(drop),
+                    2 => {
+                        let dirsync = client.dirsync(search_request(), DirSyncFlags::empty(), Vec::new());
+                        dirsync.await.map(drop)
+                    }
+                    3 => client.read_all_values("CN=g", "member", None).await.map(drop),
+                    _ => {
+                        let found = client.find_principals("DC=example", "x", &[PrincipalKind::User], 0);
+                        found.await.map(drop)
+                    }
+                }
+            };
+            let serving = async {
+                let id = server.recv().await.message_id;
+                let reference = ironldap_pdu::SearchResultReference {
+                    uris: vec![String::from("ldap://other.example.com/")],
+                };
+                server
+                    .send(id, ProtocolOp::SearchResultReference(reference), Vec::new())
+                    .await;
+                for _ in 0..6 {
+                    server.send(id, entry("x"), Vec::new()).await;
+                }
+                let abandon = server.recv().await.protocol_op;
+                assert!(
+                    matches!(&abandon, ProtocolOp::AbandonRequest(request) if request.message_id == id),
+                    "call {call}: {abandon:?}"
+                );
+            };
+            let (result, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(calling, serving) })
+                .await
+                .unwrap_or_else(|_| panic!("call {call} goes on"));
+            let expected = match limits.max_results {
+                Some(max) => LimitExceeded::Results(max),
+                None => LimitExceeded::Bytes(200),
+            };
+            assert!(
+                matches!(&result, Err(Error::LimitExceeded(limit)) if *limit == expected),
+                "call {call}: {result:?}"
+            );
+        }
+
+        // As many as the limit, and one by one more than that.
+        let mut search = client.search(search_request(), Vec::new()).await.unwrap();
+        let id = server.recv().await.message_id;
+        for _ in 0..6 {
+            server.send(id, entry("x"), Vec::new()).await;
+            assert!(search.next().await.unwrap().is_some());
+        }
+        if limits == by_count {
+            for _ in 0..3 {
+                server.send(id, entry("x"), Vec::new()).await;
+            }
+            server.send(id, done(), Vec::new()).await;
+            assert_eq!(search.collect().await.unwrap().0.len(), 3);
+        }
+    }
+}
+
+/// The limits are for all the pages together, also when every page is empty.
+#[tokio::test]
+async fn limits_on_pages_without_end() {
+    for limit_bytes in [true, false] {
+        let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
+        if limit_bytes {
+            config.result_limits.max_bytes = Some(1000);
+        } else {
+            config.result_limits.max_results = Some(10);
+        }
+        let (client, mut server) = connect_with(config).await;
+        let serving = async {
+            for page in 0u32..1000 {
+                let id = server.recv().await.message_id;
+                if !limit_bytes {
+                    server.send(id, entry("x"), Vec::new()).await;
+                }
+                let more = PagedResults {
+                    size: 0,
+                    cookie: page.to_be_bytes().to_vec(),
+                };
+                let more = Control::from_value(&more, false).unwrap();
+                server.send(id, done(), vec![more]).await;
+            }
+        };
+        let search = client.search_paged(search_request(), 2, Vec::new());
+        let result = tokio::time::timeout(PATIENCE, async {
+            tokio::select! {
+                result = search.collect() => result,
+                () = serving => panic!("the client keeps asking"),
+            }
+        });
+        let result = result.await.expect("the search goes on");
+        assert!(matches!(result, Err(Error::LimitExceeded(_))), "{result:?}");
+    }
+}
+
+/// Of two controls that say whether there is another page, one says that there is not: entries would be missing
+/// without a word.
+#[tokio::test]
+async fn doubled_controls_in_an_answer() {
+    use ironldap_pdu::ad::{DirSyncFlags, DirSyncResponse};
+
+    let (client, mut server) = connect().await;
+    let paged = |cookie: &[u8]| {
+        let value = PagedResults {
+            size: 0,
+            cookie: cookie.to_vec(),
+        };
+        Control::from_value(&value, false).unwrap()
+    };
+    let serving = async {
+        let id = server.recv().await.message_id;
+        server.send(id, done(), vec![paged(b""), paged(b"more")]).await;
+    };
+    let search = client.search_paged(search_request(), 2, Vec::new());
+    let (result, ()) = tokio::join!(search.collect(), serving);
+    assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
+
+    let synchronized = |more_results| {
+        let cookie = b"next".to_vec();
+        Control::from_value(&DirSyncResponse { more_results, cookie }, false).unwrap()
+    };
+    let serving = async {
+        let id = server.recv().await.message_id;
+        server
+            .send(id, done(), vec![synchronized(false), synchronized(true)])
+            .await;
+    };
+    let dirsync = client.dirsync(search_request(), DirSyncFlags::empty(), Vec::new());
+    let (result, ()) = tokio::join!(dirsync, serving);
+    assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
+}

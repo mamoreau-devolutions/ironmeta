@@ -138,12 +138,21 @@ pub trait ControlValue: Sized {
     }
 }
 
-/// Finds the first control of kind `T` and decodes its value.
+/// Finds the control of kind `T` and decodes its value. Two of them are an error: neither says which one counts, and
+/// one page of a search can say that there is another while the other says that it is the last.
 pub fn find_control<T: ControlValue>(controls: &[Control]) -> DecodeResult<Option<T>> {
-    match controls.iter().find(|c| c.is::<T>()) {
-        Some(control) => control.value_as::<T>(),
-        None => Ok(None),
+    let mut found = controls.iter().filter(|c| c.is::<T>());
+    let Some(control) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(DecodeError::invalid_field(
+            "Controls",
+            "controlType",
+            format!("{} is there twice", control.control_type),
+        ));
     }
+    control.value_as::<T>()
 }
 
 /// Encodes a value made of a `SEQUENCE` whose components `f` writes.
@@ -690,6 +699,9 @@ mod tests {
         ];
         assert_eq!(find_control::<PagedResults>(&controls).unwrap().unwrap().size, 10);
         assert!(find_control::<SortResponse>(&controls).unwrap().is_none());
+        let doubled = [controls.clone(), controls.clone()].concat();
+        assert!(find_control::<PagedResults>(&doubled).is_err());
+        assert!(find_control::<SortResponse>(&doubled).unwrap().is_none());
         assert!(controls[0].value_as::<PagedResults>().unwrap().is_none());
         // A value that does not decode.
         let bad = Control::new(PAGED_RESULTS_OID, false, Some(vec![0x30, 0x05, 0x02]));

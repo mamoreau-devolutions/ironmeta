@@ -715,14 +715,22 @@ impl Connection<'_> {
         }
         let id = message.message_id;
         let controls = message.controls;
-        if let Some(control) = controls
-            .iter()
-            .find(|c| c.criticality && !is_supported(&c.control_type))
-        {
-            let result = LdapResult::new(
-                ResultCode::UNAVAILABLE_CRITICAL_EXTENSION,
-                format!("unsupported critical control {}", control.control_type),
-            );
+        // Active Directory reads them in order, and refuses one that it knows and has read already.
+        let refused = controls.iter().enumerate().find_map(|(index, control)| {
+            let oid = &control.control_type;
+            if !is_supported(oid) {
+                let code = ResultCode::UNAVAILABLE_CRITICAL_EXTENSION;
+                return control
+                    .criticality
+                    .then(|| LdapResult::new(code, format!("unsupported critical control {oid}")));
+            }
+            controls
+                .iter()
+                .take(index)
+                .any(|before| before.control_type == *oid)
+                .then(|| LdapResult::new(ResultCode::PROTOCOL_ERROR, format!("control {oid} is there twice")))
+        });
+        if let Some(result) = refused {
             return match response_op(&message.protocol_op, result) {
                 Some(op) => reply(id, op),
                 None => Vec::new(),

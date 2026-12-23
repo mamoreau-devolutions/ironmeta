@@ -302,6 +302,42 @@ public class ReferralTests
         Assert.Single(found.Entries, e => e.ObjectName.EndsWith(Remote, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// The limits of the client, or of the template, are for the searches on all the servers together. Another server is
+    /// not tried for less.
+    /// </summary>
+    [Fact]
+    public async Task LimitsOnAFollowedSearch()
+    {
+        await using var far = Start(null, Elsewhere());
+        await using var near = Start(null, Local());
+        var options = near.Options(Simple);
+
+        // The domain, the users, the administrator, a user, a reference, and the two entries of the other server.
+        foreach (var (maxResults, inClient) in new[] { (7, true), (6, true), (6, false) })
+        {
+            var limited = options with { MaxResults = maxResults };
+            await using var client = await LdapClient.ConnectAsync(inClient ? limited : options);
+            await using var follower = new ReferralFollower(inClient ? options : limited)
+            {
+                AddressMap = (_, _) => ("127.0.0.1", far.Port),
+            };
+            var searching = follower.SearchAsync(
+                client,
+                new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll));
+            if (maxResults == 7)
+            {
+                var found = await searching;
+                Assert.Empty(found.Failed);
+                Assert.Equal(6, found.Entries.Count);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<LdapLimitExceededException>(() => searching);
+            }
+        }
+    }
+
     /// <summary>The domain scope leaves references out; the phantom root searches every naming context.</summary>
     [Fact]
     public async Task SearchScoping()

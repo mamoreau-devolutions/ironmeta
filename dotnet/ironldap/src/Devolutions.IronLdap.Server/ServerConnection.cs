@@ -310,12 +310,24 @@ internal sealed partial class ServerConnection : IAsyncDisposable
                 directory.RemoveExpired();
             }
         });
-        if (message.Controls.FirstOrDefault(c => c.Criticality && !SupportedControls.Contains(c.ControlType))
-            is { } control)
+
+        // Active Directory reads them in order, and refuses one that it knows and has read already.
+        var read = new HashSet<string>();
+        foreach (var control in message.Controls)
         {
-            throw Failure(
-                ResultCode.UnavailableCriticalExtension,
-                $"unsupported critical control {control.ControlType}");
+            if (!SupportedControls.Contains(control.ControlType))
+            {
+                if (control.Criticality)
+                {
+                    throw Failure(
+                        ResultCode.UnavailableCriticalExtension,
+                        $"unsupported critical control {control.ControlType}");
+                }
+            }
+            else if (!read.Add(control.ControlType))
+            {
+                throw Failure(ResultCode.ProtocolError, $"control {control.ControlType} is there twice");
+            }
         }
 
         // RFC 3296: an operation on a referral object or below one goes to the server its URLs name, unless the client

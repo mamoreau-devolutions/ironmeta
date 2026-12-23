@@ -5,6 +5,7 @@ mod bind;
 mod buffer;
 mod config;
 mod error;
+mod limits;
 mod logon;
 mod network;
 mod policy;
@@ -22,6 +23,7 @@ pub use config::{
     Credentials, SaslMechanism, SaslOptions, SecurityLayer, SspiBackend, SspiPackage, tls_server_end_point,
 };
 pub use error::{ConnectorError, ConnectorResult};
+pub use limits::{LimitExceeded, ResultLimits, ResultTally};
 pub use logon::CurrentLogon;
 pub use network::{AsyncNetworkClient, LocalBoxFuture};
 pub use policy::{LINKED_ATTRIBUTES, Operation, Policy, normalize_dn};

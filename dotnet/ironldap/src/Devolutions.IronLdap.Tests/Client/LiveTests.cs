@@ -84,6 +84,30 @@ public partial class LiveTests
         await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => AssertIdentityAsync(client)));
     }
 
+    /// <summary>
+    /// The limits on what a call gathers stop a paged search of a real directory, and the connection goes on. The domain
+    /// controller refuses a control that is there twice, as <c>LdapServer</c> does.
+    /// </summary>
+    [SkippableFact]
+    public async Task ResultLimitsAndDoubledControls()
+    {
+        await using var client = await LdapClient.ConnectAsync(
+            Options with { Authentication = Ntlm(), MaxResults = 4 });
+        var baseObject = await BaseAsync(client);
+        using var paged = client.SearchPaged(
+            new SearchRequest(baseObject, SearchScope.WholeSubtree, Filter.MatchAll, "cn"),
+            3);
+        await Assert.ThrowsAsync<LdapLimitExceededException>(() => paged.ToResultsAsync());
+        await AssertIdentityAsync(client);
+
+        var control = Control.Create(new SdFlags(SecurityInformation.Owner), true);
+        var request = new SearchRequest(baseObject, SearchScope.BaseObject, Filter.MatchAll, "cn");
+        Assert.Single((await client.SearchAsync(request, [control])).Entries);
+        var error = await Assert.ThrowsAnyAsync<LdapResultException>(
+            () => client.SearchAsync(request, [control, control]));
+        Assert.Equal(ResultCode.ProtocolError, error.ResultCode);
+    }
+
     [SkippableTheory]
     [InlineData(SaslMechanism.GssSpnego)]
     [InlineData(SaslMechanism.Gssapi)]

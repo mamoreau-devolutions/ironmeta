@@ -6,7 +6,8 @@ use std::rc::Rc;
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use ironldap_connector::sspi::{self, NetworkRequest};
 use ironldap_connector::{
-    AsyncNetworkClient, Bind, BindStep, ConnectorError, LocalBoxFuture, RootDse, request_refusal,
+    AsyncNetworkClient, Bind, BindStep, ConnectorError, LocalBoxFuture, ResultLimits, ResultTally, RootDse,
+    request_refusal,
 };
 use ironldap_pdu::ad::{
     DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID,
@@ -119,6 +120,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         self.mux.borrow_mut().max_unread = bytes;
     }
 
+    /// Sets limits on what each call gathers before it returns (a search with all its pages, a DirSync, every value of
+    /// an attribute, the responses to a [`request`](Self::request)), for every handle of the connection. Past one, the
+    /// call gives the request up and fails with [`Error::LimitExceeded`]. None by default: set them for a server you do
+    /// not trust. [`next_response`](Self::next_response) gathers nothing: its caller decides when to stop.
+    pub fn set_result_limits(&self, limits: ResultLimits) {
+        self.mux.borrow_mut().result_limits = limits;
+    }
+
+    /// For a call that gathers results.
+    fn tally(&self) -> ResultTally {
+        ResultTally::new(self.mux.borrow().result_limits)
+    }
+
     /// How many handles share the connection (this one included).
     pub fn handles(&self) -> usize {
         Rc::strong_count(&self.mux)
@@ -206,7 +220,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// A search, read to its end.
     pub async fn search(&mut self, request: SearchRequest, controls: Vec<Control>) -> Result<SearchResult> {
-        let messages = self.exchange(ProtocolOp::SearchRequest(request), controls).await?;
+        let mut tally = self.tally();
+        self.search_within(request, controls, &mut tally).await
+    }
+
+    async fn search_within(
+        &mut self,
+        request: SearchRequest,
+        controls: Vec<Control>,
+        tally: &mut ResultTally,
+    ) -> Result<SearchResult> {
+        let messages = self
+            .exchange_within(ProtocolOp::SearchRequest(request), controls, tally)
+            .await?;
         let mut result = SearchResult::default();
         for message in messages {
             match message.protocol_op {
@@ -238,6 +264,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             return Err(ConnectorError::Config(reason).into());
         }
         let mut all = SearchResult::default();
+        let mut tally = self.tally();
         let mut cookie = Vec::new();
         loop {
             let first = cookie.is_empty();
@@ -247,7 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 cookie: core::mem::take(&mut cookie),
             };
             page_controls.push(Control::from_value(&paged, true)?);
-            let page = self.search(request.clone(), page_controls).await?;
+            let page = self.search_within(request.clone(), page_controls, &mut tally).await?;
             all.entries.extend(page.entries);
             all.references.extend(page.references);
             let response: Option<PagedResults> = find_control(&page.controls)?;
@@ -389,15 +416,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     ) -> Result<(Vec<SearchResultEntry>, Vec<u8>)> {
         let mut cookie = cookie;
         let mut entries = Vec::new();
+        let mut tally = self.tally();
         loop {
             let control = DirSyncRequest(DirSyncRequestValue {
                 flags,
                 max_bytes: 0,
                 cookie: cookie.clone(),
             });
-            let round = self
-                .search(request.clone(), vec![Control::from_value(&control, true)?])
-                .await?;
+            let controls = vec![Control::from_value(&control, true)?];
+            let round = self.search_within(request.clone(), controls, &mut tally).await?;
             entries.extend(round.entries);
             let response: DirSyncResponse = find_control(&round.controls)?
                 .ok_or_else(|| Error::Protocol(String::from("a DirSync search answered without its control")))?;
@@ -420,6 +447,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub async fn read_all_values(&mut self, dn: &str, attribute: &str, page: Option<u32>) -> Result<Vec<Vec<u8>>> {
         let mut values = Vec::new();
+        let mut tally = self.tally();
         let mut low = 0u32;
         loop {
             let range = match page {
@@ -429,7 +457,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             let request = SearchRequest::new(dn, SearchScope::BaseObject, Filter::present("objectClass"))
                 .with_attributes([range.describe(attribute)]);
             let controls = vec![Control::new(LDAP_SERVER_RANGE_OPTION_OID, false, None)];
-            let result = self.search(request, controls).await?;
+            let result = self.search_within(request, controls, &mut tally).await?;
             let Some(entry) = result.entries.first() else {
                 return Err(Error::Protocol(format!("no entry {dn}")));
             };
@@ -468,6 +496,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     ) -> core::result::Result<Client<crate::tls::TlsStream<S>>, crate::tls::StartTlsError<S>> {
         let exchanged = self.start_tls_exchange().await;
         let mux = self.into_mux();
+        let (max_unread, result_limits) = (mux.max_unread, mux.result_limits);
         if let Err(error) = exchanged {
             return Err(crate::tls::StartTlsError {
                 error,
@@ -475,7 +504,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             });
         }
         match crate::tls::connect_fallible(mux.stream, server_name, options).await {
-            Ok(stream) => Ok(Client::new(stream)),
+            Ok(stream) => {
+                let client = Client::new(stream);
+                client.set_max_unread(max_unread);
+                client.set_result_limits(result_limits);
+                Ok(client)
+            }
             Err((error, stream)) => Err(crate::tls::StartTlsError {
                 error: Error::Io(error),
                 stream,
@@ -612,14 +646,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// The next message answering the search `id` from [`start_search`](Self::start_search). A notice of
     /// disconnection closes the client.
     pub async fn next_response(&mut self, id: u32) -> Result<LdapMessage> {
-        let message = self.receive(id).await?;
+        let (message, _) = self.receive(id).await?;
         if matches!(message.protocol_op, ProtocolOp::SearchResultDone(_)) {
             self.mux.borrow_mut().finish(id);
         }
         Ok(message)
     }
 
-    async fn receive(&self, id: u32) -> Result<LdapMessage> {
+    async fn receive(&self, id: u32) -> Result<(LdapMessage, usize)> {
         core::future::poll_fn(|cx| self.mux.borrow_mut().poll_next(id, cx)).await
     }
 
@@ -637,6 +671,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Sends a request and reads messages until the final response to it.
     async fn exchange(&mut self, op: ProtocolOp, controls: Vec<Control>) -> Result<Vec<LdapMessage>> {
+        let mut tally = self.tally();
+        self.exchange_within(op, controls, &mut tally).await
+    }
+
+    async fn exchange_within(
+        &mut self,
+        op: ProtocolOp,
+        controls: Vec<Control>,
+        tally: &mut ResultTally,
+    ) -> Result<Vec<LdapMessage>> {
         let searching = matches!(op, ProtocolOp::SearchRequest(_));
         let dropped = match &op {
             ProtocolOp::BindRequest(_) => OnDrop::Close,
@@ -657,7 +701,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         };
         let mut messages = Vec::new();
         loop {
-            let message = self.receive(id).await?;
+            let (message, size) = self.receive(id).await?;
             let last = match &message.protocol_op {
                 ProtocolOp::SearchResultEntry(_)
                 | ProtocolOp::SearchResultReference(_)
@@ -671,9 +715,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                     return Err(Error::Protocol(String::from("more than one rootDSE entry")));
                 }
             }
-            messages.push(message);
             if last {
                 guard.dropped = OnDrop::Finish;
+            }
+            tally.add(&message, size)?;
+            messages.push(message);
+            if last {
                 return Ok(messages);
             }
         }

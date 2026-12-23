@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use ironldap_connector::{Bind, BindStep, RootDse, request_refusal};
+use ironldap_connector::{Bind, BindStep, ResultLimits, ResultTally, RootDse, request_refusal};
 use ironldap_pdu::ad::{
     AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
     LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, NetlogonResponse, Principal, PrincipalKind,
@@ -39,6 +39,7 @@ struct Inner {
     commands: mpsc::UnboundedSender<Command>,
     next_id: AtomicU32,
     operation_timeout: Option<Duration>,
+    result_limits: ResultLimits,
     tls: bool,
     allow_cleartext_password: bool,
     sasl_layer: AtomicBool,
@@ -72,6 +73,15 @@ impl Client {
     /// The host and port of the configuration it connected with.
     pub(crate) fn server(&self) -> (&str, u16) {
         (&self.inner.server.0, self.inner.server.1)
+    }
+
+    pub(crate) fn result_limits(&self) -> ResultLimits {
+        self.inner.result_limits
+    }
+
+    /// For a call that gathers results.
+    fn tally(&self) -> ResultTally {
+        ResultTally::new(self.inner.result_limits)
     }
 
     /// Connects, runs StartTLS or the LDAPS handshake as configured, and binds.
@@ -154,6 +164,7 @@ impl Client {
                 commands,
                 next_id: AtomicU32::new(next_id),
                 operation_timeout: config.operation_timeout,
+                result_limits: config.result_limits,
                 tls: config.tls.is_tls(),
                 allow_cleartext_password: config.allow_cleartext_password,
                 sasl_layer: AtomicBool::new(sasl_layer),
@@ -423,6 +434,7 @@ impl Client {
     ) -> Result<(Vec<SearchResultEntry>, Vec<u8>)> {
         let mut cookie = cookie;
         let mut entries = Vec::new();
+        let mut tally = self.tally();
         loop {
             let control = DirSyncRequest(DirSyncRequestValue {
                 flags,
@@ -430,7 +442,8 @@ impl Client {
                 cookie: cookie.clone(),
             });
             let control = Control::from_value(&control, true).map_err(|e| Error::Protocol(e.to_string()))?;
-            let (round, done) = self.search(request.clone(), vec![control]).await?.collect().await?;
+            let search = self.search(request.clone(), vec![control]).await?;
+            let (round, done) = search.collect_within(&mut tally).await?;
             entries.extend(round);
             let response: DirSyncResponse = find_control(&done.controls)
                 .map_err(Error::Decode)?
@@ -546,6 +559,7 @@ impl Client {
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub async fn read_all_values(&self, dn: &str, attribute: &str, page: Option<u32>) -> Result<Vec<Vec<u8>>> {
         let mut values = Vec::new();
+        let mut tally = self.tally();
         let mut low = 0u32;
         loop {
             let range = match page {
@@ -555,7 +569,8 @@ impl Client {
             let request = SearchRequest::new(dn, SearchScope::BaseObject, Filter::present("objectClass"))
                 .with_attributes([range.describe(attribute)]);
             let controls = vec![Control::new(LDAP_SERVER_RANGE_OPTION_OID, false, None)];
-            let (entries, _) = self.search(request, controls).await?.collect().await?;
+            let search = self.search(request, controls).await?;
+            let (entries, _) = search.collect_within(&mut tally).await?;
             let Some(entry) = entries.first() else {
                 return Err(Error::Protocol(format!("no entry {dn}")));
             };
@@ -625,8 +640,9 @@ impl Client {
             .search(Principal::request(base, text, kinds, limit), Vec::new())
             .await?;
         let mut found = FoundPrincipals::default();
+        let mut tally = self.tally();
         loop {
-            match search.next().await {
+            match search.next_within(&mut tally).await {
                 Ok(Some(SearchItem::Entry(entry))) => found.principals.extend(Principal::from_entry(&entry)),
                 Ok(Some(SearchItem::Reference(_))) => {}
                 Ok(None) => return Ok(found),
@@ -847,6 +863,11 @@ struct Pending {
 
 impl Pending {
     async fn recv(&mut self) -> Result<LdapMessage> {
+        self.recv_sized().await.map(|(message, _)| message)
+    }
+
+    /// The next response, and its encoded size.
+    async fn recv_sized(&mut self) -> Result<(LdapMessage, usize)> {
         let next = self.receiver.recv();
         let message = match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, next).await.map_err(|_| Error::Timeout)?,
@@ -952,13 +973,27 @@ impl Search {
     /// other than success. After [`Error::Timeout`] the search is still in progress: call this again to go on
     /// waiting, or drop the search to abandon it.
     pub async fn next(&mut self) -> Result<Option<SearchItem>> {
+        self.next_within(&mut ResultTally::default()).await
+    }
+
+    /// As [`Search::next`], counting what comes. Past the limits the search is still in progress: drop it.
+    pub(crate) async fn next_within(&mut self, tally: &mut ResultTally) -> Result<Option<SearchItem>> {
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
         let message = loop {
-            match pending.recv().await {
-                Ok(message) if matches!(message.protocol_op, ProtocolOp::IntermediateResponse(_)) => {}
-                Ok(message) => break message,
+            match pending.recv_sized().await {
+                Ok((message, size)) => {
+                    if let Err(error) = tally.add(&message, size) {
+                        if is_final(&message.protocol_op) {
+                            self.pending = None;
+                        }
+                        return Err(error.into());
+                    }
+                    if !matches!(message.protocol_op, ProtocolOp::IntermediateResponse(_)) {
+                        break message;
+                    }
+                }
                 Err(Error::Timeout) => return Err(Error::Timeout),
                 Err(e) => {
                     self.pending = None;
@@ -997,9 +1032,15 @@ impl Search {
     /// Reads the rest of the search: its entries (references are dropped) and its final result.
     ///
     /// An error, such as `sizeLimitExceeded`, loses the entries before it: to keep them, call [`Search::next`].
-    pub async fn collect(mut self) -> Result<(Vec<SearchResultEntry>, Response)> {
+    /// [`ClientConfig::result_limits`] limits how much it gathers.
+    pub async fn collect(self) -> Result<(Vec<SearchResultEntry>, Response)> {
+        let mut tally = self.client.tally();
+        self.collect_within(&mut tally).await
+    }
+
+    async fn collect_within(mut self, tally: &mut ResultTally) -> Result<(Vec<SearchResultEntry>, Response)> {
         let mut entries = Vec::new();
-        while let Some(item) = self.next().await? {
+        while let Some(item) = self.next_within(tally).await? {
             if let SearchItem::Entry(entry) = item {
                 entries.push(entry);
             }
@@ -1037,6 +1078,10 @@ pub struct PagedSearch {
 impl PagedSearch {
     /// The next entry or reference of any page; `None` after the last page.
     pub async fn next(&mut self) -> Result<Option<SearchItem>> {
+        self.next_within(&mut ResultTally::default()).await
+    }
+
+    async fn next_within(&mut self, tally: &mut ResultTally) -> Result<Option<SearchItem>> {
         loop {
             if self.finished {
                 return Ok(None);
@@ -1057,7 +1102,7 @@ impl PagedSearch {
                     self.current.insert(search)
                 }
             };
-            if let Some(item) = search.next().await? {
+            if let Some(item) = search.next_within(tally).await? {
                 return Ok(Some(item));
             }
             self.last_page = search.done().cloned();
@@ -1092,10 +1137,12 @@ impl PagedSearch {
         self.last_page.as_ref()
     }
 
-    /// Reads every remaining page and returns the entries.
+    /// Reads every remaining page and returns the entries. [`ClientConfig::result_limits`] limits how much it gathers,
+    /// all pages together.
     pub async fn collect(mut self) -> Result<Vec<SearchResultEntry>> {
         let mut entries = Vec::new();
-        while let Some(item) = self.next().await? {
+        let mut tally = self.client.tally();
+        while let Some(item) = self.next_within(&mut tally).await? {
             if let SearchItem::Entry(entry) = item {
                 entries.push(entry);
             }
