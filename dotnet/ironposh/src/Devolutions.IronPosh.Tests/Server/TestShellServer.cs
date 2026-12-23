@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Server;
@@ -39,6 +40,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
                 AllowBasic = true,
                 AllowUnencrypted = true,
                 OnFailure = Failures.Add,
+                IdleTimeout = IdleTimeout,
             },
             service));
     }
@@ -62,8 +64,23 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 
     public bool RequireChannelBinding { get; init; }
 
+    /// <summary>When the server closes a connection that nothing uses; null for never.</summary>
+    public TimeSpan? IdleTimeout { get; init; } = WinRmServerOptions.DefaultIdleTimeout;
+
     /// <summary>What a gateway gives with each connection: an account, or a KDC.</summary>
     public Func<ConnectedStream, ConnectedStream> OnConnect { get; init; } = stream => stream;
+
+    /// <summary>For <see cref="OnConnect"/>: the first request that ends a pipeline gets lost, and its connection with it.</summary>
+    public static Func<ConnectedStream, ConnectedStream> LoseFirstEnd()
+    {
+        var count = 0;
+        return connected => connected with
+        {
+            Stream = new LosingStream(
+                connected.Stream,
+                text => text.Contains("shell/signal/terminate", StringComparison.Ordinal) && Interlocked.Increment(ref count) == 1),
+        };
+    }
 
     public int ConnectionCount => _connections.Count;
 
@@ -128,6 +145,59 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
         {
             await disposable.DisposeAsync();
         }
+    }
+}
+
+/// <summary>A connection that loses a request, and all that comes after it, without a word.</summary>
+/// <param name="inner">The connection.</param>
+/// <param name="isLost">Whether a request gets lost. It has to be in clear.</param>
+internal sealed class LosingStream(Stream inner, Func<string, bool> isLost) : Stream
+{
+    private bool _isLost;
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => true;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() => inner.Flush();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        inner.ReadAsync(buffer, cancellationToken);
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        _isLost |= isLost(Encoding.UTF8.GetString(buffer.Span));
+        return _isLost ? ValueTask.CompletedTask : inner.WriteAsync(buffer, cancellationToken);
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }
 

@@ -462,8 +462,17 @@ public sealed class RunspacePool : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// How long to wait for the answer of the server when it is told to forget a pipeline. The answer says nothing, and the
+    /// caller, who may have all of the output, must not wait long for one that does not come on a lost connection.
+    /// </summary>
+    internal static readonly TimeSpan CloseWait = TimeSpan.FromSeconds(2);
+
     /// <summary>Forgets a pipeline here and on the server. Errors do not matter: the server ends it with the session.</summary>
-    internal async Task ClosePipelineAsync(RunningPipeline pipeline)
+    internal async Task ClosePipelineAsync(RunningPipeline pipeline) =>
+        await ForgetAsync(pipeline).WaitAsync(CloseWait).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+    private async Task ForgetAsync(RunningPipeline pipeline)
     {
         _pipelines.TryRemove(pipeline.Id, out _);
         if (_failure is not null || _isClosing)

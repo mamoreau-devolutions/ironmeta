@@ -117,14 +117,9 @@ internal sealed class CommandTransportManager : BaseClientCommandTransportManage
         base.CloseAsync();
         _ = Task.Run(async () =>
         {
-            try
-            {
-                await EndAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                CompleteClose();
-            }
+            // PowerShell gives the result only after this, and so not after a long wait for an answer that does not come.
+            await EndAsync().WaitAsync(Devolutions.IronPosh.RunspacePool.CloseWait).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            CompleteClose();
         });
     }
 

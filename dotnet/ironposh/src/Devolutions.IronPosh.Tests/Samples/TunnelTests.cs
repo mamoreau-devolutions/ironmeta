@@ -20,7 +20,8 @@ public class TunnelTests
     [InlineData(4)]
     public async Task Everything_passes(int connections)
     {
-        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
+        // A connection that the server closes for being idle takes another token, which a slow computer is enough for.
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync)) { IdleTimeout = null };
         await using var tunnel = new Tunnel { Target = ("127.0.0.1", server.Listen()), MaxTokens = connections };
         var host = new Exercise.Host();
         await using (var pool = await RunspacePool.OpenAsync(Through(tunnel, server, connections), new() { Host = host, MaxRunspaces = 3 }))
@@ -30,6 +31,26 @@ public class TunnelTests
 
         Assert.Equal(tunnel.Tokens.Given, tunnel.Tokens.Used);
         Assert.InRange(tunnel.Tokens.Used, 1, connections);
+    }
+
+    /// <summary>The application is asked for a token more, and not for one that was used.</summary>
+    [Fact]
+    public async Task Idle_connections_are_replaced()
+    {
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            IdleTimeout = TimeSpan.FromMilliseconds(100),
+        };
+        await using var tunnel = new Tunnel { Target = ("127.0.0.1", server.Listen()) };
+        await using var pool = await RunspacePool.OpenAsync(Through(tunnel, server, 4), new() { MaxRunspaces = 3 });
+        while (tunnel.Tokens.Given <= 4)
+        {
+            var results = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => pool.InvokeAsync(Exercise.Command("nap", 20))));
+            Assert.All(results, r => Assert.Equal("awake", r.Output[0].AsString()));
+            await Task.Delay(500);
+        }
+
+        Assert.Equal(tunnel.Tokens.Given, tunnel.Tokens.Used);
     }
 
     [Fact]

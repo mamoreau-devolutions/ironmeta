@@ -243,4 +243,20 @@ public class ShellServerTests
         Assert.Contains("no shell", fault.Fault.Reason);
         Assert.Equal(1, (await pool.InvokeAsync(Exercise.Command("echo", 1))).Output[0].AsInt32());
     }
+
+    /// <summary>The result is there: that the server does not answer any more must not hold it up for a minute.</summary>
+    [Fact]
+    public async Task Result_does_not_wait_for_a_lost_connection()
+    {
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            OnConnect = TestShellServer.LoseFirstEnd(),
+        };
+        await using var pool = await RunspacePool.OpenAsync(new WinRmShellTransport(server.Options()));
+        for (var i = 0; i < 3; i++)
+        {
+            var result = await pool.InvokeAsync(Exercise.Command("echo", i)).WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(i, result.Output[0].AsInt32());
+        }
+    }
 }
