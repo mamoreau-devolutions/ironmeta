@@ -617,6 +617,7 @@ public class ClientTests
                 {
                     UseCurrentUser = isCurrentUser,
                     Backend = backend,
+                    Delegate = true,
                     ContextFactory = factory,
                 },
             };
@@ -628,21 +629,27 @@ public class ClientTests
             Assert.Equal(expected, factory.Last!.Backend);
 
             // The same as dotnet/common does.
-            Assert.Equal(expected, new ClientSecurityOptions
+            var common = new ClientSecurityOptions
             {
                 Credential = options.Kerberos.Credential,
                 UseCurrentUser = isCurrentUser,
                 Backend = backend,
+                Delegate = true,
                 TargetName = "",
-            }.For(connection).Backend);
+            }.For(connection);
+            Assert.Equal((expected, common.Delegate), (common.Backend, factory.Last.Delegate));
+            Assert.Equal(account is null && (kdc is null || isCurrentUser), factory.Last.Delegate);
         }
     }
 
     /// <summary>What the library cannot do is why the login failed.</summary>
     [SkippableTheory]
-    [InlineData(SecurityBackend.Portable, true, null, "only the SSPI of Windows")]
-    [InlineData(SecurityBackend.System, false, "tcp://127.0.0.1:1", "finds the KDC itself")]
-    public async Task ASecurityLibraryThatCannot(SecurityBackend backend, bool isCurrentUser, string? kdc, string reason)
+    [InlineData(SecurityBackend.Portable, true, null, false, "only the SSPI of Windows")]
+    [InlineData(SecurityBackend.System, false, "tcp://127.0.0.1:1", false, "finds the KDC itself")]
+    [InlineData(SecurityBackend.Portable, false, null, true, "only the SSPI of Windows can delegate")]
+    [InlineData(SecurityBackend.Auto, false, null, true, "only the SSPI of Windows can delegate")]
+    public async Task ASecurityLibraryThatCannot(
+        SecurityBackend backend, bool isCurrentUser, string? kdc, bool delegates, string reason)
     {
         Skip.If(!OperatingSystem.IsWindows(), "the reason is another one elsewhere");
         var options = ClientFixture.Options() with
@@ -651,6 +658,7 @@ public class ClientTests
             {
                 UseCurrentUser = isCurrentUser,
                 Backend = backend,
+                Delegate = delegates,
                 KdcUrl = kdc is null ? null : new Uri(kdc),
             },
         };

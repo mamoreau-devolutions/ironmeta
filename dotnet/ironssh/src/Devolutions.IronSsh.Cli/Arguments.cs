@@ -34,6 +34,7 @@ internal sealed class Arguments
               --kerberos           log in with Kerberos, with the password of the account
               --current-user       log in with Kerberos as the current Windows user
               --sspi LIBRARY       that of Kerberos: auto (default), sspi-rs or system (Windows', also with a password)
+              --delegate           log in with Kerberos and let the server act as the user, with Windows' library
               --kdc URL            the KDC, tcp://host:port, or a KDC proxy, https://host/KdcProxy
               --kdc-ca FILE        certificates to trust for that KDC proxy, PEM or DER, besides the system's
           -F, --config FILE        an ssh_config file
@@ -124,6 +125,8 @@ internal sealed class Arguments
 
     public SecurityBackend Backend { get; private set; }
 
+    public bool Delegates { get; private set; }
+
     public Uri? Kdc { get; private set; }
 
     public string? KdcAuthorities { get; private set; }
@@ -203,6 +206,10 @@ internal sealed class Arguments
                     break;
                 case "--sspi":
                     result.Backend = ParseBackend(option, Next());
+                    break;
+                case "--delegate":
+                    result.Delegates = true;
+                    result.UsesKerberos = true;
                     break;
                 case "--kdc":
                     result.Kdc = Uri.TryCreate(Next(), UriKind.Absolute, out var kdc)

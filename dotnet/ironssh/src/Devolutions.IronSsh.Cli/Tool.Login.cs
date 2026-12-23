@@ -77,6 +77,7 @@ internal sealed partial class Tool
                 {
                     UseCurrentUser = args.UsesCurrentUser,
                     Backend = args.Backend,
+                    Delegate = args.Delegates,
                     KdcUrl = args.Kdc,
                     KdcCertificateAuthorities = args.KdcAuthorities is { } file ? LoadCertificates(file) : null,
                 }

@@ -285,6 +285,26 @@ public sealed class ToolTests : IDisposable
     }
 
     [Fact]
+    public void DelegatesWhenAsked()
+    {
+        Assert.False(Arguments.Parse(["exec", "--current-user", Host, "echo"]).Delegates);
+        var arguments = Arguments.Parse(["exec", "--delegate", Host, "echo"]);
+        Assert.True(arguments is { Delegates: true, UsesKerberos: true, UsesCurrentUser: false });
+    }
+
+    /// <summary>The option reaches the login.</summary>
+    [Fact]
+    public async Task OnlyTheLibraryOfWindowsDelegates()
+    {
+        using var server = new TcpServer(
+            stream => new SshServer(ClientFixture.ServerConfig() with { AcceptGssapi = true }).ServeAsync(stream));
+        var run = new Run { Variables = new() { ["IRONSSH_PASSWORD"] = "other" } };
+        await run.StartAsync(Accepted("exec", "--delegate", $"user@127.0.0.1:{server.Port}", "echo"))
+            .WaitAsync(ClientFixture.Limit);
+        Assert.Contains("only the SSPI of Windows can delegate", run.Errors, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RefusesAnotherSecurityLibrary()
     {
         var error = Assert.Throws<UsageException>(() => Arguments.Parse(["exec", "--sspi", "windows", Host, "echo"]));

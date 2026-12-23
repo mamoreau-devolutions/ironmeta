@@ -200,11 +200,13 @@ public class LiveClientTests
 
     /// <summary>
     /// With the SSPI of Windows and the account, by both of its names. Windows finds the KDC itself, so this computer must.
+    /// Asking for delegation is no obstacle where the domain does not trust the server for it.
     /// </summary>
     [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task KerberosThroughWindows(bool isDomainApart)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task KerberosThroughWindows(bool isDomainApart, bool delegates)
     {
         var account = Kerberos(Live.Require("IRONSSH_TEST_KDC"));
         Skip.If(!OperatingSystem.IsWindows(), "only Windows has its SSPI");
@@ -213,6 +215,7 @@ public class LiveClientTests
             Kerberos = new SshKerberosOptions(isDomainApart ? NetworkAccount(account) : account.Credential, account.ServiceHost)
             {
                 Backend = SecurityBackend.System,
+                Delegate = delegates,
             },
         });
         await CheckAsync(client);

@@ -136,6 +136,14 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     public SecurityBackend Backend { get; init; }
 
     /// <summary>
+    /// Lets the server log in elsewhere as the user, which only the SSPI of Windows can: with <see cref="UseCurrentUser"/> or
+    /// <see cref="SecurityBackend.System"/>. Only for servers to trust with the user's identity. The domain must trust the
+    /// server for it, and the machine must not have Credential Guard; the login succeeds all the same without it. Not for an
+    /// account or a KDC that the connection brings.
+    /// </summary>
+    public bool Delegate { get; init; }
+
+    /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP). Null finds the KDC through DNS.
     /// </summary>
     public Uri? KdcUrl { get; init; }
@@ -158,6 +166,7 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
         Backend = Backend,
         Credential = Credential,
         UseCurrentUser = UseCurrentUser,
+        Delegate = Delegate,
         TargetName = $"host/{ServiceHost}",
         KdcUrl = KdcUrl,
         KdcCertificateAuthorities = KdcCertificateAuthorities,
@@ -181,16 +190,18 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     }
 
     /// <summary>As <see cref="ClientSecurityOptions.For"/> does.</summary>
-    internal SshKerberosOptions For(ConnectedStream connection) => this with
+    internal SshKerberosOptions For(ConnectedStream connection)
     {
-        Backend = Backend == SecurityBackend.System
-            && (connection.Credential is not null || (connection.KdcUrl is not null && !UseCurrentUser))
-            ? SecurityBackend.Portable
-            : Backend,
-        Credential = connection.Credential ?? Credential,
-        UseCurrentUser = UseCurrentUser && connection.Credential is null,
-        KdcUrl = connection.KdcUrl ?? KdcUrl,
-    };
+        var isGiven = connection.Credential is not null || (connection.KdcUrl is not null && !UseCurrentUser);
+        return this with
+        {
+            Backend = isGiven && Backend == SecurityBackend.System ? SecurityBackend.Portable : Backend,
+            Credential = connection.Credential ?? Credential,
+            UseCurrentUser = UseCurrentUser && connection.Credential is null,
+            Delegate = Delegate && !isGiven,
+            KdcUrl = connection.KdcUrl ?? KdcUrl,
+        };
+    }
 
     /// <summary>
     /// Leaves the path of the URL out: that of a KDC proxy of Devolutions Gateway holds a token, and a URL may hold a password.
@@ -198,7 +209,7 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     private bool PrintMembers(StringBuilder builder)
     {
         builder.Append("ServiceHost = ").Append(ServiceHost).Append(", UseCurrentUser = ").Append(UseCurrentUser)
-            .Append(", Backend = ").Append(Backend);
+            .Append(", Backend = ").Append(Backend).Append(", Delegate = ").Append(Delegate);
         if (KdcUrl is not null)
         {
             builder.Append(", KdcUrl = ").Append(KdcUrl.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));
