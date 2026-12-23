@@ -36,11 +36,21 @@ where
 
 /// A server that logs `user` / `secret` in and gives every event to `handler`. What the handler queued goes
 /// out after the pause it returns, and nothing is read meanwhile.
-fn scripted<H>(config: ServerConfig, mut handler: H) -> DuplexStream
+fn scripted<H>(config: ServerConfig, handler: H) -> DuplexStream
 where
     H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
 {
-    let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
+    let (client_end, stream) = tokio::io::duplex(256 * 1024);
+    serve_scripted(stream, config, handler);
+    client_end
+}
+
+/// The same on a stream.
+fn serve_scripted<S, H>(mut stream: S, config: ServerConfig, mut handler: H)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    H: FnMut(&mut ServerConnector, ServerEvent) -> Duration + Send + 'static,
+{
     tokio::spawn(async move {
         let mut server = ServerConnector::new(config).expect("server");
         let mut buf = vec![0u8; 64 * 1024];
@@ -69,7 +79,6 @@ where
             }
         }
     });
-    client_end
 }
 
 /// A handler that reports the channels the client closes.
@@ -1459,6 +1468,7 @@ async fn the_end_waits_for_the_window_of_the_client() {
                 })
                 .await;
             assert_eq!(length, 2 * LENGTH);
+            drop(client);
         }
         proxy.await.unwrap().unwrap();
         let seconds = start.elapsed().as_secs();
@@ -1555,4 +1565,124 @@ async fn the_end_waits_for_the_window_of_the_server() {
         }
         assert_eq!(received, if opened { LENGTH } else { WINDOW });
     }
+}
+
+/// Puts something between a peer and `stream` that has a last word: once `stream` ended, it still sends something to the
+/// peer, and reports whether the peer was there to take it. A socket that closed before resets the connection instead,
+/// and drops what is still on its way to the other side.
+fn last_word(stream: DuplexStream) -> (DuplexStream, tokio::sync::oneshot::Receiver<bool>) {
+    let (near, far) = tokio::io::duplex(256 * 1024);
+    let (report, reported) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut inner_reader, mut inner_writer) = tokio::io::split(stream);
+        let (mut reader, mut writer) = tokio::io::split(far);
+        let forth = async {
+            let _ = tokio::io::copy(&mut reader, &mut inner_writer).await;
+            let _ = inner_writer.shutdown().await;
+            core::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = forth => {}
+            _ = tokio::io::copy(&mut inner_reader, &mut writer) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = report.send(writer.write_all(&[0; 1000]).await.is_ok());
+    });
+    (near, reported)
+}
+
+/// See [`the_last_data_gets_through_a_socket_to_a_server_that_answers`].
+#[tokio::test(start_paused = true)]
+async fn the_last_word_of_the_other_side_is_read() {
+    let (stream, heard) = last_word(scripted(server_config(), |_, _| Duration::ZERO));
+    let client = Client::connect_stream(stream, common::injected_config()).await.unwrap();
+    client.disconnect().await.unwrap();
+    assert!(heard.await.unwrap(), "the client closed at once");
+
+    // The proxy, when the client leaves, and when the server does.
+    for client_leaves in [true, false] {
+        let (heard, mut heards) = mpsc::unbounded_channel();
+        let filter = common::TestFilter {
+            log: std::sync::Arc::default(),
+            alice_key: None,
+            upstream: Box::new(move || {
+                let server = scripted(server_config(), |server, event| {
+                    if matches!(event, ServerEvent::Exec { .. }) {
+                        server
+                            .disconnect(ironssh_pdu::DisconnectReason::BY_APPLICATION, "bye")
+                            .unwrap();
+                    }
+                    Duration::ZERO
+                });
+                let stream = if client_leaves {
+                    let (stream, reported) = last_word(server);
+                    let _ = heard.send(reported);
+                    stream
+                } else {
+                    server
+                };
+                Some(Upstream::new(Box::new(stream), common::injected_config()))
+            }),
+            recorders: std::collections::HashMap::new(),
+        };
+        let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+        let proxy = tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+        let mut client = SlowClient::login(client_end, alice()).await;
+        let channel = client.open_session().await;
+        if client_leaves {
+            client.connector.disconnect("bye").unwrap();
+            client.send().await;
+            assert!(heards.recv().await.unwrap().await.unwrap(), "the proxy closed at once");
+        } else {
+            client.connector.exec(channel, "bye").unwrap();
+            client.send().await;
+            let mut rest = Vec::new();
+            client.stream.read_to_end(&mut rest).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            client
+                .stream
+                .write_all(&[0; 1000])
+                .await
+                .expect("the proxy closed at once");
+        }
+        drop(client);
+        proxy.await.unwrap().unwrap();
+    }
+}
+
+/// Live bug: the client closed the connection right after its last write. A socket then drops what is still on its way, as
+/// soon as the server sends something: the lab's server got nothing of 3 MB that the client had written.
+#[tokio::test]
+async fn the_last_data_gets_through_a_socket_to_a_server_that_answers() {
+    const LENGTH: usize = 900_000;
+
+    common::over_sockets(async || {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let stream = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let mut received = 0;
+        serve_scripted(listener.accept().await?.0, server_config(), move |server, event| {
+            let ServerEvent::Data { channel, data } = event else {
+                return Duration::ZERO;
+            };
+            received += data.len();
+            let _ = report.send(received);
+            if server.send_data(channel, &data[..100]).is_err() {
+                return Duration::ZERO;
+            }
+            Duration::from_millis(5)
+        });
+        let client = Client::connect_stream(stream, common::injected_config()).await.unwrap();
+        let mut channel = client.open_session().await.unwrap();
+        channel.exec("sink").await.unwrap();
+        channel.write(&vec![b'x'; LENGTH]).await.unwrap();
+        client.disconnect().await.unwrap();
+        let mut last = 0;
+        while let Some(length) = reports.recv().await {
+            last = length;
+        }
+        assert_eq!(last, LENGTH);
+        Ok(())
+    })
+    .await;
 }

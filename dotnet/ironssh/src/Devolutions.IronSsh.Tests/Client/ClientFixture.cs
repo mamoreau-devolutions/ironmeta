@@ -79,7 +79,13 @@ internal static class ScriptedServer
         Func<ServerConnector, ServerEvent, Task<bool>> handle, ServerConfig? config = null, int capacity = 256 * 1024)
     {
         var (client, stream) = DuplexStream.Create(capacity);
-        return (client, Task.Run(async () =>
+        return (client, ServeAsync(stream, handle, config));
+    }
+
+    /// <summary>The same on a stream.</summary>
+    public static Task<Exception?> ServeAsync(
+        Stream stream, Func<ServerConnector, ServerEvent, Task<bool>> handle, ServerConfig? config = null) =>
+        Task.Run(async () =>
         {
             await using (stream)
             {
@@ -124,8 +130,7 @@ internal static class ScriptedServer
                     }
                 }
             }
-        }));
-    }
+        });
 
     /// <summary>A client of such a server, whose handler ends the connection by returning false.</summary>
     public static Task<SshClient> ConnectAsync(Func<ServerConnector, ServerEvent, bool> handle) =>

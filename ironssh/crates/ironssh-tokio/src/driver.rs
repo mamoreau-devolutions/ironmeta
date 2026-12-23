@@ -630,9 +630,10 @@ pub(crate) async fn while_moving(
     }
 }
 
-/// Writes `out` at the end of a connection, and closes the stream. What still arrives is read, as the peer may write
-/// before it reads again, and given to `receive`, which may add to the output, and returns whether there is more to come
-/// once the peer sends something else. It is called with nothing first. `moved` is told of each part written or read.
+/// Writes `out` at the end of a connection, closes the stream, and waits for the peer to close it too. What still arrives
+/// is read, as the peer may write before it reads again, and given to `receive`, which may add to the output, and returns
+/// whether there is more to come once the peer sends something else. It is called with nothing first. `moved` is told of
+/// each part written or read.
 pub(crate) async fn write_last<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -666,6 +667,11 @@ pub(crate) async fn write_last<R, W>(
         }
     }
     let _ = writer.shutdown().await;
+    // A socket that closes before it read everything resets the connection, and what was just written may not get there.
+    // `moved` is not told of this: a peer that goes on sending does not hold the connection open.
+    while reading {
+        reading = reader.read(&mut buf).await.is_ok_and(|n| n > 0);
+    }
 }
 
 /// Writes some of `out`, or flushes once it is all written: on a buffered stream (a WebSocket, TLS) unflushed

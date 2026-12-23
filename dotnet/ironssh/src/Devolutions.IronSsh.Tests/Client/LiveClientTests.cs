@@ -19,11 +19,11 @@ namespace Devolutions.IronSsh.Tests.Client;
 /// <summary>The client against a real Windows server; see <see cref="Live"/>.</summary>
 public class LiveClientTests
 {
-    private static readonly AuthMethodKind[] PasswordOnly = [AuthMethodKind.Password];
+    internal static readonly AuthMethodKind[] PasswordOnly = [AuthMethodKind.Password];
 
     private static string User => Live.Require("RDP_USERNAME");
 
-    private static ClientConfig Config(AuthMethodKind[] methods, params UserKey[] keys) => new(
+    internal static ClientConfig Config(AuthMethodKind[] methods, params UserKey[] keys) => new(
         new ClientCredentials(User)
         {
             Password = methods.Contains(AuthMethodKind.Password) ? Live.Require("RDP_PASSWORD") : null,
@@ -54,7 +54,7 @@ public class LiveClientTests
 
     internal static Task<SshClient> ConnectAsync() => ConnectAsync(new SshClientOptions(Config(PasswordOnly)));
 
-    private static async Task CheckAsync(SshClient client)
+    internal static async Task CheckAsync(SshClient client)
     {
         var result = await client.ExecuteAsync("echo ok");
         Assert.Equal(("ok", 0u), (Encoding.UTF8.GetString(result.Output).Trim(), result.Exit.Status));
@@ -89,6 +89,68 @@ public class LiveClientTests
         }
     }
 
+    /// <summary>
+    /// The logins of an application that impersonates a user it may only identify, or the anonymous one: by password, and with
+    /// each key of <c>IRONSSH_TEST_KEYS</c>, if there are any, which it loads as that user too.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified)]
+    [InlineData(WindowsUserKind.Anonymous)]
+    [InlineData(WindowsUserKind.LoggedOn)]
+    public async Task WhileImpersonating(WindowsUserKind kind)
+    {
+        var (host, port) = Live.Server();
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        var files = Environment.GetEnvironmentVariable("IRONSSH_TEST_KEYS") is { Length: > 0 } paths
+            ? paths.Split(Path.PathSeparator).Select(File.ReadAllText).ToArray()
+            : [];
+        List<Func<SshClientOptions>> logins = [() => new(Config(PasswordOnly))];
+        logins.AddRange(files.Select(text => (Func<SshClientOptions>)(() => new(
+            Config([AuthMethodKind.PublicKey], UserKey.Parse(text, null, NativeAlgorithms.Default))))));
+
+        foreach (var login in logins)
+        {
+            // First as the process's user, to load what the thread needs.
+            await using (var first = await ConnectAsync(login()))
+            {
+                await CheckAsync(first);
+            }
+
+            // On the thread that impersonates, as far as the server answers in time.
+            Task<SshClient>? connecting = null;
+            WindowsUser.Run(kind, () =>
+            {
+                connecting = SshClient.ConnectAsync(host, port, login());
+                connecting.Wait(ClientFixture.Limit);
+            });
+            await using (var client = await connecting!)
+            {
+                await CheckAsync(client);
+                client.Rekey();
+                await CheckAsync(client);
+            }
+
+            // On whichever thread, for as long as the connection lasts. The anonymous user has no token to give.
+            if (WindowsUser.GetToken(kind) is { } token)
+            {
+                using (token)
+                {
+                    await WindowsIdentity.RunImpersonatedAsync(token, async () =>
+                    {
+                        await using var client = await SshClient.ConnectAsync(host, port, login());
+                        await CheckAsync(client);
+                        client.Rekey();
+                        await CheckAsync(client);
+                    });
+                }
+            }
+        }
+    }
+
     /// <summary>A certificate made on the spot, as by a proxy, and the key without it, which is refused.</summary>
     [SkippableFact]
     public async Task Certificates()
@@ -109,7 +171,7 @@ public class LiveClientTests
         await CheckAsync(client);
     }
 
-    private static SshKerberosOptions Kerberos(string kdc)
+    internal static SshKerberosOptions Kerberos(string kdc)
     {
         var realm = Live.Require("IRONSSH_TEST_KERBEROS_REALM").ToUpperInvariant();
         var account = User[(User.IndexOf('\\') + 1)..];
@@ -412,7 +474,7 @@ public class LiveClientTests
         Assert.NotEmpty(await sftp.GetRealPathAsync("."));
     }
 
-    private sealed class Injecting(Func<CancellationToken, Task<ProxyUpstream>> connect) : ProxyFilter
+    internal sealed class Injecting(Func<CancellationToken, Task<ProxyUpstream>> connect) : ProxyFilter
     {
         public override async ValueTask<ProxyUpstream?> AuthenticateAsync(
             string userName, AuthAttempt attempt, CancellationToken cancellationToken) =>

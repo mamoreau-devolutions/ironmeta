@@ -27,6 +27,9 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// <summary>Not 0 if something went out since <see cref="IsTakingOutput"/> last looked.</summary>
     private int _hasWritten;
 
+    /// <summary>Nothing more goes out: this only waits for the peer to close the connection.</summary>
+    private volatile bool _isAllWritten;
+
     private Task<int>? _reading;
     private Task? _writing;
 
@@ -127,11 +130,12 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     }
 
     /// <summary>
-    /// Writes what is queued, and drops what comes meanwhile: the peer may write before it reads again. Does not fail.
+    /// Writes what is queued, and drops what comes meanwhile: the peer may write before it reads again. Then waits for the peer to
+    /// close the connection, where it learns that nothing more comes. Does not fail.
     /// </summary>
     public async Task FinishAsync()
     {
-        _ = DrainAsync();
+        var draining = DrainAsync();
         try
         {
             if (_writing is not null)
@@ -140,6 +144,11 @@ internal sealed class RelaySide(Stream stream) : IDisposable
             }
 
             await WriteQueuedAsync().ConfigureAwait(false);
+            _isAllWritten = true;
+            if (await LastWrites.EndWritingAsync(stream).ConfigureAwait(false))
+            {
+                await draining.ConfigureAwait(false);
+            }
         }
         catch (Exception)
         {
@@ -196,7 +205,12 @@ internal sealed class RelaySide(Stream stream) : IDisposable
             while (await (_reading ?? stream.ReadAsync(_buffer).AsTask()).ConfigureAwait(false) != 0)
             {
                 _reading = null;
-                LastWrites?.OnMoved();
+
+                // Then it does not hold the connection open.
+                if (!_isAllWritten)
+                {
+                    LastWrites?.OnMoved();
+                }
             }
         }
         catch (Exception)

@@ -199,7 +199,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   session that last asked for agent forwarding.
 - When one side leaves, what is queued still goes to the other one, however slow it is: it has two minutes in all, but
   not five seconds without any progress. What waits for a window of that side goes out as it opens it. The Tokio and C#
-  clients close within the same limits.
+  clients close within the same limits. After the last write they and the proxy only end their sending half, and read until
+  the peer closes too: a socket that is closed before resets the connection, and drops what is still on its way.
+  `ironssh-async`, which has no timer to limit that, leaves it to its stream, as a WebSocket does.
 - One spawned task per connection owns the stream and the `ClientConnector`. `Client` and `Channel` send it
   commands over an unbounded channel, with a oneshot for each reply; it `select!`s between commands and
   reads. It takes up to 64 commands that already wait before it writes, so small messages share a write.

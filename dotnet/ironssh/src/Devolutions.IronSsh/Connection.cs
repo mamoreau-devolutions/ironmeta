@@ -58,9 +58,13 @@ internal sealed class Connection
     private int _answersInFlight;
     private Task _finished = Task.CompletedTask;
     private Task _closing = Task.CompletedTask;
+    private readonly TaskCompletionSource _readingEnded = CreateSource();
 
     /// <summary>Not null once the connection ended.</summary>
     private LastWrites? _lastWrites;
+
+    /// <summary>After the goodbye; what the server sends then does not hold the connection open.</summary>
+    private bool _isAllWritten;
     private bool _isRunning;
     private bool _isWritingBroken;
     private bool _answered;
@@ -334,7 +338,11 @@ internal sealed class Connection
                     if (_error is not null)
                     {
                         // The end: what still arrives is dropped, as the server may write before it reads again.
-                        _lastWrites?.OnMoved();
+                        if (!_isAllWritten)
+                        {
+                            _lastWrites?.OnMoved();
+                        }
+
                         continue;
                     }
 
@@ -359,6 +367,8 @@ internal sealed class Connection
         {
             End(e);
         }
+
+        _readingEnded.TrySetResult();
     }
 
     /// <summary>What to wait for before the server is read again, if it is far behind with the answers it asked for.</summary>
@@ -434,6 +444,7 @@ internal sealed class Connection
                 }
                 else if (isLast)
                 {
+                    await WaitForTheServerToCloseAsync().ConfigureAwait(false);
                     break;
                 }
                 else
@@ -457,6 +468,26 @@ internal sealed class Connection
 
         // Ends the reading too.
         await DisposeStreamAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// After the goodbye. The server closes the connection then; until it does, or for the time that a server which takes nothing
+    /// gets, what it sends is read: see <see cref="LastWrites.EndWritingAsync"/>.
+    /// </summary>
+    private async Task WaitForTheServerToCloseAsync()
+    {
+        LastWrites? lastWrites;
+        lock (Gate)
+        {
+            _isAllWritten = true;
+            lastWrites = _error is { Error: SshError.Closed } ? _lastWrites : null;
+        }
+
+        if (lastWrites is not null)
+        {
+            await LastWrites.EndWritingAsync(_stream).ConfigureAwait(false);
+            await lastWrites.WaitAsync(_readingEnded.Task, _givingUp.Token).ConfigureAwait(false);
+        }
     }
 
     private async Task DisposeStreamAsync()

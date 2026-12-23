@@ -130,6 +130,7 @@ certificate comes from a private authority needs that one in `KdcCertificateAuth
 Windows refuses elliptic curve keys, even temporary ones, to a thread that impersonates a user it may only identify (in a process
 without the privilege to impersonate) or the anonymous one. They are used as the process, so the caller may impersonate anyone
 to log in with a password or a key. The login of `UseCurrentUser` is that user's, and needs more than an identification.
+.NET opens the libraries of the application as the user of the thread as well: load them before, as with a first connection.
 
 ## Limits against hostile clients
 

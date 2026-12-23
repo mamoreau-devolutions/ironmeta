@@ -123,9 +123,13 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   Then each key exchange method the server offers (`mlkem768x25519-sha256` needs OpenSSH 9.9, `sntrup761x25519-sha512@openssh.com` 8.5;
   `IRONSSH_TEST_EXPECT_KEX` lists methods that must be among them), and `zlib@openssh.com` compression
   over 400 KB of command output.
+- `ironssh-tokio`'s `tests/live_endings.rs`: how things end with a Windows server, straight and through the proxy, with the
+  bytes compared: commands that print up to 9 MB and exit at once, 24 MB copied both ways by a slow reader under new keys,
+  4 MB of input up to its end, and clients that leave in the middle, after which no command of theirs may be left.
 
 ```sh
 IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-pdu -p ironssh-crypto -p ironssh-connector -p ironssh-tokio --test live
+IRONSSH_TEST_SERVER=ssh.example.test cargo test -p ironssh-tokio --test live_endings
 ```
 
 ### Against the OpenSSH tools
