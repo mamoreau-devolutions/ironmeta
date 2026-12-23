@@ -885,6 +885,10 @@ impl WinRmClient {
                             keeps_answers.store(false, Ordering::Relaxed);
                             return Err(error);
                         }
+                        // Not used again: with the next request on it, the server would forget this one, and run the lost
+                        // original if that still arrives.
+                        self.broken = true;
+                        self.stream = Box::new(tokio::io::empty());
                         Ok(answer)
                     }
                     None => Err(error),

@@ -4,8 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ironwmi_proxy::{AllowAll, WinRmProxy};
 use ironwmi_server::{CredSspService, Repository, RobustConnections, ServerConfig, WinRmServer};
@@ -119,11 +120,17 @@ async fn proxy(way: Way, upstream: WinRmConnector) -> Host {
     })
 }
 
-/// The network between a client and a host: it loses the answer, and the connection, as many times as it is told.
+/// A request that did not arrive yet, and the connection to the host that it is on.
+type Held = (TcpStream, Vec<u8>);
+
+/// The network between a client and a host: it loses the answer, and the connection, as many times as it is told. Or it loses
+/// the connection before a request arrives, and [`Network::release`] brings that to the host later.
 #[derive(Clone, Default)]
 struct Network {
     losses: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
+    holds: Arc<AtomicBool>,
+    held: Arc<Mutex<Option<Held>>>,
 }
 
 impl Network {
@@ -137,6 +144,15 @@ impl Network {
             loop {
                 tokio::select! {
                     count = far.read(&mut up) => match count {
+                        Ok(count @ 1..) if count > 1000 && self.holds.swap(false, Ordering::SeqCst) => {
+                            let mut request = up[..count].to_vec();
+                            let quiet = Duration::from_millis(200);
+                            while let Ok(Ok(count @ 1..)) = tokio::time::timeout(quiet, far.read(&mut up)).await {
+                                request.extend_from_slice(&up[..count]);
+                            }
+                            *self.held.lock().unwrap() = Some((server, request));
+                            return;
+                        }
                         Ok(count @ 1..) if server.write_all(&up[..count]).await.is_ok() => {
                             // Not the answers of the authentication.
                             is_authenticated |= count > 1000;
@@ -159,6 +175,14 @@ impl Network {
             }
         });
         Ok(UpstreamStream::plain(near))
+    }
+
+    /// The request that was on its way arrives, and the host answers it.
+    async fn release(&self) {
+        let (mut server, request) = self.held.lock().unwrap().take().expect("a request");
+        server.write_all(&request).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(20), server.read(&mut [0; 1024])).await;
+        assert!(answer.expect("no answer").is_ok_and(|count| count > 0));
     }
 }
 
@@ -245,8 +269,29 @@ async fn a_lost_answer_is_asked_for_again() {
         }
         assert_eq!(network.losses.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 4, "{way:?}");
-        assert_eq!(network.connections.load(Ordering::SeqCst), 5, "{way:?}");
+        // The first one, one for each loss, and one after "2": the one that brought a repeated answer is not used again.
+        assert_eq!(network.connections.load(Ordering::SeqCst), 6, "{way:?}");
         assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 1);
+    }
+}
+
+// The connection is lost before the server read the request, which arrives after the client has the answer of its repetition,
+// and another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_arrives_late_does_not_run_again() {
+    for way in WAYS {
+        let calls = Arc::default();
+        let network = Network::default();
+        let server = server(way, true, &calls).await;
+        let connector = connector(way, &server, &network).with_robust_connections();
+        let mut client = connector.connect(NAMESPACE).await.unwrap();
+        assert_eq!(create(&mut client).await.unwrap(), "1", "{way:?}");
+        network.holds.store(true, Ordering::SeqCst);
+        assert_eq!(create(&mut client).await.unwrap(), "2", "{way:?}");
+        assert_eq!(create(&mut client).await.unwrap(), "3", "{way:?}");
+        network.release().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "{way:?}");
+        assert_eq!(create(&mut client).await.unwrap(), "4", "{way:?}");
     }
 }
 

@@ -1,18 +1,22 @@
 //! Robust connections ([MS-WSMV] 3.1.4.1.39): the requests that go on without their connection, and the answers kept for the
 //! clients that come back for them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use ironwmi_wsman::robust::{RETENTION, RobustOperation};
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use crate::{ClientIdentity, Session};
 
 /// The most requests of one client that are kept without a connection. The one that lost its connection first goes first.
 const MAX_LOST: usize = 64;
+
+/// The most finished requests to know, of all clients. The oldest goes first.
+const MAX_ENDED: usize = 16 * 1024;
 
 /// The requests that outlive their connection, of all the connections of a server: those whose client gives them an
 /// `OperationID` ([MS-WSMV] 3.1.4.1.39). When the connection is lost, the request goes on, and its answer is kept for the
@@ -64,7 +68,8 @@ impl RobustConnections {
         table.links += 1;
         let link = table.links;
         let known = table.operations.get(&key).map(Arc::clone);
-        if known.is_some() && !operation.is_repeated {
+        table.forget_ended(self.table.retention);
+        if !operation.is_repeated && (known.is_some() || table.ended.contains_key(&key)) {
             return Begun::Refused;
         }
         let is_known = known.is_some();
@@ -86,7 +91,7 @@ impl RobustConnections {
 pub(crate) enum Begun {
     New(Link),
     Known(Link),
-    /// A new request with the number of another one.
+    /// A new request with the number of another one: of one that goes on, or that ended lately.
     Refused,
 }
 
@@ -110,8 +115,35 @@ impl Table {
 #[derive(Default)]
 struct Operations {
     operations: HashMap<Key, Arc<watch::Sender<State>>>,
+    /// The operations that ended, for as long as an answer would be kept. A request that was on its way when its connection was
+    /// lost may arrive after its repetition, and even after the client has the answer: it must not run again.
+    ended: HashMap<Key, Instant>,
+    endings: VecDeque<(Key, Instant)>,
     /// How many times a connection got an operation, which numbers them.
     links: u64,
+}
+
+impl Operations {
+    fn end(&mut self, key: &Key, retention: Duration) {
+        if self.operations.remove(key).is_some() {
+            let now = Instant::now();
+            self.ended.insert(key.clone(), now);
+            self.endings.push_back((key.clone(), now));
+            self.forget_ended(retention);
+        }
+    }
+
+    fn forget_ended(&mut self, retention: Duration) {
+        while let Some((_, time)) = self.endings.front()
+            && (self.endings.len() > MAX_ENDED || time.elapsed() > retention)
+            && let Some((key, time)) = self.endings.pop_front()
+        {
+            // Not if it was repeated too late, ran, and ended again.
+            if self.ended.get(&key) == Some(&time) {
+                self.ended.remove(&key);
+            }
+        }
+    }
 }
 
 /// An operation.
@@ -191,9 +223,10 @@ impl Link {
     /// The client has the answer: it sent another request over the same connection.
     pub(crate) fn forget(self) {
         if let Some(table) = self.table.upgrade() {
+            let retention = table.retention;
             let mut table = table.lock();
             if self.state.borrow().link == Some(self.link) {
-                table.operations.remove(&self.key);
+                table.end(&self.key, retention);
             }
         }
     }
@@ -341,7 +374,7 @@ mod tests {
         let robust = RobustConnections::new();
         for ends in [0, 1, 2] {
             let robust = RobustConnections::clone(&robust);
-            let (link, service) = start(&robust, "alice", "1");
+            let (link, service) = start(&robust, "alice", &format!("{ends}"));
             tokio::task::yield_now().await;
             match ends {
                 0 => link.forget(),
@@ -369,6 +402,33 @@ mod tests {
                 .await
                 .expect("still running");
         }
+    }
+
+    // A request that was on its way when its connection was lost may arrive after its repetition was answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_request_is_not_new() {
+        let begin = |robust: &RobustConnections, user, id: &str, is_repeated| {
+            robust.begin(&client(user), &operation(id, is_repeated))
+        };
+        let robust = RobustConnections::new();
+        start(&robust, "alice", "1").0.forget();
+        assert!(matches!(begin(&robust, "alice", "1", false), Begun::Refused));
+        assert!(matches!(begin(&robust, "bob", "1", false), Begun::New(_)));
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        // Repeated once more, it runs, and counts from then on.
+        assert!(again(&robust, "alice", "1").is_none());
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert!(matches!(begin(&robust, "alice", "1", false), Begun::Refused));
+        tokio::time::sleep(RETENTION).await;
+        start(&robust, "alice", "1").0.forget();
+        assert_eq!(robust.table.lock().ended.len(), 1);
+
+        for i in 0..MAX_ENDED {
+            start(&robust, "alice", &format!("a{i}")).0.forget();
+        }
+        assert_eq!(robust.table.lock().endings.len(), MAX_ENDED);
+        assert_eq!(robust.table.lock().ended.len(), MAX_ENDED);
+        start(&robust, "alice", "1").0.forget();
     }
 
     // A service that panics is no reason to wait for ever.
