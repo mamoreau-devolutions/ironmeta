@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Net;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
@@ -317,13 +319,13 @@ public sealed class WindowsLoginTests
         // Windows does not check such an account until it is used.
         using var process = WindowsIdentity.GetCurrent();
         var names = new HashSet<string> { IronSql.CurrentUser.Name(process) };
-        foreach (var account in new[] { "alice", "bob" })
+        foreach (var account in Logons.Accounts)
         {
-            using var token = LogOnForNetwork(account, "EXAMPLE", "x");
+            using var token = WindowsUser.LogOn(account);
             using var identity = new WindowsIdentity(token.DangerousGetHandle());
             Assert.Equal(process.User, identity.User);
-            Assert.True(names.Add(IronSql.CurrentUser.Name(identity)), account);
-            Assert.False(names.Add(IronSql.CurrentUser.Name(identity)), account);
+            Assert.True(names.Add(IronSql.CurrentUser.Name(identity)), account.UserName);
+            Assert.False(names.Add(IronSql.CurrentUser.Name(identity)), account.UserName);
         }
     }
 
@@ -343,20 +345,11 @@ public sealed class WindowsLoginTests
             throw new SkipException("only Windows has a current user");
         }
 
-        var account = Environment.GetEnvironmentVariable("RDP_USERNAME")!.Split('\\', 2);
-        Skip.If(account.Length != 2, "RDP_USERNAME has no domain");
-        using var token = LogOnForNetwork(account[1], account[0], Environment.GetEnvironmentVariable("RDP_PASSWORD")!);
+        var account = Logons.Lab();
+        Skip.If(account is null, "RDP_USERNAME has no domain");
+        using var token = WindowsUser.LogOn(account);
         var name = AskNameAs(token, settings);
-        Assert.True(name.EndsWith($@"\{account[1]}", StringComparison.OrdinalIgnoreCase), "another user logged in");
-    }
-
-    private static SafeAccessTokenHandle LogOnForNetwork(string user, string domain, string password)
-    {
-        const int NewCredentials = 9;
-        const int WinNt50 = 3;
-        return LogonUserW(user, domain, password, NewCredentials, WinNt50, out var token)
-            ? token
-            : throw new Win32Exception();
+        Assert.True(name.EndsWith($@"\{account.UserName}", StringComparison.OrdinalIgnoreCase), "another user logged in");
     }
 
     [SupportedOSPlatform("windows")]
@@ -462,11 +455,35 @@ public sealed class WindowsLoginTests
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern nint GetCurrentThread();
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+    /// <summary>The accounts that the tests log on with. Apart from the tests, whose static constructor does more.</summary>
+    internal static class Logons
+    {
+        /// <summary>For <see cref="Tells_apart_the_accounts_for_the_network"/>.</summary>
+        public static readonly NetworkCredential[] Accounts = [new("alice", "x", "EXAMPLE"), new("bob", "x", "EXAMPLE")];
+
+        /// <summary>Before any test makes a key: see <see cref="WindowsUser.LogOn"/>.</summary>
+        [ModuleInitializer]
+        internal static void Prepare()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return;
+            }
+
+            WindowsUser.Prepare([.. Accounts.Select(account => (account, 0))]);
+            if (Environment.GetEnvironmentVariable("IRONSQL_LAB_SERVER") is { Length: > 0 } && Lab() is { } lab)
+            {
+                WindowsUser.Prepare((lab, 0));
+            }
+        }
+
+        /// <summary>The lab's account; null without one, or without its domain.</summary>
+        public static NetworkCredential? Lab() =>
+            Environment.GetEnvironmentVariable("RDP_USERNAME")?.Split('\\', 2) is [var domain, var user]
+            && Environment.GetEnvironmentVariable("RDP_PASSWORD") is { } password
+                ? new NetworkCredential(user, password, domain)
+                : null;
+    }
 
     internal sealed class Factory(Func<ClientSecurityOptions, ISecurityContext> create) : ISecurityContextFactory
     {
