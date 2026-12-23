@@ -26,7 +26,13 @@ pub(crate) async fn connect(config: &Config) -> io::Result<BoxedStream> {
     loop {
         // Tokio opens it with the impersonation level Identification: whoever owns the pipe may know who the user
         // is, and no more. The login happens inside TDS.
-        match ClientOptions::new().open(&path) {
+        // Windows logs in to the computer of a remote pipe as the user of the thread.
+        let open = || ClientOptions::new().open(&path);
+        let opened = match config.windows_user() {
+            Some(user) => user.run(open).map_err(io::Error::other)?,
+            None => open(),
+        };
+        match opened {
             Ok(pipe) => return Ok(BoxedStream::new(pipe)),
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => tokio::time::sleep(RETRY_DELAY).await,
             Err(error) => return Err(io::Error::new(error.kind(), format!("named pipe {path}: {error}"))),

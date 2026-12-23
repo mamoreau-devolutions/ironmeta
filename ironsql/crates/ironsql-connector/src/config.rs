@@ -10,7 +10,7 @@ use crate::entra::{EntraCredentials, EntraMethod};
 use ironsql_pdu::token::RoutingInfo;
 
 use crate::column_encryption::ColumnEncryption;
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, WindowsUser};
 
 /// Default TCP port of the default SQL Server instance.
 pub const DEFAULT_PORT: u16 = 1433;
@@ -335,6 +335,10 @@ pub struct Config {
     /// encrypted columns and encrypts the parameters of encrypted columns with the column encryption keys its key
     /// store providers decrypt.
     pub column_encryption: Option<ColumnEncryption>,
+    /// Whom [`SspiCredentials`] without a user name stand for. `None` is the user of the thread that starts the
+    /// connection: the clients ask once ([`Config::keep_current_user`]), and log in as that user again when they
+    /// reconnect.
+    pub current_user: Option<WindowsUser>,
 }
 
 impl Default for Config {
@@ -365,6 +369,7 @@ impl Default for Config {
             multi_subnet_failover: false,
             features: Features::default(),
             column_encryption: None,
+            current_user: None,
         }
     }
 }
@@ -376,6 +381,26 @@ fn default_workstation_id() -> String {
 }
 
 impl Config {
+    /// When the login is for the current Windows user, notes who that is now ([`Config::current_user`]), unless it was
+    /// done: later, another thread may go on with the connection, or this one may run as another user.
+    pub fn keep_current_user(&mut self) -> ConnectorResult<()> {
+        if let Credentials::Sspi(credentials) = &self.credentials
+            && credentials.username.is_empty()
+            && self.current_user.is_none()
+        {
+            self.current_user = WindowsUser::current()?;
+        }
+        Ok(())
+    }
+
+    /// The Windows user to log in as, once [`Config::keep_current_user`] noted them.
+    pub fn windows_user(&self) -> Option<&WindowsUser> {
+        match &self.credentials {
+            Credentials::Sspi(credentials) if credentials.username.is_empty() => self.current_user.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Points the configuration at the server a routing ENVCHANGE names: its host and port, and its database with
     /// Enhanced Routing. The TLS server name and SPN follow the new host.
     pub fn follow_routing(&mut self, routing: &RoutingInfo) {

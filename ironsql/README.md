@@ -30,6 +30,9 @@ sans-I/O, and the I/O layer is a thin driver on top.
   `MSSQLSvc/<fqdn>:<instance>` for named instances. With sspi-rs, Kerberos reaches the KDC over TCP, UDP or a
   KDC proxy ([MS-KKDCP], `KDC Proxy=https://gateway.example.com/KdcProxy`, with an optional
   `KDC Proxy Certificate` for a private CA, and `KDC Proxy Exclude System Roots=true` to trust only that CA)
+- **The current Windows user** is the one of the thread that starts a connection or asks a pool for one, impersonated or
+  not. All the logins of that connection are theirs, whichever thread goes on with it: redirections, retries, and
+  session recovery later. A pool only gives it to that user.
 - **Connection resiliency**: a connection the server closed while idle (failover, network outage, idle
   timeout) is replaced before the next request, with its database, language and SET options restored through
   session recovery (`ConnectRetryCount`, `ConnectRetryInterval`), starting again from the server named in the

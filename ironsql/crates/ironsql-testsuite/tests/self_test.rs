@@ -2384,29 +2384,95 @@ impl Authenticator for AnyWindowsUser {
     }
 }
 
-/// Runs the thread as the anonymous user until it is dropped.
+/// Runs the thread as another user until it is dropped.
 #[cfg(windows)]
-struct Anonymous;
+struct Impersonated;
 
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "impersonation")]
 mod impersonation {
+    use core::ptr;
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn ImpersonateAnonymousToken(thread: isize) -> i32;
+        fn ImpersonateLoggedOnUser(token: isize) -> i32;
+        fn LogonUserW(
+            user: *const u16,
+            domain: *const u16,
+            password: *const u16,
+            logon_type: u32,
+            provider: u32,
+            token: *mut isize,
+        ) -> i32;
+        fn OpenThreadToken(thread: isize, access: u32, as_self: i32, token: *mut isize) -> i32;
+        fn GetTokenInformation(token: isize, class: i32, data: *mut u32, size: u32, len: *mut u32) -> i32;
         fn RevertToSelf() -> i32;
     }
 
-    impl super::Anonymous {
-        pub(super) fn impersonate() -> Self {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const IMPERSONATION: u32 = 2;
+
+    /// How far the thread may act as the user it impersonates.
+    fn level() -> u32 {
+        const CURRENT_THREAD: isize = -2;
+        const TOKEN_QUERY: u32 = 8;
+        const TOKEN_IMPERSONATION_LEVEL: i32 = 9;
+        let (mut token, mut level, mut len) = (0, 0, 0);
+        // SAFETY: the pseudo handle of this thread, and a valid pointer.
+        let opened = unsafe { OpenThreadToken(CURRENT_THREAD, TOKEN_QUERY, 1, &mut token) };
+        assert_ne!(opened, 0);
+        // SAFETY: the level is 4 bytes, as large as the size says.
+        let read = unsafe { GetTokenInformation(token, TOKEN_IMPERSONATION_LEVEL, &mut level, 4, &mut len) };
+        assert_ne!(read, 0);
+        // SAFETY: the token is open, and closed once.
+        assert_ne!(unsafe { CloseHandle(token) }, 0);
+        level
+    }
+
+    impl super::Impersonated {
+        pub(super) fn anonymous() -> Self {
             const CURRENT_THREAD: isize = -2;
             // SAFETY: the pseudo handle of this thread.
             assert_ne!(unsafe { ImpersonateAnonymousToken(CURRENT_THREAD) }, 0);
             Self
         }
+
+        /// The user who runs the tests, but `EXAMPLE\user` for servers, as with `runas /netonly`: Windows does not check
+        /// the password. `None` when Windows only lets this process know who they are, not act as them: it takes the
+        /// privilege of services and of elevated administrators.
+        pub(super) fn for_network(user: &str, password: &str) -> Option<Self> {
+            const NEW_CREDENTIALS: u32 = 9;
+            const WINNT50: u32 = 3;
+            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+            let (user, domain, password) = (wide(user), wide("EXAMPLE"), wide(password));
+            let mut token = 0;
+            // SAFETY: the strings end with a NUL, and all pointers are valid for the call.
+            let logged_on = unsafe {
+                LogonUserW(
+                    user.as_ptr(),
+                    domain.as_ptr(),
+                    password.as_ptr(),
+                    NEW_CREDENTIALS,
+                    WINNT50,
+                    ptr::from_mut(&mut token),
+                )
+            };
+            assert_ne!(logged_on, 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: the token is open.
+            assert_ne!(unsafe { ImpersonateLoggedOnUser(token) }, 0);
+            // SAFETY: it is closed once; the thread has its own.
+            assert_ne!(unsafe { CloseHandle(token) }, 0);
+            let impersonated = Self;
+            (level() >= IMPERSONATION).then_some(impersonated)
+        }
     }
 
-    impl Drop for super::Anonymous {
+    impl Drop for super::Impersonated {
         fn drop(&mut self) {
             // SAFETY: no arguments.
             assert_ne!(unsafe { RevertToSelf() }, 0);
@@ -2414,8 +2480,82 @@ mod impersonation {
     }
 }
 
-/// An application that impersonates its users: the connections of one do not go to another, from the pool or by
-/// recovering a session.
+/// A server of the Windows user `EXAMPLE\alice` alone, and how the current user logs in to it.
+#[cfg(windows)]
+async fn alice_only(mars: bool) -> (ServerHandle, Config) {
+    let mut handler = Mock::new(|session, _| vec![Reply::scalar("spid", i32::from(session.id()))]);
+    handler.authenticator = Some(Box::new(|| Box::new(NtlmAcceptor::new(Arc::default()))));
+    let server = start_on_sockets(handler).await;
+    let mut config = config(&server, EncryptionMode::On);
+    config.credentials = Credentials::Sspi(SspiCredentials {
+        package: SspiPackage::Ntlm,
+        ..SspiCredentials::default()
+    });
+    config.connect_retry_count = 1;
+    config.mars = mars;
+    (server, config)
+}
+
+/// A connection is that of the user who opened it, also when it is made again after the thread stopped impersonating
+/// them, or while it impersonates another.
+#[cfg(windows)]
+#[tokio::test]
+async fn reconnects_as_the_user_who_connected() {
+    let (server, config) = alice_only(false).await;
+    // Whoever runs the tests has no account there.
+    assert!(dial(config.clone()).await.is_err());
+
+    let mut client = {
+        let Some(_alice) = Impersonated::for_network("alice", PASSWORD) else {
+            // Skipped.
+            return;
+        };
+        dial(config).await.unwrap()
+    };
+    let first = scalar_i32(&mut client, "SPID").await;
+    outage(&server).await;
+    let second = scalar_i32(&mut client, "SPID").await;
+    assert_ne!(second, first);
+    outage(&server).await;
+    let _bob = Impersonated::for_network("bob", "x");
+    assert_ne!(scalar_i32(&mut client, "SPID").await, second);
+    assert_eq!(client.reconnections(), 2);
+}
+
+/// A pool connects as the user who asked, not as the one the thread runs as once there is room.
+#[cfg(windows)]
+#[tokio::test]
+async fn pool_connects_as_the_user_who_asked() {
+    use core::task::{Context, Waker};
+
+    let (_server, config) = alice_only(true).await;
+    let options = PoolOptions {
+        max_size: 1,
+        ..PoolOptions::default()
+    };
+    let pool = Pool::new(config, options);
+    let taken = {
+        let Some(_alice) = Impersonated::for_network("alice", PASSWORD) else {
+            // Skipped.
+            return;
+        };
+        pool.get().await.unwrap()
+    };
+    let mut waiting = Box::pin(pool.get());
+    {
+        let _alice = Impersonated::for_network("alice", PASSWORD);
+        let polled = waiting.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(polled.is_pending());
+    }
+    drop(taken);
+    let mut client = waiting.await.unwrap();
+    scalar_i32(&mut client, "SPID").await;
+    drop(client);
+    // The one at rest is not for whoever runs the tests.
+    assert!(pool.get().await.is_err());
+}
+
+/// An application that impersonates its users: the connections of one do not go to another from the pool.
 #[cfg(windows)]
 #[tokio::test]
 async fn connections_of_the_current_user_stay_theirs() {
@@ -2435,12 +2575,6 @@ async fn connections_of_the_current_user_stay_theirs() {
 
     let mut client = pool.get().await.unwrap();
     let spid = scalar_i32(&mut client, "SPID").await;
-    assert!(client.is_recoverable());
-    {
-        let _anonymous = Anonymous::impersonate();
-        assert!(!client.is_recoverable());
-    }
-    assert!(client.is_recoverable());
     drop(client);
 
     // The same user gets the same connection.
@@ -2450,8 +2584,9 @@ async fn connections_of_the_current_user_stay_theirs() {
 
     // Another user does not, whether they can log in or not, and it makes room for theirs.
     {
-        let _anonymous = Anonymous::impersonate();
+        let _anonymous = Impersonated::anonymous();
         if let Ok(mut other) = pool.get().await {
+            assert!(other.connection_info().belongs_to_current_user());
             assert_ne!(scalar_i32(&mut other, "SPID").await, spid);
         }
         assert!(pool.status().open <= 1);

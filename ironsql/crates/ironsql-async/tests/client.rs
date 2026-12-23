@@ -1223,8 +1223,8 @@ async fn endless_login_response_is_refused() {
     assert!(matches!(error, Error::Protocol(_)), "{error:?}");
 }
 
-/// An application that impersonates its users: the connections of one do not go to another, from the pool or by
-/// recovering a session.
+/// An application that impersonates its users: the connections of one do not go to another from the pool, and stay those of
+/// the user who opened them.
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "impersonation")]
 #[tokio::test]
@@ -1272,7 +1272,7 @@ async fn connections_of_the_current_user_stay_theirs() {
     // SAFETY: no arguments.
     assert_ne!(unsafe { RevertToSelf() }, 0);
 
-    assert!(!recoverable);
+    assert!(recoverable);
     assert_ne!(other.as_ref(), Some(&spid));
     let mut client = pool.get().await.unwrap();
     assert_ne!(scalar(&mut client, "SPID").await, spid);

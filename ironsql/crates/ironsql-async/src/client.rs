@@ -193,7 +193,12 @@ impl Client {
     ///
     /// Each TDS packet is a write of its own. On a TCP socket, set `TCP_NODELAY`: with Nagle's algorithm, the packets of a
     /// request wait for the server's delayed acknowledgements.
-    pub async fn connect<S: Stream + 'static>(stream: S, config: Config, options: ConnectOptions<'_>) -> Result<Self> {
+    pub async fn connect<S: Stream + 'static>(
+        stream: S,
+        mut config: Config,
+        options: ConnectOptions<'_>,
+    ) -> Result<Self> {
+        config.keep_current_user()?;
         let (mut io, info) = handshake(Box::new(stream), &config, options, None).await?;
         let decoder = decoder_for(&info);
         // With MARS, SMP starts once the login completes ([MC-SMP] 2.1).
@@ -359,6 +364,7 @@ impl Client {
         F: FnMut(&Config) -> Fut,
         Fut: Future<Output = Result<S>>,
     {
+        config.keep_current_user()?;
         let mut redirections = 0u8;
         loop {
             let stream = open(&config).await?;
@@ -644,8 +650,8 @@ impl Client {
 
     /// `true` when [`Client::recover`] can restore the session on a new connection: the server closed this one
     /// while it was idle ([`Client::check_alive`]) or it still works, the server supports session recovery and
-    /// marked the session state recoverable, and no transaction is open. MARS connections are not recovered, nor those
-    /// of a Windows user who is no longer the current one.
+    /// marked the session state recoverable, and no transaction is open. MARS connections are not recovered. One of
+    /// the current Windows user logs in again as the user it was opened for.
     ///
     /// A connection that failed while in use is not: the end of its last response, which may have changed the
     /// session, could be missing.
@@ -655,8 +661,6 @@ impl Client {
             && !self.has_pending_response()
             && self.transaction.get() == 0
             && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
-            // An application may impersonate its users: another one must not get this session.
-            && self.info.belongs_to_current_user()
     }
 
     /// Replaces the connection with one over `stream`, which the caller opened to the same server (or through the
@@ -684,9 +688,6 @@ impl Client {
             .feature_data()
             .map_err(|error| Error::Protocol(error.to_string()))?;
         let (io, info) = handshake(Box::new(stream), &self.config, options, Some(&data)).await?;
-        if info.windows_user != self.info.windows_user {
-            return Err(Error::Closed);
-        }
         if info.tds_version() != self.info.tds_version() {
             // [MS-TDS] 2.2.6.4: the recovered connection keeps the TDS version.
             return Err(Error::Protocol(String::from(

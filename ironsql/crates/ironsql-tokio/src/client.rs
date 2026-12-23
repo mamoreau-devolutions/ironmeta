@@ -131,11 +131,12 @@ impl Client {
         with_connect_timeout(timeout, Self::connect_inner(config, &mut token_provider)).await
     }
 
-    async fn connect_inner<F, Fut>(config: Config, token_provider: &mut F) -> Result<Self>
+    async fn connect_inner<F, Fut>(mut config: Config, token_provider: &mut F) -> Result<Self>
     where
         F: FnMut(FedAuthInfo) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
+        config.keep_current_user()?;
         let unrouted = Arc::new(config.clone());
         let (io, info, config) = establish(config, token_provider, None).await?;
         Self::from_established(io, info, config, unrouted)
@@ -233,8 +234,8 @@ impl Client {
 
     /// `true` when a dead connection would be replaced before the next request, with its session restored:
     /// reconnection is on (`ConnectRetryCount`), the server supports session recovery and marked the session
-    /// state recoverable, and no transaction is open. MARS connections are not recovered, nor those of a Windows
-    /// user who is no longer the current one.
+    /// state recoverable, and no transaction is open. MARS connections are not recovered. One of
+    /// the current Windows user logs in again as the user it was opened for.
     pub fn is_recoverable(&self) -> bool {
         self.mux.is_none()
             && self.config.connect_retry_count > 0
@@ -242,8 +243,6 @@ impl Client {
             // The token callback is not kept.
             && self.config.credentials.fed_auth_workflow().is_none()
             && self.recovery.as_ref().is_some_and(SessionRecovery::is_recoverable)
-            // An application may impersonate its users: another one must not get this session.
-            && self.info.belongs_to_current_user()
     }
 
     /// Before a request: when the connection was closed while idle, opens a new one and restores the session
@@ -294,9 +293,6 @@ impl Client {
                     continue;
                 }
             };
-            if info.windows_user != self.info.windows_user {
-                return Err(Error::Closed);
-            }
             if info.tds_version() != self.info.tds_version() {
                 // [MS-TDS] 2.2.6.4: the recovered connection must keep the TDS version.
                 return Err(Error::Protocol(String::from(
@@ -981,6 +977,7 @@ where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
+    config.keep_current_user()?;
     let mut redirections = 0u8;
     loop {
         let (stream, port) = open(&config).await?;
@@ -1050,7 +1047,7 @@ where
 /// Runs the connection sequence over a fresh stream.
 pub(crate) async fn handshake<F, Fut>(
     tcp: BoxedStream,
-    config: Config,
+    mut config: Config,
     port: Option<u16>,
     token_provider: &mut F,
     recovery: Option<&[u8]>,
@@ -1059,6 +1056,7 @@ where
     F: FnMut(FedAuthInfo) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
+    config.keep_current_user()?;
     let ca_certificate = match &config.server_certificate {
         Some(path) => Some(tokio::fs::read(path).await?),
         None => None,

@@ -108,6 +108,11 @@ impl ConnectionResult {
         self.windows_user.as_ref().is_none_or(WindowsUser::is_current)
     }
 
+    /// As [`ConnectionResult::belongs_to_current_user`], for `user`, who was the current one at some point.
+    pub fn belongs_to(&self, user: Option<&WindowsUser>) -> bool {
+        self.windows_user.is_none() || self.windows_user.as_ref() == user
+    }
+
     /// The acknowledgement data of a feature, if the server acknowledged it.
     pub fn feature(&self, id: u8) -> Option<&[u8]> {
         self.features.iter().find(|f| f.id == id).map(|f| f.data.as_slice())
@@ -563,12 +568,18 @@ impl ClientConnector {
                     let Some(spn) = spns.next() else {
                         return Err(ConnectorError::InvalidState("no SPN to authenticate to"));
                     };
-                    let mut session = SspiSession::new(
-                        credentials,
-                        spn.clone(),
-                        &config.workstation_id,
-                        Arc::clone(&self.network),
-                    )?;
+                    let start = || {
+                        SspiSession::new(
+                            credentials,
+                            spn.clone(),
+                            &config.workstation_id,
+                            Arc::clone(&self.network),
+                        )
+                    };
+                    let mut session = match config.windows_user() {
+                        Some(user) => user.run(start)??,
+                        None => start()?,
+                    };
                     if credentials.channel_binding
                         && let Some(hash) = &self.channel_binding
                     {

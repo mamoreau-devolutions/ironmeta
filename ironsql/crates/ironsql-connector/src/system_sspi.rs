@@ -8,14 +8,16 @@
 
 #![expect(unsafe_code, reason = "calls into secur32.dll")]
 
+use core::marker::PhantomData;
 use core::ptr;
 use std::collections::HashMap;
 use std::hash::RandomState;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_TOKEN, GetLastError, HANDLE, LUID, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE,
-    SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED,
+    ERROR_NO_TOKEN, GetLastError, HANDLE, LUID, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED,
+    SEC_I_CONTINUE_NEEDED,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, CompleteAuthToken, DeleteSecurityContext, FreeContextBuffer, FreeCredentialsHandle,
@@ -25,10 +27,13 @@ use windows_sys::Win32::Security::Authentication::Identity::{
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenStatistics, TokenUser,
+    GetLengthSid, GetTokenInformation, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenStatistics,
+    TokenUser,
 };
 use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
+};
 
 use crate::config::{SspiCredentials, SspiPackage};
 use crate::{ConnectorError, ConnectorResult, WindowsUser};
@@ -46,7 +51,7 @@ impl SystemContext {
     pub(crate) fn new(credentials: &SspiCredentials, target: &str) -> ConnectorResult<Self> {
         Ok(Self {
             user: if credentials.username.is_empty() {
-                Some(WindowsUser::current()?)
+                WindowsUser::current()?
             } else {
                 None
             },
@@ -176,6 +181,7 @@ impl Drop for SystemContext {
 
 /// What the token of a thread says about its user.
 pub(crate) struct CurrentToken {
+    pub(crate) token: ThreadToken,
     pub(crate) sid: Vec<u8>,
     /// The identifier of the logon session.
     pub(crate) logon: u64,
@@ -205,45 +211,96 @@ impl CurrentToken {
     }
 }
 
-/// Reads the token of the calling thread, or of the process when the thread does not impersonate anyone.
-pub(crate) fn current_token() -> ConnectorResult<CurrentToken> {
-    struct Token(HANDLE);
-    impl Drop for Token {
-        fn drop(&mut self) {
-            // SAFETY: the handle is open, and closed once.
-            let _ = unsafe { CloseHandle(self.0) };
+fn last_error(function: &'static str) -> ConnectorError {
+    ConnectorError::config(format!("{function}: {}", std::io::Error::last_os_error()))
+}
+
+/// The token that a thread impersonates a user with; none when it runs as the process does.
+#[derive(Clone)]
+pub(crate) struct ThreadToken(Option<Arc<OwnedHandle>>);
+
+impl ThreadToken {
+    /// That of the calling thread.
+    fn current() -> ConnectorResult<Self> {
+        let mut handle: HANDLE = ptr::null_mut();
+        // SAFETY: no arguments; a pseudo handle, which needs no closing.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: `handle` is valid for the call. The process opens the token (1), as the impersonated user may not be
+        // allowed to.
+        if unsafe { OpenThreadToken(thread, TOKEN_QUERY | TOKEN_IMPERSONATE, 1, &mut handle) } != 0 {
+            // SAFETY: the call succeeded: the handle is open, and nobody else has it.
+            return Ok(Self(Some(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }))));
         }
-    }
-    fn last_error(function: &'static str) -> ConnectorError {
-        ConnectorError::config(format!("{function}: {}", std::io::Error::last_os_error()))
+        // SAFETY: no pointers.
+        if unsafe { GetLastError() } == ERROR_NO_TOKEN {
+            Ok(Self(None))
+        } else {
+            Err(last_error("OpenThreadToken"))
+        }
     }
 
-    let mut handle: HANDLE = ptr::null_mut();
-    // SAFETY: no arguments; a pseudo handle, which needs no closing.
-    let thread = unsafe { GetCurrentThread() };
-    // SAFETY: `handle` is valid for the call. The process opens the token (1), as the impersonated user may not be
-    // allowed to.
-    let opened = unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut handle) };
-    if opened == 0 {
-        // SAFETY: no pointers.
-        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
-            return Err(last_error("OpenThreadToken"));
+    /// Makes the calling thread run as this user until the result is dropped.
+    pub(crate) fn impersonate(&self) -> ConnectorResult<Impersonation> {
+        let before = Self::current()?;
+        if self.0.is_some() || before.0.is_some() {
+            self.set()?;
         }
-        // SAFETY: no arguments; a pseudo handle, which needs no closing.
-        let process = unsafe { GetCurrentProcess() };
-        // SAFETY: `handle` is valid for the call.
-        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
-            return Err(last_error("OpenProcessToken"));
+        Ok(Impersonation {
+            before,
+            thread: PhantomData,
+        })
+    }
+
+    fn set(&self) -> ConnectorResult<()> {
+        let handle = self.0.as_ref().map_or(ptr::null_mut(), |token| token.as_raw_handle());
+        // SAFETY: a null thread is the calling one, and a null token ends its impersonation; the handle is open.
+        if unsafe { SetThreadToken(ptr::null(), handle) } == 0 {
+            return Err(last_error("SetThreadToken"));
+        }
+        Ok(())
+    }
+}
+
+/// The calling thread runs as another user until this is dropped.
+pub(crate) struct Impersonation {
+    before: ThreadToken,
+    /// It belongs to a thread.
+    thread: PhantomData<*const ()>,
+}
+
+impl Drop for Impersonation {
+    fn drop(&mut self) {
+        if self.before.set().is_err() {
+            // The thread would go on as somebody else.
+            std::process::abort();
         }
     }
-    let token = Token(handle);
+}
+
+/// Reads the token of the calling thread, or of the process when the thread does not impersonate anyone.
+pub(crate) fn current_token() -> ConnectorResult<CurrentToken> {
+    let thread_token = ThreadToken::current()?;
+    let token = match &thread_token.0 {
+        Some(token) => Arc::clone(token),
+        None => {
+            let mut handle: HANDLE = ptr::null_mut();
+            // SAFETY: no arguments; a pseudo handle, which needs no closing.
+            let process = unsafe { GetCurrentProcess() };
+            // SAFETY: `handle` is valid for the call.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+                return Err(last_error("OpenProcessToken"));
+            }
+            // SAFETY: the call succeeded: the handle is open, and nobody else has it.
+            Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    };
 
     let mut statistics = TOKEN_STATISTICS::default();
     let mut len = 0u32;
     // SAFETY: the buffer is a TOKEN_STATISTICS, as large as the size says.
     let read = unsafe {
         GetTokenInformation(
-            token.0,
+            token.as_raw_handle(),
             TokenStatistics,
             ptr::from_mut(&mut statistics).cast(),
             len_u32(size_of::<TOKEN_STATISTICS>())?,
@@ -259,7 +316,7 @@ pub(crate) fn current_token() -> ConnectorResult<CurrentToken> {
     // SAFETY: the buffer is aligned for TOKEN_USER, and as large as the size says.
     let read = unsafe {
         GetTokenInformation(
-            token.0,
+            token.as_raw_handle(),
             TokenUser,
             user.as_mut_ptr().cast(),
             len_u32(size_of_val(&user))?,
@@ -279,6 +336,7 @@ pub(crate) fn current_token() -> ConnectorResult<CurrentToken> {
     let [a, b, c, d] = id.LowPart.to_le_bytes();
     let [e, f, g, h] = id.HighPart.to_le_bytes();
     Ok(CurrentToken {
+        token: thread_token,
         sid,
         logon: u64::from_le_bytes([a, b, c, d, e, f, g, h]),
     })
@@ -489,6 +547,21 @@ mod tests {
             }
         });
         assert!(context.user.as_ref().unwrap().is_current());
+
+        // The user who was current when the connection started, whoever is now.
+        let (other, logon) =
+            as_anonymous(|| (WindowsUser::current().unwrap().unwrap(), current_token().unwrap().logon));
+        assert_eq!(other.run(|| current_token().unwrap().logon).unwrap(), logon);
+        assert!(context.user.as_ref().unwrap().is_current());
+        as_anonymous(|| {
+            let user = context.user.as_ref().unwrap();
+            let again = user
+                .run(|| SystemContext::new(&current, "MSSQLSvc/db"))
+                .unwrap()
+                .unwrap();
+            assert!(again.credentials.key == context.credentials.key);
+            assert_eq!(current_token().unwrap().logon, logon);
+        });
 
         let given = SspiCredentials {
             username: String::from("alice"),

@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use futures_util::future::LocalBoxFuture;
 
+use ironsql_connector::WindowsUser;
+
 use crate::{Client, Error, Result};
 
 /// A monotonic clock: the time elapsed since any fixed point (`performance.now()` in a page, an `Instant` taken
@@ -336,6 +338,8 @@ impl Pool {
     /// that connection is closed.
     pub async fn get(&self) -> Result<PooledClient> {
         let inner = &self.inner;
+        // Before anything is waited for: the task may go on in another thread.
+        let user = WindowsUser::current()?;
         Acquire { inner, waiter: None }.await;
         let slot = Slot {
             inner: Rc::clone(inner),
@@ -344,7 +348,7 @@ impl Pool {
         loop {
             let idle = {
                 let mut state = inner.state.borrow_mut();
-                let mine = |idle: &Idle| idle.client.connection_info().belongs_to_current_user();
+                let mine = |idle: &Idle| idle.client.connection_info().belongs_to(user.as_ref());
                 match state.idle.iter().rposition(mine) {
                     Some(index) => Some(state.idle.remove(index)),
                     None => {
@@ -376,7 +380,10 @@ impl Pool {
         }
 
         let mut reservation = Reservation { inner, kept: false };
-        let client = (inner.connect)().await?;
+        let client = match &user {
+            Some(user) => user.scope(async { (inner.connect)().await }).await??,
+            None => (inner.connect)().await?,
+        };
         reservation.kept = true;
         let created = inner.now();
         Ok(PooledClient::new(client, created, slot))

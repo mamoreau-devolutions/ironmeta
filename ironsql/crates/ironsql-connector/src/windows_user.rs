@@ -1,37 +1,94 @@
 //! Who a login "as the current user" is for: an application may impersonate one user after another.
 
-#[cfg(windows)]
-use crate::ConnectorResult;
+use core::future::Future;
+use core::hash::{Hash, Hasher};
+use core::pin::pin;
+use core::{fmt, future};
 
-/// The Windows user a connection logged in as, when it was the current one. A connection must not go to another.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+use crate::ConnectorResult;
+#[cfg(windows)]
+use crate::system_sspi::ThreadToken;
+
+/// A Windows user that a thread ran as, impersonated or not, and what it takes to log in as them later, from any thread.
+///
+/// Impersonation belongs to a thread, and a task goes from one to another: who the current user is must be asked once, when
+/// a connection starts. Two are equal when their logins are for the same user.
+#[derive(Clone)]
 pub struct WindowsUser {
     /// The security identifier, in its binary form.
     sid: Vec<u8>,
     /// The logon session, when it has other credentials for the network than the user's (`runas /netonly`).
     logon: Option<u64>,
+    #[cfg(windows)]
+    token: ThreadToken,
+}
+
+impl PartialEq for WindowsUser {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.sid, self.logon) == (&other.sid, other.logon)
+    }
+}
+
+impl Eq for WindowsUser {}
+
+impl Hash for WindowsUser {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.sid, self.logon).hash(state);
+    }
+}
+
+impl fmt::Debug for WindowsUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsUser")
+            .field("sid", &self.sid)
+            .field("logon", &self.logon)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WindowsUser {
-    /// The user of the calling thread, impersonated or not.
-    #[cfg(windows)]
-    pub(crate) fn current() -> ConnectorResult<Self> {
-        let token = crate::system_sspi::current_token()?;
-        Ok(Self {
-            logon: token.is_for_network_only().then_some(token.logon),
-            sid: token.sid,
-        })
+    /// The user of the calling thread, impersonated or not. `None` on other systems than Windows.
+    pub fn current() -> ConnectorResult<Option<Self>> {
+        #[cfg(windows)]
+        {
+            let current = crate::system_sspi::current_token()?;
+            Ok(Some(Self {
+                logon: current.is_for_network_only().then_some(current.logon),
+                sid: current.sid,
+                token: current.token,
+            }))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
     }
 
     /// `true` when the calling thread runs as this user.
     pub fn is_current(&self) -> bool {
+        Self::current().is_ok_and(|current| current.as_ref() == Some(self))
+    }
+
+    /// Runs `f` as this user, on the calling thread.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> ConnectorResult<T> {
         #[cfg(windows)]
         {
-            Self::current().is_ok_and(|current| current == *self)
+            let _impersonation = self.token.impersonate()?;
+            Ok(f())
         }
         #[cfg(not(windows))]
         {
-            false
+            Ok(f())
         }
+    }
+
+    /// Runs `future` as this user, whatever thread polls it. What it spawns is not.
+    pub async fn scope<T>(&self, future: impl Future<Output = T>) -> ConnectorResult<T> {
+        let mut future = pin!(future);
+        future::poll_fn(|cx| match self.run(|| future.as_mut().poll(cx)) {
+            Ok(poll) => poll.map(Ok),
+            Err(error) => core::task::Poll::Ready(Err(error)),
+        })
+        .await
     }
 }
