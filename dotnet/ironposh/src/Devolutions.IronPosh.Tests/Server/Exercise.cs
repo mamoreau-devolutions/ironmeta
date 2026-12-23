@@ -73,6 +73,17 @@ internal static class Exercise
         return argument is null ? result : result.AddArgument(argument);
     }
 
+    /// <summary>What does the same as a command in a real PowerShell.</summary>
+    public static string Script(string name) => name switch
+    {
+        "echo" => "param($value) $value",
+        "sum" => "$sum = 0; foreach ($value in $input) { $sum += $value }; $sum",
+        "ask" => "Write-Host 'a question'; Read-Host",
+        "sleep" => "'sleeping'; Start-Sleep 600",
+        "unknown" => "throw 'no unknown here'",
+        _ => throw new ArgumentException($"no {name} here", nameof(name)),
+    };
+
     /// <param name="pool">A pool with 3 runspaces.</param>
     /// <param name="host">The host of the pool.</param>
     public static async Task CheckAsync(RunspacePool pool, Host host)

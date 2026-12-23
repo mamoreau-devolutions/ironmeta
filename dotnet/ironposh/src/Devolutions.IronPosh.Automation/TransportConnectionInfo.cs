@@ -2,6 +2,8 @@ using System.Management.Automation;
 using System.Management.Automation.Internal;
 using System.Management.Automation.Remoting.Client;
 using System.Management.Automation.Runspaces;
+using System.Net;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronPosh.Automation;
 
@@ -22,6 +24,22 @@ using RunspacePool = System.Management.Automation.Runspaces.RunspacePool;
 public class TransportConnectionInfo : RunspaceConnectionInfo
 {
     private readonly Func<IPsrpTransport>? _factory;
+
+    /// <summary>
+    /// Has PowerShell register itself with Windows as the process. It does so when the first pool is made, and only once:
+    /// refused to a user whom the application impersonates, PowerShell would not work until the process ends. The first
+    /// secure string loads a library of Windows, which such a user may not read either.
+    /// </summary>
+    static TransportConnectionInfo()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var process = ProcessUser.Enter();
+            using var password = new NetworkCredential("", "unused").SecurePassword;
+            RunspaceFactory.CreateRunspacePool(
+                1, 1, new TransportConnectionInfo("unused", () => new OutOfProcessTransport(Stream.Null))).Dispose();
+        }
+    }
 
     /// <param name="computerName">The name of the server, for messages and the properties of the session.</param>
     /// <param name="factory">Creates the transport of a session, which is not open yet, and which the session disposes.</param>

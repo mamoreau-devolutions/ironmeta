@@ -51,7 +51,7 @@ public class KerberosTests
     [InlineData(WinRmAuthentication.Negotiate, 4, true)]
     public async Task Server_accepts_tickets(WinRmAuthentication authentication, int connections, bool isTls)
     {
-        using var certificate = isTls ? ConnectionTests.NewCertificate() : null;
+        using var certificate = isTls ? TestShellServer.NewCertificate() : null;
         var clients = new ConcurrentBag<ClientIdentity>();
         var key = Key();
         await using var kdc = new TestKdc { Service = key };

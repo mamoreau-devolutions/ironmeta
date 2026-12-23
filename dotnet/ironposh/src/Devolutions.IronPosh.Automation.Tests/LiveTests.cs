@@ -22,7 +22,7 @@ public class LiveTests
         return value!;
     }
 
-    private static WinRmShellOptions Options(
+    internal static WinRmShellOptions Options(
         int connections = 6, WinRmAuthentication authentication = WinRmAuthentication.Ntlm, bool useTls = false, string? configuration = null)
     {
         var user = Variable("IRONPOSH_TEST_USER").Split('\\', 2);

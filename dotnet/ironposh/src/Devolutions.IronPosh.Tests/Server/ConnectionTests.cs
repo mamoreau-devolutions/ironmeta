@@ -17,16 +17,6 @@ namespace Devolutions.IronPosh.Tests.Server;
 public class ConnectionTests
 {
     /// <summary>A self-signed certificate, which no store ever has.</summary>
-    internal static X509Certificate2 NewCertificate()
-    {
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var request = new CertificateRequest($"CN=IronPosh test {Guid.NewGuid():N}", key, HashAlgorithmName.SHA256);
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
-
-        // Schannel needs a key that is not ephemeral.
-        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
-    }
-
     private static SimulatedPowerShell Shell() => new(Exercise.RunAsync);
 
     private static WinRmShellTransport Transport(TestShellServer server, Func<WinRmOptions, WinRmOptions> change, int connections = 3)
@@ -40,7 +30,7 @@ public class ConnectionTests
     [InlineData(false)]
     public async Task User_decides_on_the_certificate(bool isAccepted)
     {
-        using var certificate = NewCertificate();
+        using var certificate = TestShellServer.NewCertificate();
         await using var server = new TestShellServer(Shell) { Certificate = SslStreamCertificateContext.Create(certificate, null, offline: true) };
         var asked = new ConcurrentBag<(string? Thumbprint, SslPolicyErrors Errors)>();
         var transport = Transport(server, connection => connection with
@@ -77,7 +67,7 @@ public class ConnectionTests
     [Fact]
     public async Task Certificate_that_nobody_trusts_is_refused()
     {
-        using var certificate = NewCertificate();
+        using var certificate = TestShellServer.NewCertificate();
         await using var server = new TestShellServer(Shell) { Certificate = SslStreamCertificateContext.Create(certificate, null, offline: true) };
         var refused = await Assert.ThrowsAnyAsync<Exception>(() => RunspacePool.OpenAsync(Transport(server, c => c)));
         Assert.True(refused is WinRmException or AuthenticationException, refused.ToString());

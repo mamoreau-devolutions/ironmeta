@@ -3,6 +3,8 @@ using System.IO.Pipelines;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Server;
@@ -15,7 +17,7 @@ namespace Devolutions.IronPosh.Tests.Server;
 /// <summary>A WinRM server in memory: a connector that opens connections to it.</summary>
 internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 {
-    public const string User = "alice", Password = "Passw0rd!";
+    public const string Name = "server.test", User = "alice", Password = "Passw0rd!";
 
     private readonly Lazy<WinRmServer> _server;
     private readonly CancellationTokenSource _stop = new();
@@ -65,6 +67,16 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
 
     public int ConnectionCount => _connections.Count;
 
+    internal static X509Certificate2 NewCertificate()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest($"CN=IronPosh test {Guid.NewGuid():N}", key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+
+        // Schannel needs a key that is not ephemeral.
+        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
+    }
+
     public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken)
     {
         var (client, server) = DuplexStream.Pair();
@@ -97,7 +109,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     {
         Connection = new WinRmOptions
         {
-            ServerName = "server.test",
+            ServerName = Name,
             UseTls = Certificate is not null,
             Connector = this,
             Credential = new NetworkCredential(User, Password),

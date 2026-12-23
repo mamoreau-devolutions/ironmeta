@@ -67,6 +67,8 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - An application may impersonate a Windows user. The host is called as who started the pipeline, and a session of the current
   user is that of who opened it, on all its connections; with a `WinRmShellTransport`, of who created that. A user who may only
   be identified, or the anonymous one, cannot sign in as the current user: that is an error.
+  .NET loads assemblies when they are first used, as the user of the thread: open a first session, or load them, before
+  impersonating someone who may not read the files of the application.
 - The host is called at once, even when earlier output has not been read yet. A console sets `CallHostInOrder`.
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing, starting a pipeline and requests to the pool have time limits.

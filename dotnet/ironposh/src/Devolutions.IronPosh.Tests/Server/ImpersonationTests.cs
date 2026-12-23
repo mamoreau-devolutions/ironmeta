@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Security;
 using System.Reflection;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -51,20 +52,22 @@ public class ImpersonationTests
         { WindowsUserKind.LoggedOn, true },
     };
 
-    public static TheoryData<WindowsUserKind, bool, int, WinRmAuthentication> Sessions
+    public static TheoryData<WindowsUserKind, bool, int, WinRmAuthentication, bool> Sessions
     {
         get
         {
-            var result = new TheoryData<WindowsUserKind, bool, int, WinRmAuthentication>();
+            var result = new TheoryData<WindowsUserKind, bool, int, WinRmAuthentication, bool>();
             foreach (var user in Users)
             {
-                result.Add((WindowsUserKind)user[0], (bool)user[1], 5, WinRmAuthentication.Ntlm);
-                result.Add((WindowsUserKind)user[0], (bool)user[1], 5, WinRmAuthentication.Negotiate);
+                result.Add((WindowsUserKind)user[0], (bool)user[1], 5, WinRmAuthentication.Ntlm, false);
+                result.Add((WindowsUserKind)user[0], (bool)user[1], 5, WinRmAuthentication.Negotiate, false);
+                result.Add((WindowsUserKind)user[0], (bool)user[1], 5, WinRmAuthentication.Ntlm, true);
             }
 
             // Slower: a single connection waits for output a second at a time.
-            result.Add(WindowsUserKind.Anonymous, false, 1, WinRmAuthentication.Ntlm);
-            result.Add(WindowsUserKind.LoggedOn, true, 1, WinRmAuthentication.Ntlm);
+            result.Add(WindowsUserKind.Anonymous, false, 1, WinRmAuthentication.Ntlm, false);
+            result.Add(WindowsUserKind.LoggedOn, true, 1, WinRmAuthentication.Ntlm, false);
+            result.Add(WindowsUserKind.Anonymous, false, 1, WinRmAuthentication.Basic, true);
             return result;
         }
     }
@@ -75,7 +78,7 @@ public class ImpersonationTests
         work => WindowsUser.RunAsync(kind, flows, work);
 
     /// <summary>Notes who is asked.</summary>
-    private sealed class Host : PsHost
+    internal sealed class Host : PsHost
     {
         public ConcurrentQueue<(string? User, TokenImpersonationLevel Level)> Callers { get; } = new();
 
@@ -87,24 +90,34 @@ public class ImpersonationTests
             return new("an answer");
         }
 
-        private void Note() => Callers.Enqueue(OperatingSystem.IsWindows() ? WindowsUser.Current : default);
+        public void Note() => Callers.Enqueue(OperatingSystem.IsWindows() ? WindowsUser.Current : default);
     }
 
     /// <summary>All that a caller does, each on a thread that has to have its user back.</summary>
-    private static async Task UseAsync(
-        Func<Func<Task<object?>>, Task<object?>> run, Func<IPsrpTransport> transport, RunspacePoolOptions options)
+    /// <param name="run">Runs something as the caller.</param>
+    /// <param name="transport">A new session.</param>
+    /// <param name="options">The host, and at least 2 runspaces.</param>
+    /// <param name="isReal">Whether it is a real PowerShell, or one with the commands of <see cref="Exercise"/>.</param>
+    internal static async Task UseAsync(
+        Func<Func<Task<object?>>, Task<object?>> run, Func<IPsrpTransport> transport, RunspacePoolOptions options, bool isReal = false)
     {
+        PsPipeline Command(string name, object? argument = null)
+        {
+            var result = isReal ? PsPipeline.Script(Exercise.Script(name)) : new PsPipeline().AddCommand(name);
+            return argument is null ? result : result.AddArgument(argument);
+        }
+
         var pool = (RunspacePool)(await run(async () => await RunspacePool.OpenAsync(transport(), options)).WaitAsync(Limit))!;
         await using (pool)
         {
-            Assert.Equal("text", (await InvokeAsync(Exercise.Command("echo", "text"))).AsString());
+            Assert.Equal("text", (await InvokeAsync(Command("echo", "text"))).AsString());
             Assert.Equal("from the client", ((PsSecureString)await InvokeAsync(
-                Exercise.Command("echo", PsSecureString.From("from the client")))).Reveal());
-            Assert.Equal("an answer", (await InvokeAsync(Exercise.Command("ask"))).AsString());
-            Assert.Equal(5050, (await InvokeAsync(Exercise.Command("sum"), Enumerable.Range(1, 100).Cast<object?>())).AsInt32());
+                Command("echo", PsSecureString.From("from the client")))).Reveal());
+            Assert.Equal("an answer", (await InvokeAsync(Command("ask"))).AsString());
+            Assert.Equal(5050, (await InvokeAsync(Command("sum"), Enumerable.Range(1, 100).Cast<object?>())).AsInt32());
 
             // Input as it comes.
-            var running = (RunningPipeline)(await run(async () => await pool.StartAsync(Exercise.Command("sum"), true)))!;
+            var running = (RunningPipeline)(await run(async () => await pool.StartAsync(Command("sum"), true)))!;
             for (var i = 0; i < 3; i++)
             {
                 await run(() => DoneAsync(running.WriteInputAsync(7))).WaitAsync(Limit);
@@ -116,10 +129,10 @@ public class ImpersonationTests
 
             // Errors, and what is given up.
             await run(() => DoneAsync(Assert.ThrowsAsync<PipelineFailedException>(
-                () => pool.InvokeAsync(Exercise.Command("unknown"))))).WaitAsync(Limit);
+                () => pool.InvokeAsync(Command("unknown"))))).WaitAsync(Limit);
             using var cancellation = new CancellationTokenSource(300);
             await run(() => DoneAsync(Assert.ThrowsAnyAsync<OperationCanceledException>(
-                () => pool.InvokeAsync(Exercise.Command("sleep"), cancellationToken: cancellation.Token)))).WaitAsync(Limit);
+                () => pool.InvokeAsync(Command("sleep"), cancellationToken: cancellation.Token)))).WaitAsync(Limit);
             await run(async () => await pool.GetAvailableRunspacesAsync()).WaitAsync(Limit);
             await run(() => DoneAsync(pool.CloseAsync())).WaitAsync(Limit);
 
@@ -137,12 +150,36 @@ public class ImpersonationTests
     [SkippableTheory]
     [MemberData(nameof(Sessions))]
     public async Task Session_works_and_calls_the_host_as_the_caller(
-        WindowsUserKind kind, bool flows, int connections, WinRmAuthentication authentication)
+        WindowsUserKind kind, bool flows, int connections, WinRmAuthentication authentication, bool isTls)
     {
         SkipIfNotWindows();
-        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync));
-        WinRmShellTransport Transport() => new(server.Options(connections, authentication));
+        using var certificate = isTls ? TestShellServer.NewCertificate() : null;
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            Certificate = certificate is null ? null : SslStreamCertificateContext.Create(certificate, null, offline: true),
+            RequireChannelBinding = isTls && authentication != WinRmAuthentication.Basic,
+        };
         var host = new Host();
+        WinRmShellTransport Transport()
+        {
+            var options = server.Options(connections, authentication);
+            return new(options with
+            {
+                Connection = options.Connection with
+                {
+                    TlsOptions = new()
+                    {
+                        // The application is asked as the caller too.
+                        CertificateValidationCallback = (_, given, _, _) =>
+                        {
+                            host.Note();
+                            return given?.GetCertHashString() == certificate?.Thumbprint;
+                        },
+                    },
+                },
+            });
+        }
+
         await UseAsync(AsProcess, Transport, new() { Host = host, MaxRunspaces = 2 });
         var process = Assert.Single(host.Callers.Distinct());
         Assert.Equal(TokenImpersonationLevel.None, process.Level);
