@@ -72,6 +72,45 @@ public sealed class LiveTests
     }
 
     /// <summary>
+    /// Names have no case, but the key of the account comes from its name as the directory has it: Kerberos takes the salt that
+    /// the KDC gives.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos, SecurityBackend.Portable)]
+    [InlineData(SecurityPackage.Kerberos, SecurityBackend.System)]
+    [InlineData(SecurityPackage.Ntlm, SecurityBackend.Portable)]
+    [InlineData(SecurityPackage.Ntlm, SecurityBackend.System)]
+    public async Task TakesANameInOtherCapitals(SecurityPackage package, SecurityBackend backend)
+    {
+        Skip.If(backend == SecurityBackend.System && !OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var server = LiveServer.Get();
+        var realm = LiveServer.Variable("IRONMETA_TEST_REALM");
+        var name = server.Credential.UserName;
+        foreach (var user in new[] { name.ToUpperInvariant(), name.ToLowerInvariant() })
+        {
+            using var context = SecurityContext.CreateClient(new ClientSecurityOptions
+            {
+                Package = package,
+                Backend = backend,
+                Credential = new NetworkCredential(user, server.Credential.Password, realm),
+                TargetName = $"ldap/{server.Host}",
+                KdcUrl = backend == SecurityBackend.Portable ? server.KdcUrl : null,
+            });
+            using var ldap = await LiveLdap.ConnectAsync(server.Host);
+            if (package == SecurityPackage.Kerberos)
+            {
+                await ldap.BindGssApiAsync(context);
+            }
+            else
+            {
+                Assert.Equal(0, await ldap.BindAsync(context));
+            }
+
+            Assert.EndsWith($@"\{name}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
     /// TLS protects the messages, so the context is only for authentication: Windows then ends SPNEGO with NTLM without its
     /// signature. The server refuses a wrong binding unless its policy is to ignore them.
     /// </summary>
