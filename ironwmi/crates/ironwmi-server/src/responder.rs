@@ -467,11 +467,14 @@ impl Responder {
             .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no n:Enumerate", None))?;
         let (namespace, class) = split_resource_uri(&header.resource_uri)?;
         let query = match enumerate.child("Filter") {
-            Some(filter) if filter.attribute("Dialect") == Some(ASSOCIATION_DIALECT) => {
+            Some(filter) if filter.attribute("Dialect").map(str::trim) == Some(ASSOCIATION_DIALECT) => {
                 let items = self.associations(&namespace, filter)?;
                 return self.start_enumeration(enumerate, items);
             }
-            Some(filter) if filter.attribute("Dialect") == Some(WQL_DIALECT) && is_association_query(&filter.text) => {
+            Some(filter)
+                if filter.attribute("Dialect").map(str::trim) == Some(WQL_DIALECT)
+                    && is_association_query(&filter.text) =>
+            {
                 let query = wql::parse_association(&filter.text).ok_or_else(|| {
                     fault(
                         "s:Sender",
@@ -484,7 +487,7 @@ impl Responder {
                 return self.start_enumeration(enumerate, items);
             }
             Some(filter) => {
-                if filter.attribute("Dialect") != Some(WQL_DIALECT) {
+                if filter.attribute("Dialect").map(str::trim) != Some(WQL_DIALECT) {
                     return Err(fault(
                         "s:Sender",
                         "w:FilteringRequestedUnavailable",
@@ -708,7 +711,7 @@ impl Responder {
         // Only pull mode is served: a push subscriber (events sent to its NotifyTo) used to get a pull
         // subscription and wait for events that never came (WS-Eventing 4.1).
         let mode = subscribe.child("Delivery").and_then(|d| d.attribute("Mode"));
-        if mode.is_some_and(|mode| mode != ironwmi_wsman::request::PULL_DELIVERY) {
+        if mode.is_some_and(|mode| mode.trim() != ironwmi_wsman::request::PULL_DELIVERY) {
             return Err(fault(
                 "s:Sender",
                 "e:DeliveryModeRequestedUnavailable",
@@ -719,7 +722,7 @@ impl Responder {
         let (namespace, _) = split_resource_uri(&header.resource_uri)?;
         let filter = subscribe
             .child("Filter")
-            .filter(|f| f.attribute("Dialect") == Some(WQL_DIALECT))
+            .filter(|f| f.attribute("Dialect").map(str::trim) == Some(WQL_DIALECT))
             .ok_or_else(|| {
                 fault(
                     "s:Sender",

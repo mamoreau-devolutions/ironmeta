@@ -264,7 +264,7 @@ public sealed class RequestInfo
 
     private static RequestFilter ReadFilter(Element filter)
     {
-        var dialect = filter.Attribute("Dialect") ?? WmiRequest.WqlDialect;
+        var dialect = filter.Attribute("Dialect")?.Trim() ?? WmiRequest.WqlDialect;
         if (AsciiCase.Equals(dialect, WmiRequest.WqlDialect))
         {
             return new RequestFilter.Wql(filter.Text.Trim());

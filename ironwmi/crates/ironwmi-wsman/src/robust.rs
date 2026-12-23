@@ -11,7 +11,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::request::{WMI_RESOURCE_PREFIX, action, ns};
-use crate::xml::{attribute_value, escape, parse};
+use crate::xml::{attribute_value, escape, is_true, parse};
 use crate::{Error, Result};
 
 /// How long a server keeps the answer of a request whose connection is lost: 3 minutes and 15 seconds.
@@ -135,7 +135,7 @@ fn header(envelope: &str) -> Option<Header> {
                             .flatten()
                             .find(|a| a.key.as_ref().ends_with(":mustUnderstand"));
                         let must = must.and_then(|a| attribute_value(&a).ok());
-                        let must = matches!(must.as_deref(), Some("true" | "1"));
+                        let must = must.is_some_and(|must| is_true(&must));
                         field = Some((before, name == "OperationID", must, String::new()));
                     }
                     // Text only.
@@ -358,6 +358,12 @@ mod tests {
                 format!(
                     r#"<p:SequenceID> 1 </p:SequenceID><p:OperationID s:mustUnderstand="1"> {} </p:OperationID>"#,
                     ID.to_lowercase()
+                ),
+                true,
+            ),
+            (
+                format!(
+                    r#"<p:OperationID s:mustUnderstand="true ">uuid:{ID}</p:OperationID><p:SequenceId s:mustUnderstand="false ">1</p:SequenceId>"#
                 ),
                 true,
             ),

@@ -40,6 +40,7 @@ public class RobustTests
     [InlineData($"<p:OperationID s:mustUnderstand=\"false\">uuid:{Id}</p:OperationID><p:SequenceId>1</p:SequenceId>", false)]
     [InlineData($"<p:OperationID>uuid:uuid:{Id}</p:OperationID>", false)]
     [InlineData("<p:SequenceID> 1 </p:SequenceID><p:OperationID s:mustUnderstand='1'> 387071c4-6b88-4cad-a225-1171ce7820fd </p:OperationID>", true)]
+    [InlineData($"<p:OperationID s:mustUnderstand=\"true \">uuid:{Id}</p:OperationID><p:SequenceId s:mustUnderstand=\"false \">1</p:SequenceId>", true)]
     public void TheFormsOfAnOperation(string fields, bool isRepeated) =>
         Assert.Equal(new RobustOperation(Id, isRepeated), Robust.TakeOperation(With(fields), out _));
 

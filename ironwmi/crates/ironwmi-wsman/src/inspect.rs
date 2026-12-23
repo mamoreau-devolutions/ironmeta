@@ -442,7 +442,7 @@ fn element_text(element: &Element) -> String {
 }
 
 fn read_filter(filter: &Element) -> RequestFilter {
-    let dialect = filter.attribute("Dialect").unwrap_or(WQL_DIALECT);
+    let dialect = filter.attribute("Dialect").map_or(WQL_DIALECT, str::trim);
     if dialect.eq_ignore_ascii_case(WQL_DIALECT) {
         return RequestFilter::Wql(filter.text.trim().to_owned());
     }
@@ -488,12 +488,14 @@ pub fn access_denied(reason: &str) -> Fault {
 /// The envelope of `fault`, in reply to the request whose `a:MessageID` is `relates_to`.
 pub fn fault_envelope(relates_to: &str, fault: &Fault) -> String {
     let mut x = format!(
-        r#"<s:Envelope xmlns:s="{}" xmlns:a="{}" xmlns:w="{}"><s:Header><a:Action>{}</a:Action><a:MessageID>uuid:{}</a:MessageID><a:RelatesTo>{}</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>{}</s:Value>"#,
+        r#"<s:Envelope xmlns:s="{}" xmlns:a="{}" xmlns:w="{}"><s:Header><a:Action>{}</a:Action><a:MessageID>uuid:{}</a:MessageID><a:To>{}</a:To><a:RelatesTo>{}</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>{}</s:Value>"#,
         ns::SOAP,
         ns::ADDRESSING,
         ns::WSMAN,
         "http://schemas.dmtf.org/wbem/wsman/1/wsman/fault",
         message_number(relates_to),
+        // The client of Windows takes no answer without it.
+        ns::ANONYMOUS,
         escape(relates_to),
         escape(&fault.code)
     );
@@ -813,14 +815,21 @@ mod tests {
 
     #[test]
     fn refusals_and_rewrites() {
-        let Err(Error::Fault(fault)) = response::body(&fault_envelope("uuid:42", &access_denied("not allowed <here>")))
-        else {
+        let refusal = fault_envelope("uuid:42", &access_denied("not allowed <here>"));
+        let to = parse(&refusal).unwrap();
+        assert_eq!(to.path(&["Header", "To"]).unwrap().text, ns::ANONYMOUS);
+        let Err(Error::Fault(fault)) = response::body(&refusal) else {
             panic!("not a fault")
         };
         assert_eq!(fault.subcode.as_deref(), Some("w:AccessDenied"));
         assert_eq!(fault.reason, "not allowed <here>");
 
         let original = envelope(&request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Process", 5));
+        let padded = original.replacen(WQL_DIALECT, &format!("{WQL_DIALECT} "), 1);
+        assert_eq!(
+            RequestInfo::parse(&padded).unwrap().query(),
+            Some("SELECT * FROM Win32_Process")
+        );
         let filter = ["Body", "Enumerate", "Filter"];
         let rewritten = replace_text(&original, &filter, "SELECT Name FROM Win32_Process WHERE Handle = '4'").unwrap();
         let info = RequestInfo::parse(&rewritten).unwrap();

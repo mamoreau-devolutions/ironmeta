@@ -45,8 +45,13 @@ impl Element {
 
     /// `xsi:nil="true"`.
     pub fn is_nil(&self) -> bool {
-        matches!(self.attribute("nil"), Some("true" | "1"))
+        self.attribute("nil").is_some_and(is_true)
     }
+}
+
+/// Whether an `xs:boolean` is true. White space around it means nothing: the client of Windows writes `"true "`.
+pub(crate) fn is_true(value: &str) -> bool {
+    matches!(value.trim(), "true" | "1")
 }
 
 fn split_name(raw: &str) -> Result<(Option<String>, String)> {
@@ -291,7 +296,7 @@ mod tests {
     #[test]
     fn parses_tree() {
         let root = parse(
-            r#"<?xml version="1.0"?><s:Envelope xmlns:s="x"><s:Body><a b="1&amp;2">x &lt; y&#65;</a><c xsi:nil="true"/></s:Body></s:Envelope>"#,
+            r#"<?xml version="1.0"?><s:Envelope xmlns:s="x"><s:Body><a b="1&amp;2">x &lt; y&#65;</a><c xsi:nil="true "/></s:Body></s:Envelope>"#,
         )
         .unwrap();
         assert_eq!(root.name, "Envelope");

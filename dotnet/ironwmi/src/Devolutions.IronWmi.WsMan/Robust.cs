@@ -306,7 +306,7 @@ public static class Robust
                 var text = element.Text.Trim();
                 if (element.Name == "OperationID")
                 {
-                    found.Ids.Add((text, element.Attribute("mustUnderstand") is "true" or "1"));
+                    found.Ids.Add((text, element.IsTrue("mustUnderstand")));
                 }
                 else
                 {

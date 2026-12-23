@@ -143,6 +143,8 @@ answer for 195 s after the connection is lost, and runs a request that it does n
 Without an answer, the request fails with the first error. As seen on Windows Server, the answers of WMI requests and of a
 shell's `Command`, `Send` and `Receive` are kept; creating a shell, `Signal`, `Delete` and `Release` run again. The client
 asks again only for the former (`Repeatable`), and never while it does not know that the server can do it.
+Two limits: the connection must break, as one that only goes silent makes the request time out; and a request that was not
+sent yet, because its connection cannot be opened, fails at once.
 
 Texts cross WinRM as Windows writes them, not as XML has it: CR, LF and tab as they are, both ways. Windows reads no
 character reference: `&#13;` would be five characters of the value (checked on Windows). A proxy

@@ -163,6 +163,9 @@ public class InspectTests
         Assert.Equal(AssociationKind.References, read.Kind);
         Assert.Equal("Win32_DependentService", read.Filter.ResultClass);
 
+        var padded = Envelope(WmiRequest.EnumerateWql("root/cimv2", "SELECT * FROM A", 1))
+            .Replace(WmiRequest.WqlDialect, WmiRequest.WqlDialect + " ", StringComparison.Ordinal);
+        Assert.Equal("SELECT * FROM A", RequestInfo.Parse(padded).Query());
         var otherDialect = Request.Enumerate(WmiRequest.WmiResourceUri("root/cimv2", "*"), 1);
         otherDialect.Body = "<n:Enumerate><w:Filter Dialect=\"urn:x\">a<b>c</b></w:Filter></n:Enumerate>";
         Assert.Equal(new RequestFilter.Other("urn:x", "ac"), RequestInfo.Parse(Envelope(otherDialect)).Filter);
@@ -212,7 +215,7 @@ public class InspectTests
             "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\">"
             + "<s:Header><a:Action>http://schemas.dmtf.org/wbem/wsman/1/wsman/fault</a:Action><a:MessageID>uuid:"
             + MessageNumber("uuid:42")
-            + "</a:MessageID><a:RelatesTo>uuid:42</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value>"
+            + "</a:MessageID><a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To><a:RelatesTo>uuid:42</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>s:Sender</s:Value>"
             + "<s:Subcode><s:Value>w:AccessDenied</s:Value></s:Subcode></s:Code><s:Reason><s:Text xml:lang=\"en-US\">no</s:Text></s:Reason>"
             + "<s:Detail><f:WSManFault xmlns:f=\"http://schemas.microsoft.com/wbem/wsman/1/wsmanfault\" Code=\"5\"><f:Message>no</f:Message></f:WSManFault></s:Detail>"
             + "</s:Fault></s:Body></s:Envelope>",

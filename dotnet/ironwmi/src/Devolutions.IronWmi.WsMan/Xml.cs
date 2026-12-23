@@ -72,7 +72,13 @@ public sealed class Element
     }
 
     /// <summary><c>xsi:nil="true"</c>.</summary>
-    public bool IsNil => Attribute("nil") is "true" or "1";
+    public bool IsNil => IsTrue("nil");
+
+    /// <summary>
+    /// Whether an attribute is a true <c>xs:boolean</c>. White space around it means nothing: the client of Windows writes
+    /// <c>"true "</c>.
+    /// </summary>
+    internal bool IsTrue(string name) => Attribute(name)?.Trim() is "true" or "1";
 
     /// <summary>The text of this element and of its descendants, in document order.</summary>
     internal string DeepText()

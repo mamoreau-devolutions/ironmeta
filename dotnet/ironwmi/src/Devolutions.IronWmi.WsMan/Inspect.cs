@@ -21,11 +21,12 @@ public static class Inspect
     /// <paramref name="relatesTo"/>.</summary>
     public static string FaultEnvelope(string relatesTo, Fault fault)
     {
+        // The client of Windows takes no answer without a:To.
         var x = new StringBuilder();
         x.Append("<s:Envelope xmlns:s=\"").Append(Ns.Soap).Append("\" xmlns:a=\"").Append(Ns.Addressing)
             .Append("\" xmlns:w=\"").Append(Ns.WsMan)
             .Append("\"><s:Header><a:Action>http://schemas.dmtf.org/wbem/wsman/1/wsman/fault</a:Action><a:MessageID>uuid:")
-            .Append(MessageNumber(relatesTo)).Append("</a:MessageID><a:RelatesTo>").Append(Xml.Escape(relatesTo))
+            .Append(MessageNumber(relatesTo)).Append("</a:MessageID><a:To>").Append(Ns.Anonymous).Append("</a:To><a:RelatesTo>").Append(Xml.Escape(relatesTo))
             .Append("</a:RelatesTo></s:Header><s:Body><s:Fault><s:Code><s:Value>").Append(Xml.Escape(fault.Code))
             .Append("</s:Value>");
         if (fault.Subcode is not null)

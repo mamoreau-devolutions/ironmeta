@@ -231,7 +231,7 @@ public sealed class WmiResponder : IWinRmSession
     private List<string> Items(Element enumerate, string ns, string className)
     {
         var filter = enumerate.Child("Filter");
-        var dialect = filter?.Attribute("Dialect");
+        var dialect = filter?.Attribute("Dialect")?.Trim();
         if (filter is not null && dialect == WmiRequest.AssociationDialect)
         {
             return AssociationItems(ns, ReadAssociationFilter(filter));
@@ -417,7 +417,7 @@ public sealed class WmiResponder : IWinRmSession
     private string Subscribe(WmiMessage request)
     {
         var subscribe = request.Body.Child("Subscribe") ?? throw Faults.Invalid("no e:Subscribe");
-        if (subscribe.Child("Delivery")?.Attribute("Mode") is { } mode && mode != Request.PullDelivery)
+        if (subscribe.Child("Delivery")?.Attribute("Mode")?.Trim() is { } mode && mode != Request.PullDelivery)
         {
             // A push subscriber would wait for events that never come (WS-Eventing 4.1).
             throw Faults.Sender("e:DeliveryModeRequestedUnavailable", "only pull delivery is supported");
@@ -425,7 +425,7 @@ public sealed class WmiResponder : IWinRmSession
 
         var (ns, _) = request.Resource();
         var filter = subscribe.Child("Filter");
-        if (filter?.Attribute("Dialect") != WmiRequest.WqlDialect)
+        if (filter?.Attribute("Dialect")?.Trim() != WmiRequest.WqlDialect)
         {
             throw Faults.Sender("w:FilteringRequestedUnavailable", "a WQL filter is needed");
         }
