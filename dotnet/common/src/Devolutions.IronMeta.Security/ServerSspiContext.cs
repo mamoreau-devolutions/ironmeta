@@ -76,6 +76,8 @@ internal sealed class ServerSspiContext : SspiContext
             }
         }
 
+        // The library asks for the name of the computer.
+        using var process = ProcessUser.Enter();
         _credentials = options.Package == SecurityPackage.Kerberos ? AcquireKerberos() : AcquirePlaceholder();
     }
 

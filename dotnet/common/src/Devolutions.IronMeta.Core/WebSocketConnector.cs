@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.WebSockets;
 using System.Security.Authentication;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronMeta.Core;
 
@@ -99,7 +100,12 @@ public sealed class WebSocketConnector : IStreamConnector
             webSocket.Options.KeepAliveInterval = _options.KeepAliveInterval;
             webSocket.Options.CollectHttpResponseDetails = true;
             timeout.CancelAfter(_options.ConnectTimeout);
-            await webSocket.ConnectAsync(tunnel.Url, client, timeout.Token).ConfigureAwait(false);
+
+            // Windows may refuse the TLS to a user whom the caller impersonates; but it is them whom an HTTP proxy may ask for.
+            var connecting = _options.Proxy?.Credentials is null or NetworkCredential { UserName.Length: > 0 }
+                ? ProcessUser.RunAsync(() => webSocket.ConnectAsync(tunnel.Url, client, timeout.Token))
+                : webSocket.ConnectAsync(tunnel.Url, client, timeout.Token);
+            await connecting.ConfigureAwait(false);
             return new ConnectedStream(new WebSocketTunnelStream(webSocket, client), tunnel.IsTlsTerminated)
             {
                 Credential = tunnel.Credential,
@@ -141,8 +147,11 @@ public sealed class WebSocketConnector : IStreamConnector
             Proxy = _options.Proxy,
             SslOptions = { EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13 },
         };
-        if (_options.CertificateValidationCallback is { } callback)
+        if (_options.CertificateValidationCallback is { } validate)
         {
+            RemoteCertificateValidationCallback callback = (sender, certificate, chain, errors) =>
+                ProcessUser.RunAsCaller(() => validate(sender, certificate, chain, errors));
+
             // An HTTPS proxy has a certificate too: the time of each decision is left out.
             var left = _options.ConnectTimeout;
             var started = _options.Clock.GetTimestamp();

@@ -2,6 +2,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using Devolutions.Sspi;
 
 namespace Devolutions.IronMeta.Security.Native;
@@ -178,10 +179,25 @@ internal static unsafe class SspiCalls
         }
     }
 
+    private static SecurityContextException NoCurrentUser(string reason) => new(
+        SecurityError.LogonDenied,
+        $"the current user has no credentials to use: {reason} (0x{SspiStatus.NoCredentials:X8})",
+        SspiStatus.NoCredentials);
+
     /// <summary>The credentials that Windows keeps for the user of this thread.</summary>
     [SupportedOSPlatform("windows")]
     internal static SafeCredentialsHandle AcquireCurrentUser(string package, string? packageList)
     {
+        using (var user = WindowsIdentity.GetCurrent(TokenAccessLevels.Query))
+        {
+            // Not left to Windows, which gives credentials to the anonymous user of a thread of a service.
+            if (user.IsAnonymous || user.ImpersonationLevel
+                is TokenImpersonationLevel.Anonymous or TokenImpersonationLevel.Identification)
+            {
+                throw NoCurrentUser("the thread impersonates a user who is anonymous, or whom it may only identify");
+            }
+        }
+
         var handle = new SafeCredentialsHandle(SspiLibrary.Windows);
         try
         {
@@ -196,13 +212,17 @@ internal static unsafe class SspiCalls
                     PackageList = listPointer,
                     PackageListLength = (uint)(packageList?.Length ?? 0),
                 };
-                Check(
-                    "AcquireCredentialsHandle",
-                    handle.Library.AcquireCredentials(
-                        (ushort*)packagePointer,
-                        OutboundCredentials,
-                        packageList is null ? null : &identity,
-                        handle.Pointer));
+                var status = handle.Library.AcquireCredentials(
+                    (ushort*)packagePointer,
+                    OutboundCredentials,
+                    packageList is null ? null : &identity,
+                    handle.Pointer);
+                if (status == SspiStatus.NoCredentials)
+                {
+                    throw NoCurrentUser("Windows has none for this logon, as when it came over the network");
+                }
+
+                Check("AcquireCredentialsHandle", status);
             }
 
             return handle;

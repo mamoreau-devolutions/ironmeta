@@ -5,6 +5,7 @@ using System.Net.WebSockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Xunit;
@@ -303,6 +304,40 @@ public sealed class WebSocketTests
         await stream.DisposeAsync();
         Assert.Equal(SslPolicyErrors.RemoteCertificateChainErrors, errors);
         Assert.True(gateway.LastProtocol is SslProtocols.Tls12 or SslProtocols.Tls13);
+    }
+
+    /// <summary>The TLS runs as the process, and the application decides on the certificate as itself.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(ImpersonationTests.Users), MemberType = typeof(ImpersonationTests))]
+    public async Task ConnectsWhileTheCallerImpersonates(WindowsUserKind kind, bool flows)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        using var certificate = Certificate("localhost");
+        await using var gateway = new Gateway { Certificate = certificate };
+        var asked = new List<TokenImpersonationLevel>();
+        await ConnectOnceAsync();
+        await WindowsUser.RunAsync(kind, flows, ConnectOnceAsync);
+        Assert.Equal(2, asked.Count);
+        Assert.Equal(TokenImpersonationLevel.None, asked[0]);
+        Assert.Equal(flows, asked[1] != TokenImpersonationLevel.None);
+
+        async Task<int> ConnectOnceAsync()
+        {
+            var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
+            {
+                CertificateValidationCallback = (_, _, _, errors) =>
+                {
+                    asked.Add(OperatingSystem.IsWindows() ? WindowsUser.Current.Level : default);
+                    return errors == SslPolicyErrors.RemoteCertificateChainErrors;
+                },
+            });
+            await stream.DisposeAsync();
+            return 0;
+        }
     }
 
     /// <summary>The same twice, for an HTTPS proxy and for the server behind it.</summary>

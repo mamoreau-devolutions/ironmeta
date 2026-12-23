@@ -61,6 +61,24 @@ public sealed class KdcProxyTests
         }
     }
 
+    /// <summary>The proxy is reached as the process: Windows may refuse the TLS to the user of the caller.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(ImpersonationTests.Users), MemberType = typeof(ImpersonationTests))]
+    public async Task ReachesTheProxyWhileTheCallerImpersonates(WindowsUserKind kind, bool flows)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost"));
+        _ = await FailAsync(proxy, authority.Certificates);
+        var error = await WindowsUser.RunAsync(kind, flows, () => FailAsync(proxy, authority.Certificates));
+        Assert.Contains("503", error.InnerException!.Message, StringComparison.Ordinal);
+        Assert.Equal(2, proxy.Requests);
+    }
+
     /// <summary>While one context uses its authorities, another without them does not get them.</summary>
     [Fact]
     public async Task KeepsContextsApart()

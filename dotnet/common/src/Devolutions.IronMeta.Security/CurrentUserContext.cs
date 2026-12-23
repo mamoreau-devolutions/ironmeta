@@ -48,6 +48,9 @@ internal sealed class CurrentUserContext : SspiContext
 
     protected override bool IsConfidential { get; }
 
+    /// <summary>Windows decides what the user may do.</summary>
+    protected override bool RunsAsProcess => false;
+
     protected override bool MayBlock => _package != SecurityPackage.Ntlm;
 
     protected override SecurityStep Step(ReadOnlyMemory<byte> token)

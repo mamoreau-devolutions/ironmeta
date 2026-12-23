@@ -39,6 +39,9 @@ internal sealed class ClientSspiContext : SspiContext
         IsConfidential = options.Encrypt;
         _requirements = ContextFlags.Of(options);
 
+        // The library asks for the name of the computer.
+        using var process = ProcessUser.Enter();
+
         // Without the list, SPNEGO would also try PKU2U for the domains of Entra ID.
         _credentials = options.Package switch
         {

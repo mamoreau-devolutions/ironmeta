@@ -104,6 +104,12 @@ internal abstract class SspiContext : ISecurityContext
     /// <summary>Whether a step may contact a KDC, which the native library does synchronously.</summary>
     protected abstract bool MayBlock { get; }
 
+    /// <summary>
+    /// Whether the steps run as the process when the caller impersonates another Windows user: everything that they need is in the
+    /// options, and Windows may refuse that user what the native library asks for.
+    /// </summary>
+    protected virtual bool RunsAsProcess => true;
+
     protected bool IsNtlm => _packageName == NtlmPackage;
 
     public async ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default)
@@ -132,11 +138,13 @@ internal abstract class SspiContext : ISecurityContext
         SecurityStep step;
         if (MayBlock)
         {
-            step = await StepApartAsync(token, cancellationToken).ConfigureAwait(false);
+            step = await (RunsAsProcess
+                ? ProcessUser.RunAsync(() => StepApartAsync(token, cancellationToken))
+                : StepApartAsync(token, cancellationToken)).ConfigureAwait(false);
         }
         else
         {
-            step = Step(token);
+            step = StepHere(token);
         }
 
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -150,6 +158,12 @@ internal abstract class SspiContext : ISecurityContext
         _failed = false;
         Volatile.Write(ref _busy, 0);
         return step;
+    }
+
+    private SecurityStep StepHere(ReadOnlyMemory<byte> token)
+    {
+        using var process = RunsAsProcess ? ProcessUser.Enter() : default;
+        return Step(token);
     }
 
     /// <summary>

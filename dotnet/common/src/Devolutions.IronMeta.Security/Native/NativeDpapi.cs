@@ -238,7 +238,8 @@ internal static unsafe class NativeDpapi
             }
 
             // This thread is only for the call, and has no synchronization context: it may wait.
-            var token = _proxy!.GetToken(sessionId, destination, _cancellationToken).AsTask().GetAwaiter().GetResult();
+            var token = ProcessUser.RunAsCaller(
+                () => _proxy!.GetToken(sessionId, destination, _cancellationToken).AsTask().GetAwaiter().GetResult());
             ForgetToken();
             _tokenSession = sessionId;
             return _token = Encoding.UTF8.GetBytes(token);

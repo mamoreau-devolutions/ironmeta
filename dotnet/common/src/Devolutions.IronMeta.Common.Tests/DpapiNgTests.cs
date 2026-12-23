@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Principal;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMeta.Security.Native;
 using Xunit;
@@ -53,6 +54,38 @@ public sealed class DpapiNgTests
             Options(proxy: (_, _, _) => new("x"), proxyUrl: "https://gateway.example.com/jet/fwd/tcp")));
 
         static Task Unprotect(DpapiNgOptions options) => DpapiNg.UnprotectAsync(s_emptyBlob, options);
+    }
+
+    /// <summary>The call runs as the process, but not the application's callback.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(ImpersonationTests.Users), MemberType = typeof(ImpersonationTests))]
+    public async Task ProtectsWhileTheCallerImpersonates(WindowsUserKind kind, bool flows)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        var asked = new List<TokenImpersonationLevel>();
+        await ProtectAsync();
+        await WindowsUser.RunAsync(kind, flows, ProtectAsync);
+        Assert.Equal(2, asked.Count);
+        Assert.Equal(TokenImpersonationLevel.None, asked[0]);
+        Assert.Equal(flows, asked[1] != TokenImpersonationLevel.None);
+
+        async Task<int> ProtectAsync()
+        {
+            var error = await Assert.ThrowsAsync<DpapiNgException>(() => DpapiNg.ProtectAsync(
+                new byte[] { 1 },
+                Sid,
+                Options(proxy: (_, _, _) =>
+                {
+                    asked.Add(OperatingSystem.IsWindows() ? WindowsUser.Current.Level : default);
+                    throw new InvalidOperationException("no token today");
+                })));
+            Assert.Equal(DpapiNgError.NoProxyToken, error.Error);
+            return 0;
+        }
     }
 
     [Fact]

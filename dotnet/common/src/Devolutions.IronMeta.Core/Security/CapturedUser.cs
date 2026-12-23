@@ -85,10 +85,18 @@ public sealed partial class CapturedUser : IDisposable, IEquatable<CapturedUser>
             return factory.CreateClient(options);
         }
 
-        // Always so: there is no instance elsewhere.
-        return OperatingSystem.IsWindows()
-            ? WindowsIdentity.RunImpersonated(_identity.AccessToken, () => factory.CreateClient(options))
-            : throw new PlatformNotSupportedException("only Windows can authenticate as its current user");
+        if (!OperatingSystem.IsWindows())
+        {
+            // Never so: there is no instance elsewhere.
+            throw new PlatformNotSupportedException("only Windows can authenticate as its current user");
+        }
+
+        // The thread has its own user back at the end.
+        using var process = ProcessUser.Enter();
+        var token = _identity.AccessToken;
+        return ProcessUser.RunApart(_ => OperatingSystem.IsWindows()
+            ? WindowsIdentity.RunImpersonated(token, () => factory.CreateClient(options))
+            : throw new PlatformNotSupportedException());
     }
 
     /// <summary>Whether both are of the same logon session.</summary>

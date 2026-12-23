@@ -38,6 +38,10 @@ public sealed class ClientSecurityOptions
     /// impersonation does not reach a timer, a callback or a loop that started before it. A client that authenticates again
     /// later keeps the user of the first one with a <see cref="CapturedUser"/>.
     /// </para>
+    /// <para>
+    /// A user whom the thread may only identify is refused, which is what impersonating gives in a process without the
+    /// privilege to, and the anonymous one. An account with its password works whoever the thread impersonates.
+    /// </para>
     /// </remarks>
     public bool UseCurrentUser { get; init; }
 

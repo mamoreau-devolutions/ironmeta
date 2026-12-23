@@ -102,9 +102,10 @@ public static class DpapiNg
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        // The call may outlive this method, so it has its own copy. Its own thread too: it blocks for as long as the network.
+        // The call may outlive this method, so it has its own copy. Its own thread too: it blocks for as long as the network. It
+        // needs nothing of a user whom the caller impersonates.
         var copy = input.ToArray();
-        var native = Task.Factory.StartNew(
+        var native = ProcessUser.RunAsync(() => Task.Factory.StartNew(
             () =>
             {
                 try
@@ -119,7 +120,7 @@ public static class DpapiNg
             },
             CancellationToken.None,
             TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
-            TaskScheduler.Default);
+            TaskScheduler.Default));
         try
         {
             return await native.WaitAsync(cancellationToken).ConfigureAwait(false);
