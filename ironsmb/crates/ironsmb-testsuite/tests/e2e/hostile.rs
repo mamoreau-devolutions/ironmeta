@@ -10,8 +10,8 @@ use ironsmb_tokio::pdu::fscc::fsctl;
 use ironsmb_tokio::pdu::{
     Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, HEADER_SIZE, Header,
     HeaderFlags, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
-    QueryDirectoryRequest, ReadRequest, RequestBody, SecurityMode, SessionSetupRequest, TreeConnectRequest,
-    ValidateNegotiateInfoRequest, chain_compound, transport_frame, transport_frame_len,
+    QueryDirectoryRequest, ReadRequest, RequestBody, ResponseBody, SecurityMode, SessionSetupRequest,
+    TreeConnectRequest, ValidateNegotiateInfoRequest, chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
 use tokio::io::DuplexStream;
@@ -22,7 +22,7 @@ use crate::forger::{
     altering_relay, create_options_relay, forging_relay, half_the_data, longer_outputs, one_byte_more,
     separators_in_names, unsigned_ioctls, without_last_token,
 };
-use crate::raw::RawClient;
+use crate::raw::{RawClient, smb1_negotiate};
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
     let header = Header {
@@ -163,6 +163,32 @@ async fn an_announced_frame_that_never_comes() {
     send(&mut stream, &request(1, 1, RequestBody::Echo)).await;
     assert!(receive(&mut stream).await.is_some());
     drop(idle);
+}
+
+/// [MS-SMB2] 3.3.5.3: Windows clients begin in SMB1. They do so once, and get SMB 2.0.2 when there is nothing newer.
+#[tokio::test]
+async fn smb1_negotiates_smb2() {
+    let fixture = Fixture::start().await;
+    let mut client = RawClient::connect_from_smb1(fixture.connect(), ClientConfig::default()).await;
+    client.authenticate(&credentials()).await;
+    let header = client.header(Command::Echo);
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_some());
+
+    let mut twice = fixture.connect();
+    assert!(smb1_negotiate(&mut twice).await.is_some());
+    assert!(smb1_negotiate(&mut twice).await.is_none());
+
+    let old = Fixture::with_config(|config| ironsmb_server::ServerConfig {
+        dialects: vec![Dialect::SMB_2_0_2],
+        ..config
+    })
+    .await;
+    let response = smb1_negotiate(&mut old.connect()).await.expect("a response");
+    assert!(
+        matches!(&response.body, ResponseBody::Negotiate(body) if body.dialect == Dialect::SMB_2_0_2),
+        "{response:?}"
+    );
 }
 
 /// [MS-SMB2] 3.3.5.2.1.1: an encrypted request whose header names another session than the one whose key decrypted
@@ -910,9 +936,7 @@ async fn related_requests_take_the_handle_of_the_one_before() {
         ],
     ];
     client.send_encrypted(vec![(header, open)]).await;
-    let Some(ironsmb_tokio::pdu::ResponseBody::Create(created)) =
-        client.receive().await.map(|mut messages| messages.remove(0).body)
-    else {
+    let Some(ResponseBody::Create(created)) = client.receive().await.map(|mut messages| messages.remove(0).body) else {
         panic!("not opened");
     };
     let [named, without] = chains;

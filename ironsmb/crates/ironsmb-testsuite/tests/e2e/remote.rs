@@ -17,7 +17,7 @@
 //! anonymous users (`samba-guest` in `testsuite/docker-compose.yml`: `localhost:4447`, share `public`).
 //!
 //! The Kerberos test runs against an Active Directory domain controller when `IRONSMB_TEST_KERBEROS_SERVER`
-//! is set, with `IRONSMB_TEST_KERBEROS_USER` (`user@REALM`), `IRONSMB_TEST_KERBEROS_PASSWORD`,
+//! (`host:port`) is set, with `IRONSMB_TEST_KERBEROS_USER` (`user@REALM`), `IRONSMB_TEST_KERBEROS_PASSWORD`,
 //! `IRONSMB_TEST_KERBEROS_SPN`, `IRONSMB_TEST_KERBEROS_SHARE` and `IRONSMB_TEST_KDC_URLS`: the KDC URLs to try,
 //! comma-separated (`tcp://dc:88`, or a KDC proxy such as `https://proxy/KdcProxy`, whose certificate must
 //! be trusted by the system).
@@ -30,13 +30,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironsmb_server::Dialect;
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
-use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::pdu::fscc::{AccessMask, SecurityInformation};
+use ironsmb_tokio::pdu::fscc::{
+    AccessMask, FileInformationClass, FsInformationClass, InfoType, SecurityInformation, fsctl,
+};
+use ironsmb_tokio::pdu::{CompletionFilter, NtStatus};
 use ironsmb_tokio::{
-    Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, KdcProxyOptions, OpenOptions, Tree,
+    Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, Error, KdcProxyOptions, OpenOptions, Tree,
 };
 
-use crate::common::{credentials_for, init_tracing, pattern, severable_client};
+use crate::common::{credentials_for, init_tracing, patient, pattern, severable_client};
 use crate::security::{EVERYTHING, parts_of, with_list};
 
 pub(crate) struct Target {
@@ -337,7 +339,6 @@ async fn remote_list_shares() {
 
 #[tokio::test]
 async fn remote_change_notify() {
-    use ironsmb_tokio::pdu::CompletionFilter;
     use ironsmb_tokio::pdu::fscc::FileAction;
 
     let Some(target) = target() else { return };
@@ -381,6 +382,231 @@ async fn remote_change_notify() {
     watcher.close().await.expect("close");
     tree.remove_file(&format!(r"{dir}\created.txt")).await.expect("delete");
     tree.remove_directory(&dir).await.expect("rmdir");
+}
+
+/// Outputs that fill their buffer exactly, fall one byte short or are cut (`STATUS_BUFFER_OVERFLOW`): the client
+/// refuses any that is longer than was asked for, and real servers must never look like that.
+#[tokio::test]
+async fn remote_odd_sizes() {
+    let Some(target) = target() else { return };
+    for config in [
+        ClientConfig {
+            compress_data: true,
+            ..ClientConfig::default()
+        },
+        ClientConfig {
+            encryption: EncryptionMode::Required,
+            ..ClientConfig::default()
+        },
+        // At most 64 KiB for an output.
+        ClientConfig::default().with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_2_0_2),
+    ] {
+        let config = patient(config);
+        let Some(tree) = connect(&target, config.clone()).await else {
+            continue;
+        };
+        let Some(other) = connect(&target, config).await else {
+            continue;
+        };
+        let dir = unique_dir("sizes");
+        tree.create_directory(&dir).await.expect("mkdir");
+        reads_of_odd_sizes(&tree, &dir).await;
+        queries_of_odd_sizes(&tree, &dir).await;
+        pipe_answers_of_odd_sizes(&tree).await;
+        full_listings_and_notifications(&tree, &other, &dir).await;
+        tree.remove_directory(&dir).await.expect("rmdir");
+    }
+}
+
+async fn reads_of_odd_sizes(tree: &Tree, dir: &str) {
+    // What any server reads at once.
+    const MAX_READ: usize = 65536;
+
+    let path = format!(r"{dir}\data.bin");
+    for size in [
+        1,
+        7,
+        4095,
+        4096,
+        4097,
+        65535,
+        65536,
+        65537,
+        (1 << 20) - 1,
+        1 << 20,
+        (3 << 20) + 13,
+    ] {
+        // Half of it compresses.
+        let mut data = pattern(size, 3);
+        data[..size / 2].fill(b'a');
+        tree.write_file(&path, &data).await.expect("write");
+        assert!(tree.read_file(&path).await.expect("read") == data, "{size}");
+        let file = tree.open(&path, &OpenOptions::new().read(true)).await.expect("open");
+        for (offset, length) in [(0, 1), (0, size), (size / 2, 4097), (size - 1, 65536), (size / 3, size)] {
+            let length = length.min(MAX_READ);
+            let part = file
+                .read_at(offset as u64, u32::try_from(length).expect("length"))
+                .await
+                .expect("read a part");
+            assert!(
+                part == data[offset..size.min(offset + length)],
+                "{size}: {length} at {offset}"
+            );
+        }
+        file.close().await.expect("close");
+    }
+    tree.remove_file(&path).await.expect("rm");
+}
+
+async fn queries_of_odd_sizes(tree: &Tree, dir: &str) {
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
+
+    /// The output, or nothing when the server refuses the size with an error.
+    fn output(what: &str, limit: u32, result: ironsmb_tokio::Result<Vec<u8>>) -> Option<Vec<u8>> {
+        match result {
+            Ok(output) => Some(output),
+            Err(Error::Status { .. }) => None,
+            Err(error) => panic!("{what} of at most {limit} bytes: {error}"),
+        }
+    }
+
+    let path = format!(r"{dir}\a name of an odd length.bin");
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open(&path, &options).await.expect("create");
+    for (info_type, class) in [
+        (InfoType::FILE, FileInformationClass::ALL.0),
+        (InfoType::FILE, FileInformationClass::NETWORK_OPEN.0),
+        (InfoType::FILE, FileInformationClass::STREAM.0),
+        (InfoType::FILESYSTEM, FsInformationClass::VOLUME.0),
+        (InfoType::FILESYSTEM, FsInformationClass::ATTRIBUTE.0),
+    ] {
+        let what = format!("{info_type:?} {class}");
+        let whole = file.query_info(info_type, class, 65536).await.expect("query");
+        let length = u32::try_from(whole.len()).expect("length");
+        for limit in 1..=length + 9 {
+            let part = output(&what, limit, file.query_info(info_type, class, limit).await);
+            // A cut output may say how long the whole is; one with room is the whole.
+            if limit >= length {
+                assert_eq!(part.map(|p| p.len()), Some(whole.len()), "{what}: {limit}");
+            }
+        }
+    }
+    for limit in 0..40 {
+        output(
+            "resume key",
+            limit,
+            file.fsctl(fsctl::SRV_REQUEST_RESUME_KEY, Vec::new(), limit).await,
+        );
+        output(
+            "snapshots",
+            limit,
+            file.fsctl(fsctl::SRV_ENUMERATE_SNAPSHOTS, Vec::new(), limit).await,
+        );
+    }
+
+    // Three ranges of 16 bytes each, where the file system has sparse files.
+    if file.fsctl(FSCTL_SET_SPARSE, Vec::new(), 0).await.is_ok() {
+        for index in 0..3 {
+            file.write_all_at(index << 22, &[1; 65536]).await.expect("write");
+        }
+        let all = [0_u64.to_le_bytes(), (1_u64 << 24).to_le_bytes()].concat();
+        for limit in 0..=50 {
+            let ranges = file.fsctl(FSCTL_QUERY_ALLOCATED_RANGES, all.clone(), limit).await;
+            if let Some(ranges) = output("ranges", limit, ranges) {
+                assert_eq!(ranges.len() % 16, 0);
+                if limit >= 48 {
+                    assert_eq!(ranges.len(), 48);
+                }
+            }
+        }
+    }
+    file.close().await.expect("close");
+    tree.remove_file(&path).await.expect("rm");
+}
+
+/// A pipe gives the answer in as many parts as it takes, all but the last with `STATUS_BUFFER_OVERFLOW`.
+async fn pipe_answers_of_odd_sizes(tree: &Tree) {
+    // A bind to srvsvc with NDR ([C706] 12.6.4.3).
+    let mut bind = vec![5, 0, 11, 3, 0x10, 0, 0, 0, 72, 0, 0, 0, 1, 0, 0, 0];
+    bind.extend([0xb8, 0x10, 0xb8, 0x10, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]);
+    bind.extend([
+        0xc8, 0x4f, 0x32, 0x4b, 0x70, 0x16, 0xd3, 0x01, 0x12, 0x78, 0x5a, 0x47, 0xbf, 0x6e, 0xe1, 0x88, 3, 0, 0, 0,
+    ]);
+    bind.extend([
+        0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11, 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60, 2, 0, 0, 0,
+    ]);
+    let ipc = tree.session().tree_connect("IPC$").await.expect("IPC$");
+    for limit in [1, 7, 16, 17, 31, 32, 33, 66, 67, 68, 69, 70, 4096] {
+        let pipe = ipc
+            .open("srvsvc", &OpenOptions::new().read(true).write(true))
+            .await
+            .expect("open the pipe");
+        let mut answer = pipe.transceive(bind.clone(), limit).await.expect("transceive");
+        assert!(!answer.is_empty());
+        let length = loop {
+            if answer.len() >= 10 {
+                break usize::from(u16::from_le_bytes([answer[8], answer[9]]));
+            }
+            answer.extend(pipe.read_at(0, limit).await.expect("read"));
+        };
+        while answer.len() < length {
+            answer.extend(pipe.read_at(0, limit).await.expect("read"));
+        }
+        assert_eq!((answer.len(), answer[2]), (length, 12), "{limit}: not one bind_ack");
+        pipe.close().await.expect("close");
+    }
+    ipc.disconnect().await.expect("disconnect");
+}
+
+/// Listings of several buffers, and notifications that fill theirs to the last bytes or overflow it.
+async fn full_listings_and_notifications(tree: &Tree, other: &Tree, dir: &str) {
+    let options = OpenOptions::new().write(true).create(true);
+    // 412 bytes for each notification: 159 of them fit in 64 KiB, besides those of other lengths before.
+    for (count, first) in [(158, 180), (159, 180), (160, 180), (159, 199), (420, 3)] {
+        let watcher = tree
+            .watch(dir, CompletionFilter::FILE_NAME, false)
+            .await
+            .expect("watch");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), watcher.next())
+                .await
+                .is_err()
+        );
+        let names: Vec<String> = (0..count)
+            .map(|i| format!("{i:03}{}", "n".repeat(if i == 0 { first } else { 197 })))
+            .collect();
+        for name in &names {
+            let file = other.open(&format!(r"{dir}\{name}"), &options).await.expect("create");
+            file.close().await.expect("close");
+        }
+        let mut seen = Vec::new();
+        while seen.len() < count {
+            let changes = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+                .await
+                .expect("notification in time")
+                .expect("change notify");
+            if changes.overflow {
+                break;
+            }
+            seen.extend(changes.changes.into_iter().map(|c| c.file_name));
+        }
+        assert!(names.starts_with(&seen), "{count}: {} changes", seen.len());
+        watcher.close().await.expect("close");
+
+        let mut listed: Vec<String> = tree
+            .list_directory(dir)
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|e| e.file_name)
+            .collect();
+        listed.sort();
+        assert!(listed == names, "{count}: {} entries", listed.len());
+        for name in &names {
+            tree.remove_file(&format!(r"{dir}\{name}")).await.expect("rm");
+        }
+    }
 }
 
 #[tokio::test]
@@ -617,8 +843,6 @@ async fn remote_multichannel() {
 /// Large transfers while requests wait at the server, which grants credits as it likes.
 #[tokio::test]
 async fn remote_transfers_while_watching() {
-    use ironsmb_tokio::pdu::CompletionFilter;
-
     let Some(target) = target() else { return };
     let mut tested = 0;
     for dialect in Dialect::ALL {
@@ -660,7 +884,7 @@ async fn remote_reauthentication_over_channels() {
     let Some(target) = target() else { return };
     let lose = std::sync::Arc::new(tokio::sync::Notify::new());
     let stream = crate::multichannel::fragile(tcp(&target.address).await, std::sync::Arc::clone(&lose));
-    let client = Client::connect_stream(stream, &target.host, crate::common::patient(ClientConfig::default()))
+    let client = Client::connect_stream(stream, &target.host, patient(ClientConfig::default()))
         .await
         .expect("connect");
     if !client.connection_info().supports_multichannel() {
@@ -702,13 +926,11 @@ async fn remote_reauthentication_over_channels() {
 /// A watch and a lock that wait in a session end with it, and the other session of the connection goes on.
 #[tokio::test]
 async fn remote_logoff_while_requests_wait() {
-    use ironsmb_tokio::pdu::CompletionFilter;
-
     let Some(target) = target() else { return };
     for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
         let config = ClientConfig {
             encryption,
-            ..crate::common::patient(ClientConfig::default())
+            ..patient(ClientConfig::default())
         };
         let Some(tree) = connect(&target, config).await else {
             continue;

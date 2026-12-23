@@ -247,7 +247,7 @@ impl Terminator {
                     .ok_or("encrypted message for an unknown session")?;
                 (key.decrypt(frame).map_err(|_| "decryption failed")?, Some(session_id))
             }
-            FrameKind::Smb1 => return Err("SMB1 is not supported: the client must negotiate SMB2"),
+            FrameKind::Smb1 => return Ok(vec![Event::Send(self.smb1_negotiate(frame)?)]),
             FrameKind::Compressed => return Err("compressed messages are not supported"),
         };
         let encrypted = encrypted_by.is_some();
@@ -435,6 +435,44 @@ impl Terminator {
             RequestBody::OplockBreak(_) => Local::Answer(fail(NtStatus::INVALID_OPLOCK_PROTOCOL)),
             _ => Local::Forward(session.user.clone()),
         }
+    }
+
+    /// The answer to an SMB1 NEGOTIATE that offers SMB2 ([MS-SMB2] 3.3.5.3): the client negotiates again, in SMB2,
+    /// unless SMB 2.0.2 is all there is.
+    fn smb1_negotiate(&mut self, frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+        const UNSUPPORTED: &str = "SMB1 is not supported: the client must negotiate SMB2";
+
+        let request = NegotiateRequest::from_smb1(frame).ok_or(UNSUPPORTED)?;
+        if self.negotiated.is_some() || !self.window.take(0, 1) {
+            return Err("an SMB1 NEGOTIATE on a connection that has begun");
+        }
+        let config = &self.config;
+        let body = if request.dialects.contains(&Dialect::WILDCARD)
+            && config.dialects.iter().any(|d| *d >= Dialect::SMB_2_1)
+        {
+            let mut security_mode = SecurityMode::SIGNING_ENABLED;
+            if config.require_signing {
+                security_mode |= SecurityMode::SIGNING_REQUIRED;
+            }
+            ResponseBody::Negotiate(NegotiateResponse {
+                security_mode,
+                dialect: Dialect::WILDCARD,
+                server_guid: config.server_guid,
+                capabilities: Capabilities::DFS | Capabilities::LARGE_MTU,
+                max_transact_size: config.max_io_size,
+                max_read_size: config.max_io_size,
+                max_write_size: config.max_io_size,
+                ..NegotiateResponse::default()
+            })
+        } else {
+            self.negotiate(frame, &request).map_err(|_| UNSUPPORTED)?
+        };
+        let header = Header {
+            command: Command::Negotiate as u16,
+            ..Header::default()
+        };
+        let credits = self.grant(&header);
+        self.answer(&header, credits, Ok(body), false)
     }
 
     fn negotiate(&mut self, raw: &[u8], request: &NegotiateRequest) -> Result<ResponseBody, NtStatus> {
@@ -725,7 +763,6 @@ impl Terminator {
                 // [MS-SMB2] 3.3.5.5.3: the final SESSION_SETUP response is signed.
                 return self.seal(vec![message], session_id, false, true);
             }
-            return Ok(message);
         }
         self.seal(vec![message], session_id, encrypted, false)
     }

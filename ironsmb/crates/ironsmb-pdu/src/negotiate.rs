@@ -6,6 +6,7 @@ use bitflags::bitflags;
 use ironsmb_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteBuf, align_up};
 
 use crate::body::{read_structure_size, slice_at};
+use crate::header::SMB1_PROTOCOL_ID;
 
 /// An SMB2 dialect revision.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -329,6 +330,36 @@ pub struct NegotiateRequest {
 impl NegotiateRequest {
     pub const STRUCTURE_SIZE: u16 = 36;
 
+    /// The SMB2 dialects that an SMB1 NEGOTIATE ([MS-CIFS] 2.2.4.52.1) offers, as Windows clients open their
+    /// connections ([MS-SMB2] 3.3.5.3): [`Dialect::WILDCARD`] for `SMB 2.???`, [`Dialect::SMB_2_0_2`] for `SMB 2.002`.
+    /// `None` for any other SMB1 message, and when there is none of them.
+    pub fn from_smb1(frame: &[u8]) -> Option<Self> {
+        const COMMAND_NEGOTIATE: u8 = 0x72;
+        const HEADER_SIZE: usize = 32;
+        const DIALECT_FORMAT: u8 = 2;
+
+        if !frame.starts_with(&SMB1_PROTOCOL_ID) || frame.get(4) != Some(&COMMAND_NEGOTIATE) {
+            return None;
+        }
+        // No parameter words, then the byte count.
+        let [0, low, high, rest @ ..] = frame.get(HEADER_SIZE..)? else {
+            return None;
+        };
+        let strings = rest.get(..usize::from(u16::from_le_bytes([*low, *high])))?;
+        let dialects: Vec<Dialect> = strings
+            .split(|byte| *byte == 0)
+            .filter_map(|string| match string.strip_prefix(&[DIALECT_FORMAT])? {
+                b"SMB 2.???" => Some(Dialect::WILDCARD),
+                b"SMB 2.002" => Some(Dialect::SMB_2_0_2),
+                _ => None,
+            })
+            .collect();
+        (!dialects.is_empty()).then(|| Self {
+            dialects,
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn encode_body(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
         let with_contexts = self.dialects.contains(&Dialect::SMB_3_1_1) && !self.contexts.is_empty();
         dst.write_u16(Self::STRUCTURE_SIZE);
@@ -567,5 +598,32 @@ mod tests {
         assert!(Dialect::SMB_3_0.is_smb3());
         assert!(!Dialect::SMB_2_1.is_smb3());
         assert!(!Dialect::WILDCARD.is_smb3());
+    }
+
+    #[test]
+    fn smb1_negotiate_offers_smb2() {
+        fn frame(command: u8, dialects: &[&str]) -> Vec<u8> {
+            let strings: Vec<u8> = dialects
+                .iter()
+                .flat_map(|d| format!("\u{2}{d}\0").into_bytes())
+                .collect();
+            let mut frame = SMB1_PROTOCOL_ID.to_vec();
+            frame.push(command);
+            frame.resize(33, 0);
+            frame.extend(u16::try_from(strings.len()).unwrap().to_le_bytes());
+            frame.extend(strings);
+            frame
+        }
+
+        let windows = frame(0x72, &["NT LM 0.12", "SMB 2.002", "SMB 2.???"]);
+        assert_eq!(
+            NegotiateRequest::from_smb1(&windows).unwrap().dialects,
+            [Dialect::SMB_2_0_2, Dialect::WILDCARD]
+        );
+        for length in 0..windows.len() {
+            assert_eq!(NegotiateRequest::from_smb1(&windows[..length]), None);
+        }
+        assert_eq!(NegotiateRequest::from_smb1(&frame(0x72, &["NT LM 0.12"])), None);
+        assert_eq!(NegotiateRequest::from_smb1(&frame(0x73, &["SMB 2.???"])), None);
     }
 }

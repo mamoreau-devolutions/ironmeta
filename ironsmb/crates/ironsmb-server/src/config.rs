@@ -15,7 +15,8 @@ use crate::pipe::PipeFactory;
 pub struct User {
     /// User name, matched case-insensitively against that of the client.
     pub username: String,
-    /// Domain of the account: the user logs in as `user`, and also as `DOMAIN\user` when set.
+    /// Domain of the account: the user logs in as `user`, and also as `DOMAIN\user` when set. Windows' own client always
+    /// sends one, so it needs it.
     pub domain: Option<String>,
     pub password: String,
 }

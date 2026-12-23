@@ -514,6 +514,40 @@ async fn reoriginate_goes_async_and_cancels() {
     backend.handle.shutdown().await;
 }
 
+/// [MS-SMB2] 3.3.5.3: Windows clients begin in SMB1.
+#[tokio::test]
+async fn smb1_negotiates_smb2() {
+    let backend = backend(|c| c).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), Policy::new().allow_share("data"));
+    let mut client = RawClient::connect_from_smb1(proxy, patient(ClientConfig::default())).await;
+    client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+    let header = client.header(Command::Echo);
+    client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(client.receive().await.is_some());
+    drop(client);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// The refusal of a reauthentication is protected like any other response of the session: the client learns why.
+#[tokio::test]
+async fn refused_reauthentications_say_why() {
+    let backend = backend(|c| c).await;
+    for encrypted in [false, true] {
+        let policy = Policy::new().allow_share("data");
+        let inbound = inbound().with_encrypted_sessions(encrypted);
+        let (proxy, task) = terminating_proxy(backend.connect(), inbound, policy);
+        let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
+            .await
+            .unwrap();
+        let error = session.reauthenticate().await.unwrap_err();
+        assert_eq!(error.status(), Some(NtStatus::REQUEST_NOT_ACCEPTED), "{error}");
+        drop(session);
+        finish(task).await;
+    }
+    backend.handle.shutdown().await;
+}
+
 /// The lab server of the live tests (`IRONSMB_TEST_SERVER`, `IRONSMB_TEST_SHARE`, `IRONSMB_TEST_USER`,
 /// `IRONSMB_TEST_PASSWORD`, as in ironsmb-testsuite), if set.
 fn live_target() -> Option<(String, String, String, Credentials)> {

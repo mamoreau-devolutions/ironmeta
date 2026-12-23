@@ -7,7 +7,8 @@ use std::time::Duration;
 use ironsmb_tokio::connector::codec::{SessionCrypto, open_frame};
 use ironsmb_tokio::connector::{KdcClient, Negotiator, SessionSetup, SessionStep};
 use ironsmb_tokio::pdu::{
-    Command, Header, Message, NtStatus, RequestBody, ResponseBody, chain_compound, transport_frame, transport_frame_len,
+    Command, Dialect, Header, Message, NtStatus, RequestBody, ResponseBody, chain_compound, transport_frame,
+    transport_frame_len,
 };
 use ironsmb_tokio::{ClientConfig, ConnectionInfo, Credentials};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -24,10 +25,26 @@ pub(crate) struct RawClient {
 
 impl RawClient {
     /// A connection past NEGOTIATE.
-    pub(crate) async fn connect(mut stream: DuplexStream, config: ClientConfig) -> Self {
+    pub(crate) async fn connect(stream: DuplexStream, config: ClientConfig) -> Self {
+        Self::negotiate(stream, config, 0).await
+    }
+
+    /// A connection past NEGOTIATE, begun as Windows clients do: in SMB1, offering SMB2 ([MS-SMB2] 3.3.5.3.1).
+    pub(crate) async fn connect_from_smb1(mut stream: DuplexStream, config: ClientConfig) -> Self {
+        let response = smb1_negotiate(&mut stream).await.expect("an SMB2 response");
+        assert_eq!((response.header.message_id, response.header.credits), (0, 1));
+        let ResponseBody::Negotiate(body) = response.body else {
+            panic!("{response:?}");
+        };
+        assert_eq!(body.dialect, Dialect::WILDCARD);
+        Self::negotiate(stream, config, 1).await
+    }
+
+    async fn negotiate(mut stream: DuplexStream, config: ClientConfig, message_id: u64) -> Self {
         let mut negotiator = Negotiator::new(config, "localhost").expect("negotiator");
         let mut header = Header::new(Command::Negotiate);
         header.credits = 1;
+        header.message_id = message_id;
         let body = RequestBody::Negotiate(negotiator.request().clone());
         let message = body.encode_request(&header).expect("encode");
         write(&mut stream, &message).await;
@@ -38,7 +55,7 @@ impl RawClient {
             info: negotiator.response_received(&response).expect("negotiated"),
             crypto: None,
             session_id: 0,
-            next_message_id: 1,
+            next_message_id: message_id + 1,
         }
     }
 
@@ -129,6 +146,16 @@ impl RawClient {
                 .collect(),
         )
     }
+}
+
+/// Sends the SMB1 NEGOTIATE of Windows clients; returns the response, or `None` once the server closed the connection.
+pub(crate) async fn smb1_negotiate(stream: &mut DuplexStream) -> Option<Message<ResponseBody>> {
+    let mut frame = b"\xFFSMB\x72".to_vec();
+    frame.resize(33, 0);
+    frame.extend(b"\x22\0\x02NT LM 0.12\0\x02SMB 2.002\0\x02SMB 2.???\0");
+    write(stream, &frame).await;
+    let response = read(stream).await?;
+    Some(Message::decode_response(&response).expect("response"))
 }
 
 async fn write(stream: &mut DuplexStream, message: &[u8]) {

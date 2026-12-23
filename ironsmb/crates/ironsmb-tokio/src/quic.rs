@@ -233,14 +233,36 @@ mod tests {
 
     /// The test server, as anybody gets it.
     async fn smb_server() -> (ServerHandle, SocketAddr, QuicOptions) {
+        smb_server_with(ServerConfig::default()).await
+    }
+
+    async fn smb_server_with(config: ServerConfig) -> (ServerHandle, SocketAddr, QuicOptions) {
         let (certificate, key) = test_tls::certificate();
-        let server = Server::bind("127.0.0.1:0", ServerConfig::default())
+        let server = Server::bind("127.0.0.1:0", config)
             .await
             .unwrap()
             .with_quic("127.0.0.1:0".parse().unwrap(), vec![certificate.clone()], key)
             .unwrap();
         let addr = server.quic_addr().unwrap();
         (server.spawn(), addr, trusting(certificate))
+    }
+
+    /// The time to log in counts from the QUIC connection: the server does not know of a stream on which nothing was
+    /// sent.
+    #[tokio::test]
+    async fn connections_without_a_stream_end() {
+        let config = ServerConfig {
+            login_timeout: Duration::from_secs(1),
+            ..ServerConfig::default()
+        };
+        let (server, addr, options) = smb_server_with(config).await;
+        let silent = connect(addr, "localhost", &options).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(15), silent._connection.closed()).await;
+        assert!(
+            matches!(ended, Ok(quinn::ConnectionError::ApplicationClosed(_))),
+            "{ended:?}"
+        );
+        server.shutdown().await;
     }
 
     /// The client as anybody uses it, with a server that has every group, then servers without ML-KEM: X25519 comes

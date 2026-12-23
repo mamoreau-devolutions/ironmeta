@@ -258,6 +258,31 @@ impl Connection {
         })))
     }
 
+    /// SMB 2.1 or later: the client says which in an SMB2 NEGOTIATE ([MS-SMB2] 3.3.5.3.1).
+    pub(crate) fn wildcard_response(&self) -> ResponseBody {
+        let config = &self.config;
+        let mut security_mode = SecurityMode::SIGNING_ENABLED;
+        if config.require_signing {
+            security_mode |= SecurityMode::SIGNING_REQUIRED;
+        }
+        let mut capabilities = Capabilities::empty();
+        capabilities.set(Capabilities::LARGE_MTU, config.large_mtu);
+        capabilities.set(Capabilities::LEASING, config.leasing);
+        capabilities.set(Capabilities::DFS, config.shares.iter().any(Share::is_dfs));
+        let max_io = if config.large_mtu { config.max_io_size } else { 65536 };
+        ResponseBody::Negotiate(NegotiateResponse {
+            security_mode,
+            dialect: Dialect::WILDCARD,
+            server_guid: config.server_guid,
+            capabilities,
+            max_transact_size: max_io,
+            max_read_size: max_io,
+            max_write_size: max_io,
+            system_time: FileTime::now().0,
+            ..NegotiateResponse::default()
+        })
+    }
+
     pub(crate) fn session_setup(
         &mut self,
         raw: &[u8],

@@ -17,9 +17,9 @@ use ironsmb_pdu::network::NetworkInterfaceInfo;
 use ironsmb_pdu::oplock::{OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
     COMPRESSION_PROTOCOL_ID, Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId,
-    FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NtStatus, OutputBufferResponse, ReadRequest, RequestBody,
-    ResponseBody, SecurityMode, SequenceWindow, SessionSetupFlags, UNSOLICITED_MESSAGE_ID, chain_compound,
-    split_compound, transport_frame, transport_frame_len,
+    FrameKind, HEADER_SIZE, Header, HeaderFlags, Message, NegotiateRequest, NtStatus, OutputBufferResponse,
+    ReadRequest, RequestBody, ResponseBody, SecurityMode, SequenceWindow, SessionSetupFlags, UNSOLICITED_MESSAGE_ID,
+    chain_compound, split_compound, transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, broadcast, mpsc};
@@ -1008,7 +1008,7 @@ impl Connection {
                 (Cow::Owned(plain), Some(session_id))
             }
             FrameKind::Compressed => (Cow::Owned(self.decompress(frame)?), None),
-            FrameKind::Smb1 => return Err(Disconnect("SMB1 is not supported")),
+            FrameKind::Smb1 => return self.smb1_negotiate(frame).map(Some),
         };
         // A compressed message inside an encrypted one ([MS-SMB2] 3.3.5.2.1.1).
         let plain = if encrypted_session.is_some() && plain.starts_with(&COMPRESSION_PROTOCOL_ID) {
@@ -1058,6 +1058,33 @@ impl Connection {
             self.remove_session(session_id);
         }
         Ok(result)
+    }
+
+    /// The answer to an SMB1 NEGOTIATE that offers SMB2 ([MS-SMB2] 3.3.5.3): the client negotiates again, in SMB2,
+    /// unless SMB 2.0.2 is all there is.
+    fn smb1_negotiate(&mut self, frame: &[u8]) -> Result<Vec<u8>, Disconnect> {
+        const UNSUPPORTED: Disconnect = Disconnect("SMB1 is not supported");
+
+        let request = NegotiateRequest::from_smb1(frame).ok_or(UNSUPPORTED)?;
+        if self.negotiated.is_some() || !self.window.take(0, 1) {
+            return Err(Disconnect("an SMB1 NEGOTIATE on a connection that has begun"));
+        }
+        let body = if request.dialects.contains(&Dialect::WILDCARD)
+            && self.config.dialects.iter().any(|d| *d >= Dialect::SMB_2_1)
+        {
+            self.wildcard_response()
+        } else {
+            self.negotiate(&request).map_err(|_| UNSUPPORTED)?.body
+        };
+        let mut header = Header {
+            command: Command::Negotiate as u16,
+            flags: HeaderFlags::SERVER_TO_REDIR,
+            ..Header::default()
+        };
+        header.credits = self.grant_credits(&header);
+        Message::response(header, body)
+            .encode()
+            .map_err(|_| Disconnect("failed to encode a response"))
     }
 
     /// Decompresses a compressed request ([MS-SMB2] 3.3.5.2.1.2).

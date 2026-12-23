@@ -54,6 +54,9 @@ handle.shutdown().await;
 
 ## Limits
 
+- Windows' own client works too: it opens the connection with an SMB1 NEGOTIATE that offers SMB2, the only SMB1 message
+  taken. It always logs in as `DOMAIN\user`, with the domain of its computer when none was typed, so a user without a
+  domain is refused: give the user one, and type it (`net use ... /user:DOMAIN\user`).
 - Users log in with NTLM (in SPNEGO or not), as `user`, or as `DOMAIN\user` when the user has a domain, and with Kerberos when
   `ServerConfig::with_kerberos` gives the key of the service. A ticket is not enough: the client must be one of the
   users, realm included, and a user without a domain is of the service's own realm. Guests and anonymous users are
