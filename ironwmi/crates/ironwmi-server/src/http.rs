@@ -3,6 +3,7 @@
 //! messages (HTTPS, or HTTP with `allow_unencrypted`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironwmi_wsman::encryption::{self, Protocol};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -104,8 +105,25 @@ fn body_length(headers: &[(String, String)]) -> std::io::Result<usize> {
     Ok(length.unwrap_or(0))
 }
 
+/// The octets of an answer that the client must take within the idle timeout.
+const WRITE_SIZE: usize = 64 * 1024;
+
+/// A write that the client must take in time: the connection, and what its session holds, would stay for ever.
+async fn within(idle: Option<Duration>, write: impl Future<Output = std::io::Result<()>>) -> std::io::Result<()> {
+    match idle {
+        Some(idle) => tokio::time::timeout(idle, write).await.unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client did not read its answer in time",
+            ))
+        }),
+        None => write.await,
+    }
+}
+
 async fn write_response(
     stream: &mut impl Stream,
+    idle: Option<Duration>,
     status: &str,
     headers: &[(&str, String)],
     body: &[u8],
@@ -120,9 +138,12 @@ async fn write_response(
     head.push_str("\r\n");
     let mut message = head.into_bytes();
     message.extend_from_slice(body);
-    stream.write_all(&message).await?;
+    // In parts, so that the limit is on a client that stops reading, not on one that is slow.
+    for part in message.chunks(WRITE_SIZE) {
+        within(idle, stream.write_all(part)).await?;
+    }
     // A WebSocket or TLS stream holds what is written until it is flushed.
-    stream.flush().await
+    within(idle, stream.flush()).await
 }
 
 /// The TLS settings of an HTTPS server, and the `SEC_CHANNEL_BINDINGS` of its certificate.
@@ -189,7 +210,7 @@ async fn respond_plain(
     if last {
         headers.push(("Connection", "close".to_owned()));
     }
-    write_response(stream, status, &headers, response.as_bytes()).await?;
+    write_response(stream, config.idle_timeout, status, &headers, response.as_bytes()).await?;
     Ok(last)
 }
 
@@ -246,7 +267,14 @@ pub(crate) async fn connection(
             && let Some(response) = crate::responder::identify_response(&envelope_text(&request.body), false)
         {
             let content_type = ("Content-Type", "application/soap+xml;charset=UTF-8".to_owned());
-            write_response(stream, "200 OK", &[content_type], response.as_bytes()).await?;
+            write_response(
+                stream,
+                config.idle_timeout,
+                "200 OK",
+                &[content_type],
+                response.as_bytes(),
+            )
+            .await?;
             continue;
         }
         let basic = request.header("authorization").and_then(|v| {
@@ -262,7 +290,7 @@ pub(crate) async fn connection(
             };
             let Some(verified) = verified else {
                 tracing::debug!("Basic authentication refused");
-                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             };
             if basic_client.as_ref() != Some(&verified) {
@@ -292,13 +320,20 @@ pub(crate) async fn connection(
                 credssp_done = false;
             }
             let Some(context) = credssp.as_mut() else {
-                write_response(stream, "500 Internal Server Error", &[], &[]).await?;
+                write_response(stream, config.idle_timeout, "500 Internal Server Error", &[], &[]).await?;
                 continue;
             };
             match context.step(&records, config) {
                 Ok(CredSspStep::Continue(records)) => {
                     let header = format!("CredSSP {}", crate::base64::encode(&records));
-                    write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
+                    write_response(
+                        stream,
+                        config.idle_timeout,
+                        "401 Unauthorized",
+                        &[("WWW-Authenticate", header)],
+                        &[],
+                    )
+                    .await?;
                 }
                 Ok(CredSspStep::Done(identity, records)) => {
                     credssp_done = true;
@@ -320,7 +355,7 @@ pub(crate) async fn connection(
                         let reply = credssp_message(context, new_session.as_mut(), &request.body).await;
                         session = Some(new_session);
                         let Some((status, mut message_headers, body)) = reply else {
-                            write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                            write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                             continue;
                         };
                         headers.append(&mut message_headers);
@@ -329,19 +364,19 @@ pub(crate) async fn connection(
                         if last {
                             headers.push(("Connection", "close".to_owned()));
                         }
-                        write_response(stream, status, &headers, &body).await?;
+                        write_response(stream, config.idle_timeout, status, &headers, &body).await?;
                         if last {
                             return Ok(());
                         }
                         continue;
                     }
                     session = Some(new_session);
-                    write_response(stream, "200 OK", &headers, &[]).await?;
+                    write_response(stream, config.idle_timeout, "200 OK", &headers, &[]).await?;
                 }
                 Err(error) => {
                     tracing::debug!(%error, "CredSSP authentication failed");
                     credssp = None;
-                    write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                    write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 }
             }
             continue;
@@ -356,12 +391,12 @@ pub(crate) async fn connection(
             }
             if !content_type.starts_with("multipart/") {
                 tracing::debug!(content_type, "CredSSP: a message neither encrypted nor over HTTPS");
-                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             }
             let Some((status, mut headers, body)) = credssp_message(context, session.as_mut(), &request.body).await
             else {
-                write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             };
             served += 1;
@@ -369,7 +404,7 @@ pub(crate) async fn connection(
             if last {
                 headers.push(("Connection", "close".to_owned()));
             }
-            write_response(stream, status, &headers, &body).await?;
+            write_response(stream, config.idle_timeout, status, &headers, &body).await?;
             if last {
                 return Ok(());
             }
@@ -398,7 +433,7 @@ pub(crate) async fn connection(
                     .ok();
             }
             let Some(context) = acceptor.as_mut() else {
-                write_response(stream, "500 Internal Server Error", &[], &[]).await?;
+                write_response(stream, config.idle_timeout, "500 Internal Server Error", &[], &[]).await?;
                 continue;
             };
             let unbound = config.require_channel_binding
@@ -418,13 +453,20 @@ pub(crate) async fn connection(
             match step {
                 Ok(AuthStep::Continue(token)) => {
                     let header = format!("{scheme} {}", crate::base64::encode(&token));
-                    write_response(stream, "401 Unauthorized", &[("WWW-Authenticate", header)], &[]).await?;
+                    write_response(
+                        stream,
+                        config.idle_timeout,
+                        "401 Unauthorized",
+                        &[("WWW-Authenticate", header)],
+                        &[],
+                    )
+                    .await?;
                 }
                 Ok(AuthStep::Done(token)) => {
                     let Some(identity) = context.identity().cloned() else {
                         tracing::debug!("authenticated without an identity");
                         acceptor = None;
-                        write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                        write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                         continue;
                     };
                     authenticated = true;
@@ -441,7 +483,7 @@ pub(crate) async fn connection(
                         )]
                     };
                     if request.body.is_empty() {
-                        write_response(stream, "200 OK", &headers, &[]).await?;
+                        write_response(stream, config.idle_timeout, "200 OK", &headers, &[]).await?;
                     } else {
                         // Windows' client sends its first message with its last token: answered below. The empty
                         // success it was given read as an empty result, and its next message, sealed with the
@@ -452,7 +494,7 @@ pub(crate) async fn connection(
                 Err(error) => {
                     tracing::debug!(%error, "authentication failed");
                     acceptor = None;
-                    write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+                    write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 }
             }
             if !(authenticated && !request.body.is_empty()) {
@@ -460,7 +502,7 @@ pub(crate) async fn connection(
             }
         }
         let (Some(context), Some(session), true) = (acceptor.as_mut(), session.as_mut(), authenticated) else {
-            write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+            write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         };
         if bindings.is_some()
@@ -488,15 +530,15 @@ pub(crate) async fn connection(
             .is_some_and(|t| t.starts_with("multipart/encrypted"))
         {
             // Unencrypted messages are refused over HTTP, as WinRM's AllowUnencrypted=false.
-            write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+            write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         }
         let Ok(part) = encryption::decode(&request.body) else {
-            write_response(stream, "400 Bad Request", &[], &[]).await?;
+            write_response(stream, config.idle_timeout, "400 Bad Request", &[], &[]).await?;
             continue;
         };
         let Ok(mut plain) = context.unseal(part.signature, part.sealed) else {
-            write_response(stream, "401 Unauthorized", &challenge(), &[]).await?;
+            write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         };
         plain.truncate(part.plain_length);
@@ -507,7 +549,7 @@ pub(crate) async fn connection(
             "200 OK"
         };
         let Ok((signature, sealed)) = context.seal(response.as_bytes()) else {
-            write_response(stream, "500 Internal Server Error", &[], &[]).await?;
+            write_response(stream, config.idle_timeout, "500 Internal Server Error", &[], &[]).await?;
             continue;
         };
         let protocol = if context.is_raw_kerberos() {
@@ -523,7 +565,7 @@ pub(crate) async fn connection(
         if last {
             headers.push(("Connection", "close".to_owned()));
         }
-        write_response(stream, status, &headers, &body).await?;
+        write_response(stream, config.idle_timeout, status, &headers, &body).await?;
         if last {
             return Ok(());
         }
@@ -572,7 +614,67 @@ fn envelope_text(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::{body_length, envelope_text};
+
+    const ANSWER: usize = 1024 * 1024;
+
+    struct Big;
+
+    impl crate::Service for Big {
+        fn session(&self, _user: &str) -> Box<dyn crate::Session> {
+            Box::new(Big)
+        }
+    }
+
+    impl crate::Session for Big {
+        fn respond<'a>(&'a mut self, _envelope: &'a str) -> crate::BoxFuture<'a, String> {
+            Box::pin(async { "x".repeat(ANSWER) })
+        }
+    }
+
+    /// Asks for 1 MiB over a pipe that holds 64 KiB.
+    async fn ask(idle: std::time::Duration) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let mut config = crate::ServerConfig::with_user("alice", "secret");
+            config.allow_basic = true;
+            config.allow_unencrypted = true;
+            config.idle_timeout = Some(idle);
+            super::connection(&mut server, &config, &Big, None).await
+        });
+        let credentials = crate::base64::encode(b"alice:secret");
+        let request =
+            format!("POST /wsman HTTP/1.1\r\nAuthorization: Basic {credentials}\r\nContent-Length: 1\r\n\r\nx");
+        client.write_all(request.as_bytes()).await.unwrap();
+        (client, serving)
+    }
+
+    // It kept its connection, and that of a proxy to the server, for ever.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_its_answer_is_dropped() {
+        let (_client, serving) = ask(std::time::Duration::from_millis(300)).await;
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), serving)
+            .await
+            .expect("still writing")
+            .unwrap();
+        assert_eq!(served.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    // The limit is on a client that stops, not on one that is slow.
+    #[tokio::test]
+    async fn a_slow_client_gets_its_whole_answer() {
+        let (mut client, _serving) = ask(std::time::Duration::from_secs(1)).await;
+        let mut buffer = vec![0; 32 * 1024];
+        let mut read = 0;
+        while read < ANSWER {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let count = client.read(&mut buffer).await.unwrap();
+            assert_ne!(count, 0, "closed after {read}");
+            read += count;
+        }
+    }
 
     fn headers(fields: &[(&str, &str)]) -> Vec<(String, String)> {
         fields.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()

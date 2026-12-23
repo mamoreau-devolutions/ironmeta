@@ -158,7 +158,8 @@ pub struct ServerConfig {
     pub users: Vec<User>,
     /// Closes a connection that stays idle this long, or takes this long to send a request: by default
     /// [`DEFAULT_IDLE_TIMEOUT`], HTTP.sys's connection idle timer that WinRM runs behind, so that a client
-    /// cannot hold a connection (and its buffers) open without sending anything. Never when `None`.
+    /// cannot hold a connection (and its buffers) open without sending anything. So it does when the client takes
+    /// this long to read 64 KiB of an answer. Never when `None`.
     pub idle_timeout: Option<std::time::Duration>,
     /// Answers this many WS-Management requests per connection, the last one with `Connection: close`, then
     /// closes it; no limit when `None`.

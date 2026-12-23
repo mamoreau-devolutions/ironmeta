@@ -185,6 +185,10 @@ public class PolicyBypassTests
             good.Replace("Dialect=", "xmlns:x=\"urn:x\" x:Dialect=\"urn:x\" Dialect=", StringComparison.Ordinal),
             good.Replace("<w:ResourceURI", "<x:ResourceURI xmlns:x=\"urn:x\"", StringComparison.Ordinal)
                 .Replace("</w:ResourceURI>", "</x:ResourceURI>", StringComparison.Ordinal),
+
+            // Nothing below another root would be checked.
+            envelope.Replace("<s:Envelope", "<s:Other", StringComparison.Ordinal)
+                .Replace("</s:Envelope>", "</s:Other>", StringComparison.Ordinal),
         ];
         foreach (var request in hidden)
         {

@@ -138,6 +138,9 @@ const END_ACTION: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsman/End";
 
 impl Policy for DeniedClasses {
     fn request(&self, _user: &str, request: &RequestInfo, _envelope: &str) -> Decision {
+        if self.classes.is_empty() {
+            return Decision::Allow;
+        }
         let classes = request.classes();
         if let Some(class) = self.denied(&classes) {
             return Decision::Deny(format!("access to {class} is denied"));
@@ -148,7 +151,7 @@ impl Policy for DeniedClasses {
             request.operation,
             Operation::Pull | Operation::Release | Operation::Unsubscribe | Operation::Identify
         ) && request.action != END_ACTION;
-        if !self.classes.is_empty() && names_a_resource && classes.is_empty() {
+        if request.readable_classes().is_none() || (names_a_resource && classes.is_empty()) {
             tracing::warn!(
                 operation = ?request.operation,
                 resource_uri = %request.resource_uri,
@@ -522,6 +525,46 @@ mod tests {
         assert_eq!(deny.request("alice", &end_request, &end), Decision::Allow);
         let (query, envelope) = parse(request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Service", 10));
         assert_eq!(deny.request("alice", &query, &envelope), Decision::Allow);
+    }
+
+    // Where the server reads a class that the policy cannot be sure of, the class of the resource does not vouch for it.
+    #[test]
+    fn what_the_policy_cannot_read_for_sure_is_denied() {
+        let settings = ironwmi_wsman::Settings::new("http://proxy:5985/wsman");
+        let deny = DeniedClasses::new(["Win32_Process"]);
+        let allowed = |envelope: String| {
+            deny.request("alice", &RequestInfo::parse(&envelope).unwrap(), &envelope) == Decision::Allow
+        };
+        let query = |wql: &str| {
+            request::enumerate_wql("root\\cimv2", wql, 10)
+                .envelope(&settings, "uuid:1")
+                .replace("root/cimv2/*", "root/cimv2/Win32_Service")
+        };
+        assert!(!allowed(query("SELECT")));
+        assert!(!allowed(query(
+            r#"ASSOCIATORS OF {Win32_Process.Handle="4} WHERE ResultClass = Win32_Service"#
+        )));
+        assert!(!allowed(
+            query("SELECT * FROM Win32_Process").replace(request::WQL_DIALECT, "http://example.com/dialect")
+        ));
+        for class in ["Win32%5FProcess", "Win32_Process?Handle=4", "cimv2\\Win32_Process"] {
+            let uri = format!("{}root/cimv2/{class}", request::WMI_RESOURCE_PREFIX);
+            assert!(
+                !allowed(request::get(&uri, &[]).envelope(&settings, "uuid:1")),
+                "{class}"
+            );
+        }
+        for wql in [
+            "SELECT * FROM Win32_Service WHERE Name = 'Win32_Process' AND State<>'Stopped'",
+            "select*from Win32_Service",
+            "SELECT * FROM meta_class WHERE __this ISA \"CIM_Service\"",
+            r"ASSOCIATORS OF {\\.\root\cimv2:Win32_Service.Name='a}b'} WHERE ClassDefsOnly",
+            "REFERENCES OF {Win32_Service='a'}WHERE ResultClass=Win32_DependentService",
+            "SELECT * FROM __InstanceModificationEvent WITHIN 1 WHERE TargetInstance ISA \"Win32_Service\" GROUP WITHIN 5 HAVING NumberOfEvents > 3",
+            r"SELECT * FROM RegistryKeyChangeEvent WHERE Hive = 'HKEY_LOCAL_MACHINE' AND KeyPath = 'SOFTWARE\\Win32_Process'",
+        ] {
+            assert!(allowed(query(wql)), "{wql}");
+        }
     }
 
     // The second policy used to judge the original request: a rewrite to a denied class went through.

@@ -519,12 +519,12 @@ internal sealed class LikePattern
                     // Several in a row are one.
                     if (_parts is not [.., { Kind: PartKind.Run }])
                     {
-                        _parts.Add(new Part(PartKind.Run, []));
+                        _parts.Add(new Part(PartKind.Run));
                     }
 
                     break;
                 case '_':
-                    _parts.Add(new Part(PartKind.NoneOf, []));
+                    _parts.Add(new Part(PartKind.Any));
                     break;
                 case '[' when i < lastClose:
                     var close = pattern.IndexOf(']', i);
@@ -532,7 +532,7 @@ internal sealed class LikePattern
                     i = close;
                     break;
                 default:
-                    _parts.Add(new Part(PartKind.OneOf, [(pattern[i], pattern[i])]));
+                    _parts.Add(new Part(PartKind.One, pattern[i]));
                     break;
             }
         }
@@ -541,6 +541,8 @@ internal sealed class LikePattern
     private enum PartKind
     {
         Run,
+        Any,
+        One,
         OneOf,
         NoneOf,
     }
@@ -553,9 +555,9 @@ internal sealed class LikePattern
         // Whether the parts so far match the first characters of the text, by their number.
         var matched = new bool[text.Length + 1];
         matched[0] = true;
-        foreach (var (kind, ranges) in _parts)
+        foreach (var part in _parts)
         {
-            if (kind == PartKind.Run)
+            if (part.Kind == PartKind.Run)
             {
                 for (var i = 1; i <= text.Length; i++)
                 {
@@ -565,14 +567,18 @@ internal sealed class LikePattern
                 continue;
             }
 
+            var isAnyMatched = false;
             for (var i = text.Length; i > 0; i--)
             {
-                var c = text[i - 1];
-                matched[i] = matched[i - 1]
-                    && ranges.Exists(r => c >= r.Low && c <= r.High) == (kind == PartKind.OneOf);
+                matched[i] = matched[i - 1] && part.Matches(text[i - 1]);
+                isAnyMatched |= matched[i];
             }
 
             matched[0] = false;
+            if (!isAnyMatched)
+            {
+                return false;
+            }
         }
 
         return matched[text.Length];
@@ -589,8 +595,17 @@ internal sealed class LikePattern
             i += isRange ? 2 : 0;
         }
 
-        return new Part(isNegated ? PartKind.NoneOf : PartKind.OneOf, ranges);
+        return new Part(isNegated ? PartKind.NoneOf : PartKind.OneOf, Ranges: ranges);
     }
 
-    private readonly record struct Part(PartKind Kind, List<(char Low, char High)> Ranges);
+    private readonly record struct Part(PartKind Kind, char Character = '\0', List<(char Low, char High)>? Ranges = null)
+    {
+        /// <summary>Whether it matches one character.</summary>
+        public bool Matches(char c) => Kind switch
+        {
+            PartKind.Any => true,
+            PartKind.One => c == Character,
+            _ => Ranges!.Exists(r => c >= r.Low && c <= r.High) == (Kind == PartKind.OneOf),
+        };
+    }
 }

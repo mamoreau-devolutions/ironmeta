@@ -80,6 +80,11 @@ internal static class EnvelopeCheck
 
                 if (!Known.TryGetValue((parent, name), out var namespaces))
                 {
+                    if (parent.Length == 0)
+                    {
+                        return "not an envelope";
+                    }
+
                     siblings.Add(name);
                     continue;
                 }

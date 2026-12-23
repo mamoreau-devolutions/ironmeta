@@ -104,6 +104,8 @@ impl core::fmt::Debug for Responder {
 /// The header fields of a request.
 struct Header {
     action: String,
+    /// The method that the action calls, `<resource URI>/<method>`, with the URI as the client sent it.
+    method: Option<String>,
     resource_uri: String,
     message_id: String,
     selectors: Vec<(String, String)>,
@@ -447,12 +449,9 @@ impl Responder {
                     Err(fault("s:Sender", "e:InvalidMessage", "unknown subscription", None))
                 }
             }
-            other => match other
-                .strip_prefix(header.resource_uri.as_str())
-                .and_then(|m| m.strip_prefix('/'))
-            {
-                Some(method) if !method.is_empty() => self.invoke(header, method, body),
-                _ => Err(fault(
+            other => match &header.method {
+                Some(method) => self.invoke(header, method, body),
+                None => Err(fault(
                     "s:Sender",
                     "a:ActionNotSupported",
                     &format!("the action {other} is not supported"),
@@ -941,9 +940,16 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
     let header = header.ok_or_else(|| invalid("no s:Header"))?;
     let body = body.ok_or_else(|| invalid("no s:Body"))?;
     let text = |name: &str| header.child(name).map(|e| e.text.trim().to_owned());
+    let action = text("Action").ok_or_else(|| invalid("no a:Action"))?;
+    let resource_uri = text("ResourceURI").unwrap_or_default();
     let mut parsed = Header {
-        action: text("Action").ok_or_else(|| invalid("no a:Action"))?,
-        resource_uri: text("ResourceURI").unwrap_or_default(),
+        method: action
+            .strip_prefix(resource_uri.as_str())
+            .and_then(|m| m.strip_prefix('/'))
+            .filter(|method| !resource_uri.is_empty() && !method.is_empty())
+            .map(str::to_owned),
+        action,
+        resource_uri,
         message_id: text("MessageID").unwrap_or_default(),
         selectors: header
             .child("SelectorSet")
@@ -1031,6 +1037,7 @@ mod tests {
     fn a_dmtf_cim_resource_uri_is_the_wmi_class() {
         let mut header = Header {
             action: String::new(),
+            method: None,
             resource_uri: format!("{CIM_RESOURCE_PREFIX}Win32_Process"),
             message_id: String::new(),
             selectors: vec![
@@ -1090,6 +1097,20 @@ mod tests {
 
     fn send(responder: &mut Responder, request: &request::Request) -> String {
         responder.respond(&request.envelope(&settings(), "uuid:1"))
+    }
+
+    // The server rewrites the DMTF URI of a class, and then did not find it in the action any more.
+    #[test]
+    fn a_method_through_the_dmtf_uri() {
+        let request = request::invoke(
+            &format!("{CIM_RESOURCE_PREFIX}Win32_Process"),
+            &[("__cimnamespace", "root/cimv2"), ("Handle", "200")],
+            "Terminate",
+            &[],
+        );
+        let answer = send(&mut responder(), &request);
+        let output = response::method_output(&answer).unwrap_or_else(|error| panic!("{error}: {answer}"));
+        assert_eq!(output.text("ReturnValue"), Some("0"));
     }
 
     /// `wmi:` options become context properties, `wmiarray:` ones arrays (joined by commas); others do not.

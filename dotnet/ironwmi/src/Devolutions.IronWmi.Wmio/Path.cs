@@ -90,169 +90,188 @@ public sealed class ObjectPath : IEquatable<ObjectPath>
 
     /// <summary>
     /// The classes a WQL query names, for a filter to decide on: the class after <c>FROM</c>, the class of the object of
-    /// <c>ASSOCIATORS OF {path}</c> / <c>REFERENCES OF {path}</c> with its <c>AssocClass</c> and <c>ResultClass</c>, and
-    /// the classes after <c>ISA</c> (as in <c>TargetInstance ISA 'Win32_Process'</c>). In the order of the query,
-    /// without duplicates (compared without case).
+    /// <c>ASSOCIATORS OF {path}</c> / <c>REFERENCES OF {path}</c> with its <c>AssocClass</c> and <c>ResultClass</c>, the
+    /// classes after <c>ISA</c> (as in <c>TargetInstance ISA 'Win32_Process'</c>), and the strings compared with
+    /// <c>__CLASS</c>, <c>__SUPERCLASS</c> and <c>__DYNASTY</c>. In the order of the query, without duplicates (compared
+    /// without case). Of a query that cannot be read, those that were found.
     /// </summary>
     public static IReadOnlyList<string> QueryClasses(string query)
     {
         var tokens = WqlTokens(query);
         var classes = new List<string>();
-        void Push(string name)
+        void Push(string? name)
         {
-            name = name.Trim('\'', '"', ',', '(', ')');
-            if (name.Length != 0 && !classes.Exists(c => Wire.AsciiEqualsIgnoreCase(c, name)))
+            if (!string.IsNullOrEmpty(name) && !classes.Exists(c => Wire.AsciiEqualsIgnoreCase(c, name)))
             {
                 classes.Add(name);
             }
         }
 
+        // The word or string at an index.
+        string? Name(int index) =>
+            index < tokens.Count && tokens[index].Kind is (WqlTokenKind.Word or WqlTokenKind.Text) ? tokens[index].Text : null;
+
         for (var i = 0; i < tokens.Count; i++)
         {
-            var token = tokens[i];
-            var next = i + 1 < tokens.Count ? tokens[i + 1] : null;
-            if (Wire.AsciiEqualsIgnoreCase(token, "FROM") || Wire.AsciiEqualsIgnoreCase(token, "ISA"))
+            var (kind, word) = tokens[i];
+            if (kind != WqlTokenKind.Word)
             {
-                if (next is not null)
+                continue;
+            }
+
+            if (Wire.AsciiEqualsIgnoreCase(word, "FROM") || Wire.AsciiEqualsIgnoreCase(word, "ISA"))
+            {
+                Push(Name(i + 1));
+            }
+            else if (Wire.AsciiEqualsIgnoreCase(word, "OF"))
+            {
+                if (i + 1 < tokens.Count && tokens[i + 1] is { Kind: WqlTokenKind.Path, Text: var path })
                 {
-                    Push(next);
+                    Push(PathClass(path));
                 }
             }
-            else if (Wire.AsciiEqualsIgnoreCase(token, "OF"))
+            else if (Wire.AsciiEqualsIgnoreCase(word, "AssocClass") || Wire.AsciiEqualsIgnoreCase(word, "ResultClass"))
             {
-                if (next is { Length: >= 2 } && next[0] == '{' && next[^1] == '}'
-                    && PathClass(next[1..^1]) is { } name)
+                if (i + 1 < tokens.Count && tokens[i + 1] is { Kind: WqlTokenKind.Symbol, Text: "=" })
                 {
-                    Push(name);
+                    Push(Name(i + 2));
                 }
             }
-            else if (Wire.AsciiEqualsIgnoreCase(token, "AssocClass") || Wire.AsciiEqualsIgnoreCase(token, "ResultClass"))
+            else if (IsClassProperty(word))
             {
-                if (next == "=" && i + 2 < tokens.Count)
-                {
-                    Push(tokens[i + 2]);
-                }
-            }
-            else if (token.IndexOf('=', StringComparison.Ordinal) is var equals and >= 0)
-            {
-                var name = token[..equals];
-                if (Wire.AsciiEqualsIgnoreCase(name, "AssocClass") || Wire.AsciiEqualsIgnoreCase(name, "ResultClass"))
-                {
-                    Push(token[(equals + 1)..]);
-                }
+                Push(ComparedText(tokens, i, 1));
+                Push(ComparedText(tokens, i, -1));
             }
         }
 
         return classes;
     }
 
-    /// <summary>Words of a WQL query, with <c>{...}</c> paths and quoted strings kept whole, and operators on their own.</summary>
-    private static List<string> WqlTokens(string query)
+    private enum WqlTokenKind
     {
-        var tokens = new List<string>();
-        var current = new StringBuilder();
-        void Flush()
+        Word,
+
+        /// <summary>A quoted string, without its quotes and escapes.</summary>
+        Text,
+
+        /// <summary>The path between braces.</summary>
+        Path,
+        Symbol,
+    }
+
+    /// <summary>Whether a word is a system property that holds the name of a class, of an object or of one embedded in it.</summary>
+    private static bool IsClassProperty(string word)
+    {
+        var name = word[(word.LastIndexOf('.') + 1)..];
+        return Wire.AsciiEqualsIgnoreCase(name, "__CLASS")
+            || Wire.AsciiEqualsIgnoreCase(name, "__SUPERCLASS")
+            || Wire.AsciiEqualsIgnoreCase(name, "__DYNASTY");
+    }
+
+    /// <summary>The string that the word at an index is compared with, after it (1) or before it (-1).</summary>
+    private static string? ComparedText(List<(WqlTokenKind Kind, string Text)> tokens, int index, int step)
+    {
+        var isCompared = false;
+        for (var i = index + step; i >= 0 && i < tokens.Count; i += step)
         {
-            if (current.Length != 0)
+            var (kind, text) = tokens[i];
+            if ((kind == WqlTokenKind.Symbol && text is ("=" or "<" or ">" or "!"))
+                || (kind == WqlTokenKind.Word
+                    && (Wire.AsciiEqualsIgnoreCase(text, "LIKE") || Wire.AsciiEqualsIgnoreCase(text, "NOT"))))
             {
-                tokens.Add(current.ToString());
-                current.Clear();
+                isCompared = true;
+            }
+            else
+            {
+                return isCompared && kind == WqlTokenKind.Text ? text : null;
             }
         }
 
+        return null;
+    }
+
+    /// <summary>
+    /// The tokens of a WQL query, as WMI's lexer splits it. A string or a path without its end goes to that of the query, and
+    /// a control character ends a word, as a server that takes the query for a C string may stop there.
+    /// </summary>
+    private static List<(WqlTokenKind Kind, string Text)> WqlTokens(string query)
+    {
+        var tokens = new List<(WqlTokenKind Kind, string Text)>();
         var i = 0;
         while (i < query.Length)
         {
-            var c = query[i++];
-            switch (c)
+            var c = query[i];
+            var start = i++;
+            if (char.IsWhiteSpace(c) || char.IsControl(c))
             {
-                // A path is a token of its own, even against a word (`OF{...}WHERE`), as WMI reads it.
-                case '{':
-                    {
-                        Flush();
-                        current.Append(c);
-                        char? quote = null;
-                        while (i < query.Length)
-                        {
-                            var inner = query[i++];
-                            current.Append(inner);
-                            if (quote is { } q)
-                            {
-                                if (inner == '\\')
-                                {
-                                    if (i < query.Length)
-                                    {
-                                        current.Append(query[i++]);
-                                    }
-                                }
-                                else if (inner == q)
-                                {
-                                    quote = null;
-                                }
-                            }
-                            else if (inner is '\'' or '"')
-                            {
-                                quote = inner;
-                            }
-                            else if (inner == '}')
-                            {
-                                break;
-                            }
-                        }
+                continue;
+            }
 
-                        tokens.Add(current.ToString());
-                        current.Clear();
+            if (c is '\'' or '"')
+            {
+                var text = new StringBuilder();
+                for (; i < query.Length && query[i] != c; i++)
+                {
+                    // `\` escapes the next character (`"a\""`).
+                    if (query[i] == '\\' && ++i == query.Length)
+                    {
                         break;
                     }
 
-                // A string, in which `\` escapes the next character (`"a\""`); a token of its own, as against a keyword
-                // (`ISA'Win32_Process'`).
-                case '\'' or '"':
-                    Flush();
-                    current.Append(c);
-                    while (i < query.Length)
+                    text.Append(query[i]);
+                }
+
+                i++;
+                tokens.Add((WqlTokenKind.Text, text.ToString()));
+            }
+            else if (c == '{')
+            {
+                char? quote = null;
+                for (; i < query.Length && (quote is not null || query[i] != '}'); i++)
+                {
+                    if (quote is null)
                     {
-                        var inner = query[i++];
-                        current.Append(inner);
-                        if (inner == '\\')
-                        {
-                            if (i < query.Length)
-                            {
-                                current.Append(query[i++]);
-                            }
-                        }
-                        else if (inner == c)
-                        {
-                            break;
-                        }
+                        quote = query[i] is '\'' or '"' ? query[i] : null;
                     }
-
-                    break;
-
-                // Operators end a word and are tokens of their own, as WMI's lexer reads them: `SELECT*FROM X` and
-                // `SELECT Name)FROM X` name X.
-                case '=' or '*' or ',' or '(' or ')' or '<' or '>' or '!':
-                    Flush();
-                    tokens.Add(c.ToString());
-                    break;
-
-                default:
-                    if (char.IsWhiteSpace(c))
+                    else if (query[i] == '\\')
                     {
-                        Flush();
+                        i++;
                     }
-                    else
+                    else if (query[i] == quote)
                     {
-                        current.Append(c);
+                        quote = null;
                     }
+                }
 
-                    break;
+                tokens.Add((WqlTokenKind.Path, query[(start + 1)..Math.Min(i, query.Length)]));
+                i++;
+            }
+            else if (IsWqlSymbol(c))
+            {
+                tokens.Add((WqlTokenKind.Symbol, c.ToString()));
+            }
+            else
+            {
+                while (i < query.Length
+                    && !char.IsWhiteSpace(query[i])
+                    && !char.IsControl(query[i])
+                    && query[i] is not ('\'' or '"' or '{')
+                    && !IsWqlSymbol(query[i]))
+                {
+                    i++;
+                }
+
+                tokens.Add((WqlTokenKind.Word, query[start..i]));
             }
         }
 
-        Flush();
         return tokens;
     }
+
+    /// <summary>
+    /// The characters that end a word and are tokens of their own: <c>SELECT*FROM X</c> and <c>SELECT Name)FROM X</c> name X.
+    /// </summary>
+    private static bool IsWqlSymbol(char c) => c is '=' or '*' or ',' or '(' or ')' or '<' or '>' or '!' or '}';
 
     /// <summary>A key value as written in a path: strings, date-times and references quoted with <c>\</c> and <c>"</c> escaped.</summary>
     private static string? KeyValue(CimValue value) => value switch

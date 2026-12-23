@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronWmi.WsCim;
@@ -43,9 +42,7 @@ public class HostileResponseTests
     public void LongTypeNames()
     {
         var suffixes = string.Concat(Enumerable.Repeat("_Type", 200_000));
-        var start = Stopwatch.StartNew();
-        var instance = WmiResponse.Instance(Envelope($"<p:A><p:B xsi:type=\"p:C{suffixes}\"><p:D>1</p:D></p:B></p:A>"));
-        Assert.True(start.Elapsed < Limit, $"{start.Elapsed}");
+        var instance = Timing.Within(Limit, () => WmiResponse.Instance(Envelope($"<p:A><p:B xsi:type=\"p:C{suffixes}\"><p:D>1</p:D></p:B></p:A>")));
         Assert.Equal("C", Assert.IsType<Value.InstanceValue>(instance.Get("B")).Instance.ClassName);
     }
 
@@ -63,9 +60,7 @@ public class HostileResponseTests
 
         var parsed = WmiResponse.Instance(Envelope(instance.Append("</p:A>").ToString()));
         var schema = Schema.DecodeClass(Envelope(definition.Append("</CLASS>").ToString()));
-        var start = Stopwatch.StartNew();
-        var typed = schema.TypeInstance(parsed);
-        Assert.True(start.Elapsed < Limit, $"{start.Elapsed}");
+        var typed = Timing.Within(Limit, () => schema.TypeInstance(parsed));
         Assert.Equal(count, typed.Count);
         Assert.All(typed, p => Assert.NotNull(p.Value));
     }

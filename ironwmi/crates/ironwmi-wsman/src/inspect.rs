@@ -15,9 +15,13 @@
 
 use core::fmt::Write as _;
 
+use std::collections::HashSet;
+
+use ironwmi_wmio::ObjectPath;
+
 use crate::cim::Reference;
 use crate::request::{
-    ASSOCIATION_DIALECT, AssociationFilter, AssociationKind, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns,
+    ASSOCIATION_DIALECT, AssociationFilter, AssociationKind, CIM_BINDING, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns,
 };
 use crate::xml::{Element, escape, parse};
 use crate::{Error, Fault, Result};
@@ -137,10 +141,107 @@ fn single<'e>(parent: &'e Element, name: &'e str) -> Result<Option<&'e Element>>
     Ok(first)
 }
 
+/// The namespaces of the elements that [`RequestInfo`] reads, by the parent and the name; `None` for the others.
+fn namespaces(parent: &str, name: &str) -> Option<&'static [&'static str]> {
+    Some(match (parent, name) {
+        ("", "Envelope") | ("Envelope", "Header" | "Body") => &[ns::SOAP],
+        ("Header", "Action" | "MessageID" | "To") | ("Object", "ReferenceParameters") => &[ns::ADDRESSING],
+        ("Header", "ResourceURI" | "SelectorSet" | "OptionSet")
+        | ("ReferenceParameters", "ResourceURI" | "SelectorSet")
+        | ("SelectorSet", "Selector")
+        | ("OptionSet", "Option") => &[ns::WSMAN],
+        ("Body", "Enumerate") => &[ns::ENUMERATION],
+        ("Body", "Subscribe") => &[ns::EVENTING],
+        ("Enumerate", "Filter") => &[ns::WSMAN, ns::ENUMERATION],
+        ("Subscribe", "Filter") => &[ns::WSMAN, ns::EVENTING],
+        ("Filter", "AssociatedInstances" | "AssociationInstances")
+        | (
+            "AssociatedInstances" | "AssociationInstances",
+            "Object" | "AssociationClassName" | "ResultClassName" | "Role" | "ResultRole",
+        ) => &[CIM_BINDING],
+        _ => return None,
+    })
+}
+
+/// Checks that the server reads the envelope as [`RequestInfo`] does, by local names and the first element of a name:
+/// each element that it reads must be alone, and in its namespace. The envelope was parsed, which bounds its depth.
+fn check(envelope: &str) -> Result<()> {
+    use quick_xml::events::Event;
+    use quick_xml::name::{Namespace, ResolveResult};
+
+    // The open elements, from the root's parent down: the name and the children of those that are read.
+    let mut open: Vec<Option<(String, HashSet<String>)>> = vec![Some((String::new(), HashSet::new()))];
+    let mut reader = quick_xml::NsReader::from_str(envelope);
+    loop {
+        let (namespace, event) = reader
+            .read_resolved_event()
+            .map_err(|error| Error::Xml(error.to_string()))?;
+        let (element, is_empty) = match &event {
+            Event::Start(element) => (element, false),
+            Event::Empty(element) => (element, true),
+            Event::End(_) => {
+                open.pop();
+                continue;
+            }
+            Event::DocType(_) => return Err(Error::Xml("a DOCTYPE is not allowed".to_owned())),
+            Event::Eof => return Ok(()),
+            _ => continue,
+        };
+        let mut child = None;
+        if let Some(Some((parent, siblings))) = open.last_mut() {
+            let local = element.local_name();
+            let name: &str = local.as_ref();
+            if (parent == "Body" || parent == "Filter") && !siblings.is_empty() {
+                return Err(Error::Xml(format!("more than one element in {parent}")));
+            }
+            let mut key = name.to_owned();
+            if let Some(expected) = namespaces(parent, name) {
+                if !matches!(namespace, ResolveResult::Bound(Namespace(uri)) if expected.contains(&uri)) {
+                    return Err(Error::Xml(format!("{name} is not in its namespace")));
+                }
+                if matches!(name, "Selector" | "Option" | "Filter") {
+                    for attribute in element.attributes() {
+                        let attribute = attribute.map_err(|error| Error::Xml(error.to_string()))?;
+                        let local = attribute.key.local_name();
+                        let local: &str = local.as_ref();
+                        if attribute.key.prefix().is_some_and(|prefix| !prefix.is_xmlns())
+                            && matches!(local, "Name" | "Dialect")
+                        {
+                            return Err(Error::Xml(format!("{name} is ambiguous")));
+                        }
+                        if name == "Selector" && local == "Name" {
+                            let value = attribute
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .map_err(|error| Error::Xml(error.to_string()))?;
+                            key = format!("{name} {}", value.to_ascii_uppercase());
+                        }
+                    }
+                }
+                // Options may repeat: those of an array do.
+                if name != "Option" && siblings.contains(&key) {
+                    return Err(Error::Xml(format!("two {key} elements")));
+                }
+                child = Some((name.to_owned(), HashSet::new()));
+            } else if parent.is_empty() {
+                return Err(Error::Xml("no s:Envelope".to_owned()));
+            }
+            siblings.insert(key);
+        }
+        if !is_empty {
+            open.push(child);
+        }
+    }
+}
+
 impl RequestInfo {
     /// Reads the request envelope `envelope`.
+    ///
+    /// Refuses one that a server could read otherwise: an element it reads that comes twice, or that is not in its
+    /// namespace, and a DOCTYPE.
     pub fn parse(envelope: &str) -> Result<Self> {
-        let envelope = parse(envelope)?;
+        let document = envelope;
+        let envelope = parse(document)?;
+        check(document)?;
         let header = single(&envelope, "Header")?.ok_or_else(|| Error::Xml("no s:Header".to_owned()))?;
         let body = single(&envelope, "Body")?.ok_or_else(|| Error::Xml("no s:Body".to_owned()))?;
         for name in HEADERS_READ {
@@ -292,9 +393,8 @@ impl RequestInfo {
                 }
             }
             Some(RequestFilter::Association { object, filter, .. }) => {
-                if let Some((_, class)) = object.resource_uri.rsplit_once('/') {
-                    push(class);
-                }
+                // Its resource URI may be the name of the class alone.
+                push(object.class_name());
                 for class in [&filter.association_class, &filter.result_class].into_iter().flatten() {
                     push(class);
                 }
@@ -302,6 +402,20 @@ impl RequestInfo {
             Some(RequestFilter::Other { .. }) | None => {}
         }
         classes
+    }
+
+    /// The classes of [`RequestInfo::classes`]; `None` when the request may name another one, so that a filter refuses
+    /// it: a query that cannot be read, a filter in another dialect, or a name that a class cannot have. Empty for a
+    /// request that names none, such as a `Pull`, and for a resource that is not WMI's.
+    pub fn readable_classes(&self) -> Option<Vec<String>> {
+        let readable = match &self.filter {
+            Some(RequestFilter::Wql(query)) => ObjectPath::classes_of_query(query).is_some(),
+            Some(RequestFilter::Association { object, .. }) => ObjectPath::is_class_name(object.class_name()),
+            Some(RequestFilter::Other { .. }) => false,
+            None => true,
+        };
+        let classes = self.classes();
+        (readable && classes.iter().all(|class| ObjectPath::is_class_name(class))).then_some(classes)
     }
 
     /// The value of the selector `name` (ASCII case-insensitive, as WMI key names are).
@@ -517,6 +631,41 @@ mod tests {
         let two_headers = get.replacen("<s:Body", "<s:Header/><s:Body", 1);
         assert!(RequestInfo::parse(&two_headers).is_err());
         assert!(RequestInfo::parse(&get).is_ok());
+    }
+
+    // Read by its local name, an element or attribute of another namespace could hide the one the server reads.
+    #[test]
+    fn elements_the_server_does_not_read_are_refused() {
+        let good = envelope(&request::enumerate_wql("root\\cimv2", "SELECT * FROM Win32_Service", 5));
+        assert!(RequestInfo::parse(&good).is_ok());
+        let decoy = "<x:Filter xmlns:x=\"urn:x\">SELECT * FROM Win32_Share</x:Filter>";
+        for hidden in [
+            good.replacen("<w:Filter", &format!("{decoy}<w:Filter"), 1),
+            good.replacen(
+                "<n:Enumerate>",
+                &format!("<x:Enumerate xmlns:x=\"urn:x\">{decoy}</x:Enumerate><n:Enumerate>"),
+                1,
+            ),
+            good.replacen("Dialect=", "xmlns:x=\"urn:x\" x:Dialect=\"urn:x\" Dialect=", 1),
+            good.replacen("<w:ResourceURI", "<x:ResourceURI xmlns:x=\"urn:x\"", 1)
+                .replacen("</w:ResourceURI>", "</x:ResourceURI>", 1),
+            format!("<!DOCTYPE x>{good}"),
+            format!("{good}{good}"),
+        ] {
+            assert_ne!(hidden, good);
+            assert!(RequestInfo::parse(&hidden).is_err(), "{hidden}");
+        }
+    }
+
+    // The server takes the last segment of the resource URI, or all of it.
+    #[test]
+    fn the_object_of_an_association_may_name_only_its_class() {
+        let mut object = Reference::new("root\\cimv2", "Win32_Process", &[("Handle", "4")]);
+        object.resource_uri = "Win32_Process".to_owned();
+        let filter = AssociationFilter::default();
+        let request = request::enumerate_associated("root\\cimv2", &object, AssociationKind::References, &filter, 10);
+        let info = RequestInfo::parse(&envelope(&request)).unwrap();
+        assert_eq!(info.classes(), ["Win32_Process"]);
     }
 
     // WinRM runs a DMTF CIM URI as the WMI class of the same name: a class policy must see it.

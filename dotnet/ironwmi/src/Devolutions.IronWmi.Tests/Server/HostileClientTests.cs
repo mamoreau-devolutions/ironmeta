@@ -97,11 +97,11 @@ public class HostileClientTests
         var repository = TestRepository.CreateSmall();
         await using var responder = new WmiResponder(repository);
         var envelope = WmiRequest.EnumerateWql(
-            "root/cimv2", $"SELECT * FROM Win32_Process WHERE Name LIKE '{new string('[', 1_000_000)}'", 10)
+            "root/cimv2", $"SELECT * FROM Win32_Process WHERE Name LIKE '{new string('[', 2_000_000)}'", 10)
             .Envelope(new Settings("http://server:5985/wsman"), "uuid:1");
         var elapsed = Stopwatch.StartNew();
         Assert.Contains("EndOfSequence", await responder.RespondAsync(envelope), StringComparison.Ordinal);
-        Assert.InRange(elapsed.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        Assert.InRange(elapsed.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
     }
 
     /// <summary>The server rewrites the DMTF URI of a class, and then did not find it in the action any more.</summary>

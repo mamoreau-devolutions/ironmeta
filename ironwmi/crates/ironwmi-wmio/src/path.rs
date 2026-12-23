@@ -40,6 +40,22 @@ impl ObjectPath {
         self
     }
 
+    /// The classes a WQL query names, as [`query_classes`] gives them; `None` when the query cannot be read for sure,
+    /// so that a filter refuses it: a server may see a class in it that the list does not have.
+    pub fn classes_of_query(query: &str) -> Option<Vec<String>> {
+        let (classes, readable) = read_classes(query);
+        readable.then_some(classes)
+    }
+
+    /// Whether `text` can be the name of a class: letters, digits and `_`. A server may read another text otherwise
+    /// than a filter does, such as one with an escape, a separator or a null character.
+    pub fn is_class_name(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || (c > '\u{9f}' && !c.is_whitespace()))
+    }
+
     /// The path as text; `None` if a key value cannot be written in a path (an object, an array or a NULL).
     pub fn to_path(&self) -> Option<String> {
         let mut path = self.class.clone();
@@ -70,107 +86,170 @@ pub fn path_class(path: &str) -> Option<&str> {
 }
 
 /// The classes a WQL query names, for a filter to decide on: the class after `FROM`, the class of the object of
-/// `ASSOCIATORS OF {path}` / `REFERENCES OF {path}` with its `AssocClass` and `ResultClass`, and the classes
-/// after `ISA` (as in `TargetInstance ISA 'Win32_Process'`). In the order of the query, without duplicates
-/// (compared without case).
+/// `ASSOCIATORS OF {path}` / `REFERENCES OF {path}` with its `AssocClass` and `ResultClass`, the classes after `ISA`
+/// (as in `TargetInstance ISA 'Win32_Process'`), and the strings compared with `__CLASS`, `__SUPERCLASS` and
+/// `__DYNASTY`. In the order of the query, without duplicates (compared without case).
+///
+/// Of a query that cannot be read, those that were found: [`ObjectPath::classes_of_query`] tells them apart.
 pub fn query_classes(query: &str) -> Vec<String> {
-    let tokens = wql_tokens(query);
-    let mut classes: Vec<String> = Vec::new();
-    let mut push = |class: &str| {
-        let class = class.trim_matches(|c| c == '\'' || c == '"' || c == ',' || c == '(' || c == ')');
-        if !class.is_empty() && !classes.iter().any(|c| c.eq_ignore_ascii_case(class)) {
-            classes.push(class.to_owned());
-        }
-    };
-    for (i, token) in tokens.iter().enumerate() {
-        let next = tokens.get(i + 1).map(String::as_str);
-        if token.eq_ignore_ascii_case("FROM") || token.eq_ignore_ascii_case("ISA") {
-            if let Some(next) = next {
-                push(next);
-            }
-        } else if token.eq_ignore_ascii_case("OF") {
-            if let Some(object) = next.and_then(|n| n.strip_prefix('{')).and_then(|n| n.strip_suffix('}'))
-                && let Some(class) = path_class(object)
-            {
-                push(class);
-            }
-        } else if token.eq_ignore_ascii_case("AssocClass") || token.eq_ignore_ascii_case("ResultClass") {
-            if next == Some("=")
-                && let Some(class) = tokens.get(i + 2)
-            {
-                push(class);
-            }
-        } else if let Some((name, class)) = token.split_once('=')
-            && (name.eq_ignore_ascii_case("AssocClass") || name.eq_ignore_ascii_case("ResultClass"))
-        {
-            push(class);
-        }
-    }
-    classes
+    read_classes(query).0
 }
 
-/// Words of a WQL query, with `{...}` paths and quoted strings kept whole, and operators on their own.
-fn wql_tokens(query: &str) -> Vec<String> {
+/// A token of a WQL query, as WMI's lexer splits it.
+#[derive(Debug, PartialEq)]
+enum WqlToken {
+    Word(String),
+    /// A quoted string, without its quotes and escapes.
+    Text(String),
+    /// The path between braces.
+    Path(String),
+    Symbol(char),
+}
+
+/// The classes of [`query_classes`], and whether the query could be read.
+fn read_classes(query: &str) -> (Vec<String>, bool) {
+    let (tokens, mut readable) = wql_tokens(query);
+    let mut classes: Vec<String> = Vec::new();
+    // Whether there is a class.
+    let mut push = |token: Option<&WqlToken>| {
+        let class = match token {
+            Some(WqlToken::Word(class) | WqlToken::Text(class)) if !class.is_empty() => class.as_str(),
+            Some(WqlToken::Path(path)) => match path_class(path) {
+                Some(class) => class,
+                None => return false,
+            },
+            _ => return false,
+        };
+        if !classes.iter().any(|c| c.eq_ignore_ascii_case(class)) {
+            classes.push(class.to_owned());
+        }
+        true
+    };
+    let mut has_target = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let WqlToken::Word(word) = token else { continue };
+        let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+        let next = tokens.get(i + 1);
+        let is_path = matches!(next, Some(WqlToken::Path(_)));
+        if is("FROM") || is("ISA") {
+            readable &= !is_path && push(next);
+            has_target |= is("FROM");
+        } else if is("OF") {
+            readable &= is_path && push(next);
+            has_target = true;
+        } else if is("AssocClass") || is("ResultClass") {
+            if next == Some(&WqlToken::Symbol('=')) {
+                let class = tokens.get(i + 2);
+                readable &= !matches!(class, Some(WqlToken::Path(_))) && push(class);
+            }
+        } else if is_class_property(word) {
+            let (before, after) = (
+                tokens.get(..i).unwrap_or_default(),
+                tokens.get(i + 1..).unwrap_or_default(),
+            );
+            for operand in [compared_text(after.iter()), compared_text(before.iter().rev())]
+                .into_iter()
+                .flatten()
+            {
+                readable &= push(Some(operand));
+            }
+        }
+    }
+    (classes, readable && has_target)
+}
+
+/// Whether `word` is a system property that holds the name of a class, of an object or of one embedded in it.
+fn is_class_property(word: &str) -> bool {
+    let name = word.rsplit('.').next().unwrap_or_default();
+    ["__CLASS", "__SUPERCLASS", "__DYNASTY"]
+        .iter()
+        .any(|property| name.eq_ignore_ascii_case(property))
+}
+
+/// The string on the other side of the comparison operator that `tokens` starts with.
+fn compared_text<'a>(tokens: impl Iterator<Item = &'a WqlToken>) -> Option<&'a WqlToken> {
+    let mut compared = false;
+    for token in tokens {
+        match token {
+            WqlToken::Symbol('=' | '<' | '>' | '!') => compared = true,
+            WqlToken::Word(word) if word.eq_ignore_ascii_case("LIKE") || word.eq_ignore_ascii_case("NOT") => {
+                compared = true;
+            }
+            WqlToken::Text(_) if compared => return Some(token),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The tokens of a WQL query, and whether it could be read: not with a string or a path that does not end, nor with
+/// a control character, where a server that takes the query for a C string may stop.
+fn wql_tokens(query: &str) -> (Vec<WqlToken>, bool) {
     let mut tokens = Vec::new();
-    let mut current = String::new();
+    let mut readable = true;
     let mut chars = query.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            // A path is a token of its own, even against a word (`OF{...}WHERE`), as WMI reads it.
-            '{' => {
-                if !current.is_empty() {
-                    tokens.push(core::mem::take(&mut current));
+            c if c.is_whitespace() => {}
+            c if c.is_control() => readable = false,
+            // A string, in which `\` escapes the next character (`"a\""`).
+            '\'' | '"' => {
+                let mut text = String::new();
+                loop {
+                    match chars.next() {
+                        Some(inner) if inner == c => break,
+                        Some('\\') => text.extend(chars.next()),
+                        Some(inner) => text.push(inner),
+                        None => {
+                            readable = false;
+                            break;
+                        }
+                    }
                 }
-                current.push(c);
+                tokens.push(WqlToken::Text(text));
+            }
+            '{' => {
+                let mut path = String::new();
                 let mut quote = None;
-                while let Some(inner) = chars.next() {
-                    current.push(inner);
+                loop {
+                    let Some(inner) = chars.next() else {
+                        readable = false;
+                        break;
+                    };
                     match (quote, inner) {
-                        (Some(_), '\\') => current.extend(chars.next()),
-                        (Some(q), inner) if inner == q => quote = None,
-                        (None, '\'' | '"') => quote = Some(inner),
                         (None, '}') => break,
+                        (None, '\'' | '"') => quote = Some(inner),
+                        (Some(q), inner) if inner == q => quote = None,
                         _ => {}
                     }
-                }
-                tokens.push(core::mem::take(&mut current));
-            }
-            // A string, in which `\` escapes the next character (`"a\""`); a token of its own, as against a
-            // keyword (`ISA'Win32_Process'`).
-            '\'' | '"' => {
-                if !current.is_empty() {
-                    tokens.push(core::mem::take(&mut current));
-                }
-                current.push(c);
-                while let Some(inner) = chars.next() {
-                    current.push(inner);
-                    if inner == '\\' {
-                        current.extend(chars.next());
-                    } else if inner == c {
-                        break;
+                    path.push(inner);
+                    if quote.is_some() && inner == '\\' {
+                        path.extend(chars.next());
                     }
                 }
+                tokens.push(WqlToken::Path(path));
             }
-            c if c.is_whitespace() => {
-                if !current.is_empty() {
-                    tokens.push(core::mem::take(&mut current));
+            c if is_wql_symbol(c) => tokens.push(WqlToken::Symbol(c)),
+            c => {
+                let mut word = String::from(c);
+                while let Some(inner) = chars.next_if(|&inner| {
+                    !inner.is_whitespace()
+                        && !inner.is_control()
+                        && !matches!(inner, '\'' | '"' | '{')
+                        && !is_wql_symbol(inner)
+                }) {
+                    word.push(inner);
                 }
+                tokens.push(WqlToken::Word(word));
             }
-            // Operators end a word and are tokens of their own, as WMI's lexer reads them: `SELECT*FROM X` and
-            // `SELECT Name)FROM X` name X.
-            '=' | '*' | ',' | '(' | ')' | '<' | '>' | '!' => {
-                if !current.is_empty() {
-                    tokens.push(core::mem::take(&mut current));
-                }
-                tokens.push(c.to_string());
-            }
-            c => current.push(c),
         }
     }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
+    (tokens, readable)
+}
+
+/// The characters that end a word and are tokens of their own: `SELECT*FROM X` and `SELECT Name)FROM X` name X.
+fn is_wql_symbol(c: char) -> bool {
+    matches!(c, '=' | '*' | ',' | '(' | ')' | '<' | '>' | '!' | '}')
 }
 
 impl fmt::Display for ObjectPath {
@@ -248,6 +327,51 @@ mod tests {
             ),
             ["__InstanceCreationEvent", "Win32_Process"]
         );
+    }
+
+    // A string stuck to the next word hid it, escapes in a name were kept, and comparisons with a class were not read.
+    #[test]
+    fn classes_behind_strings() {
+        for (query, classes) in [
+            (
+                "SELECT Name,'x'FROM Win32_Process WHERE NOT x ISA 'Other'",
+                &["Win32_Process", "Other"][..],
+            ),
+            (
+                "SELECT * FROM __InstanceCreationEvent WHERE TargetInstance ISA 'Win32_Process'AND TargetInstance.Name = 'a'",
+                &["__InstanceCreationEvent", "Win32_Process"],
+            ),
+            (r"SELECT * FROM A WHERE B ISA 'Win32\_Process'", &["A", "Win32_Process"]),
+            (
+                r#"ASSOCIATORS OF {A.Name="a"} WHERE ResultClass = 'Win32_Process'Role = Antecedent"#,
+                &["A", "Win32_Process"],
+            ),
+            (
+                r#"SELECT * FROM meta_class WHERE __Class = "Win32_Process""#,
+                &["meta_class", "Win32_Process"],
+            ),
+            (
+                "SELECT * FROM E WHERE 'Win32_Process' <> TargetInstance.__CLASS AND Name = 'x'",
+                &["E", "Win32_Process"],
+            ),
+            ("SELECT * FROM Win32_Process\0", &["Win32_Process"]),
+        ] {
+            assert_eq!(query_classes(query), classes, "{query}");
+            let readable = !query.contains('\0');
+            assert_eq!(ObjectPath::classes_of_query(query).is_some(), readable, "{query}");
+        }
+        for query in [
+            "SELECT",
+            "SELECT * FROM",
+            "SELECT * FROM A WHERE B ISA ''",
+            "SELECT * FROM A WHERE B = 'c",
+            r#"ASSOCIATORS OF {A.Name="4} WHERE ResultClass = B"#,
+            "ASSOCIATORS OF {}",
+            "ASSOCIATORS OF A",
+            "ASSOCIATORS OF {A.B=1} WHERE ResultClass =",
+        ] {
+            assert_eq!(ObjectPath::classes_of_query(query), None, "{query}");
+        }
     }
 
     #[test]

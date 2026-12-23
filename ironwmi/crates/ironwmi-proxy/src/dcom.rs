@@ -22,6 +22,7 @@
 use ironmsrpc_proxy::{Filter, RequestInfo, StubVisibility, Verdict};
 use ironwmi_pdu::WbemContext;
 use ironwmi_pdu::inspect::{INSPECTED_INTERFACES, WmiCall, call_context};
+use ironwmi_tokio::wmio::{ObjectPath, path_class};
 
 /// The decisions on WMI calls.
 pub trait WmiPolicy: Send {
@@ -66,24 +67,41 @@ pub use crate::{DeniedClasses, ReadOnly};
 
 impl WmiPolicy for DeniedClasses {
     fn call(&mut self, call: &WmiCall) -> Result<(), u32> {
-        // A call on an object whose class the proxy cannot read (an object it cannot decode, a path or a query it
-        // cannot parse) may be on a denied class: refused when classes are denied, as the filter refuses calls it
-        // cannot decode. With no class denied, the proxy stays transparent.
-        if !self.classes.is_empty() && names_a_class(call) && call.classes().is_empty() {
-            tracing::warn!(?call, "WMI call refused: its class cannot be read");
+        if self.classes.is_empty() {
+            return Ok(());
+        }
+        // The name of a class may also come as its path.
+        let named: Vec<String> = call
+            .classes()
+            .into_iter()
+            .map(|class| path_class(&class).map(str::to_owned).unwrap_or(class))
+            .collect();
+        if let Some(class) = self.denied(&named) {
+            tracing::debug!(class, "WMI call on a denied class");
             return Err(ACCESS_DENIED);
         }
-        match self.denied(&call.classes()) {
-            Some(class) => {
-                tracing::debug!(class, "WMI call on a denied class");
-                Err(ACCESS_DENIED)
-            }
-            None => Ok(()),
+        // A call on an object whose class the proxy cannot read (an object it cannot decode, a path or a query it
+        // cannot parse) may be on a denied class: refused, as the filter refuses calls it cannot decode.
+        let readable = match call {
+            WmiCall::ExecQuery { query, .. } => ObjectPath::classes_of_query(query).is_some(),
+            WmiCall::ReconnectRefresher { targets } => targets.iter().all(|target| path_class(&target.path).is_some()),
+            _ => !names_a_class(call) || !named.is_empty(),
+        };
+        // Empty for every class, or an object without one.
+        if readable
+            && named
+                .iter()
+                .all(|class| class.is_empty() || ObjectPath::is_class_name(class))
+        {
+            Ok(())
+        } else {
+            tracing::warn!(?call, "WMI call refused: its class cannot be read");
+            Err(ACCESS_DENIED)
         }
     }
 }
 
-/// Whether `call` acts on objects of a class it names: a path, an object, or a query.
+/// Whether `call` acts on objects of a class it names: a path, or an object.
 fn names_a_class(call: &WmiCall) -> bool {
     match call {
         // An empty path gets an empty class, to make a new one from.
@@ -93,8 +111,7 @@ fn names_a_class(call: &WmiCall) -> bool {
         | WmiCall::DeleteInstance { .. }
         | WmiCall::ExecMethod { .. }
         | WmiCall::AddObjectToRefresher { .. }
-        | WmiCall::AddTemplateToRefresher { .. }
-        | WmiCall::ExecQuery { .. } => true,
+        | WmiCall::AddTemplateToRefresher { .. } => true,
         _ => false,
     }
 }
@@ -216,6 +233,47 @@ mod tests {
             }),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_call_whose_class_is_hidden_is_denied() {
+        let mut policy = DeniedClasses::new(["Win32_Process"]);
+        let query = |query: &str| WmiCall::ExecQuery {
+            language: "WQL".into(),
+            query: query.into(),
+            notification: false,
+        };
+        for call in [
+            query("SELECT Name,'x'FROM Win32_Process WHERE NOT x ISA 'Other'"),
+            query(r#"SELECT * FROM meta_class WHERE __Class = "Win32_Process""#),
+            query(r#"ASSOCIATORS OF {Win32_Process.Handle="4} WHERE ResultClass = Win32_Service"#),
+            query("SELECT * FROM Win32_Process\0"),
+            query("SELECT * FROM A WHERE B ISA ''"),
+            // A server that takes a BSTR for a C string stops at the null character.
+            WmiCall::CreateInstanceEnum {
+                class: "Win32_Process\0".into(),
+            },
+            WmiCall::GetObject {
+                path: "Win32_Process\0.Handle=\"4\"".into(),
+            },
+            // A class may come as its path.
+            WmiCall::CreateInstanceEnum {
+                class: r"\\.\root\cimv2:Win32_Process".into(),
+            },
+        ] {
+            assert_eq!(policy.call(&call), Err(ACCESS_DENIED), "{call:?}");
+        }
+        for call in [
+            query("SELECT * FROM Win32_Service WHERE Name = 'Win32_Process'"),
+            WmiCall::GetObject {
+                path: "Win32_Service.Name=\"a\0\"".into(),
+            },
+            WmiCall::CreateClassEnum {
+                superclass: String::new(),
+            },
+        ] {
+            assert_eq!(policy.call(&call), Ok(()), "{call:?}");
+        }
     }
 
     fn request(interface: Uuid, opnum: u16, level: AuthLevel) -> RequestInfo {

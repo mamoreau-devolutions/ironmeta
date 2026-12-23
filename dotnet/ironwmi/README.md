@@ -16,7 +16,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- Associations as methods of the DCOM client: the objects associated with one, and those that refer to it
 - A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached
 - The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays, and a synchronous API over DCOM
@@ -128,8 +127,8 @@ WMIO:
 
 WS-Management:
 
-- A document with a DOCTYPE is refused; Rust ignores the DOCTYPE. `Xml.Parse` also refuses documents over 64 Mi
-  characters, which only the HTTP layer bounds in Rust.
+- A document with a DOCTYPE is refused; Rust ignores the DOCTYPE, except in requests that a proxy checks.
+  `Xml.Parse` also refuses documents over 64 Mi characters, which only the HTTP layer bounds in Rust.
 - `Encryption` refuses an `OriginalContent` length above `long.MaxValue`.
 
 WinRM:
@@ -160,8 +159,6 @@ WinRM server:
 - A client that closes its side of the connection cancels its request.
 - Waiting pulls are told of events, instead of looking for them every 50 ms, and pages of events respect `MaxEnvelopeSize`.
 - Method handlers are asynchronous and do not hold the repository.
-- A client must take each 64 KiB of an answer within `IdleTimeout`.
-- Methods can also be called through the DMTF resource URI of their class.
 
 DCOM server:
 
@@ -177,14 +174,13 @@ DCOM proxy:
   interfaces through unless its RPC policy says otherwise.
 - Clients must authenticate, and sign their calls at least.
 - Every refusal is an access denied fault; `OnDenied` gets the reason.
-- `DeniedClassesPolicy` also refuses class names written as paths, and calls whose class cannot be read. For both proxies, that
-  includes queries, filters and names that a server might read otherwise.
 
 WinRM proxy:
 
 - The client learns that the server failed; `OnFailure` gets the reason.
 - It waits for the server longer than its own timeout when the request asks for it.
-- Requests where the policy might read another element than the server are refused: repeated ones, or in another namespace.
+- The proxy refuses the requests where the policy might read another element than the server: repeated ones, or in another
+  namespace. In Rust, `RequestInfo::parse` does; `RequestInfo.Parse` does not.
 
 Command-line tool:
 

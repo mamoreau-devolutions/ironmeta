@@ -340,18 +340,11 @@ public sealed class RequestInfo
 
                 break;
             case RequestFilter.Association association:
-                {
-                    var uri = association.Object.ResourceUri;
-                    var slash = uri.LastIndexOf('/');
-                    if (slash >= 0)
-                    {
-                        Push(uri[(slash + 1)..]);
-                    }
-
-                    Push(association.Filter.AssociationClass);
-                    Push(association.Filter.ResultClass);
-                    break;
-                }
+                // Its resource URI may be the name of the class alone.
+                Push(association.Object.ClassName);
+                Push(association.Filter.AssociationClass);
+                Push(association.Filter.ResultClass);
+                break;
 
             default:
                 break;

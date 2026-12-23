@@ -623,11 +623,17 @@ impl LikeToken {
 fn like_tokens(pattern: &[char]) -> Vec<LikeToken> {
     let mut tokens = Vec::new();
     let mut rest = pattern;
+    // What follows the last `]`: there, the end of a set is not looked for again.
+    let after_last = pattern
+        .iter()
+        .rposition(|&c| c == ']')
+        .map_or(pattern.len(), |last| pattern.len() - last - 1);
     while let Some((&first, after)) = rest.split_first() {
         rest = after;
         tokens.push(match first {
             '%' => LikeToken::Any,
             '_' => LikeToken::One,
+            '[' if after.len() <= after_last => LikeToken::Literal('['),
             '[' => match after.iter().position(|&c| c == ']') {
                 // Without `]`, the bracket is a character of its own.
                 None => LikeToken::Literal('['),
@@ -706,6 +712,18 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         // A million `%` used to recurse once each.
         assert!(like("", &"%".repeat(1_000_000)));
+    }
+
+    // Each `[` without its end looked for it in the rest of the pattern.
+    #[test]
+    fn like_reads_open_brackets_once() {
+        let started = std::time::Instant::now();
+        assert!(!like("a", &"[".repeat(1_000_000)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

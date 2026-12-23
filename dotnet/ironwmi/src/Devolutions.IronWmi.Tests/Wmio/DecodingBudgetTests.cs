@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Tests.Pdu;
 using Devolutions.IronWmi.Wmio;
@@ -123,9 +122,7 @@ public class DecodingBudgetTests
     {
         var names = Enumerable.Range(0, 60_000).Select(i => $"P{i:D6}").ToArray();
         var instance = Samples.Instance("A", [.. names.Select(n => (n, (CimValue)new CimValue.String(n)))]);
-        var start = Stopwatch.StartNew();
-        Assert.Equal(names, WmiRow.From(instance).Values);
-        Assert.True(start.Elapsed < TimeSpan.FromSeconds(2), $"{start.Elapsed}");
+        Timing.Within(TimeSpan.FromSeconds(2), () => Assert.Equal(names, WmiRow.From(instance).Values));
     }
 
     private static InstanceType Arrays(int count, CimType type, CimValue first, CimValue others) => new()
