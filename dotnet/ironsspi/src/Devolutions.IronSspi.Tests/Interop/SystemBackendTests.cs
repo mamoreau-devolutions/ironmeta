@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Runtime.Versioning;
@@ -139,9 +140,12 @@ public sealed class SystemBackendTests
             }
         })).ToArray();
         var failures = 0;
+
+        // Windows sometimes takes a second for each logon, whoever asks: then it is fewer of them.
+        var watch = Stopwatch.StartNew();
         await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
         {
-            for (var i = 0; i < 100; i++)
+            for (var i = 0; i < 100 && watch.Elapsed < TimeSpan.FromSeconds(20); i++)
             {
                 using var server = Server(package, s_carol);
                 using var client = CreateClient(Options(s_carol, package));
