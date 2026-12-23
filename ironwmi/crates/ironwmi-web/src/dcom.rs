@@ -50,20 +50,19 @@ impl AsyncNetworkClient for FetchNetwork {
                 )));
             }
             let url = request.url.as_str();
+            let host = crate::host_of(url);
+            let failed = |e: gloo_net::Error| kdc_error(format!("KDC proxy {host}: {}", crate::without_token(&e, url)));
             let response = gloo_net::http::Request::post(url)
                 .header("Content-Type", "application/kerberos")
                 .body(js_sys::Uint8Array::from(request.data.as_slice()))
-                .map_err(|e| kdc_error(format!("KDC proxy {url}: {e}")))?
+                .map_err(failed)?
                 .send()
                 .await
-                .map_err(|e| kdc_error(format!("KDC proxy {url}: {e}")))?;
+                .map_err(failed)?;
             if !response.ok() {
-                return Err(kdc_error(format!("KDC proxy {url}: HTTP {}", response.status())));
+                return Err(kdc_error(format!("KDC proxy {host}: HTTP {}", response.status())));
             }
-            let reply = response
-                .binary()
-                .await
-                .map_err(|e| kdc_error(format!("KDC proxy {url}: {e}")))?;
+            let reply = response.binary().await.map_err(failed)?;
             if reply.len() > MAX_REPLY {
                 return Err(kdc_error("the KDC proxy reply is too large"));
             }
@@ -172,7 +171,7 @@ impl DcomConnectOptions {
     /// The DCOM client over a new JMUX WebSocket, whose connection runs in the background of the page.
     fn open(&self) -> Result<DcomClient<JmuxConnect>, JsValue> {
         let make_binder = self.make_binder()?;
-        let socket = WebSocket::open(&self.jmux_url).map_err(error)?;
+        let socket = WebSocket::open(&self.jmux_url).map_err(|e| error(crate::without_token(&e, &self.jmux_url)))?;
         let (mux, driver) = jmux::connect(socket);
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(error) = driver.await {

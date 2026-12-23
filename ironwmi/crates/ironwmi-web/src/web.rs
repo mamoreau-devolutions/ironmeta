@@ -25,29 +25,35 @@ impl KdcSender for FetchKdc {
     async fn send(&mut self, request: &NetworkRequest) -> ironwmi_winrm::Result<Vec<u8>> {
         let url = request.url.as_str();
         crate::check_kdc_url(url).map_err(|e| ironwmi_winrm::Error::Http(e.into()))?;
+        let host = crate::host_of(url);
+        let failed = |e: gloo_net::Error| {
+            ironwmi_winrm::Error::Http(format!("KDC proxy {host}: {}", crate::without_token(&e, url)).into())
+        };
         let body = js_sys::Uint8Array::from(request.data.as_slice());
         let response = gloo_net::http::Request::post(url)
             .header("Content-Type", "application/kerberos")
             .body(body)
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))?
+            .map_err(failed)?
             .send()
             .await
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))?;
+            .map_err(failed)?;
         if !response.ok() {
             return Err(ironwmi_winrm::Error::Http(
-                format!("KDC proxy {url}: HTTP {} {}", response.status(), response.status_text()).into(),
+                format!(
+                    "KDC proxy {host}: HTTP {} {}",
+                    response.status(),
+                    response.status_text()
+                )
+                .into(),
             ));
         }
-        response
-            .binary()
-            .await
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))
+        response.binary().await.map_err(failed)
     }
 }
 
 /// How to reach and authenticate to a WinRM server through the gateway.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectOptions {
     gateway_url: String,
     server: String,
@@ -426,12 +432,14 @@ impl WinRmEvents {
 /// Opens a WebSocket and waits until it is open (gloo reports no error when the handshake fails, only the
 /// state).
 async fn open(url: &str) -> Result<WebSocket, JsValue> {
-    let ws = WebSocket::open(url).map_err(error)?;
+    let ws = WebSocket::open(url).map_err(|e| error(crate::without_token(&e, url)))?;
     loop {
         match ws.state() {
             State::Open => return Ok(ws),
             State::Connecting => gloo_timers::future::sleep(Duration::from_millis(20)).await,
-            State::Closing | State::Closed => return Err(error(format!("could not open {url}"))),
+            State::Closing | State::Closed => {
+                return Err(error(format!("could not open a WebSocket to {}", crate::host_of(url))));
+            }
         }
     }
 }

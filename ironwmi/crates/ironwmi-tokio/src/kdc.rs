@@ -83,8 +83,13 @@ impl NetworkClient for KdcNetwork {
             return KdcClient.send(request);
         }
         let error = |message: String| sspi::Error::new(ErrorKind::NoAuthenticatingAuthority, message);
-        let url = &request.url;
-        let post = Post::from_request(request).map_err(|e| error(format!("KDC proxy {url}: {e}")))?;
+        // Only the host is named, in errors and logs: the path of a gateway's URL has a token.
+        let host = request.url.host_str().unwrap_or_default();
+        let proxy = match request.url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
+        let post = Post::from_request(request).map_err(|e| error(format!("KDC proxy {proxy}: {e}")))?;
         let config = self.config.clone();
         let result = std::thread::scope(|scope| {
             scope
@@ -99,14 +104,13 @@ impl NetworkClient for KdcNetwork {
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("the KDC proxy request panicked")))
         });
-        tracing::debug!(%url, ok = result.is_ok(), "KDC proxy exchange");
-        result.map_err(|e| error(format!("KDC proxy {url}: {e}")))
+        tracing::debug!(%proxy, ok = result.is_ok(), "KDC proxy exchange");
+        result.map_err(|e| error(format!("KDC proxy {proxy}: {e}")))
     }
 }
 
-/// An HTTP POST of a `KDC-PROXY-MESSAGE`.
-#[derive(Debug)]
-pub(crate) struct Post {
+/// An HTTP POST of a `KDC-PROXY-MESSAGE`. No `Debug`: the target may have a token.
+struct Post {
     host: String,
     port: u16,
     /// Path and query.
@@ -434,6 +438,33 @@ mod tests {
                 .await
                 .unwrap();
             assert!(result.is_err(), "{}", String::from_utf8_lossy(response));
+        }
+    }
+
+    /// The path and the query of a gateway's URL have a token, which errors must not show.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn errors_name_only_the_host() {
+        let (refusing, _server) = serve_once(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = listener.local_addr().unwrap().port();
+        drop(listener);
+        for port in [refusing, closed] {
+            let request = NetworkRequest {
+                url: format!("http://127.0.0.1:{port}/jet/KdcProxy/made-up-token?token=made-up-too")
+                    .parse()
+                    .unwrap(),
+                ..request(port)
+            };
+            let client = KdcNetwork::new(KdcProxyConfig::default());
+            let error = tokio::task::spawn_blocking(move || client.send(&request))
+                .await
+                .unwrap()
+                .unwrap_err();
+            // Wrapped as the WinRM client does, too.
+            let wrapped = ironwmi_winrm::Error::Http(ironwmi_winrm::HttpError::security("SSPI", &error));
+            let text = format!("{error} {error:?} {wrapped} {wrapped:?}");
+            assert!(text.contains(&format!("KDC proxy 127.0.0.1:{port}: ")), "{text}");
+            assert!(!text.contains("made-up"), "{text}");
         }
     }
 

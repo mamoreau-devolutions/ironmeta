@@ -38,7 +38,9 @@ pub struct NoKdc;
 
 impl KdcSender for NoKdc {
     async fn send(&mut self, request: &NetworkRequest) -> Result<Vec<u8>> {
-        Err(Error::Http(format!("no KDC client for {}", request.url).into()))
+        // Not the path: that of a gateway's KDC proxy has a token.
+        let host = request.url.host_str().unwrap_or_default();
+        Err(Error::Http(format!("no KDC client for {host}").into()))
     }
 }
 

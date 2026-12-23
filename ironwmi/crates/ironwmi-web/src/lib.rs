@@ -33,6 +33,28 @@ pub fn auth_package(name: &str) -> Option<AuthPackage> {
     }
 }
 
+/// The host and port of `url`, to name it in an error: the rest of a gateway's URL has a token.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+}
+
+/// What the browser says about `url`, which it may repeat, with only the host of it.
+#[cfg_attr(
+    not(any(target_arch = "wasm32", test)),
+    expect(dead_code, reason = "used by the sessions, which only build for WebAssembly")
+)]
+fn without_token(message: &impl core::fmt::Display, url: &str) -> String {
+    let host = host_of(url);
+    let mut message = message.to_string().replace(url, host);
+    // The browser may write the scheme and the host in another way.
+    if let Some((_, target)) = url.split_once(host).filter(|(_, target)| target.len() > 1) {
+        message = message.replace(target, "/...");
+    }
+    message
+}
+
 /// Checks that a KDC URL can be used from a browser: only a KDC proxy (`https://` or `http://`, such as the
 /// gateway's `https://gateway/jet/KdcProxy/{token}`), never `tcp://` or `udp://`.
 pub fn check_kdc_url(url: &str) -> Result<(), String> {
@@ -40,7 +62,8 @@ pub fn check_kdc_url(url: &str) -> Result<(), String> {
     match scheme.as_deref() {
         Some("https" | "http") => Ok(()),
         _ => Err(format!(
-            "a browser reaches the KDC only through a KDC proxy (https://...), not {url}"
+            "a browser reaches the KDC only through a KDC proxy (https://...), not {}",
+            host_of(url)
         )),
     }
 }
@@ -50,14 +73,17 @@ pub fn check_kdc_url(url: &str) -> Result<(), String> {
 pub fn gateway_route(url: &str) -> Result<bool, String> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("wss://") || lower.starts_with("ws://")) {
-        return Err(format!("not a WebSocket URL: {url}"));
+        return Err(format!("not a WebSocket URL: that of {}", host_of(url)));
     }
     if lower.contains("/jet/fwd/tls/") {
         Ok(true)
     } else if lower.contains("/jet/fwd/tcp/") {
         Ok(false)
     } else {
-        Err(format!("not a /jet/fwd/tcp or /jet/fwd/tls route: {url}"))
+        Err(format!(
+            "not a /jet/fwd/tcp or /jet/fwd/tls route: the URL of {}",
+            host_of(url)
+        ))
     }
 }
 
@@ -87,6 +113,27 @@ pub fn end_point_hash(hex: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_name_only_the_host() {
+        let url = "https://user:made-up@gw:7171/jet/KdcProxy/made-up-token?token=made-up-too";
+        for error in [
+            check_kdc_url("tcp://gw:7171/made-up-token").unwrap_err(),
+            check_kdc_url("gw:7171/jet/KdcProxy/made-up-token").unwrap_err(),
+            gateway_route(url).unwrap_err(),
+            gateway_route("wss://gw:7171/jet/rdp?token=made-up-token").unwrap_err(),
+            without_token(&format!("Failed to parse URL from {url}"), url),
+            without_token(
+                &"cannot fetch https://GW:7171/jet/KdcProxy/made-up-token",
+                "https://gw:7171/jet/KdcProxy/made-up-token",
+            ),
+        ] {
+            assert!(error.to_lowercase().contains("gw:7171"), "{error}");
+            assert!(!error.contains("made-up"), "{error}");
+        }
+        assert_eq!(without_token(&"Failed to fetch", url), "Failed to fetch");
+        assert_eq!(without_token(&"a/b", "https://gw/"), "a/b");
+    }
 
     #[test]
     fn options() {
