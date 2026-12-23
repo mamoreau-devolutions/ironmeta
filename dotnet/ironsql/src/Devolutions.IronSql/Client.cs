@@ -640,7 +640,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
             throw SqlErrors.Transport(Server, new IOException("the connection was lost"), sending: true);
         }
 
-        if (!_channel.Transport.IsAlive() && CanRecover())
+        if (_mux is null && !_channel.Transport.IsAlive() && CanRecover())
         {
             await Reconnect(async, cancellationToken).ConfigureAwait(false);
         }
@@ -660,7 +660,6 @@ public sealed class Client : IAsyncDisposable, IDisposable
     /// </summary>
     private bool CanRecover() =>
         _config.ConnectRetryCount > 0
-        && _mux is null
         && !InTransaction
         && !_config.Credentials.IsFederated
         && (_resetPending || _recovery is { IsRecoverable: true })

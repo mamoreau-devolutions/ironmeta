@@ -149,6 +149,82 @@ public sealed class AdoLiveTests
         Assert.Contains("master", databases.AsEnumerable().Select(row => row.Field<string>("database_name")));
     }
 
+    [SkippableFact]
+    public void Lists_tables_and_their_columns_within_a_transaction()
+    {
+        using var connection = Open("Database=tempdb");
+        using var transaction = connection.BeginTransaction();
+        using var create = Command(connection, "CREATE TABLE dbo.ironsql_schema_test (id INT NOT NULL, name NVARCHAR(50))");
+        create.Transaction = transaction;
+        create.ExecuteNonQuery();
+        string?[] table = [null, "dbo", "ironsql_schema_test"];
+        Assert.Equal("BASE TABLE", Assert.Single(connection.GetSchema("tables", table).AsEnumerable())["TABLE_TYPE"]);
+        Assert.Equal(
+            ["id", "name"],
+            connection.GetSchema("Columns", table).AsEnumerable().Select(row => row.Field<string>("COLUMN_NAME")));
+    }
+
+    /// <summary>The changes of a table go back with the commands of the adapter, and what the server makes comes back.</summary>
+    [SkippableTheory]
+    [InlineData("")]
+    [InlineData("MultipleActiveResultSets=True")]
+    public void An_adapter_sends_changes(string settings)
+    {
+        using var connection = Open(settings);
+        Command(connection, "CREATE TABLE #t (id INT IDENTITY PRIMARY KEY, name NVARCHAR(50)); INSERT #t VALUES ('a'), ('b'), ('c')")
+            .ExecuteNonQuery();
+        using var transaction = connection.BeginTransaction();
+        SqlCommand Changes(string sql, params (string Name, DataRowVersion Version)[] parameters)
+        {
+            var command = new SqlCommand(sql, connection, transaction);
+            foreach (var (name, version) in parameters)
+            {
+                var parameter = command.Parameters.Add($"@{name}{version}", name == "id" ? SqlDbType.Int : SqlDbType.NVarChar, 50, name);
+                parameter.SourceVersion = version;
+            }
+
+            return command;
+        }
+
+        using var original = new SqlDataAdapter
+        {
+            SelectCommand = Changes("SELECT * FROM #t ORDER BY id"),
+            InsertCommand = Changes(
+                "INSERT #t VALUES (@nameCurrent); SELECT CAST(SCOPE_IDENTITY() AS INT) AS id", ("name", DataRowVersion.Current)),
+            UpdateCommand = Changes(
+                "UPDATE #t SET name = @nameCurrent WHERE id = @idOriginal AND name = @nameOriginal",
+                ("name", DataRowVersion.Current),
+                ("id", DataRowVersion.Original),
+                ("name", DataRowVersion.Original)),
+            DeleteCommand = Changes("DELETE #t WHERE id = @idOriginal", ("id", DataRowVersion.Original)),
+            MissingSchemaAction = MissingSchemaAction.AddWithKey,
+        };
+        using var adapter = (SqlDataAdapter)((ICloneable)original).Clone();
+        var events = new List<string>();
+        adapter.RowUpdating += (_, e) => events.Add($"{e.StatementType}");
+        adapter.RowUpdated += (_, e) => events.Add($"{e.StatementType} {e.RecordsAffected}");
+
+        using var set = new DataSet();
+        Assert.Equal(3, adapter.Fill(set, "t"));
+        var table = set.Tables["t"]!;
+        Assert.Equal("id", Assert.Single(table.PrimaryKey).ColumnName);
+        table.Columns["id"]!.ReadOnly = false;
+        table.Rows[0]["name"] = "A";
+        table.Rows[1].Delete();
+        table.Rows.Add(null, "d");
+        Assert.Equal(3, adapter.Update(set, "t"));
+        Assert.Equal(["Update", "Update 1", "Delete", "Delete 1", "Insert", "Insert 1"], events);
+        Assert.False(set.HasChanges());
+        Assert.Equal(4, table.Rows[^1]["id"]);
+
+        // Somebody else changed the row.
+        Changes("UPDATE #t SET name = 'other' WHERE id = 1").ExecuteNonQuery();
+        table.Rows[0]["name"] = "B";
+        Assert.Throws<DBConcurrencyException>(() => adapter.Update(table));
+        transaction.Commit();
+        Assert.Equal("other,c,d", Command(connection, "SELECT STRING_AGG(name, ',') WITHIN GROUP (ORDER BY id) FROM #t").ExecuteScalar());
+    }
+
     [SkippableTheory]
     [InlineData("")]
     [InlineData("MultipleActiveResultSets=True")]

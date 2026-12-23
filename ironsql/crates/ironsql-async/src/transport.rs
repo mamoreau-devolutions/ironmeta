@@ -127,14 +127,10 @@ impl PacketIo {
     }
 
     /// Checks, without waiting, that an idle connection was not closed by the server: `false` (and broken) when
-    /// the stream ended, failed or has unexpected data. MARS sessions are not checked (polling one moves the
-    /// bytes of all of them).
+    /// the stream ended, failed or has unexpected data. Checking a MARS session moves the bytes of all of them.
     pub(crate) fn poll_idle(&mut self) -> bool {
         if self.is_broken() {
             return false;
-        }
-        if matches!(self.transport, Transport::Mars(_)) {
-            return true;
         }
         let mut cx = Context::from_waker(Waker::noop());
         let mut byte = [0u8; 1];

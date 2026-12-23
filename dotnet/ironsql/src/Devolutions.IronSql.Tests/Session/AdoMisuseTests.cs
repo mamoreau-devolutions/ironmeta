@@ -1,6 +1,7 @@
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
@@ -235,6 +236,62 @@ public sealed class AdoMisuseTests
         Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
     }
 
+    /// <summary>The queries of the schema are commands as others are: they have to name the transaction.</summary>
+    [Theory]
+    [InlineData("Databases")]
+    [InlineData("Tables")]
+    [InlineData("Columns")]
+    public void Lists_the_schema_within_a_transaction(string collection)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        Assert.Single(connection.GetSchema(collection).Rows);
+        transaction.Commit();
+    }
+
+    /// <summary>A table has a name of three parts, and a restriction more: its type.</summary>
+    [Fact]
+    public void Lists_the_collections()
+    {
+        using var connection = Open();
+        Assert.Equal(
+            ["MetaDataCollections 0 0", "Databases 1 1", "Tables 4 3", "Columns 4 4"],
+            connection.GetSchema().AsEnumerable().Select(row => string.Join(' ', row.ItemArray)));
+        Assert.Equal("Databases", connection.GetSchema("databases").TableName);
+    }
+
+    /// <summary>The server closed a connection while it rested in the pool: the next user gets another one.</summary>
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("", false)]
+    [InlineData("MultipleActiveResultSets=True", true)]
+    [InlineData("MultipleActiveResultSets=True", false)]
+    public async Task The_pool_finds_out_what_the_server_closed(string settings, bool encrypted)
+    {
+        await using var listener = new LocalSocketListener();
+        settings = Settings($"Connect Retry Count=0;Encrypt={(encrypted ? "Mandatory" : "Optional")};{settings}");
+        for (var i = 1; i <= 3; i++)
+        {
+            await using var connection = new SqlConnection(settings) { Options = new() { StreamConnector = listener } };
+            await connection.OpenAsync();
+            using (var reader = await Command(connection, "rows").ExecuteReaderAsync())
+            {
+                // With MARS, a second session: the server answers its end once the connection is at rest.
+                if (connection.CurrentClient!.Info.Mars)
+                {
+                    Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+                }
+            }
+
+            Assert.Equal(i <= 2 ? 1 : 2, listener.Count);
+            await connection.CloseAsync();
+            if (i == 2)
+            {
+                await listener.DropConnectionsAsync();
+            }
+        }
+    }
+
     private static DataTable Table(int rows)
     {
         var table = new DataTable { Locale = CultureInfo.InvariantCulture };
@@ -272,5 +329,57 @@ public sealed class AdoMisuseTests
 
         public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
             (Interlocked.Increment(ref _connections) == 1 ? connector : _mute).ConnectAsync(host, port, cancellationToken);
+    }
+
+    /// <summary>
+    /// Serves sockets of this computer that are not TCP: unlike a stream in memory, one tells when its other side closed.
+    /// </summary>
+    private sealed class LocalSocketListener : IStreamConnector, IAsyncDisposable
+    {
+        private readonly string _path = Path.Combine(Path.GetTempPath(), $"ironsql-{Guid.NewGuid():N}");
+        private readonly Socket _listener = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        private readonly List<Task> _connections = [];
+        private CancellationTokenSource _drop = new();
+
+        public LocalSocketListener()
+        {
+            _listener.Bind(new UnixDomainSocketEndPoint(_path));
+            _listener.Listen();
+        }
+
+        public int Count => _connections.Count;
+
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        {
+            var client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await client.ConnectAsync(new UnixDomainSocketEndPoint(_path), cancellationToken);
+            var served = await _listener.AcceptAsync(cancellationToken);
+            _connections.Add(ServeAsync(new NetworkStream(served, ownsSocket: true), _drop.Token));
+            return new ConnectedStream(new NetworkStream(client, ownsSocket: true));
+        }
+
+        public async Task DropConnectionsAsync()
+        {
+            using var drop = _drop;
+            _drop = new CancellationTokenSource();
+            await drop.CancelAsync();
+            await Task.WhenAll(_connections).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await DropConnectionsAsync();
+            _drop.Dispose();
+            _listener.Dispose();
+            File.Delete(_path);
+        }
+
+        private static async Task ServeAsync(Stream stream, CancellationToken stop)
+        {
+            await using (stream)
+            {
+                await Server.ServeAsync(stream, stop);
+            }
+        }
     }
 }

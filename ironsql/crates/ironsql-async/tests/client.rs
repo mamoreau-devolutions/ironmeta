@@ -1304,6 +1304,50 @@ async fn pool_keeps_no_open_transaction() {
     assert_eq!(pool.status().idle, 1);
 }
 
+/// The server closed connections while they rested in the pool: the next user gets another one, with MARS too, where the
+/// end of another session may still arrive then.
+#[tokio::test]
+async fn pool_finds_out_what_the_server_closed() {
+    use ironsql_async::{Pool, PoolOptions};
+
+    for mars in [false, true] {
+        let server_config = ServerConfig {
+            acceptor: AcceptorConfig {
+                encryption: ServerEncryption::NotSupported,
+                mars,
+                ..AcceptorConfig::default()
+            },
+            tls: None,
+        };
+        let handle = MemoryServer::start(server_config, Echo);
+        let (address, mut config) = (handle.address(), config_for(&handle));
+        config.mars = mars;
+        let pool = Pool::new(PoolOptions::default(), move || {
+            let config = config.clone();
+            async move {
+                let stream = net::connect(address.port()).map_err(Error::Io)?.compat();
+                Client::connect(stream, config, ConnectOptions::default()).await
+            }
+        });
+        let mut client = pool.get().await.unwrap();
+        let first = scalar(&mut client, "SPID").await;
+        if mars {
+            let mut other = client.new_session().unwrap();
+            assert_eq!(scalar(&mut other, "other").await, "other");
+        }
+        drop(client);
+
+        let mut client = pool.get().await.unwrap();
+        assert_eq!(scalar(&mut client, "SPID").await, first);
+        drop(client);
+
+        handle.drop_connections();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut client = pool.get().await.unwrap();
+        assert_ne!(scalar(&mut client, "SPID").await, first, "mars={mars}");
+    }
+}
+
 /// A caller that gives up while an idle connection is tested gives the connection's count back.
 #[tokio::test]
 async fn pool_get_cancelled_while_testing() {

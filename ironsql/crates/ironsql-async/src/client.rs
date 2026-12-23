@@ -621,7 +621,7 @@ impl Client {
     /// connection closed while idle lost nothing, and [`Client::recover`] can replace it.
     ///
     /// The check reads nothing it would have to keep: it looks for the end of the stream, which an idle connection
-    /// only receives when it is closed. MARS sessions are not checked.
+    /// only receives when it is closed.
     pub fn check_alive(&mut self) -> bool {
         if self.has_pending_response() {
             // Data is expected: reading the response tells.

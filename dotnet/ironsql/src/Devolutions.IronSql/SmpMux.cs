@@ -13,6 +13,9 @@ internal sealed class SmpMux(Transport transport)
     /// <summary>The largest DATA packet to accept: a TDS packet, with room to spare.</summary>
     private const int MaxDataLength = 64 * 1024;
 
+    /// <summary>How long the rest of a packet may take to come when an idle connection is checked.</summary>
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(2);
+
     private readonly object _gate = new();
     private readonly Dictionary<ushort, Endpoint> _endpoints = [];
     private readonly List<SemaphoreSlim> _waiting = [];
@@ -264,6 +267,45 @@ internal sealed class SmpMux(Transport transport)
         }
     }
 
+    /// <summary>
+    /// Whether a session at rest still works. An idle connection may have data here, such as the server's answer to the end
+    /// of another session: it is read, up to the end of the connection if there is one.
+    /// </summary>
+    private bool IsAlive(Endpoint endpoint)
+    {
+        while (true)
+        {
+            lock (_gate)
+            {
+                if (_error is not null || endpoint.Session.State != SmpState.Established || endpoint.Received.Count != 0)
+                {
+                    return false;
+                }
+
+                if (_reading)
+                {
+                    return true; // Whoever reads finds out.
+                }
+
+                _reading = true;
+            }
+
+            if (transport.IsAlive())
+            {
+                lock (_gate)
+                {
+                    _reading = false;
+                    Wake();
+                }
+
+                return true;
+            }
+
+            using var limit = new Timer(static mux => ((SmpMux)mux!).Abort(), this, CheckTimeout, Timeout.InfiniteTimeSpan);
+            ReadPacket(async: false).AsTask().GetAwaiter().GetResult(); // Synchronous: it is complete.
+        }
+    }
+
     private void Abort()
     {
         lock (_gate)
@@ -395,13 +437,7 @@ internal sealed class SmpMux(Transport transport)
             await mux.SendQueued(async).ConfigureAwait(false);
         }
 
-        public override bool IsAlive()
-        {
-            lock (mux._gate)
-            {
-                return mux._error is null && endpoint.Session.State == SmpState.Established;
-            }
-        }
+        public override bool IsAlive() => mux.IsAlive(endpoint);
 
         public override void Abort() => mux.Abort();
 
