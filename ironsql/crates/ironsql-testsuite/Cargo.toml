@@ -13,7 +13,7 @@ doctest = false
 test = false
 
 [dev-dependencies]
-ironsql-tokio = { workspace = true, features = ["rustls", "entra-flows"] }
+ironsql-tokio = { workspace = true, features = ["rustls", "entra-flows", "test-connector"] }
 ironsql-server = { workspace = true }
 ironsql-tls = { workspace = true, features = ["rustls"] }
 # Same version as sspi, which already brings it in: test certificates.

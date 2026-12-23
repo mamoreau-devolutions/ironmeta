@@ -16,6 +16,9 @@ mod prepared;
 mod raw;
 mod row;
 mod stream;
+#[cfg(feature = "test-connector")]
+#[doc(hidden)]
+pub mod testing;
 mod transport;
 
 pub use bulk::{BulkInsert, BulkOptions, SortOrder, quote_name};

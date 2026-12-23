@@ -1039,8 +1039,8 @@ async fn open(config: &Config) -> Result<(BoxedStream, Option<u16>)> {
         (None, None) => DEFAULT_PORT,
     };
     tracing::debug!(host = %config.host, port, "connecting");
-    let tcp = net::connect(&config.host, port, config.multi_subnet_failover).await?;
-    Ok((BoxedStream::new(tcp), Some(port)))
+    let stream = net::connect(&config.host, port, config.multi_subnet_failover).await?;
+    Ok((stream, Some(port)))
 }
 
 /// Runs the connection sequence over a stream the caller opened; routing is an error.

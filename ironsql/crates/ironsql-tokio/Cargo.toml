@@ -20,6 +20,8 @@ rustls = ["ironsql-tls/rustls"]
 native-tls = ["ironsql-tls/native-tls"]
 # Built-in Microsoft Entra ID token acquisition (OAuth 2.0 flows over HTTPS).
 entra-flows = ["dep:serde_json", "dep:picky", "dep:getrandom"]
+# For the tests of this repository only: connections in memory instead of TCP. Not part of the public API.
+test-connector = []
 
 [dependencies]
 ironsql-core = { workspace = true }

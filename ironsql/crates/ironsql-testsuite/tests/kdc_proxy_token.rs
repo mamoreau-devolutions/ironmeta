@@ -7,10 +7,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use ironsql_server::{Handler, Query, Reply, Server, ServerConfig, Session};
+use ironsql_server::{Handler, Query, Reply, ServerConfig, Session};
 use ironsql_tokio::{Client, Config, Credentials, SspiBackend, SspiCredentials, SspiPackage};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing_subscriber::EnvFilter;
+
+#[path = "../../ironsql-proxy/tests/common/net.rs"]
+mod net;
+
+use net::{MemoryListener, MemoryServer};
 
 const TOKEN: &str = "made-up-token";
 
@@ -37,11 +42,12 @@ impl Handler for Nothing {
 }
 
 /// A KDC proxy that refuses every request; returns its port.
-async fn refusing_proxy() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+fn refusing_proxy() -> u16 {
+    let mut listener = MemoryListener::bind();
+    let port = listener.address().port();
     tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        loop {
+            let mut stream = listener.accept().await;
             let _ = stream.read(&mut [0; 4096]).await;
             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
         }
@@ -58,12 +64,9 @@ async fn the_token_of_a_kdc_proxy_stays_out_of_errors_and_logs() {
         .with_env_filter(EnvFilter::new("trace,sspi=off"))
         .with_writer(move || writer.clone())
         .init();
-    let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Nothing)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
-    let proxy = refusing_proxy().await;
+    let server = MemoryServer::start(ServerConfig::default(), Nothing);
+    ironsql_tokio::testing::set_connector(|_, port| net::connect(port).ok());
+    let proxy = refusing_proxy();
 
     for package in [SspiPackage::Kerberos, SspiPackage::Negotiate] {
         for url in [
@@ -74,7 +77,7 @@ async fn the_token_of_a_kdc_proxy_stays_out_of_errors_and_logs() {
         ] {
             let mut config = Config::from_connection_string(&format!(
                 "Server=127.0.0.1,{};Encrypt=false;ConnectRetryCount=0",
-                server.local_addr().port()
+                server.address().port()
             ))
             .unwrap();
             config.credentials = Credentials::Sspi(SspiCredentials {

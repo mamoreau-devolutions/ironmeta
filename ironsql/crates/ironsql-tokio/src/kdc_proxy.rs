@@ -15,7 +15,6 @@ use ironsql_connector::sspi::{self, ErrorKind};
 use ironsql_connector::sspi_auth::KdcClient;
 use ironsql_tls::TlsOptions;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 
 /// Longest a KDC proxy exchange may take.
@@ -165,8 +164,7 @@ impl HttpRequest<'_> {
             body,
             tls,
         } = self;
-        let tcp = TcpStream::connect((host, port)).await?;
-        tcp.set_nodelay(true)?;
+        let mut stream = crate::net::connect(host, port, false).await?;
         let host = if host.contains(':') {
             format!("[{host}]")
         } else {
@@ -184,13 +182,10 @@ impl HttpRequest<'_> {
         request.extend_from_slice(body);
         match tls {
             Some(options) => {
-                let mut tls = ironsql_tls::connect(tcp, options, false).await?;
+                let mut tls = ironsql_tls::connect(stream, options, false).await?;
                 exchange(&mut tls, &request, any_status).await
             }
-            None => {
-                let mut tcp = tcp;
-                exchange(&mut tcp, &request, any_status).await
-            }
+            None => exchange(&mut stream, &request, any_status).await,
         }
     }
 }

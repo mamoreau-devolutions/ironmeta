@@ -6,16 +6,22 @@ use std::net::SocketAddr;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
+use crate::transport::BoxedStream;
+
 /// Most addresses tried at once with `MultiSubnetFailover`, as in the Microsoft drivers.
 const MAX_PARALLEL: usize = 64;
 
 /// Connects to `host:port`: its addresses one after another, or all at once when `parallel` is set (the first
 /// connection established wins and the others are dropped).
-pub(crate) async fn connect(host: &str, port: u16, parallel: bool) -> io::Result<TcpStream> {
+pub(crate) async fn connect(host: &str, port: u16, parallel: bool) -> io::Result<BoxedStream> {
+    #[cfg(feature = "test-connector")]
+    if let Some(stream) = crate::testing::connect(host, port) {
+        return Ok(stream);
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     let tcp = connect_any(&addrs, parallel).await?;
     tcp.set_nodelay(true)?;
-    Ok(tcp)
+    Ok(BoxedStream::new(tcp))
 }
 
 async fn connect_any(addrs: &[SocketAddr], parallel: bool) -> io::Result<TcpStream> {
