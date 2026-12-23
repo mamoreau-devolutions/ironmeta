@@ -50,6 +50,30 @@ public class DigestTests
         Assert.False(answer.IsValid(challenge, "Circle of Life", "GET", "/"));
     }
 
+    /// <summary>The example of RFC 2069, with the response that its erratum gives.</summary>
+    [Fact]
+    public void ServerWithoutQop()
+    {
+        const string Field = "Digest realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\"";
+        var challenge = DigestChallenge.Parse(Field)!;
+        Assert.Equal(challenge, DigestChallenge.Parse(challenge.Header()));
+        var answer = challenge.Authorization("Mufasa", "CircleOfLife", "GET", "/dir/index.html", 1, "c");
+        Assert.Contains("response=\"1949323746fe6a43ef61f9606e7febea\"", answer, StringComparison.Ordinal);
+        Assert.DoesNotContain("nc=", answer, StringComparison.Ordinal);
+        Assert.DoesNotContain("qop", answer, StringComparison.Ordinal);
+    }
+
+    /// <summary>A server may put all its challenges in one header field.</summary>
+    [Theory]
+    [InlineData("Digest realm=\"r, Basic x\", qop=\"auth, auth-int\", nonce=\"n\", Basic realm=\"b\"")]
+    [InlineData("Basic realm=\"b\\\"\", Digest realm=\"r, Basic x\", qop = auth, nonce=\"n\"")]
+    [InlineData("Negotiate, NTLM TlRMTVNTUAA==, Digest nonce=n, qop=\"auth\", realm=\"r, Basic x\",, Basic realm=\"b\"")]
+    public void ChallengesInOneField(string field)
+    {
+        var challenge = DigestChallenge.Best([("WWW-Authenticate", field)]);
+        Assert.Equal(new DigestChallenge("r, Basic x", "n"), challenge);
+    }
+
     [Fact]
     public void SessionsQuotesAndCounts()
     {
@@ -78,7 +102,7 @@ public class DigestTests
     [InlineData("Digest")]
     [InlineData("Basic realm=\"x\"")]
     [InlineData("Digest realm=\"x\"")]
-    [InlineData("Digest realm=\"x\", nonce=\"n\"")]
+    [InlineData("Digest realm=\"x\", nonce=\"n\", algorithm=MD5-sess")]
     [InlineData("Digest realm=\"x\", nonce=\"n\", qop=\"auth-int\"")]
     [InlineData("Digest realm=\"x\", nonce=\"n\", qop=\"auth\", algorithm=SHA-512-256")]
     [InlineData("Digest realm=\"x\", realm=\"y\", nonce=\"n\", qop=\"auth\"")]

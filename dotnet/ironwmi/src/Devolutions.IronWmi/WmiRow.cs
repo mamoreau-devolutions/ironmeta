@@ -14,8 +14,7 @@ namespace Devolutions.IronWmi;
 /// Integers, <see cref="bool"/>, <see cref="char"/>, <see cref="float"/>, <see cref="double"/> and <see cref="string"/>,
 /// which references are too, are as in <c>System.Management</c>. A date is a <see cref="DateTimeOffset"/> and an interval a
 /// <see cref="TimeSpan"/>, or the string itself when it is incomplete (with asterisks) or invalid. An embedded instance is
-/// a <see cref="WmiRow"/>. An array is one of these types, or an empty <c>object[]</c> since nothing tells the type then:
-/// <see cref="GetArray"/> hides the difference.
+/// a <see cref="WmiRow"/>. An array is an array of one of these types, also when it is empty.
 /// </remarks>
 public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 {
@@ -325,11 +324,32 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
         CimValue.Object v => v.Value.AsInstance() is { } instance
             ? From(instance)
             : new WmiRow(v.Value.AsClass()?.Name ?? "", Array.Empty<(string, object?)>()),
-        CimValue.Array v => ToArray(v.Items),
+        CimValue.Array { Items.Count: 0, ElementType: { } type } => Empty(type),
+        CimValue.Array { ElementType: CimBaseType.String or CimBaseType.Reference } v => Typed<string>([.. v.Items.Select(ToObject)]),
+        CimValue.Array v => TypedArray([.. v.Items.Select(ToObject)]),
         _ => null,
     };
 
-    private static Array ToArray(IReadOnlyList<CimValue> items) => TypedArray([.. items.Select(ToObject)]);
+    /// <summary>An array without items does not tell its type: <c>(string[])row["Names"]</c> has to work all the same.</summary>
+    private static Array Empty(CimBaseType type) => type switch
+    {
+        CimBaseType.Sint8 => Array.Empty<sbyte>(),
+        CimBaseType.Uint8 => Array.Empty<byte>(),
+        CimBaseType.Sint16 => Array.Empty<short>(),
+        CimBaseType.Uint16 => Array.Empty<ushort>(),
+        CimBaseType.Sint32 => Array.Empty<int>(),
+        CimBaseType.Uint32 => Array.Empty<uint>(),
+        CimBaseType.Sint64 => Array.Empty<long>(),
+        CimBaseType.Uint64 => Array.Empty<ulong>(),
+        CimBaseType.Real32 => Array.Empty<float>(),
+        CimBaseType.Real64 => Array.Empty<double>(),
+        CimBaseType.Boolean => Array.Empty<bool>(),
+        CimBaseType.Char16 => Array.Empty<char>(),
+        CimBaseType.String or CimBaseType.Reference => Array.Empty<string>(),
+        CimBaseType.DateTime => Array.Empty<DateTimeOffset>(),
+        CimBaseType.Object => Array.Empty<WmiRow>(),
+        _ => Array.Empty<object>(),
+    };
 
     private static Array TypedArray(object?[] values) => values.FirstOrDefault(v => v is not null) switch
     {

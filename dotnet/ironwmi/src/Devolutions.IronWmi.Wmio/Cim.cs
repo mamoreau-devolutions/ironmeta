@@ -146,6 +146,12 @@ public abstract record CimValue
     /// </summary>
     public sealed record Array(IReadOnlyList<CimValue> Items) : CimValue
     {
+        /// <summary>
+        /// The type of the elements, when the definition of the property or of the parameter told it: that of an array that is
+        /// empty. Not compared.
+        /// </summary>
+        public CimBaseType? ElementType { get; init; }
+
         public bool Equals(Array? other) =>
             other is not null && Wire.SequenceEqual(Items, other.Items);
 
@@ -206,7 +212,7 @@ public abstract record CimValue
                 converted.Add(element);
             }
 
-            conformed = new Array(converted);
+            conformed = new Array(converted) { ElementType = type.Base };
             return true;
         }
 
@@ -282,7 +288,7 @@ public abstract record CimValue
     public CimValue DeepClone() => this switch
     {
         Object o => new Object(o.Value.Clone()),
-        Array a => new Array(a.Items.Select(item => item.DeepClone()).ToList()),
+        Array a => a with { Items = a.Items.Select(item => item.DeepClone()).ToList() },
         _ => this,
     };
 }
@@ -324,7 +330,7 @@ internal static class Cim
                 values.Add(value);
             }
 
-            return new CimValue.Array(values);
+            return new CimValue.Array(values) { ElementType = type.Base };
         }
 
         switch (type.Base)

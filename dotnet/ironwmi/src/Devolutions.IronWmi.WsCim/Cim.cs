@@ -634,11 +634,11 @@ public abstract partial record Value
                             items.Add(converted);
                         }
 
-                        return new CimValue.Array(items);
+                        return new CimValue.Array(items) { ElementType = type.Base };
                     }
 
                 default:
-                    return ToCim(scalar) is { } single ? new CimValue.Array([single]) : null;
+                    return ToCim(scalar) is { } single ? new CimValue.Array([single]) { ElementType = type.Base } : null;
             }
         }
 

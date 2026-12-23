@@ -5,8 +5,8 @@ using System.Text;
 namespace Devolutions.IronWmi.WinRm;
 
 /// <summary>
-/// A challenge of HTTP Digest authentication (RFC 7616), with <c>qop=auth</c>: the parameters of
-/// <c>WWW-Authenticate: Digest</c>.
+/// A challenge of HTTP Digest authentication (RFC 7616), with <c>qop=auth</c>, or without <c>qop</c> as RFC 2617 allows: the
+/// parameters of <c>WWW-Authenticate: Digest</c>.
 /// </summary>
 internal sealed record DigestChallenge(string Realm, string Nonce)
 {
@@ -20,24 +20,70 @@ internal sealed record DigestChallenge(string Realm, string Nonce)
 
     public bool IsSession { get; init; }
 
+    /// <summary>False for an old server, whose challenge has no <c>qop</c>: the answer has no counter then.</summary>
+    public bool HasQop { get; init; } = true;
+
     private string Algorithm => (IsSha256 ? "SHA-256" : "MD5") + (IsSession ? "-sess" : "");
 
     /// <summary>The best challenge that a client can answer, SHA-256 before MD5, among those of a response.</summary>
     public static DigestChallenge? Best(IEnumerable<(string Name, string Value)> headers) => headers
         .Where(h => h.Name.Equals("www-authenticate", StringComparison.OrdinalIgnoreCase))
-        .Select(h => Parse(h.Value))
+        .SelectMany(h => Challenges(h.Value))
+        .Select(Parse)
         .OfType<DigestChallenge>()
         .OrderByDescending(c => c.IsSha256)
         .FirstOrDefault();
 
-    /// <summary>One header field, which has one challenge.</summary>
+    /// <summary>
+    /// The challenges of a header field: a comma separates them, as it does their parameters, so one starts at each scheme, a
+    /// name that has no <c>=</c>.
+    /// </summary>
+    private static IEnumerable<string> Challenges(string field)
+    {
+        var (challenge, start, isQuoted) = (0, 0, false);
+        for (var i = 0; i <= field.Length; i++)
+        {
+            if (i < field.Length && (isQuoted || field[i] != ','))
+            {
+                if (field[i] == '"')
+                {
+                    isQuoted = !isQuoted;
+                }
+                else if (field[i] == '\\' && isQuoted)
+                {
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (IsScheme(field.AsSpan(start, Math.Min(i, field.Length) - start)) && start > challenge)
+            {
+                yield return field[challenge..(start - 1)];
+                challenge = start;
+            }
+
+            start = i + 1;
+        }
+
+        yield return field[challenge..];
+
+        static bool IsScheme(ReadOnlySpan<char> part)
+        {
+            part = part.Trim();
+            var end = part.IndexOfAny(" \t=");
+            return end < 0 ? !part.IsEmpty : !part[end..].TrimStart().StartsWith("=");
+        }
+    }
+
+    /// <summary>One challenge.</summary>
     public static DigestChallenge? Parse(string field)
     {
         if (DigestAnswer.Parameters(field) is not { } parameters
             || !parameters.TryGetValue("realm", out var realm)
             || !parameters.TryGetValue("nonce", out var nonce)
-            || !parameters.TryGetValue("qop", out var qop)
-            || !qop.Split(',', StringSplitOptions.TrimEntries).Contains("auth", StringComparer.OrdinalIgnoreCase))
+            || (parameters.TryGetValue("qop", out var qop)
+                && !qop.Split(',', StringSplitOptions.TrimEntries).Contains("auth", StringComparer.OrdinalIgnoreCase)))
         {
             return null;
         }
@@ -45,18 +91,23 @@ internal sealed record DigestChallenge(string Realm, string Nonce)
         var algorithm = parameters.GetValueOrDefault("algorithm", "MD5").ToUpperInvariant();
         var isSession = algorithm.EndsWith("-SESS", StringComparison.Ordinal);
         algorithm = isSession ? algorithm[..^5] : algorithm;
-        return algorithm is not ("MD5" or "SHA-256") ? null : new DigestChallenge(realm, nonce)
+
+
+        // The key of a session has the client's nonce, which only an answer with a qop carries.
+        return algorithm is not ("MD5" or "SHA-256") || (isSession && qop is null) ? null : new DigestChallenge(realm, nonce)
         {
             Opaque = parameters.GetValueOrDefault("opaque"),
             IsStale = parameters.GetValueOrDefault("stale", "").Equals("true", StringComparison.OrdinalIgnoreCase),
             IsSha256 = algorithm == "SHA-256",
             IsSession = isSession,
+            HasQop = qop is not null,
         };
     }
 
     /// <summary>The value of the <c>WWW-Authenticate</c> field.</summary>
     public string Header() =>
-        $"Digest realm={Quote(Realm)}, nonce={Quote(Nonce)}, algorithm={Algorithm}, qop=\"auth\""
+        $"Digest realm={Quote(Realm)}, nonce={Quote(Nonce)}, algorithm={Algorithm}"
+        + (HasQop ? ", qop=\"auth\"" : "")
         + (Opaque is null ? "" : $", opaque={Quote(Opaque)}")
         + (IsStale ? ", stale=true" : "");
 
@@ -65,8 +116,8 @@ internal sealed record DigestChallenge(string Realm, string Nonce)
     {
         var nc = count.ToString("x8", CultureInfo.InvariantCulture);
         return $"Digest username={Quote(user)}, realm={Quote(Realm)}, nonce={Quote(Nonce)}, uri={Quote(uri)}, "
-            + $"algorithm={Algorithm}, response=\"{Response(user, password, method, uri, nc, cnonce)}\", qop=auth, nc={nc}, "
-            + $"cnonce={Quote(cnonce)}"
+            + $"algorithm={Algorithm}, response=\"{Response(user, password, method, uri, nc, cnonce)}\""
+            + (HasQop ? $", qop=auth, nc={nc}, cnonce={Quote(cnonce)}" : "")
             + (Opaque is null ? "" : $", opaque={Quote(Opaque)}");
     }
 
@@ -78,7 +129,8 @@ internal sealed record DigestChallenge(string Realm, string Nonce)
             secret = Hash($"{secret}:{Nonce}:{cnonce}");
         }
 
-        return Hash($"{secret}:{Nonce}:{nc}:{cnonce}:auth:{Hash($"{method}:{uri}")}");
+        var target = Hash($"{method}:{uri}");
+        return Hash(HasQop ? $"{secret}:{Nonce}:{nc}:{cnonce}:auth:{target}" : $"{secret}:{Nonce}:{target}");
     }
 
     private string Hash(string text)

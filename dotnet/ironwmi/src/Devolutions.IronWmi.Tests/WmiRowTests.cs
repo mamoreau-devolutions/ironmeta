@@ -80,4 +80,36 @@ public class WmiRowTests
         Assert.Empty(row.GetArray<string>("Missing"));
         Assert.Throws<InvalidCastException>(() => row.GetArray<int>("Addresses"));
     }
+
+    /// <summary>An application casts them as it does others: the definition of the class tells the type, not the items.</summary>
+    [Theory]
+    [InlineData(CimBaseType.Uint8, typeof(byte))]
+    [InlineData(CimBaseType.Sint16, typeof(short))]
+    [InlineData(CimBaseType.Uint32, typeof(uint))]
+    [InlineData(CimBaseType.Real64, typeof(double))]
+    [InlineData(CimBaseType.Boolean, typeof(bool))]
+    [InlineData(CimBaseType.Char16, typeof(char))]
+    [InlineData(CimBaseType.String, typeof(string))]
+    [InlineData(CimBaseType.Reference, typeof(string))]
+    [InlineData(CimBaseType.DateTime, typeof(DateTimeOffset))]
+    [InlineData(CimBaseType.Object, typeof(WmiRow))]
+    public void ArraysWithoutItemsHaveTheirType(CimBaseType type, Type expected)
+    {
+        var instance = InstanceType.OfClass(new ClassPart
+        {
+            Name = "A",
+            Properties = [new Property("Items", CimType.ArrayOf(type), 0, 0)],
+        });
+        instance.Set("Items", new CimValue.Array([]));
+        var decoded = ObjectBlock.DecodeExact(ObjectBlock.Instance(instance).Encode()).AsInstance()!;
+        var items = Assert.IsAssignableFrom<Array>(WmiRow.From(decoded)["Items"]);
+        Assert.Equal((expected, 0), (items.GetType().GetElementType(), items.Length));
+        Assert.Equal(expected, WmiRow.From(instance)["Items"]!.GetType().GetElementType());
+        if (type is CimBaseType.String or CimBaseType.Reference)
+        {
+            instance.Set("Items", new CimValue.Array([CimValue.Null.Instance]));
+            decoded = ObjectBlock.DecodeExact(ObjectBlock.Instance(instance).Encode()).AsInstance()!;
+            Assert.Null(Assert.Single((string?[])WmiRow.From(decoded)["Items"]!));
+        }
+    }
 }

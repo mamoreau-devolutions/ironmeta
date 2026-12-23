@@ -1,5 +1,5 @@
 //! HTTP Digest authentication (RFC 7616), for servers that are not Windows, such as Intel AMT: MD5 or SHA-256, with
-//! `qop=auth`. The password does not go over the connection, but nothing else is protected without TLS.
+//! `qop=auth`, or without `qop` as RFC 2617 allows. The password does not go over the connection, but nothing else is protected without TLS.
 
 use core::fmt::Write as _;
 
@@ -17,12 +17,14 @@ pub struct Challenge {
     is_stale: bool,
     is_sha256: bool,
     is_session: bool,
+    /// False for an old server, whose challenge has no `qop`: the answer has no counter then.
+    has_qop: bool,
 }
 
 impl Challenge {
     /// The best challenge that a client can answer, SHA-256 before MD5, among the values of all the `WWW-Authenticate` fields.
     pub fn best<'a>(fields: impl IntoIterator<Item = &'a str>) -> Option<Self> {
-        let all = fields.into_iter().filter_map(Self::parse);
+        let all = fields.into_iter().flat_map(challenges).filter_map(Self::parse);
         all.reduce(|best, other| {
             if other.is_sha256 && !best.is_sha256 {
                 other
@@ -32,7 +34,7 @@ impl Challenge {
         })
     }
 
-    /// One field, which has one challenge.
+    /// One challenge.
     pub fn parse(field: &str) -> Option<Self> {
         let parameters = parameters(field)?;
         let get = |name: &str| {
@@ -50,12 +52,13 @@ impl Challenge {
             "SHA-256" => true,
             _ => return None,
         };
-        if !get("qop")?
-            .split(',')
-            .any(|qop| qop.trim().eq_ignore_ascii_case("auth"))
-        {
-            return None;
-        }
+        let has_qop = match get("qop") {
+            Some(qop) if qop.split(',').any(|qop| qop.trim().eq_ignore_ascii_case("auth")) => true,
+            Some(_) => return None,
+            // The key of a session has the client's nonce, which only an answer with a qop carries.
+            None if is_session => return None,
+            None => false,
+        };
         Some(Self {
             realm: get("realm")?.to_owned(),
             nonce: get("nonce")?.to_owned(),
@@ -63,6 +66,7 @@ impl Challenge {
             is_stale: get("stale").is_some_and(|stale| stale.eq_ignore_ascii_case("true")),
             is_sha256,
             is_session,
+            has_qop,
         })
     }
 
@@ -74,11 +78,14 @@ impl Challenge {
     /// The value of the `WWW-Authenticate` field.
     pub fn header(&self) -> String {
         let mut text = format!(
-            "Digest realm={}, nonce={}, algorithm={}, qop=\"auth\"",
+            "Digest realm={}, nonce={}, algorithm={}",
             quote(&self.realm),
             quote(&self.nonce),
             self.algorithm()
         );
+        if self.has_qop {
+            text.push_str(", qop=\"auth\"");
+        }
         if let Some(opaque) = &self.opaque {
             let _ = write!(text, ", opaque={}", quote(opaque));
         }
@@ -97,6 +104,7 @@ impl Challenge {
             is_stale: false,
             is_sha256: false,
             is_session: false,
+            has_qop: true,
         }
     }
 
@@ -142,6 +150,9 @@ impl Challenge {
             secret = self.hash(&format!("{secret}:{}:{}", self.nonce, request.cnonce));
         }
         let target = self.hash(&format!("{}:{}", request.method, request.uri));
+        if !self.has_qop {
+            return self.hash(&format!("{secret}:{}:{target}", self.nonce));
+        }
         self.hash(&format!(
             "{secret}:{}:{}:{}:auth:{target}",
             self.nonce, request.count, request.cnonce
@@ -208,7 +219,7 @@ impl DigestClient {
             count: &count,
         };
         let mut text = format!(
-            "Digest username={}, realm={}, nonce={}, uri={}, algorithm={}, response=\"{}\", qop=auth, nc={count}, cnonce=\"{cnonce}\"",
+            "Digest username={}, realm={}, nonce={}, uri={}, algorithm={}, response=\"{}\"",
             quote(&self.user),
             quote(&challenge.realm),
             quote(&challenge.nonce),
@@ -216,6 +227,9 @@ impl DigestClient {
             challenge.algorithm(),
             challenge.response(&self.user, &self.password, &request),
         );
+        if challenge.has_qop {
+            let _ = write!(text, ", qop=auth, nc={count}, cnonce=\"{cnonce}\"");
+        }
         if let Some(opaque) = &challenge.opaque {
             let _ = write!(text, ", opaque={}", quote(opaque));
         }
@@ -286,6 +300,36 @@ impl Answer {
             && expected.len() == given.len()
             && difference == 0
     }
+}
+
+/// The challenges of a header field: a comma separates them, as it does their parameters, so one starts at each scheme, a name
+/// that has no `=`.
+fn challenges(field: &str) -> Vec<&str> {
+    let is_scheme = |part: &str| {
+        let part = part.trim();
+        let after = part.trim_start_matches(|c| !matches!(c, ' ' | '\t' | '='));
+        !part.is_empty() && !after.trim_start().starts_with('=')
+    };
+    let (mut is_quoted, mut is_escaped) = (false, false);
+    let parts = field.split(|c| {
+        let was_escaped = core::mem::take(&mut is_escaped);
+        match c {
+            '"' if !was_escaped => is_quoted = !is_quoted,
+            '\\' if is_quoted && !was_escaped => is_escaped = true,
+            _ => {}
+        }
+        c == ',' && !is_quoted
+    });
+    let (mut found, mut challenge, mut start) = (Vec::new(), 0, 0);
+    for part in parts {
+        if start > challenge && is_scheme(part) {
+            found.extend(field.get(challenge..start - 1));
+            challenge = start;
+        }
+        start += part.len() + 1;
+    }
+    found.extend(field.get(challenge..));
+    found
 }
 
 /// `name=value, name="value"`, after the scheme `Digest`; the names in lowercase. None if a name comes twice.
@@ -376,6 +420,38 @@ mod tests {
         }
     }
 
+    /// The example of RFC 2069, with the response that its erratum gives.
+    #[test]
+    fn server_without_qop() {
+        let field = r#"Digest realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093""#;
+        let challenge = Challenge::parse(field).expect("a challenge");
+        assert_eq!(Challenge::parse(&challenge.header()), Some(challenge));
+        let mut client = DigestClient::new("Mufasa", "CircleOfLife");
+        assert!(client.challenged([field], false));
+        let answer = client.authorization("GET", "/dir/index.html").expect("a field");
+        assert!(
+            answer.contains("response=\"1949323746fe6a43ef61f9606e7febea\""),
+            "{answer}"
+        );
+        assert!(!answer.contains("nc=") && !answer.contains("qop"), "{answer}");
+    }
+
+    /// A server may put all its challenges in one header field.
+    #[test]
+    fn challenges_in_one_field() {
+        for field in [
+            r#"Digest realm="r, Basic x", qop="auth, auth-int", nonce="n", Basic realm="b""#,
+            r#"Basic realm="b\"", Digest realm="r, Basic x", qop = auth, nonce="n""#,
+            r#"Negotiate, NTLM TlRMTVNTUAA==, Digest nonce=n, qop="auth", realm="r, Basic x",, Basic realm="b""#,
+        ] {
+            assert_eq!(
+                Challenge::best([field]),
+                Some(Challenge::md5("r, Basic x", "n")),
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn sessions_quotes_and_counts() {
         let field = r#"digest REALM="a \"b\" \\c",nonce="n" , qop=auth,algorithm=md5-sess,stale=TRUE"#;
@@ -403,7 +479,7 @@ mod tests {
             "Digest",
             "Basic realm=\"x\"",
             "Digest realm=\"x\"",
-            "Digest realm=\"x\", nonce=\"n\"",
+            "Digest realm=\"x\", nonce=\"n\", algorithm=MD5-sess",
             "Digest realm=\"x\", nonce=\"n\", qop=\"auth-int\"",
             "Digest realm=\"x\", nonce=\"n\", qop=\"auth\", algorithm=SHA-512-256",
             "Digest realm=\"x\", realm=\"y\", nonce=\"n\", qop=\"auth\"",
