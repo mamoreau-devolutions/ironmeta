@@ -29,6 +29,10 @@ disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the na
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 The one of `DnsServer` that makes a zone of its own, changes it and deletes it needs `IRONMSRPC_TEST_DNS_CHANGES=1`.
 
+With `IRONMSRPC_TEST_GATEWAY`, such as `ws://127.0.0.1:7171`, they all go through that Devolutions Gateway, whose configuration
+must have `disable_token_validation`. With `IRONMSRPC_TEST_GATEWAY_INJECTION=1` too, only the gateway gets the account: the
+client has one that is made up for each connection.
+
 The tests of the server with the Rust client run when `IRONMSRPC_TEST_RUST_CLIENT` has the path of its program, which
 `cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`. The one of `ServerSessions` does with
 `IRONMSRPC_TEST_RUST_SESSIONS`, for `cargo build -p ironmsrpc-tsts --example sessions`.
@@ -48,10 +52,19 @@ var count = await rpc.CallAsync(
 ```
 
 One connection serves any number of calls at once. `RpcConnectionOptions.Connector` opens the connections, to go through a
-tunnel or Devolutions Gateway, which may give the credential and the KDC of each connection. `TargetName` is the SPN when the
+tunnel or Devolutions Gateway, which may give the credential and the KDC of each connection. It is asked for one to the endpoint
+mapper first, on port 135, then for one to the port of the interface, which is only known then. The endpoint mapper is asked
+without an account, unless the connection has one. `TargetName` is the SPN when the
 host connected to is not the name of the server. `UseCurrentUser` authenticates as the current Windows user, without a password.
 That is the user of the thread that starts to connect, or that makes a DCOM client, also for the connections opened later;
 `WithCapturedUser` keeps the user of a thread for connections made on another one.
+
+Two things to know about Devolutions Gateway:
+
+- Its KDC proxy compares the realm of a request with that of the token, so give the account as `user@realm.example.com`. The
+  first request for a `DOMAIN\user` names the short domain, which is refused.
+- Where it has the account and the client does not, it authenticates RPC over TCP and the SMB session of a named pipe, not RPC
+  inside the pipe: such a connection needs `AuthLevel.None`, which some interfaces refuse. It does not do RPC over HTTP.
 
 Some services answer on a named pipe only. `PipeConnection` opens the SMB session, or uses one that is open:
 

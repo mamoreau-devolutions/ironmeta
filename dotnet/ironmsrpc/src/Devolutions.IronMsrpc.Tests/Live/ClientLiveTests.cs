@@ -12,8 +12,9 @@ public class ClientLiveTests
     [SkippableFact]
     public async Task EndpointMapperOverTcp()
     {
-        Assert.True(await RpcConnection.MapTcpAsync(LiveServer.Host, Drsuapi) > 1024);
-        var error = await Assert.ThrowsAsync<RpcException>(() => RpcConnection.MapTcpAsync(LiveServer.Host, Unknown));
+        var (host, connector) = (LiveServer.Host, TestGateway.Connector);
+        Assert.True(await RpcConnection.MapTcpAsync(host, Drsuapi, connector) > 1024);
+        var error = await Assert.ThrowsAsync<RpcException>(() => RpcConnection.MapTcpAsync(host, Unknown, connector));
         Assert.Equal(RpcError.EndpointNotFound, error.Error);
     }
 
@@ -80,6 +81,7 @@ public class ClientLiveTests
     [SkippableFact]
     public async Task WrongPassword()
     {
+        TestGateway.SkipInjection("the client has another account");
         var options = LiveServer.Options;
         options = options with { Credential = new(options.Credential!.UserName, "not the password") };
         await using var rpc = await ConnectAsync(options);

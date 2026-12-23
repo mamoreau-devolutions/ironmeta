@@ -12,15 +12,19 @@ namespace Devolutions.IronMsrpc.Tests.Live;
 /// </summary>
 public class HttpLiveTests
 {
+    private const string OverTcpOnly = "the gateway authenticates RPC over TCP, not over HTTP";
+
     private static readonly SyntaxId Drsuapi = new("e3514235-4b06-11d1-ab04-00c04fc2dcd2", 4, 0);
 
     /// <summary>Authenticated and sealed, with enough calls to need acknowledgments both ways.</summary>
     [SkippableFact]
     public async Task Direct()
     {
+        TestGateway.SkipInjection(OverTcpOnly);
         var options = LiveServer.Options;
         await using var rpc = await RpcClient.BindAsync(
-            await HttpTransport.ConnectDirectAsync(LiveServer.Host, 593), options.CreateBinder(LiveServer.Host, Epm.Interface));
+            await HttpTransport.ConnectDirectAsync(LiveServer.Host, 593, TestGateway.Connector),
+            options.CreateBinder(LiveServer.Host, Epm.Interface));
         Assert.Equal(AuthLevel.PacketPrivacy, rpc.AuthLevel);
         await MapAsync(rpc, 1000);
     }
@@ -28,8 +32,9 @@ public class HttpLiveTests
     [SkippableFact]
     public async Task Version1()
     {
+        TestGateway.SkipInjection(OverTcpOnly);
         await using var rpc = await RpcClient.BindAsync(
-            await HttpTransport.ConnectV1Async(LiveServer.Host, 593),
+            await HttpTransport.ConnectV1Async(LiveServer.Host, 593, TestGateway.Connector),
             new RpcConnectionOptions().CreateBinder(LiveServer.Host, Epm.Interface));
         await MapAsync(rpc, 1);
     }
@@ -78,14 +83,16 @@ public class HttpLiveTests
     {
         Proxy = proxy,
         Server = LiveServer.Host,
+        Connector = TestGateway.Connector,
         Credential = LiveServer.Credential,
         Authentication = authentication,
-        KdcUrl = authentication == HttpProxyAuthentication.Ntlm ? null : new Uri(LiveServer.Require("IRONMSRPC_TEST_KDC")),
+        KdcUrl = authentication == HttpProxyAuthentication.Ntlm ? null : LiveServer.Kdc,
         ChannelLifetime = 128 * 1024,
     };
 
     private static async Task ThroughAsync(HttpProxyOptions options)
     {
+        TestGateway.SkipInjection(OverTcpOnly);
         var transport = await HttpTransport.ConnectProxyAsync(options);
         await using var rpc = await RpcClient.BindAsync(
             transport, LiveServer.OptionsFor(SecurityPackage.Ntlm).CreateBinder(LiveServer.Host, Epm.Interface));

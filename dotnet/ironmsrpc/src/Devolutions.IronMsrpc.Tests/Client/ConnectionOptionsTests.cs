@@ -51,7 +51,7 @@ public class ConnectionOptionsTests
         Assert.DoesNotContain(Secret, http.ToString());
     }
 
-    /// <summary>Over TCP, with the credential of each connection; the endpoint mapper is asked without one.</summary>
+    /// <summary>Over TCP, with the credential of each connection.</summary>
     [Fact]
     public async Task ACredentialForEachConnection()
     {
@@ -74,6 +74,45 @@ public class ConnectionOptionsTests
         }
     }
 
+    /// <summary>
+    /// A gateway that checks the account of each connection wants one from who asks the endpoint mapper too; another server
+    /// is not told who asks.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheEndpointMapperGetsTheCredentialOfTheConnection(bool hasCredential)
+    {
+        var mapped = new IPEndPoint(IPAddress.Loopback, 49999);
+        var mapper = TestServer.Listen(listener => new RpcServer(
+            [new EndpointMapper().Add(EchoService.First, mapped)], new RpcServerOptions
+            {
+                Accounts = [EchoService.Alice],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                MinimumAuthLevel = hasCredential ? AuthLevel.Connect : AuthLevel.None,
+            }).ListenAsync(listener));
+        var ports = new List<int>();
+        var connector = new RedirectingConnector(async (port, token) =>
+        {
+            ports.Add(port);
+            return port == Epm.Port
+                ? await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", mapper, token) with
+                {
+                    Credential = hasCredential ? EchoService.Alice : null,
+                }
+                : throw new IOException("mapped");
+        });
+        var options = new RpcConnectionOptions
+        {
+            Credential = new NetworkCredential("mallory", "wrong"),
+            Package = SecurityPackage.Ntlm,
+            Connector = connector,
+        };
+        await Assert.ThrowsAsync<IOException>(
+            () => RpcConnection.ConnectAsync("127.0.0.1", EchoService.First, options).WaitAsync(EchoService.Limit));
+        Assert.Equal([Epm.Port, mapped.Port], ports);
+    }
+
     /// <summary>The endpoint mapper of this machine, as the user who runs the tests.</summary>
     [SkippableFact]
     public async Task TheCurrentUser()
@@ -85,6 +124,12 @@ public class ConnectionOptionsTests
         Assert.Equal(AuthLevel.PacketPrivacy, client.AuthLevel);
         var unknown = await Assert.ThrowsAsync<RpcException>(() => RpcConnection.MapTcpAsync(client, EchoService.Unknown));
         Assert.Equal(RpcError.EndpointNotFound, unknown.Error);
+    }
+
+    private sealed class RedirectingConnector(Func<int, CancellationToken, Task<ConnectedStream>> connect) : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
+            await connect(port, cancellationToken);
     }
 
     private sealed class QueueConnector(IEnumerable<NetworkCredential> credentials) : IStreamConnector

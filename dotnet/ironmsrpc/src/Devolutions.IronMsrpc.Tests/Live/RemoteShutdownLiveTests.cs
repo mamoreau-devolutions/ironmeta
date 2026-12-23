@@ -15,10 +15,10 @@ public class RemoteShutdownLiveTests
     {
         var host = LiveServer.Host;
         var port = await RpcConnection.MapTcpAsync(
-            host, WindowsShutdown.Interface, objectId: WindowsShutdown.ObjectId);
+            host, WindowsShutdown.Interface, TestGateway.Connector, WindowsShutdown.ObjectId);
         Assert.InRange(port, 1, ushort.MaxValue);
         var error = await Assert.ThrowsAsync<RpcException>(
-            () => RpcConnection.MapTcpAsync(host, WindowsShutdown.Interface));
+            () => RpcConnection.MapTcpAsync(host, WindowsShutdown.Interface, TestGateway.Connector));
         Assert.Equal(RpcError.EndpointNotFound, error.Error);
     }
 }

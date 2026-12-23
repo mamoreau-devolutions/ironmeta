@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronMsrpc.Pdu;
 
@@ -109,8 +110,24 @@ public static class PduHeader
     /// Length of the PDU that starts <paramref name="bytes"/> (its <c>frag_length</c>), once its header is there. A
     /// connection-oriented transport delivers a stream: read <see cref="Size"/> bytes, then the rest of the frame.
     /// </summary>
-    public static int? FrameLength(ReadOnlySpan<byte> bytes) =>
-        bytes.Length >= FragmentLengthOffset + 2
-            ? BinaryPrimitives.ReadUInt16LittleEndian(bytes[FragmentLengthOffset..])
-            : null;
+    /// <exception cref="WireFormatException">
+    /// The bytes start no PDU. The first one tells, as another protocol has no length there to wait for.
+    /// </exception>
+    public static int? FrameLength(ReadOnlySpan<byte> bytes)
+    {
+        if (!bytes.IsEmpty && bytes[0] != RpcVersion)
+        {
+            throw new WireFormatException($"RPC version {bytes[0]}: not an RPC PDU");
+        }
+
+        if (bytes.Length < FragmentLengthOffset + 2)
+        {
+            return null;
+        }
+
+        int length = BinaryPrimitives.ReadUInt16LittleEndian(bytes[FragmentLengthOffset..]);
+        return length >= Size
+            ? length
+            : throw new WireFormatException($"frag_length {length} is shorter than the header of an RPC PDU");
+    }
 }

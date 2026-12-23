@@ -100,15 +100,8 @@ public sealed class PipeServer : IAsyncDisposable
 
             byte[] bytes = [.. _partial, .. data];
             var rest = bytes.AsSpan();
-            while (PduHeader.FrameLength(rest) is { } length)
+            while (NextLength(rest) is { } length && rest.Length >= length)
             {
-                // Not a PDU: let the connection refuse it.
-                length = length < PduHeader.Size ? rest.Length : length;
-                if (rest.Length < length)
-                {
-                    break;
-                }
-
                 Interlocked.Add(ref _unserved, length);
                 _requests.Writer.TryWrite(rest[..length].ToArray());
                 rest = rest[length..];
@@ -124,6 +117,19 @@ public sealed class PipeServer : IAsyncDisposable
 
             _isClosed = true;
             return false;
+        }
+
+        private static int? NextLength(ReadOnlySpan<byte> bytes)
+        {
+            try
+            {
+                return PduHeader.FrameLength(bytes);
+            }
+            catch (WireFormatException)
+            {
+                // Not a PDU: let the connection refuse it.
+                return bytes.Length;
+            }
         }
 
         public async ValueTask<byte[]?> ReadMessageAsync(CancellationToken cancellationToken)

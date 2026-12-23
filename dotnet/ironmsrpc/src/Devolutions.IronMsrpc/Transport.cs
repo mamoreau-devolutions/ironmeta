@@ -66,13 +66,7 @@ public sealed class StreamTransport : IRpcTransport
             throw new EndOfStreamException("the connection ended in the header of an RPC PDU");
         }
 
-        var length = PduHeader.FrameLength(header) ?? 0;
-        if (length < header.Length)
-        {
-            throw new WireFormatException($"frag_length {length} is shorter than the header of an RPC PDU");
-        }
-
-        var pdu = new byte[length];
+        var pdu = new byte[PduHeader.FrameLength(header)!.Value];
         header.CopyTo(pdu, 0);
         await stream.ReadExactlyAsync(pdu.AsMemory(header.Length), cancellationToken).ConfigureAwait(false);
         return pdu;

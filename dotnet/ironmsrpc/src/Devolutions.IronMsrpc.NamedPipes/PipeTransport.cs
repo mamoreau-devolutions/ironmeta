@@ -54,19 +54,11 @@ public sealed class PipeTransport : IRpcTransport
     {
         while (true)
         {
-            if (PduHeader.FrameLength(_received.Span) is { } length)
+            if (PduHeader.FrameLength(_received.Span) is { } length && _received.Length >= length)
             {
-                if (length < PduHeader.Size)
-                {
-                    throw new WireFormatException($"frag_length {length} is shorter than the header of an RPC PDU");
-                }
-
-                if (_received.Length >= length)
-                {
-                    var pdu = _received[..length].ToArray();
-                    _received = _received[length..];
-                    return pdu;
-                }
+                var pdu = _received[..length].ToArray();
+                _received = _received[length..];
+                return pdu;
             }
 
             ReadOnlyMemory<byte> more;

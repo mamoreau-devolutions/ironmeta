@@ -305,6 +305,15 @@ public class PduTests
         }
 
         Assert.Null(PduHeader.FrameLength(bytes.AsSpan(0, 9)));
+        Assert.Null(PduHeader.FrameLength([]));
+
+        // Another protocol, known from its first byte.
+        Assert.Throws<WireFormatException>(() => PduHeader.FrameLength("R"u8));
+        Assert.Throws<WireFormatException>(() => PduHeader.FrameLength("GET /index.html HTTP/1.1"u8));
+        var tooShort = bytes.ToArray();
+        tooShort[8] = 15;
+        tooShort[9] = 0;
+        Assert.Throws<WireFormatException>(() => PduHeader.FrameLength(tooShort));
         void Refused(int offset, byte value)
         {
             var bad = bytes.ToArray();

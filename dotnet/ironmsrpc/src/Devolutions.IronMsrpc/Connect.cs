@@ -140,7 +140,7 @@ public static class RpcConnection
     /// <summary>
     /// Connects to <paramref name="host"/> on <paramref name="port"/> and binds <paramref name="syntax"/>.
     /// </summary>
-    public static async Task<RpcClient> ConnectAsync(
+    public static Task<RpcClient> ConnectAsync(
         string host,
         int port,
         SyntaxId syntax,
@@ -149,11 +149,22 @@ public static class RpcConnection
     {
         ArgumentNullException.ThrowIfNull(options);
         options = options.WithCapturedUser();
+        return ConnectAsync(host, port, syntax, options, options.For, cancellationToken);
+    }
+
+    private static async Task<RpcClient> ConnectAsync(
+        string host,
+        int port,
+        SyntaxId syntax,
+        RpcConnectionOptions options,
+        Func<ConnectedStream, RpcConnectionOptions> optionsFor,
+        CancellationToken cancellationToken)
+    {
         var connected = await options.Connector.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
         Binder binder;
         try
         {
-            binder = options.For(connected).CreateBinder(host, syntax);
+            binder = optionsFor(connected).CreateBinder(host, syntax);
         }
         catch
         {
@@ -174,37 +185,44 @@ public static class RpcConnection
     {
         ArgumentNullException.ThrowIfNull(options);
         options = options.WithCapturedUser();
-        var port = await MapTcpAsync(host, syntax, options.Connector, options.EndpointObject, cancellationToken)
-            .ConfigureAwait(false);
+        var port = await MapTcpAsync(host, syntax, options, cancellationToken).ConfigureAwait(false);
         return await ConnectAsync(host, port, syntax, options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// The TCP port of <paramref name="syntax"/> on <paramref name="host"/>, from an unauthenticated <c>ept_map</c>.
+    /// The TCP port of <paramref name="syntax"/> on <paramref name="host"/>, from an unauthenticated <c>ept_map</c>; one that
+    /// is authenticated if the connector gave a credential for the connection, as whatever checks it may insist.
     /// </summary>
     /// <param name="host">The server.</param>
     /// <param name="syntax">The interface.</param>
     /// <param name="connector">How to connect; directly over TCP when null.</param>
     /// <param name="objectId">See <see cref="RpcConnectionOptions.EndpointObject"/>.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
-    public static async Task<int> MapTcpAsync(
+    public static Task<int> MapTcpAsync(
         string host,
         SyntaxId syntax,
         IStreamConnector? connector = null,
         Guid objectId = default,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => MapTcpAsync(
+        host,
+        syntax,
+        new RpcConnectionOptions { Connector = connector ?? TcpStreamConnector.Instance, EndpointObject = objectId },
+        cancellationToken);
+
+    private static async Task<int> MapTcpAsync(
+        string host, SyntaxId syntax, RpcConnectionOptions options, CancellationToken cancellationToken)
     {
-        // Without authentication, also when the connector has a credential for the connection.
-        var options = new RpcConnectionOptions
-        {
-            Connector = connector ?? TcpStreamConnector.Instance,
-            Bind = new BindConfig { AuthLevel = AuthLevel.None },
-        };
-        var mapper = await ConnectAsync(host, Epm.Port, Epm.Interface, options, cancellationToken).ConfigureAwait(false);
+        var mapper = await ConnectAsync(host, Epm.Port, Epm.Interface, options, OptionsFor, cancellationToken)
+            .ConfigureAwait(false);
         await using (mapper.ConfigureAwait(false))
         {
-            return await MapTcpAsync(mapper, syntax, objectId, cancellationToken).ConfigureAwait(false);
+            return await MapTcpAsync(mapper, syntax, options.EndpointObject, cancellationToken).ConfigureAwait(false);
         }
+
+        // Everybody may ask, so the account of the options stays out of it.
+        RpcConnectionOptions OptionsFor(ConnectedStream connected) => connected.Credential is null
+            ? new() { Bind = new BindConfig { AuthLevel = AuthLevel.None } }
+            : options.For(connected) with { Bind = new BindConfig() };
     }
 
     /// <summary>The TCP port of <paramref name="syntax"/>, through a connection to an endpoint mapper.</summary>

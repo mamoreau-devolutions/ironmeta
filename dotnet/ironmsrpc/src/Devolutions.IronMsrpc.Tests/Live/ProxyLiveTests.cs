@@ -1,4 +1,3 @@
-using System.Net.Sockets;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Accounts;
@@ -13,6 +12,8 @@ namespace Devolutions.IronMsrpc.Tests.Live;
 /// <summary>The proxy in front of a Windows server.</summary>
 public class ProxyLiveTests
 {
+    private const string NeedsTheAccount = "the proxy of the test needs the account itself";
+
     /// <summary>The client authenticates to Windows through the relay, which sees the calls and may deny one.</summary>
     [SkippableTheory]
     [InlineData(AuthLevel.PacketIntegrity)]
@@ -46,6 +47,7 @@ public class ProxyLiveTests
     [InlineData(SecurityPackage.Ntlm, AuthLevel.PacketPrivacy)]
     public async Task InjectsCredentialsIntoWindows(SecurityPackage package, AuthLevel level)
     {
+        TestGateway.SkipInjection(NeedsTheAccount);
         var host = LiveServer.Host;
         var filter = new RecordingFilter { Wanted = [Epm.OpnumMap] };
         var (client, proxy) = DuplexStream.Create();
@@ -118,11 +120,10 @@ public class ProxyLiveTests
         async Task<RpcClient> ConnectAsync(SyntaxId syntax)
         {
             var host = LiveServer.Host;
-            var tcp = new TcpClient();
-            await tcp.ConnectAsync(host, await RpcConnection.MapTcpAsync(host, syntax));
+            var port = await RpcConnection.MapTcpAsync(host, syntax, TestGateway.Connector);
             var (client, proxy) = DuplexStream.Create();
             _ = RpcProxy.RelayAsync(
-                new StreamTransport(proxy), new StreamTransport(tcp.GetStream()), new Relay(policy.CreateFilter()));
+                new StreamTransport(proxy), await ProxyLiveTests.ConnectAsync(host, port), new Relay(policy.CreateFilter()));
             return await RpcClient.BindAsync(
                 new StreamTransport(client), WindowsBinder(host, AuthLevel.PacketPrivacy, syntax));
         }
@@ -130,23 +131,23 @@ public class ProxyLiveTests
 
     private static SyntaxId SamrInterface => SecurityAccountManager.Interface;
 
-    private static async Task<IRpcTransport> ConnectAsync(string host)
-    {
-        var tcp = new TcpClient();
-        await tcp.ConnectAsync(host, 135);
-        return new StreamTransport(tcp.GetStream());
-    }
+    private static async Task<IRpcTransport> ConnectAsync(string host, int port = 135) =>
+        new StreamTransport((await TestGateway.Connector.ConnectAsync(host, port)).Stream);
 
-    private static Binder WindowsBinder(string host, AuthLevel level, params SyntaxId[] interfaces) => new(
-        new BindConfig(interfaces) { AuthLevel = level, Ndr64 = false },
-        SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
-        {
-            Package = SecurityPackage.Ntlm,
-            Credential = LiveServer.Credential,
-            TargetName = $"host/{host}",
-            DceStyle = true,
-            Sign = true,
-            Encrypt = true,
-        }),
-        AuthType.WinNt);
+    private static Binder WindowsBinder(string host, AuthLevel level, params SyntaxId[] interfaces)
+    {
+        TestGateway.SkipInjection(NeedsTheAccount);
+        return new(
+            new BindConfig(interfaces) { AuthLevel = level, Ndr64 = false },
+            SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
+            {
+                Package = SecurityPackage.Ntlm,
+                Credential = LiveServer.Credential,
+                TargetName = $"host/{host}",
+                DceStyle = true,
+                Sign = true,
+                Encrypt = true,
+            }),
+            AuthType.WinNt);
+    }
 }
