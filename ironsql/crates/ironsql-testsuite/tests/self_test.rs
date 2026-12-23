@@ -2,6 +2,9 @@
 //!
 //! The server does not run SQL: each test's handler decides what a query returns, which also lets the tests inject
 //! delays, errors and dropped connections.
+//!
+//! The connections are in memory ([`net`]), except for what only a client that opens its own does: following a route,
+//! reconnecting, going through the names of a host, and signing in to Microsoft Entra ID.
 
 #![expect(clippy::unwrap_used, reason = "tests")]
 
@@ -158,7 +161,25 @@ fn create_pki() -> Pki {
     Pki { ca_der, leaf_der, tls }
 }
 
-async fn start_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) -> ServerHandle {
+/// A server to connect to with [`dial`].
+trait Listening {
+    /// The value of `Server=`.
+    fn server(&self) -> String;
+}
+
+impl Listening for MemoryServer {
+    fn server(&self) -> String {
+        format!("127.0.0.1,{}", self.address().port())
+    }
+}
+
+impl Listening for ServerHandle {
+    fn server(&self) -> String {
+        self.server()
+    }
+}
+
+fn server_config(configure: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -172,18 +193,42 @@ async fn start_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) ->
         spn: Some(String::from("https://database.example.com/")),
     };
     configure(&mut config);
-    Server::bind("127.0.0.1:0", config, handler)
+    config
+}
+
+fn start_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) -> MemoryServer {
+    MemoryServer::start(server_config(configure), handler)
+}
+
+fn start(handler: Mock) -> MemoryServer {
+    start_with(handler, |_| {})
+}
+
+async fn start_on_sockets_with(handler: Mock, configure: impl FnOnce(&mut ServerConfig)) -> ServerHandle {
+    Server::bind("127.0.0.1:0", server_config(configure), handler)
         .await
         .unwrap()
         .spawn()
         .unwrap()
 }
 
-async fn start(handler: Mock) -> ServerHandle {
-    start_with(handler, |_| {}).await
+async fn start_on_sockets(handler: Mock) -> ServerHandle {
+    start_on_sockets_with(handler, |_| {}).await
 }
 
-fn config(server: &ServerHandle, encryption: EncryptionMode) -> Config {
+/// `Client::connect`, over a connection in memory when a [`MemoryServer`] has the port.
+async fn dial(config: Config) -> Result<Client, Error> {
+    match config.port.and_then(|port| net::connect(port).ok()) {
+        Some(stream) => Client::connect_over(stream, config).await,
+        None => Client::connect(config).await,
+    }
+}
+
+fn pool_of(config: Config, options: PoolOptions) -> Pool {
+    Pool::with_connect(options, move || dial(config.clone()))
+}
+
+fn config(server: &impl Listening, encryption: EncryptionMode) -> Config {
     config_at(&server.server(), encryption)
 }
 
@@ -203,8 +248,8 @@ fn config_at(server: &str, encryption: EncryptionMode) -> Config {
     config
 }
 
-async fn connect(server: &ServerHandle) -> Client {
-    Client::connect(config(server, EncryptionMode::On)).await.unwrap()
+async fn connect(server: &impl Listening) -> Client {
+    dial(config(server, EncryptionMode::On)).await.unwrap()
 }
 
 async fn scalar_i32(client: &mut Client, sql: &str) -> i32 {
@@ -227,14 +272,14 @@ fn numbers() -> Mock {
 
 #[tokio::test]
 async fn encryption_modes() {
-    let server = start(numbers()).await;
+    let server = start(numbers());
     for (mode, expected) in [
         (EncryptionMode::NotSupported, NegotiatedEncryption::None),
         (EncryptionMode::Off, NegotiatedEncryption::LoginOnly),
         (EncryptionMode::On, NegotiatedEncryption::Full),
         (EncryptionMode::Strict, NegotiatedEncryption::Strict),
     ] {
-        let mut client = Client::connect(config(&server, mode)).await.unwrap();
+        let mut client = dial(config(&server, mode)).await.unwrap();
         assert_eq!(client.connection_info().encryption, expected, "{mode:?}");
         assert_eq!(
             client.is_encrypted(),
@@ -244,20 +289,16 @@ async fn encryption_modes() {
     }
 
     // A server that requires encryption turns away a client that cannot encrypt, and the other way around.
-    let required = start_with(numbers(), |c| c.acceptor.encryption = ServerEncryption::Required).await;
-    assert!(
-        Client::connect(config(&required, EncryptionMode::NotSupported))
-            .await
-            .is_err()
-    );
-    let mut client = Client::connect(config(&required, EncryptionMode::Off)).await.unwrap();
+    let required = start_with(numbers(), |c| c.acceptor.encryption = ServerEncryption::Required);
+    assert!(dial(config(&required, EncryptionMode::NotSupported)).await.is_err());
+    let mut client = dial(config(&required, EncryptionMode::Off)).await.unwrap();
     assert_eq!(client.connection_info().encryption, NegotiatedEncryption::Full);
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
 
-    let plain = start_with(numbers(), |c| c.tls = None).await;
-    assert!(Client::connect(config(&plain, EncryptionMode::On)).await.is_err());
-    assert!(Client::connect(config(&plain, EncryptionMode::Strict)).await.is_err());
-    let mut client = Client::connect(config(&plain, EncryptionMode::Off)).await.unwrap();
+    let plain = start_with(numbers(), |c| c.tls = None);
+    assert!(dial(config(&plain, EncryptionMode::On)).await.is_err());
+    assert!(dial(config(&plain, EncryptionMode::Strict)).await.is_err());
+    let mut client = dial(config(&plain, EncryptionMode::Off)).await.unwrap();
     assert_eq!(client.connection_info().encryption, NegotiatedEncryption::None);
     assert_eq!(scalar_i32(&mut client, "SELECT 2").await, 2);
 }
@@ -266,7 +307,7 @@ async fn encryption_modes() {
 async fn certificate_validation() {
     let pki = pki();
     let tls = pki.tls.clone();
-    let server = start_with(numbers(), move |c| c.tls = Some(tls)).await;
+    let server = start_with(numbers(), move |c| c.tls = Some(tls));
     let ca_path = std::env::temp_dir().join(format!("ironsql-self-test-ca-{}.der", std::process::id()));
     std::fs::write(&ca_path, &pki.ca_der).unwrap();
 
@@ -275,22 +316,22 @@ async fn certificate_validation() {
         trusted.trust_server_certificate = false;
         trusted.server_certificate_sha256 = None;
         trusted.server_certificate = Some(ca_path.to_string_lossy().into_owned());
-        let mut client = Client::connect(trusted.clone()).await.unwrap();
+        let mut client = dial(trusted.clone()).await.unwrap();
         assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
 
         // The certificate is for localhost and 127.0.0.1 only.
         let mut wrong_name = trusted.clone();
         wrong_name.host_name_in_certificate = Some(String::from("db.example.com"));
-        assert!(Client::connect(wrong_name).await.is_err(), "{mode:?}");
+        assert!(dial(wrong_name).await.is_err(), "{mode:?}");
 
         // Without the CA, the certificate is not trusted.
         let mut untrusted = trusted;
         untrusted.server_certificate = None;
-        assert!(Client::connect(untrusted.clone()).await.is_err(), "{mode:?}");
+        assert!(dial(untrusted.clone()).await.is_err(), "{mode:?}");
 
         // `TrustServerCertificate` changes that in TDS 7.x only.
         untrusted.trust_server_certificate = true;
-        let result = Client::connect(untrusted).await;
+        let result = dial(untrusted).await;
         assert_eq!(result.is_ok(), mode == EncryptionMode::On, "{mode:?}");
     }
     std::fs::remove_file(ca_path).unwrap();
@@ -304,7 +345,7 @@ async fn certificate_pinning() {
 
     let pki = pki();
     let tls = pki.tls.clone();
-    let server = start_with(numbers(), move |c| c.tls = Some(tls)).await;
+    let server = start_with(numbers(), move |c| c.tls = Some(tls));
     let pin = sha256(&pki.leaf_der);
     let hex: String = pin.iter().map(|b| format!("{b:02X}:")).collect();
 
@@ -313,7 +354,7 @@ async fn certificate_pinning() {
         pinned.trust_server_certificate = false;
         pinned.host_name_in_certificate = Some(String::from("db.example.com"));
         pinned.server_certificate_sha256 = Some(pin);
-        let mut client = Client::connect(pinned.clone()).await.unwrap();
+        let mut client = dial(pinned.clone()).await.unwrap();
         assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
         assert_eq!(
             client.connection_info().server_certificate.as_ref(),
@@ -322,12 +363,9 @@ async fn certificate_pinning() {
 
         let mut other = pinned.clone();
         other.server_certificate_sha256 = Some(sha256(&pki.ca_der));
-        assert!(Client::connect(other.clone()).await.is_err(), "{mode:?}");
+        assert!(dial(other.clone()).await.is_err(), "{mode:?}");
         other.trust_server_certificate = true;
-        assert!(
-            Client::connect(other).await.is_err(),
-            "the pin wins over TrustServerCertificate"
-        );
+        assert!(dial(other).await.is_err(), "the pin wins over TrustServerCertificate");
 
         let from_string = Config::from_connection_string(&format!(
             "Server={};Encrypt={};Server Certificate SHA256={}",
@@ -360,13 +398,13 @@ async fn login() {
             _ => LoginDecision::Reject(message_with(18456, 14, "Login failed for user 'app'.")),
         }
     });
-    let server = start(handler).await;
+    let server = start(handler);
 
     let mut config = config(&server, EncryptionMode::On);
     config.application_name = String::from("self-test");
     config.database = Some(String::from("inventory"));
     config.packet_size = 8192;
-    let client = Client::connect(config.clone()).await.unwrap();
+    let client = dial(config.clone()).await.unwrap();
     assert_eq!(client.connection_info().database.as_deref(), Some("inventory"));
     assert_eq!(client.connection_info().packet_size, 8192);
     assert_eq!(client.connection_info().login_ack.prog_name, "Microsoft SQL Server");
@@ -383,7 +421,7 @@ async fn login() {
         username: String::from("app"),
         password: String::from("wrong"),
     };
-    match Client::connect(config).await {
+    match dial(config).await {
         Err(Error::Connector(ConnectorError::Login(message))) => assert_eq!(message.number, 18456),
         other => panic!("expected a login failure, got {other:?}"),
     }
@@ -400,8 +438,7 @@ async fn data_types_round_trip() {
             .collect();
         let row = query.params.iter().map(|p| p.value.value().unwrap().clone()).collect();
         vec![Reply::typed_rows(columns, vec![row])]
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
 
     let date = Date::from_ymd(2024, 2, 29).unwrap();
@@ -474,8 +511,7 @@ async fn large_results_and_small_packets() {
         )],
         "BLOB" => vec![Reply::scalar("blob", vec![0x5A_u8; 3 * 1024 * 1024])],
         _ => vec![Reply::error(102, "unknown")],
-    }))
-    .await;
+    }));
 
     for (encryption, packet_size, granted) in [
         (EncryptionMode::On, 512, 512),
@@ -485,7 +521,7 @@ async fn large_results_and_small_packets() {
     ] {
         let mut config = config(&server, encryption);
         config.packet_size = packet_size;
-        let mut client = Client::connect(config).await.unwrap();
+        let mut client = dial(config).await.unwrap();
         assert_eq!(client.connection_info().packet_size, granted);
 
         let rows = client
@@ -530,8 +566,7 @@ async fn messages_errors_and_result_sets() {
         ],
         "FATAL" => vec![Reply::Error(message_with(2511, 20, "Table error."))],
         _ => vec![Reply::scalar("ok", 1)],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
 
     let mut stream = client.query("MIXED", &[]).await.unwrap();
@@ -587,8 +622,7 @@ async fn cancel_and_timeout() {
         ],
         "WAIT" => vec![Reply::Delay(Duration::from_secs(30)), Reply::scalar("late", 1)],
         _ => vec![Reply::scalar("ok", 42)],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
 
     // A command timeout sends an attention, and the connection stays usable.
@@ -628,19 +662,19 @@ async fn cancel_and_timeout() {
     client.set_command_timeout(None);
 }
 
-/// A TCP forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
+/// A forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
 struct Link {
-    address: std::net::SocketAddr,
+    port: u16,
     held: tokio::sync::watch::Sender<bool>,
 }
 
 impl Link {
-    async fn new(server: std::net::SocketAddr) -> Self {
+    fn new(server: &MemoryServer) -> Self {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         async fn pump(
-            mut from: tokio::net::tcp::OwnedReadHalf,
-            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut from: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            mut to: tokio::io::WriteHalf<tokio::io::DuplexStream>,
             mut held: tokio::sync::watch::Receiver<bool>,
         ) {
             let mut buf = [0u8; 4096];
@@ -652,21 +686,22 @@ impl Link {
             }
         }
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let mut listener = net::MemoryListener::bind();
+        let (server, port) = (server.address().port(), listener.address().port());
         let (held, watch) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = tokio::net::TcpStream::connect(server).await.unwrap();
-                let (client_read, client_write) = client.into_split();
-                let (server_read, server_write) = server.into_split();
+            loop {
+                let client = listener.accept().await;
+                let server = net::connect(server).unwrap();
+                let (client_read, client_write) = tokio::io::split(client);
+                let (server_read, server_write) = tokio::io::split(server);
                 // Requests always go through; `held` is for the responses.
                 let (_, open) = tokio::sync::watch::channel(false);
                 tokio::spawn(pump(client_read, server_write, open));
                 tokio::spawn(pump(server_read, client_write, watch.clone()));
             }
         });
-        Self { address, held }
+        Self { port, held }
     }
 
     /// Holds back what the server sends, or lets it go.
@@ -676,20 +711,18 @@ impl Link {
 }
 
 impl Link {
-    async fn connect(&self, server: &ServerHandle) -> Client {
+    async fn connect(&self, server: &MemoryServer) -> Client {
         let mut config = config(server, EncryptionMode::NotSupported);
-        config
-            .set_server(&format!("127.0.0.1,{}", self.address.port()))
-            .unwrap();
-        Client::connect(config).await.unwrap()
+        config.port = Some(self.port);
+        dial(config).await.unwrap()
     }
 }
 
 /// A server that does not acknowledge an attention: the command timeout still ends, and the connection with it.
 #[tokio::test]
 async fn cancel_gives_up_on_a_mute_server() {
-    let server = start(numbers()).await;
-    let link = Link::new(server.local_addr()).await;
+    let server = start(numbers());
+    let link = Link::new(&server);
     let mut client = link.connect(&server).await;
     client.set_command_timeout(Some(Duration::from_millis(50)));
     client.set_cancel_timeout(Some(Duration::from_millis(200)));
@@ -710,9 +743,8 @@ async fn abandoned_cancellation_is_acknowledged_once() {
     let server = start(Mock::new(|_, query| match query.sql.as_str() {
         "WAIT" => vec![Reply::Delay(Duration::from_secs(60)), Reply::scalar("late", 1)],
         _ => vec![Reply::scalar("ok", 42)],
-    }))
-    .await;
-    let link = Link::new(server.local_addr()).await;
+    }));
+    let link = Link::new(&server);
     let mut client = link.connect(&server).await;
     client.set_command_timeout(Some(Duration::from_millis(50)));
 
@@ -734,16 +766,16 @@ async fn abandoned_cancellation_is_acknowledged_once() {
 /// A request given up while it was being written leaves the connection out of step: nothing more is sent on it.
 #[tokio::test]
 async fn half_written_request_closes_the_connection() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = start(numbers()).await;
-    let backend = server.local_addr();
+    let mut listener = net::MemoryListener::bind();
+    let address = listener.address();
+    let server = start(numbers());
+    let backend = server.address().port();
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopped = Arc::clone(&stop);
     // Forwards the login, then stops reading.
     tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut server = tokio::net::TcpStream::connect(backend).await.unwrap();
+        let mut client = listener.accept().await;
+        let mut server = net::connect(backend).unwrap();
         tokio::select! {
             _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
             () = stopped.notified() => {}
@@ -752,12 +784,12 @@ async fn half_written_request_closes_the_connection() {
     });
     let mut config = config(&server, EncryptionMode::NotSupported);
     config.set_server(&format!("127.0.0.1,{}", address.port())).unwrap();
-    let mut client = Client::connect(config).await.unwrap();
+    let mut client = dial(config).await.unwrap();
     stop.notify_one();
 
     let large = "x".repeat(32 * 1024 * 1024);
     let sent = tokio::time::timeout(Duration::from_millis(500), client.simple_query(&large)).await;
-    assert!(sent.is_err(), "the request does not fit in the socket buffers");
+    assert!(sent.is_err(), "the request does not fit in the buffers");
     assert!(client.is_broken());
     let next = tokio::time::timeout(Duration::from_secs(10), client.simple_query("SELECT 1")).await;
     assert!(matches!(next, Ok(Err(Error::Closed))), "{next:?}");
@@ -775,8 +807,7 @@ async fn dropped_response_changes_the_transaction() {
         ],
         "TRANCOUNT" => vec![Reply::scalar("trancount", i32::from(session.transaction().is_some()))],
         _ => vec![Reply::Done],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     let mut stream = client.simple_query("BIG THEN BEGIN").await.unwrap();
     assert!(stream.next_row().await.unwrap().is_some());
@@ -800,8 +831,7 @@ async fn transactions() {
             None => vec![Reply::error(3902, "no transaction")],
         },
         _ => vec![Reply::Done],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     // The server checks that every request carries the current transaction descriptor (error 3989 otherwise).
     assert_eq!(scalar_i32(&mut client, "TRANCOUNT").await, 0);
@@ -840,8 +870,7 @@ async fn query_notifications() {
             )
         });
         vec![Reply::scalar("notification", seen)]
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     let seen = async |client: &mut Client, sql: &str, params: &[&dyn ToSql]| -> String {
         let row = client
@@ -888,8 +917,7 @@ async fn prepared_statements() {
             Some(SqlValue::Int(n)) => vec![Reply::scalar("", n * 2)],
             _ => vec![Reply::Done],
         }
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     let statement = client.prepare("SELECT @P1 * 2");
     for n in 1..=3 {
@@ -981,7 +1009,7 @@ async fn procedures() {
             })),
         ]
     }));
-    let server = start(handler).await;
+    let server = start(handler);
     let mut client = connect(&server).await;
 
     let mut call = RpcCall::new(RpcProc::Name("dbo.add".into()));
@@ -1044,7 +1072,7 @@ async fn bulk_insert() {
         }
     });
     handler.bulk = Some(Arc::clone(&loads));
-    let server = start(handler).await;
+    let server = start(handler);
     let mut client = connect(&server).await;
 
     let mut bulk = client.bulk_insert("dbo.people").await.unwrap();
@@ -1072,9 +1100,8 @@ async fn pool_resets_and_drops_broken_connections() {
         "RESETS" => vec![Reply::scalar("resets", session.resets().cast_signed())],
         "DIE" => vec![Reply::scalar("partial", 1), Reply::Close],
         _ => vec![Reply::Done],
-    }))
-    .await;
-    let pool = Pool::new(
+    }));
+    let pool = pool_of(
         config(&server, EncryptionMode::On),
         PoolOptions {
             max_size: 2,
@@ -1113,9 +1140,8 @@ async fn pool_keeps_no_open_transaction() {
         } else {
             vec![Reply::Done]
         }
-    }))
-    .await;
-    let pool = Pool::new(config(&server, EncryptionMode::On), PoolOptions::default());
+    }));
+    let pool = pool_of(config(&server, EncryptionMode::On), PoolOptions::default());
 
     let mut client = pool.get().await.unwrap();
     client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
@@ -1141,14 +1167,13 @@ async fn pool_does_not_hand_over_client_settings() {
     let server = start(Mock::new(|session, _| {
         let subscribed = session.query_notification().is_some();
         vec![Reply::scalar("subscribed", i32::from(subscribed))]
-    }))
-    .await;
+    }));
     let config = config(&server, EncryptionMode::On);
     let command_timeout = Some(Duration::from_secs(77));
     let pool = Pool::with_connect(PoolOptions::default(), move || {
         let config = config.clone();
         async move {
-            let mut client = Client::connect(config).await?;
+            let mut client = dial(config).await?;
             client.set_command_timeout(command_timeout);
             Ok(client)
         }
@@ -1173,9 +1198,9 @@ async fn pool_does_not_hand_over_client_settings() {
 
 #[tokio::test]
 async fn routing() {
-    let target = start(numbers()).await;
+    let target = start_on_sockets(numbers()).await;
     let port = target.local_addr().port();
-    let gateway = start(numbers().login(move |_| {
+    let gateway = start_on_sockets(numbers().login(move |_| {
         LoginDecision::Route(RoutingInfo {
             host: String::from("127.0.0.1"),
             port,
@@ -1184,14 +1209,14 @@ async fn routing() {
     }))
     .await;
 
-    let mut client = Client::connect(config(&gateway, EncryptionMode::On)).await.unwrap();
+    let mut client = dial(config(&gateway, EncryptionMode::On)).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 9").await, 9);
     assert!(client.connection_info().routing.is_none());
 
     // A server that routes to itself forever is given up on.
     let looping_port = Arc::new(AtomicUsize::new(0));
     let port_of_self = Arc::clone(&looping_port);
-    let looping = start(numbers().login(move |_| {
+    let looping = start_on_sockets(numbers().login(move |_| {
         LoginDecision::Route(RoutingInfo {
             host: String::from("127.0.0.1"),
             port: u16::try_from(port_of_self.load(Ordering::Relaxed)).unwrap(),
@@ -1200,7 +1225,7 @@ async fn routing() {
     }))
     .await;
     looping_port.store(usize::from(looping.local_addr().port()), Ordering::Relaxed);
-    assert!(Client::connect(config(&looping, EncryptionMode::On)).await.is_err());
+    assert!(dial(config(&looping, EncryptionMode::On)).await.is_err());
 }
 
 /// Enhanced Routing sends the client to another server and database, only when the client asked for it; the
@@ -1211,7 +1236,7 @@ async fn enhanced_routing_and_user_agent() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
-    let target = start(numbers().login(move |request| {
+    let target = start_on_sockets(numbers().login(move |request| {
         let agent = request.login.features.iter().find_map(|feature| match feature {
             FeatureExt::Unknown { id, data } if *id == feature_id::USER_AGENT => Some(data.clone()),
             _ => None,
@@ -1221,7 +1246,7 @@ async fn enhanced_routing_and_user_agent() {
     }))
     .await;
     let port = target.local_addr().port();
-    let gateway = start(numbers().login(move |_| {
+    let gateway = start_on_sockets(numbers().login(move |_| {
         LoginDecision::Route(RoutingInfo {
             host: String::from("127.0.0.1"),
             port,
@@ -1230,7 +1255,7 @@ async fn enhanced_routing_and_user_agent() {
     }))
     .await;
 
-    let mut client = Client::connect(config(&gateway, EncryptionMode::On)).await.unwrap();
+    let mut client = dial(config(&gateway, EncryptionMode::On)).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 9").await, 9);
     assert_eq!(client.database(), Some("sales"));
     assert_eq!(
@@ -1260,7 +1285,7 @@ async fn enhanced_routing_and_user_agent() {
     let mut plain = config(&gateway, EncryptionMode::On);
     plain.features.enhanced_routing = false;
     plain.features.user_agent = false;
-    let mut client = Client::connect(plain).await.unwrap();
+    let mut client = dial(plain).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 9").await, 9);
     assert_eq!(seen.lock().unwrap().pop().unwrap(), (String::new(), None));
 }
@@ -1275,12 +1300,11 @@ async fn federated_authentication() {
             LoginDecision::Accept
         }
         _ => LoginDecision::Reject(message_with(18456, 14, "token required")),
-    }))
-    .await;
+    }));
 
     let mut with_token = config(&server, EncryptionMode::On);
     with_token.credentials = Credentials::AccessToken(String::from("eyJ.token.one"));
-    let mut client = Client::connect(with_token).await.unwrap();
+    let mut client = dial(with_token).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
 
     let mut federated = config(&server, EncryptionMode::On);
@@ -1289,7 +1313,8 @@ async fn federated_authentication() {
     };
     let requested = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&requested);
-    let mut client = Client::connect_with_token_provider(federated, move |info| {
+    let stream = net::connect(server.address().port()).unwrap();
+    let mut client = Client::connect_over_with_token_provider(stream, federated, move |info| {
         *seen.lock().unwrap() = Some(info);
         async { Ok(String::from("eyJ.token.two")) }
     })
@@ -1304,10 +1329,10 @@ async fn federated_authentication() {
 
 #[tokio::test]
 async fn mars_falls_back_when_the_server_declines() {
-    let server = start(numbers()).await;
+    let server = start(numbers());
     let mut config = config(&server, EncryptionMode::On);
     config.mars = true;
-    let mut client = Client::connect(config).await.unwrap();
+    let mut client = dial(config).await.unwrap();
     assert!(!client.is_mars());
     assert!(client.new_session().is_err());
     assert_eq!(scalar_i32(&mut client, "SELECT 5").await, 5);
@@ -1357,8 +1382,7 @@ async fn invalid_packet_size_is_ignored() {
             Reply::Done,
         ],
         _ => vec![Reply::scalar("n", 1i32)],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     client.execute("PACKET 0", &[]).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
@@ -1370,9 +1394,8 @@ async fn pool_get_cancelled_while_testing() {
     let server = start(Mock::new(|_, query| match query.sql.as_str() {
         "SELECT 1" => vec![Reply::Delay(Duration::from_secs(5)), Reply::Done],
         _ => vec![Reply::Done],
-    }))
-    .await;
-    let pool = Pool::new(
+    }));
+    let pool = pool_of(
         config(&server, EncryptionMode::On),
         PoolOptions {
             max_size: 2,
@@ -1394,12 +1417,12 @@ async fn pool_get_cancelled_while_testing() {
 
 /// A server that answers PRELOGIN without encryption, then answers LOGIN7 with a response that never ends: packets
 /// without END_OF_MESSAGE, 16 MiB of them, then nothing. Returns its address.
-async fn endless_login_response() -> std::net::SocketAddr {
+fn endless_login_response() -> std::net::SocketAddr {
     use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
     use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    async fn read_message(tcp: &mut tokio::net::TcpStream) {
+    async fn read_message(tcp: &mut tokio::io::DuplexStream) {
         loop {
             let mut header = [0u8; 8];
             tcp.read_exact(&mut header).await.unwrap();
@@ -1411,10 +1434,10 @@ async fn endless_login_response() -> std::net::SocketAddr {
         }
     }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let mut listener = net::MemoryListener::bind();
+    let address = listener.address();
     tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut tcp = listener.accept().await;
         read_message(&mut tcp).await;
         let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
             encryption: Encryption::NotSupported,
@@ -1449,7 +1472,7 @@ async fn endless_login_response() -> std::net::SocketAddr {
 
 #[tokio::test]
 async fn endless_login_response_is_refused() {
-    let address = endless_login_response().await;
+    let address = endless_login_response();
     let mut config = Config::new();
     config.set_server(&format!("127.0.0.1,{}", address.port())).unwrap();
     config.credentials = Credentials::SqlServer {
@@ -1459,18 +1482,18 @@ async fn endless_login_response_is_refused() {
     config.encryption = EncryptionMode::NotSupported;
     config.connect_timeout = Duration::from_secs(20);
     // The client gives up once the response is larger than a login response can be, not at the timeout.
-    let error = Client::connect(config).await.unwrap_err();
+    let error = dial(config).await.unwrap_err();
     assert!(matches!(error, Error::Protocol(_)), "{error:?}");
 }
 
 /// Logs in without encryption with a LOGIN7 larger than [MS-TDS] 2.2.6.4 allows (128K-1 bytes), sent in packets
 /// without END_OF_MESSAGE: `true` when the peer closes the connection instead of buffering the message.
-async fn refuses_oversized_login(address: std::net::SocketAddr) -> bool {
+async fn refuses_oversized_login(port: u16) -> bool {
     use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
     use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tcp = net::connect(port).unwrap();
     let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
         encryption: Encryption::NotSupported,
         ..PreLogin::default()
@@ -1510,8 +1533,8 @@ async fn refuses_oversized_login(address: std::net::SocketAddr) -> bool {
 
 #[tokio::test]
 async fn oversized_login_is_refused() {
-    let server = start(numbers()).await;
-    assert!(refuses_oversized_login(server.local_addr()).await);
+    let server = start(numbers());
+    assert!(refuses_oversized_login(server.address().port()).await);
 }
 
 /// Answers `USE <db>`, `SET X <n>` (session state 7), `UNSAFE` (unrecoverable state) and `STATE`
@@ -1578,7 +1601,7 @@ async fn outage(server: &ServerHandle) {
 
 #[tokio::test]
 async fn reconnects_and_restores_the_session() {
-    let server = start(stateful()).await;
+    let server = start_on_sockets(stateful()).await;
     let mut client = connect(&server).await;
     assert!(client.is_recoverable());
     client.execute("USE inventory", &[]).await.unwrap();
@@ -1630,7 +1653,7 @@ async fn reconnects_and_restores_the_session() {
 
 #[tokio::test]
 async fn reset_returns_to_the_initial_session() {
-    let server = start(stateful()).await;
+    let server = start_on_sockets(stateful()).await;
     let mut client = connect(&server).await;
     client.execute("USE inventory", &[]).await.unwrap();
     client.execute("SET X 5", &[]).await.unwrap();
@@ -1664,9 +1687,9 @@ async fn a_reset_that_skips_the_transaction_keeps_it() {
             vec![change, Reply::Done]
         }
         _ => vec![Reply::Count(1)],
-    }))
-    .await;
-    let mut raw = ironsql_tokio::RawConnection::connect(config(&server, EncryptionMode::On))
+    }));
+    let stream = net::connect(server.address().port()).unwrap();
+    let mut raw = ironsql_tokio::RawConnection::connect_over(stream, config(&server, EncryptionMode::On))
         .await
         .unwrap();
     // The number of the error 3989: the transaction of the request is not that of the session.
@@ -1705,8 +1728,7 @@ async fn reset_returns_to_the_initial_language() {
             Reply::Done,
         ],
         _ => vec![Reply::scalar("language", session.language().to_owned())],
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     let language = async |client: &mut Client| -> String {
         let row = client.query("LANGUAGE", &[]).await.unwrap().into_row().await;
@@ -1731,7 +1753,7 @@ async fn does_not_reconnect_when_unsafe() {
         assert_eq!(client.reconnections(), 0);
     }
 
-    let server = start(stateful()).await;
+    let server = start_on_sockets(stateful()).await;
 
     // An open transaction cannot be recovered.
     let mut client = connect(&server).await;
@@ -1748,12 +1770,12 @@ async fn does_not_reconnect_when_unsafe() {
     // Reconnection turned off.
     let mut config = config(&server, EncryptionMode::On);
     config.connect_retry_count = 0;
-    let mut client = Client::connect(config).await.unwrap();
+    let mut client = dial(config).await.unwrap();
     assert!(!client.is_recoverable());
     fails_after_outage(&server, &mut client).await;
 
     // A server without session recovery.
-    let old = start_with(stateful(), |c| c.acceptor.session_recovery = false).await;
+    let old = start_on_sockets_with(stateful(), |c| c.acceptor.session_recovery = false).await;
     let mut client = connect(&old).await;
     assert!(!client.is_recoverable());
     fails_after_outage(&old, &mut client).await;
@@ -1773,12 +1795,12 @@ async fn retries_the_reconnection() {
         }
         LoginDecision::Accept
     });
-    let server = start(handler).await;
+    let server = start_on_sockets(handler).await;
 
     let mut config = config(&server, EncryptionMode::On);
     config.connect_retry_count = 2;
     config.connect_retry_interval = Duration::from_millis(300);
-    let mut client = Client::connect(config.clone()).await.unwrap();
+    let mut client = dial(config.clone()).await.unwrap();
     client.execute("SET X 3", &[]).await.unwrap();
     outage(&server).await;
     let started = std::time::Instant::now();
@@ -1789,7 +1811,7 @@ async fn retries_the_reconnection() {
     // One attempt only: the rejected recovery is the error.
     recoveries.store(0, Ordering::Relaxed);
     config.connect_retry_count = 1;
-    let mut client = Client::connect(config).await.unwrap();
+    let mut client = dial(config).await.unwrap();
     outage(&server).await;
     match client.query("STATE", &[]).await {
         Err(Error::Connector(ConnectorError::Login(message))) => assert_eq!(message.number, 18456),
@@ -1799,13 +1821,13 @@ async fn retries_the_reconnection() {
 
 #[tokio::test]
 async fn multi_subnet_failover_connects() {
-    let server = start(numbers()).await;
+    let server = start_on_sockets(numbers()).await;
     let mut config = config(&server, EncryptionMode::On);
     config
         .set_server(&format!("localhost,{}", server.local_addr().port()))
         .unwrap();
     config.multi_subnet_failover = true;
-    let mut client = Client::connect(config).await.unwrap();
+    let mut client = dial(config).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 4").await, 4);
 }
 
@@ -1984,7 +2006,7 @@ async fn always_encrypted() {
         );
         vec![keys, params]
     }));
-    let server = start(mock).await;
+    let server = start(mock);
 
     let with_key = |key: PrivateKey| {
         let mut config = config(&server, EncryptionMode::On);
@@ -1993,7 +2015,7 @@ async fn always_encrypted() {
         )));
         config
     };
-    let mut client = Client::connect(with_key(master.clone())).await.unwrap();
+    let mut client = dial(with_key(master.clone())).await.unwrap();
     for (id, ssn) in [(1, "123-45-6789"), (2, "987-65-4321")] {
         let count = client
             .execute("INSERT INTO people (ssn, id) VALUES (@P1, @P2)", &[&ssn, &id])
@@ -2055,9 +2077,7 @@ async fn always_encrypted() {
     drop(client);
 
     // Another column master key cannot decrypt the column encryption key.
-    let mut client = Client::connect(with_key(PrivateKey::generate_rsa(2048).unwrap()))
-        .await
-        .unwrap();
+    let mut client = dial(with_key(PrivateKey::generate_rsa(2048).unwrap())).await.unwrap();
     let error = client
         .query("SELECT id, ssn FROM people", &[])
         .await
@@ -2095,12 +2115,12 @@ async fn mars_sessions() {
         },
     });
     handler.bulk = Some(Arc::clone(&loads));
-    let server = start_with(handler, |config| config.acceptor.mars = true).await;
+    let server = start_with(handler, |config| config.acceptor.mars = true);
 
     for encryption in [EncryptionMode::On, EncryptionMode::Off, EncryptionMode::Strict] {
         let mut config = config(&server, encryption);
         config.mars = true;
-        let mut first = Client::connect(config).await.unwrap();
+        let mut first = dial(config).await.unwrap();
         assert!(first.is_mars(), "{encryption:?}");
         let mut second = first.new_session().unwrap();
         let spid = scalar_i32(&mut first, "SPID").await;
@@ -2313,7 +2333,7 @@ async fn integrated_authentication() {
     let mut handler = numbers();
     let seen = Arc::clone(&users);
     handler.authenticator = Some(Box::new(move || Box::new(NtlmAcceptor::new(Arc::clone(&seen)))));
-    let server = start(handler).await;
+    let server = start(handler);
     let sspi_config = |package: SspiPackage, username: &str, password: &str, encryption: EncryptionMode| {
         let mut config = config(&server, encryption);
         config.credentials = Credentials::Sspi(SspiCredentials {
@@ -2330,7 +2350,7 @@ async fn integrated_authentication() {
         for package in [SspiPackage::Ntlm, SspiPackage::Negotiate] {
             for username in ["EXAMPLE\\alice", "alice"] {
                 let config = sspi_config(package, username, PASSWORD, encryption);
-                let mut client = Client::connect(config)
+                let mut client = dial(config)
                     .await
                     .unwrap_or_else(|e| panic!("{package:?} {username} {encryption:?}: {e}"));
                 assert_eq!(scalar_i32(&mut client, "SELECT 3").await, 3);
@@ -2341,7 +2361,7 @@ async fn integrated_authentication() {
     assert!(users.lock().unwrap().iter().all(|user| user == "alice"), "{users:?}");
     assert_eq!(users.lock().unwrap().len(), 12);
 
-    let error = Client::connect(sspi_config(
+    let error = dial(sspi_config(
         SspiPackage::Ntlm,
         "EXAMPLE\\alice",
         "wrong",
@@ -2401,7 +2421,7 @@ mod impersonation {
 async fn connections_of_the_current_user_stay_theirs() {
     let mut handler = Mock::new(|session, _| vec![Reply::scalar("spid", i32::from(session.id()))]);
     handler.authenticator = Some(Box::new(|| Box::new(AnyWindowsUser)));
-    let server = start(handler).await;
+    let server = start_on_sockets(handler).await;
     let mut config = config(&server, EncryptionMode::On);
     config.credentials = Credentials::Sspi(SspiCredentials::default());
     config.connect_retry_count = 1;
@@ -2480,7 +2500,7 @@ async fn table_valued_parameters() {
 
     let mut handler = Mock::new(|_, query| summary(&query.params));
     handler.procedure = Some(Box::new(|_, call| summary(&call.params)));
-    let server = start(handler).await;
+    let server = start(handler);
     let mut client = connect(&server).await;
 
     let mut tvp = TableValuedParameter::new(
@@ -2557,8 +2577,7 @@ async fn json_and_vector_types() {
             ],
             vec![vec![json, stored, param]],
         )]
-    }))
-    .await;
+    }));
     let mut client = connect(&server).await;
     let sent = Vector {
         element_type: VectorElementType::Float32,
@@ -2582,7 +2601,7 @@ async fn json_and_vector_types() {
 /// large result dropped after one row is read to its end before the next request.
 #[tokio::test]
 async fn database_connection_string_and_server_info() {
-    let server = start(Mock::new(|session, query| {
+    let server = start_on_sockets(Mock::new(|session, query| {
         let sql = query.sql.as_str();
         let database_change = |new: &str| {
             Reply::EnvChange(EnvChange::Database {
@@ -2717,7 +2736,7 @@ async fn bulk_insert_options() {
             )]
         })
     }));
-    let server = start(handler).await;
+    let server = start(handler);
     let mut client = connect(&server).await;
 
     // Identity values kept, NULLs kept over defaults, hints.
@@ -2857,7 +2876,7 @@ async fn one_packet_per_tls_record() {
         0x00, 0x00, 0x06, 0x00, 0x06, 0xff, // VERSION at offset 6, 6 bytes; terminator
         0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
-    let server = start(numbers()).await;
+    let server = start(numbers());
     let options = ironsql_tls::TlsOptions {
         server_name: String::from("localhost"),
         trust_server_certificate: true,
@@ -2870,7 +2889,7 @@ async fn one_packet_per_tls_record() {
         vec![prelogin[..8].to_vec(), prelogin[8..].to_vec()],
         vec![[prelogin.clone(), prelogin.clone()].concat()],
     ] {
-        let tcp = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+        let tcp = net::connect(server.address().port()).unwrap();
         let mut tls = ironsql_tls::connect(tcp, &options, false).await.unwrap();
         // tokio-rustls makes one record of each write.
         for record in &records {
@@ -2922,7 +2941,7 @@ async fn entra_authentication_methods() {
 
     let logins = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&logins);
-    let server = start(numbers().login(move |request| {
+    let server = start_on_sockets(numbers().login(move |request| {
         let workflow = request.login.features.iter().find_map(|feature| match feature {
             // Options (library 0x02, MSAL, shifted left once), then the workflow byte.
             FeatureExt::Unknown { id, data } if *id == feature_id::FED_AUTH && data.first() == Some(&0x04) => {
@@ -3106,7 +3125,7 @@ async fn entra_builtin_flows() {
         }
         _ => LoginDecision::Reject(message_with(18456, 14, "token required")),
     });
-    let server = start_with(handler, |config| {
+    let server = start_on_sockets_with(handler, |config| {
         config.acceptor.fed_auth_info.sts_url = Some(format!("http://127.0.0.1:{sts_port}/contoso/"));
     })
     .await;
@@ -3375,7 +3394,7 @@ async fn entra_builtin_flows() {
 async fn entra_secrets_are_not_sent_over_http() {
     use ironsql_tokio::{BuiltinTokenProvider, EntraAuthenticator};
 
-    let server = start_with(numbers(), |config| {
+    let server = start_on_sockets_with(numbers(), |config| {
         config.acceptor.fed_auth_info.sts_url = Some(String::from("http://192.0.2.1/contoso/"));
     })
     .await;
@@ -3402,14 +3421,14 @@ async fn entra_secrets_are_not_sent_over_http() {
 /// `Connect Timeout=0` is no limit, for every way to log in.
 #[tokio::test]
 async fn connect_timeout_zero_is_no_limit() {
-    let server = start(numbers()).await;
+    let server = start_on_sockets(numbers()).await;
     let config = Config::from_connection_string(&format!(
         "Server={};User Id=app;Password={PASSWORD};TrustServerCertificate=true;Connect Timeout=0",
         server.server()
     ))
     .unwrap();
     assert!(config.connect_timeout.is_zero());
-    let mut client = Client::connect(config.clone()).await.unwrap();
+    let mut client = dial(config.clone()).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SELECT 1").await, 1);
     // Recovered after an idle disconnection, too.
     server.drop_connections();
@@ -3456,7 +3475,7 @@ fn lengths() -> Mock {
 /// whatever its size, the packet size asked for, the encryption and MARS.
 #[tokio::test]
 async fn requests_fit_in_tls_records() {
-    let server = start_with(lengths(), |config| config.acceptor.mars = true).await;
+    let server = start_with(lengths(), |config| config.acceptor.mars = true);
     for (encryption, mars, limit) in [
         (EncryptionMode::On, false, 16_383),
         (EncryptionMode::On, true, 16_368),
@@ -3470,7 +3489,7 @@ async fn requests_fit_in_tls_records() {
             let mut config = config(&server, encryption);
             config.mars = mars;
             config.packet_size = requested;
-            let mut client = Client::connect(config).await.unwrap();
+            let mut client = dial(config).await.unwrap();
             let size = client.connection_info().packet_size;
             assert_eq!(size, requested.min(limit), "{case}");
             send_requests(&mut client, usize::try_from(size).unwrap(), &case).await;
@@ -3485,9 +3504,9 @@ async fn requests_fit_in_tls_records() {
 /// A server that grants more than fits in a TLS record: packets stay small enough.
 #[tokio::test]
 async fn packet_size_set_later_fits_in_tls_records() {
-    let server = start(lengths()).await;
+    let server = start(lengths());
     for encryption in [EncryptionMode::On, EncryptionMode::Strict] {
-        let mut client = Client::connect(config(&server, encryption)).await.unwrap();
+        let mut client = dial(config(&server, encryption)).await.unwrap();
         client.execute("GRANT 32767", &[]).await.unwrap();
         send_requests(&mut client, 16_383, "granted later").await;
     }
@@ -3539,11 +3558,11 @@ async fn recovery_follows_a_new_route() {
             _ => vec![Reply::scalar("server", n)],
         })
     };
-    let first = start(numbered(1)).await;
-    let second = start(numbered(2)).await;
+    let first = start_on_sockets(numbered(1)).await;
+    let second = start_on_sockets(numbered(2)).await;
     let port = Arc::new(AtomicUsize::new(usize::from(first.local_addr().port())));
     let target = Arc::clone(&port);
-    let gateway = start(numbers().login(move |_| {
+    let gateway = start_on_sockets(numbers().login(move |_| {
         LoginDecision::Route(RoutingInfo {
             host: String::from("127.0.0.1"),
             port: u16::try_from(target.load(Ordering::Relaxed)).unwrap(),
@@ -3552,7 +3571,7 @@ async fn recovery_follows_a_new_route() {
     }))
     .await;
 
-    let mut client = Client::connect(config(&gateway, EncryptionMode::On)).await.unwrap();
+    let mut client = dial(config(&gateway, EncryptionMode::On)).await.unwrap();
     assert_eq!(scalar_i32(&mut client, "SERVER").await, 1);
 
     port.store(usize::from(second.local_addr().port()), Ordering::Relaxed);
@@ -3574,19 +3593,17 @@ async fn recovery_follows_a_new_route() {
 
 /// Leads each instance of the named pipe `path` to the server.
 #[cfg(windows)]
-fn serve_pipe(server: &ServerHandle, path: String) {
+fn serve_pipe(server: &MemoryServer, path: String) {
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    let address = server.server().replace(',', ":");
+    let port = server.address().port();
     let mut pipe = ServerOptions::new().create(&path).unwrap();
     tokio::spawn(async move {
         while pipe.connect().await.is_ok() {
             let mut client = core::mem::replace(&mut pipe, ServerOptions::new().create(&path).unwrap());
-            let address = address.clone();
             tokio::spawn(async move {
-                let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
-                tcp.set_nodelay(true).unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut tcp).await;
+                let mut server = net::connect(port).unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
             });
         }
     });
@@ -3595,7 +3612,7 @@ fn serve_pipe(server: &ServerHandle, path: String) {
 #[cfg(windows)]
 #[tokio::test]
 async fn named_pipes() {
-    let server = start_with(numbers(), |config| config.acceptor.mars = true).await;
+    let server = start_with(numbers(), |config| config.acceptor.mars = true);
     let instance = format!("SELFTEST{}", std::process::id());
     serve_pipe(&server, format!(r"\\.\pipe\MSSQL${instance}\sql\query"));
 
@@ -3613,7 +3630,7 @@ async fn named_pipes() {
                 config.set_server(&name).unwrap();
                 config.mars = mars;
                 config.packet_size = 32767;
-                let mut client = Client::connect(config).await.unwrap();
+                let mut client = dial(config).await.unwrap();
                 // A large request, then an interrupted one.
                 let long = format!("SELECT {}7", "0".repeat(100_000));
                 assert_eq!(scalar_i32(&mut client, &long).await, 7, "{name} {mode:?} {mars}");
