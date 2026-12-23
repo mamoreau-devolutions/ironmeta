@@ -70,7 +70,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
         Forget();
         await _stopping.CancelAsync();
         _listener.Stop();
-        await _serving;
+        await _serving.WaitAsync(TimeSpan.FromSeconds(60));
         _stopping.Dispose();
     }
 

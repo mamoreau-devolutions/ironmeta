@@ -28,9 +28,8 @@ public sealed class KdcProxyTests
         await using var proxy = new Proxy(authority.Issue("localhost"));
         var error = await FailAsync(proxy, authority.Certificates);
 
-        // It got as far as the proxy, which has no KDC behind it.
+        await AssertReachedAsync(proxy, error);
         Assert.Equal(1, proxy.Requests);
-        Assert.Contains("503", error.InnerException!.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -73,9 +72,9 @@ public sealed class KdcProxyTests
 
         using var authority = new Authority();
         await using var proxy = new Proxy(authority.Issue("localhost"));
-        _ = await FailAsync(proxy, authority.Certificates);
+        await AssertReachedAsync(proxy, await FailAsync(proxy, authority.Certificates));
         var error = await WindowsUser.RunAsync(kind, flows, () => FailAsync(proxy, authority.Certificates));
-        Assert.Contains("503", error.InnerException!.Message, StringComparison.Ordinal);
+        await AssertReachedAsync(proxy, error);
         Assert.Equal(2, proxy.Requests);
     }
 
@@ -278,13 +277,27 @@ public sealed class KdcProxyTests
             await step;
             var error = step is Task<SecurityContextException> failed ? await failed : null;
 
-            // Then its side of the connections is complete.
-            await proxy.StopAsync();
-            Assert.Fail(
-                $"the step ended without a request to the proxy: {error?.ToString() ?? "it succeeded"}{Environment.NewLine}"
-                + $"The proxy had {proxy.Connections} connections, of which these failed: "
-                + string.Join(Environment.NewLine, proxy.Failures));
+            await FailWithBothSidesAsync(proxy, error);
         }
+    }
+
+    /// <summary>The step got as far as the proxy, which has no KDC behind it.</summary>
+    private static async Task AssertReachedAsync(Proxy proxy, SecurityContextException error)
+    {
+        if (error.InnerException?.Message.Contains("503", StringComparison.Ordinal) != true)
+        {
+            await FailWithBothSidesAsync(proxy, error);
+        }
+    }
+
+    private static async Task FailWithBothSidesAsync(Proxy proxy, Exception? error)
+    {
+        // Then its side of the connections is complete.
+        await proxy.StopAsync();
+        Assert.Fail(
+            $"the step ended without a request to the proxy: {error?.ToString() ?? "it succeeded"}{Environment.NewLine}"
+            + $"The proxy had {proxy.Connections} connections, of which these failed: "
+            + string.Join(Environment.NewLine, proxy.Failures));
     }
 
     private static async Task<SecurityContextException> FailAsync(Proxy proxy, X509Certificate2Collection? authorities)
@@ -397,7 +410,7 @@ public sealed class KdcProxyTests
         {
             await _stopping.CancelAsync();
             _listener.Stop();
-            await _running;
+            await _running.WaitAsync(s_patience);
         }
 
         public async ValueTask DisposeAsync()
@@ -423,6 +436,11 @@ public sealed class KdcProxyTests
             {
                 // Cancelled, or stopped between two connections.
                 await Task.WhenAll(serving);
+            }
+            finally
+            {
+                // Whoever comes after a failure is refused, instead of waiting for nobody.
+                _listener.Stop();
             }
         }
 

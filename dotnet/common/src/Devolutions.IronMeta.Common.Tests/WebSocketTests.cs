@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -290,7 +291,7 @@ public sealed class WebSocketTests
 
         var errors = SslPolicyErrors.None;
         var clock = new Clock();
-        var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
+        var stream = await gateway.ConnectAsync(new WebSocketConnectorOptions
         {
             Clock = clock,
             ConnectTimeout = TimeSpan.FromSeconds(8),
@@ -327,7 +328,7 @@ public sealed class WebSocketTests
 
         async Task<int> ConnectOnceAsync()
         {
-            var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
+            var stream = await gateway.ConnectAsync(new WebSocketConnectorOptions
             {
                 CertificateValidationCallback = (_, _, _, errors) =>
                 {
@@ -348,7 +349,7 @@ public sealed class WebSocketTests
         await using var gateway = new Gateway { Certificate = certificate };
         var asked = 0;
         var clock = new Clock();
-        var stream = await ConnectAsync(new Uri("wss://gateway.example.com/"), new WebSocketConnectorOptions
+        var stream = await gateway.ConnectAsync(new WebSocketConnectorOptions
         {
             Proxy = new WebProxy(new Uri(gateway.Url.AbsoluteUri.Replace("wss:", "https:", StringComparison.Ordinal))),
             Clock = clock,
@@ -359,7 +360,7 @@ public sealed class WebSocketTests
                 clock.Advance(TimeSpan.FromSeconds(9));
                 return true;
             },
-        });
+        }, new Uri("wss://gateway.example.com/"));
         await stream.DisposeAsync();
         Assert.Equal(2, asked);
     }
@@ -642,6 +643,9 @@ public sealed class WebSocketTests
 
         internal string LastRequest { get; private set; } = "";
 
+        /// <summary>How its connections ended, but for those that ended well.</summary>
+        private ConcurrentQueue<Exception> Failures { get; } = new();
+
         /// <summary>Ends once a request came.</summary>
         internal Task Requested => _requested.Task;
 
@@ -656,12 +660,33 @@ public sealed class WebSocketTests
             }
         }
 
+        /// <summary>Connects to it, and tells its side too when that fails.</summary>
+        internal async Task<Stream> ConnectAsync(WebSocketConnectorOptions options, Uri? url = null)
+        {
+            try
+            {
+                return await WebSocketTests.ConnectAsync(url ?? Url, options);
+            }
+            catch (Exception exception)
+            {
+                // Then its side of the connections is complete.
+                await StopAsync();
+                throw new InvalidOperationException(
+                    $"no connection; the server's side: {string.Join(Environment.NewLine, Failures)}", exception);
+            }
+        }
+
         public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
+            _stopping.Dispose();
+        }
+
+        private async Task StopAsync()
         {
             await _stopping.CancelAsync();
             _listener.Stop();
-            await _running;
-            _stopping.Dispose();
+            await _running.WaitAsync(s_patience);
         }
 
         private async Task RunAsync()
@@ -678,6 +703,11 @@ public sealed class WebSocketTests
             {
                 // Cancelled, or stopped between two connections.
                 await Task.WhenAll(serving);
+            }
+            finally
+            {
+                // Whoever comes after a failure is refused, instead of waiting for nobody.
+                _listener.Stop();
             }
         }
 
@@ -764,6 +794,7 @@ public sealed class WebSocketTests
                     or AuthenticationException or WebSocketException)
                 {
                     // The client left, or the test is over.
+                    Failures.Enqueue(exception);
                 }
             }
         }
