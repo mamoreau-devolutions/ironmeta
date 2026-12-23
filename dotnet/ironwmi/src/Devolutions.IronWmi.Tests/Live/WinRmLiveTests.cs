@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.Tests.Proxy;
 using Devolutions.IronWmi.WinRm;
@@ -25,13 +27,14 @@ public class WinRmLiveTests
 
     private static WinRmOptions Options(string server = "IRONWMI_WINRM_SERVER")
     {
-        var user = Variable("IRONWMI_TEST_USER").Split('\\', 2);
-        return new WinRmOptions
-        {
-            ServerName = Variable(server).Split(':')[0],
-            Credential = new NetworkCredential(user[^1], Variable("IRONWMI_TEST_PASSWORD"), user.Length > 1 ? user[0] : ""),
-        };
+        var account = Account(Variable("IRONWMI_TEST_USER"), Variable("IRONWMI_TEST_PASSWORD"));
+        return new WinRmOptions { ServerName = Variable(server).Split(':')[0], Credential = account };
     }
+
+    private static NetworkCredential Account(string user, string password) =>
+        user.Split('\\', 2) is [var domain, var name]
+            ? new NetworkCredential(name, password, domain)
+            : new NetworkCredential(user, password);
 
     /// <summary>The codes that Windows' own client gives.</summary>
     [SkippableFact]
@@ -88,6 +91,50 @@ public class WinRmLiveTests
         Assert.Equal("0", output.Text("ReturnValue"));
         var process = Assert.Single(await client.QueryAsync(query).ToListAsync());
         Assert.Equal(output.Text("ProcessId"), process.Text("ProcessId"));
+    }
+
+    /// <summary>For <see cref="WithTheSspiOfWindows"/>, before any test makes a key: see <see cref="WindowsUser.LogOn"/>.</summary>
+    [ModuleInitializer]
+    internal static void Prepare()
+    {
+        if (OperatingSystem.IsWindows()
+            && Environment.GetEnvironmentVariable("IRONWMI_TEST_USER") is { Length: > 0 } user
+            && Environment.GetEnvironmentVariable("IRONWMI_TEST_PASSWORD") is { Length: > 0 } password)
+        {
+            WindowsUser.Prepare((Account(user, password), 0));
+        }
+    }
+
+    /// <summary>The SSPI of Windows, with the account, or as a current user who has it for the network.</summary>
+    [SkippableTheory]
+    [InlineData(WinRmAuthentication.Ntlm, false, false)]
+    [InlineData(WinRmAuthentication.Ntlm, false, true)]
+    [InlineData(WinRmAuthentication.Ntlm, true, false)]
+    [InlineData(WinRmAuthentication.Ntlm, true, true)]
+    [InlineData(WinRmAuthentication.Kerberos, false, false)]
+    [InlineData(WinRmAuthentication.Kerberos, false, true)]
+    [InlineData(WinRmAuthentication.Kerberos, true, false)]
+    [InlineData(WinRmAuthentication.Kerberos, true, true)]
+    [InlineData(WinRmAuthentication.Negotiate, false, false)]
+    [InlineData(WinRmAuthentication.Negotiate, false, true)]
+    public async Task WithTheSspiOfWindows(WinRmAuthentication authentication, bool isTls, bool isCurrentUser)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var options = Options(isTls ? "IRONWMI_WINRM_HTTPS_SERVER" : "IRONWMI_WINRM_SERVER") with
+        {
+            Authentication = authentication,
+            Backend = SecurityBackend.System,
+            UseTls = isTls,
+            TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
+        };
+        if (!isCurrentUser)
+        {
+            await CheckAsync(options);
+            return;
+        }
+
+        await NetworkUser.RunAsync(
+            options.Credential!, () => CheckAsync(options with { Credential = null, UseCurrentUser = true }));
     }
 
     [SkippableTheory]

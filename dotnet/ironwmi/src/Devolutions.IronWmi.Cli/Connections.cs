@@ -22,6 +22,11 @@ internal static class Connections
             (host, port) = (name, ParsePort(number) ?? throw new ToolException($"bad port in {args.Host}"));
         }
 
+        if (args.Backend == SecurityBackend.System)
+        {
+            throw new ToolException("--sspi system is not supported over DCOM: use -t winrm or -t https");
+        }
+
         var kdc = Kdc(args);
         if (kdc?.Scheme == Uri.UriSchemeHttps && args.KdcAuthority is not null && args.Package != SecurityPackage.Ntlm)
         {
@@ -83,6 +88,7 @@ internal static class Connections
                 _ => WinRmAuthentication.Negotiate,
             },
             Credential = args.Credential,
+            Backend = args.Backend,
             KdcUrl = Kdc(args),
             KdcCertificateAuthorities = kdcAuthorities,
         };

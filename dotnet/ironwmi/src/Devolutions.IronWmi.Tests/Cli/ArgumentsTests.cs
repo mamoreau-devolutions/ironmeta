@@ -32,6 +32,17 @@ public class ArgumentsTests
         Assert.Equal((Transport.WinRm, null), (args.Transport, args.Credential));
     }
 
+    [Theory]
+    [InlineData(SecurityBackend.Auto)]
+    [InlineData(SecurityBackend.Auto, "--sspi", "auto")]
+    [InlineData(SecurityBackend.Portable, "--sspi", "SSPI-RS")]
+    [InlineData(SecurityBackend.System, "--sspi", "system")]
+    public void SecurityLibrary(SecurityBackend expected, params string[] options)
+    {
+        var args = Parse(["query", "h", "-u", "u", "-p", "p", "-t", "winrm", .. options]);
+        Assert.Equal(expected, Connections.WinRm(args, TextWriter.Null).Backend);
+    }
+
     [Fact]
     public void Context()
     {
@@ -57,6 +68,8 @@ public class ArgumentsTests
     [InlineData("unknown transport smoke", "query", "h", "-t", "Smoke")]
     [InlineData("unknown authentication package basic", "query", "h", "--auth", "basic")]
     [InlineData("credssp always negotiates", "query", "h", "-t", "credssp", "--auth", "kerberos")]
+    [InlineData("credssp works with --sspi sspi-rs only", "query", "h", "-t", "credssp", "--sspi", "system")]
+    [InlineData("--sspi is one of auto, sspi-rs, system, not windows", "query", "h", "--sspi", "windows")]
     [InlineData("--timeout needs a number of seconds", "query", "h", "--timeout", "0")]
     [InlineData("--count needs a number", "watch", "h", "--count", "-1")]
     [InlineData("--arch is 32 or 64, not 16", "query", "h", "--arch", "16")]
@@ -86,6 +99,7 @@ public class ArgumentsTests
     [InlineData("https needs --ca <file> or --insecure", "identify", "-t", "https")]
     [InlineData("the value of --kdc is not a URL", "class", "--kdc", "token-of-a-gateway")]
     [InlineData("--kdc-ca is not supported over DCOM", "class", "--kdc", "https://kdc.invalid/KdcProxy", "--kdc-ca", "")]
+    [InlineData("--sspi system is not supported over DCOM", "class", "--sspi", "system")]
     [InlineData("CA certificate: ", "class", "-t", "https", "--ca", "")]
     public async Task Refusals(string error, string command, params string[] options)
     {

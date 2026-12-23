@@ -117,6 +117,18 @@ public sealed record WinRmOptions
     /// <summary>Authenticates as the current Windows user: see <see cref="ClientSecurityOptions.UseCurrentUser"/>.</summary>
     public bool UseCurrentUser { get; init; }
 
+    /// <summary>
+    /// The security library of all the connections, which also encrypts the messages: by default, that of Windows for
+    /// <see cref="UseCurrentUser"/>, and the portable one of <see cref="SecurityContextFactory"/> for an account. What the chosen
+    /// one cannot do, such as <see cref="KdcUrl"/> for that of Windows, is an error when a connection authenticates. A credential
+    /// or a KDC that comes with a connection is for the portable one: see <see cref="ClientSecurityOptions.For"/>.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="WinRmAuthentication.CredSsp"/> has the portable one only. <see cref="WinRmAuthentication.Basic"/> and
+    /// <see cref="WinRmAuthentication.Digest"/> use neither.
+    /// </remarks>
+    public SecurityBackend Backend { get; init; }
+
     /// <summary>The KDC or the KDC proxy: see <see cref="ClientSecurityOptions.KdcUrl"/>.</summary>
     public Uri? KdcUrl { get; init; }
 
@@ -213,6 +225,11 @@ public sealed record WinRmOptions
             && SecurityContextFactory is null)
         {
             throw new ArgumentException($"{Authentication} needs a security context factory", nameof(SecurityContextFactory));
+        }
+
+        if (Authentication == WinRmAuthentication.CredSsp && Backend == SecurityBackend.System)
+        {
+            throw new ArgumentException("CredSSP works with the portable security library only", nameof(Backend));
         }
     }
 

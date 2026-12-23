@@ -48,6 +48,8 @@ internal sealed class Arguments
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
               --auth <package>       negotiate (default), ntlm or kerberos; not for credssp
+              --sspi <library>       WinRM: the security library, auto (default), sspi-rs or system (that of Windows,
+                                     which finds the KDC itself); not system for credssp
               --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
                                      such as https://gateway.example.com/KdcProxy
               --kdc-ca <file>        WinRM: trust this CA certificate (PEM or DER) for an https:// KDC proxy
@@ -93,6 +95,8 @@ internal sealed class Arguments
     public NetworkCredential? Credential { get; private set; }
 
     public SecurityPackage Package { get; private set; } = SecurityPackage.Negotiate;
+
+    public SecurityBackend Backend { get; private set; }
 
     /// <summary>The URL of the KDC, as given: it may have a token in it.</summary>
     public string? Kdc { get; private set; }
@@ -204,6 +208,15 @@ internal sealed class Arguments
                     var other => throw new UsageException($"unknown authentication package {other}"),
                 };
                 break;
+            case "--sspi":
+                Backend = Syntax.ToLower(value()) switch
+                {
+                    "auto" => SecurityBackend.Auto,
+                    "sspi-rs" => SecurityBackend.Portable,
+                    "system" => SecurityBackend.System,
+                    var other => throw new UsageException($"--sspi is one of auto, sspi-rs, system, not {other}"),
+                };
+                break;
             case "--kdc":
                 Kdc = value();
                 break;
@@ -303,6 +316,12 @@ internal sealed class Arguments
         {
             throw new UsageException("credssp always negotiates: leave --auth out");
         }
+
+        if (Transport == Transport.CredSsp && Backend == SecurityBackend.System)
+        {
+            throw new UsageException("credssp works with --sspi sspi-rs only");
+        }
+
         Rest = _positional[2..];
         if (Command == "identify")
         {

@@ -181,6 +181,7 @@ internal sealed class Connection : IAsyncDisposable
         var security = new ClientSecurityOptions
         {
             Package = package,
+            Backend = _options.Backend,
             Credential = _options.Credential,
             UseCurrentUser = _options.UseCurrentUser,
             TargetName = $"HTTP/{_options.ServerName}",

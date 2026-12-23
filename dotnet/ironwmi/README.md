@@ -96,6 +96,22 @@ job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to star
 rename and delete their checkpoints. It is written from the classes of Windows and not tried on virtual machines yet.
 `InstanceType.ToCimXml` gives an instance as text, which some methods take.
 
+`WinRmOptions.Backend` chooses the security library at run time, for the login and for the encryption of the messages:
+`Portable` (sspi-rs, with an account and its password), `System` (that of Windows, for the current user or an account) or
+`Auto` (the default), which is Windows for the current user and portable for an account; `--sspi` of the tool has `sspi-rs`,
+`system` and `auto`. [dotnet/README.md](../README.md#portable-or-windows-sspi) tells what each can do. All the connections of a
+transport have it, also those of a proxy to its server. CredSSP is portable only: with `System` it is an error. DCOM does not
+have the choice.
+
+```csharp
+var options = new WinRmOptions
+{
+    ServerName = "server.example.com",
+    Credential = account,
+    Backend = SecurityBackend.System,
+};
+```
+
 With `UseCurrentUser`, a client is of the user of the thread that makes it, also on the connections it opens later.
 An application that impersonates a user who may not read its folder loads its assemblies, these ones and those they
 reference, before: .NET loads each when code first needs it, as the user of the thread, and keeps a failure for the rest of
@@ -156,6 +172,10 @@ Some tests need more, and are skipped without it:
   (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of
   Windows PowerShell against the C# server and proxy. `IRONWMI_TEST_GATEWAY` (`ws://127.0.0.1:7171`) is a Devolutions
   Gateway that validates no tokens, for the same tests through it, with and without credential injection.
+- The current Windows user, where Windows does not let the tests act as another one: start them with `runas /netonly` as
+  `EXAMPLE\alice`, password `password`, or as the live user, and `IRONWMI_TEST_CURRENT_USER=1`.
+- Kerberos with the SSPI of Windows, on a machine that is not in the domain: `IRONWMI_TEST_USER` has the DNS name of the domain
+  (`example.com\user`), and Windows must find the domain through DNS.
 
 ## Differences from Rust
 
@@ -179,6 +199,7 @@ WinRM:
 - `WinRmOptions.RobustConnections` and `WinRmServerOptions.RobustConnections` turn on robust connections (see
   [ARCHITECTURE.md](../../ironwmi/ARCHITECTURE.md)). The connections of one `WinRmTransport` share what they learn of the server,
   and those of one `WinRmServer` the answers that it keeps; in Rust, the clones of a connector and of a `RobustConnections`.
+- `WinRmOptions.Backend` and `--sspi` choose the SSPI of Windows; the Rust client has sspi-rs only.
 - One transport can have several connections and is safe for concurrent use; the Rust client has one connection and takes
   `&mut self`.
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
