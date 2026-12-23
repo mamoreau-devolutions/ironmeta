@@ -106,6 +106,27 @@ public sealed class NativeInteropTests
         }
     }
 
+    /// <summary>
+    /// The key comes from the capitals of the name, so a login fails when the two have another one for any character.
+    /// </summary>
+    [Fact]
+    public async Task NamesHaveTheSameCapitals()
+    {
+        // Without the surrogates, and what separates a name from its domain.
+        var characters = Enumerable.Range(0x20, 0xD800 - 0x20).Concat(Enumerable.Range(0xE000, 0x2000))
+            .Select(static value => (char)value)
+            .Where(static value => value is not ('\\' or '@' or '/'));
+        foreach (var name in characters.Chunk(1024))
+        {
+            var credential = new NetworkCredential("a" + new string(name) + "a", Peers.Password, "EXAMPLE");
+            using var client = Client(true, Peers.ClientOptions(SecurityPackage.Ntlm, credential));
+            using var server = Server(
+                false, new ServerSecurityOptions { Package = SecurityPackage.Ntlm, Accounts = [credential] });
+            var error = await Record.ExceptionAsync(() => Peers.AuthenticateAsync(client, server));
+            Assert.True(error is null, $"from U+{(int)name[0]:X4} to U+{(int)name[^1]:X4}: {error?.Message}");
+        }
+    }
+
     [Fact]
     public async Task AnNtHashIsAPasswordForBoth()
     {

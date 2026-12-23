@@ -78,17 +78,13 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
   NEGOTIATE in any case. That message has the name only if it is in ASCII, as the server does not know the client's character set.
 - A server's CHALLENGE repeats only the flags of the client that have a meaning.
 - A SPNEGO server always wants the client's `mechListMIC`.
-- An NTLM server takes a channel binding of zeros as none, as MS-NLMP 2.2.2.1 defines it: it refuses the client only when it
-  requires one.
-- User names get the capitals of Windows, one for each UTF-16 unit, from which NTLM makes its key: sspi-rs takes those of
-  Unicode, which differ for "ß", a Greek "ς" at the end of a name and Georgian letters, among others.
 - `$NTLM$:` in front of a password announces its NT hash, as in sspi-rs. One that is malformed is an `ArgumentException` when the
   context is created. The names of the options have at most 4096 characters.
 - The DCE style implies encryption, in NTLM.
 - A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with the
   iterations that the KDC tells, from the usual number up to a million.
-- Its first message has the number of its authenticator, and the peer's messages must follow one another without a gap from the
-  number that the peer announced.
+- The messages of its peer must follow one another without a gap, from the number that the peer announced: sspi-rs leaves that to
+  its caller.
 
 ## Limits
 
