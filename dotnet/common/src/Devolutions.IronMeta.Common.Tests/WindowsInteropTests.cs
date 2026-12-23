@@ -39,7 +39,7 @@ public sealed class WindowsInteropTests
         using var server = CreateServer(package, bound);
         await AuthenticateAsync(windows, server, spnego);
 
-        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+        Assert.Equal(@"EXAMPLE\interop", server.ClientName);
         Assert.Equal(bound, server.IsChannelBound);
         Assert.Equal("NTLM", server.PackageName);
 
@@ -123,11 +123,12 @@ public sealed class WindowsInteropTests
         Assert.True(server.IsComplete);
     }
 
+    /// <summary>Its account is its own: .NET does not wait for the first steps of others, and would make them fail.</summary>
     private static NegotiateAuthentication CreateWindowsClient(string package, string password, ChannelBinding? binding) =>
         new(new NegotiateAuthenticationClientOptions
         {
             Package = package,
-            Credential = new NetworkCredential("alice", password, "EXAMPLE"),
+            Credential = new NetworkCredential("interop", password, "EXAMPLE"),
             TargetName = "host/server.example.com",
             Binding = binding,
             RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,
@@ -137,7 +138,7 @@ public sealed class WindowsInteropTests
         SecurityContext.CreateServer(new ServerSecurityOptions
         {
             Package = package,
-            Accounts = [new NetworkCredential("alice", Password, "EXAMPLE")],
+            Accounts = [new NetworkCredential("interop", Password, "EXAMPLE")],
             ChannelBinding = bound ? s_binding : null,
             RequireChannelBinding = bound,
         });
