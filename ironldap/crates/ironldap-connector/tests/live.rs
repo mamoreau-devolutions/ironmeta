@@ -712,7 +712,8 @@ fn system_sspi() {
     };
     let system = |credentials: Credentials| credentials.with_backend(ironldap_connector::SspiBackend::System);
     // Kerberos needs `user@REALM`: a machine outside the domain finds the KDC through the realm's DNS name.
-    let (kerberos_credentials, host) = kerberos(&server, &user);
+    let (mut kerberos_credentials, host) = kerberos(&server, &user);
+    kerberos_credentials.kdc_url = None;
 
     let mut connection = Connection::connect(&server.host, server.port);
     let credentials = system(Credentials::new(&user.name, &user.password));

@@ -49,7 +49,7 @@ enum Provider {
     Ntlm(Box<Ntlm>, <Ntlm as SspiImpl>::CredentialsHandle),
     /// The system SSPI library.
     #[cfg(windows)]
-    System(Box<crate::system_sspi::SystemContext>),
+    System(Box<system_sspi::Context>),
 }
 
 /// Runs `$body` with `$p` bound to the provider and `$h` to its credentials handle, whichever it is.
@@ -102,11 +102,11 @@ impl SspiSession {
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> ConnectorResult<Self> {
         tracing::debug!(package = ?credentials.package, %target, seal, "starting SSPI");
-        if credentials.backend.resolve(credentials) == crate::SspiBackend::System {
+        #[cfg(not(windows))]
+        credentials.checked_backend()?;
+        #[cfg(windows)]
+        if credentials.checked_backend()? == crate::SspiBackend::System {
             return Self::system(credentials, target, seal, mechanism, channel_bindings, network);
-        }
-        if credentials.username.is_empty() {
-            return Err(ConnectorError::config("sspi-rs needs a user name and password"));
         }
 
         let username = parse_username(&credentials.username, credentials.domain.as_deref())?;
@@ -197,6 +197,7 @@ impl SspiSession {
         )
     }
 
+    /// With the system library.
     #[cfg(windows)]
     fn system(
         credentials: &Credentials,
@@ -206,15 +207,34 @@ impl SspiSession {
         channel_bindings: Option<&[u8]>,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> ConnectorResult<Self> {
+        use system_sspi::{Identity, Options, Package, Protection};
+
+        let identity = if credentials.username.is_empty() {
+            credentials
+                .logon
+                .as_ref()
+                .map_or(Identity::CurrentUser, |logon| Identity::User(&logon.0))
+        } else {
+            Identity::account(
+                &credentials.username,
+                credentials.domain.as_deref(),
+                &credentials.password,
+            )
+        };
         let package = match mechanism {
-            Mechanism::Spnego => "Negotiate",
-            Mechanism::Kerberos => "Kerberos",
-            Mechanism::Ntlm => "NTLM",
+            Mechanism::Spnego => Package::Negotiate,
+            Mechanism::Kerberos => Package::Kerberos,
+            Mechanism::Ntlm => Package::Ntlm,
         };
         // GSSAPI wraps its security layer negotiation whatever layer it chooses.
-        let protect = seal || mechanism == Mechanism::Kerberos;
+        let protection = if seal || mechanism == Mechanism::Kerberos {
+            Protection::IntegrityAndPrivacy
+        } else {
+            Protection::None
+        };
         let bindings = channel_bindings.map(sec_channel_bindings).transpose()?;
-        let context = crate::system_sspi::SystemContext::new(credentials, package, &target, protect, bindings)?;
+        let options = Options::new(protection).with_channel_bindings(bindings);
+        let context = system_sspi::Context::new(identity, package, &target, options)?;
         Ok(Self {
             provider: Provider::System(Box::new(context)),
             target,
@@ -225,20 +245,6 @@ impl SspiSession {
             // The system library talks to the KDC itself, blocking.
             kerberos_possible: mechanism != Mechanism::Ntlm,
         })
-    }
-
-    #[cfg(not(windows))]
-    fn system(
-        _: &Credentials,
-        _: String,
-        _: bool,
-        _: Mechanism,
-        _: Option<&[u8]>,
-        _: Arc<dyn NetworkClient + Send + Sync>,
-    ) -> ConnectorResult<Self> {
-        Err(ConnectorError::config(
-            "the system security library is not available on this platform",
-        ))
     }
 
     fn from_provider(
@@ -329,7 +335,7 @@ impl SspiSession {
                 }
             }
         }, system => {
-            let (token, complete) = system.step(server_token)?;
+            let system_sspi::Step { token, complete } = system.step(server_token)?;
             self.complete = complete;
             tracing::debug!(complete, token_len = token.len(), "system InitializeSecurityContextW");
             return Ok(token);
@@ -351,7 +357,7 @@ impl SspiSession {
     /// token header) followed by the encrypted data, the token of a SASL buffer.
     pub(crate) fn seal(&mut self, plaintext: &[u8]) -> ConnectorResult<Vec<u8>> {
         let sizes = with_provider!(&mut self.provider, (provider, _) => provider.query_context_sizes()?,
-            system => return system.seal(plaintext));
+            system => return Ok(system.wrap(plaintext)?));
         let trailer_len = usize::try_from(sizes.security_trailer)
             .map_err(|_| ConnectorError::protocol("security trailer too large"))?;
         let mut trailer = vec![0u8; trailer_len];
@@ -362,7 +368,7 @@ impl SspiSession {
         ];
         with_provider!(&mut self.provider, (provider, _) => {
             provider.encrypt_message(EncryptionFlags::empty(), &mut buffers)?
-        }, system => return system.seal(plaintext));
+        }, system => return Ok(system.wrap(plaintext)?));
         let [trailer, data] = &buffers;
         let mut token = Vec::with_capacity(trailer.data().len() + data.data().len());
         token.extend_from_slice(trailer.data());
@@ -374,7 +380,7 @@ impl SspiSession {
     pub(crate) fn unseal(&mut self, token: &[u8]) -> ConnectorResult<Vec<u8>> {
         #[cfg(windows)]
         if let Provider::System(system) = &mut self.provider {
-            return system.unseal(token);
+            return Ok(system.unwrap(token)?);
         }
         let mut stream = token.to_vec();
         let mut buffers = [

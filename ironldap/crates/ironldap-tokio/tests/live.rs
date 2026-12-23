@@ -378,23 +378,52 @@ async fn external_client_certificate() {
     ));
 }
 
-/// The system SSPI library (Windows) through the client: `GSS-SPNEGO` sealed, then a Sicily rebind.
+/// The system SSPI library (Windows) through the client, in clear with the security layer, and over StartTLS and LDAPS with a
+/// channel binding: `GSS-SPNEGO` and Sicily, and Kerberos with `GSSAPI`, whose user name has the realm, as a machine
+/// outside the domain finds the KDC with it. Also as the current user when `IRONLDAP_TEST_CURRENT_USER` is set and that is
+/// the test user, as after `runas /netonly`.
 #[cfg(windows)]
 #[tokio::test]
 async fn system_sspi() {
     let Some(lab) = lab() else {
         return;
     };
-    let credentials = Credentials::new(&lab.user, &lab.password).with_backend(ironldap_connector::SspiBackend::System);
-    let config = ClientConfig::new(&lab.host)
-        .with_port(lab.port)
-        .with_auth(Auth::Sasl(credentials.clone()));
-    let client = Client::connect(&config).await.unwrap();
-    assert!(client.has_sasl_layer());
-    assert_identity(&client.who_am_i().await.unwrap(), &lab);
-    client.rebind(Auth::Sicily(credentials)).await.unwrap();
-    assert_identity(&client.who_am_i().await.unwrap(), &lab);
-    client.unbind().unwrap();
+    let account =
+        |user: &str| Credentials::new(user, &lab.password).with_backend(ironldap_connector::SspiBackend::System);
+    let (_, name) = lab.user.split_once('\\').expect("DOMAIN\\user");
+    let (_, realm) = lab.host.split_once('.').expect("the full name of the server");
+    let mut all = vec![(account(&lab.user), account(&format!("{name}@{realm}")))];
+    if std::env::var("IRONLDAP_TEST_CURRENT_USER").is_ok_and(|v| !v.is_empty() && v != "0") {
+        all.push((Credentials::current_user(), Credentials::current_user()));
+    }
+    for (credentials, kerberos) in all {
+        for (tls, port) in [
+            (TlsMode::None, lab.port),
+            (TlsMode::StartTls, lab.port),
+            (TlsMode::Ldaps, ldaps_port()),
+        ] {
+            let mut config = ClientConfig::new(&lab.host).with_port(port).with_tls(tls);
+            config.tls_options.trust_server_certificate = true;
+            let check = async |client: &Client| {
+                assert_eq!(client.has_sasl_layer(), tls == TlsMode::None);
+                assert_identity(&client.who_am_i().await.unwrap(), &lab);
+            };
+            let client = Client::connect(&config.clone().with_auth(Auth::Sasl(credentials.clone())))
+                .await
+                .unwrap();
+            check(&client).await;
+            client.rebind(Auth::Sicily(credentials.clone())).await.unwrap();
+            check(&client).await;
+            client.unbind().unwrap();
+
+            config.sasl_mechanism = SaslMechanism::Gssapi;
+            let client = Client::connect(&config.with_auth(Auth::Sasl(kerberos.clone())))
+                .await
+                .unwrap();
+            check(&client).await;
+            client.unbind().unwrap();
+        }
+    }
 }
 
 /// Ranged retrieval: the members of `CN=Users,CN=Builtin` in ranges of 1 and 2 values match a plain read.

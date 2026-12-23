@@ -90,7 +90,7 @@ Options:
                            (https://gateway.example.com/KdcProxy)
       --kdc-ca <file>      trust this CA certificate (PEM or DER) for an https:// KDC proxy; --insecure
                            accepts any proxy certificate
-      --sspi <library>     auto (default), sspi-rs or system
+      --sspi <library>     auto (default), sspi-rs or system (that of Windows, which takes no --kdc)
       --page <size>        page the search with this page size
       --sort <keys>        sort on the server (RFC 2891): attributes separated by commas, `-` before one to
                            reverse its order, as in `--sort sn,-whenCreated`

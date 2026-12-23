@@ -6,104 +6,25 @@
 #![expect(clippy::print_stderr, reason = "says what it skips")]
 #![expect(unsafe_code, reason = "impersonates a user")]
 
+#[path = "common/logon.rs"]
+mod logon;
 #[path = "common/memory.rs"]
 mod memory;
 
-use core::future::{Future, poll_fn};
+use core::future::Future;
 use core::pin::pin;
-use core::ptr;
 use core::task::Poll;
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use ironldap_connector::{Credentials, Direction, Verdict};
 use ironldap_pdu::{BindRequest, Filter, LdapMessage, LdapUrl, SearchRequest, SearchScope};
 use ironldap_server::{Directory, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, ProxyConfig};
 use ironldap_tokio::{Auth, Client, ClientConfig, Connector, DomainControllerLocator, ReferralFollower};
-use windows_sys::Win32::Security::{
-    GetTokenInformation, ImpersonateLoggedOnUser, LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, LogonUserW,
-    RevertToSelf, SecurityImpersonation, TOKEN_QUERY, TokenImpersonationLevel,
-};
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use logon::{Logon, PASSWORD};
 
 const BASE: &str = "DC=example,DC=com";
-const PASSWORD: &str = "P@ssw0rd";
 const REMOTE_URL: &str = "ldap://remote.example.com/OU=Remote,DC=example,DC=com";
-
-/// A logon session with the credentials of `user` for the network, which nobody checks before they go to a server.
-struct Logon(OwnedHandle);
-
-impl Logon {
-    /// `None` when Windows does not let this process act as another logon session.
-    fn new(user: &str) -> Option<Self> {
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (user, domain, password) = (wide(user), wide("EXAMPLE"), wide(PASSWORD));
-        let mut token = ptr::null_mut();
-        // SAFETY: the strings end with a zero, and `token` is valid for the call.
-        let logged_on = unsafe {
-            LogonUserW(
-                user.as_ptr(),
-                domain.as_ptr(),
-                password.as_ptr(),
-                LOGON32_LOGON_NEW_CREDENTIALS,
-                LOGON32_PROVIDER_WINNT50,
-                &mut token,
-            )
-        };
-        assert_ne!(logged_on, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: the call succeeded: the handle is open, and nobody else has it.
-        let logon = Self(unsafe { OwnedHandle::from_raw_handle(token) });
-        let level = logon.run(impersonation_level);
-        if level < SecurityImpersonation {
-            eprintln!("skipped: Windows does not let this process act as another logon session");
-            return None;
-        }
-        Some(logon)
-    }
-
-    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        // SAFETY: the handle is open.
-        assert_ne!(unsafe { ImpersonateLoggedOnUser(self.0.as_raw_handle()) }, 0);
-        let result = f();
-        // SAFETY: no arguments.
-        assert_ne!(unsafe { RevertToSelf() }, 0);
-        result
-    }
-
-    /// Runs `future` up to its first wait as this user, and the rest as that of the process.
-    fn begin<T>(&self, future: impl Future<Output = T>) -> impl Future<Output = T> {
-        let mut future = Box::pin(future);
-        async move {
-            let first = poll_fn(|cx| Poll::Ready(self.run(|| future.as_mut().poll(cx)))).await;
-            assert!(first.is_pending(), "nothing waited: this tests nothing");
-            future.await
-        }
-    }
-}
-
-fn impersonation_level() -> i32 {
-    let mut token = ptr::null_mut();
-    // SAFETY: no arguments.
-    let thread = unsafe { GetCurrentThread() };
-    // SAFETY: the pseudo handle of this thread, and `token` is valid for the call.
-    assert_ne!(unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut token) }, 0);
-    // SAFETY: the call succeeded: the handle is open, and nobody else has it.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let (mut level, mut len) = (0i32, 0u32);
-    // SAFETY: the buffer is a SECURITY_IMPERSONATION_LEVEL, of 4 bytes.
-    let read = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenImpersonationLevel,
-            ptr::from_mut(&mut level).cast(),
-            4,
-            &mut len,
-        )
-    };
-    assert_ne!(read, 0);
-    level
-}
 
 fn start() -> u16 {
     let mut directory = Directory::new()
@@ -172,6 +93,52 @@ async fn a_bind_is_of_the_user_who_asked_for_it() {
     alice.run(|| kept.keep_current_user()).unwrap();
     assert_is(&Client::connect(&kept).await.unwrap(), "alice").await;
     assert_is(&bob.begin(Client::connect(&kept)).await.unwrap(), "alice").await;
+}
+
+/// Users on threads of their own, whose connections overlap: each is bound as its own user, whether the thread runs as the
+/// user during the whole bind or only when it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_users_at_the_same_time() {
+    const THREADS: usize = 8;
+    const CONNECTIONS: usize = 25;
+    let (Some(alice), Some(bob)) = (Logon::new("alice"), Logon::new("bob")) else {
+        return;
+    };
+    let config = config(start());
+    let together = Barrier::new(THREADS);
+    let connect = |thread: usize| {
+        let (logon, name) = if thread.is_multiple_of(2) {
+            (&alice, "alice")
+        } else {
+            (&bob, "bob")
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The one before stays open during a bind.
+        let mut open = None;
+        together.wait();
+        for _ in 0..CONNECTIONS {
+            let client = if thread % 4 < 2 {
+                logon.run(|| runtime.block_on(Client::connect(&config)))
+            } else {
+                runtime.block_on(logon.begin(Client::connect(&config)))
+            }
+            .unwrap();
+            runtime.block_on(assert_is(&client, name));
+            open = Some(client);
+        }
+        runtime.block_on(assert_is(&open.unwrap(), name));
+    };
+    tokio::task::block_in_place(|| {
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let connect = &connect;
+                scope.spawn(move || connect(thread));
+            }
+        });
+    });
 }
 
 #[tokio::test]

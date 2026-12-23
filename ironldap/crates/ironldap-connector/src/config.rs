@@ -28,7 +28,6 @@ impl FromStr for SspiPackage {
     }
 }
 
-/// Credentials of a SASL bind.
 /// Security library that runs the SSPI exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SspiBackend {
@@ -39,7 +38,8 @@ pub enum SspiBackend {
     /// `sspi-rs`: portable, needs a user name and password.
     Portable,
     /// The operating system's security library: SSPI on Windows (`secur32.dll`), with the current user's
-    /// credentials and ticket cache when no user name is given. Not available elsewhere yet.
+    /// credentials and ticket cache when no user name is given. It finds the KDC by itself: a
+    /// [`Credentials::kdc_url`] is an error, as is this library on another platform.
     System,
 }
 
@@ -72,6 +72,7 @@ impl FromStr for SspiBackend {
     }
 }
 
+/// Credentials of a SASL bind.
 #[derive(Clone, Default)]
 pub struct Credentials {
     pub package: SspiPackage,
@@ -124,6 +125,26 @@ impl Credentials {
             self.logon = logon.cloned();
         }
         self
+    }
+
+    /// The library to use, `Portable` or `System`; an error when it cannot do what these ask for.
+    pub(crate) fn checked_backend(&self) -> ConnectorResult<SspiBackend> {
+        let backend = self.backend.resolve(self);
+        if backend == SspiBackend::System {
+            if !SspiBackend::system_available() {
+                return Err(ConnectorError::config(
+                    "the system security library is not available on this platform",
+                ));
+            }
+            if self.kdc_url.is_some() {
+                return Err(ConnectorError::config(
+                    "the system security library finds the KDC by itself: it takes no KDC URL",
+                ));
+            }
+        } else if self.username.is_empty() {
+            return Err(ConnectorError::config("sspi-rs needs a user name and password"));
+        }
+        Ok(backend)
     }
 
     pub fn with_backend(mut self, backend: SspiBackend) -> Self {
@@ -290,6 +311,32 @@ mod tests {
             "{debug}"
         );
         assert_eq!(origin("tcp://dc.example.com"), "tcp://dc.example.com");
+    }
+
+    /// What was asked for, or an error: never the other library without a word.
+    #[test]
+    fn the_library_of_credentials() {
+        let refusal = |credentials: &Credentials| credentials.checked_backend().unwrap_err().to_string();
+        let account = Credentials::new("EXAMPLE\\alice", "x");
+        assert_eq!(account.checked_backend().unwrap(), SspiBackend::Portable);
+        let nobody = Credentials::default().with_backend(SspiBackend::Portable);
+        assert!(refusal(&nobody).contains("needs a user name"));
+
+        let url = "https://gateway.example.com/KdcProxy";
+        let portable = account.clone().with_kdc_url(url);
+        assert_eq!(portable.checked_backend().unwrap(), SspiBackend::Portable);
+        let system = account.with_backend(SspiBackend::System);
+        if SspiBackend::system_available() {
+            assert!(!system.is_current_user());
+            for credentials in [system, Credentials::current_user(), Credentials::default()] {
+                assert_eq!(credentials.checked_backend().unwrap(), SspiBackend::System);
+                assert!(refusal(&credentials.with_kdc_url(url)).contains("takes no KDC URL"));
+            }
+        } else {
+            assert!(refusal(&system).contains("not available"));
+            assert!(refusal(&Credentials::current_user()).contains("not available"));
+            assert!(refusal(&Credentials::default()).contains("needs a user name"));
+        }
     }
 
     #[test]

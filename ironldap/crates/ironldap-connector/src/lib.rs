@@ -14,8 +14,6 @@ mod root_dse;
 mod sasl;
 mod sspi_auth;
 mod start_tls;
-#[cfg(windows)]
-mod system_sspi;
 
 pub use bind::{Bind, BindStep, Bound, EXTERNAL, GSS_SPNEGO, GSSAPI, SICILY_NTLM};
 pub use buffer::ReceiveBuffer;

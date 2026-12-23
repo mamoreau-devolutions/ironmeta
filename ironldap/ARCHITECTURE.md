@@ -96,7 +96,7 @@ locally: servers treat it as an unauthenticated bind (RFC 4513 5.1.2), which wou
 SASL binds use `GSS-SPNEGO` by default, the mechanism Windows clients use with Active Directory: the SPNEGO tokens
 of the sspi-rs `Negotiate` provider, restricted to NTLM, Kerberos or both, travel in `SaslCredentials` until the
 server answers `success` instead of `saslBindInProgress`. The final token of that answer completes the context. The
-SSPI code is a copy of `ironsmb-connector`'s portable path (the system SSPI backend is not ported yet), as is
+sspi-rs code is a copy of that of `ironsmb-connector`, as is
 `KdcClient`, the blocking KDC transport; `Bind::may_block` tells the driver a step can talk to the KDC.
 
 The context requirements follow the security layer, because Active Directory expects a layer whenever the context
@@ -115,13 +115,12 @@ Channel bindings (`SaslOptions::channel_bindings`, `tls_server_end_point`) go to
 
 `Credentials::backend` picks the library that runs the security context: sspi-rs (portable, needs a user name and
 password) or, on Windows, `secur32.dll` (`SspiBackend::System`), which can log in as the current user
-(`Credentials::current_user`) and uses the system's ticket cache and KDC discovery. `Auto`, the default, takes
-the system library when no user name is given. The system context uses the `Negotiate` package for
+(`Credentials::current_user`) and uses the system's ticket cache and KDC discovery, so a `kdc_url` is an error. `Auto`, the
+default, takes the system library when no user name is given. The calls are in the shared crate `common/system-sspi`. The system context uses the `Negotiate` package for
 `GSS-SPNEGO`, `Kerberos` for `GSSAPI` and `NTLM` for Sicily, passes the channel binding as a
 `SECBUFFER_CHANNEL_BINDINGS` input on every round, and seals with `EncryptMessage` (trailer, data and padding
 buffers) and `DecryptMessage` (a stream buffer). Without a security layer it asks for `ISC_REQ_NO_INTEGRITY`:
-NTLM signs by default, and Active Directory refuses a context with integrity on a TLS connection. Credentials
-handles are shared per identity, as in ironsmb. From a machine outside the domain, Kerberos needs `user@REALM`
+NTLM signs by default, and Active Directory refuses a context with integrity on a TLS connection. From a machine outside the domain, Kerberos needs `user@REALM`
 so that Windows finds the KDC through the realm's DNS name.
 
 ### GSSAPI

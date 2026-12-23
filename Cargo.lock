@@ -1231,8 +1231,8 @@ dependencies = [
  "rustls",
  "sha2",
  "sspi",
+ "system-sspi",
  "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
