@@ -2,7 +2,7 @@
 
 use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_pdu::AuthLevel;
-use ironmsrpc_tokio::{Error, Result, RpcClient, SessionKey, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, SessionKey, Transport, check_entries};
 
 use crate::password::ServicePassword;
 use crate::stubs::{
@@ -236,6 +236,7 @@ impl<T: Transport> ScmClient<T> {
             let progressed =
                 !response.services.is_empty() && response.resume_index.is_some() && response.resume_index != resume;
             services.extend(response.services);
+            check_entries("REnumServicesStatusW", services.len())?;
             match response.error {
                 error::SUCCESS => return Ok(services),
                 error::MORE_DATA if progressed => resume = response.resume_index,

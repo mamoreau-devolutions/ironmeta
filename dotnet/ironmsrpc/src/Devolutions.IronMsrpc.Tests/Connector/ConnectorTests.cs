@@ -212,6 +212,20 @@ public class ConnectorTests
             async () => await binder.StepAsync(AlterAck(1, ContextResult.Accepted(SyntaxId.Ndr64))));
     }
 
+    /// <summary>A token that comes after the last leg is an error of the server, not of the caller.</summary>
+    [Fact]
+    public async Task AnAuthenticationThatGoesOnIsRefused()
+    {
+        var security = new MockSecurityContext([("", "AP-REQ", false), ("AP-REP", "MIC", true)]);
+        using var binder = new Binder(new BindConfig(InterfaceA), security, AuthType.GssNegotiate);
+        await binder.StartAsync();
+        await binder.StepAsync(
+            new RpcPdu(1, BindAckOf(AcceptNdr64)) { Auth = Auth(AuthType.GssNegotiate, "AP-REP") }.Encode());
+        var response = BindAckOf([ContextResult.Accepted(SyntaxId.Ndr64)], PacketType.AlterContextResponse);
+        await Assert.ThrowsAsync<WireFormatException>(async () => await binder.StepAsync(
+            new RpcPdu(1, response) { Auth = Auth(AuthType.GssNegotiate, "MORE") }.Encode()));
+    }
+
     /// <summary>
     /// Without header signing, NTLM signs the header all the same, also when SPNEGO chose it: Windows refuses the call
     /// otherwise.

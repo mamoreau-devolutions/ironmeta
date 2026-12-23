@@ -552,6 +552,8 @@ internal sealed class BinXml
             return;
         }
 
+        // What it is made of takes time, even where it gives nothing: here once, and its content for each item.
+        Spend(definition.Children.Count + definition.Attributes.Sum(a => 1 + a.Value.Count));
         var repeated = 1;
         var content = new Substituted?[definition.Children.Count];
         for (var i = 0; i < content.Length; i++)
@@ -569,7 +571,7 @@ internal sealed class BinXml
         }
 
         var attributes = new List<KeyValuePair<string, string>>();
-        var size = definition.Name.Length;
+        var size = definition.Name.Length + content.Length;
         foreach (var (name, items) in definition.Attributes)
         {
             if (Attribute(items, values, depth) is { } value)

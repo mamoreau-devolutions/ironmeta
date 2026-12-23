@@ -2,7 +2,7 @@
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::NdrSyntax;
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::stubs::{
     ConnectionInfo1, EnumResponse, FileInfo3, NewShare, OPNUM_CONNECTION_ENUM, OPNUM_FILE_CLOSE, OPNUM_FILE_ENUM,
@@ -83,6 +83,7 @@ impl<T: Transport> SrvsClient<T> {
             let response = ShareEnumResponse::from_stub(syntax, &stub)?;
             let progressed = !response.shares.is_empty();
             shares.extend(response.shares);
+            check_entries("NetrShareEnum", shares.len())?;
             match response.error {
                 error::SUCCESS => return Ok(shares),
                 error::MORE_DATA if progressed && moves_on(resume, response.resume_handle) => {
@@ -121,6 +122,7 @@ impl<T: Transport> SrvsClient<T> {
             let page = response(syntax, &bytes)?;
             let progressed = !page.entries.is_empty();
             entries.extend(page.entries);
+            check_entries(operation, entries.len())?;
             match page.error {
                 error::SUCCESS => return Ok(entries),
                 error::MORE_DATA if progressed && moves_on(resume, page.resume_handle) => resume = page.resume_handle,

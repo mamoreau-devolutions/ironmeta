@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
@@ -28,6 +28,7 @@ use ironmsrpc_scmr::{
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, SessionKey, StreamTransport, Transport, sspi_binder};
 use tokio::io::DuplexStream;
+use tokio::time::Instant;
 
 /// The session key that the tests give to both sides: a pipe has that of SMB.
 const SESSION_KEY: [u8; 16] = [
@@ -1159,7 +1160,8 @@ async fn restart_a_service() {
     assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// On the clock of the test, which goes on when there is nothing else to do.
+#[tokio::test(start_paused = true)]
 async fn a_restart_that_fails() {
     let svcctl = with_dependents();
     let (scm, manager) = manager_of(&svcctl).await;
@@ -1206,7 +1208,8 @@ async fn a_restart_that_fails() {
     assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// On the clock of the test, which goes on when there is nothing else to do.
+#[tokio::test(start_paused = true)]
 async fn stop_and_wait() {
     let svcctl = with_dependents();
     let (scm, manager) = manager_of(&svcctl).await;
@@ -1229,7 +1232,8 @@ async fn stop_and_wait() {
     assert!(text_of(late.unwrap_err()).contains("state 7"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// On the clock of the test, which goes on when there is nothing else to do.
+#[tokio::test(start_paused = true)]
 async fn a_stop_that_fails() {
     // It does not stop in time, but later.
     let svcctl = with_dependents();
@@ -1301,7 +1305,7 @@ async fn the_time_of_a_recovery() {
     let (scm, manager) = manager_of(&svcctl).await;
     // It never stops, so that its dependents cannot start.
     svcctl.set("Db", |s| s.stop_looks = u32::MAX);
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let late = scm.stop_with_dependents(&manager, "Db", Duration::from_secs(5)).await;
     let time = start.elapsed();
     let text = text_of(late.unwrap_err());
@@ -1322,7 +1326,7 @@ async fn the_time_of_a_recovery() {
             s.start_looks = u32::MAX;
         });
     }
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let late = scm.restart_service(&manager, "Db", Duration::from_secs(5)).await;
     let time = start.elapsed();
     let text = text_of(late.unwrap_err());

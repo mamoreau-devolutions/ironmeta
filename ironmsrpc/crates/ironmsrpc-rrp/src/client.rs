@@ -2,7 +2,7 @@
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::stubs::{
     KeyInfo, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_CREATE_KEY, OPNUM_BASE_REG_DELETE_KEY,
@@ -154,6 +154,7 @@ impl<T: Transport> RegistryClient<T> {
             }
             check("BaseRegEnumKey", status)?;
             keys.push(sub_key);
+            check_entries("BaseRegEnumKey", keys.len())?;
         }
         Ok(keys)
     }
@@ -182,6 +183,7 @@ impl<T: Transport> RegistryClient<T> {
                 _ => {
                     check("BaseRegEnumValue", status)?;
                     values.push((name, data.value()));
+                    check_entries("BaseRegEnumValue", values.len())?;
                     index += 1;
                 }
             }

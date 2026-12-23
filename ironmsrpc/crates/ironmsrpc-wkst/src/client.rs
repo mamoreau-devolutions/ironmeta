@@ -2,7 +2,7 @@
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::NdrSyntax;
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::stubs::{
     LoggedOnUser, OPNUM_ENUMERATE_COMPUTER_NAMES, OPNUM_GET_JOIN_INFORMATION, OPNUM_WKSTA_GET_INFO,
@@ -70,6 +70,7 @@ impl<T: Transport> WkstClient<T> {
             let response = WkstaUserEnumResponse::from_stub(syntax, &stub)?;
             let progressed = !response.users.is_empty();
             users.extend(response.users);
+            check_entries("NetrWkstaUserEnum", users.len())?;
             match response.error {
                 error::SUCCESS => return Ok(users),
                 error::MORE_DATA if progressed && moves_on(resume, response.resume_handle) => {
@@ -112,6 +113,7 @@ impl<T: Transport> WkstClient<T> {
             let (page, next, status) = wksta_transport_enum_response(syntax, &stub)?;
             let progressed = !page.is_empty();
             transports.extend(page);
+            check_entries("NetrWkstaTransportEnum", transports.len())?;
             match status {
                 error::SUCCESS => return Ok(transports),
                 error::MORE_DATA if progressed && moves_on(resume, next) => resume = next,

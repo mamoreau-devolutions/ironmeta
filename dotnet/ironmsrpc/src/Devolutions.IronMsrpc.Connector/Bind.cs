@@ -302,6 +302,11 @@ public sealed class Binder : IDisposable
                     : throw new WireFormatException("the server ended the authentication before its end");
         }
 
+        if (_authenticated)
+        {
+            throw new WireFormatException("the server goes on with the authentication after its end");
+        }
+
         var step = await _security.StepAsync(auth.Token, cancellationToken).ConfigureAwait(false);
         _authenticated = step.IsComplete;
         if (step.Token.IsEmpty)

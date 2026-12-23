@@ -35,6 +35,19 @@ pub enum Error {
     Protocol(String),
 }
 
+/// The most entries that the clients of the interface crates take from an enumeration.
+pub const MAX_ENTRIES: usize = 1 << 20;
+
+/// Fails when an enumeration has more than [`MAX_ENTRIES`]: a server could otherwise go on for ever.
+pub fn check_entries(operation: &str, count: usize) -> Result<()> {
+    if count > MAX_ENTRIES {
+        return Err(Error::protocol(format!(
+            "{operation} did not end after {MAX_ENTRIES} entries"
+        )));
+    }
+    Ok(())
+}
+
 impl Error {
     pub(crate) fn protocol(reason: impl Into<String>) -> Self {
         Self::Protocol(reason.into())

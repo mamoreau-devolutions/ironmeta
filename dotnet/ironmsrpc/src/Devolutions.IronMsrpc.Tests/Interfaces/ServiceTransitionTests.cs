@@ -110,9 +110,13 @@ public class ServiceTransitionTests
         var stuck = new FakeService("b", "a") { IsStuck = true };
         var other = new FakeService("c", "a") { Starting = _ => stuck.IsStuck = false };
         var server = new ServiceManagerServer(new("a"), stuck, other);
-        await using var test = await ConnectAsync(server);
-        var error = await Assert.ThrowsAsync<TimeoutException>(
-            () => test.Manager.RestartServiceAsync("a", TimeSpan.FromSeconds(2)));
+        var clock = new ManualClock();
+        await using var test = await ConnectAsync(server, clock: clock);
+        var restarting = test.Manager.RestartServiceAsync("a", TimeSpan.FromSeconds(2));
+
+        // Its time limit, then that of the recovery, and the pause.
+        await clock.AdvancePausesUntilAsync(restarting, 2);
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => restarting);
         Assert.Contains("the service b to stop, which is StopPending", error.Message, StringComparison.Ordinal);
         Assert.Equal(["stop c", "stop b", "start c", "start b"], server.Log);
         Assert.All(server.Services.Values, s => Assert.Equal(ServiceState.Running, s.Status.State));
@@ -122,14 +126,18 @@ public class ServiceTransitionTests
     [Fact]
     public async Task ACancellationStartsTheOthersAgain()
     {
-        using var canceled = new CancellationTokenSource();
+        // The other one has stopped by then.
+        var clock = new ManualClock();
+        using var canceled = new CancellationTokenSource(TimeSpan.FromSeconds(10), clock);
         var stuck = new FakeService("a") { IsStuck = true };
-        stuck.Stopping = _ => canceled.CancelAfter(100);
         var other = new FakeService("b", "a");
         var server = new ServiceManagerServer(stuck, other);
-        await using var test = await ConnectAsync(server);
-        var restarting = test.Manager.RestartServiceAsync("a", Limit, canceled.Token);
+        await using var test = await ConnectAsync(server, clock: clock);
         canceled.Token.Register(() => stuck.IsStuck = false);
+        var restarting = test.Manager.RestartServiceAsync("a", Limit, canceled.Token);
+
+        // The time limit, the cancellation, then the limit of the recovery, and the pause.
+        await clock.AdvancePausesUntilAsync(restarting, 3);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => restarting);
         Assert.Equal(["stop b", "stop a", "start a", "start b"], server.Log);
     }
@@ -156,21 +164,33 @@ public class ServiceTransitionTests
         await using (var service = await test.Manager.OpenServiceAsync(
             "a", ServiceAccess.QueryStatus | ServiceAccess.Start | ServiceAccess.Stop))
         {
-            // One that never starts is only late; one that starts and stops has failed.
-            var late = await Assert.ThrowsAsync<TimeoutException>(
-                () => service.WaitForStateAsync(ServiceState.Running, TimeSpan.FromMilliseconds(300)));
-            Assert.Contains(
-                "the service a to be Running, which is Stopped", late.Message, StringComparison.Ordinal);
             await service.StartAsync();
             Assert.Equal(
                 ServiceState.Running, (await service.WaitForStateAsync(ServiceState.Running, Limit)).State);
             await service.ControlAsync(ServiceControlCode.Stop);
             await service.WaitForStateAsync(ServiceState.Stopped, Limit);
+
+            // One that starts and stops has failed.
             a.FailsToRun = true;
             await service.StartAsync();
             await Assert.ThrowsAsync<ServiceStoppedException>(
                 () => service.WaitForStateAsync(ServiceState.Running, Limit));
         }
+    }
+
+    /// <summary>One that never starts is only late.</summary>
+    [Fact]
+    public async Task WaitsNoLongerThanTheLimit()
+    {
+        var server = new ServiceManagerServer(new FakeService("a").Set(ServiceState.Stopped));
+        var clock = new ManualClock();
+        await using var test = await ConnectAsync(server, clock: clock);
+        await using var service = await test.Manager.OpenServiceAsync("a", ServiceAccess.QueryStatus);
+        var waiting = service.WaitForStateAsync(ServiceState.Running, TimeSpan.FromMilliseconds(300));
+        await clock.AdvancePausesUntilAsync(waiting, 2);
+        var late = await Assert.ThrowsAsync<TimeoutException>(() => waiting);
+        Assert.Contains("the service a to be Running, which is Stopped", late.Message, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromMilliseconds(300), clock.GetElapsedTime(0));
     }
 
     /// <summary>The wait hint is a pace, between limits, and not a time limit.</summary>
@@ -187,11 +207,12 @@ public class ServiceTransitionTests
     }
 
     private static async Task<Connection> ConnectAsync(
-        ServiceManagerServer server, NdrSyntax syntax = NdrSyntax.Ndr64)
+        ServiceManagerServer server, NdrSyntax syntax = NdrSyntax.Ndr64, TimeProvider? clock = null)
     {
         var config = new BindConfig(ServiceControl.Interface) { Ndr64 = syntax == NdrSyntax.Ndr64 };
         var rpc = await TestServer.ConnectAsync(new RpcServer([server.Rpc]), new Binder(config));
-        return new Connection(rpc, await new ServiceControlClient(rpc).OpenManagerAsync());
+        var client = new ServiceControlClient(rpc) { Clock = clock ?? TimeProvider.System };
+        return new Connection(rpc, await client.OpenManagerAsync());
     }
 
     private sealed record Connection(RpcClient Rpc, ServiceManager Manager) : IAsyncDisposable

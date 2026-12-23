@@ -3,6 +3,7 @@
 use core::fmt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::{
@@ -91,6 +92,9 @@ type StreamWaiter = mpsc::Sender<Result<Received>>;
 
 /// The response fragments a streaming call buffers before the reader waits for it to read them.
 const STREAM_BUFFER: usize = 8;
+
+/// How long [`RpcClient::close`] waits for the server to take what is left to send.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// PDUs for the writer task, with who waits for them to be written.
 struct Outgoing {
@@ -505,11 +509,27 @@ impl<T: Transport> RpcClient<T> {
         })
     }
 
-    /// Writes what is queued, stops reading and closes the transport (for a named pipe, the SMB handle).
+    /// Writes what is queued, stops reading and closes the transport (for a named pipe, the SMB handle). A server that
+    /// stopped reading is given up after 10 seconds, with an error.
     pub async fn close(mut self) -> Result<()> {
+        let writer = self.writer.take();
+        let abort = writer.as_ref().map(tokio::task::JoinHandle::abort_handle);
+        let closed = tokio::time::timeout(CLOSE_TIMEOUT, self.close_with(writer)).await;
+        closed.unwrap_or_else(|_| {
+            if let Some(writer) = abort {
+                writer.abort();
+            }
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the server did not let the connection close",
+            )))
+        })
+    }
+
+    async fn close_with(&mut self, writer: Option<tokio::task::JoinHandle<T::Writer>>) -> Result<()> {
         // The writer task ends once its queue is empty and closed.
         lock(&self.outgoing).take();
-        let writer = match self.writer.take() {
+        let writer = match writer {
             Some(task) => task.await.ok(),
             None => None,
         };

@@ -22,6 +22,9 @@ public sealed class ServiceControlClient(RpcClient rpc)
 {
     public RpcClient Rpc { get; } = rpc ?? throw new ArgumentNullException(nameof(rpc));
 
+    /// <summary>What time limits and pauses are measured with.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <summary>Opens the active database.</summary>
     public async Task<ServiceManager> OpenManagerAsync(
         ServiceManagerAccess access = ServiceManagerAccess.Connect | ServiceManagerAccess.EnumerateServices,
@@ -30,7 +33,7 @@ public sealed class ServiceControlClient(RpcClient rpc)
         var (handle, error) = await Rpc
             .CallAsync(ServiceControl.OpenManager, (null, null, (uint)access), cancellationToken).ConfigureAwait(false);
         RpcException.ThrowIfFailed(ServiceControl.OpenManager.Name, error);
-        return new ServiceManager(Rpc, handle);
+        return new ServiceManager(Rpc, handle) { Clock = Clock };
     }
 }
 
@@ -52,6 +55,9 @@ public abstract class ServiceObject : IAsyncDisposable
     private protected ServiceObject(RpcClient rpc, ContextHandle handle) => (Rpc, _handle) = (rpc, handle);
 
     public RpcClient Rpc { get; }
+
+    /// <summary>What time limits and pauses are measured with.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>The context handle, for the operations of <see cref="ServiceControl"/>.</summary>
     public ContextHandle Handle
@@ -189,6 +195,9 @@ public abstract class ServiceObject : IAsyncDisposable
 /// <summary>The service control manager: see <see cref="ServiceControlClient.OpenManagerAsync"/>.</summary>
 public sealed class ServiceManager : ServiceObject
 {
+    /// <summary>The most services listed: a server could otherwise send more for ever.</summary>
+    private const int MaxEntries = 1 << 20;
+
     internal ServiceManager(RpcClient rpc, ContextHandle handle)
         : base(rpc, handle)
     {
@@ -217,6 +226,12 @@ public sealed class ServiceManager : ServiceObject
 
             var page = ServiceEntry.DecodeAll(response.Buffer, response.Count);
             services.AddRange(page);
+            if (services.Count > MaxEntries)
+            {
+                throw new WireFormatException(
+                    $"{ServiceControl.EnumServicesStatus.Name} did not end after {MaxEntries} entries");
+            }
+
             if (response.Error == 0)
             {
                 return services;
@@ -242,7 +257,7 @@ public sealed class ServiceManager : ServiceObject
             .CallAsync(ServiceControl.OpenService, (Handle, serviceName, (uint)access), cancellationToken)
             .ConfigureAwait(false);
         RpcException.ThrowIfFailed(ServiceControl.OpenService.Name, error);
-        return new RemoteService(Rpc, service) { Name = serviceName };
+        return new RemoteService(Rpc, service) { Name = serviceName, Clock = Clock };
     }
 
     /// <summary>Creates a service. It takes <see cref="ServiceManagerAccess.CreateService"/>.</summary>
@@ -276,7 +291,7 @@ public sealed class ServiceManager : ServiceObject
             var (_, handle, error) = await Rpc.CallAsync(ServiceControl.CreateService, request, cancellationToken)
                 .ConfigureAwait(false);
             RpcException.ThrowIfFailed(ServiceControl.CreateService.Name, error);
-            return new RemoteService(Rpc, handle) { Name = service.ServiceName };
+            return new RemoteService(Rpc, handle) { Name = service.ServiceName, Clock = Clock };
         }
         finally
         {
@@ -301,7 +316,7 @@ public sealed class ServiceManager : ServiceObject
         string serviceName, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(serviceName);
-        return ServiceTransition.RunAsync(timeout, t => t.StopAsync(this, serviceName), cancellationToken);
+        return ServiceTransition.RunAsync(timeout, Clock, t => t.StopAsync(this, serviceName), cancellationToken);
     }
 
     /// <summary>
@@ -321,7 +336,7 @@ public sealed class ServiceManager : ServiceObject
         string serviceName, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(serviceName);
-        return ServiceTransition.RunAsync(timeout, t => t.RestartAsync(this, serviceName), cancellationToken);
+        return ServiceTransition.RunAsync(timeout, Clock, t => t.RestartAsync(this, serviceName), cancellationToken);
     }
 
     /// <summary>The display name of the service <paramref name="serviceName"/>.</summary>
@@ -479,7 +494,7 @@ public sealed class RemoteService : ServiceObject
     /// </exception>
     public Task<ServiceStatus> WaitForStateAsync(
         ServiceState state, TimeSpan timeout, CancellationToken cancellationToken = default) =>
-        ServiceTransition.RunAsync(timeout, t => t.WaitAsync(this, state), cancellationToken);
+        ServiceTransition.RunAsync(timeout, Clock, t => t.WaitAsync(this, state), cancellationToken);
 
     /// <summary>
     /// Changes the configuration (<c>RChangeServiceConfigW</c>, MS-SCMR 3.1.4.11). It takes

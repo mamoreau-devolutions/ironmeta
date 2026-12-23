@@ -49,6 +49,14 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
     /// <summary>How many names an enumeration asks for at once.</summary>
     private const uint RequestedNames = 256;
 
+    /// <summary>
+    /// The most names of an enumeration, and folders of a tree: a server could otherwise go on for ever.
+    /// </summary>
+    private const int MaxEntries = 1 << 20;
+
+    /// <summary>The deepest folder of a tree. A path of Windows has no room for as many.</summary>
+    private const int MaxDepth = 128;
+
     public RpcClient Rpc { get; } = rpc ?? throw new ArgumentNullException(nameof(rpc));
 
     /// <summary>The highest version of the protocol that the server supports, such as 1.6.</summary>
@@ -190,22 +198,29 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
         ArgumentNullException.ThrowIfNull(path);
         var tasks = new List<TaskOverview>();
         var failures = new List<TaskFailure>();
-        var folders = new Stack<string>([path]);
-        while (folders.TryPop(out var folder))
+        var folders = new Stack<(string Path, int Depth)>([(path, 0)]);
+        var count = 0;
+        while (folders.TryPop(out var next))
         {
+            var (folder, depth) = next;
             var prefix = folder.TrimEnd('\\');
             var children = await TryAsync(folder, () => GetFoldersAsync(folder, cancellationToken))
                 .ConfigureAwait(false);
             foreach (var child in (children ?? []).Reverse())
             {
-                folders.Push($@"{prefix}\{child}");
+                if (depth == MaxDepth)
+                {
+                    throw new WireFormatException($"folders more than {MaxDepth} deep");
+                }
+
+                folders.Push((PathOf(prefix, child), depth + 1));
             }
 
             var names = await TryAsync(folder, () => GetTasksAsync(folder, includeHidden, cancellationToken))
                 .ConfigureAwait(false);
             foreach (var name in names ?? [])
             {
-                var task = $@"{prefix}\{name}";
+                var task = PathOf(prefix, name);
                 if (await TryAsync(task, () => GetOverviewAsync(task, now, cancellationToken))
                         .ConfigureAwait(false) is { } overview)
                 {
@@ -215,6 +230,19 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
         }
 
         return (tasks, failures);
+
+        string PathOf(string folder, string name)
+        {
+            // Each name is one level: with others, the server could lead the walk in circles.
+            if (name.Length == 0 || name.Contains('\\'))
+            {
+                throw new WireFormatException("a task or a folder with an invalid name");
+            }
+
+            return ++count <= MaxEntries
+                ? $@"{folder}\{name}"
+                : throw new WireFormatException($"more than {MaxEntries} tasks and folders");
+        }
 
         // Only a refusal by the server: a connection that ended is an error of all of it.
         async Task<T?> TryAsync<T>(string about, Func<Task<T>> call)
@@ -424,6 +452,10 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
                 .ConfigureAwait(false);
             var known = names.Count;
             names.AddRange((page.Names ?? []).OfType<string>());
+            if (names.Count > MaxEntries)
+            {
+                throw new WireFormatException($"{operation.Name} did not end after {MaxEntries} entries");
+            }
 
             // The index grows by the number of names: a server that goes back would be asked for ever.
             if (page.Status == TaskSchedulerError.False && names.Count > known && page.StartIndex > start)

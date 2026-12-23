@@ -2,7 +2,7 @@
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::stubs::{
     LSARPC, Luid, LuidAndAttributes, OPNUM_ADD_ACCOUNT_RIGHTS, OPNUM_CLOSE, OPNUM_CREATE_ACCOUNT, OPNUM_DELETE_OBJECT,
@@ -200,6 +200,7 @@ impl<T: Transport> LsaClient<T> {
             // A server that repeats a page would be asked for ever.
             let progressed = !page.is_empty() && next != context;
             entries.extend(page);
+            check_entries(operation, entries.len())?;
             match status {
                 status::NO_MORE_ENTRIES => return Ok(entries),
                 status::SUCCESS | status::MORE_ENTRIES if progressed => context = next,

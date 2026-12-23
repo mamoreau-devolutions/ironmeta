@@ -3,7 +3,7 @@
 use ironmsrpc_core::{EncodeResult, Uuid};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::AuthLevel;
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::definition::TaskDefinition;
 use crate::stubs::{
@@ -18,6 +18,17 @@ use crate::stubs::{
 
 /// How many names an enumeration asks for at once.
 const REQUESTED: u32 = 256;
+
+/// The deepest folder of a tree. A path of Windows has no room for as many.
+const MAX_DEPTH: u32 = 128;
+
+/// The path of a task or folder in another. Each name is one level: with others, the server could lead a walk in circles.
+fn path_of(folder: &str, name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('\\') {
+        return Err(Error::Protocol(String::from("a task or a folder with an invalid name")));
+    }
+    Ok(format!(r"{folder}\{name}"))
+}
 
 /// The last run of a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +132,7 @@ impl<T: Transport> TaskSchedulerClient<T> {
             // A server that repeats a page would be asked for ever.
             let progressed = !response.names.is_empty() && response.start_index != start;
             names.extend(response.names);
+            check_entries(operation, names.len())?;
             match response.hresult {
                 hresult::S_OK => return Ok(names),
                 hresult::S_FALSE if progressed => start = response.start_index,
@@ -208,14 +220,23 @@ impl<T: Transport> TaskSchedulerClient<T> {
         now: SystemTime,
     ) -> Result<(Vec<TaskOverview>, Vec<TaskFailure>)> {
         let (mut tasks, mut failures) = (Vec::new(), Vec::new());
-        let mut folders = vec![path.to_owned()];
-        while let Some(folder) = folders.pop() {
+        let mut folders = vec![(path.to_owned(), 0)];
+        let mut count = 0;
+        while let Some((folder, depth)) = folders.pop() {
             let prefix = folder.trim_end_matches('\\');
-            if let Some(names) = tolerate(&folder, self.folders(&folder).await, &mut failures)? {
-                folders.extend(names.iter().rev().map(|name| format!(r"{prefix}\{name}")));
+            let names = tolerate(&folder, self.folders(&folder).await, &mut failures)?.unwrap_or_default();
+            if depth == MAX_DEPTH && !names.is_empty() {
+                return Err(Error::Protocol(format!("folders more than {MAX_DEPTH} deep")));
             }
-            for name in tolerate(&folder, self.tasks(&folder, flags).await, &mut failures)?.unwrap_or_default() {
-                let path = format!(r"{prefix}\{name}");
+            count += names.len();
+            for name in names.iter().rev() {
+                folders.push((path_of(prefix, name)?, depth + 1));
+            }
+            let names = tolerate(&folder, self.tasks(&folder, flags).await, &mut failures)?.unwrap_or_default();
+            count += names.len();
+            check_entries("the tree of folders", count)?;
+            for name in names {
+                let path = path_of(prefix, &name)?;
                 let task = self.overview(&path, now).await;
                 tasks.extend(tolerate(&path, task, &mut failures)?);
             }

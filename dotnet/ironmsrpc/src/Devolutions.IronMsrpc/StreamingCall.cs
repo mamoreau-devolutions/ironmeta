@@ -89,31 +89,40 @@ public sealed class StreamingCall : IAsyncDisposable
         return stub.ToArray();
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         if (!_isSent)
         {
+            // Not waited for: a server that stopped reading holds up the write in progress.
             _isSent = true;
-            await _writing.ConfigureAwait(false);
-            IReadOnlyList<byte[]> rest;
-            try
-            {
-                rest = _client.Fragment(_request, default, isLast: true);
-            }
-            catch (RpcException)
-            {
-                // The connection failed.
-                rest = [];
-            }
-
-            _ = _client.WriteAsync(rest, release: true);
+            _ = EndRequestAsync();
         }
 
         if (!_isDone)
         {
+            // It is told once the request has ended.
             _isDone = true;
             _client.Abandon(_request.CallId);
         }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private async Task EndRequestAsync()
+    {
+        await _writing.ConfigureAwait(false);
+        IReadOnlyList<byte[]> rest;
+        try
+        {
+            rest = _client.Fragment(_request, default, isLast: true);
+        }
+        catch (RpcException)
+        {
+            // The connection failed.
+            rest = [];
+        }
+
+        await _client.WriteAsync(rest, release: true).ConfigureAwait(false);
     }
 
     private async Task SendAsync(ReadOnlyMemory<byte> stub, bool isLast, CancellationToken cancellationToken)

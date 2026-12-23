@@ -166,6 +166,18 @@ fn arrays() {
     assert_eq!(render(0x81, &[]), [""]);
 }
 
+/// An element with much content that gives nothing, repeated for each item of an array: the time went with the
+/// product of both, and nothing counted it.
+#[test]
+fn content_that_gives_nothing() {
+    // Empty texts, then the array.
+    let mut content = [0x05, 1, 0, 0].repeat(2000);
+    content.extend([0x0D, 0, 0, 0x84]);
+    let event = template(&element("E", &content), &[(0x84, &[0; 60_000])]);
+    let refused = parse_binxml(&event).unwrap_err().to_string();
+    assert!(refused.contains("too large"), "{refused}");
+}
+
 /// Text that is not that of XML is escaped, or replaced.
 #[test]
 fn escapes() {

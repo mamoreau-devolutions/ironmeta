@@ -124,6 +124,16 @@ public class DcomServerTests
         Assert.Equal([second.Oid], server.PingedOids);
     }
 
+    /// <summary>The end of the client waited for a call on an object resolver that never answers, for ever.</summary>
+    [Fact]
+    public async Task EndsWithoutTheObjectResolver()
+    {
+        var dcom = new DcomClient("server", new RpcConnectionOptions { Connector = new SilentNetwork() });
+        var activation = dcom.ActivateAsync(ClsidAdder, IidAdder);
+        await dcom.DisposeAsync().AsTask().WaitAsync(EchoService.Limit);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => activation.WaitAsync(EchoService.Limit));
+    }
+
     [Fact]
     public async Task ObjectsThatReturnObjects()
     {
@@ -379,7 +389,14 @@ public class DcomServerTests
         }
     }
 
-    /// <summary>A clock that the test moves.</summary>
+    /// <summary>A server that takes connections, and says nothing.</summary>
+    private sealed class SilentNetwork : IStreamConnector
+    {
+        public ValueTask<ConnectedStream> ConnectAsync(
+            string host, int port, CancellationToken cancellationToken = default) =>
+            new(new ConnectedStream(DuplexStream.Create().Client));
+    }
+
     /// <summary>Connections in memory to a server, which the test can cut.</summary>
     private sealed class Network(DcomServer server, bool isAuthenticating = false) : IStreamConnector
     {

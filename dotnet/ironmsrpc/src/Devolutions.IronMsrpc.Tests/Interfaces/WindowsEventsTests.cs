@@ -262,6 +262,20 @@ public class WindowsEventsTests
             Assert.Contains(message, Assert.Throws<WireFormatException>(() => BinXml.Decode(bytes)).Message);
     }
 
+    /// <summary>
+    /// An element with much content that gives nothing, repeated for each item of an array: an event of 70 KB took
+    /// seconds, and a larger one minutes.
+    /// </summary>
+    [Fact]
+    public void ContentThatGivesNothing()
+    {
+        // Empty texts, then the array.
+        byte[] content = [.. Enumerable.Repeat<byte[]>([0x05, 1, 0, 0], 2000).SelectMany(b => b), 0x0D, 0, 0, 0x84];
+        var bytes = Template(Element("E", content), (0x84, new byte[60_000]));
+        var error = Assert.Throws<WireFormatException>(() => BinXml.Decode(bytes));
+        Assert.Contains("too large", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AResultSet()
     {

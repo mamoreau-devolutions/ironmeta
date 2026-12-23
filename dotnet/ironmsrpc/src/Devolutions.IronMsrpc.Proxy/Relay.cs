@@ -42,6 +42,15 @@ public sealed class Relay
     /// <summary>The most that is held for the filter on a connection, all its calls together.</summary>
     internal const int MaxHeld = 4 * MaxHeldStub;
 
+    /// <summary>
+    /// The most calls followed at a time. Each takes memory besides what is held of it, and a client may start calls that the
+    /// server never sees, or never answers.
+    /// </summary>
+    internal const int MaxCalls = 4096;
+
+    /// <summary>The most binds and alter_contexts that wait for their answer. Clients send one at a time.</summary>
+    internal const int MaxOffers = 32;
+
     private const int ObjectSize = 16;
 
     private readonly RpcFilter _filter;
@@ -169,6 +178,11 @@ public sealed class Relay
         };
         if (_filter.OnBind(info))
         {
+            if (_offers.Count >= MaxOffers)
+            {
+                throw new WireFormatException("too many binds without an answer");
+            }
+
             _offers.Add(pdu.CallId, new Offer(bind.Contexts, !isAlterContext, pdu.Auth));
             return new RelayOutput { ToServer = [bytes] };
         }
@@ -268,6 +282,11 @@ public sealed class Relay
         switch (call.State)
         {
             case CallState.Forwarded:
+                if (pdu.IsLastFragment && call.IsMaybe)
+                {
+                    Forget(pdu.CallId);
+                }
+
                 return new RelayOutput { ToServer = [bytes] };
             case CallState.Dropped:
                 return pdu.IsLastFragment ? EndDropped(pdu.CallId, call) : new RelayOutput();
@@ -292,6 +311,11 @@ public sealed class Relay
         }
 
         Forget(pdu.CallId);
+        if (_calls.Count >= MaxCalls)
+        {
+            throw new WireFormatException("too many calls without an answer");
+        }
+
         var level = LevelOf(pdu);
         var isBound = _contexts.TryGetValue(request.ContextId, out var context);
         var call = new Call(new RequestInfo
@@ -304,7 +328,10 @@ public sealed class Relay
             Object = request.Object,
             AuthLevel = level,
             Visibility = VisibilityOf(level),
-        });
+        })
+        {
+            IsMaybe = pdu.Flags.HasFlag(PfcFlags.Maybe),
+        };
         _calls.Add(pdu.CallId, call);
         if (call.Info.Visibility != StubVisibility.Sealed && _filter.WantsStub(call.Info))
         {
@@ -371,12 +398,19 @@ public sealed class Relay
             };
         }
 
-        _calls.Add(info.CallId, new Call(info) { State = CallState.Forwarded });
-        return new RelayOutput { ToServer = verdict.Stub is null ? call.Fragments : Fragment(info, verdict.Stub) };
+        if (!call.IsMaybe)
+        {
+            _calls.Add(info.CallId, new Call(info) { State = CallState.Forwarded });
+        }
+
+        return new RelayOutput
+        {
+            ToServer = verdict.Stub is null ? call.Fragments : Fragment(info, verdict.Stub, call.IsMaybe),
+        };
     }
 
     /// <summary>The fragments of an unprotected request.</summary>
-    private List<byte[]> Fragment(RequestInfo info, byte[] stub)
+    private List<byte[]> Fragment(RequestInfo info, byte[] stub, bool isMaybe)
     {
         var header = PduHeader.RequestSize + (info.Object is null ? 0 : ObjectSize);
         var size = Math.Max(_maxServerFragment - header, ObjectSize);
@@ -394,7 +428,9 @@ public sealed class Relay
             };
             fragments.Add(new RpcPdu(info.CallId, request)
             {
-                Flags = (offset == 0 ? PfcFlags.FirstFragment : 0) | (remaining <= size ? PfcFlags.LastFragment : 0),
+                Flags = (offset == 0 ? PfcFlags.FirstFragment : 0)
+                    | (remaining <= size ? PfcFlags.LastFragment : 0)
+                    | (isMaybe ? PfcFlags.Maybe : 0),
             }.Encode());
         }
 
@@ -483,6 +519,9 @@ public sealed class Relay
         public RequestInfo Info => info;
 
         public CallState State { get; set; }
+
+        /// <summary>The client wants no answer, and gets none: nothing is followed after the request.</summary>
+        public bool IsMaybe { get; init; }
 
         public List<byte[]> Fragments { get; } = [];
 

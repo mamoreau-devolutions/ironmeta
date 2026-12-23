@@ -15,7 +15,7 @@ mod pending;
 mod transport;
 
 pub use client::{RpcClient, StreamingCall, StreamingResponse, default_network_client, sspi_binder, sspi_binder_with};
-pub use error::{Error, Result};
+pub use error::{Error, MAX_ENTRIES, Result, check_entries};
 #[cfg(feature = "smb")]
 pub use ironsmb_tokio as smb;
 pub use transport::{

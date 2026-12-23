@@ -36,6 +36,58 @@ public class RelayTests
         Assert.InRange(sent, Relay.MaxHeld - 70_000, Relay.MaxHeld);
     }
 
+    /// <summary>
+    /// Calls that the server never sees, or never answers, and binds without an answer: each is small, and there was no end
+    /// to them.
+    /// </summary>
+    [Fact]
+    public void WhatIsFollowedIsBounded()
+    {
+        foreach (var (filter, flags) in new (RpcFilter, PfcFlags)[]
+        {
+            (new RpcPolicy().AllowInterface(A).CreateFilter(), PfcFlags.FirstFragment),
+            (new Inspector(), PfcFlags.FirstFragment),
+            (new RpcFilter(), PfcFlags.SingleFragment),
+        })
+        {
+            var relay = new Relay(filter);
+            for (var i = 0u; i < Relay.MaxCalls; i++)
+            {
+                relay.FromClient(Fragment(i, flags, []));
+            }
+
+            // The calls in progress go on.
+            relay.FromClient(Fragment(0, PfcFlags.LastFragment, []));
+            relay.FromClient(Fragment(0, flags, []));
+            Assert.Throws<WireFormatException>(() => relay.FromClient(Fragment(Relay.MaxCalls, flags, [])));
+        }
+
+        var bound = new Relay(new RpcFilter());
+        for (var i = 0u; i < Relay.MaxOffers; i++)
+        {
+            bound.FromClient(new RpcPdu(i, Offer(PacketType.AlterContext, (0, A))).Encode());
+        }
+
+        Assert.Throws<WireFormatException>(
+            () => bound.FromClient(new RpcPdu(Relay.MaxOffers, Offer(PacketType.AlterContext, (0, A))).Encode()));
+    }
+
+    /// <summary>A call without an answer was followed for as long as the connection.</summary>
+    [Fact]
+    public void ACallThatWantsNoAnswerIsForgotten()
+    {
+        const PfcFlags maybe = PfcFlags.Maybe;
+        foreach (var filter in new[] { new RpcFilter(), new Inspector() })
+        {
+            var relay = new Relay(filter);
+            relay.FromClient(Fragment(1, PfcFlags.FirstFragment | maybe, [1]));
+            Assert.Equal(1, relay.CallCount);
+            Assert.NotEmpty(relay.FromClient(Fragment(1, PfcFlags.LastFragment | maybe, [2])).ToServer);
+            Assert.NotEmpty(relay.FromClient(Fragment(2, PfcFlags.SingleFragment | maybe, [3])).ToServer);
+            Assert.Equal((0, 0), (relay.CallCount, relay.Held));
+        }
+    }
+
     [Fact]
     public void WhatIsForwardedIsNoLongerHeld()
     {

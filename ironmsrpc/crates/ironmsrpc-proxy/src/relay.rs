@@ -70,6 +70,13 @@ pub struct Output {
     pub close: bool,
 }
 
+/// The most calls followed at a time. Each takes memory besides what is held of it, and a client may start calls that
+/// the server never sees, or never answers.
+const MAX_CALLS: usize = 4096;
+
+/// The most binds and alter_contexts that wait for their answer. Clients send one at a time.
+const MAX_OFFERS: usize = 32;
+
 #[derive(Debug, Clone, Copy)]
 struct Context {
     interface: SyntaxId,
@@ -269,6 +276,9 @@ impl<F: Filter> Relay<F> {
                         close: false,
                     });
                 }
+                if self.offers.len() >= MAX_OFFERS {
+                    return Err(RelayError::Protocol(String::from("too many binds without an answer")));
+                }
                 let auth = decoded.auth.as_ref().map(|a| (a.context_id, a.auth_type, a.auth_level));
                 self.offers.insert(
                     call_id,
@@ -340,6 +350,18 @@ impl<F: Filter> Relay<F> {
     }
 
     fn request(&mut self, bytes: &[u8], pdu: &Pdu, request: &Request) -> RelayResult<Output> {
+        let output = self.request_part(bytes, pdu, request)?;
+        // The client wants no answer, and gets none: nothing is followed after the request.
+        if pdu.is_last_frag()
+            && pdu.flags.contains(PfcFlags::MAYBE)
+            && matches!(self.calls.get(&pdu.call_id), Some(CallState::Forwarded { .. }))
+        {
+            self.forget(pdu.call_id);
+        }
+        Ok(output)
+    }
+
+    fn request_part(&mut self, bytes: &[u8], pdu: &Pdu, request: &Request) -> RelayResult<Output> {
         let call_id = pdu.call_id;
         if pdu.is_first_frag() {
             if matches!(self.calls.get(&call_id), Some(CallState::Holding { .. })) {
@@ -351,6 +373,9 @@ impl<F: Filter> Relay<F> {
                 return Err(RelayError::Protocol(format!("call ID {call_id} is in use")));
             }
             self.forget(call_id);
+            if self.calls.len() >= MAX_CALLS {
+                return Err(RelayError::Protocol(String::from("too many calls without an answer")));
+            }
             let context = self.contexts.get(&request.context_id).copied();
             let level = self.level(pdu);
             let info = RequestInfo {
@@ -424,7 +449,14 @@ impl<F: Filter> Relay<F> {
                     _ => &stub[..],
                 };
                 let verdict = self.filter.on_request(&info, Some(data));
-                Ok(self.apply(verdict, info, Some(fragments))?.unwrap_or_default())
+                let rewritten = matches!(verdict, Verdict::Rewrite(_));
+                let mut output = self.apply(verdict, info, Some(fragments))?.unwrap_or_default();
+                if rewritten && pdu.flags.contains(PfcFlags::MAYBE) {
+                    for flags in output.to_server.iter_mut().filter_map(|fragment| fragment.get_mut(3)) {
+                        *flags |= PfcFlags::MAYBE.bits();
+                    }
+                }
+                Ok(output)
             }
             None => Err(RelayError::Protocol(format!(
                 "request fragment of unknown call {call_id}"
@@ -946,6 +978,57 @@ mod tests {
             stub_data: stub.to_vec(),
         };
         encode_vec(&Pdu::new(call_id, PduBody::Request(request)).with_flags(flags)).unwrap()
+    }
+
+    /// Calls that the server never sees, or never answers, and binds without an answer: each is small, and there was no
+    /// end to them.
+    #[test]
+    fn what_is_followed_is_bounded() {
+        fn fill<F: Filter>(filter: F, flags: PfcFlags) {
+            let mut relay = Relay::new(filter);
+            let max = u32::try_from(MAX_CALLS).unwrap();
+            for call_id in 0..max {
+                relay.from_client(&fragment(call_id, flags, b"")).unwrap();
+            }
+            // The calls in progress go on.
+            relay.from_client(&fragment(0, PfcFlags::LAST_FRAG, b"")).unwrap();
+            relay.from_client(&fragment(0, flags, b"")).unwrap();
+            assert!(relay.from_client(&fragment(max, flags, b"")).is_err());
+        }
+        fill(crate::Policy::new().allow_interface(A), PfcFlags::FIRST_FRAG);
+        fill(Seen::default(), PfcFlags::FIRST_FRAG);
+        fill(crate::AllowAll, PfcFlags::SINGLE_FRAG);
+
+        let mut relay = Relay::new(crate::AllowAll);
+        let max = u32::try_from(MAX_OFFERS).unwrap();
+        for call_id in 0..max {
+            relay.from_client(&alter_pdu(call_id, &[(0, A)])).unwrap();
+        }
+        assert!(relay.from_client(&alter_pdu(max, &[(0, A)])).is_err());
+    }
+
+    /// A call without an answer was followed for as long as the connection.
+    #[test]
+    fn a_call_that_wants_no_answer_is_forgotten() {
+        fn send<F: Filter>(filter: F) {
+            let mut relay = Relay::new(filter);
+            let maybe = PfcFlags::MAYBE;
+            relay
+                .from_client(&fragment(1, PfcFlags::FIRST_FRAG | maybe, b"a"))
+                .unwrap();
+            assert_eq!(relay.calls.len(), 1);
+            let last = relay
+                .from_client(&fragment(1, PfcFlags::LAST_FRAG | maybe, b"b"))
+                .unwrap();
+            assert!(!last.to_server.is_empty());
+            let whole = relay
+                .from_client(&fragment(2, PfcFlags::SINGLE_FRAG | maybe, b"c"))
+                .unwrap();
+            assert!(!whole.to_server.is_empty());
+            assert!(relay.calls.is_empty() && relay.held == 0);
+        }
+        send(crate::AllowAll);
+        send(Seen::default());
     }
 
     /// A cancel leaves a held call as it is, and follows it; an orphaned one is dropped, and ends a connection whose

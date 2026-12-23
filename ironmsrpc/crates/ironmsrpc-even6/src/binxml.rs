@@ -414,6 +414,9 @@ impl Instance<'_, '_> {
                 return Ok(());
             }
         }
+        // What it is made of takes time, even where it gives nothing: here once, and its content for each item.
+        let attribute_items: usize = definition.attributes.iter().map(|(_, items)| 1 + items.len()).sum();
+        spend(self.left, definition.children.len() + attribute_items)?;
         let mut repeated = 1;
         let mut content = Vec::with_capacity(definition.children.len());
         for item in &definition.children {
@@ -438,7 +441,7 @@ impl Instance<'_, '_> {
         }
         for index in 0..repeated {
             let attributes_len: usize = attributes.iter().map(|(n, v)| n.len() + v.len() + 16).sum();
-            spend(self.left, definition.name.len() + attributes_len)?;
+            spend(self.left, definition.name.len() + attributes_len + content.len())?;
             let mut children = Vec::new();
             for (item, value) in definition.children.iter().zip(&mut content) {
                 let text = match (item, value) {

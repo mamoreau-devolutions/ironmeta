@@ -2,7 +2,7 @@
 
 use ironmsrpc_core::EncodeResult;
 use ironmsrpc_ndr::{ContextHandle, NdrSyntax, RpcSid};
-use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
+use ironmsrpc_tokio::{Error, Result, RpcClient, Transport, check_entries};
 
 use crate::password::{EncryptedPassword, UserPassword};
 use crate::stubs::{
@@ -112,6 +112,7 @@ impl<T: Transport> SamClient<T> {
             let response = EnumerationResponse::from_stub(syntax, &response)?;
             let progressed = !response.entries.is_empty();
             entries.extend(response.entries);
+            check_entries(operation, entries.len())?;
             match response.status {
                 status::SUCCESS => return Ok(entries),
                 // Without a new context, the server would send the same page for ever.

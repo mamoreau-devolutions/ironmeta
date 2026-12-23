@@ -1071,3 +1071,22 @@ fn an_authentication_cut_short_is_refused() {
     let response = Pdu::new(1, PduBody::AlterContextResponse(response));
     assert!(binder.step(&server_pdu(response)).is_err());
 }
+
+/// A token that comes after the last leg goes to no provider: it is an error of the server.
+#[test]
+fn an_authentication_that_goes_on_is_refused() {
+    let provider = MockProvider::new(
+        AuthType::GSS_NEGOTIATE,
+        vec![(b"", b"AP-REQ", false), (b"AP-REP", b"MIC", true)],
+    );
+    let mut binder = Binder::with_security(BindConfig::new(vec![IFACE_A]), Box::new(provider)).unwrap();
+    binder.start().unwrap();
+    let ack =
+        Pdu::new(1, PduBody::BindAck(bind_ack(accept_ndr64()))).with_auth(auth(AuthType::GSS_NEGOTIATE, b"AP-REP"));
+    assert!(matches!(binder.step(&server_pdu(ack)).unwrap(), BindStep::Send(_)));
+    let response = bind_ack(vec![ContextResult::accepted(NDR64)]);
+    let response =
+        Pdu::new(1, PduBody::AlterContextResponse(response)).with_auth(auth(AuthType::GSS_NEGOTIATE, b"MORE"));
+    let refused = binder.step(&server_pdu(response)).unwrap_err().to_string();
+    assert!(refused.contains("after its end"), "{refused}");
+}

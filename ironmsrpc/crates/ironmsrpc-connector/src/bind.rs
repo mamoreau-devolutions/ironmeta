@@ -275,6 +275,11 @@ impl Binder {
                 Err(ConnectorError::protocol("the bind_ack has no authentication token"))
             };
         }
+        if self.authenticated {
+            return Err(ConnectorError::protocol(
+                "the server goes on with the authentication after its end",
+            ));
+        }
         let output = security_step(security.as_mut(), Some(&server_token), network).await?;
         self.authenticated = output.complete;
         if output.token.is_empty() {

@@ -27,6 +27,9 @@ public sealed class DcomClient : IAsyncDisposable
     private readonly SemaphoreSlim _resolving = new(1);
     private RpcClient? _resolver;
 
+    /// <summary>Ends the call on the object resolver that is in progress, whose server may never answer.</summary>
+    private readonly CancellationTokenSource _closing = new();
+
     /// <summary>The connections that live objects share, by OXID, guarded by itself.</summary>
     private readonly Dictionary<ulong, Exporter> _exporters = [];
     private bool _isDisposed;
@@ -162,6 +165,7 @@ public sealed class DcomClient : IAsyncDisposable
             _exporters.Clear();
         }
 
+        await _closing.CancelAsync().ConfigureAwait(false);
         await _pinger.DisposeAsync().ConfigureAwait(false);
         foreach (var exporter in exporters)
         {
@@ -337,6 +341,21 @@ public sealed class DcomClient : IAsyncDisposable
     /// opens again.
     /// </summary>
     private async Task<byte[]> CallResolverAsync(
+        SyntaxId syntax, ushort opnum, byte[] stub, CancellationToken cancellationToken)
+    {
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
+        try
+        {
+            return await CallResolverCoreAsync(syntax, opnum, stub, ending.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+            when (_closing.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(DcomClient));
+        }
+    }
+
+    private async Task<byte[]> CallResolverCoreAsync(
         SyntaxId syntax, ushort opnum, byte[] stub, CancellationToken cancellationToken)
     {
         await _resolving.WaitAsync(cancellationToken).ConfigureAwait(false);

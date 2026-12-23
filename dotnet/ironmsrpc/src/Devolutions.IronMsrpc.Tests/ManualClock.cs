@@ -64,6 +64,33 @@ internal sealed class ManualClock : TimeProvider
         }
     }
 
+    /// <summary>
+    /// Moves on from timer to timer until <paramref name="task"/> ends, but only while <paramref name="count"/> of them
+    /// run: that is when the task pauses, and not when it waits for something else, however long that takes.
+    /// </summary>
+    public async Task AdvancePausesUntilAsync(Task task, int count)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (!task.IsCompleted)
+        {
+            Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(60), "the task does not end");
+            TimeSpan? next;
+            lock (_gate)
+            {
+                next = _timers.Count < count ? null : TimeSpan.FromTicks(_timers.Min(timer => timer.Due) - _now);
+            }
+
+            if (next is { } time)
+            {
+                Advance(time);
+            }
+            else
+            {
+                await Task.Delay(1);
+            }
+        }
+    }
+
     /// <summary>Moves on to the next timer that is due, or to the end.</summary>
     private Timer? TakeNext(long end)
     {

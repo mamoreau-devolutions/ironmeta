@@ -240,6 +240,19 @@ public class ClientTests
         await altering.WaitAsync(Soon);
     }
 
+    /// <summary>A server that stopped reading: the end of the call waited for it, for ever.</summary>
+    [Fact]
+    public async Task AStreamingCallEndsWithoutTheServer()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync(new BindConfig(InterfaceA));
+        await using var closingServer = server;
+        var call = await client.StartCallAsync(InterfaceA, 3);
+        using var canceled = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.SendAsync(new byte[1 << 20], canceled.Token));
+        await call.DisposeAsync().AsTask().WaitAsync(Soon);
+        await client.DisposeAsync().AsTask().WaitAsync(Soon);
+    }
+
     [Fact]
     public async Task StreamingCalls()
     {

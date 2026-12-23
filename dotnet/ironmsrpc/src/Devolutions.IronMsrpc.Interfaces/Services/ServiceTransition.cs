@@ -49,19 +49,24 @@ internal sealed class ServiceTransition
     private static readonly TimeSpan ShortestPause = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(1);
 
+    private readonly TimeProvider _clock;
     private readonly CancellationToken _cancellationToken;
     private string _step = "the first call";
 
-    private ServiceTransition(CancellationToken cancellationToken) => _cancellationToken = cancellationToken;
+    private ServiceTransition(TimeProvider clock, CancellationToken cancellationToken) =>
+        (_clock, _cancellationToken) = (clock, cancellationToken);
 
     /// <summary>Runs something with a time limit, whose error tells what was waited for.</summary>
     /// <exception cref="TimeoutException">The time is over.</exception>
     public static async Task<T> RunAsync<T>(
-        TimeSpan timeout, Func<ServiceTransition, Task<T>> action, CancellationToken cancellationToken)
+        TimeSpan timeout,
+        TimeProvider clock,
+        Func<ServiceTransition, Task<T>> action,
+        CancellationToken cancellationToken)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(timeout);
-        var transition = new ServiceTransition(limit.Token);
+        using var time = new CancellationTokenSource(timeout, clock);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, time.Token);
+        var transition = new ServiceTransition(clock, limit.Token);
         try
         {
             return await action(transition).ConfigureAwait(false);
@@ -88,7 +93,7 @@ internal sealed class ServiceTransition
         }
         catch (Exception)
         {
-            await RecoverAsync(stopped).ConfigureAwait(false);
+            await RecoverAsync(stopped, _clock).ConfigureAwait(false);
             throw;
         }
 
@@ -122,7 +127,7 @@ internal sealed class ServiceTransition
         }
         catch (Exception)
         {
-            await RecoverAsync(stopped).ConfigureAwait(false);
+            await RecoverAsync(stopped, _clock).ConfigureAwait(false);
             throw;
         }
     }
@@ -150,7 +155,7 @@ internal sealed class ServiceTransition
             }
 
             isStarted |= status.State != ServiceState.Stopped;
-            await Task.Delay(pace.Next(status), _cancellationToken).ConfigureAwait(false);
+            await Task.Delay(pace.Next(status), _clock, _cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -161,10 +166,10 @@ internal sealed class ServiceTransition
     /// <summary>
     /// Starts again what had stopped, as well as that goes. The error to report is the one that led here.
     /// </summary>
-    private static async Task RecoverAsync(Stack<RemoteService> stopped)
+    private static async Task RecoverAsync(Stack<RemoteService> stopped, TimeProvider clock)
     {
-        using var limit = new CancellationTokenSource(RecoveryTimeout);
-        var transition = new ServiceTransition(limit.Token);
+        using var limit = new CancellationTokenSource(RecoveryTimeout, clock);
+        var transition = new ServiceTransition(clock, limit.Token);
         try
         {
             // One that did not stop in time may still do so. It must not hold up those that it does not concern.
@@ -188,7 +193,7 @@ internal sealed class ServiceTransition
                 }
 
                 left = later;
-                await Task.Delay(RecoveryPause, limit.Token).ConfigureAwait(false);
+                await Task.Delay(RecoveryPause, clock, limit.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -281,7 +286,7 @@ internal sealed class ServiceTransition
                 isAsked = await AskToStopAsync(service).ConfigureAwait(false);
             }
 
-            await Task.Delay(pace.Next(status), _cancellationToken).ConfigureAwait(false);
+            await Task.Delay(pace.Next(status), _clock, _cancellationToken).ConfigureAwait(false);
         }
     }
 

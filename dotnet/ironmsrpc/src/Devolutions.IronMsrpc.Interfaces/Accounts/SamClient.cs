@@ -23,6 +23,9 @@ public sealed class SamClient(RpcClient rpc)
     /// <summary>How many accounts a page of display information may have.</summary>
     private const uint DisplayPage = 1000;
 
+    /// <summary>The most entries of an enumeration: a server could otherwise send more for ever.</summary>
+    private const int MaxEntries = 1 << 20;
+
     /// <summary>Far more pages than a server has: one that sends more would never stop.</summary>
     private const int MaxDisplayPages = 1 << 20;
 
@@ -542,6 +545,10 @@ public sealed class SamClient(RpcClient rpc)
         {
             var page = await getPage(context).ConfigureAwait(false);
             entries.AddRange(page.Entries ?? []);
+            if (entries.Count > MaxEntries)
+            {
+                throw new WireFormatException($"{operation} did not end after {MaxEntries} entries");
+            }
 
             // Without entries or a new context, the server would send the same page for ever.
             var hasProgressed = page.Entries is { Length: > 0 } && page.Context != context;
