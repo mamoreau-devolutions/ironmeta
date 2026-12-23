@@ -323,6 +323,34 @@ async fn compression() {
     echo(&client, lines.as_bytes()).await;
 }
 
+/// Input in many small writes while the output comes: OpenSSH for Windows hangs in some runs, this server must not.
+#[tokio::test]
+async fn small_writes_and_output_at_once() {
+    const LINES: usize = 20_000;
+    let Some(server) = Sshd::start("", async |_| {}).await else {
+        return;
+    };
+    for _ in 0..5 {
+        let client = server.login().await;
+        let mut channel = client.open_session().await.unwrap();
+        channel.exec("grep ironssh").await.unwrap();
+        let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+        let writing = tokio::spawn(async move {
+            for i in 0..LINES {
+                writer
+                    .write_all(format!("line {i} ironssh\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            writer.shutdown().await.unwrap();
+        });
+        let mut output = String::new();
+        limited(reader.read_to_string(&mut output)).await.unwrap();
+        writing.await.unwrap();
+        assert_eq!(output.lines().count(), LINES);
+    }
+}
+
 // ---- Certificates ----
 
 /// Certificates of this library and of `ssh-keygen`, and those that the server must refuse.

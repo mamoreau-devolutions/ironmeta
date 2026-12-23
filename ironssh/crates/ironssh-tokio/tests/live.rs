@@ -169,16 +169,12 @@ async fn stream_write_and_read_concurrently() {
     let mut channel = client.open_session().await.expect("open");
     channel.exec("findstr ironssh").await.expect("exec");
     let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
-    // About 390 KB. With larger inputs (1 MB), Windows OpenSSH 9.5 running findstr intermittently loses the
-    // output past about 640 KB and never closes the channel, OpenSSH's own client included.
-    const LINES: usize = 20_000;
+    // Windows OpenSSH 9.5 hangs for good in some runs, for OpenSSH's own client too, once 128 KiB of output wait while it still
+    // has input: this stays below. `openssh_server.rs` and `scripted.rs` have the larger exchanges.
+    const LINES: usize = 5000;
     let writer = tokio::spawn(async move {
-        for i in 0..LINES {
-            writer
-                .write_all(format!("line {i} ironssh\r\n").as_bytes())
-                .await
-                .expect("write");
-        }
+        let lines: String = (0..LINES).map(|i| format!("line {i} ironssh\r\n")).collect();
+        writer.write_all(lines.as_bytes()).await.expect("write");
         writer.shutdown().await.expect("shutdown");
     });
     let mut output = Vec::new();
