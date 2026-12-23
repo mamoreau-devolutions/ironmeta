@@ -286,8 +286,11 @@ impl CredSspAcceptor {
         for part in encryption::decode_all(body).map_err(error)? {
             let mut records = part.signature.to_vec();
             records.extend_from_slice(part.sealed);
-            let mut plain = self.sealing()?.open(&records)?;
-            plain.truncate(part.plain_length);
+            let plain = self.sealing()?.open(&records)?;
+            // The length is not protected, unlike the records.
+            if plain.len() != part.plain_length {
+                return Err("a CredSSP part does not have the length that it says".to_owned());
+            }
             envelope.extend_from_slice(&plain);
         }
         Ok(envelope)
