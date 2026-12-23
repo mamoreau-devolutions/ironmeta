@@ -4,16 +4,19 @@
 
 mod common;
 
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::time::Duration;
 
 use common::Compat;
 use common::server::{PASSWORD, USER, config as server_config};
 use ironssh_async::{
-    Client, Config, Credentials, FileAttributes, HostKeyPolicy, NoNetwork, OpenFlags, SftpClient, StatusCode,
+    ChannelEvent, Client, Config, Credentials, FileAttributes, HostKeyPolicy, NoNetwork, OpenFlags, SftpClient,
+    StatusCode,
 };
 use ironssh_connector::{ChannelId, ServerConfig, ServerConnector, ServerEvent};
 use ironssh_sftp::{Hello, PacketReader, Request, Response, packet_type};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 
 async fn connect<H>(handler: H) -> Client
@@ -323,7 +326,7 @@ async fn an_answer_nobody_takes() {
         Duration::ZERO
     })
     .await;
-    let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+    let mut context = Context::from_waker(core::task::Waker::noop());
     let mut open = Box::pin(client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1)));
     assert!(open.as_mut().poll(&mut context).is_pending());
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -435,4 +438,194 @@ async fn answers_a_server_does_not_read_are_bounded() {
     tokio::spawn(connection.run());
     let taken = server.await.unwrap();
     assert!(taken < MOST, "the client took {taken} bytes");
+}
+
+/// A slow link to the server: it takes a little, then nothing for a while.
+struct SlowWrites {
+    stream: DuplexStream,
+    pause: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl SlowWrites {
+    fn new(stream: DuplexStream) -> Self {
+        Self {
+            stream,
+            pause: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        }
+    }
+}
+
+impl AsyncRead for SlowWrites {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SlowWrites {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        core::task::ready!(self.pause.as_mut().poll(cx));
+        let written = core::task::ready!(Pin::new(&mut self.stream).poll_write(cx, &buf[..buf.len().min(4096)]));
+        self.pause
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_millis(20));
+        Poll::Ready(written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`].
+fn patient_server() -> SlowWrites {
+    let mut received = 0;
+    SlowWrites::new(scripted(server_config(), move |server, event| {
+        if let ServerEvent::Data { channel, data } = event {
+            received += data.len();
+            if received == UPLOAD {
+                server.send_data(channel, b"done").unwrap();
+            }
+        }
+        Duration::ZERO
+    }))
+}
+
+const UPLOAD: usize = 900_000;
+
+fn with_keepalives(most: u32) -> Config {
+    let mut config = Config::new(Credentials::password(USER, PASSWORD), HostKeyPolicy::AcceptAny);
+    config.keepalive_count_max = most;
+    config
+}
+
+/// Round 20 bug: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile.
+#[tokio::test]
+async fn keepalives_during_a_slow_upload() {
+    let (client, connection) = ironssh_async::connect(Compat(patient_server()), with_keepalives(3), &NoNetwork)
+        .await
+        .unwrap();
+    tokio::spawn(connection.run());
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("sink").await.unwrap();
+    channel.write(&vec![0; UPLOAD]).await.unwrap();
+    let mut answer = core::pin::pin!(tokio::time::timeout(Duration::from_secs(120), channel.next_event()));
+    let event = loop {
+        tokio::select! {
+            event = &mut answer => break event.expect("an answer"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => client.keepalive().await.expect("the server is there"),
+        }
+    };
+    assert_eq!(event, Some(ChannelEvent::Data(b"done".to_vec())));
+}
+
+/// Round 20 bug: the keepalives that a server owed counted against it, however much else it sent since.
+#[tokio::test]
+async fn a_server_that_sends_is_there() {
+    let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
+    let (more, mut wanted) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let mut server = ServerConnector::new(server_config()).unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let channel = 'started: loop {
+            while let Some(event) = server.poll_event() {
+                if let ServerEvent::Exec { channel, .. } = event {
+                    break 'started channel;
+                }
+            }
+            stream.write_all(&server.take_output()).await.unwrap();
+            let n = stream.read(&mut buf).await.unwrap();
+            server.receive(&buf[..n]).unwrap();
+        };
+        // From now on it only sends.
+        loop {
+            server.send_data(channel, b"more").unwrap();
+            stream.write_all(&server.take_output()).await.unwrap();
+            if wanted.recv().await.is_none() {
+                return;
+            }
+        }
+    });
+    let (client, connection) = ironssh_async::connect(Compat(client_end), with_keepalives(2), &NoNetwork)
+        .await
+        .unwrap();
+    tokio::spawn(connection.run());
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("busy").await.unwrap();
+    for _ in 0..6 {
+        let event = tokio::time::timeout(Duration::from_secs(60), channel.next_event()).await;
+        assert_eq!(event.unwrap(), Some(ChannelEvent::Data(b"more".to_vec())));
+        client.keepalive().await.expect("the server is there");
+        more.send(()).unwrap();
+    }
+}
+
+/// A stream that nothing can be written to; what the peer sent before it left can still be read.
+struct Unwritable(DuplexStream);
+
+impl AsyncRead for Unwritable {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Unwritable {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Round 20 bug: with the failed write went what the server had said before it hung up, such as why.
+#[tokio::test]
+async fn a_failed_write_leaves_the_reason_of_a_refusal() {
+    let (stream, mut server) = tokio::io::duplex(4096);
+    let mut payload = vec![1, 0, 0, 0, 12];
+    for text in ["too many connections", ""] {
+        payload.extend(u32::try_from(text.len()).unwrap().to_be_bytes());
+        payload.extend(text.as_bytes());
+    }
+    let padding = 4 + (8 - (5 + payload.len() + 4) % 8) % 8;
+    let mut hello = b"SSH-2.0-busy\r\n".to_vec();
+    hello.extend(u32::try_from(1 + payload.len() + padding).unwrap().to_be_bytes());
+    hello.push(u8::try_from(padding).unwrap());
+    hello.extend(payload);
+    hello.extend(vec![0; padding]);
+    server.write_all(&hello).await.unwrap();
+    drop(server);
+    let error = ironssh_async::connect(Compat(Unwritable(stream)), with_keepalives(3), &NoNetwork)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("too many connections"), "{error}");
+}
+
+/// Round 20 bug: an empty name, joined to its directory, is that directory again, so that a walk never ended.
+#[tokio::test]
+async fn an_empty_listed_name_is_an_error() {
+    let (sftp, _requests) = sftp(|request| {
+        let response = match request {
+            Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
+            Request::Readdir { .. } => Response::Name(vec![ironssh_sftp::NameEntry {
+                filename: String::new(),
+                longname: String::new(),
+                attrs: FileAttributes::default(),
+            }]),
+            _ => status(StatusCode::OK),
+        };
+        (response, 0, Duration::ZERO)
+    })
+    .await;
+    let listed = tokio::time::timeout(Duration::from_secs(20), sftp.read_dir("/")).await;
+    assert!(listed.expect("listed forever").is_err());
 }

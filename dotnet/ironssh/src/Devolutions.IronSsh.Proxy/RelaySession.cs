@@ -266,6 +266,13 @@ internal sealed class RelaySession(
             return;
         }
 
+        if (up.Side.IsTakingOutput())
+        {
+            // The keepalives wait behind what still goes out, which shows as well that the server is there.
+            _lastActivity = Stopwatch.GetTimestamp();
+            return;
+        }
+
         if (_unansweredKeepalives >= max)
         {
             throw new IOException($"no answer from the server to {_unansweredKeepalives} keepalives");

@@ -34,6 +34,38 @@ public class HuntTests
     }
 
     /// <summary>
+    /// Rust, round 20: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile. The server
+    /// says nothing until it has everything, which takes a few seconds.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeepalivesDuringASlowUpload(bool isProxy)
+    {
+        const int Length = 900_000;
+        var received = 0;
+        Stream Serve() => new SlowWrites(ScriptedServer.Start((server, e) =>
+        {
+            if (e is ServerEvent.ChannelData data && (received += data.Data.Length) == Length)
+            {
+                server.SendData(data.Channel, "done"u8);
+            }
+
+            return Task.FromResult(true);
+        }).Client);
+        var options = ClientFixture.Options();
+        options = options with
+        {
+            Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(400), KeepaliveCountMax = 3 },
+        };
+        var proxy = new Proxy.ProxyFixture { Upstream = () => Proxy.ProxyFixture.Inject(Serve(), options.Config) };
+        await using var client = isProxy ? await proxy.ConnectAsync() : await SshClient.ConnectAsync(Serve(), options);
+        using var channel = await client.StartAsync("sink");
+        await channel.StandardInput.WriteAsync(new byte[Length]).AsTask().WaitAsync(ClientFixture.Limit);
+        Assert.Equal("done"u8.ToArray(), await channel.StandardOutput.ReadBytesAsync(4));
+    }
+
+    /// <summary>
     /// The last output of a server that closes the channel while the program on this side still sends: the failed write
     /// dropped what was not read yet.
     /// </summary>

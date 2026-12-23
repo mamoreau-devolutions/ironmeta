@@ -17,12 +17,18 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// <summary>How long a side that is about to end may take for what is left, to write or to read.</summary>
     public static readonly TimeSpan TimeToFinish = TimeSpan.FromSeconds(5);
 
+    /// <summary>How much goes out in one write: its end shows that this side is still there.</summary>
+    private const int MaxWrite = 32 * 1024;
+
     private readonly byte[] _buffer = new byte[64 * 1024];
 
     /// <summary>What to write next. A write that goes on has its own list.</summary>
     private List<byte[]> _output = [];
     private long _queued;
     private long _inFlight;
+
+    /// <summary>Not 0 if something went out since <see cref="IsTakingOutput"/> last looked.</summary>
+    private int _hasWritten;
 
     private Task<int>? _reading;
     private Task? _writing;
@@ -41,6 +47,10 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     public RelaySide? Target { get; set; }
 
     private bool IsHeld => IsFull || Target is { IsFull: true };
+
+    /// <summary>Whether output is on its way to this side, and some of it went out since the last call.</summary>
+    public bool IsTakingOutput() =>
+        Interlocked.Exchange(ref _hasWritten, 0) != 0 && (_writing is { IsCompleted: false } || _output.Count != 0);
 
     public void Send(byte[] output)
     {
@@ -164,7 +174,11 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     {
         foreach (var data in output)
         {
-            await stream.WriteAsync(data).ConfigureAwait(false);
+            for (var written = 0; written < data.Length; written += MaxWrite)
+            {
+                await stream.WriteAsync(data.AsMemory(written, Math.Min(MaxWrite, data.Length - written))).ConfigureAwait(false);
+                Interlocked.Exchange(ref _hasWritten, 1);
+            }
         }
 
         await stream.FlushAsync().ConfigureAwait(false);

@@ -124,6 +124,7 @@ public sealed class LocalFileSystemTests : IDisposable
     [InlineData("/f:stream")]
     [InlineData("/.../x")]
     [InlineData("/.. /x")]
+    [InlineData("/NUL")]
     public void WindowsPathsStayUnderTheRoot(string path)
     {
         Skip.IfNot(OperatingSystem.IsWindows());

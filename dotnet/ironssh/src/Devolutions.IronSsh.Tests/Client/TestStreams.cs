@@ -87,3 +87,16 @@ internal sealed class SlowReads(Stream inner) : StubbornStream(inner)
         return await base.ReadAsync(buffer[..Math.Min(buffer.Length, 8192)], cancellationToken);
     }
 }
+
+/// <summary>A slow link: it takes a little, then nothing for a while.</summary>
+internal sealed class SlowWrites(Stream inner) : StubbornStream(inner)
+{
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        for (; buffer.Length > 0; buffer = buffer[Math.Min(buffer.Length, 4096)..])
+        {
+            await base.WriteAsync(buffer[..Math.Min(buffer.Length, 4096)], cancellationToken);
+            await Task.Delay(20, cancellationToken);
+        }
+    }
+}

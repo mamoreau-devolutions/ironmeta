@@ -44,6 +44,11 @@ pub(crate) enum Command {
         id: ChannelId,
         reply: Reply<()>,
     },
+    /// `closed` is dropped once the channel is closed, by either side.
+    Watch {
+        id: ChannelId,
+        closed: oneshot::Sender<()>,
+    },
     /// `tcpip-forward`: the reply is the bound port, and `incoming` gets the channels the server opens for it.
     ForwardRemote {
         address: String,
@@ -108,6 +113,10 @@ struct Driver<S> {
     globals: std::collections::VecDeque<Option<PendingForward>>,
     /// Keepalives sent since the server was last heard from.
     keepalives_unanswered: u32,
+    /// Something went out since the keepalive timer last looked.
+    has_written: bool,
+    /// Who waits for the end of a channel: dropped then.
+    closing: HashMap<ChannelId, Vec<oneshot::Sender<()>>>,
     /// Remote forwardings, with where their channels go.
     remote_listeners: RemoteForwards<mpsc::UnboundedSender<Incoming>>,
     /// Where forwarded agent channels go.
@@ -213,22 +222,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// [`LAST_WRITES`].
     async fn finish(&mut self) {
         self.collect_output();
-        let mut dropped = vec![0u8; 16 * 1024];
-        let mut reading = true;
-        let mut flush_due = true;
-        let last_writes = async {
-            while !self.out.is_empty() || flush_due {
-                tokio::select! {
-                    written = write_some(&mut self.writer, &mut self.out, &mut flush_due) => {
-                        if written.is_err() {
-                            return;
-                        }
-                    }
-                    read = self.reader.read(&mut dropped), if reading => reading = matches!(read, Ok(n) if n > 0),
-                }
-            }
-            let _ = self.writer.shutdown().await;
-        };
+        let last_writes = write_last(&mut self.reader, &mut self.writer, &mut self.out);
         let _ = tokio::time::timeout(LAST_WRITES, last_writes).await;
     }
 
@@ -261,6 +255,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn release_writes(&mut self) {
         let connector = &self.connector;
         let channels = &self.channels;
+        self.closing.retain(|id, _| channels.contains_key(id));
         self.writes.retain(|id, replies| {
             if !channels.contains_key(id) {
                 for reply in replies.drain(..) {
@@ -541,6 +536,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 };
                 let _ = reply.send(result);
             }
+            Command::Watch { id, closed } => {
+                if self.channels.contains_key(&id) {
+                    self.closing.entry(id).or_default().push(closed);
+                }
+            }
             Command::ForwardRemote {
                 address,
                 port,
@@ -607,6 +607,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         true
     }
+}
+
+/// Writes `out` at the end of a connection, and closes the stream. What still arrives is read and dropped, as the peer
+/// may write before it reads again.
+pub(crate) async fn write_last<R, W>(reader: &mut R, writer: &mut W, out: &mut Vec<u8>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut dropped = vec![0u8; 16 * 1024];
+    let mut reading = true;
+    let mut flush_due = true;
+    while !out.is_empty() || flush_due {
+        tokio::select! {
+            written = write_some(writer, out, &mut flush_due) => {
+                if written.is_err() {
+                    return;
+                }
+            }
+            read = reader.read(&mut dropped), if reading => reading = matches!(read, Ok(n) if n > 0),
+        }
+    }
+    let _ = writer.shutdown().await;
 }
 
 /// Writes some of `out`, or flushes once it is all written: on a buffered stream (a WebSocket, TLS) unflushed
@@ -731,6 +754,8 @@ pub(crate) async fn run<S>(
         sign_request: None,
         globals: std::collections::VecDeque::new(),
         keepalives_unanswered: 0,
+        has_written: false,
+        closing: HashMap::new(),
         remote_listeners: RemoteForwards::default(),
         remote_socket_listeners: HashMap::new(),
         agent_listener: None,
@@ -859,6 +884,11 @@ pub(crate) async fn run<S>(
                 keepalive_at = next_keepalive(tokio::time::Instant::now());
             }
             () = tokio::time::sleep_until(keepalive_at), if keepalive_interval.is_some() => {
+                keepalive_at = next_keepalive(tokio::time::Instant::now());
+                // The keepalives wait behind what still goes out, which shows as well that the server is there.
+                if core::mem::take(&mut driver.has_written) && !driver.out.is_empty() {
+                    continue;
+                }
                 if driver.keepalives_unanswered >= keepalive_count_max {
                     break format!("no answer from the server to {keepalive_count_max} keepalives");
                 }
@@ -867,7 +897,6 @@ pub(crate) async fn run<S>(
                 }
                 driver.globals.push_back(None);
                 driver.keepalives_unanswered += 1;
-                keepalive_at = next_keepalive(tokio::time::Instant::now());
             }
             result = write_some(&mut driver.writer, &mut driver.out, &mut flush_due),
                 if !driver.out.is_empty() || flush_due =>
@@ -875,6 +904,7 @@ pub(crate) async fn run<S>(
                 if let Err(e) = result {
                     break driver.read_rest(e).await.to_string();
                 }
+                driver.has_written = true;
             }
         }
     };

@@ -74,6 +74,24 @@ async fn a_listed_name_with_a_slash_is_an_error() {
     assert!(!matches!(error, TokioError::Sftp { .. }), "{error}");
 }
 
+/// Round 20 bug: an empty name, joined to its directory, is that directory again, so that a walk never ended.
+#[tokio::test]
+async fn an_empty_listed_name_is_an_error() {
+    let (stream, _requests) = spawn(|request| match request {
+        Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
+        Request::Readdir { .. } => Response::Name(vec![NameEntry {
+            filename: String::new(),
+            longname: String::new(),
+            attrs: FileAttributes::default(),
+        }]),
+        _ => status(StatusCode::OK),
+    });
+    let client = SftpClient::start_on(stream).await.expect("start");
+    let listed = tokio::time::timeout(Duration::from_secs(20), client.read_dir("/")).await;
+    let error = listed.expect("listed forever").expect_err("no name");
+    assert!(!matches!(error, TokioError::Sftp { .. }), "{error}");
+}
+
 /// Round 5 bug: the handle of an `open` given up (a timeout) stayed open on the server.
 #[tokio::test]
 async fn the_handle_of_an_open_given_up_is_closed() {

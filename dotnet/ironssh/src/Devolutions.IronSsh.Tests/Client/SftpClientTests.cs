@@ -383,15 +383,18 @@ public class SftpClientTests
     }
 
     /// <summary>
-    /// Rust, round 5: names with a slash went to the caller, who may join them to a local directory.
+    /// Rust, round 5: names with a slash went to the caller, who may join them to a local directory. Round 20: an empty one,
+    /// joined to its directory, is that directory again, so that a walk never ended.
     /// </summary>
-    [Fact]
-    public async Task ABadListing()
+    [Theory]
+    [InlineData("../.profile")]
+    [InlineData("")]
+    public async Task ABadListing(string name)
     {
         var (stream, requests) = Script(request => request switch
         {
             SftpRequest.Opendir => new SftpResponse.Handle("d"u8.ToArray()),
-            SftpRequest.Readdir => new SftpResponse.Name([new SftpName("../.profile", "", SftpAttributes.None)]),
+            SftpRequest.Readdir => new SftpResponse.Name([new SftpName(name, "", SftpAttributes.None)]),
             _ => Ok,
         });
         await using var client = await SftpClient.ConnectAsync(stream);

@@ -97,6 +97,10 @@ struct PendingForward {
 /// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
 const MAX_UNREAD_ANSWERS: usize = 4 << 20;
 
+/// The most to read after a failed write: more than the windows of a few channels, which is all that a server
+/// that left could send.
+const MAX_REST: usize = 16 << 20;
+
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
@@ -148,6 +152,10 @@ struct Driver<S> {
     sign_request: bool,
     /// Global requests sent and not answered yet, in order: `None` for a keepalive.
     globals: VecDeque<Option<PendingForward>>,
+    /// Keepalives sent since the server was last heard from.
+    keepalives_unanswered: u32,
+    /// Something went out since the last call for a keepalive.
+    has_written: bool,
     /// Where the channels for each forwarded address and port go.
     remote_listeners: RemoteForwards<mpsc::UnboundedSender<Incoming>>,
     /// Where the channels for each forwarded socket go.
@@ -159,6 +167,7 @@ enum Step {
     Command(Option<Command>),
     Read(usize),
     Wrote,
+    WriteFailed(Error),
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
@@ -209,11 +218,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     async fn flush(&mut self) -> Result<()> {
         self.collect_output();
         if !self.out.is_empty() {
-            self.stream.write_all(&self.out).await?;
+            let written = match self.stream.write_all(&self.out).await {
+                Ok(()) => self.stream.flush().await,
+                Err(e) => Err(e),
+            };
             self.out.clear();
-            self.stream.flush().await?;
+            if let Err(e) = written {
+                return Err(self.read_rest(e.into()).await);
+            }
         }
         Ok(())
+    }
+
+    /// After a failed write: the server left, but what it sent before, such as its last output or why it hung up, may
+    /// still be there to read. Gives the reason of the end: the server's own, or else `error`. Without a timer, it
+    /// takes only what is there already.
+    async fn read_rest(&mut self, error: Error) -> Error {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut left = MAX_REST;
+        while left > 0 {
+            let read = poll_fn(|cx| match Pin::new(&mut self.stream).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(n)) => Poll::Ready(n),
+                Poll::Ready(Err(_)) | Poll::Pending => Poll::Ready(0),
+            });
+            let n = read.await;
+            if n == 0 {
+                break;
+            }
+            left = left.saturating_sub(n);
+            if let Err(e) = self.connector.receive(buf.get(..n).unwrap_or_default()) {
+                return e.into();
+            }
+            // Answers go nowhere.
+            self.connector.take_output();
+        }
+        error
     }
 
     fn received(&mut self, data: &[u8]) -> Result<()> {
@@ -505,9 +544,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 let _ = reply.send(result);
             }
             Command::Keepalive { reply } => {
+                // The keepalives wait behind what still goes out, which shows as well that the server is there.
+                if core::mem::take(&mut self.has_written) && !self.out.is_empty() {
+                    let _ = reply.send(Ok(()));
+                    return true;
+                }
                 let max = self.connector.config().keepalive_count_max;
-                let unanswered = self.globals.iter().filter(|pending| pending.is_none()).count();
-                let result = if u32::try_from(unanswered).unwrap_or(u32::MAX) >= max {
+                let result = if self.keepalives_unanswered >= max {
                     Err(Error::Closed {
                         reason: Some(format!("no answer from the server to {max} keepalives")),
                     })
@@ -517,6 +560,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 match result {
                     Ok(()) => {
                         self.globals.push_back(None);
+                        self.keepalives_unanswered += 1;
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -559,23 +603,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         if !self.out.is_empty() {
             if let Poll::Ready(written) = Pin::new(&mut self.stream).poll_write(cx, &self.out) {
-                return Poll::Ready(match written {
-                    Ok(0) => Err(Error::Closed {
+                return Poll::Ready(Ok(match written {
+                    Ok(0) => Step::WriteFailed(Error::Closed {
                         reason: Some("the connection closed while writing".to_owned()),
                     }),
                     Ok(n) => {
                         self.out.drain(..n.min(self.out.len()));
                         self.flush_due = true;
-                        Ok(Step::Wrote)
+                        self.has_written = true;
+                        Step::Wrote
                     }
-                    Err(e) => Err(e.into()),
-                });
+                    Err(e) => Step::WriteFailed(e.into()),
+                }));
             }
         } else if self.flush_due
             && let Poll::Ready(flushed) = Pin::new(&mut self.stream).poll_flush(cx)
         {
             self.flush_due = false;
-            return Poll::Ready(flushed.map(|()| Step::Wrote).map_err(Into::into));
+            return Poll::Ready(Ok(match flushed {
+                Ok(()) => Step::Wrote,
+                Err(e) => Step::WriteFailed(e.into()),
+            }));
         }
         Poll::Pending
     }
@@ -654,6 +702,8 @@ where
         gssapi_request: None,
         sign_request: false,
         globals: VecDeque::new(),
+        keepalives_unanswered: 0,
+        has_written: false,
         remote_listeners: RemoteForwards::default(),
         remote_socket_listeners: HashMap::new(),
     };
@@ -762,11 +812,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     }
                 }
                 Ok(Step::Read(n)) => {
+                    // The server is there, however many answers it still owes.
+                    driver.keepalives_unanswered = 0;
                     if let Err(e) = driver.received(buf.get(..n).unwrap_or_default()) {
                         break Err(e);
                     }
                 }
                 Ok(Step::Wrote) => {}
+                Ok(Step::WriteFailed(e)) => break Err(driver.read_rest(e).await),
                 Err(e) => break Err(e),
             }
         };

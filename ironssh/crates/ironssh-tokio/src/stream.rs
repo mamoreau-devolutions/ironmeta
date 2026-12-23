@@ -79,6 +79,17 @@ impl ChannelStream {
         Ok(self.exit_status)
     }
 
+    /// Completes once the channel is closed, by either side, or the connection ends.
+    pub(crate) fn closed(&self) -> impl Future<Output = ()> + use<> {
+        let (closed, waiter) = oneshot::channel();
+        let id = self.channel.id;
+        // Dropped with the command when the connection ended already.
+        let _ = self.channel.commands.send(Command::Watch { id, closed });
+        async move {
+            let _ = waiter.await;
+        }
+    }
+
     fn send(&self, command: impl FnOnce(oneshot::Sender<TokioResult<()>>) -> Command) -> io::Result<Pending> {
         let (reply, pending) = oneshot::channel();
         self.channel
@@ -186,14 +197,14 @@ impl AsyncWrite for ChannelStream {
 }
 
 /// The time that a program on this side has to read the last output, once the server closed the channel.
-const LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+const LINGER: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Copies both ways between `local`, a connection on this side, and the stream of a channel, passing the end of each
 /// direction on, until both are done.
 ///
 /// `tokio::io::copy_bidirectional` ends with the first error, which is the failed write when the server closes its
 /// channel while the program on this side still sends: the last output of the server would be lost.
-pub(crate) async fn join<L, C>(local: &mut L, channel: &mut C) -> io::Result<()>
+pub(crate) async fn join<L, C>(local: &mut L, channel: &mut C, closed: impl Future<Output = ()>) -> io::Result<()>
 where
     L: AsyncRead + AsyncWrite + Unpin,
     C: AsyncRead + AsyncWrite + Unpin,
@@ -213,7 +224,15 @@ where
         received = &mut down => {
             received?;
             is_received = true;
-            up.as_mut().await
+            tokio::select! {
+                sent = up.as_mut() => sent,
+                // The server takes nothing any more, which only a write would tell: a program that sends nothing, and
+                // does not leave either, has a while to read the last output.
+                () = async {
+                    closed.await;
+                    tokio::time::sleep(LINGER).await;
+                } => return Ok(()),
+            }
         }
         sent = &mut up => sent,
     };
@@ -243,14 +262,17 @@ where
 mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
+    use ironssh_connector::{ServerConfig, ServerConnector, ServerEvent, UserKey};
+
     use super::join;
+    use crate::{Client, Config, Credentials, HostKeyPolicy};
 
     /// The end of each direction goes on, and the other one still carries data after it.
     #[tokio::test]
     async fn joins_until_both_ends() {
         let (mut program, mut local) = duplex(1000);
         let (mut channel, mut server) = duplex(1000);
-        let joined = tokio::spawn(async move { join(&mut local, &mut channel).await });
+        let joined = tokio::spawn(async move { join(&mut local, &mut channel, core::future::pending()).await });
         let served = tokio::spawn(async move {
             let mut received = Vec::new();
             server.read_to_end(&mut received).await.expect("read");
@@ -275,11 +297,61 @@ mod tests {
         server.write_all(&[7; 200_000]).await.expect("write");
         drop(server);
         program.write_all(b"more").await.expect("write");
-        let joined = tokio::spawn(async move { join(&mut local, &mut channel).await });
+        let joined = tokio::spawn(async move { join(&mut local, &mut channel, core::future::pending()).await });
         let mut output = Vec::new();
         program.read_to_end(&mut output).await.expect("read");
         assert_eq!(output.len(), 200_000);
         drop(program);
         joined.await.expect("task").expect("join");
+    }
+
+    /// Round 20 bug: with the channel closed by the server, a forward waited for good for a program that neither sends
+    /// nor leaves, with its socket and its task.
+    #[tokio::test]
+    async fn a_silent_program_does_not_keep_a_closed_channel() {
+        let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).expect("key");
+        let mut config = ServerConfig::new(UserKey::from_picky(key).expect("key"));
+        config.passwords.push(("user".to_owned(), "secret".to_owned()));
+        config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+        let (client_end, mut stream) = duplex(100_000);
+        tokio::spawn(async move {
+            let mut server = ServerConnector::new(config).expect("server");
+            let mut buf = vec![0u8; 10_000];
+            loop {
+                while let Some(event) = server.poll_event() {
+                    if let ServerEvent::DirectTcpip { channel, .. } = event {
+                        server.send_data(channel, b"bye").expect("data");
+                        server.close(channel).expect("close");
+                    }
+                }
+                stream.write_all(&server.take_output()).await.expect("write");
+                match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => server.receive(&buf[..n]).expect("receive"),
+                    _ => return,
+                }
+            }
+        });
+        let config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        let client = Client::connect_stream(client_end, config).await.expect("login");
+        let channel = client
+            .open_direct_tcpip("echo", 7, ([127, 0, 0, 1], 1).into())
+            .await
+            .expect("open");
+        let mut channel = channel.into_stream();
+        let closed = channel.closed();
+        let (mut program, mut local) = duplex(1000);
+        let mut joined = tokio::spawn(async move { join(&mut local, &mut channel, closed).await });
+        let mut output = Vec::new();
+        program.read_to_end(&mut output).await.expect("read");
+        assert_eq!(output, b"bye");
+        assert!(
+            tokio::time::timeout(super::LINGER / 4, &mut joined).await.is_err(),
+            "it has a while to read"
+        );
+        tokio::time::timeout(super::LINGER * 20, joined)
+            .await
+            .expect("the forward stays")
+            .expect("task")
+            .expect("join");
     }
 }

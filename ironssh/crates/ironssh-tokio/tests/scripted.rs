@@ -988,3 +988,187 @@ async fn requests_without_an_answer_have_a_limit() {
         assert!(error.to_string().contains("too many requests"), "{error}");
     }
 }
+
+/// A slow link to the server: it takes a little, then nothing for a while.
+struct SlowWrites {
+    stream: DuplexStream,
+    pause: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl SlowWrites {
+    fn new(stream: DuplexStream) -> Self {
+        Self {
+            stream,
+            pause: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        }
+    }
+}
+
+impl AsyncRead for SlowWrites {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SlowWrites {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        core::task::ready!(self.pause.as_mut().poll(cx));
+        let written = core::task::ready!(Pin::new(&mut self.stream).poll_write(cx, &buf[..buf.len().min(4096)]));
+        self.pause
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_millis(20));
+        Poll::Ready(written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`].
+fn patient_server() -> SlowWrites {
+    let mut received = 0;
+    SlowWrites::new(scripted(server_config(), move |server, event| {
+        if let ServerEvent::Data { channel, data } = event {
+            received += data.len();
+            if received == UPLOAD {
+                server.send_data(channel, b"done").unwrap();
+            }
+        }
+        Duration::ZERO
+    }))
+}
+
+const UPLOAD: usize = 900_000;
+
+/// Has `client` send [`UPLOAD`] bytes, and waits for the answer.
+async fn upload(client: &Client) {
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("sink").await.unwrap();
+    let mut stream = channel.into_stream();
+    stream.write_all(&vec![0; UPLOAD]).await.unwrap();
+    let mut answer = [0; 4];
+    tokio::time::timeout(Duration::from_secs(120), stream.read_exact(&mut answer))
+        .await
+        .expect("an answer")
+        .expect("the connection stays");
+    assert_eq!(&answer, b"done");
+}
+
+fn with_keepalives() -> Config {
+    let mut config = common::injected_config();
+    config.keepalive_interval = Some(Duration::from_millis(400));
+    config.keepalive_count_max = 3;
+    config
+}
+
+/// Round 20 bug: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile.
+#[tokio::test]
+async fn keepalives_during_a_slow_upload() {
+    let client = Client::connect_stream(patient_server(), with_keepalives())
+        .await
+        .unwrap();
+    upload(&client).await;
+}
+
+/// The same between the proxy and the server.
+#[tokio::test]
+async fn keepalives_of_the_proxy_during_a_slow_upload() {
+    let filter = common::TestFilter {
+        log: std::sync::Arc::default(),
+        alice_key: None,
+        upstream: Box::new(|| Some(Upstream::new(Box::new(patient_server()), with_keepalives()))),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+    let client = Client::connect_stream(client_end, alice()).await.unwrap();
+    upload(&client).await;
+}
+
+/// Round 20 bug: the proxy wrote its last output without reading, so what a client that left had sent did not get to a
+/// server that answers before it reads on.
+#[tokio::test]
+async fn the_last_data_of_a_client_gets_to_a_server_that_answers() {
+    const LENGTH: usize = 900_000;
+
+    let (report, mut reports) = mpsc::unbounded_channel();
+    let mut received = 0;
+    let (stream, _) = proxied(move |server, event| match event {
+        // The client is gone before the server reads any of its data.
+        ServerEvent::Exec { .. } => Duration::from_secs(1),
+        ServerEvent::Data { channel, data } => {
+            received += data.len();
+            // More than fits on the way back, but nothing once the proxy may have written all and left.
+            if received < 580_000 {
+                server.send_data(channel, &data).unwrap();
+            }
+            let _ = report.send(received);
+            Duration::ZERO
+        }
+        _ => Duration::ZERO,
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let channel = client.open_session().await;
+    client.connector.exec(channel, "cat").unwrap();
+    client.connector.send_data(channel, &vec![b'x'; LENGTH]).unwrap();
+    client.connector.disconnect("bye").unwrap();
+    client.send().await;
+    let mut last = 0;
+    while last < LENGTH {
+        last = tokio::time::timeout(Duration::from_secs(60), reports.recv())
+            .await
+            .expect("the end")
+            .unwrap_or_else(|| panic!("the server got {last} bytes only"));
+    }
+}
+
+/// Round 20 bug: a failed write to the client ended the session at once, with what the client had still sent.
+#[tokio::test]
+async fn a_failed_write_downstream_leaves_what_the_client_sent() {
+    let (report, mut reports) = mpsc::unbounded_channel();
+    let filter = common::TestFilter {
+        log: std::sync::Arc::default(),
+        alice_key: None,
+        upstream: Box::new(move || {
+            let report = report.clone();
+            let server = scripted(server_config(), move |server, event| {
+                if let ServerEvent::Data { channel, data } = event {
+                    server.send_data(channel, b"answer").unwrap();
+                    let _ = report.send(data);
+                }
+                Duration::ZERO
+            });
+            Some(Upstream::new(Box::new(server), common::injected_config()))
+        }),
+        recorders: std::collections::HashMap::new(),
+    };
+    let (client_end, stream) = tokio::io::duplex(256 * 1024);
+    let broken = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let proxy_end = Unwritable {
+        stream,
+        broken: std::sync::Arc::clone(&broken),
+    };
+    tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+    let mut client = SlowClient::login(client_end, alice()).await;
+    let channel = client.open_session().await;
+    client.connector.exec(channel, "sink").unwrap();
+    client
+        .wait(|event| matches!(event, Event::ChannelRequestResult { .. }))
+        .await;
+    broken.store(true, core::sync::atomic::Ordering::SeqCst);
+    for data in [b"first", b"later"] {
+        client.connector.send_data(channel, data).unwrap();
+        client.send().await;
+        let received = tokio::time::timeout(Duration::from_secs(60), reports.recv())
+            .await
+            .expect("the data")
+            .expect("the session ended");
+        assert_eq!(received, data);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}

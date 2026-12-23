@@ -252,7 +252,8 @@ impl Client {
                         return;
                     };
                     let mut stream = channel.into_stream();
-                    let _ = stream::join(&mut socket, &mut stream).await;
+                    let closed = stream.closed();
+                    let _ = stream::join(&mut socket, &mut stream, closed).await;
                 });
             }
         })
@@ -290,7 +291,8 @@ impl Client {
                     };
                     let mut stream = channel.into_stream();
                     // Either side's EOF is passed on; the copy ends when both directions are done.
-                    let _ = stream::join(&mut socket, &mut stream).await;
+                    let closed = stream.closed();
+                    let _ = stream::join(&mut socket, &mut stream, closed).await;
                 });
             }
         })
@@ -316,7 +318,8 @@ impl Client {
                     }
                     if let Ok(channel) = channel {
                         let mut stream = channel.into_stream();
-                        let _ = stream::join(&mut socket, &mut stream).await;
+                        let closed = stream.closed();
+                        let _ = stream::join(&mut socket, &mut stream, closed).await;
                     }
                 });
             }
@@ -399,7 +402,8 @@ impl Client {
                     if let Ok(agent) = connect().await {
                         let mut agent = agent.into_stream();
                         let mut stream = channel.into_stream();
-                        let _ = stream::join(&mut agent, &mut stream).await;
+                        let closed = stream.closed();
+                        let _ = stream::join(&mut agent, &mut stream, closed).await;
                     }
                 });
             }
@@ -437,7 +441,9 @@ impl Client {
                     let (display, fake, real) = &*shared;
                     // A display that cannot be reached, or a client with another cookie, closes the channel.
                     if let Ok(server) = display.connect().await {
-                        let _ = x11::join(channel.into_stream(), server, fake, real.as_ref()).await;
+                        let stream = channel.into_stream();
+                        let closed = stream.closed();
+                        let _ = x11::join(stream, server, fake, real.as_ref(), closed).await;
                     }
                 });
             }
@@ -463,7 +469,8 @@ impl Client {
                     // A target that refuses the connection closes the channel (dropping it).
                     if let Ok(mut socket) = TcpStream::connect(target).await {
                         let mut stream = channel.into_stream();
-                        let _ = stream::join(&mut socket, &mut stream).await;
+                        let closed = stream.closed();
+                        let _ = stream::join(&mut socket, &mut stream, closed).await;
                     }
                 });
             }

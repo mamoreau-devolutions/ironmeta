@@ -29,6 +29,9 @@ internal sealed class Connection
     /// </summary>
     private const int MaxUnreadAnswers = 4 << 20;
 
+    /// <summary>How much goes out in one write: its end shows that the server is still there.</summary>
+    private const int MaxWrite = 32 * 1024;
+
     private readonly SshClientOptions _options;
     private readonly Stream _stream;
     private readonly ClientConnector _connector;
@@ -58,6 +61,12 @@ internal sealed class Connection
     private byte[]? _lastOutput;
     private long _lastActivity = Stopwatch.GetTimestamp();
     private uint _unansweredKeepalives;
+
+    /// <summary>Output is on its way out.</summary>
+    private bool _isWriting;
+
+    /// <summary>Some of it went out since the keepalive timer last looked.</summary>
+    private bool _hasWritten;
 
     private Connection(Stream stream, SshClientOptions options)
     {
@@ -396,11 +405,21 @@ internal sealed class Connection
                     }
 
                     ready = _outputReady.Task;
+                    _isWriting = output.Length != 0;
                 }
 
                 if (output.Length != 0)
                 {
-                    await _stream.WriteAsync(output).ConfigureAwait(false);
+                    for (var written = 0; written < output.Length; written += MaxWrite)
+                    {
+                        await _stream.WriteAsync(output.AsMemory(written, Math.Min(MaxWrite, output.Length - written)))
+                            .ConfigureAwait(false);
+                        lock (Gate)
+                        {
+                            _hasWritten = true;
+                        }
+                    }
+
                     await _stream.FlushAsync().ConfigureAwait(false);
                 }
                 else if (isLast)
@@ -463,8 +482,16 @@ internal sealed class Connection
                     }
 
                     wait = interval - Stopwatch.GetElapsedTime(_lastActivity);
-                    if (wait <= TimeSpan.Zero)
+                    if (wait <= TimeSpan.Zero && _isWriting && _hasWritten)
                     {
+                        // The keepalives wait behind what still goes out, which shows as well that the server is there.
+                        _hasWritten = false;
+                        _lastActivity = Stopwatch.GetTimestamp();
+                        wait = interval;
+                    }
+                    else if (wait <= TimeSpan.Zero)
+                    {
+                        _hasWritten = false;
                         if (_unansweredKeepalives >= _options.Config.KeepaliveCountMax)
                         {
                             throw new SshException(

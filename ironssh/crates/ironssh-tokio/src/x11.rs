@@ -68,6 +68,7 @@ pub(crate) async fn join<C, S>(
     mut server: S,
     fake: &X11Cookie,
     real: Option<&X11Cookie>,
+    closed: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -89,7 +90,7 @@ where
     };
     server.write_all(&setup).await?;
     server.write_all(&input[used..]).await?;
-    crate::stream::join(&mut server, &mut channel).await
+    crate::stream::join(&mut server, &mut channel, closed).await
 }
 
 #[cfg(test)]

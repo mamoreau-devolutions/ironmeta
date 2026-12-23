@@ -48,7 +48,7 @@ use ironssh_connector::{
 };
 use ironssh_pdu::{ChannelOpenFailureReason, ChannelRequestKind, ChannelType, DisconnectReason, GlobalRequestKind};
 use ironssh_sftp::{PacketReader, Request, Response, StatusCode};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use crate::{Agent, KerberosSettings, TokioError, TokioResult};
 
@@ -297,6 +297,8 @@ struct Upside {
     authenticated: bool,
     /// The write that failed, and until when to read what the server sent before it left.
     write_failure: Option<(std::io::Error, tokio::time::Instant)>,
+    /// Something went out since the keepalive timer last looked.
+    has_written: bool,
 }
 
 /// A global request sent upstream that waits for its answer.
@@ -358,19 +360,14 @@ where
     // disconnect message. Best effort, as either side may be gone.
     let last_writes = async {
         down_out.extend(relay.server.take_output());
-        let down = async {
-            down_writer.write_all(&down_out).await?;
-            down_writer.flush().await
-        };
+        let down = crate::driver::write_last(&mut down_reader, &mut down_writer, &mut down_out);
         let up = async {
             if let Some(up) = &mut relay.up {
                 up.out.extend(up.connector.take_output());
-                up.writer.write_all(&up.out).await?;
-                up.writer.flush().await?;
+                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out).await;
             }
-            std::io::Result::Ok(())
         };
-        let _ = tokio::join!(down, up);
+        tokio::join!(down, up);
     };
     let _ = tokio::time::timeout(crate::driver::LAST_WRITES, last_writes).await;
     relay.close_remaining();
@@ -434,6 +431,8 @@ impl<F: ProxyFilter> Relay<F> {
     {
         let mut keepalive_at: Option<tokio::time::Instant> = None;
         let mut down_flush_due = false;
+        // A write to the client failed: it left, but what it sent before can still be read for a while.
+        let mut down_failure: Option<(std::io::Error, tokio::time::Instant)> = None;
         let mut down_buf = vec![0u8; 64 * 1024];
         let mut up_buf = vec![0u8; 64 * 1024];
         loop {
@@ -466,6 +465,12 @@ impl<F: ProxyFilter> Relay<F> {
                 }
                 _ => None,
             };
+            if down_failure.is_some() {
+                // Nothing goes there any more.
+                down_out.clear();
+                down_flush_due = false;
+            }
+            let down_until = down_failure.as_ref().map(|(_, until)| *until);
             let mut down_readable = down_out.len() < MAX_UNREAD;
             let (up_reader, up_writer) = match &mut self.up {
                 Some(up) => {
@@ -481,6 +486,15 @@ impl<F: ProxyFilter> Relay<F> {
                     let Some((interval, count_max)) = keepalive else {
                         continue;
                     };
+                    keepalive_at = Some(tokio::time::Instant::now() + interval);
+                    // The keepalives wait behind what still goes out, which shows as well that the server is there.
+                    if self
+                        .up
+                        .as_mut()
+                        .is_some_and(|up| core::mem::take(&mut up.has_written) && !up.out.is_empty())
+                    {
+                        continue;
+                    }
                     if self.keepalives_unanswered >= count_max {
                         return Err(TokioError::Closed {
                             reason: Some(format!("the server answered none of {count_max} keepalives")),
@@ -491,15 +505,23 @@ impl<F: ProxyFilter> Relay<F> {
                     }
                     self.globals.push_back(PendingGlobal::Keepalive);
                     self.keepalives_unanswered += 1;
-                    keepalive_at = Some(tokio::time::Instant::now() + interval);
                 }
                 () = sleep_until_optional(login_deadline) => return self.login_expired(),
-                written = crate::driver::write_some(down_writer, down_out, &mut down_flush_due), if !down_out.is_empty() || down_flush_due => written?,
-                written = write_optional(up_writer) => {
-                    if let (Err(e), Some(up)) = (written, &mut self.up) {
-                        up.write_failure = Some((e, tokio::time::Instant::now() + crate::driver::LAST_WRITES));
+                written = crate::driver::write_some(down_writer, down_out, &mut down_flush_due), if !down_out.is_empty() || down_flush_due => {
+                    if let Err(e) = written {
+                        down_failure = Some((e, tokio::time::Instant::now() + crate::driver::LAST_WRITES));
                     }
                 }
+                () = sleep_until_optional(down_until) => {
+                    return down_failure.map_or(Ok(()), |(e, _)| Err(e.into()));
+                }
+                written = write_optional(up_writer) => match (written, &mut self.up) {
+                    (Err(e), Some(up)) => {
+                        up.write_failure = Some((e, tokio::time::Instant::now() + crate::driver::LAST_WRITES));
+                    }
+                    (Ok(()), Some(up)) => up.has_written = true,
+                    (_, None) => {}
+                },
                 () = sleep_until_optional(read_until) => {
                     let failure = self.up.as_mut().and_then(|up| up.write_failure.take());
                     self.upstream_failure(failure.map_or(Ok(()), |(e, _)| Err(e.into())))?;
@@ -580,6 +602,7 @@ impl<F: ProxyFilter> Relay<F> {
             gssapi_error: None,
             authenticated: false,
             write_failure: None,
+            has_written: false,
         })
     }
 

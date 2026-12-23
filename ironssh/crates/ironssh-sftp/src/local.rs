@@ -70,6 +70,17 @@ fn virtual_components(path: &str) -> SftpResult<Vec<&str>> {
     Ok(parts)
 }
 
+/// Windows has names for devices, such as `NUL`, in every directory: the system would open the device.
+fn refuse_devices(path: &Path) -> SftpResult<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    match std::path::absolute(path) {
+        Ok(absolute) if !absolute.as_os_str().to_string_lossy().starts_with(r"\\.\") => Ok(()),
+        _ => Err(StatusCode::PERMISSION_DENIED),
+    }
+}
+
 /// `path` for the client. Only on Windows is a backslash a separator.
 fn with_slashes(path: &Path) -> String {
     let path = path.to_string_lossy();
@@ -226,6 +237,7 @@ impl LocalFs {
         };
         let mut local = self.resolve(&components.join("/"))?;
         local.push(name);
+        refuse_devices(&local)?;
         Ok(local)
     }
 
@@ -234,6 +246,7 @@ impl LocalFs {
     fn resolve(&self, path: &str) -> SftpResult<PathBuf> {
         let mut local = self.root.clone();
         local.extend(virtual_components(path)?);
+        refuse_devices(&local)?;
         let mut existing = local.as_path();
         loop {
             match fs::canonicalize(existing) {
@@ -593,6 +606,22 @@ mod tests {
             assert!(local.rename(from, to, true).is_err(), "{from} {to}");
             assert!(dir.is_dir());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Round 20 bug: `NUL` was the device, which took a file and lost it.
+    #[cfg(windows)]
+    #[test]
+    fn names_of_windows_devices_are_refused() {
+        let dir = scratch("devices");
+        fs::create_dir(dir.join("sub")).expect("mkdir");
+        let mut local = LocalFs::new(&dir).expect("root");
+        for path in ["/NUL", "/nul", "/sub/NUL"] {
+            let opened = local.open(path, OpenFlags::WRITE | OpenFlags::CREATE, &FileAttributes::default());
+            assert_eq!(opened.err(), Some(StatusCode::PERMISSION_DENIED), "{path}");
+            assert_eq!(local.remove(path), Err(StatusCode::PERMISSION_DENIED), "{path}");
+        }
+        local.mkdir("/NULL", &FileAttributes::default()).expect("mkdir");
         let _ = fs::remove_dir_all(&dir);
     }
 

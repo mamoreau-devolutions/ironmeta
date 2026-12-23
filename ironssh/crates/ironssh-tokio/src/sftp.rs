@@ -32,10 +32,11 @@ fn status_error(code: StatusCode, message: String) -> TokioError {
     TokioError::Sftp { code, message }
 }
 
-/// The entries of a `READDIR` answer, without `.` and `..`. A name with a slash is not a name: a caller that
-/// joins it to a local directory would write out of it.
+/// The entries of a `READDIR` answer, without `.` and `..`. One with a slash is not a name: a caller that
+/// joins it to a local directory would write out of it; nor is an empty one, which leads to the directory itself again.
 fn listed(names: Vec<NameEntry>) -> TokioResult<Vec<NameEntry>> {
-    if let Some(entry) = names.iter().find(|entry| entry.filename.contains('/')) {
+    let is_none = |entry: &&NameEntry| entry.filename.is_empty() || entry.filename.contains('/');
+    if let Some(entry) = names.iter().find(is_none) {
         return Err(protocol_error(format!("a directory entry named `{}`", entry.filename)));
     }
     Ok(names

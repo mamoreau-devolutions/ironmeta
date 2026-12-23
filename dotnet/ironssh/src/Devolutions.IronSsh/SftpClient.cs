@@ -179,8 +179,8 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
     // ---- Directories and names ----
 
     /// <summary>
-    /// The entries of a directory, without <c>.</c> and <c>..</c>. No name has a <c>/</c>; before using one on Windows, check
-    /// that it has no <c>\</c> or <c>:</c> either, which are valid on other systems.
+    /// The entries of a directory, without <c>.</c> and <c>..</c>. No name is empty or has a <c>/</c>; before using one
+    /// on Windows, check that it has no <c>\</c> or <c>:</c> either, which are valid on other systems.
     /// </summary>
     public async Task<IReadOnlyList<SftpName>> ListDirectoryAsync(string path, CancellationToken cancellationToken = default)
     {
@@ -194,9 +194,10 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
                 case SftpResponse.Name { Entries: { Count: > 0 } names }:
                     foreach (var entry in names)
                     {
-                        if (entry.FileName.Contains('/', StringComparison.Ordinal))
+                        if (entry.FileName.Length == 0 || entry.FileName.Contains('/', StringComparison.Ordinal))
                         {
-                            // A caller that joins it to a directory of its own would leave that directory.
+                            // A caller that joins it to a directory of its own would leave that directory, or be in it
+                            // again.
                             throw Broken($"a directory entry named `{entry.FileName}`");
                         }
 
