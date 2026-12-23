@@ -504,12 +504,15 @@ async fn wrong_password() {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeouts() {
     let mut repository = repository();
+    // The method waits until the test drops the other end.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
     repository.on_method(
         NAMESPACE,
         "Win32_Process",
         "GetOwner",
-        Box::new(|_, _| {
-            std::thread::sleep(Duration::from_secs(1));
+        Box::new(move |_, _| {
+            let _ = released.lock().unwrap().recv();
             Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
         }),
     );
@@ -522,20 +525,21 @@ async fn timeouts() {
     let error = client.exec_method(path, "GetOwner", None).await.expect_err("too slow");
     assert!(matches!(error, Error::Timeout(_)), "{error}");
     assert_eq!(error.hresult(), 0x8007_05B4);
+    drop(release);
 
     client.set_request_timeout(Some(Duration::from_secs(30)));
     client.exec_method(path, "GetOwner", None).await.expect("in time");
     assert!(client.get_instance(path).await.is_ok());
 
     // The time that the server is asked to wait is not counted.
-    client.set_request_timeout(Some(Duration::from_millis(500)));
+    client.set_request_timeout(Some(Duration::from_secs(3)));
     let mut events = client
         .exec_notification_query(&NotificationQuery::new(
             "SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'",
         ))
         .await
         .expect("subscribe");
-    assert!(events.next_events(1, 1000).await.expect("no event yet").is_empty());
+    assert!(events.next_events(1, 3500).await.expect("no event yet").is_empty());
 
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dcom =

@@ -388,7 +388,12 @@ async fn a_client_that_is_behind_gets_the_last_answer() {
         };
         sending.abort();
         let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        assert_eq!(answer.len() - head, ANSWER, "TLS {tls}, {ending:?}: {end:?}");
+        let body = &answer[head..];
+        let next = body.windows(9).position(|w| w == b"HTTP/1.1 ");
+        assert_eq!(next.unwrap_or(body.len()), ANSWER, "TLS {tls}, {ending:?}: {end:?}");
+        // The refusal is the last thing that comes.
+        let refused = next.is_some_and(|next| body[next..].starts_with(b"HTTP/1.1 400 "));
+        assert_eq!(refused, ending == Ending::Refusal, "TLS {tls}, {ending:?}");
         // With TLS, the end is announced too.
         end.unwrap_or_else(|error| panic!("TLS {tls}, {ending:?}: {error}"));
     }

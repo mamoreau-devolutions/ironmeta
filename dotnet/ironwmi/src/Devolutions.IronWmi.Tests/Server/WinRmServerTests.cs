@@ -340,18 +340,24 @@ public class WinRmServerTests
     public async Task ACanceledCallDoesNotAnswerTheNextOne()
     {
         var repository = new Repository();
+        var called = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
         repository.OnMethod(Ns, "Timing", "Slow", async (_, _) =>
         {
-            await Task.Delay(500, CancellationToken.None);
+            called.SetResult();
+            await release.Task;
             return [("ReturnValue", Value.Text("slow"))];
         });
         repository.OnMethod(Ns, "Timing", "Fast", _ => [("ReturnValue", Value.Text("fast"))]);
         await using var server = Start(repository);
         await using var client = new WinRmClient(server.Client());
         await client.ConnectAsync();
-        using var cancellation = new CancellationTokenSource(100);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => client.InvokeAsync("Timing", null, "Slow", cancellationToken: cancellation.Token));
+        using var cancellation = new CancellationTokenSource();
+        var slow = client.InvokeAsync("Timing", null, "Slow", cancellationToken: cancellation.Token);
+        await called.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slow);
+        release.SetResult();
         Assert.Equal("fast", (await client.InvokeAsync("Timing", null, "Fast")).Text("ReturnValue"));
     }
 

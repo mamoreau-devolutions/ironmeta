@@ -716,6 +716,9 @@ async fn a_connection_with_an_unreadable_answer_is_replaced() {
 async fn reconnects() {
     // The server runs on a runtime of its own: the slow method handler blocks its thread.
     let (sender, receiver) = std::sync::mpsc::channel();
+    // The method waits until the test drops the other end.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -728,8 +731,8 @@ async fn reconnects() {
                 NAMESPACE,
                 "Win32_Process",
                 "Slow",
-                Box::new(|_, _| {
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                Box::new(move |_, _| {
+                    let _ = released.lock().unwrap().recv();
                     Ok(vec![("ReturnValue".into(), Value::Text("0".into()))])
                 }),
             );
@@ -763,6 +766,7 @@ async fn reconnects() {
     client.set_timeout(std::time::Duration::from_millis(400));
     let slow = client.invoke("Win32_Process", &[("Handle", "1")], "Slow", &[]).await;
     assert!(matches!(&slow, Err(Error::Timeout(_))), "{slow:?}");
+    drop(release);
     client.set_timeout(std::time::Duration::from_secs(30));
     let processes = client
         .query("SELECT * FROM Win32_Process")
@@ -910,32 +914,36 @@ async fn requests_are_flushed() {
     assert_eq!(processes.len(), 1);
 }
 
-/// A call dropped by the caller's own timeout used to leave its reply on the connection, to be read as the reply
-/// of the next call; the client now opens a new connection instead.
+/// A call that its caller dropped, on a timeout for example, used to leave its reply on the connection, to be read
+/// as the reply of the next call; the client now opens a new connection instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_call_does_not_answer_the_next_one() {
     let mut repository = Repository::new();
-    for (method, value, wait) in [("Slow", "slow", 500), ("Fast", "fast", 0)] {
-        repository.on_method(
-            "root/cimv2",
-            "Timing",
-            method,
-            Box::new(move |_, _| {
-                tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_millis(wait)));
-                Ok(vec![("ReturnValue".into(), Value::Text(value.into()))])
-            }),
-        );
-    }
+    let answer = |value: &str| Ok(vec![("ReturnValue".into(), Value::Text(value.into()))]);
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    // The method waits until the test drops the other end.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    repository.on_method(
+        "root/cimv2",
+        "Timing",
+        "Slow",
+        Box::new(move |_, _| {
+            called.send(()).unwrap();
+            let _ = tokio::task::block_in_place(|| released.lock().unwrap().recv());
+            answer("slow")
+        }),
+    );
+    repository.on_method("root/cimv2", "Timing", "Fast", Box::new(move |_, _| answer("fast")));
     let server = WinRmServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
         .await
         .unwrap();
     let mut client = connect(&server).await;
-    let cancelled = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        client.invoke("Timing", &[], "Slow", &[]),
-    )
-    .await;
-    assert!(cancelled.is_err(), "{cancelled:?}");
+    tokio::select! {
+        answer = client.invoke("Timing", &[], "Slow", &[]) => panic!("{answer:?}"),
+        call = calls.recv() => assert!(call.is_some()),
+    }
+    drop(release);
     let fast = client.invoke("Timing", &[], "Fast", &[]).await.unwrap();
     assert_eq!(fast.text("ReturnValue"), Some("fast"));
 }

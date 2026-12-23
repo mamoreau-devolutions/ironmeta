@@ -39,6 +39,29 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 /// The largest `Identify` read of a client that is not authenticated.
 const MAX_IDENTIFY: usize = 16 * 1024;
 
+/// A request that the server cannot take as HTTP, with the status that says so: the source of the [`std::io::Error`].
+#[derive(Debug)]
+struct Refusal {
+    status: &'static str,
+    message: &'static str,
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl core::error::Error for Refusal {}
+
+fn refusal(status: &'static str, message: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, Refusal { status, message })
+}
+
+fn bad_request(message: &'static str) -> std::io::Error {
+    refusal("400 Bad Request", message)
+}
+
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
@@ -52,10 +75,7 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         }
         scanned = buffer.len().saturating_sub(3);
         if buffer.len() > MAX_HEAD {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request head too large",
-            ));
+            return Err(refusal("431 Request Header Fields Too Large", "request head too large"));
         }
         let mut chunk = [0u8; 8192];
         let n = stream.read(&mut chunk).await?;
@@ -67,12 +87,6 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
     let head = String::from_utf8_lossy(buffer.get(..end).unwrap_or_default()).into_owned();
     let request = read_head(&head)?;
     let length = body_length(&request.headers)?;
-    if length > MAX_BODY {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request body too large",
-        ));
-    }
     buffer.drain(..end + 4);
     while buffer.len() < length {
         let mut chunk = [0u8; 8192];
@@ -90,22 +104,21 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
 /// 3 and 5): a line feed alone, white space before the colon or at the start of a line. With a proxy in front that reads
 /// another `Content-Length` there, a request could smuggle another past it.
 fn read_head(head: &str) -> std::io::Result<HttpRequest> {
-    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     let mut lines = head.split("\r\n");
     if lines.clone().any(|line| line.contains(['\r', '\n', '\0'])) {
-        return Err(invalid("a control character in the request head"));
+        return Err(bad_request("a control character in the request head"));
     }
     let fields: Vec<&str> = lines.next().unwrap_or_default().split(' ').collect();
     let (method, target) = match fields.as_slice() {
         [method, target, version] if !method.is_empty() && version.starts_with("HTTP/1.") => (method, target),
-        _ => return Err(invalid("malformed request line")),
+        _ => return Err(bad_request("malformed request line")),
     };
     let headers = lines
         .map(|line| {
             line.split_once(':')
                 .filter(|(name, _)| !name.is_empty() && !name.contains([' ', '\t']))
                 .map(|(name, value)| (name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
-                .ok_or_else(|| invalid("malformed header field"))
+                .ok_or_else(|| bad_request("malformed header field"))
         })
         .collect::<std::io::Result<_>>()?;
     Ok(HttpRequest {
@@ -119,23 +132,25 @@ fn read_head(head: &str) -> std::io::Result<HttpRequest> {
 /// The body length of a request with `headers` (RFC 9112 6.3). The server reads only `Content-Length`
 /// framing, so it refuses `Transfer-Encoding` (it would read a chunked body as the next request) and a
 /// `Content-Length` that does not parse or that differs between two fields: framed differently by a proxy in
-/// front, such a request would smuggle another past it.
+/// front, such a request would smuggle another past it. One that is longer than [`MAX_BODY`] is refused too.
 fn body_length(headers: &[(String, String)]) -> std::io::Result<usize> {
-    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")) {
-        return Err(invalid("Transfer-Encoding is not supported"));
+        return Err(refusal("501 Not Implemented", "Transfer-Encoding is not supported"));
     }
     let mut length = None;
     for (_, value) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-length")) {
         // `1*DIGIT` only: `usize::from_str` would also take a leading `+`.
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad_request("invalid Content-Length"));
+        }
+        // Only digits: what does not parse is too large.
         let value = value
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| value.parse::<usize>().ok())
-            .flatten()
-            .ok_or_else(|| invalid("invalid Content-Length"))?;
+            .parse::<usize>()
+            .ok()
+            .filter(|length| *length <= MAX_BODY)
+            .ok_or_else(|| refusal("413 Content Too Large", "request body too large"))?;
         if length.is_some_and(|length| length != value) {
-            return Err(invalid("conflicting Content-Length fields"));
+            return Err(bad_request("conflicting Content-Length fields"));
         }
         length = Some(value);
     }
@@ -332,6 +347,13 @@ pub(crate) async fn connection(
     bindings: Option<&[u8]>,
 ) -> std::io::Result<()> {
     let result = requests(stream, config, service, bindings).await;
+    if let Err(error) = &result
+        && let Some(refusal) = error.get_ref().and_then(|e| e.downcast_ref::<Refusal>())
+    {
+        // Where the next request starts is not known.
+        let headers = [("Connection", "close".to_owned())];
+        write_response(stream, config.idle_timeout, refusal.status, &headers, &[]).await?;
+    }
     // Not a client that left, or that does not read. The session is over already.
     if !matches!(&result, Err(error) if error.kind() != std::io::ErrorKind::InvalidData) {
         end(stream).await;
@@ -913,6 +935,66 @@ mod tests {
         ] {
             assert!(super::read_head(head).is_err(), "{head:?}");
         }
+    }
+
+    // The connection was closed without an answer.
+    #[tokio::test]
+    async fn a_request_that_is_refused_gets_an_answer() {
+        let long = format!("POST / HTTP/1.1\r\nA: {}", "a".repeat(80_000));
+        for (request, status) in [
+            ("HELLO\r\n\r\n", "400 Bad Request"),
+            ("POST / HTTP/1.1\r\nContent-Length: +4\r\n\r\nbody", "400 Bad Request"),
+            ("POST / HTTP/1.1\r\nContent-Length : 4\r\n\r\nbody", "400 Bad Request"),
+            (
+                "POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nbody",
+                "400 Bad Request",
+            ),
+            (
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                "501 Not Implemented",
+            ),
+            (
+                "POST / HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n",
+                "413 Content Too Large",
+            ),
+            (
+                "POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999999\r\n\r\n",
+                "413 Content Too Large",
+            ),
+            (&long, "431 Request Header Fields Too Large"),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(1 << 20);
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let config = crate::ServerConfig::with_user("alice", "secret");
+            let error = super::connection(&mut server, &config, &Big, None).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            drop(server);
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status}\r\n")), "{answer}");
+            assert!(answer.contains("\r\nConnection: close\r\n"), "{answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+        }
+    }
+
+    // A client may send all of a large body before it reads the answer.
+    #[tokio::test]
+    async fn a_large_body_that_is_refused_is_read() {
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let config = crate::ServerConfig::with_user("alice", "secret");
+            super::connection(&mut server, &config, &Big, None).await
+        });
+        let length = super::MAX_BODY + 1;
+        let head = format!("POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&vec![b'x'; length]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+        assert!(serving.await.unwrap().is_err());
     }
 
     struct Waiting(tokio::sync::mpsc::UnboundedSender<&'static str>);

@@ -196,8 +196,8 @@ DCOM:
 
 WinRM server:
 
-- A failed authentication gives 401, where Rust gives 500; what is not one HTTP request gives 400, 413, 431 or 501, and closes
-  the connection.
+- A failed authentication gives 401, where Rust gives 500. What is not one HTTP request gives 400, 413, 431 or 501, and closes
+  the connection, as in Rust.
 - A client that closes its side of the connection cancels its request.
 - A connection that the server closes ends its sending half first, and is read until the client closes it too, for five seconds
   at most, as in Rust: a slow client gets its last answer. That needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any
