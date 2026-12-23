@@ -78,6 +78,9 @@ pub struct ConnectionInfo {
     pub host_key_type: &'static str,
     pub host_key_fingerprint_sha256: Vec<u8>,
     pub negotiated: NegotiatedAlgorithms,
+    /// Whether the server got what it needs to act as the user (`KerberosSettings::delegate`), which a login
+    /// succeeds without.
+    pub is_delegated: bool,
 }
 
 /// An authenticated SSH connection, from [`connect`]. Clones are handles to the same connection, which works

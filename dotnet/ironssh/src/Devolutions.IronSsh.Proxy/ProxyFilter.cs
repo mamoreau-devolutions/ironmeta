@@ -58,6 +58,14 @@ public abstract class ProxyFilter
     {
     }
 
+    /// <summary>The login to the server succeeded, and the client is about to learn that its own did.</summary>
+    /// <param name="isDelegated">
+    /// Whether the server got what it needs to act as the user of <see cref="ProxyUpstream.Kerberos"/>, if that asked for it.
+    /// </param>
+    public virtual void OnUpstreamLoggedIn(bool isDelegated)
+    {
+    }
+
     /// <summary>Whether to let a channel open, from the client or from the server.</summary>
     public virtual bool AllowChannel(ChannelType type) => true;
 

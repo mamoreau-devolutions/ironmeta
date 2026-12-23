@@ -104,6 +104,9 @@ internal sealed class Connection
 
     public IReadOnlyList<string> Banners => _banners;
 
+    /// <summary>Whether the server got what it needs to act as the user. Set by the login.</summary>
+    public bool IsDelegated { get; private set; }
+
     /// <summary>Completes when the connection ends, with the error that ended it, or null when this side did.</summary>
     public Task<SshException?> Ended => _ended.Task;
 
@@ -161,6 +164,7 @@ internal sealed class Connection
 
                 if (_connector.IsAuthenticated)
                 {
+                    IsDelegated = kerberos.IsDelegated;
                     return;
                 }
 

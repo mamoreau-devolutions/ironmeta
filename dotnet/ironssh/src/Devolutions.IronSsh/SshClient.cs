@@ -45,6 +45,12 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
     public IReadOnlyList<string> Banners => _connection.Banners;
 
     /// <summary>
+    /// Whether the server can log in elsewhere as the user, which <see cref="SshKerberosOptions.Delegate"/> asks for. The login
+    /// succeeds without it.
+    /// </summary>
+    public bool IsDelegated => _connection.IsDelegated;
+
+    /// <summary>
     /// Completes when the connection ends: with the reason, or null when this side ended it. It does not fail.
     /// </summary>
     public Task<SshException?> Closed => _connection.Ended;

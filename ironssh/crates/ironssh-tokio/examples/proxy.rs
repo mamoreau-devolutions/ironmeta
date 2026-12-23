@@ -88,6 +88,12 @@ impl ProxyFilter for Filter {
         log(self.connection, format_args!("upstream login failed: {reason}"));
     }
 
+    fn upstream_logged_in(&mut self, is_delegated: bool) {
+        if let Some(message) = login::missing_delegation(&self.settings.upstream, is_delegated) {
+            log(self.connection, format_args!("{message}"));
+        }
+    }
+
     fn channel_opened(&mut self, channel: ChannelId, channel_type: &ChannelType) {
         log(
             self.connection,

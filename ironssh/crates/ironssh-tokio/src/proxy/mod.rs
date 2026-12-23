@@ -153,6 +153,12 @@ pub trait ProxyFilter: Send {
         let _ = reason;
     }
 
+    /// The upstream login succeeded, and the client is about to learn that its own did. `is_delegated`: whether the
+    /// server got what it needs to act as the user ([`KerberosSettings::delegate`]), if that was asked for.
+    fn upstream_logged_in(&mut self, is_delegated: bool) {
+        let _ = is_delegated;
+    }
+
     /// A channel either side opens: from the client (session, `direct-tcpip`, ...) or from the server
     /// (`forwarded-tcpip`). `false` refuses it.
     fn channel_open(&mut self, channel_type: &ChannelType) -> bool {
@@ -905,7 +911,10 @@ impl<F: ProxyFilter> Relay<F> {
     async fn upstream_event(&mut self, event: Event) -> TokioResult<()> {
         match event {
             Event::Authenticated => {
-                self.upside()?.authenticated = true;
+                let up = self.upside()?;
+                up.authenticated = true;
+                let is_delegated = up.kerberos_context.as_ref().is_some_and(KerberosContext::is_delegated);
+                self.filter.upstream_logged_in(is_delegated);
                 self.server.accept_auth()?;
             }
             Event::ChannelOpened(up) => {

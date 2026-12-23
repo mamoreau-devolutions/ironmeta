@@ -138,6 +138,14 @@ internal sealed partial class Tool
 
         public override void OnUpstreamLoginFailed(string reason) => Log($"the login to the server failed: {reason}");
 
+        public override void OnUpstreamLoggedIn(bool isDelegated)
+        {
+            if (args.Delegates && !isDelegated)
+            {
+                Log(NotDelegated);
+            }
+        }
+
         public override bool AllowChannel(ChannelType type)
         {
             Log(type switch

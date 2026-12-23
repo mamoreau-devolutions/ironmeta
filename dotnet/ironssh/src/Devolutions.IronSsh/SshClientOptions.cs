@@ -138,8 +138,8 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     /// <summary>
     /// Lets the server log in elsewhere as the user, which only the SSPI of Windows can: with <see cref="UseCurrentUser"/> or
     /// <see cref="SecurityBackend.System"/>. Only for servers to trust with the user's identity. The domain must trust the
-    /// server for it, and the machine must not have Credential Guard; the login succeeds all the same without it. Not for an
-    /// account or a KDC that the connection brings.
+    /// server for it, and the machine must not have Credential Guard; the login succeeds all the same without it, and
+    /// <see cref="SshClient.IsDelegated"/> tells. Not for an account or a KDC that the connection brings.
     /// </summary>
     public bool Delegate { get; init; }
 

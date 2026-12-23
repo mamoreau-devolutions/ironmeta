@@ -250,12 +250,22 @@ async fn windows_logs_in_to_the_test_server() {
         kdc_url: None,
         ..lab.client
     };
-    let client = common::connect(server, kerberos_client("user", settings.clone()))
+    let client = common::connect(server.clone(), kerberos_client("user", settings.clone()))
         .await
         .expect("login through Windows");
     assert_eq!(client.exec("echo krb").await.expect("exec").stdout, b"krb\n");
 
+    assert!(!client.info().is_delegated);
+
     let trusted = std::env::var("IRONSSH_TEST_KERBEROS_SERVICE_DELEGATION").is_ok_and(|v| v == "1");
+    let delegating = KerberosSettings {
+        delegate: true,
+        ..settings.clone()
+    };
+    let client = common::connect(server, kerberos_client("user", delegating))
+        .await
+        .expect("login that delegates");
+    assert_eq!(client.info().is_delegated, trusted);
     let principal = format!("{}@{}", lab.account, lab.realm);
     tokio::task::spawn_blocking(move || {
         for delegate in [false, true] {

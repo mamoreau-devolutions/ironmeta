@@ -60,7 +60,7 @@ The SSH client sequence, and that of a server for tests and proxies, without I/O
   and sspi-rs for an account. `KerberosSettings::current_user` logs in as the user that the calling thread runs as; the
   settings and their clones keep that user, for later connections too. Only that asks for it: a missing user name is an error.
   With `delegate`, Windows lets the server act as the user, if the domain trusts the server for it
-  and the machine has no Credential Guard (`KerberosContext::is_delegated`).
+  and the machine has no Credential Guard (`KerberosContext::is_delegated`; after a login, `ConnectionInfo::is_delegated` of the clients, and `ProxyFilter::upstream_logged_in`).
   What a library cannot do is an error with the reason, never a change of library: Windows finds the KDC itself and takes no
   `kdc_url`; sspi-rs has no current user and does not delegate; other systems have only sspi-rs. The steps of Windows always block
   (`KerberosContext::is_blocking`).

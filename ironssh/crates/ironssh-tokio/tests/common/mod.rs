@@ -136,6 +136,8 @@ pub(crate) struct ProxyLog {
     pub(crate) sftp_responses: usize,
     /// Why upstream logins failed.
     pub(crate) upstream_failures: Vec<String>,
+    /// The upstream logins that succeeded, and whether each delegated.
+    pub(crate) upstream_logins: Vec<bool>,
     /// Exits the server reported (`Status(0)`, ...).
     pub(crate) exits: Vec<String>,
     /// An asciicast recording of each session channel, when it closed.
@@ -265,6 +267,10 @@ impl ProxyFilter for TestFilter {
 
     fn upstream_login_failed(&mut self, reason: &str) {
         self.log().upstream_failures.push(reason.to_owned());
+    }
+
+    fn upstream_logged_in(&mut self, is_delegated: bool) {
+        self.log().upstream_logins.push(is_delegated);
     }
 
     fn channel_exit(&mut self, _channel: ChannelId, exit: &ChannelExit) {

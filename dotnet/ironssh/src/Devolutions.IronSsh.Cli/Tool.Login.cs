@@ -14,12 +14,21 @@ internal sealed partial class Tool
     /// <summary>Everything that a login needs.</summary>
     private sealed record Login(string Host, int Port, SshClientOptions Options);
 
+    private const string NotDelegated = "delegation was not given, so the server cannot act as the user: Credential Guard on this "
+        + "computer is the usual reason, or the domain does not trust the server for it";
+
     private async Task<SshClient> ConnectAsync(Arguments args, CancellationToken cancellationToken)
     {
         var login = await PrepareLoginAsync(args, cancellationToken);
         try
         {
-            return await SshClient.ConnectAsync(login.Host, login.Port, login.Options, cancellationToken);
+            var client = await SshClient.ConnectAsync(login.Host, login.Port, login.Options, cancellationToken);
+            if (args.Delegates && !client.IsDelegated)
+            {
+                await ReportAsync(NotDelegated);
+            }
+
+            return client;
         }
         catch (SshException e) when (e.Error == SshError.HostKeyRejected
             && e.Details is { HostKeyStatus: KnownHostStatus.Changed, HostKey: { } key })

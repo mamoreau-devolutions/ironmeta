@@ -101,11 +101,14 @@ async fn run() -> Result<ExitCode, String> {
     login.apply(&mut config, &server)?;
     let client = if var("IRONSSH_AGENT").is_some() {
         let agent = Agent::connect_default().await.map_err(|e| e.to_string())?;
-        Client::connect_with_agent(&server, config, agent).await
+        Client::connect_with_agent(&server, config.clone(), agent).await
     } else {
-        Client::connect(&server, config).await
+        Client::connect(&server, config.clone()).await
     }
     .map_err(|e| e.to_string())?;
+    if let Some(message) = login::missing_delegation(&config, client.info().is_delegated) {
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
     let output = client.exec(&command).await.map_err(|e| e.to_string())?;
     let _ = std::io::stdout().write_all(&output.stdout);
     let _ = std::io::stderr().write_all(&output.stderr);

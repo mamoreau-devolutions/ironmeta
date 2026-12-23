@@ -16,6 +16,8 @@ public sealed class PolicyFilter(ProxyPolicy policy, ProxyFilter inner) : ProxyF
 
     public override void OnUpstreamLoginFailed(string reason) => inner.OnUpstreamLoginFailed(reason);
 
+    public override void OnUpstreamLoggedIn(bool isDelegated) => inner.OnUpstreamLoggedIn(isDelegated);
+
     public override bool AllowChannel(ChannelType type) =>
         policy.Allows(type) ? inner.AllowChannel(type) : Refuse($"channel {type.Name}");
 

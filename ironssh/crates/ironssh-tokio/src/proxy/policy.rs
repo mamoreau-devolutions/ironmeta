@@ -611,6 +611,10 @@ impl<F: ProxyFilter> ProxyFilter for PolicyFilter<F> {
         self.inner.upstream_login_failed(reason);
     }
 
+    fn upstream_logged_in(&mut self, is_delegated: bool) {
+        self.inner.upstream_logged_in(is_delegated);
+    }
+
     fn channel_open(&mut self, channel_type: &ChannelType) -> bool {
         if !self.policy.allows_channel_open(channel_type) {
             self.inner.policy_refused(&format!("channel {}", channel_type.name()));

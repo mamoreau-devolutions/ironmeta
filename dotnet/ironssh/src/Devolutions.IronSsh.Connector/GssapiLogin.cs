@@ -14,6 +14,12 @@ public sealed class GssapiInitiator(Func<ISecurityContext>? createContext) : IDi
     public string? Error { get; private set; }
 
     /// <summary>
+    /// Whether the server got what it needs to act as the user, once the context is complete: see
+    /// <see cref="ISecurityContext.IsDelegated"/>. Read it before <see cref="Dispose"/>.
+    /// </summary>
+    public bool IsDelegated => _context is { IsComplete: true, IsDelegated: true };
+
+    /// <summary>
     /// Runs a step with the server's token, and signs <paramref name="micData"/> once the context is complete. Null when the
     /// context failed: the login goes on with the next method.
     /// </summary>

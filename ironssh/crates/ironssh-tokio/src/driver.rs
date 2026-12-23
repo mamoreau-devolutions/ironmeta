@@ -892,6 +892,7 @@ pub(crate) async fn run<S>(
         host_key_type: host_key.key_type(),
         host_key_fingerprint_sha256: host_key.fingerprint_sha256(),
         negotiated: negotiated.clone(),
+        is_delegated: kerberos.as_ref().is_some_and(KerberosContext::is_delegated),
     };
     if ready.send(Ok((info, banners))).is_err() {
         return;

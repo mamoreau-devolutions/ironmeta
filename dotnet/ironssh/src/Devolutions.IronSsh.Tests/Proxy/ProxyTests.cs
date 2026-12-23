@@ -190,12 +190,14 @@ public class ProxyTests
     /// name in this one.
     /// </summary>
     [Theory]
-    [InlineData("alice@REALM", true)]
-    [InlineData("alice@OTHER", false)]
-    public async Task KerberosOnBothSides(string principal, bool isAccepted)
+    [InlineData("alice@REALM", true, false)]
+    [InlineData("alice@REALM", true, true)]
+    [InlineData("alice@OTHER", false, true)]
+    public async Task KerberosOnBothSides(string principal, bool isAccepted, bool isDelegated)
     {
         var principals = new List<string>();
-        var filter = new KerberosFilter(principals);
+        var logins = new List<bool>();
+        var filter = new PolicyFilter(ProxyPolicy.AllowAll, new KerberosFilter(principals, logins, isDelegated));
         var (stream, end) = DuplexStream.Create();
         var proxy = new SshProxy(new ProxyFixture().Config with { AcceptGssapi = true })
         {
@@ -205,11 +207,15 @@ public class ProxyTests
         var config = ProxyFixture.Alice(methods: AuthMethodKind.GssapiWithMic).Config;
         var connecting = SshClient.ConnectAsync(stream, new SshClientOptions(config)
         {
-            Kerberos = new SshKerberosOptions(new NetworkCredential("alice", "x"), "host") { ContextFactory = new PlayedContexts() },
+            Kerberos = new SshKerberosOptions(new NetworkCredential("alice", "x"), "host")
+            {
+                ContextFactory = new PlayedContexts(isDelegated),
+            },
         }).WaitAsync(ClientFixture.Limit);
         if (isAccepted)
         {
             await using var client = await connecting;
+            Assert.Equal(isDelegated, client.IsDelegated);
             Assert.Equal(("kerberos\n", 0u), await client.RunAsync("echo kerberos"));
         }
         else
@@ -218,10 +224,13 @@ public class ProxyTests
         }
 
         Assert.Equal([principal], principals);
+        Assert.Equal(isAccepted ? [isDelegated] : [], logins);
     }
 
-    private sealed class KerberosFilter(List<string> principals) : ProxyFilter
+    private sealed class KerberosFilter(List<string> principals, List<bool> logins, bool isDelegated) : ProxyFilter
     {
+        public override void OnUpstreamLoggedIn(bool isDelegated) => logins.Add(isDelegated);
+
         public override ValueTask<ProxyUpstream?> AuthenticateAsync(
             string userName, AuthAttempt attempt, CancellationToken cancellationToken)
         {
@@ -245,21 +254,24 @@ public class ProxyTests
             return ValueTask.FromResult<ProxyUpstream?>(new ProxyUpstream(
                 stream, ClientFixture.Options(null).Config with { AuthMethods = [AuthMethodKind.GssapiWithMic] })
             {
-                Kerberos = () => new PlayedContext(null, isServer: false),
+                Kerberos = () => new PlayedContext(null, isServer: false, isDelegated),
             });
         }
     }
 
-    private sealed class PlayedContexts : ISecurityContextFactory
+    private sealed class PlayedContexts(bool isDelegated) : ISecurityContextFactory
     {
-        public ISecurityContext CreateClient(ClientSecurityOptions options) => new PlayedContext(null, isServer: false);
+        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
+            new PlayedContext(null, isServer: false, isDelegated);
 
         public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
     }
 
     /// <summary>One token each way; a signature is the data itself.</summary>
-    private sealed class PlayedContext(string? clientName, bool isServer) : ISecurityContext
+    private sealed class PlayedContext(string? clientName, bool isServer, bool isDelegated = false) : ISecurityContext
     {
+        public bool IsDelegated => isDelegated;
+
         private int _steps;
 
         public bool IsComplete { get; private set; }

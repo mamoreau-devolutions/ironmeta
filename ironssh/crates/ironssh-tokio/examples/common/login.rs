@@ -2,6 +2,16 @@
 
 use ironssh_tokio::{AuthMethodKind, Config, KerberosSettings, SspiBackend};
 
+/// What to tell when [`KerberosSettings::delegate`] had no effect.
+const NOT_DELEGATED: &str = "delegation was not given, so the server cannot act as the user: Credential Guard on this \
+                             computer is the usual reason, or the domain does not trust the server for it";
+
+/// What to tell the user after a login with `config`, if it asked for a delegation that was not given.
+pub(crate) fn missing_delegation(config: &Config, is_delegated: bool) -> Option<&'static str> {
+    let asked = config.kerberos.as_ref().is_some_and(|kerberos| kerberos.delegate);
+    (asked && !is_delegated).then_some(NOT_DELEGATED)
+}
+
 /// How to log in to the server with `gssapi-with-mic`.
 #[derive(Debug, Default)]
 pub(crate) struct LoginOptions {

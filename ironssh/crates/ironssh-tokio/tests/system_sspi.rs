@@ -120,14 +120,28 @@ async fn the_library_of_the_proxy() {
         }
     };
     let accepted = Box::new(upstream(settings.clone()));
-    let (client, _) = common::connect_through_proxy_to(alice(), accepted, None).await;
+    let (client, log) = common::connect_through_proxy_to(alice(), accepted, None).await;
     assert_eq!(client.unwrap().exec("echo via").await.unwrap().stdout, b"via\n");
+    assert_eq!(log.lock().unwrap().upstream_logins, [false]);
 
     for (settings, reason) in refused(&settings) {
         let (client, log) = common::connect_through_proxy_to(alice(), Box::new(upstream(settings)), None).await;
         assert!(client.is_err(), "logged in: {reason}");
         let failures = log.lock().unwrap().upstream_failures.join("\n");
         assert!(failures.contains(reason), "{failures}");
+    }
+}
+
+/// The examples tell of a delegation that was asked for and not given, and of nothing else.
+#[test]
+fn the_examples_tell_of_a_missing_delegation() {
+    for (delegate, is_delegated, tells) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let config = client(KerberosSettings {
+            delegate,
+            ..KerberosSettings::new("alice@EXAMPLE.TEST", "password".to_owned(), "ssh.example.test")
+        });
+        let message = login::missing_delegation(&config, is_delegated);
+        assert_eq!(message.is_some_and(|m| m.contains("Credential Guard")), tells);
     }
 }
 

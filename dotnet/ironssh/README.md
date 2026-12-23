@@ -136,7 +136,8 @@ SSPI of Windows, for the current user or an account with its password), or `Auto
 current user and sspi-rs for an account. Windows finds the KDC itself, so `System` with a `KdcUrl` is an error, as is what else a
 library cannot do. An account or a KDC that comes with the connection is for sspi-rs. A proxy chooses the same way for its login
 to the server, with `ProxyUpstream.Kerberos = options.CreateContext`. With `Delegate` (`--delegate`), Windows lets the server act as
-the user, if the domain trusts it for that and the machine has no Credential Guard; sspi-rs cannot, which is an error. See
+the user, if the domain trusts it for that and the machine has no Credential Guard; sspi-rs cannot, which is an error.
+The login succeeds without it: `SshClient.IsDelegated` and `ProxyFilter.OnUpstreamLoggedIn` tell, and so does the tool. See
 [Portable or Windows SSPI](../README.md#portable-or-windows-sspi).
 
 Windows refuses elliptic curve keys, even temporary ones, to a thread that impersonates a user it may only identify (in a process

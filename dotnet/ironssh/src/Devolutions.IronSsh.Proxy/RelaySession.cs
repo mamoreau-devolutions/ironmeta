@@ -772,6 +772,7 @@ internal sealed class RelaySession(
             case ClientEvent.Authenticated:
                 up.IsAuthenticated = true;
                 _lastActivity = clock.GetTimestamp();
+                filter.OnUpstreamLoggedIn(up.Kerberos.IsDelegated);
                 server.AcceptAuth();
                 break;
             case ClientEvent.HostKeyReceived:
