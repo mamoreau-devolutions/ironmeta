@@ -12,12 +12,12 @@ use ironsmb_pdu::{
     fscc::{OplockLevel, fsctl},
 };
 use ironsmb_tokio::Session;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::driver::{ProxyError, write_frames};
+use crate::driver::{self, ProxyError, write_frames};
 use crate::filter::{Filter, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id, set_request_file_id};
 use crate::pipe::{self, Opened, Pipe, PipeInterceptor, Reader, Taken};
 use crate::relay::FrameReader;
@@ -166,8 +166,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Terminates a client's connection on the proxy and makes each request again on `outbound`, a session the proxy
-/// set up to the server with its own credentials (credential injection). Runs until the client closes the
-/// connection; returns the filter.
+/// set up to the server with its own credentials (credential injection). Runs until the client leaves: it closes the
+/// connection, or its stream fails; returns the filter.
 ///
 /// The client negotiates with and authenticates to the proxy ([`InboundConfig`]); the filter sees every request
 /// in the clear ([`Visibility::Terminated`]) and may deny or rewrite any of them. Opens are made without oplocks,
@@ -224,7 +224,7 @@ where
     let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let size = frame.len();
-            if write_frames(&mut writer, vec![frame]).await.is_err() {
+            if !matches!(write_frames(&mut writer, vec![frame]).await, Ok(true)) {
                 break;
             }
             queued.fetch_sub(size, Ordering::Relaxed);
@@ -263,13 +263,17 @@ where
         let read = async {
             // A client that does not read its answers gets no more of them.
             if !tx.room().await {
-                return Ok(0);
+                return 0;
             }
-            reader.read(&mut buf).await
+            tokio::select! {
+                n = driver::read(&mut reader, &mut buf) => n,
+                // A write found out that the client left.
+                () = tx.tx.closed() => 0,
+            }
         };
-        let read = match login_deadline {
+        let n = match login_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
-                Ok(read) => read,
+                Ok(n) => n,
                 Err(_) => {
                     tracing::debug!("closing the client connection: nobody logged in in time");
                     break Ok(());
@@ -277,11 +281,9 @@ where
             },
             None => read.await,
         };
-        let n = match read {
-            Ok(0) => break Ok(()),
-            Ok(n) => n,
-            Err(e) => break Err(e.into()),
-        };
+        if n == 0 {
+            break Ok(());
+        }
         frames.push(&buf[..n]);
         loop {
             let frame = match frames.next_frame() {

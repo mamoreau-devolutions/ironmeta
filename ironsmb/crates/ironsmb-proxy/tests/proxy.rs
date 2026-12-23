@@ -10,7 +10,8 @@ mod kdc;
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use ironsmb_proxy::{
     AllowAll, ClientPipe, Filter, InboundConfig, PipeInterceptor, PipeOpen, PipeService, Policy, Relay, RequestInfo,
@@ -28,7 +29,7 @@ use ironsmb_tokio::pdu::{
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, File, OpenOptions, Session};
 use raw::RawClient;
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 const SERVER_USER: &str = "alice";
@@ -1363,6 +1364,136 @@ fn relay_follows_the_tree_a_compound_connects() {
     ];
     chain_compound(&mut chain);
     relay.from_client(&chain.concat()).unwrap_err();
+}
+
+/// What the proxy first sees of a peer that leaves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Departure {
+    /// A read ends.
+    End,
+    /// A read ends in the middle of a frame.
+    Middle,
+    /// A read fails: the connection was reset.
+    Reset,
+    /// A write fails, and reads see nothing.
+    Write,
+}
+
+const DEPARTURES: [Departure; 4] = [Departure::End, Departure::Middle, Departure::Reset, Departure::Write];
+
+/// The proxy's end of a connection whose peer leaves when the test says, and how; a read that waits then needs data to
+/// find out.
+struct Leaving {
+    inner: DuplexStream,
+    departure: Arc<OnceLock<Departure>>,
+    header_read: bool,
+}
+
+impl Leaving {
+    fn new(inner: DuplexStream) -> (Self, Arc<OnceLock<Departure>>) {
+        let departure = Arc::default();
+        let stream = Self {
+            inner,
+            departure: Arc::clone(&departure),
+            header_read: false,
+        };
+        (stream, departure)
+    }
+
+    fn refuses_writes(&self) -> bool {
+        self.departure.get() == Some(&Departure::Write)
+    }
+}
+
+impl AsyncRead for Leaving {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        match self.departure.get() {
+            None | Some(Departure::Write) => Pin::new(&mut self.inner).poll_read(cx, buf),
+            Some(Departure::Reset) => Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into())),
+            Some(Departure::Middle) if !self.header_read => {
+                // Of a frame of 100 bytes, which do not come.
+                self.header_read = true;
+                buf.put_slice(&[0, 0, 0, 100]);
+                Poll::Ready(Ok(()))
+            }
+            Some(Departure::End | Departure::Middle) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncWrite for Leaving {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.refuses_writes() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// However a side leaves, and whether the proxy finds out by reading from it or by writing to it, the relay ends
+/// without an error and closes the other side.
+#[tokio::test]
+async fn relay_ends_when_a_side_leaves() {
+    for is_client in [true, false] {
+        for departure in DEPARTURES {
+            let (leaves, side) = tokio::io::duplex(1024);
+            let (mut stays, other_side) = tokio::io::duplex(1024);
+            let (side, leave) = Leaving::new(side);
+            leave.set(departure).unwrap();
+            let relay = Relay::new(Policy::new());
+            let task = tokio::spawn(async move {
+                if is_client {
+                    relay_streams(side, other_side, relay).await
+                } else {
+                    relay_streams(other_side, side, relay).await
+                }
+            });
+            if departure == Departure::Write {
+                // An SMB1 NEGOTIATE, which goes through as it is.
+                stays.write_all(b"\0\0\0\x05\xffSMB\x72").await.unwrap();
+            }
+            let ended = finish(task).await;
+            assert!(ended.is_ok(), "{departure:?}: {:?}", ended.err());
+            assert_eq!(stays.read(&mut [0; 16]).await.unwrap(), 0, "{departure:?}");
+            drop(leaves);
+        }
+    }
+}
+
+/// The same of the client of a terminated session, with a call that waits.
+#[tokio::test]
+async fn reoriginate_ends_when_the_client_leaves() {
+    let backend = backend(|c| c).await;
+    for departure in DEPARTURES {
+        let (end, side) = tokio::io::duplex(1 << 20);
+        let (side, leave) = Leaving::new(side);
+        let server = backend.connect();
+        let task = tokio::spawn(async move {
+            let outbound = open_session(server, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
+                .await
+                .unwrap();
+            let filter = Policy::new().allow_any_share();
+            reoriginate(side, outbound, Arc::new(inbound()), filter).await
+        });
+        let (mut client, tree) = raw_client(end).await;
+        pending_watch(&mut client, tree).await;
+        leave.set(departure).unwrap();
+        // It wakes the read; its answer is what the proxy cannot write.
+        let header = on_tree(&mut client, tree, Command::Echo, false);
+        client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+        let ended = finish(task).await;
+        assert!(ended.is_ok(), "{departure:?}: {:?}", ended.err());
+        drop(client);
+    }
+    backend.handle.shutdown().await;
 }
 
 /// A client that does not read its answers still gets its requests to the server.

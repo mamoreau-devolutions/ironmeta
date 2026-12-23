@@ -11,12 +11,11 @@ use crate::relay::{FrameReader, Output, Relay, RelayError, RelayResult};
 /// How long the end of a connection waits for a side that does not read.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Why a proxied connection ended.
+/// Why a proxied connection ended, other than by a side that left. That is no error however it does, a stream that fails
+/// included: whether a read or a write finds out first, and how, is chance.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProxyError {
-    /// A stream failed.
-    Io(std::io::Error),
     /// The relay, or the terminated session, failed.
     Protocol(String),
 }
@@ -24,7 +23,6 @@ pub enum ProxyError {
 impl core::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "I/O: {e}"),
             Self::Protocol(reason) => f.write_str(reason),
         }
     }
@@ -32,28 +30,46 @@ impl core::fmt::Display for ProxyError {
 
 impl core::error::Error for ProxyError {}
 
-impl From<std::io::Error> for ProxyError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
 impl From<RelayError> for ProxyError {
     fn from(e: RelayError) -> Self {
         Self::Protocol(e.0)
     }
 }
 
-pub(crate) async fn write_frames<W: AsyncWrite + Unpin>(writer: &mut W, frames: Vec<Vec<u8>>) -> std::io::Result<()> {
-    for frame in frames {
-        let framed = ironsmb_pdu::transport_frame(&frame)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        writer.write_all(&framed).await?;
+/// Reads what there is; 0 when the peer left (see [`ProxyError`]).
+pub(crate) async fn read<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> usize {
+    match reader.read(buf).await {
+        Ok(n) => n,
+        Err(error) => {
+            tracing::debug!(%error, "the peer left");
+            0
+        }
     }
-    writer.flush().await
 }
 
-/// Relays one connection between two byte streams until either side closes it, or until the relay asks to
+/// Writes frames; `false` when the peer left (see [`ProxyError`]).
+pub(crate) async fn write_frames<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frames: Vec<Vec<u8>>,
+) -> Result<bool, ProxyError> {
+    let mut framed = Vec::with_capacity(frames.len());
+    for frame in frames {
+        framed.push(ironsmb_pdu::transport_frame(&frame).map_err(|e| ProxyError::Protocol(e.to_string()))?);
+    }
+    let written = async {
+        for frame in &framed {
+            writer.write_all(frame).await?;
+        }
+        writer.flush().await
+    };
+    let written = written.await;
+    if let Err(error) = &written {
+        tracing::debug!(%error, "the peer left");
+    }
+    Ok(written.is_ok())
+}
+
+/// Relays one connection between two byte streams until either side leaves, or until the relay asks to
 /// close both ([`Output::close`]); returns the relay, with its filter.
 ///
 /// `client` is what a gateway accepted (a TCP stream, or its WebSocket as a Tokio stream) and `server` the
@@ -99,15 +115,14 @@ where
     let mut frames = FrameReader::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = from.read(&mut buf).await?;
+        let n = read(from, &mut buf).await;
         if n == 0 {
             return Ok(());
         }
         frames.push(&buf[..n]);
         while let Some(frame) = frames.next_frame()? {
             let (forwarded, close) = step(&frame)?;
-            write_frames(to, forwarded).await?;
-            if close {
+            if !write_frames(to, forwarded).await? || close {
                 return Ok(());
             }
         }
