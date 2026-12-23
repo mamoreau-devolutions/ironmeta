@@ -2,7 +2,9 @@ using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronMeta.Common.Tests;
+using Devolutions.IronMeta.Core;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
 
@@ -175,41 +177,71 @@ public class ReferralTests
         }
     }
 
-    /// <summary>Disposed as it connects, a follower closes that connection, and opens no other.</summary>
-    [Fact]
-    public async Task FollowerDisposedAsItConnects()
+    /// <summary>
+    /// Disposed as it connects, a follower opens no connection, or closes the one it has just opened, although the
+    /// connecting has not been cancelled yet: a cancellation reaches one after another, and here waits for the last.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FollowerDisposedAsItConnects(bool isOpen)
     {
         await using var remote = Start(null, Elsewhere());
         await using var local = Start(null, Local());
         await using var client = await local.ConnectAsync(Simple);
         var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancelling = new ManualResetEventSlim();
+        var opened = new List<Duplex>();
         var connections = 0;
-        var follower = new ReferralFollower(local.Options(Simple))
+        var connector = new Waiting(async (host, port, cancellationToken) =>
+        {
+            var connected = await TestListener.Connector.ConnectAsync(host, port, cancellationToken);
+            opened.Add((Duplex)connected.Stream);
+            connecting.TrySetResult();
+            await disposing.Task;
+            return connected;
+        });
+        var follower = new ReferralFollower(local.Options(Simple) with { Connector = connector })
         {
             AddressMap = (_, _) => ("127.0.0.1", remote.Port),
-            Configure = async (_, options, _) =>
+            Configure = async (url, options, cancellationToken) =>
             {
+                if (url.Host == "last.example.com")
+                {
+                    await using var wait = cancellationToken.Register(() => cancelling.Wait(ScriptedServer.Patience));
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+
                 connections++;
-                connecting.TrySetResult();
-                await disposing.Task;
+                if (!isOpen)
+                {
+                    connecting.TrySetResult();
+                    await disposing.Task;
+                }
+
                 return options;
             },
         };
         var first = follower.ConnectAsync(LdapUrl.Parse(RemoteUrl));
         await connecting.Task;
         var second = follower.ConnectAsync(LdapUrl.Parse(RemoteUrl));
+        var last = follower.ConnectAsync(LdapUrl.Parse("ldap://last.example.com"));
         var disposed = follower.DisposeAsync();
         disposing.SetResult();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => first.WaitAsync(ScriptedServer.Patience));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => second.WaitAsync(ScriptedServer.Patience));
+        cancelling.Set();
         await disposed;
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => first);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => second);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => last);
 
         // Not one more reference that failed: the search ends.
         await Assert.ThrowsAsync<ObjectDisposedException>(() => follower.SearchAsync(
             client,
             new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll)));
         Assert.Equal(1, connections);
+        Assert.Equal(isOpen ? 1 : 0, opened.Count);
+        await Task.WhenAll(opened.Select(stream => stream.Disposed)).WaitAsync(ScriptedServer.Patience);
     }
 
     /// <summary>
@@ -370,5 +402,12 @@ public class ReferralTests
             Control.Create(new SearchOptions(SearchOptionsFlags.PhantomRoot), true));
         Assert.Equal(all.Names(), phantom.Names());
         Assert.Single(phantom.References);
+    }
+
+    private sealed class Waiting(Func<string, int, CancellationToken, Task<ConnectedStream>> connect) : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(
+            string host, int port, CancellationToken cancellationToken = default) =>
+            await connect(host, port, cancellationToken);
     }
 }

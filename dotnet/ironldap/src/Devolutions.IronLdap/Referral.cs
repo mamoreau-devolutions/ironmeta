@@ -176,10 +176,19 @@ public sealed class ReferralFollower : IAsyncDisposable
             if (Configure is { } configure)
             {
                 options = await configure(url, options, stop.Token).ConfigureAwait(false);
+                ObjectDisposedException.ThrowIf(_isDisposed, this);
             }
 
             options = options with { Authentication = options.Authentication?.As(caller.User) };
             client = await ConnectAsync(options, stop.Token).ConfigureAwait(false);
+
+            // The cancellation reaches the connecting later than the disposal starts, maybe once it is over.
+            if (_isDisposed)
+            {
+                await client.DisposeAsync().ConfigureAwait(false);
+                throw new ObjectDisposedException("the follower was disposed", (Exception?)null);
+            }
+
             slot.Client = client;
             return client;
         }

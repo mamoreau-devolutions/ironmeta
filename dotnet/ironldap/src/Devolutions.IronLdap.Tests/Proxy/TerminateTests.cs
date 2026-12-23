@@ -714,13 +714,18 @@ public sealed class TerminateTests : IDisposable
         var id = await server.ReceiveAsync<SearchRequest>();
         var entry = new SearchResultEntry(Base, [new PartialAttribute("description", [new byte[MiB]])]);
         var sent = 0;
+        var isFirstSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sending = Task.Run(async () =>
         {
             for (; sent < 64; Interlocked.Increment(ref sent))
             {
                 await server.SendAsync(id, entry);
+                isFirstSent.TrySetResult();
             }
         });
+
+        // Slow or not, the proxy takes the first: only then does a pause mean that it takes no more.
+        await isFirstSent.Task.WaitAsync(ScriptedServer.Patience);
         for (var before = -1; before != Volatile.Read(ref sent);)
         {
             before = Volatile.Read(ref sent);
