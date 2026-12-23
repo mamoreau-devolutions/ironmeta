@@ -221,6 +221,8 @@ SQL Server.
   The upstream login asks for the features the client asked for, and the client gets the server's acknowledgements.
 - Until its login completes, a client has `TerminateConfig::login_timeout` (two minutes by default) in all, not counting
   the login to the server; if it leaves during that one, the login is abandoned.
+- A client whose login the server refuses is told so and no more, as the server's errors name the injected account; only
+  that a database cannot be opened (4060, 4063, 4064) is passed on. The log has the server's error.
 - A session reset (`RESETCONNECTION`) on a request the filter withholds goes with the next one sent (`PendingReset`).
 
 ## ironsql-async

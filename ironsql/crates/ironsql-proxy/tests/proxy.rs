@@ -757,6 +757,57 @@ async fn terminate_rejects_unknown_clients_and_streams_responses() {
     assert!(!log.contains(&String::from("< response")), "{log:?}");
 }
 
+/// The client is not told the account of the proxy, which the server names in its errors, but it is told that its
+/// database cannot be opened.
+#[tokio::test]
+async fn terminate_hides_the_account_the_server_refuses() {
+    #[derive(Clone)]
+    struct Refuses(i32, &'static str);
+
+    impl Handler for Refuses {
+        fn login(&self, _request: &LoginRequest) -> LoginDecision {
+            LoginDecision::Reject(message_with(self.0, 14, self.1))
+        }
+
+        async fn query(&self, _session: &mut Session, _query: Query) -> Vec<Reply> {
+            Vec::new()
+        }
+    }
+
+    const REFUSED: &str = "Login failed: the server refused the login of the proxy.";
+    const NO_DATABASE: &str = "Cannot open database \"sales\" requested by the login. The login failed.";
+    for (number, message, expected) in [
+        (18456, "Login failed for user 'vault-account'.", REFUSED),
+        (
+            916,
+            "The server principal \"vault-account\" is not able to access the database \"sales\".",
+            REFUSED,
+        ),
+        (4060, NO_DATABASE, NO_DATABASE),
+    ] {
+        let server = MemoryServer::start(ServerConfig::default(), Refuses(number, message));
+        let upstream = client_config(
+            &address(&server),
+            EncryptionMode::NotSupported,
+            "vault-account",
+            "secret",
+        );
+        let config = TerminateConfig::new(upstream).with_tls(tls());
+        let mut listener = MemoryListener::bind();
+        let proxy = format!("127.0.0.1,{}", listener.address().port());
+        let served = tokio::spawn(async move {
+            let client = listener.accept().await;
+            let _ = terminate(client, &config, proxy_authenticator, ForwardAll).await;
+        });
+        let error = connect(client_config(&proxy, EncryptionMode::On, PROXY_USER, PROXY_PASSWORD))
+            .await
+            .unwrap_err();
+        assert_eq!(error.server_message().unwrap().message, expected);
+        assert_eq!(error.code(), Some(18456));
+        served.await.unwrap();
+    }
+}
+
 /// The proxy's login to the target checks the target's certificate against a pinned SHA-256 thumbprint: the
 /// pinned target is reached, and with another pin the client's login fails.
 #[tokio::test]

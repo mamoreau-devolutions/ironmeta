@@ -119,7 +119,8 @@ await proxy.TerminateAsync(accepted, authenticator, new StatementFilter(statemen
 
 `SqlProxyOptions.CredentialsFor` chooses the credentials from who the client proved to be. `LoginTimeout` bounds what the
 client does until it is logged in, and `Upstream.ConnectTimeout` the login to the server. A client that fails to log in, or
-whose server cannot be reached, gets a login error that says no more; `OnUpstreamFailure` has the details.
+whose server cannot be reached or refuses the proxy, gets a login error that says no more, since the server's errors name the
+account of the proxy; only that a database cannot be opened is passed on. `OnUpstreamFailure` has the details.
 
 #### Kerberos clients
 

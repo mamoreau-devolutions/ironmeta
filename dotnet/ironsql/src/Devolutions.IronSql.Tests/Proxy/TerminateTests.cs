@@ -159,6 +159,38 @@ public class TerminateTests
     }
 
     /// <summary>
+    /// The client is not told the account of the proxy, which the server names in its errors, but it is told that its database
+    /// cannot be opened.
+    /// </summary>
+    [Theory]
+    [InlineData(18456, "Login failed for user 'vault-account'.", "Login failed: the server refused the login of the proxy.")]
+    [InlineData(
+        916,
+        "The server principal \"vault-account\" is not able to access the database \"sales\".",
+        "Login failed: the server refused the login of the proxy.")]
+    [InlineData(
+        4060,
+        "Cannot open database \"sales\" requested by the login. The login failed.",
+        "Cannot open database \"sales\" requested by the login. The login failed.")]
+    public async Task Hides_the_account_the_server_refuses(int number, string message, string expected)
+    {
+        await using var server = TestServer.Start(new DelegateHandler((_, _) => [])
+        {
+            OnLogin = _ => new LoginDecision.Reject(number, message),
+        });
+        var failures = new ConcurrentQueue<Exception>();
+        await using var proxy = Terminate(new SqlProxyOptions
+        {
+            Upstream = Config(server.LocalEndPoint, EncryptionMode.NotSupported, "vault-account", "secret"),
+            OnUpstreamFailure = failures.Enqueue,
+        });
+        var error = await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(ClientConfig(proxy.Address)));
+        Assert.Equal(18456, error.Number);
+        Assert.Equal(expected, error.Message);
+        Assert.Equal(message, Assert.Single(failures).Message);
+    }
+
+    /// <summary>
     /// The proxy checks the client's login as SQL Server would, alone or with NTLM, then logs in with the credentials of that
     /// identity. One without credentials, a wrong password and an unknown user are refused.
     /// </summary>

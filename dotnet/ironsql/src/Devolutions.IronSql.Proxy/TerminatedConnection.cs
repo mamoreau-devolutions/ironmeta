@@ -184,9 +184,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         catch (Exception e) when (!_clientLeft && !_stop.IsCancellationRequested)
         {
             _options.OnUpstreamFailure?.Invoke(e);
-            return Refuse(e is SqlException { IsConnectionError: false, InnerException: null } answer
-                ? answer.Errors[0].Message
-                : "Login failed: the proxy could not reach the server.");
+            return Refuse(WhatToTell(e));
         }
         finally
         {
@@ -227,6 +225,22 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         await connected.CancelAsync().ConfigureAwait(false);
         await leaving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         return await connecting.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What a client is told of a failed login to the server. The server's errors name the account of the proxy, which is no
+    /// business of the client; only those about the database, which it chose, are passed on.
+    /// </summary>
+    private static string WhatToTell(Exception failure)
+    {
+        if (failure is not SqlException { IsConnectionError: false, InnerException: null } answer)
+        {
+            return "Login failed: the proxy could not reach the server.";
+        }
+
+        // 4060: cannot open the database; 4063 and 4064: nor the default one.
+        return answer.Errors.FirstOrDefault(error => error.Number is 4060 or 4063 or 4064)?.Message
+            ?? "Login failed: the server refused the login of the proxy.";
     }
 
     private LoginDecision.Reject Refuse(string message) =>

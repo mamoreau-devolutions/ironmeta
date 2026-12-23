@@ -556,10 +556,13 @@ fn adopt(acceptor: &mut AcceptorConfig, connection: &RawConnection, session_reco
     }
 }
 
-/// The error a client gets when the proxy cannot log in to the server.
+/// The error a client gets when the proxy cannot log in to the server. The server's errors name the account of the proxy,
+/// which is no business of the client; only those about the database, which it chose, are passed on.
 fn upstream_failure(acceptor: &AcceptorConfig, error: &ironsql_tokio::Error) -> ServerMessage {
     let message = match error.server_message() {
-        Some(server) => server.message.clone(),
+        // 4060: cannot open the database; 4063 and 4064: nor the default one.
+        Some(server) if matches!(server.number, 4060 | 4063 | 4064) => server.message.clone(),
+        Some(_) => String::from("Login failed: the server refused the login of the proxy."),
         None => String::from("Login failed: the proxy could not reach the server."),
     };
     ServerMessage {
