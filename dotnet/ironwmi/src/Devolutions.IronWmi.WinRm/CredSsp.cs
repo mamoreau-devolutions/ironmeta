@@ -105,8 +105,14 @@ internal sealed class CredSspSession : IDisposable
     }
 
     /// <summary>Encrypts a message: the body of the request, and its type.</summary>
+    /// <exception cref="ArgumentException">The message is empty: only some systems have a record without data.</exception>
     public (string ContentType, byte[] Body) Encrypt(ReadOnlySpan<byte> message)
     {
+        if (message.IsEmpty)
+        {
+            throw new ArgumentException("an empty message cannot be encrypted", nameof(message));
+        }
+
         var type = Encryption.ContentType(Encryption.Protocol.CredSsp);
         if (message.Length <= MaxPart)
         {

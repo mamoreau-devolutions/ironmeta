@@ -27,13 +27,42 @@ public partial class CredSspTests
         using var session = new CredSspSession();
         await server.AuthenticateAsync(session, package);
         Assert.Equal(["TEST", "alice", "s3cret!"], server.Delegated!);
-        foreach (var length in new[] { 0, 1, 16 * 1024, 16 * 1024 + 1, 100_000 })
+        foreach (var length in new[] { 1, 16 * 1024, 16 * 1024 + 1, 100_000 })
         {
             var message = RandomNumberGenerator.GetBytes(length);
             var (type, body) = session.Encrypt(message);
             Assert.StartsWith(length > 16 * 1024 ? "multipart/x-multi-encrypted;" : "multipart/encrypted;", type, StringComparison.Ordinal);
             Assert.Equal(message, server.Decrypt(body));
             Assert.Equal(message, session.Decrypt(server.Encrypt(message)));
+        }
+
+        // Not every system has a record without data.
+        Assert.Throws<ArgumentException>(() => session.Encrypt([]));
+    }
+
+    /// <summary>What a server sends never gives another error, wherever it ends or is changed.</summary>
+    [Fact]
+    public async Task DamagedMessagesAreProtocolErrors()
+    {
+        var random = new Random(1);
+        for (var i = 0; i < 60; i++)
+        {
+            using var server = new CredSspServer();
+            using var session = new CredSspSession();
+            await server.AuthenticateAsync(session);
+            var body = server.Encrypt(new byte[40]);
+            if (i < 30)
+            {
+                // The end has the records, then the last boundary.
+                body = body[..^(1 + (i * 4))];
+            }
+            else
+            {
+                body[^random.Next(1, 120)] ^= (byte)random.Next(1, 256);
+            }
+
+            var error = Record.Exception(() => session.Decrypt(body));
+            Assert.True(error is null or WinRmException or IronMeta.Core.WireFormatException, $"{i}: {error}");
         }
     }
 
@@ -258,7 +287,7 @@ public partial class CredSspTests
         public byte[] Encrypt(byte[] message)
         {
             using var body = new MemoryStream();
-            foreach (var part in message.Length == 0 ? [message] : message.Chunk(16 * 1024))
+            foreach (var part in message.Chunk(16 * 1024))
             {
                 _tls.Write(part);
                 var records = _records.TakeOutput();
@@ -294,8 +323,10 @@ public partial class CredSspTests
 
         private async ValueTask<byte[]?> ExchangeAsync(byte[] records, bool isLast, CancellationToken cancellationToken)
         {
+            // Before the records: the handshake can end as soon as it has them, and its last ones are still to send.
+            var isHandshake = !_handshake.IsCompleted;
             _records.Feed(records);
-            if (!_handshake.IsCompleted)
+            if (isHandshake)
             {
                 await Task.WhenAny(_handshake, _records.Starved);
                 if (_handshake.IsCompleted)
