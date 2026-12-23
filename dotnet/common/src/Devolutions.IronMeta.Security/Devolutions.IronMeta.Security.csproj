@@ -9,7 +9,7 @@
 
   <ItemGroup>
     <!-- From the local feed: ../../../build-sspi.ps1 builds it from this sspi-rs commit, the one of the submodule. -->
-    <PackageReference Include="Devolutions.Sspi" Version="2026.12.22-ironmeta.ge75303b" />
+    <PackageReference Include="Devolutions.Sspi" Version="2026.12.22-ironmeta.gf60dcfc" />
   </ItemGroup>
 
   <ItemGroup>

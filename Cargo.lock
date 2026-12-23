@@ -3739,7 +3739,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee#e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=f60dcfcc5506ab855a4d8547140ae9a362a9e5ea#f60dcfcc5506ab855a4d8547140ae9a362a9e5ea"
 dependencies = [
  "async-dnssd",
  "async-recursion",

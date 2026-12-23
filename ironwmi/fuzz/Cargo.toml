@@ -19,7 +19,7 @@ libfuzzer-sys = "0.4"
 
 # The sspi-rs the workspace builds with (its root Cargo.toml [patch.crates-io]): keep the rev equal to it.
 [patch.crates-io]
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "f60dcfcc5506ab855a4d8547140ae9a362a9e5ea" }
 
 [profile.release]
 debug = 1
