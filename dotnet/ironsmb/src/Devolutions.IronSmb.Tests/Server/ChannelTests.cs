@@ -49,8 +49,11 @@ public abstract class ChannelTests
             var (here, elsewhere) = (Interface(1, "127.0.0.1", 10), Interface(1, "127.0.0.2", 10));
             await using var server = StartWith(here);
 
-            // Over TCP: a connection in memory has no address to compare with those of the server.
-            var session = await server.AuthenticateAsync(options => options with { Connector = null });
+            // Over TCP: a connection in memory has no address to compare with those of the server. With NTLM alone, no
+            // channel waits for the DNS, where Negotiate looks for a KDC.
+            var client = await server.ConnectAsync(options => options with { Connector = null });
+            var session = await client.AuthenticateAsync(
+                TestServer.Credential with { Package = SecurityPackage.Ntlm });
             Assert.Equal(2, (await session.ConnectInterfacesAsync(3)).Count);
 
             server.Server.SetNetworkInterfaces([elsewhere]);
