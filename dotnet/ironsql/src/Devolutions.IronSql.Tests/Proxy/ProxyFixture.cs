@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Proxy;
@@ -28,7 +29,10 @@ internal sealed class EchoServer : IAsyncDisposable
 
     private readonly ConcurrentQueue<SeenLogin> _logins = new();
 
-    public EchoServer(AcceptorOptions? acceptor = null, X509Certificate2? certificate = null)
+    private readonly Listener? _memory;
+
+    /// <param name="overSockets">On TCP, rather than on <see cref="MemoryNetwork"/>.</param>
+    public EchoServer(AcceptorOptions? acceptor = null, X509Certificate2? certificate = null, bool overSockets = false)
     {
         var handler = new DelegateHandler((session, query) =>
         [
@@ -50,16 +54,24 @@ internal sealed class EchoServer : IAsyncDisposable
             },
             OnCall = (_, call) => [Reply.Scalar("v", call.Name)],
         };
-        Server = SqlServer.Start(handler, new SqlServerOptions
+        var options = new SqlServerOptions
         {
             Acceptor = acceptor ?? new(),
             Certificate = certificate ?? TestTdsClient.Certificate,
-        });
+        };
+        if (overSockets)
+        {
+            Server = SqlServer.Start(handler, options);
+            return;
+        }
+
+        Server = new SqlServer(handler, options);
+        _memory = new Listener(Server.ServeAsync);
     }
 
     public SqlServer Server { get; }
 
-    public IPEndPoint Address => Server.LocalEndPoint;
+    public IPEndPoint Address => _memory?.Address ?? Server.LocalEndPoint;
 
     public bool HasLogins => !_logins.IsEmpty;
 
@@ -71,45 +83,92 @@ internal sealed class EchoServer : IAsyncDisposable
         return last;
     }
 
-    public ValueTask DisposeAsync() => Server.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        if (_memory is not null)
+        {
+            await _memory.DisposeAsync();
+        }
+
+        await Server.DisposeAsync();
+    }
 }
 
-/// <summary>Serves each connection of a port, such as with a proxy.</summary>
+/// <summary>
+/// Addresses whose connections stay in memory, so that tests do not depend on the network of the computer. Any other address
+/// is one of TCP.
+/// </summary>
+internal sealed class MemoryNetwork : IStreamConnector
+{
+    private static readonly IPAddress Host = IPAddress.Parse("127.77.0.1");
+
+    private readonly ConcurrentDictionary<IPEndPoint, MemoryListener> _listeners = new();
+    private int _ports;
+
+    public static MemoryNetwork Instance { get; } = new();
+
+    public IPEndPoint Add(MemoryListener listener)
+    {
+        var address = new IPEndPoint(Host, Interlocked.Increment(ref _ports));
+        _listeners[address] = listener;
+        return address;
+    }
+
+    public void Remove(IPEndPoint address) => _listeners.TryRemove(address, out _);
+
+    public Stream Connect(IPEndPoint address) => _listeners.TryGetValue(address, out var listener)
+        ? listener.Connect()
+        : throw new SocketException((int)SocketError.ConnectionRefused);
+
+    public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
+        IPAddress.TryParse(host, out var ip) && Host.Equals(ip)
+            ? new(new ConnectedStream(Connect(new(ip, port))))
+            : TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken);
+}
+
+/// <summary>Serves each connection to an address, such as with a proxy.</summary>
 internal sealed class Listener : IAsyncDisposable
 {
-    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
-    private readonly CancellationTokenSource _stop = new();
-    private readonly ConcurrentQueue<Task> _connections = new();
-    private readonly Task _accepting;
+    private readonly MemoryListener _memory;
+    private readonly TcpListener? _sockets;
+    private readonly Task _accepting = Task.CompletedTask;
 
-    public Listener(Func<Stream, CancellationToken, Task> serve)
+    /// <param name="overSockets">On TCP, rather than on <see cref="MemoryNetwork"/>.</param>
+    public Listener(Func<Stream, CancellationToken, Task> serve, bool overSockets = false)
     {
-        _listener.Start();
-        Address = (IPEndPoint)_listener.LocalEndpoint;
-        _accepting = AcceptAsync(serve);
+        _memory = new MemoryListener(serve);
+        if (!overSockets)
+        {
+            Address = MemoryNetwork.Instance.Add(_memory);
+            return;
+        }
+
+        _sockets = new TcpListener(IPAddress.Loopback, 0);
+        _sockets.Start();
+        Address = (IPEndPoint)_sockets.LocalEndpoint;
+        _accepting = AcceptAsync(_sockets);
     }
 
     public IPEndPoint Address { get; }
 
     /// <summary>How the connections ended, in the order they came.</summary>
-    public IReadOnlyCollection<Task> Connections => _connections;
+    public IReadOnlyCollection<Task> Connections => _memory.Connections;
 
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        _listener.Stop();
+        MemoryNetwork.Instance.Remove(Address);
+        _sockets?.Stop();
         await _accepting.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        await Task.WhenAll(_connections).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        _stop.Dispose();
+        await _memory.DisposeAsync();
     }
 
-    private async Task AcceptAsync(Func<Stream, CancellationToken, Task> serve)
+    private async Task AcceptAsync(TcpListener sockets)
     {
         while (true)
         {
-            var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+            var client = await sockets.AcceptTcpClientAsync();
             client.NoDelay = true;
-            _connections.Enqueue(Task.Run(() => serve(client.GetStream(), _stop.Token)));
+            _memory.Serve(client.GetStream());
         }
     }
 }
@@ -149,7 +208,11 @@ internal static class ProxyFixture
     public static Task<Client> ConnectAsync(SqlConfig config) => Client.ConnectAsync(config, TrustAnyCertificate).WaitAsync(Limit);
 
     /// <summary>TDS 8.0 ignores <see cref="SqlConfig.TrustServerCertificate"/>.</summary>
-    public static ClientOptions TrustAnyCertificate { get; } = new() { CertificateValidation = (_, _, _, _) => true };
+    public static ClientOptions TrustAnyCertificate { get; } = new()
+    {
+        CertificateValidation = (_, _, _, _) => true,
+        StreamConnector = MemoryNetwork.Instance,
+    };
 
     /// <summary>
     /// Waits until <paramref name="client"/> can tell that its connection is closed: the end of a connection takes its time to
@@ -179,24 +242,33 @@ internal static class ProxyFixture
         var proxy = new SqlProxy(new SqlProxyOptions
         {
             Upstream = UpstreamConfig(server),
+            Client = TrustAnyCertificate,
             Messages = messages ?? new(),
         });
         return new Listener((client, token) => proxy.RelayAsync(client, new TestFilter(log), token));
     }
 
     /// <summary>A terminating proxy that logs in as the user of the server.</summary>
-    public static Listener Terminate(SqlProxyOptions options, IMessageFilter? filter = null, LoginAccounts? accounts = null)
+    public static Listener Terminate(
+        SqlProxyOptions options,
+        IMessageFilter? filter = null,
+        LoginAccounts? accounts = null,
+        bool overSockets = false)
     {
         var proxy = new SqlProxy(options with
         {
             Certificate = options.Certificate ?? TestTdsClient.Certificate,
-            Client = options.Client with { CertificateValidation = options.Client.CertificateValidation ?? ((_, _, _, _) => true) },
+            Client = options.Client with
+            {
+                CertificateValidation = options.Client.CertificateValidation ?? ((_, _, _, _) => true),
+                StreamConnector = options.Client.StreamConnector ?? MemoryNetwork.Instance,
+            },
         });
         return new Listener(async (client, token) =>
         {
             using var authenticator = new LoginAuthenticator(accounts ?? Accounts);
             await proxy.TerminateAsync(client, authenticator, filter, token);
-        });
+        }, overSockets);
     }
 
     public static Listener Terminate(IPEndPoint server, IMessageFilter? filter = null) =>
@@ -205,9 +277,7 @@ internal static class ProxyFixture
     /// <summary>Forwards connections to <paramref name="target"/>, and keeps what the clients send.</summary>
     public static Listener Tap(IPEndPoint target, MemoryStream sent) => new(async (client, token) =>
     {
-        using var server = new TcpClient { NoDelay = true };
-        await server.ConnectAsync(target, token);
-        var stream = server.GetStream();
+        await using var stream = MemoryNetwork.Instance.Connect(target);
         await using (client)
         {
             await Task.WhenAny(UpAsync(), stream.CopyToAsync(client, token));

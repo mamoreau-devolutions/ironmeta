@@ -1,6 +1,7 @@
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Xunit;
 
 namespace Devolutions.IronSql.Tests.Server;
@@ -84,7 +85,7 @@ public class MarsServerTests
     [Fact]
     public async Task ClosedSessionsLeaveNothingBehind()
     {
-        var (serverStream, clientStream) = await StreamPair.CreateAsync();
+        var (serverStream, clientStream) = MemoryListener.CreatePair();
         await using var _ = clientStream;
         using var transport = new ServerTransport(serverStream, new SqlServerOptions());
         var mars = new MarsServer(transport, exception => Assert.Fail(exception.ToString()));
@@ -116,7 +117,7 @@ public class MarsServerTests
     [Fact]
     public async Task OversizedDataPacketIsRefused()
     {
-        var (serverStream, clientStream) = await StreamPair.CreateAsync();
+        var (serverStream, clientStream) = MemoryListener.CreatePair();
         await using var _ = clientStream;
         using var transport = new ServerTransport(serverStream, new SqlServerOptions());
         var writer = new IronMeta.Core.WireWriter();

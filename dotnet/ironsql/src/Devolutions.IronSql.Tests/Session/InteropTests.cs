@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
@@ -110,7 +111,8 @@ public class InteropTests
         await using var rust = await RustServer.StartAsync();
         await using var proxy = Terminate(
             new SqlProxyOptions { Upstream = Login(rust.Server, EncryptionMode.On, windows: false) },
-            new TestFilter(new()));
+            new TestFilter(new()),
+            overSockets: true);
         var text = new string('x', 100_000);
         using var process = Start(tool!, []);
         await process.StandardInput.WriteAsync($"SELECT 'old'\nGO\n{text}\nGO\nDROP TABLE t\nGO\nLOGIN");
@@ -126,9 +128,12 @@ public class InteropTests
         Process Start(string path, string[] args)
         {
             var start = Redirected(path, args);
+
+            // Strict encryption validates the certificate, trusted or not.
             start.Environment["IRONSQL_CONNECTION"] =
                 $"Server=127.0.0.1,{proxy.Address.Port};User Id={ProxyUser};Password={ProxyPassword};"
-                + $"Encrypt={encrypt};TrustServerCertificate=True;Application Name=interop";
+                + $"Encrypt={encrypt};TrustServerCertificate=True;Application Name=interop;"
+                + $"Server Certificate SHA256={TestTdsClient.Certificate.GetCertHashString(HashAlgorithmName.SHA256)}";
             return Process.Start(start)!;
         }
     }

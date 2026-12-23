@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Proxy;
@@ -19,9 +18,7 @@ public class TerminateEndTests
     {
         await using var server = new EchoServer();
         await using var proxy = Terminate(server.Address);
-        using var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(proxy.Address);
-        var stream = tcp.GetStream();
+        await using var stream = MemoryNetwork.Instance.Connect(proxy.Address);
         var preLogin = new PreLogin { Encryption = PreLoginEncryption.NotSupported }.Encode();
         await stream.WriteAsync(new TdsMessage(PacketType.PreLogin, preLogin).ToPackets(Packet.DefaultSize));
         Assert.True(await stream.ReadAsync(new byte[Packet.DefaultSize]) > 0);
@@ -52,19 +49,23 @@ public class TerminateEndTests
     public async Task Notices_a_client_that_leaves_during_the_login_to_the_server(EncryptionMode mode)
     {
         // A server that accepts connections and never answers.
-        using var mute = new TcpListener(IPAddress.Loopback, 0);
-        mute.Start();
+        var accepted = new TaskCompletionSource<Stream>();
+        await using var mute = new Listener((stream, stop) =>
+        {
+            accepted.SetResult(stream);
+            return Task.Delay(Timeout.Infinite, stop);
+        });
         await using var proxy = Terminate(new SqlProxyOptions
         {
-            Upstream = UpstreamConfig((IPEndPoint)mute.LocalEndpoint) with { ConnectTimeout = TimeSpan.Zero },
+            Upstream = UpstreamConfig(mute.Address) with { ConnectTimeout = TimeSpan.Zero },
         });
         using var leave = new CancellationTokenSource();
         var connecting = Client.ConnectAsync(ClientConfig(proxy.Address, mode), TrustAnyCertificate, leave.Token);
-        using var upstream = await mute.AcceptTcpClientAsync().WaitAsync(Limit);
+        await using var upstream = await accepted.Task.WaitAsync(Limit);
         await leave.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
         Assert.True(await EndsAsync(proxy.Connections.Single()));
-        Assert.True(await EndsAsync(upstream.GetStream().CopyToAsync(Stream.Null)));
+        Assert.True(await EndsAsync(upstream.CopyToAsync(Stream.Null)));
     }
 
     /// <summary>
@@ -83,7 +84,7 @@ public class TerminateEndTests
         var preLogin = new TdsMessage(PacketType.PreLogin, new PreLogin().Encode()).ToPackets(Packet.DefaultSize);
         foreach (var sent in new[] { [], preLogin[..10], preLogin, [0x16, 3, 1] })
         {
-            var (accepted, client) = await StreamPair.CreateAsync();
+            var (accepted, client) = MemoryListener.CreatePair();
             await client.WriteAsync(sent);
             using var authenticator = new LoginAuthenticator(Accounts);
             await Assert.ThrowsAsync<TimeoutException>(() => proxy.TerminateAsync(accepted, authenticator).WaitAsync(Limit));

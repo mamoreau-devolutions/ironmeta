@@ -23,11 +23,13 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
 
     public Stream Connect()
     {
-        var up = new Pipe();
-        var down = new Pipe();
-        _connections.Enqueue(Task.Run(() => ServeAsync(new End(up.Reader, down.Writer), _drop.Token)));
-        return new End(down.Reader, up.Writer);
+        var (server, client) = CreatePair();
+        Serve(server);
+        return client;
     }
+
+    /// <summary>Serves a connection made elsewhere.</summary>
+    public void Serve(Stream connection) => _connections.Enqueue(Task.Run(() => ServeAsync(connection, _drop.Token)));
 
     /// <summary>Stops serving the present connections, as <c>SqlServer.DropConnections</c>, and waits for their end.</summary>
     public async Task DropConnectionsAsync()
@@ -50,6 +52,14 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, drop);
         await serve(stream, stop.Token);
+    }
+
+    /// <summary>The two ends of a connection.</summary>
+    public static (Stream Server, Stream Client) CreatePair()
+    {
+        var up = new Pipe();
+        var down = new Pipe();
+        return (new End(up.Reader, down.Writer), new End(down.Reader, up.Writer));
     }
 
     private sealed class End(PipeReader reader, PipeWriter writer) : Stream

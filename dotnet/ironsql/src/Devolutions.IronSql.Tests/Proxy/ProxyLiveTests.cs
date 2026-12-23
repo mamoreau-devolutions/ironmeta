@@ -86,7 +86,7 @@ public class ProxyLiveTests
         var log = new ConcurrentQueue<string>();
         using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = config });
         await using var relay = new Listener((client, token) => proxy.RelayAsync(client, new TestFilter(log), token));
-        await using var client = await ConnectAsync(config with { Host = "127.0.0.1", Port = relay.Address.Port, Mars = true });
+        await using var client = await ConnectAsync(config with { Host = $"{relay.Address.Address}", Port = relay.Address.Port, Mars = true });
         Assert.False(client.Info.Mars);
         Assert.Equal("new", await ScalarAsync(client, "SELECT 'old'"));
         Assert.Contains("> Batch", log);

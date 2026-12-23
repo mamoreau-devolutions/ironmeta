@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
@@ -98,14 +97,15 @@ public class RelayDriverTests
     [Fact]
     public async Task A_filter_that_forwards_changes_nothing()
     {
-        await using var server = new EchoServer();
+        // Over sockets, which the other tests do without.
+        await using var server = new EchoServer(overSockets: true);
         using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = UpstreamConfig(server.Address) });
         await using var relay = new Listener(async (client, token) =>
         {
             // Over a connection of the caller.
             var upstream = await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", server.Address.Port, token);
             await proxy.RelayAsync(client, upstream, null, token);
-        });
+        }, overSockets: true);
         await using (var client = await ConnectAsync(UpstreamConfig(relay.Address, EncryptionMode.NotSupported)))
         {
             var text = new string('y', 50_000);
@@ -137,7 +137,7 @@ public class RelayDriverTests
             };
             return deny ? Denied : null;
         });
-        using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = UpstreamConfig(server.Address) });
+        using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = UpstreamConfig(server.Address), Client = TrustAnyCertificate });
         await using var relay = new Listener((stream, token) => proxy.RelayAsync(stream, filter, token));
         await using var client = await ConnectAsync(UpstreamConfig(relay.Address, EncryptionMode.NotSupported));
 
@@ -168,7 +168,7 @@ public class RelayDriverTests
     [Fact]
     public async Task Refuses_a_connection_that_already_is_tls()
     {
-        var (client, server) = await StreamPair.CreateAsync();
+        var (client, server) = MemoryListener.CreatePair();
         using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = new SqlConfig() });
         await Assert.ThrowsAsync<NotSupportedException>(
             () => proxy.RelayAsync(client, new ConnectedStream(server, IsTlsTerminated: true)));
@@ -180,19 +180,12 @@ public class RelayDriverTests
     public async Task Stops_when_cancelled()
     {
         await using var server = new EchoServer();
-        var (client, accepted) = await StreamPair.CreateAsync();
+        var (client, accepted) = MemoryListener.CreatePair();
         using var stop = new CancellationTokenSource();
-        using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = UpstreamConfig(server.Address) });
+        using var proxy = new SqlProxy(new SqlProxyOptions { Upstream = UpstreamConfig(server.Address), Client = TrustAnyCertificate });
         var relaying = proxy.RelayAsync(accepted, null, stop.Token);
         await stop.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => relaying.WaitAsync(Limit));
-        try
-        {
-            Assert.Equal(0, await client.ReadAsync(new byte[1]).AsTask().WaitAsync(Limit));
-        }
-        catch (IOException e) when (e.InnerException is SocketException)
-        {
-            // A reset is an end too.
-        }
+        Assert.Equal(0, await client.ReadAsync(new byte[1]).AsTask().WaitAsync(Limit));
     }
 }

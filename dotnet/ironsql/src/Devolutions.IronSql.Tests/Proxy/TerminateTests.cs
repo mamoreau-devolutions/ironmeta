@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Common.Tests;
@@ -24,7 +23,8 @@ public class TerminateTests
     [InlineData(false)]
     public async Task Injects_credentials_and_sees_everything(bool dials)
     {
-        await using var server = new EchoServer();
+        // Over sockets when it dials: the other tests are in memory.
+        await using var server = new EchoServer(overSockets: dials);
         var log = new ConcurrentQueue<string>();
         using var proxy = new SqlProxy(new SqlProxyOptions
         {
@@ -41,9 +41,9 @@ public class TerminateTests
                 return;
             }
 
-            var upstream = await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", server.Address.Port, token);
+            var upstream = await MemoryNetwork.Instance.ConnectAsync($"{server.Address.Address}", server.Address.Port, token);
             await proxy.TerminateAsync(client, upstream, authenticator, new TestFilter(log), token);
-        });
+        }, overSockets: dials);
         foreach (var mode in new[] { EncryptionMode.Strict, EncryptionMode.On, EncryptionMode.Off, EncryptionMode.NotSupported })
         {
             var config = ClientConfig(listener.Address, mode) with { Database = "sales", ApplicationName = "report" };
@@ -452,7 +452,7 @@ public class TerminateTests
             Client = TrustAnyCertificate,
             ClientTransportIsTls = true,
         });
-        var (accepted, stream) = await StreamPair.CreateAsync();
+        var (accepted, stream) = MemoryListener.CreatePair();
         using var authenticator = new LoginAuthenticator(Accounts);
         var serving = proxy.TerminateAsync(accepted, authenticator);
         var config = new SqlConfig
@@ -665,10 +665,9 @@ public class TerminateTests
         await using var server = new EchoServer();
         var log = new ConcurrentQueue<string>();
         await using var proxy = Terminate(server.Address, new TestFilter(log));
-        using var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(proxy.Address);
+        await using var stream = MemoryNetwork.Instance.Connect(proxy.Address);
         var config = ClientConfig(proxy.Address, EncryptionMode.NotSupported);
-        using var client = await TestTdsClient.ConnectAsync(tcp.GetStream(), config).WaitAsync(Limit);
+        using var client = await TestTdsClient.ConnectAsync(stream, config).WaitAsync(Limit);
         var batch = new SqlBatch(new AllHeaders(), "SELECT 'abandoned'").Encode();
         var message = new TdsMessage(PacketType.SqlBatch, batch).ToPackets(Packet.DefaultSize);
         message[1] |= (byte)PacketStatus.Ignore;
@@ -685,10 +684,9 @@ public class TerminateTests
     {
         await using var server = new EchoServer();
         await using var proxy = Terminate(server.Address, new TestFilter(new()));
-        using var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(proxy.Address);
+        await using var stream = MemoryNetwork.Instance.Connect(proxy.Address);
         var config = ClientConfig(proxy.Address, EncryptionMode.NotSupported);
-        using var client = await TestTdsClient.ConnectAsync(tcp.GetStream(), config).WaitAsync(Limit);
+        using var client = await TestTdsClient.ConnectAsync(stream, config).WaitAsync(Limit);
         var message = new TdsMessage(
             PacketType.SqlBatch,
             new SqlBatch(new AllHeaders(), "SELECT 1").Encode(),
@@ -709,9 +707,7 @@ public class TerminateTests
     {
         await using var server = new EchoServer();
         await using var proxy = Terminate(server.Address, new TestFilter(new()));
-        using var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(proxy.Address);
-        var stream = tcp.GetStream();
+        await using var stream = MemoryNetwork.Instance.Connect(proxy.Address);
         using var client = new TestTdsClient(stream);
         await client.SendAsync(PacketType.PreLogin, new PreLogin { Encryption = PreLoginEncryption.NotSupported }.Encode());
         await client.ReadMessageAsync().WaitAsync(Limit);
@@ -788,7 +784,7 @@ public class TerminateTests
     private sealed class AccountConnector : IStreamConnector
     {
         public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
-            await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken) with
+            await MemoryNetwork.Instance.ConnectAsync(host, port, cancellationToken) with
             {
                 Credential = new NetworkCredential(EchoServer.UserName, EchoServer.Password),
             };

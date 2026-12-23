@@ -47,38 +47,36 @@ public sealed class ClientTests
     [InlineData("login", true)]
     public async Task Turns_to_the_failover_partner(string first, bool async)
     {
-        await using var partner = Start(Lengths());
-        using var other = new TcpListener(IPAddress.Loopback, 0);
-        other.Start();
-        var address = other.LocalEndpoint.ToString()!.Replace(':', ',');
-        if (first == "refuses")
-        {
-            other.Stop();
-        }
-
         var handler = new DelegateHandler((_, _) => [])
         {
             OnLogin = _ => first == "mirror"
                 ? new LoginDecision.Reject(954, "It is acting as a mirror database.")
                 : new LoginDecision.Reject(18456, "Login failed."),
         };
-        await using var refusing = Start(handler);
-        if (first is "mirror" or "login")
+        var options = new SqlServerOptions { Certificate = TestTdsClient.Certificate };
+        await using var refusing = new SqlServer(handler, options);
+        await using var other = new Listener(
+            (stream, stop) => first == "mute" ? Task.Delay(Timeout.Infinite, stop) : refusing.ServeAsync(stream, stop));
+        if (first == "refuses")
         {
-            address = refusing.DataSource;
+            MemoryNetwork.Instance.Remove(other.Address);
         }
 
+        await using var server = new SqlServer(Lengths(), options);
+        await using var partner = new Listener(server.ServeAsync);
         var config = SqlConfig.FromConnectionString(
-            $"Server=tcp:{address};Failover Partner=tcp:{partner.DataSource};User Id=sa;Password=secret;"
+            $"Server=tcp:{Name(other)};Failover Partner=tcp:{Name(partner)};User Id=sa;Password=secret;"
             + "TrustServerCertificate=True;Connect Timeout=16");
         if (first == "login")
         {
-            Assert.Equal(18456, (await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(config))).Number);
+            Assert.Equal(18456, (await Assert.ThrowsAsync<SqlException>(() => Client.ConnectAsync(config, ProxyFixture.TrustAnyCertificate))).Number);
             return;
         }
 
-        await using var client = await Client.Connect(async, config, new ClientOptions(), NoToken);
+        await using var client = await Client.Connect(async, config, ProxyFixture.TrustAnyCertificate, NoToken);
         Assert.Equal(3, (await Scalar(async, client, client.SendBatch(async, "abc", NoToken))).AsInt());
+
+        static string Name(Listener listener) => $"{listener.Address.Address},{listener.Address.Port}";
     }
 
     private static async Task<SqlValue> Scalar(bool async, Client client, ValueTask sent)
