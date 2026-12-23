@@ -241,20 +241,28 @@ public class HttpTransportTests
             await outProxy.WriteAsync(RtsPdu.Acknowledge(new((uint)sent, 0x1_0000, connector.InCookie)).Encode());
         }
 
-        var failure = await Assert.ThrowsAsync<IOException>(async () =>
+        // Half a window at a time, each acknowledged until the IN channel is used up. Then nothing more comes.
+        var successor = connector.NextAsync();
+        while (true)
         {
-            // Within a window, as the acknowledgments stop. Then nothing more comes.
-            for (var i = 0; i < 1000; i++)
+            for (var i = 0; i < 7; i++)
             {
-                if (connector.Connections == 2)
-                {
-                    await outProxy.WriteAsync(DataPdu(5000));
-                }
-
+                await outProxy.WriteAsync(DataPdu(5000));
                 await receiving.WaitAsync(Limit);
                 receiving = transport.ReceiveAsync().AsTask();
             }
-        });
+
+            var acknowledgment = ReadAsync(inProxy);
+            if (await Task.WhenAny(acknowledgment, successor) == successor)
+            {
+                break;
+            }
+
+            await acknowledgment;
+        }
+
+        await successor;
+        var failure = await Assert.ThrowsAsync<IOException>(() => receiving.WaitAsync(Limit));
         Assert.IsType<TimeoutException>(failure.InnerException);
         await Assert.ThrowsAsync<IOException>(() => transport.SendAsync(DataPdu(100)).AsTask().WaitAsync(Limit));
     }
@@ -490,13 +498,9 @@ public class HttpTransportTests
 
         public Guid InCookie { get; private set; }
 
-        /// <summary>The number of connections so far.</summary>
-        public int Connections { get; private set; }
-
         public ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default)
         {
-            Connections++;
             var (client, server) = DuplexStream.Create();
             _accepted.Writer.TryWrite(server);
             return new(new ConnectedStream(client, IsTlsTerminated));
