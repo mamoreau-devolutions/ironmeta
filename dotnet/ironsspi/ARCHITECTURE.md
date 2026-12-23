@@ -120,6 +120,9 @@ an NTLM exchange when credentials of the same user are acquired during its first
 each user. A new package or password for a user may thus wait for a first step that waits for a KDC: it does so in its own first
 step, which can be cancelled, and not when the context is created.
 
+Others in the process can break credentials that are shared, by acquiring some for the same user without this order. So once a
+step fails, its credentials are not given to new contexts anymore.
+
 A step that may wait runs on a thread of its own, as the call blocks; when it is cancelled, the call goes on, and the handles live until it ends.
 
 ## Cryptography

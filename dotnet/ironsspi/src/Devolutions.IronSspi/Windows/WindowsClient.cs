@@ -299,6 +299,8 @@ internal sealed class WindowsClient : Mechanism
 
         if (status != WindowsStatus.Ok)
         {
+            // The credentials may be what failed, and then every login with them would: no status tells for certain.
+            _account?.StopSharing();
             throw WindowsStatus.StepFailed(status);
         }
 

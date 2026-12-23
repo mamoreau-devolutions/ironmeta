@@ -14,7 +14,8 @@ namespace Devolutions.IronSspi.Windows;
 /// When Windows acquires credentials of a user while a context of that user takes its first step, the second step of
 /// that context may fail with <c>SEC_E_INVALID_TOKEN</c>: with NTLM, in the same process, whatever the package and the
 /// password of the others are. So the two never happen at the same time. This cannot reach other libraries that give
-/// the same user to Windows, such as <see cref="System.Net.Security.NegotiateAuthentication"/>.
+/// the same user to Windows, such as <see cref="System.Net.Security.NegotiateAuthentication"/>, and they can break the
+/// credentials for as long as anybody has them: <see cref="StopSharing"/> then keeps them from other contexts.
 /// </remarks>
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsAccount : IDisposable
@@ -103,6 +104,17 @@ internal sealed class WindowsAccount : IDisposable
         }
     }
 
+    /// <summary>
+    /// Leaves the credentials to the contexts that have them already: the next one asks Windows for others.
+    /// </summary>
+    internal void StopSharing()
+    {
+        lock (s_lock)
+        {
+            Forget(_shared);
+        }
+    }
+
     public void Dispose()
     {
         lock (s_lock)
@@ -115,7 +127,7 @@ internal sealed class WindowsAccount : IDisposable
             _isDisposed = true;
             if (_shared is { } shared && --shared.Users == 0)
             {
-                _ = s_accounts.Remove(_key);
+                Forget(shared);
                 shared.Credentials.Dispose();
             }
 
@@ -124,6 +136,15 @@ internal sealed class WindowsAccount : IDisposable
             {
                 _ = s_gates.Remove(_gate.Name);
             }
+        }
+    }
+
+    /// <summary>Under the lock. By now, the key may be that of other credentials, which stay.</summary>
+    private void Forget(Shared? shared)
+    {
+        if (shared is not null && s_accounts.TryGetValue(_key, out var current) && ReferenceEquals(current, shared))
+        {
+            _ = s_accounts.Remove(_key);
         }
     }
 

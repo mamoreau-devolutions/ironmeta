@@ -25,6 +25,7 @@ public sealed class SystemBackendTests
     private static readonly byte[] s_binding = Encoding.ASCII.GetBytes("tls-server-end-point:0123456789abcdef");
     private static readonly NetworkCredential s_carol = new("carol", "Correct horse 9 battery é", "EXAMPLE");
     private static readonly NetworkCredential s_dave = new("dave", "Another horse 7 staple", "EXAMPLE");
+    private static readonly NetworkCredential s_erin = new("erin.backend", "A third horse 5 clip", "EXAMPLE");
     private static readonly Uri s_kdc = new("tcp://kdc.example.com:88");
 
     [SkippableTheory]
@@ -220,6 +221,42 @@ public sealed class SystemBackendTests
         await AuthenticateAsync(client, server);
         Assert.Equal(@"EXAMPLE\carol", server.ClientName);
         await Assert.ThrowsAsync<ObjectDisposedException>(async () => await unused.StepAsync(default));
+    }
+
+    /// <summary>Credentials that may be broken stay with who has them, and the next login gets others.</summary>
+    [SkippableFact]
+    public async Task DoesNotShareCredentialsAfterAFailure()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        var options = Options(s_erin, SecurityPackage.Ntlm);
+        using var before = new WindowsAccount("NTLM", null, s_erin);
+        using var after = new WindowsAccount("NTLM", null, s_erin);
+        using var last = new WindowsAccount("NTLM", null, s_erin);
+        using var server = Server(SecurityPackage.Ntlm, s_erin);
+        using var client = CreateClient(options);
+        var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+        using (var failing = CreateClient(options))
+        {
+            await failing.StepAsync(default);
+            before.Acquire();
+            var error = await Assert.ThrowsAsync<SecurityContextException>(
+                async () => await failing.StepAsync("NTLMSSP\0nothing"u8.ToArray()));
+            Assert.Equal(0x80090308, error.Status);
+            after.Acquire();
+            Assert.NotSame(before.Credentials, after.Credentials);
+        }
+
+        // Those who have the former credentials go on with them, and take the new ones from nobody when they end.
+        await server.StepAsync((await client.StepAsync(challenge.Token)).Token);
+        Assert.True(client.IsComplete && server.IsComplete);
+        client.Dispose();
+        before.Dispose();
+        last.Acquire();
+        Assert.Same(after.Credentials, last.Credentials);
     }
 
     /// <summary>The account is the one of the options, whomever the thread impersonates.</summary>
