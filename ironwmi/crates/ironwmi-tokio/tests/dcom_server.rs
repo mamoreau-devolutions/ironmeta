@@ -3,11 +3,11 @@
 
 use ironwmi_tokio::connector::Poll;
 
-use ironwmi_server::wsman::{Instance, Value};
+use ironwmi_server::wsman::{Instance, Reference, Value};
 use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
 use ironwmi_tokio::connector::{ClassEnum, InstanceEnum, Login, NotificationQuery, PutClass, PutInstance, Query};
 use ironwmi_tokio::pdu::{WbemStatus, flags};
-use ironwmi_tokio::wmio::{CimBaseType, CimType, CimValue, ClassType, ObjectBlock};
+use ironwmi_tokio::wmio::{AssociationQuery, CimBaseType, CimType, CimValue, ClassType, InstanceType, ObjectBlock};
 use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, WmiClient};
 
 const NAMESPACE: &str = "root\\cimv2";
@@ -307,6 +307,70 @@ async fn methods_instances_and_namespaces() {
     // Login to a namespace the repository does not have.
     let error = connect(&server, "root\\nowhere").await.expect_err("missing namespace");
     assert_eq!(error.status(), Some(WbemStatus::WBEM_E_INVALID_NAMESPACE));
+}
+
+/// From the objects that a query gave, without writing their paths.
+#[tokio::test]
+async fn associations() {
+    let server = server().await;
+    let link = |id: &str, class: &str, process: &str| {
+        let reference =
+            |handle: &str| Value::Reference(Reference::new(NAMESPACE, "Win32_Process", &[("Handle", handle)]));
+        Instance::new(class, "")
+            .with("Id", Value::Text(id.into()))
+            .with("Parent", reference("1003"))
+            .with("Child", reference(process))
+    };
+    {
+        let repository = server.repository();
+        let mut repository = repository.lock().expect("repository");
+        repository.add(NAMESPACE, link("1", "Test_Child", "1004"));
+        repository.add(NAMESPACE, link("2", "Test_Friend", "1005"));
+    }
+    let client = connect(&server, NAMESPACE).await.expect("login");
+    let process = client
+        .get_instance("Win32_Process.Handle=\"1003\"")
+        .await
+        .expect("object");
+    let handles = |objects: Vec<InstanceType>| {
+        let mut handles: Vec<_> = objects
+            .iter()
+            .filter_map(|o| Some(o.get("Handle")?.as_str()?.to_owned()))
+            .collect();
+        handles.sort();
+        handles
+    };
+    let all = client.associators(&process, None, None).await.expect("associators");
+    assert_eq!(handles(all), ["1004", "1005"]);
+    let children = client
+        .associators(&process, Some("Test_Child"), Some("Win32_Process"))
+        .await;
+    let children = children.expect("associators");
+    assert_eq!(children.len(), 1);
+    // Back from the child.
+    let parents = client.associators(&children[0], Some("Test_Child"), None).await;
+    assert_eq!(handles(parents.expect("associators")), ["1003"]);
+    let query = AssociationQuery::associators("Win32_Process.Handle=\"1003\"").role("Child");
+    assert_eq!(client.query_associations(&query).await.expect("associators").len(), 0);
+
+    assert_eq!(client.references(&process, None).await.expect("references").len(), 2);
+    let links = client
+        .references(&process, Some("Test_Friend"))
+        .await
+        .expect("references");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].get("Id"), Some(&CimValue::String("2".into())));
+
+    client
+        .associators(&process, Some("Test_Child ResultClass=X"), None)
+        .await
+        .expect_err("not a name");
+    // Without its key, the object has no path.
+    let partial = client
+        .query_instances("SELECT Name FROM Win32_Process")
+        .await
+        .expect("query");
+    client.references(&partial[0], None).await.expect_err("no path");
 }
 
 #[tokio::test]

@@ -149,25 +149,6 @@ internal static class Syntax
     }
 
     /// <summary>
-    /// The WQL query of an association command: <c>ASSOCIATORS OF {path} WHERE ...</c> or <c>REFERENCES OF ...</c>, which has
-    /// no <c>AssocClass</c> nor <c>ResultRole</c>.
-    /// </summary>
-    public static string AssociationQuery(AssociationKind kind, string path, AssociationFilter filter)
-    {
-        var isReferences = kind == AssociationKind.References;
-        (string Keyword, string? Value)[] conditions =
-        [
-            ("AssocClass", isReferences ? null : filter.AssociationClass),
-            ("ResultClass", filter.ResultClass),
-            ("Role", filter.Role),
-            ("ResultRole", isReferences ? null : filter.ResultRole),
-        ];
-        var where = string.Join(' ', conditions.Where(c => c.Value is not null).Select(c => $"{c.Keyword}={c.Value}"));
-        var query = $"{(isReferences ? "REFERENCES" : "ASSOCIATORS")} OF {{{path}}}";
-        return where.Length == 0 ? query : $"{query} WHERE {where}";
-    }
-
-    /// <summary>
     /// The object path of an instance from the keys of its class: <c>Class.Key="value"</c>, or <c>Class=@</c> for a class
     /// without keys; null when a key has no value.
     /// </summary>

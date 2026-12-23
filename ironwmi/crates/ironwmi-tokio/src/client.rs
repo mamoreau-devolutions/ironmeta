@@ -11,7 +11,7 @@ use ironwmi_connector::{ClassEnum, DeleteClass, EnumeratorControl, NotificationQ
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
-use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType, path_class};
+use ironwmi_wmio::{AssociationQuery, CimValue, ClassType, Encoding, EncodingUnit, InstanceType, path_class};
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -562,10 +562,58 @@ impl WmiClient {
             .collect())
     }
 
+    /// The objects associated with `object`, one that this client gave: through any association or only through
+    /// `association_class`, of any class or only of `result_class` (and of its subclasses).
+    /// [`WmiClient::query_associations`] has the other conditions.
+    pub async fn associators(
+        &self,
+        object: &InstanceType,
+        association_class: Option<&str>,
+        result_class: Option<&str>,
+    ) -> Result<Vec<InstanceType>> {
+        let mut query = AssociationQuery::associators(path_of(object)?);
+        if let Some(class) = association_class {
+            query = query.association_class(class);
+        }
+        if let Some(class) = result_class {
+            query = query.result_class(class);
+        }
+        self.query_associations(&query).await
+    }
+
+    /// The associations that refer to `object`, one that this client gave: all of them, or only those of
+    /// `result_class`.
+    pub async fn references(&self, object: &InstanceType, result_class: Option<&str>) -> Result<Vec<InstanceType>> {
+        let mut query = AssociationQuery::references(path_of(object)?);
+        if let Some(class) = result_class {
+            query = query.result_class(class);
+        }
+        self.query_associations(&query).await
+    }
+
+    /// The instances that an association query gives.
+    pub async fn query_associations(&self, query: &AssociationQuery) -> Result<Vec<InstanceType>> {
+        let wql = query
+            .to_wql()
+            .ok_or_else(|| protocol("a condition of the association query is not a name"))?;
+        self.query_instances(&wql).await
+    }
+
     /// Releases `IWbemServices`.
     pub async fn close(self) -> Result<()> {
         Ok(self.services.release().await?)
     }
+}
+
+/// The path of an object that has its keys.
+fn path_of(object: &InstanceType) -> Result<String> {
+    object
+        .relative_path()
+        .ok_or_else(|| protocol("the object has no path: the query that gave it left out a key"))
+}
+
+fn protocol(message: &str) -> Error {
+    Error::Wmi(ironwmi_connector::Error::Protocol(message.to_owned()))
 }
 
 /// The results of a query: an `IEnumWbemClassObject`, released once the last page is read.

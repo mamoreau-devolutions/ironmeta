@@ -83,6 +83,48 @@ public class WmiDcomServerTests
         Assert.Equal(new CimValue.Array([Text("a"), Text("b")]), link.Get("Tags"));
     }
 
+    /// <summary>From the objects that a query gave, without writing their paths.</summary>
+    [Fact]
+    public async Task AssociationsOfObjects()
+    {
+        await using var host = new DcomHost();
+        host.Repository.Add(DcomHost.Namespace, Link("1", "Test_Child", "1004"));
+        host.Repository.Add(DcomHost.Namespace, Link("2", "Test_Friend", "1005"));
+        await using var client = await WmiClient.ConnectAsync(host.Client);
+        var process = await client.GetAsync("Win32_Process.Handle=\"1003\"");
+        Assert.Equal(["p4.exe", "p5.exe"], (await client.AssociatorsAsync(process).ToListAsync()).Select(Name).Order());
+        var ofChild = new AssociationFilter { AssociationClass = "Test_Child", ResultClass = "Win32_Process" };
+        var child = Assert.Single(await client.AssociatorsAsync(process, ofChild).ToListAsync());
+        Assert.Equal("p4.exe", Name(child));
+
+        // Back from the child.
+        Assert.Equal("p3.exe", Name(Assert.Single(await client.AssociatorsAsync(child, ofChild).ToListAsync())));
+        var conditions = new AssociationFilter { Role = "Parent", ResultRole = "Child", ResultClass = "Win32_Process" };
+        Assert.Equal(2, await client.AssociatorsAsync(process, conditions).CountAsync());
+        Assert.Empty(await client.AssociatorsAsync(process, conditions with { Role = "Child" }).ToListAsync());
+
+        // The conditions that only ASSOCIATORS OF has are left out.
+        Assert.Equal(2, await client.ReferencesAsync(process).CountAsync());
+        var ofFriend = new AssociationFilter { AssociationClass = "None", ResultClass = "Test_Friend", ResultRole = "None" };
+        Assert.Equal(Text("2"), Assert.Single(await client.ReferencesAsync(process, ofFriend).ToListAsync()).Get("Id"));
+
+        // It could change the query.
+        Assert.Throws<ArgumentException>(
+            () => { _ = client.AssociatorsAsync(process, new AssociationFilter { ResultClass = "A Role=B" }); });
+
+        // Without its key, the object has no path.
+        var partial = (await client.QueryAsync("SELECT Name FROM Win32_Process").ToListAsync())[0];
+        Assert.Throws<ArgumentException>(() => { _ = client.ReferencesAsync(partial); });
+
+        static Instance Link(string id, string className, string child) => Instance.New(className, "")
+            .With("Id", Value.Text(id))
+            .With("Parent", Process("1003"))
+            .With("Child", Process(child));
+
+        static Value.ReferenceValue Process(string handle) =>
+            new(Reference.New(DcomHost.Namespace, "Win32_Process", [("Handle", handle)]));
+    }
+
     [Fact]
     public async Task MethodsInstancesAndNamespaces()
     {

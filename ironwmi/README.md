@@ -30,7 +30,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 
 - Objects: classes and instances in the [MS-WMIO] encoding, CIM types, qualifiers, embedded objects
 - Operations: connect to a namespace, WQL queries, get and enumerate objects, put and delete instances,
-  execute methods, semisynchronous calls and enumerator paging
+  execute methods, follow associations, semisynchronous calls and enumerator paging
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
@@ -38,7 +38,6 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 
 Next:
 
-- Associations as methods of the DCOM client: the objects associated with one, and those that refer to it
 - Connection and call timeouts over DCOM, and dates and intervals as native types
 - Signing in as the current Windows user
 - A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached

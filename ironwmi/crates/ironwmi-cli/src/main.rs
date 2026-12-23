@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
-use ironwmi::wmio::{CimValue, InstanceType};
+use ironwmi::wmio::{AssociationQuery, CimValue, InstanceType};
 use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, WsOption, cim_type_name};
 use ironwmi::{
     AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WbemContext, WinRmClient, WinRmConnector,
@@ -465,29 +465,26 @@ fn print_identity(identity: &ironwmi::wsman::response::Identity) {
     }
 }
 
-/// The WQL query of an association command: `ASSOCIATORS OF {path} WHERE ...` or `REFERENCES OF ...`.
-fn association_wql(references: bool, path: &str, filter: &AssociationFilter) -> String {
-    let mut conditions = Vec::new();
-    let mut condition = |keyword: &str, value: &Option<String>| {
-        if let Some(value) = value {
-            conditions.push(format!("{keyword}={value}"));
-        }
+/// The query of an association command.
+fn association_query(references: bool, path: &str, filter: &AssociationFilter) -> AssociationQuery {
+    let mut query = if references {
+        AssociationQuery::references(path)
+    } else {
+        AssociationQuery::associators(path)
     };
-    if references {
-        condition("ResultClass", &filter.result_class);
-        condition("Role", &filter.role);
-    } else {
-        condition("AssocClass", &filter.association_class);
-        condition("ResultClass", &filter.result_class);
-        condition("Role", &filter.role);
-        condition("ResultRole", &filter.result_role);
+    if let Some(class) = &filter.association_class {
+        query = query.association_class(class);
     }
-    let kind = if references { "REFERENCES" } else { "ASSOCIATORS" };
-    if conditions.is_empty() {
-        format!("{kind} OF {{{path}}}")
-    } else {
-        format!("{kind} OF {{{path}}} WHERE {}", conditions.join(" "))
+    if let Some(class) = &filter.result_class {
+        query = query.result_class(class);
     }
+    if let Some(role) = &filter.role {
+        query = query.role(role);
+    }
+    if let Some(role) = &filter.result_role {
+        query = query.result_role(role);
+    }
+    query
 }
 
 /// The object path of a WinRM instance from the keys of its class: `Class.Key="value"`, `Class=@` for a
@@ -772,7 +769,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             match client {
                 Client::Dcom(client) => {
                     for instance in client
-                        .query_instances(&association_wql(references, path, &args.association))
+                        .query_associations(&association_query(references, path, &args.association))
                         .await?
                     {
                         print_instance(&instance);
@@ -992,22 +989,21 @@ mod tests {
 
     #[test]
     fn associations() {
-        let mut filter = AssociationFilter::default();
+        let filter = AssociationFilter {
+            association_class: Some("Win32_DependentService".into()),
+            role: Some("Dependent".into()),
+            result_class: Some("Win32_Service".into()),
+            result_role: Some("Antecedent".into()),
+        };
         assert_eq!(
-            association_wql(false, r#"Win32_Service.Name="WinRM""#, &filter),
-            r#"ASSOCIATORS OF {Win32_Service.Name="WinRM"}"#
+            association_query(false, "X=@", &filter).to_wql().as_deref(),
+            Some(
+                "ASSOCIATORS OF {X=@} WHERE AssocClass=Win32_DependentService ResultClass=Win32_Service Role=Dependent ResultRole=Antecedent"
+            )
         );
-        filter.association_class = Some("Win32_DependentService".into());
-        filter.role = Some("Dependent".into());
-        filter.result_role = Some("Antecedent".into());
         assert_eq!(
-            association_wql(false, "X=@", &filter),
-            "ASSOCIATORS OF {X=@} WHERE AssocClass=Win32_DependentService Role=Dependent ResultRole=Antecedent"
-        );
-        // REFERENCES OF has no AssocClass or ResultRole.
-        assert_eq!(
-            association_wql(true, "X=@", &filter),
-            "REFERENCES OF {X=@} WHERE Role=Dependent"
+            association_query(true, "X=@", &filter).to_wql().as_deref(),
+            Some("REFERENCES OF {X=@} WHERE ResultClass=Win32_Service Role=Dependent")
         );
 
         let service = Instance::new("Win32_Service", "").with("Name", Value::Text(r#"a"b\c"#.into()));

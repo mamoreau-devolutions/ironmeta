@@ -183,6 +183,35 @@ async fn instance_enumeration() {
     client.close().await.expect("close");
 }
 
+/// From a service to those that it needs, and back.
+#[tokio::test]
+async fn associations() {
+    let Some(client) = connect().await else { return };
+    let service = client
+        .get_instance("Win32_Service.Name=\"Winmgmt\"")
+        .await
+        .expect("service");
+    let class = Some("Win32_DependentService");
+    let related = client.associators(&service, class, Some("Win32_BaseService")).await;
+    let related = related.expect("associators");
+    let is_named = |o: &ironwmi_tokio::wmio::InstanceType, name: &str| {
+        o.get("Name")
+            .and_then(CimValue::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    let rpc = related.iter().find(|o| is_named(o, "RpcSs")).expect("it needs RPC");
+    let back = client.associators(rpc, class, None).await.expect("associators");
+    assert!(back.iter().any(|o| is_named(o, "Winmgmt")));
+    let links = client.references(&service, class).await.expect("references");
+    assert!(links.len() >= related.len());
+    // Two associations away: the computer of the service, then its operating system.
+    let all = client.associators(&service, None, None).await.expect("associators");
+    let computer = all.iter().find(|o| o.class_name() == "Win32_ComputerSystem");
+    let class = Some("Win32_SystemOperatingSystem");
+    let systems = client.associators(computer.expect("a computer"), class, None).await;
+    assert_eq!(systems.expect("associators").len(), 1);
+}
+
 /// The network-optimized enumerator returns the same instances as `IEnumWbemClassObject`, across pages
 /// that carry instances without their class.
 #[tokio::test(flavor = "multi_thread")]

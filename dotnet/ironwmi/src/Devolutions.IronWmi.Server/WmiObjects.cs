@@ -114,7 +114,8 @@ internal sealed class WmiObjects(Repository repository, string ns)
         {
             if (known.Add(AsciiCase.ToLower(property.Name)))
             {
-                declared.Add((property.Name, TypeOf(property), []));
+                // Clients make the path of an instance from its keys.
+                declared.Add((property.Name, TypeOf(property), property.Key ? [Flag("key")] : []));
             }
         }
 

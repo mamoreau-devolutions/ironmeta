@@ -3,6 +3,7 @@ using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.Connector;
 using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
 using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Dcom;
@@ -90,6 +91,28 @@ public class WmiClientLiveTests
         options = options with { Credential = new("ironwmi-nobody", "wrong", options.Credential!.Domain) };
         var error = await Assert.ThrowsAsync<SecurityContextException>(() => WmiClient.ConnectAsync(options));
         Assert.Equal(SecurityError.LogonDenied, error.Error);
+    }
+
+    /// <summary>From a service to those that it needs, and back.</summary>
+    [SkippableFact]
+    public async Task Associations()
+    {
+        await using var client = await WmiClient.ConnectAsync(Options());
+        var service = await client.GetAsync("Win32_Service.Name=\"Winmgmt\"");
+        var filter = new AssociationFilter { AssociationClass = "Win32_DependentService", ResultClass = "Win32_BaseService" };
+        var related = await client.AssociatorsAsync(service, filter).ToListAsync();
+        var rpc = related.Single(o => IsNamed(o, "RpcSs"));
+        Assert.Contains(await client.AssociatorsAsync(rpc, filter).ToListAsync(), o => IsNamed(o, "Winmgmt"));
+        var links = new AssociationFilter { ResultClass = "Win32_DependentService" };
+        Assert.True(await client.ReferencesAsync(service, links).CountAsync() >= related.Count);
+
+        // Two associations away: the computer of the service, then its operating system.
+        var computer = (await client.AssociatorsAsync(service).ToListAsync()).Single(o => o.ClassName == "Win32_ComputerSystem");
+        filter = new AssociationFilter { AssociationClass = "Win32_SystemOperatingSystem" };
+        Assert.Single(await client.AssociatorsAsync(computer, filter).ToListAsync());
+
+        static bool IsNamed(InstanceType instance, string name) =>
+            string.Equals(Name(instance), name, StringComparison.OrdinalIgnoreCase);
     }
 
     [SkippableFact]

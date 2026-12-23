@@ -6,6 +6,7 @@ using Devolutions.IronMsrpc.Dcom;
 using Devolutions.IronWmi.Connector;
 using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
 
 namespace Devolutions.IronWmi;
 
@@ -165,6 +166,43 @@ public sealed class WmiClient : IAsyncDisposable, IDisposable
             yield return WmiRow.From(instance);
         }
     }
+
+    /// <summary>
+    /// The objects associated with <paramref name="instance"/>, one that this client gave (WQL <c>ASSOCIATORS OF</c>).
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// The object has no path, since the query that gave it left out a key; or a condition is not a name.
+    /// </exception>
+    public IAsyncEnumerable<InstanceType> AssociatorsAsync(
+        InstanceType instance, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        AssociatorsAsync(PathOf(instance), filter, cancellationToken);
+
+    /// <summary>The objects associated with the one at <paramref name="path"/>, which goes in the query as it is.</summary>
+    /// <exception cref="ArgumentException">A condition is not a name.</exception>
+    public IAsyncEnumerable<InstanceType> AssociatorsAsync(
+        string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        QueryAsync(AssociationQuery.Create(AssociationKind.Associators, path, filter), cancellationToken);
+
+    /// <summary>
+    /// The associations that refer to <paramref name="instance"/>, one that this client gave (WQL <c>REFERENCES OF</c>).
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// The object has no path, since the query that gave it left out a key; or a condition is not a name.
+    /// </exception>
+    public IAsyncEnumerable<InstanceType> ReferencesAsync(
+        InstanceType instance, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        ReferencesAsync(PathOf(instance), filter, cancellationToken);
+
+    /// <summary>
+    /// The associations that refer to the object at <paramref name="path"/>, which goes in the query as it is.
+    /// </summary>
+    /// <exception cref="ArgumentException">A condition is not a name.</exception>
+    public IAsyncEnumerable<InstanceType> ReferencesAsync(
+        string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        QueryAsync(AssociationQuery.Create(AssociationKind.References, path, filter), cancellationToken);
+
+    private static string PathOf(InstanceType instance) => instance.RelativePath() ?? throw new ArgumentException(
+        "the object has no path: the query that gave it left out a key", nameof(instance));
 
     /// <summary>The instances of a class.</summary>
     /// <param name="className">The class.</param>

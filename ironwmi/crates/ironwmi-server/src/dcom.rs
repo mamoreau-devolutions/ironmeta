@@ -1776,6 +1776,11 @@ fn parameters_class(properties: Vec<(String, CimType, Vec<Qualifier>)>) -> Optio
     }))
 }
 
+/// Clients make the path of an instance from its keys.
+fn key_qualifier(property: &PropertySchema) -> Option<Qualifier> {
+    property.key.then(|| qualifier("key", CimValue::Boolean(true)))
+}
+
 /// The `CIMTYPE` qualifier naming the class of a reference (`ref:Class`) or embedded object (`object:Class`).
 fn cim_type_qualifier(property: &PropertySchema) -> Option<Qualifier> {
     let class = property.class.as_deref()?;
@@ -1941,8 +1946,7 @@ fn class_from_schema(schema: &ClassSchema) -> ClassType {
         .properties
         .iter()
         .map(|p| {
-            let key = p.key.then(|| qualifier("key", CimValue::Boolean(true)));
-            let qualifiers = key.into_iter().chain(cim_type_qualifier(p)).collect();
+            let qualifiers = key_qualifier(p).into_iter().chain(cim_type_qualifier(p)).collect();
             (p.name.clone(), property_type(p), qualifiers)
         })
         .collect();
@@ -2047,7 +2051,7 @@ fn to_wmio(repository: &Repository, namespace: &str, instance: &Instance) -> Ins
         .map(|s| {
             s.properties
                 .iter()
-                .map(|p| (p.name.clone(), property_type(p), Vec::new()))
+                .map(|p| (p.name.clone(), property_type(p), key_qualifier(p).into_iter().collect()))
                 .collect()
         })
         .unwrap_or_default();

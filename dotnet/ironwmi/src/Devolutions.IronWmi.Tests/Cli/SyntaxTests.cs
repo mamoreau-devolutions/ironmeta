@@ -104,27 +104,6 @@ public class SyntaxTests
             Syntax.Show(new PropertySchema { Type = new CimType(type, isArray), Class = className, Embedded = isEmbedded }));
 
     [Fact]
-    public void Associations()
-    {
-        var filter = new AssociationFilter();
-        Assert.Equal(
-            """ASSOCIATORS OF {Win32_Service.Name="WinRM"}""",
-            Syntax.AssociationQuery(AssociationKind.Associators, """Win32_Service.Name="WinRM" """.Trim(), filter));
-        filter = new AssociationFilter
-        {
-            AssociationClass = "Win32_DependentService",
-            Role = "Dependent",
-            ResultRole = "Antecedent",
-        };
-        Assert.Equal(
-            "ASSOCIATORS OF {X=@} WHERE AssocClass=Win32_DependentService Role=Dependent ResultRole=Antecedent",
-            Syntax.AssociationQuery(AssociationKind.Associators, "X=@", filter));
-        Assert.Equal(
-            "REFERENCES OF {X=@} WHERE Role=Dependent",
-            Syntax.AssociationQuery(AssociationKind.References, "X=@", filter));
-    }
-
-    [Fact]
     public void InstancePaths()
     {
         var service = Instance.New("Win32_Service", "").With("Name", Value.Text("""a"b\c"""));

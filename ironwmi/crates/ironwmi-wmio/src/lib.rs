@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod association;
 mod budget;
 mod cim;
 mod class;
@@ -10,6 +11,7 @@ mod path;
 mod qualifier;
 pub mod string;
 
+pub use association::AssociationQuery;
 pub use budget::{MAX_DECODED_BYTES, PageBudget};
 pub use cim::{CimBaseType, CimType, CimValue};
 pub use class::{ClassAndMethods, ClassPart, EncodedClassPart, Method, MethodFlags, NdFlags, Property, nd_table_len};

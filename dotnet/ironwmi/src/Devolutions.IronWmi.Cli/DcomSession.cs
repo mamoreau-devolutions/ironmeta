@@ -19,9 +19,12 @@ internal sealed class DcomSession : Session
     public static new async Task<Session> ConnectAsync(Tool tool, Arguments args, CancellationToken cancellationToken) =>
         new DcomSession(tool, await WmiClient.ConnectAsync(Connections.Dcom(args, tool.Error), cancellationToken));
 
-    public override async Task QueryAsync(string wql, CancellationToken cancellationToken)
+    public override Task QueryAsync(string wql, CancellationToken cancellationToken) =>
+        PrintAsync(_client.QueryAsync(wql, cancellationToken), cancellationToken);
+
+    private async Task PrintAsync(IAsyncEnumerable<InstanceType> instances, CancellationToken cancellationToken)
     {
-        foreach (var instance in await AllAsync(_client.QueryAsync(wql, cancellationToken), cancellationToken))
+        foreach (var instance in await AllAsync(instances, cancellationToken))
         {
             Print(instance);
         }
@@ -69,7 +72,11 @@ internal sealed class DcomSession : Session
 
     public override Task QueryAssociatedAsync(
         AssociationKind kind, string path, AssociationFilter filter, CancellationToken cancellationToken) =>
-        QueryAsync(Syntax.AssociationQuery(kind, path, filter), cancellationToken);
+        PrintAsync(
+            kind == AssociationKind.Associators
+                ? _client.AssociatorsAsync(path, filter, cancellationToken)
+                : _client.ReferencesAsync(path, filter, cancellationToken),
+            cancellationToken);
 
     public override async Task<string?> CreateAsync(
         string className, IReadOnlyList<(string Name, CimValue Value)> values, CancellationToken cancellationToken)
