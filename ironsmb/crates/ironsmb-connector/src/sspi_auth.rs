@@ -55,7 +55,7 @@ pub struct SspiSession {
     target: String,
     network: Arc<dyn NetworkClient + Send + Sync>,
     complete: bool,
-    kerberos_possible: bool,
+    may_block: bool,
 }
 
 impl core::fmt::Debug for SspiSession {
@@ -88,14 +88,14 @@ impl SspiSession {
                 target,
                 network,
                 complete: false,
-                kerberos_possible: false,
+                may_block: false,
             });
         }
         let backend = credentials.backend.resolve(credentials);
         tracing::debug!(?backend, package = ?credentials.package, %target, "starting SSPI");
-        let kerberos_possible = credentials.package != SspiPackage::Ntlm;
+        let may_block = credentials.may_block();
         if backend == SspiBackend::System {
-            return Self::new_system(credentials, target, network, kerberos_possible);
+            return Self::new_system(credentials, target, network, may_block);
         }
         if credentials.username.is_empty() {
             return Err(ConnectorError::config(
@@ -147,7 +147,7 @@ impl SspiSession {
             target,
             network,
             complete: false,
-            kerberos_possible,
+            may_block,
         })
     }
 
@@ -156,7 +156,7 @@ impl SspiSession {
         credentials: &Credentials,
         target: String,
         network: Arc<dyn NetworkClient + Send + Sync>,
-        kerberos_possible: bool,
+        may_block: bool,
     ) -> ConnectorResult<Self> {
         use system_sspi::{Context, Identity, Options, Package, Protection};
 
@@ -187,7 +187,7 @@ impl SspiSession {
             target,
             network,
             complete: false,
-            kerberos_possible,
+            may_block,
         })
     }
 
@@ -207,20 +207,21 @@ impl SspiSession {
         self.complete
     }
 
-    /// `true` when a step may talk to the KDC (and block). It may run on any thread, also for the current user.
+    /// `true` when a step may block (see [`Credentials::may_block`]). It may run on any thread, also for the current user.
     pub fn may_block(&self) -> bool {
-        self.kerberos_possible
+        self.may_block
     }
 
     /// Runs one `InitializeSecurityContext` round with the server token (none for the first round).
     ///
-    /// This may block while talking to the KDC.
+    /// This may block (see [`SspiSession::may_block`]).
     pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SspiOutput> {
         now(self.step_with(server_token, None))
             .unwrap_or_else(|| Err(ConnectorError::protocol("a blocking network request did not complete")))
     }
 
-    /// [`SspiSession::step`], with the network requests (Kerberos) sent through `network`, asynchronously.
+    /// [`SspiSession::step`], with the network requests (Kerberos) sent through `network`, asynchronously. The system's
+    /// library sends its own, and blocks.
     pub async fn step_async(
         &mut self,
         server_token: Option<&[u8]>,

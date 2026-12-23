@@ -101,7 +101,7 @@ impl Client {
 
     /// Authenticates a new session. Kerberos reaches the KDC (or a KDC proxy) through `network`, without
     /// blocking; NTLM needs none ([`NoNetwork`](ironsmb_connector::NoNetwork)). The system security library
-    /// (Windows SSPI) is used synchronously.
+    /// (Windows SSPI) is used synchronously and may block, also with NTLM: call this on a thread that may wait then.
     pub async fn authenticate(&self, credentials: &Credentials, network: &dyn AsyncNetworkClient) -> Result<Session> {
         let setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient))?;
         let info = match self.run_session_setup(setup, None, false, network).await? {

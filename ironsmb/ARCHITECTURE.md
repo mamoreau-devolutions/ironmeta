@@ -70,8 +70,10 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 The SSPI layer wraps sspi-rs (`Negotiate`, with NTLM and Kerberos, and a blocking KDC client) and, on Windows,
 the system SSPI, through the shared crate [`system-sspi`](../common/system-sspi) (also for the current user,
 whom `Credentials::with_current_logon` captures). An anonymous login needs neither: `anonymous` holds the two
-constant tokens of its NTLM exchange. Steps of Kerberos and Negotiate may block on the KDC with either library,
-so the Tokio driver runs the sync steps on a blocking thread; the futures driver uses the async steps instead.
+constant tokens of its NTLM exchange. Steps of Kerberos and Negotiate may block on the KDC with either library, and with
+the system's any login may wait for another one of the same account, already when its context is made
+(`Credentials::may_block`). So the Tokio driver does all of that on a blocking thread; the futures driver uses the async
+steps instead, which still block with the system's library.
 `KdcClient` reaches the KDC over TCP or UDP; KDC proxy URLs need an HTTP client: ironsmb-tokio's
 `KdcNetworkClient` (rustls with aws-lc-rs), or `fetch` in the browser.
 

@@ -81,6 +81,7 @@ pub struct SessionSetup {
 }
 
 impl SessionSetup {
+    /// Making one may block, like its steps (see [`Credentials::may_block`]).
     pub fn new(
         info: &ConnectionInfo,
         credentials: &Credentials,
@@ -157,7 +158,7 @@ impl SessionSetup {
         self.reauthentication
     }
 
-    /// `true` when the SSPI steps may block (Kerberos talking to the KDC): run them on a blocking thread.
+    /// `true` when the SSPI steps may block (see [`Credentials::may_block`]): run them on a blocking thread.
     pub fn may_block(&self) -> bool {
         self.sspi.may_block()
     }
@@ -192,7 +193,7 @@ impl SessionSetup {
     }
 
     /// [`SessionSetup::start`], with the network requests of Kerberos sent through `network` asynchronously
-    /// (a KDC proxy through `fetch` in a browser, say): it never blocks.
+    /// (a KDC proxy through `fetch` in a browser, say): it never blocks, except with the system's library.
     pub async fn start_async(&mut self, network: &dyn AsyncNetworkClient) -> ConnectorResult<SessionSetupRequest> {
         self.start_with(Some(network)).await
     }
@@ -231,7 +232,7 @@ impl SessionSetup {
     }
 
     /// [`SessionSetup::response_received`], with the network requests of Kerberos sent through `network`
-    /// asynchronously: it never blocks.
+    /// asynchronously: it never blocks, except with the system's library.
     pub async fn response_received_async(
         &mut self,
         message: &[u8],

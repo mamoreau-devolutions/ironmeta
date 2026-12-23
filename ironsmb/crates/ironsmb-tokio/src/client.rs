@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ironsmb_connector::sspi::network_client::NetworkClient;
 use ironsmb_connector::{
-    ClientConfig, ConnectionInfo, Credentials, Negotiator, SessionInfo, SessionSetup, SessionStep,
+    ClientConfig, ConnectionInfo, ConnectorResult, Credentials, Negotiator, SessionInfo, SessionSetup, SessionStep,
 };
 use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
@@ -320,8 +320,11 @@ impl Client {
     /// without waiting for the server to notice the old connection is gone.
     pub async fn authenticate_replacing(&self, credentials: &Credentials, previous_session_id: u64) -> Result<Session> {
         let credentials = credentials.clone().with_current_logon()?;
-        let setup = SessionSetup::new(&self.info, &credentials, Arc::clone(&self.network))?
-            .with_previous_session(previous_session_id);
+        let (info, network) = (Arc::clone(&self.info), Arc::clone(&self.network));
+        let setup = new_setup(&credentials, move |credentials| {
+            Ok(SessionSetup::new(&info, credentials, network)?.with_previous_session(previous_session_id))
+        })
+        .await?;
         let info = match self.run_session_setup(setup, None, false).await? {
             SessionStep::Established(info) => info,
             _ => return Err(Error::protocol("SESSION_SETUP ended without a session")),
@@ -348,14 +351,11 @@ impl Client {
     /// Runs a SESSION_SETUP exchange to its end. For a reauthentication, `crypto` signs or encrypts the requests.
     async fn run_session_setup(
         &self,
-        mut setup: SessionSetup,
+        setup: SessionSetup,
         crypto: Option<&SessionCrypto>,
         encrypt: bool,
     ) -> Result<SessionStep> {
-        let blocking = setup.may_block();
-        let (returned, first) = run_sspi(setup, blocking, |s| s.start()).await;
-        setup = returned;
-        let mut request = first?;
+        let (mut setup, mut request) = run_sspi(setup, SessionSetup::start).await?;
         loop {
             let mut sent_bytes = Vec::new();
             let response = self
@@ -372,9 +372,9 @@ impl Client {
                 .await?;
             setup.request_sent(&sent_bytes);
             let raw = response.raw;
-            let (returned, step) = run_sspi(setup, blocking, move |s| s.response_received(&raw)).await;
-            setup = returned;
-            match step? {
+            let step;
+            (setup, step) = run_sspi(setup, move |setup| setup.response_received(&raw)).await?;
+            match step {
                 SessionStep::Send(next) => request = next,
                 done => return Ok(done),
             }
@@ -402,24 +402,39 @@ impl Client {
     }
 }
 
-/// Runs an SSPI step, on a blocking thread when it may talk to the KDC.
-async fn run_sspi<T, F>(mut setup: SessionSetup, blocking: bool, f: F) -> (SessionSetup, Result<T>)
+/// Begins an authentication with `credentials`, on a blocking thread when that may block.
+async fn new_setup<F>(credentials: &Credentials, make: F) -> Result<SessionSetup>
 where
-    F: FnOnce(&mut SessionSetup) -> ironsmb_connector::ConnectorResult<T> + Send + 'static,
+    F: FnOnce(&Credentials) -> ConnectorResult<SessionSetup> + Send + 'static,
+{
+    if !credentials.may_block() {
+        return Ok(make(credentials)?);
+    }
+    let credentials = credentials.clone();
+    on_blocking_thread(move || make(&credentials)).await
+}
+
+/// Runs an SSPI step, on a blocking thread when it may block.
+async fn run_sspi<T, F>(mut setup: SessionSetup, step: F) -> Result<(SessionSetup, T)>
+where
+    F: FnOnce(&mut SessionSetup) -> ConnectorResult<T> + Send + 'static,
     T: Send + 'static,
 {
-    if !blocking {
-        let result = f(&mut setup).map_err(Error::from);
-        return (setup, result);
+    if !setup.may_block() {
+        let result = step(&mut setup)?;
+        return Ok((setup, result));
     }
-    match tokio::task::spawn_blocking(move || {
-        let result = f(&mut setup).map_err(Error::from);
-        (setup, result)
+    on_blocking_thread(move || {
+        let result = step(&mut setup)?;
+        Ok((setup, result))
     })
     .await
-    {
-        Ok(pair) => pair,
-        Err(e) => panic!("SSPI task failed: {e}"),
+}
+
+async fn on_blocking_thread<T: Send + 'static>(f: impl FnOnce() -> ConnectorResult<T> + Send + 'static) -> Result<T> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => Ok(result?),
+        Err(error) => panic!("SSPI task failed: {error}"),
     }
 }
 
@@ -672,12 +687,12 @@ impl Session {
         let result = loop {
             // The first channel may be lost.
             let channel = self.next_channel();
-            let setup = SessionSetup::reauthenticate(
-                &channel.client.info,
-                &credentials,
-                Arc::clone(&channel.client.network),
-                self.info.session_id,
-            )?;
+            let (info, network) = (Arc::clone(&channel.client.info), Arc::clone(&channel.client.network));
+            let session_id = self.info.session_id;
+            let setup = new_setup(&credentials, move |credentials| {
+                SessionSetup::reauthenticate(&info, credentials, network, session_id)
+            })
+            .await?;
             let result = channel
                 .client
                 .run_session_setup(setup, Some(&channel.crypto), self.info.encrypt_data)
@@ -1013,13 +1028,12 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let setup = SessionSetup::bind(
-            &client.info,
-            &credentials,
-            Arc::clone(&self.client.network),
-            self.info.session_id,
-            keys.signer.clone(),
-        )?;
+        let (info, network) = (Arc::clone(&client.info), Arc::clone(&self.client.network));
+        let (session_id, signer) = (self.info.session_id, keys.signer.clone());
+        let setup = new_setup(&credentials, move |credentials| {
+            SessionSetup::bind(&info, credentials, network, session_id, signer)
+        })
+        .await?;
         // The session's key signs the binding requests, which are never encrypted ([MS-SMB2] 3.2.4.1.1).
         let binding = SessionCrypto {
             signer: Some(keys.signer.clone()),

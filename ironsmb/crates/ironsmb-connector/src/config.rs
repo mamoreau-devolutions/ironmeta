@@ -280,6 +280,13 @@ impl Credentials {
         self
     }
 
+    /// `true` when making a [`SessionSetup`](crate::SessionSetup) with these, and its steps, may block: Kerberos talks to
+    /// the KDC, and with the system's library a login may also wait for another one of the same account, NTLM too. Do both
+    /// on a thread that may wait.
+    pub fn may_block(&self) -> bool {
+        !self.anonymous && (self.package != SspiPackage::Ntlm || self.backend.resolve(self) == SspiBackend::System)
+    }
+
     /// When these stand for the current user, makes them stand for the user of the calling thread from now on, on any
     /// thread. The clients do this for a session, which may authenticate again long after. Does nothing for other
     /// credentials, or when it was done already.
