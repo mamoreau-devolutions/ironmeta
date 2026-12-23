@@ -59,6 +59,13 @@ public sealed record WinRmTlsOptions
 
     /// <summary>Trusts only <see cref="CertificateAuthorities"/>.</summary>
     public bool ExcludeSystemRoots { get; init; }
+
+    /// <summary>
+    /// Whether to ask the authorities if the certificate was revoked; no by default. With
+    /// <see cref="X509RevocationMode.Online"/>, a certificate whose state is not known is refused too, as one is that does not
+    /// say where to ask, or whose authority cannot be reached.
+    /// </summary>
+    public X509RevocationMode RevocationMode { get; init; } = X509RevocationMode.NoCheck;
 }
 
 /// <summary>Where a <see cref="WinRmTransport"/> connects, and how.</summary>
@@ -82,6 +89,12 @@ public sealed record WinRmOptions
     /// </summary>
     public required string ServerName { get; init; }
 
+    /// <summary>
+    /// The service principal name; null for <c>HTTP/server</c>. When services on several ports have accounts of their own, their
+    /// names have the port: <c>HTTP/server.example.com:5985</c>.
+    /// </summary>
+    public string? TargetName { get; init; }
+
     /// <summary>Where to connect, when it is not <see cref="ServerName"/>: an address, or the end of a tunnel.</summary>
     public string? Host { get; init; }
 
@@ -97,7 +110,7 @@ public sealed record WinRmOptions
     public WinRmTlsOptions TlsOptions { get; init; } = new();
 
     /// <summary>
-    /// Opens the connections: directly over TCP by default. A stream must take writes while a read is under way, which is how
+    /// Opens the connections: directly over TCP by default, and <see cref="HttpProxyConnector"/> through an HTTP proxy. A stream must take writes while a read is under way, which is how
     /// a transport notices that the server closed an idle connection.
     /// </summary>
     public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
@@ -196,6 +209,12 @@ public sealed record WinRmOptions
 
     public string UserAgent { get; init; } = "ironwmi";
 
+    /// <summary>
+    /// The language of the server's messages, and the format of the values that it writes as text, for the clients of
+    /// <c>Devolutions.IronWmi</c>.
+    /// </summary>
+    public string Locale { get; init; } = "en-US";
+
     /// <summary><see cref="Port"/>, or the default one.</summary>
     public int PortOrDefault => Port ?? (UseTls ? HttpsPort : HttpPort);
 
@@ -211,6 +230,7 @@ public sealed record WinRmOptions
     {
         CheckHeaderText(ServerName, nameof(ServerName));
         CheckHeaderText(Path, nameof(Path));
+        ArgumentException.ThrowIfNullOrEmpty(Locale);
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxConnections, 1, nameof(MaxConnections));
         ArgumentOutOfRangeException.ThrowIfLessThan(IdleTimeout ?? default, TimeSpan.Zero, nameof(IdleTimeout));
         ArgumentNullException.ThrowIfNull(TimeProvider);

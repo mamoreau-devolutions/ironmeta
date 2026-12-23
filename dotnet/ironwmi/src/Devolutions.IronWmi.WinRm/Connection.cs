@@ -184,7 +184,7 @@ internal sealed class Connection : IAsyncDisposable
             Backend = _options.Backend,
             Credential = _options.Credential,
             UseCurrentUser = _options.UseCurrentUser,
-            TargetName = $"HTTP/{_options.ServerName}",
+            TargetName = _options.TargetName ?? $"HTTP/{_options.ServerName}",
             KdcUrl = _options.KdcUrl,
             KdcCertificateAuthorities = _options.KdcCertificateAuthorities,
             ChannelBinding = binding,
@@ -282,7 +282,8 @@ internal sealed class Connection : IAsyncDisposable
         }
     }
 
-    private static string BasicCredential(NetworkCredential? credential)
+    /// <summary>What follows <c>Basic</c>.</summary>
+    internal static string BasicCredential(NetworkCredential? credential)
     {
         if (credential is null || string.IsNullOrEmpty(credential.UserName))
         {
@@ -306,7 +307,7 @@ internal sealed class Connection : IAsyncDisposable
         }
     }
 
-    private static string UserName(NetworkCredential credential) =>
+    internal static string UserName(NetworkCredential credential) =>
         credential.Domain.Length > 0 ? $"{credential.Domain}\\{credential.UserName}" : credential.UserName;
 
     /// <summary>

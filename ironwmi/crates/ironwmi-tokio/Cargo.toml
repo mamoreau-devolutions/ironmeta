@@ -57,6 +57,10 @@ name = "winrm_credssp"
 required-features = ["winrm-credssp"]
 
 [[test]]
+name = "http_proxy"
+required-features = ["winrm"]
+
+[[test]]
 name = "query_client"
 required-features = ["winrm"]
 

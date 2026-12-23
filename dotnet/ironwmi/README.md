@@ -110,6 +110,40 @@ the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32
 `WithContext`, of either client, also gives the options that a provider takes for one call, such as the ports of a new
 `MSFT_NetFirewallRule`: `new WbemContext().Set("LocalPort", ContextValue.Strings("1433"))`.
 
+WinRM goes through an HTTP proxy, which may have an account of its own, with `HttpProxyConnector`:
+
+```csharp
+var options = new WinRmOptions
+{
+    ServerName = "server.example.com",
+    Credential = account,
+    Connector = new HttpProxyConnector("proxy.example.com", 8080)
+    {
+        Credential = proxyAccount,
+        SecurityContextFactory = SspiSecurityContextFactory.Instance,
+    },
+};
+```
+
+What `New-CimSessionOption` of PowerShell sets for a session is here:
+
+| `New-CimSessionOption` | Here |
+| --- | --- |
+| `UseSsl` | `WinRmOptions.UseTls` |
+| `SkipCACheck`, `SkipCNCheck` | `WinRmTlsOptions.CertificateValidationCallback`, which gets what is wrong with the certificate |
+| `SkipRevocationCheck` | nothing is checked unless `WinRmTlsOptions.RevocationMode` is `Online` or `Offline` |
+| `ProxyAuthentication`, `ProxyCredential` | `HttpProxyConnector`: no password, NTLM, Kerberos, Negotiate, Digest or Basic; over HTTP too, which Windows refuses |
+| `ProxyType` | the application gives the address: that of the system is not looked up |
+| `ProxyCertificateThumbprint` | none: a proxy that wants a client certificate is not supported |
+| `EncodePortInServicePrincipalName` | `WinRmOptions.TargetName`, such as `HTTP/server.example.com:5985` |
+| `HttpPrefix` | `WinRmOptions.Path` |
+| `MaxEnvelopeSizeKB` | `WinRmClient.MaxEnvelopeSize` |
+| `Culture`, `UICulture` | `WinRmOptions.Locale` (`fr-CA`) and `WmiClientOptions.Locale` (`MS_C0C`): one language for both |
+| `PacketPrivacy`, `PacketIntegrity` | `WmiClientOptions.AuthenticationLevel`: `PacketPrivacy` by default |
+| `Impersonation` | none: always `Impersonate`. WMI refuses the lower levels with an access denied error. `Delegate` needs the user's Kerberos ticket on the server, which the DCOM client does not give; over WinRM, `WinRmAuthentication.CredSsp` lets the server log in elsewhere as the user |
+| `NoEncryption` | none: the messages are always encrypted over HTTP, except with Basic and Digest, which have no key for it |
+| `Encoding` | none: always UTF-8, which every server reads |
+
 `ShutDownAsync` restarts the server or shuts it down, and `OpenRegistry` reads its registry, over DCOM:
 
 ```csharp
@@ -234,6 +268,8 @@ WinRM:
 - `WinRmOptions.RobustConnections` and `WinRmServerOptions.RobustConnections` turn on robust connections (see
   [ARCHITECTURE.md](../../ironwmi/ARCHITECTURE.md)). The connections of one `WinRmTransport` share what they learn of the server,
   and those of one `WinRmServer` the answers that it keeps; in Rust, the clones of a connector and of a `RobustConnections`.
+- `WinRmTlsOptions.RevocationMode` asks the authorities if a certificate was revoked; in Rust, the application gives rustls the
+  revocation lists.
 - `WinRmOptions.Backend` and `--sspi` choose the SSPI of Windows; the Rust client has sspi-rs only.
 - One transport can have several connections and is safe for concurrent use; the Rust client has one connection and takes
   `&mut self`.

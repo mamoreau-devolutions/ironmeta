@@ -118,6 +118,8 @@ public static class WmiError
 
     private static int OfWinRm(WinRmException e) => (e.Error, e.StatusCode) switch
     {
+        // HTTP_E_STATUS_PROXY_AUTH_REQ: not the server's own refusal.
+        (_, 407) => unchecked((int)0x8019_0197),
         (WinRmError.AuthenticationFailed, _) or (_, 401 or 403) => AccessDenied,
 
         // SEC_E_UNSUPPORTED_FUNCTION.

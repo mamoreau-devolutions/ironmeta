@@ -1,5 +1,6 @@
 using System.Net;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronWmi.Connector;
 using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Wmio;
@@ -60,6 +61,22 @@ public class WmiClientLiveTests
         Assert.IsType<CimValue.Uint32>(os.Get("NumberOfUsers"));
         Assert.IsType<CimValue.Array>(os.Get("MUILanguages"));
         Assert.Equal("Win32_OperatingSystem=@", os.RelativePath());
+    }
+
+    /// <summary>Calls that are signed and not encrypted, and a language.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Kerberos)]
+    public async Task PacketIntegrity(SecurityPackage package)
+    {
+        await using var client = await WmiClient.ConnectAsync(Options() with
+        {
+            Authentication = package,
+            KdcUrl = package == SecurityPackage.Kerberos ? new Uri(Variable("IRONWMI_TEST_KDC")) : null,
+            AuthenticationLevel = AuthLevel.PacketIntegrity,
+            Locale = "MS_409",
+        });
+        await CheckOperatingSystemAsync(client);
     }
 
     /// <summary>Reads only: a test does not restart a server that others use.</summary>

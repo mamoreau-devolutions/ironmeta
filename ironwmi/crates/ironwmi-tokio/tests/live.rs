@@ -3,8 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ironwmi_tokio::connector::Login;
 use ironwmi_tokio::wmio::{CimValue, ClassType};
-use ironwmi_tokio::{Credentials, WmiClient};
+use ironwmi_tokio::{AuthLevel, AuthPackage, Credentials, DcomClient, WmiClient};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -18,6 +19,31 @@ fn target() -> Option<(String, Credentials)> {
         .with_test_writer()
         .try_init();
     Some((server, credentials))
+}
+
+/// Calls that are signed and not encrypted, a service principal name, and a language.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_options() {
+    let Some((server, credentials)) = target() else { return };
+    let kdc = env("IRONWMI_TEST_KDC");
+    let packages = [Some(AuthPackage::Ntlm), kdc.is_some().then_some(AuthPackage::Kerberos)];
+    for package in packages.into_iter().flatten() {
+        let credentials = Credentials {
+            package,
+            kdc_url: kdc.clone(),
+            ..credentials.clone()
+        };
+        let dcom = DcomClient::new(&server, credentials)
+            .with_auth_level(AuthLevel::PKT_INTEGRITY)
+            .with_spn(format!("host/{server}"));
+        let login = Login {
+            locale: Some("MS_409".to_owned()),
+            ..Login::new("root\\cimv2")
+        };
+        let client = WmiClient::connect_with(dcom, login).await.expect("connect");
+        let systems = client.query_instances("SELECT Name FROM Win32_ComputerSystem").await;
+        assert_eq!(systems.expect("query").len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -533,7 +559,7 @@ async fn class_put_and_delete() {
 
     let Some((server, credentials)) = target() else { return };
     #[cfg(feature = "winrm")]
-    let winrm_credentials = credentials.clone().with_package(ironwmi_tokio::AuthPackage::Ntlm);
+    let winrm_credentials = credentials.clone().with_package(AuthPackage::Ntlm);
     let namespace = format!("IronWmiTest{}", std::process::id());
     let root = WmiClient::connect(&server, credentials.clone(), "root")
         .await
@@ -841,10 +867,7 @@ async fn kerberos_through_a_kdc_proxy() {
     let proxy = ironwmi_server::KdcProxyServer::start(kdc.trim_start_matches("tcp://"))
         .await
         .expect("KDC proxy");
-    for package in [
-        ironwmi_tokio::AuthPackage::Kerberos,
-        ironwmi_tokio::AuthPackage::Negotiate,
-    ] {
+    for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
         let before = proxy.requests();
         let credentials = credentials.clone().with_package(package).with_kdc_url(proxy.url(false));
         let client = WmiClient::connect(&server, credentials, "root\\cimv2")
@@ -973,8 +996,8 @@ async fn client_info_and_backup() {
         return;
     };
     let Some((server, credentials)) = target() else { return };
-    let login = ironwmi_tokio::connector::Login::new("root\\cimv2").with_client_info("IRONWMI", 4242);
-    let client = WmiClient::connect_with(ironwmi_tokio::DcomClient::new(&server, credentials.clone()), login)
+    let login = Login::new("root\\cimv2").with_client_info("IRONWMI", 4242);
+    let client = WmiClient::connect_with(DcomClient::new(&server, credentials.clone()), login)
         .await
         .expect("login with SetClientInfo");
     let admin = ironwmi_tokio::WmiBackupRestore::connect(&server, credentials)

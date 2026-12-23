@@ -46,6 +46,8 @@ enum Clients {
     },
     Dcom {
         dcom: DcomClient,
+        /// That of each namespace, but for its name.
+        login: Login,
         timeouts: Timeouts,
         clients: HashMap<String, WmiClient>,
     },
@@ -67,7 +69,20 @@ impl WmiQueryClient {
         timeouts: Timeouts,
         is_unavailable: impl FnOnce(&Error) -> bool,
     ) -> Result<Self> {
-        let namespace = namespace.replace('/', "\\");
+        Self::connect_with(winrm, dcom, Login::new(namespace), timeouts, is_unavailable).await
+    }
+
+    /// [`WmiQueryClient::connect_if`] with the login over DCOM: its namespace is that of the queries that name none, over WinRM
+    /// too. The language over WinRM is that of [`WinRmConnector::with_locale`].
+    pub async fn connect_with(
+        winrm: WinRmConnector,
+        dcom: DcomClient,
+        mut login: Login,
+        timeouts: Timeouts,
+        is_unavailable: impl FnOnce(&Error) -> bool,
+    ) -> Result<Self> {
+        let namespace = login.namespace.replace('/', "\\");
+        login.namespace.clone_from(&namespace);
         let clients = match Box::pin(winrm.clone().connect(&namespace)).await {
             Ok(client) => Clients::WinRm {
                 connector: Box::new(winrm),
@@ -75,10 +90,10 @@ impl WmiQueryClient {
             },
             Err(error) if is_unavailable(&error) => {
                 tracing::debug!(%error, "no WinRM, using DCOM");
-                let login = Login::new(&namespace);
-                let client = WmiClient::connect_with_timeouts(dcom.clone(), login, timeouts).await?;
+                let client = WmiClient::connect_with_timeouts(dcom.clone(), login.clone(), timeouts).await?;
                 Clients::Dcom {
                     dcom,
+                    login,
                     timeouts,
                     clients: HashMap::from([(key(&namespace), client)]),
                 }
@@ -99,10 +114,11 @@ impl WmiQueryClient {
         const UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
         const HTTP_UNAUTHORIZED: u32 = 0x8019_0191;
         const HTTP_FORBIDDEN: u32 = 0x8019_0193;
+        const PROXY_AUTHENTICATION_REQUIRED: u32 = 0x8019_0197;
 
         matches!(error, Error::Io(_) | Error::Timeout(_) | Error::Http(_))
             && match error.hresult() {
-                HTTP_UNAUTHORIZED | HTTP_FORBIDDEN => false,
+                HTTP_UNAUTHORIZED | HTTP_FORBIDDEN | PROXY_AUTHENTICATION_REQUIRED => false,
                 hresult::SERVER_UNAVAILABLE
                 | hresult::CALL_FAILED
                 | hresult::TIMEOUT
@@ -222,11 +238,15 @@ impl WmiQueryClient {
             }
             Clients::Dcom {
                 dcom,
+                login,
                 timeouts,
                 clients,
             } => {
                 if !clients.contains_key(&key) {
-                    let login = Login::new(&namespace);
+                    let login = Login {
+                        namespace,
+                        ..login.clone()
+                    };
                     let client = WmiClient::connect_with_timeouts(dcom.clone(), login, *timeouts).await?;
                     clients.insert(key.clone(), client);
                 }

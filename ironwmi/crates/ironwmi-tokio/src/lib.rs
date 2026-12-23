@@ -23,6 +23,7 @@ pub use error::{Error, Result};
 pub use hyperv::{Checkpoint, HyperV, MachineAction, VirtualMachine};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
+pub use ironmsrpc_tokio::pdu::AuthLevel;
 pub use ironwmi_pdu::{CimStatus, ContextValue, WbemContext};
 pub use jobs::{JobStatus, Started};
 pub use object::Timeouts;
@@ -36,7 +37,11 @@ mod credssp;
 mod kdc;
 pub use kdc::KdcProxyConfig;
 #[cfg(feature = "winrm")]
+mod http_proxy;
+#[cfg(feature = "winrm")]
 mod query;
+#[cfg(feature = "winrm")]
+pub use http_proxy::HttpProxy;
 #[cfg(feature = "winrm")]
 pub use query::{WmiQueryClient, WmiTransport};
 #[cfg(feature = "winrm")]

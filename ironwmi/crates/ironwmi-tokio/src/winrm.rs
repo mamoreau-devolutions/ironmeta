@@ -20,6 +20,7 @@ use ironwmi_wsman::response::Identity;
 use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
+use crate::http_proxy::HttpProxy;
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use crate::row::{self, Home, Row, RowValue};
 use crate::scope::WithContext;
@@ -157,6 +158,14 @@ struct Connector {
     credentials: Credentials,
     transport: Transport,
     kdc_proxy: KdcProxyConfig,
+    /// The service principal name, when it is not `HTTP/server`.
+    spn: Option<String>,
+    /// The path of the service.
+    path: String,
+    /// The language of the server's texts, when it is not that of [`Settings`].
+    locale: Option<String>,
+    /// What a TCP connection to `server:port` goes through.
+    http_proxy: Option<HttpProxy>,
     /// Opens the connections instead of a TCP connection to `server:port`.
     dial: Option<std::sync::Arc<dyn Dial>>,
     /// The caller supplies the connections: never open one to `server:port` without `dial`.
@@ -262,6 +271,36 @@ impl WinRmConnector {
         self
     }
 
+    /// Connects to the server through an HTTP proxy, which may have an account of its own. A dialer of
+    /// [`WinRmConnector::with_dialer`] is used instead of it, not through it.
+    #[must_use]
+    pub fn with_http_proxy(mut self, proxy: HttpProxy) -> Self {
+        self.0.http_proxy = Some(proxy);
+        self
+    }
+
+    /// The service principal name of the server, for Kerberos: `HTTP/server` by default. When services on several ports have
+    /// accounts of their own, their names have the port: `HTTP/server.example.com:5985`.
+    #[must_use]
+    pub fn with_spn(mut self, spn: impl Into<String>) -> Self {
+        self.0.spn = Some(spn.into());
+        self
+    }
+
+    /// The path of the service on the server: `/wsman` by default.
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.0.path = path.into();
+        self
+    }
+
+    /// The language of the server's messages, and the format of the values that it writes as text: `en-US` by default.
+    #[must_use]
+    pub fn with_locale(mut self, locale: impl Into<String>) -> Self {
+        self.0.locale = Some(locale.into());
+        self
+    }
+
     /// How long a connection may be idle and still get a request (100 s by default); the next request opens another one
     /// then. `None` for any time. WinRM closes the ones that are idle for about two minutes: a request that crosses such an
     /// end is lost, and nobody knows whether the server ran it.
@@ -321,7 +360,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a request waits for on top of the operation timeout the server applies.
 const TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
 
-async fn tcp_connect(server: &str, port: u16) -> Result<TcpStream> {
+pub(crate) async fn tcp_connect(server: &str, port: u16) -> Result<TcpStream> {
     tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((server, port)))
         .await
         .map_err(|_| {
@@ -342,7 +381,7 @@ impl core::fmt::Debug for WinRmClient {
     }
 }
 
-fn http_error(message: impl Into<String>) -> Error {
+pub(crate) fn http_error(message: impl Into<String>) -> Error {
     Error::Http(message.into().into())
 }
 
@@ -393,7 +432,12 @@ impl WinRmClient {
                     "the connection the caller supplied is lost, and no dialer opens another",
                 )));
             }
-            None => UpstreamStream::plain(tcp_connect(&connector.server, connector.port).await?),
+            None => UpstreamStream::plain(match &connector.http_proxy {
+                Some(proxy) => tokio::time::timeout(CONNECT_TIMEOUT, proxy.connect(&connector.server, connector.port))
+                    .await
+                    .map_err(|_| no_answer())??,
+                None => tcp_connect(&connector.server, connector.port).await?,
+            }),
         };
         Self::open_over(connector, stream, namespace).await
     }
@@ -448,12 +492,12 @@ impl WinRmClient {
                 if connector.digest {
                     return Err(http_error("CredSSP and Digest cannot be used together"));
                 }
-                let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
+                let security = HttpSecurity::new(&connector.credentials, connector.spn())?;
                 let credssp = crate::credssp::CredSspSession::new(&server)?;
                 let mut client = Self::new(stream, security, "http", connector, namespace);
                 client.credssp = Some(Box::new(credssp));
                 let credentials = client.connector.credentials.clone();
-                Box::pin(client.authenticate_credssp(&credentials, &server)).await?;
+                Box::pin(client.authenticate_credssp(&credentials)).await?;
                 Ok(client)
             }
         }
@@ -461,7 +505,10 @@ impl WinRmClient {
 
     fn new(stream: Stream, security: HttpSecurity, scheme: &str, connector: Connector, namespace: &str) -> Self {
         let (server, port) = (&connector.server, connector.port);
-        let settings = Settings::new(format!("{scheme}://{server}:{port}/wsman"));
+        let mut settings = Settings::new(format!("{scheme}://{server}:{port}{}", connector.path));
+        if let Some(locale) = &connector.locale {
+            settings.locale.clone_from(locale);
+        }
         let timeout = Duration::from_secs(u64::from(settings.operation_timeout)) + TIMEOUT_MARGIN;
         Self {
             stream,
@@ -493,7 +540,7 @@ impl WinRmClient {
         tls: bool,
         tls_certificate: Option<Vec<u8>>,
     ) -> Result<Self> {
-        let mut security = HttpSecurity::new(&connector.credentials, format!("HTTP/{}", connector.server))?;
+        let mut security = HttpSecurity::new(&connector.credentials, connector.spn())?;
         if let Some(certificate) = &tls_certificate {
             security.bind_to_certificate(certificate);
         }
@@ -529,7 +576,7 @@ impl WinRmClient {
 
     /// The TLS handshake, then the CredSSP exchange, in `CredSSP` authorization headers.
     #[cfg(feature = "winrm-credssp")]
-    async fn authenticate_credssp(&mut self, credentials: &Credentials, server: &str) -> Result<()> {
+    async fn authenticate_credssp(&mut self, credentials: &Credentials) -> Result<()> {
         use crate::credssp::CredSspExchange;
 
         for _ in 0..8 {
@@ -557,7 +604,8 @@ impl WinRmClient {
             return Err(http_error("CredSSP TLS handshake did not complete"));
         }
         let network = self.connector.network();
-        let mut exchange = CredSspExchange::new(credentials, server, session.server_public_key()?, network)?;
+        let mut exchange =
+            CredSspExchange::new(credentials, self.connector.spn(), session.server_public_key()?, network)?;
         let mut server_request: Option<Vec<u8>> = None;
         for _ in 0..8 {
             let (request, last) = exchange.step(server_request.as_deref())?;
@@ -885,7 +933,7 @@ impl WinRmClient {
         const CONTENT_TYPE: Option<&str> = Some("application/soap+xml;charset=UTF-8");
         for _ in 0..4 {
             let digest = self.digest.as_mut().ok_or_else(|| http_error("no Digest"))?;
-            let authorization = digest.authorization("POST", "/wsman");
+            let authorization = digest.authorization("POST", &self.connector.path);
             // Nothing of the message before the server gave a challenge.
             let body = if authorization.is_some() { plain } else { &[] };
             let reply = self.exchange(authorization.as_deref(), CONTENT_TYPE, body).await?;
@@ -1351,7 +1399,8 @@ impl WinRmClient {
         body: &[u8],
     ) -> Result<Reply> {
         let mut head = format!(
-            "POST /wsman HTTP/1.1\r\nHost: {}\r\nUser-Agent: ironwmi\r\nConnection: Keep-Alive\r\nContent-Length: {}\r\n",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ironwmi\r\nConnection: Keep-Alive\r\nContent-Length: {}\r\n",
+            self.connector.path,
             self.host,
             body.len()
         );
@@ -1451,6 +1500,10 @@ impl Connector {
             credentials,
             transport,
             kdc_proxy: KdcProxyConfig::default(),
+            spn: None,
+            path: "/wsman".to_owned(),
+            locale: None,
+            http_proxy: None,
             dial: None,
             supplied: false,
             digest: false,
@@ -1458,6 +1511,10 @@ impl Connector {
             robust: false,
             keeps_answers: std::sync::Arc::default(),
         }
+    }
+
+    fn spn(&self) -> String {
+        self.spn.clone().unwrap_or_else(|| format!("HTTP/{}", self.server))
     }
 
     /// Whether it can open another connection: not when the caller gave the only one.
@@ -1584,6 +1641,37 @@ mod tests {
         assert_eq!(connector("2001:db8::5"), ("2001:db8::5".to_owned(), HTTP_PORT));
         assert_eq!(connector("[::1]:5986"), ("[::1]".to_owned(), 5986));
         assert_eq!(connector("server:8080"), ("server".to_owned(), 8080));
+    }
+
+    #[tokio::test]
+    async fn service_name_path_and_locale() {
+        let credentials = Credentials::new("a".to_owned(), "b".to_owned());
+        let plain = WinRmConnector::http("server", credentials.clone());
+        assert_eq!(plain.0.spn(), "HTTP/server");
+        let connector = plain
+            .with_digest()
+            .with_spn("HTTP/server:5985")
+            .with_path("/other")
+            .with_locale("fr-CA");
+        assert_eq!(connector.0.spn(), "HTTP/server:5985");
+
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let connecting = tokio::spawn(
+            connector
+                .clone()
+                .connect_over(UpstreamStream::plain(client), "root\\cimv2"),
+        );
+        let mut head = [0; 26];
+        server.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"POST /other HTTP/1.1\r\nHost");
+        drop(server);
+        assert!(connecting.await.unwrap().is_err());
+
+        let security = HttpSecurity::new(&credentials, connector.0.spn()).unwrap();
+        let stream = Box::new(tokio::io::empty());
+        let client = WinRmClient::new(stream, security, "http", connector.0, "root\\cimv2");
+        assert_eq!(client.endpoint(), "http://server:5985/other");
+        assert_eq!(client.settings.locale, "fr-CA");
     }
 
     /// Answers each request on `server` with what `answers` gives, after `pause`.

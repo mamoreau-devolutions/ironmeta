@@ -99,9 +99,11 @@ internal static class Http
 
     /// <summary>
     /// Reads one response. Throws
-    /// <see cref="ClosedBeforeReplyException"/> when the connection ended without one.
+    /// <see cref="ClosedBeforeReplyException"/> when the connection ended without one. A success of a <c>CONNECT</c> has no
+    /// body, whatever its fields say, and the connection is then the tunnel (RFC 9110 9.3.6).
     /// </summary>
-    public static async ValueTask<HttpReply> ReadReplyAsync(ReadAhead stream, int maxBody, CancellationToken cancellationToken)
+    public static async ValueTask<HttpReply> ReadReplyAsync(
+        ReadAhead stream, int maxBody, CancellationToken cancellationToken, bool isConnect = false)
     {
         var reader = new Reader(stream);
 
@@ -148,6 +150,11 @@ internal static class Http
                 {
                     headers.Add((line[..colon].Trim(), line[(colon + 1)..].Trim()));
                 }
+            }
+
+            if (isConnect && status is >= 200 and < 300)
+            {
+                return new HttpReply(status, headers, [], reader.Length > 0);
             }
 
             // HTTP/1.0 closes the connection unless it says otherwise.

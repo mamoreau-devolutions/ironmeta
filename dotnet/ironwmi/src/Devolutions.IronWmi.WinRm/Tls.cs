@@ -25,6 +25,7 @@ internal static class Tls
         var settings = new SslClientAuthenticationOptions
         {
             TargetHost = serverName,
+            CertificateRevocationCheckMode = options.RevocationMode,
             EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
                 Validate(sender, certificate, chain, errors, options, timeout),
@@ -50,7 +51,7 @@ internal static class Tls
 
         if (options.ExcludeSystemRoots || (errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0)
         {
-            errors = IsIssuedBy(options.CertificateAuthorities, certificate, chain)
+            errors = IsIssuedBy(options.CertificateAuthorities, options.RevocationMode, certificate, chain)
                 ? errors & ~SslPolicyErrors.RemoteCertificateChainErrors
                 : errors | SslPolicyErrors.RemoteCertificateChainErrors;
         }
@@ -69,6 +70,7 @@ internal static class Tls
     /// <summary>Whether the certificate is valid with these authorities alone as roots.</summary>
     private static bool IsIssuedBy(
         X509Certificate2Collection? authorities,
+        X509RevocationMode revocationMode,
         X509Certificate? certificate,
         X509Chain? sent)
     {
@@ -80,7 +82,7 @@ internal static class Tls
         using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.AddRange(authorities);
-        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.RevocationMode = revocationMode;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ServerAuthentication));
         if (sent is not null)
         {

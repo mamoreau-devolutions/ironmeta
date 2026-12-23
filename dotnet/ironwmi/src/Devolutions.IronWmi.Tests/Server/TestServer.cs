@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -38,11 +39,13 @@ internal sealed class TestServer : IStreamConnector, IAsyncDisposable
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>For one account, of the domain <c>TEST</c>.</summary>
-    public static WinRmServerOptions Options(string user = "alice", string password = Password) => new()
-    {
-        Accounts = [new NetworkCredential(user, password, "TEST")],
-        SecurityContextFactory = SspiSecurityContextFactory.Instance,
-    };
+    public static WinRmServerOptions Options(
+        string user = "alice", string password = Password, SslStreamCertificateContext? certificate = null) => new()
+        {
+            Accounts = [new NetworkCredential(user, password, "TEST")],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            Certificate = certificate,
+        };
 
     /// <summary>For a client of this server.</summary>
     public WinRmOptions Client(string user = "alice", string password = Password, string domain = "") => new()

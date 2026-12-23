@@ -145,6 +145,8 @@ pub struct ReplyReader {
     received: bool,
     state: State,
     reply: Option<Reply>,
+    /// The response is to a `CONNECT`.
+    is_connect: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -163,6 +165,15 @@ enum State {
 }
 
 impl ReplyReader {
+    /// Reads the response to a `CONNECT`: a success has no body, whatever its fields say, and the connection is then the
+    /// tunnel (RFC 9110 9.3.6).
+    pub fn for_connect() -> Self {
+        Self {
+            is_connect: true,
+            ..Self::default()
+        }
+    }
+
     /// Adds `octets`; the response once it is whole.
     pub fn push(&mut self, octets: &[u8]) -> Result<Option<Reply>> {
         self.received |= !octets.is_empty();
@@ -345,6 +356,10 @@ impl ReplyReader {
             .filter(|v| !v.eq_ignore_ascii_case("identity"))
             .collect();
         self.state = match codings.as_slice() {
+            _ if self.is_connect && (200..300).contains(&status) => {
+                reusable = true;
+                State::Done
+            }
             // No body by definition (RFC 9112 6.3).
             _ if status == 204 || status == 304 => State::Done,
             [] => match body_length(&reply)? {

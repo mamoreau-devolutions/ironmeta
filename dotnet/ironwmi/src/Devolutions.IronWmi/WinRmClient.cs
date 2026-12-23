@@ -61,6 +61,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
         _settings = new Settings(transport.Endpoint)
         {
             IsStandard = transport.Options.Authentication == WinRmAuthentication.Digest,
+            Locale = transport.Options.Locale,
         };
         Namespace = ns;
         Home = new WmiHome(transport.Options.ServerName, ns);
@@ -112,7 +113,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
         init => _settings.MaxEnvelopeSize = value;
     }
 
-    /// <summary>The language of the messages and values, such as <c>en-US</c>.</summary>
+    /// <summary>The language of the messages and values: that of <see cref="WinRmOptions.Locale"/> by default.</summary>
     public string Locale
     {
         get => _settings.Locale;

@@ -220,7 +220,7 @@ pub(crate) struct CredSspExchange {
 impl CredSspExchange {
     pub(crate) fn new(
         credentials: &Credentials,
-        server: &str,
+        spn: String,
         public_key: Vec<u8>,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> Result<Self> {
@@ -245,7 +245,7 @@ impl CredSspExchange {
             sspi::Credentials::AuthIdentity(identity),
             CredSspMode::WithCredentials,
             ClientMode::Negotiate(negotiate),
-            format!("HTTP/{server}"),
+            spn,
         )
         .map_err(sspi_error)?;
         Ok(Self { client, network })
