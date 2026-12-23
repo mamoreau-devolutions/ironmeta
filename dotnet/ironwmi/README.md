@@ -123,6 +123,10 @@ certificates runs as the caller.
 
 `WmiError.HResultOf(exception)` gives the Windows error code of any failure of the clients: the server's own, or the one that
 Windows' client gives, such as `0x800706BA` when the server cannot be reached.
+`WmiError.StatusOf(exception)` and `WmiError.MessageIdOf(exception)` give the `StatusCode` and `MessageId` of Windows'
+`CimException`, such as `CimStatus.InvalidClass` (5) and `HRESULT 0x80041010`. The status is the same over both transports, the
+message id is not. For an instance that does not exist, or exists already, the status over WinRM is that of DCOM, where Windows'
+client gives 0.
 
 A proxy that lets its clients read, with an account they do not have:
 

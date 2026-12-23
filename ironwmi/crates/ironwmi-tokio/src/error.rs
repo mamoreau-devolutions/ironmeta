@@ -1,6 +1,6 @@
 use core::fmt;
 
-use ironwmi_pdu::hresult;
+use ironwmi_pdu::{CimStatus, hresult};
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -56,6 +56,28 @@ impl Error {
             Self::Http(e) => e.hresult(),
             #[cfg(feature = "winrm")]
             Self::WsMan(e) => ironwmi_winrm::wsman_hresult(e),
+        }
+    }
+}
+
+impl Error {
+    /// The CIM status of the failure (`StatusCode` of Windows' `CimException`), such as [`CimStatus::INVALID_CLASS`]: the
+    /// server's own when it gave one, otherwise the one that Windows' client gives for the `HRESULT`.
+    pub fn cim_status(&self) -> CimStatus {
+        match self {
+            #[cfg(feature = "winrm")]
+            Self::WsMan(e) => ironwmi_winrm::wsman_cim_status(e),
+            _ => CimStatus::from_hresult(self.hresult()),
+        }
+    }
+
+    /// The `MessageId` of Windows' `CimException`, such as `HRESULT 0x80041010`. Over WinRM the codes are others than over
+    /// DCOM: [`Error::cim_status`] is the same for both.
+    pub fn message_id(&self) -> String {
+        match self {
+            #[cfg(feature = "winrm")]
+            Self::WsMan(e) => ironwmi_winrm::wsman_message_id(e),
+            _ => hresult::message_id(self.hresult()),
         }
     }
 }

@@ -2,8 +2,8 @@
 //! WS-Enumeration, methods and events, with no Windows machine.
 
 use ironwmi_server::{Repository, ServerConfig, WinRmServer};
-use ironwmi_tokio::wsman::{Instance, Value};
-use ironwmi_tokio::{AuthPackage, Credentials, Error, WinRmClient};
+use ironwmi_tokio::wsman::{CimError, Fault, Instance, Value};
+use ironwmi_tokio::{AuthPackage, CimStatus, Credentials, Error, WinRmClient};
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -66,6 +66,24 @@ async fn server() -> WinRmServer {
                     Value::Text(format!("owner-of-{}", target.text("Name").unwrap_or("?"))),
                 ),
             ])
+        }),
+    );
+    repository.on_method(
+        NAMESPACE,
+        "Win32_Process",
+        "Terminate",
+        Box::new(|_, _| {
+            Err(Fault {
+                code: "s:Receiver".into(),
+                subcode: Some("w:InternalError".into()),
+                reason: "The provider could not perform the operation.".into(),
+                wsman_code: Some(0x8033_8102),
+                message: None,
+                cim_error: Some(Box::new(CimError {
+                    status: CimStatus::NOT_SUPPORTED.0,
+                    message_id: "HRESULT 0x80338102".into(),
+                })),
+            })
         }),
     );
     repository.on_method(
@@ -180,13 +198,25 @@ async fn queries_and_get() {
     };
     assert_eq!(fault.wsman_code, Some(0x8004_1017), "WBEM_E_INVALID_QUERY");
 
+    let error = Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault));
+    assert_eq!(error.cim_status(), CimStatus::INVALID_QUERY);
+    assert_eq!(error.message_id(), "HRESULT 0x80041017");
+
     let one = client.get("Win32_Process", &[("Handle", "1100")]).await.expect("Get");
     assert_eq!(one.text("Name"), Some("p100.exe"));
     let missing = client.get("Win32_Process", &[("Handle", "1")]).await;
-    let Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))) = missing else {
-        panic!("{missing:?}")
-    };
-    assert_eq!(fault.wsman_code, Some(0x8004_1002));
+    let Err(error) = missing else { panic!("{missing:?}") };
+    assert_eq!(error.hresult(), 0x8004_1002);
+    assert_eq!(error.cim_status(), CimStatus::NOT_FOUND);
+
+    // An error as the service of Windows gives it.
+    let error = client
+        .invoke("Win32_Process", &[("Handle", "1100")], "Terminate", &[])
+        .await
+        .expect_err("a method that fails");
+    assert_eq!(error.cim_status(), CimStatus::NOT_SUPPORTED, "{error}");
+    assert_eq!(error.message_id(), "HRESULT 0x80338102");
+    assert_eq!(error.hresult(), 0x8033_8102);
     client.close().await.expect("close");
 }
 

@@ -22,7 +22,7 @@ pub use error::{Error, Result};
 pub use hyperv::{Checkpoint, HyperV, MachineAction, VirtualMachine};
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
-pub use ironwmi_pdu::{ContextValue, WbemContext};
+pub use ironwmi_pdu::{CimStatus, ContextValue, WbemContext};
 pub use jobs::{JobStatus, Started};
 pub use object::Timeouts;
 pub use refresher::Refresher;

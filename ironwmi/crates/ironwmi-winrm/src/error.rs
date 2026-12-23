@@ -1,7 +1,13 @@
 use core::fmt;
 
 use ironmsrpc_connector::sspi;
-use ironwmi_pdu::hresult;
+use ironwmi_pdu::{CimStatus, hresult};
+use ironwmi_wsman::Fault;
+
+/// `ERROR_WSMAN_DESTINATION_UNREACHABLE`: no such resource.
+const DESTINATION_UNREACHABLE: u32 = 0x8033_8000;
+/// `ERROR_WSMAN_ALREADY_EXISTS`.
+const ALREADY_EXISTS: u32 = 0x8033_8033;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -82,6 +88,33 @@ pub fn wsman_hresult(error: &ironwmi_wsman::Error) -> u32 {
         (_, Some("AccessDenied")) => hresult::ACCESS_DENIED,
         (_, Some("TimedOut")) => hresult::TIMEOUT,
         _ => hresult::FAIL,
+    }
+}
+
+/// The CIM status of a WS-Management failure: the server's own when it gave one.
+///
+/// For an instance that does not exist, or exists already, Windows' server gives none, and its client 0: here they have the
+/// status that they have over DCOM.
+pub fn wsman_cim_status(error: &ironwmi_wsman::Error) -> CimStatus {
+    if let ironwmi_wsman::Error::Fault(fault) = error {
+        match (&fault.cim_error, fault.wsman_code) {
+            (Some(cim_error), _) if cim_error.status != 0 => return CimStatus(cim_error.status),
+            (_, Some(DESTINATION_UNREACHABLE)) => return CimStatus::NOT_FOUND,
+            (_, Some(ALREADY_EXISTS)) => return CimStatus::ALREADY_EXISTS,
+            _ => {}
+        }
+    }
+    CimStatus::from_hresult(wsman_hresult(error))
+}
+
+/// The `MessageID` of a WS-Management failure, such as `HRESULT 0x80338000`: the server's own when it gave one.
+pub fn wsman_message_id(error: &ironwmi_wsman::Error) -> String {
+    match error {
+        ironwmi_wsman::Error::Fault(Fault {
+            cim_error: Some(cim_error),
+            ..
+        }) if !cim_error.message_id.is_empty() => cim_error.message_id.clone(),
+        _ => hresult::message_id(wsman_hresult(error)),
     }
 }
 

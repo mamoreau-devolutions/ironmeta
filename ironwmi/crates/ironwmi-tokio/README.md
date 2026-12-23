@@ -100,6 +100,9 @@ let client = WinRmConnector::http("server.example.com", credentials)
 
 Connecting takes at most 30 s and each DCOM call 60 s: `connect_with_timeouts` and `set_request_timeout` change that.
 `Error::hresult` gives the Windows error code of any failure, such as `0x800706BA` for a server that cannot be reached.
+`Error::cim_status` and `Error::message_id` give the `StatusCode` and `MessageId` of Windows' `CimException`, such as
+`CimStatus::INVALID_CLASS` (5) and `HRESULT 0x80041010`. The status is the same over both transports, the message id is not. For
+an instance that does not exist, or exists already, the status over WinRM is that of DCOM, where Windows' client gives 0.
 
 Its live test runs with `--features winrm` when `IRONWMI_WINRM_SERVER`, `IRONWMI_TEST_USER` and
 `IRONWMI_TEST_PASSWORD` are set; the Kerberos test also needs `IRONWMI_TEST_KDC` (`tcp://kdc:88`) and an FQDN (it also goes through an in-test KDC proxy relaying to that

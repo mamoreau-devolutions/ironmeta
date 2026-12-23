@@ -47,6 +47,23 @@ public class WmiErrorTests
     [MemberData(nameof(Failures))]
     public void Codes(Exception exception, uint code) => Assert.Equal(code, (uint)WmiError.HResultOf(exception));
 
+    /// <summary>What Windows' own client gives, over DCOM and over WinRM.</summary>
+    [Theory]
+    [InlineData(0x8004_1010, CimStatus.InvalidClass)]
+    [InlineData(0x8004_100E, CimStatus.InvalidNamespace)]
+    [InlineData(0x8004_1017, CimStatus.InvalidQuery)]
+    [InlineData(0x8004_1002, CimStatus.NotFound)]
+    [InlineData(0x8004_1019, CimStatus.AlreadyExists)]
+    [InlineData(0x8004_1024, CimStatus.Failed)]
+    [InlineData(0x8007_0005, CimStatus.Failed)]
+    public void Status(uint code, CimStatus status)
+    {
+        var error = new WmiException("Get", new WbemStatus(code));
+        Assert.Equal(status, WmiError.StatusOf(error));
+        Assert.Equal(status, WmiError.StatusOf(new AggregateException(error)));
+        Assert.Equal($"HRESULT 0x{code:x8}", WmiError.MessageIdOf(error));
+    }
+
     [Fact]
     public async Task AServerThatRefusesConnections()
     {
@@ -92,6 +109,37 @@ public class WmiErrorTests
             "<p:MSFT_WmiError xmlns:p=\"x\"><p:Message>No class.</p:Message><p:error_Code>2150858778</p:error_Code></p:MSFT_WmiError>"));
         Assert.Equal("No class.", error.Fault.Message);
         Assert.Equal(0x8033_801A, (uint)WmiError.HResultOf(error));
+        Assert.Equal(CimStatus.Failed, WmiError.StatusOf(error));
+
+        error = Assert.Throws<WsManFaultException>(() => WmiFault(
+            "<p:MSFT_WmiError xmlns:p=\"x\"><p:CIMStatusCode>5</p:CIMStatusCode><p:MessageID>HRESULT 0x80338000</p:MessageID>"
+            + "<p:error_Code>2150858752</p:error_Code></p:MSFT_WmiError>"));
+        Assert.Equal(CimStatus.InvalidClass, WmiError.StatusOf(error));
+        Assert.Equal("HRESULT 0x80338000", WmiError.MessageIdOf(error));
+
+        // An instance that does not exist, or exists already.
+        Assert.Equal(CimStatus.NotFound, WmiError.StatusOf(new WsManFaultException(new Fault { WsManCode = 0x8033_8000 })));
+        Assert.Equal(CimStatus.AlreadyExists, WmiError.StatusOf(new WsManFaultException(new Fault { WsManCode = 0x8033_8033 })));
+    }
+
+    /// <summary>The server gives such an error as Windows does.</summary>
+    [Fact]
+    public async Task AWmiErrorOfTheServer()
+    {
+        var repository = TestRepository.CreateSmall();
+        repository.OnMethod(TestRepository.Namespace, "Win32_Process", "Fail", _ => throw new WsManFaultException(new Fault
+        {
+            Code = "s:Receiver",
+            Reason = "Not possible.",
+            WsManCode = 0x8033_8102,
+            CimError = new CimError(7, "HRESULT 0x80338102"),
+        }));
+        await using var server = new TestServer(new WmiService(repository));
+        await using var client = new WinRmClient(server.Client());
+        var error = await Assert.ThrowsAsync<WsManFaultException>(() => client.InvokeAsync("Win32_Process", null, "Fail"));
+        Assert.Equal(CimStatus.NotSupported, WmiError.StatusOf(error));
+        Assert.Equal("HRESULT 0x80338102", WmiError.MessageIdOf(error));
+        Assert.Equal(0x8033_8102, (uint)WmiError.HResultOf(error));
     }
 
     private static void WmiFault(string detail) => WmiResponse.Instance(

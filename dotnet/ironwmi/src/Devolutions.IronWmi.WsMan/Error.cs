@@ -25,6 +25,9 @@ public sealed record Fault
     /// <summary>The <c>Message</c> of the <c>WSManFault</c> detail, or of the <c>MSFT_WmiError</c> instance.</summary>
     public string? Message { get; init; }
 
+    /// <summary>What the <c>MSFT_WmiError</c> instance says, when the detail has one.</summary>
+    public CimError? CimError { get; init; }
+
     /// <inheritdoc />
     public override string ToString()
     {
@@ -48,6 +51,11 @@ public sealed record Fault
         return text.ToString();
     }
 }
+
+/// <summary>The <c>CIM_Error</c> part of the <c>MSFT_WmiError</c> instance in a fault.</summary>
+/// <param name="Status"><c>CIMStatusCode</c>, such as 5 for a class that does not exist.</param>
+/// <param name="MessageId"><c>MessageID</c>, such as <c>HRESULT 0x80338000</c>.</param>
+public sealed record CimError(uint Status, string MessageId);
 
 /// <summary>What went wrong in a <see cref="WsManException"/>.</summary>
 public enum WsManErrorKind

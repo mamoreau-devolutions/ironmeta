@@ -17,6 +17,8 @@ use crate::wql;
 
 /// The namespace of `WSManFault` details.
 const WSMAN_FAULT: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
+/// The namespace of `MSFT_WmiError` instances.
+const WMI_ERROR: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/MSFT_WmiError";
 /// WBEM_E_NOT_FOUND and WBEM_E_INVALID_QUERY.
 const WBEM_E_NOT_FOUND: u32 = 0x8004_1002;
 const WBEM_E_INVALID_QUERY: u32 = 0x8004_1017;
@@ -124,6 +126,7 @@ fn fault(code: &str, subcode: &str, reason: &str, wsman_code: Option<u32>) -> Fa
         reason: reason.to_owned(),
         wsman_code,
         message: None,
+        cim_error: None,
     }
 }
 
@@ -1021,7 +1024,16 @@ fn fault_xml(fault: &Fault) -> String {
         r#"</s:Code><s:Reason><s:Text xml:lang="en-US">{}</s:Text></s:Reason>"#,
         escape(&fault.reason)
     );
-    if let Some(code) = fault.wsman_code {
+    if let Some(cim_error) = &fault.cim_error {
+        let message = escape(fault.message.as_deref().unwrap_or(&fault.reason));
+        let _ = write!(
+            x,
+            r#"<s:Detail><p:MSFT_WmiError xmlns:p="{WMI_ERROR}" xmlns:b="http://schemas.dmtf.org/wbem/wsman/1/cimbinding.xsd" b:IsCIM_Error="true"><p:CIMStatusCode>{}</p:CIMStatusCode><p:Message>{message}</p:Message><p:MessageID>{}</p:MessageID><p:error_Code>{}</p:error_Code><p:error_Type>HRESULT</p:error_Type><p:error_WindowsErrorMessage>{message}</p:error_WindowsErrorMessage></p:MSFT_WmiError></s:Detail>"#,
+            cim_error.status,
+            escape(&cim_error.message_id),
+            fault.wsman_code.unwrap_or_default(),
+        );
+    } else if let Some(code) = fault.wsman_code {
         let _ = write!(
             x,
             r#"<s:Detail><f:WSManFault xmlns:f="{WSMAN_FAULT}" Code="{code}"><f:Message>{}</f:Message></f:WSManFault></s:Detail>"#,

@@ -3,6 +3,7 @@ using System.Security.Authentication;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.WsMan;
 
@@ -24,6 +25,10 @@ public static class WmiError
 
     /// <summary><c>ERROR_TIMEOUT</c>: the server did not answer a request in time.</summary>
     public const int Timeout = unchecked((int)0x8007_05B4);
+
+    // ERROR_WSMAN_DESTINATION_UNREACHABLE (no such resource) and ERROR_WSMAN_ALREADY_EXISTS.
+    private const uint DestinationUnreachable = 0x8033_8000;
+    private const uint AlreadyExists = 0x8033_8033;
 
     private const int InvalidData = unchecked((int)0x8007_000D);
     private const int ProtocolError = unchecked((int)0x8007_06C0);
@@ -59,6 +64,39 @@ public static class WmiError
             _ => exception.HResult,
         };
     }
+
+    /// <summary>
+    /// The CIM status of a failure (<c>StatusCode</c> of Windows' <c>CimException</c>), such as
+    /// <see cref="CimStatus.InvalidClass"/>: the server's own when it gave one, otherwise the one that Windows' client gives for the
+    /// <c>HRESULT</c>.
+    /// </summary>
+    /// <remarks>
+    /// Over WinRM Windows' server gives none for an instance that does not exist, or exists already, and its client 0: here they
+    /// have the status that they have over DCOM.
+    /// </remarks>
+    public static CimStatus StatusOf(Exception exception) => FaultOf(exception) switch
+    {
+        { CimError: { Status: not 0 } error } => (CimStatus)error.Status,
+        { WsManCode: DestinationUnreachable } => CimStatus.NotFound,
+        { WsManCode: AlreadyExists } => CimStatus.AlreadyExists,
+        _ => CimStatuses.OfHResult(HResultOf(exception)),
+    };
+
+    /// <summary>
+    /// The <c>MessageId</c> of Windows' <c>CimException</c>, such as <c>HRESULT 0x80041010</c>. Over WinRM the codes are others than
+    /// over DCOM: <see cref="StatusOf"/> is the same for both.
+    /// </summary>
+    public static string MessageIdOf(Exception exception) =>
+        FaultOf(exception)?.CimError is { MessageId.Length: > 0 } error
+            ? error.MessageId
+            : CimStatuses.MessageIdOf(HResultOf(exception));
+
+    private static Fault? FaultOf(Exception exception) => exception switch
+    {
+        WsManFaultException e => e.Fault,
+        AggregateException { InnerExceptions: [var inner] } => FaultOf(inner),
+        _ => null,
+    };
 
     private static int OfRpc(RpcException e) => e.Error switch
     {

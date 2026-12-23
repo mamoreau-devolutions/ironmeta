@@ -3,6 +3,7 @@
 mod backup;
 mod bstr;
 mod calls;
+mod cim_status;
 mod constants;
 mod context;
 pub mod hresult;
@@ -22,6 +23,7 @@ pub use calls::{
     EnumNextResponse, InterfaceResponse, class_object_from_interface, decode_status, enum_next_request,
     enum_reset_request, enum_skip_request, exec_query_request, ntlm_login_request,
 };
+pub use cim_status::CimStatus;
 pub use constants::*;
 pub use context::{ContextValue, WbemContext};
 pub use ironmsrpc_core::Uuid;

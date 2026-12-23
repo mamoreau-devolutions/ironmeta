@@ -16,6 +16,17 @@ pub struct Fault {
     pub wsman_code: Option<u32>,
     /// The `Message` of the `WSManFault` detail, or of the `MSFT_WmiError` instance.
     pub message: Option<String>,
+    /// What the `MSFT_WmiError` instance says, when the detail has one.
+    pub cim_error: Option<Box<CimError>>,
+}
+
+/// The `CIM_Error` part of the `MSFT_WmiError` instance in a fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CimError {
+    /// `CIMStatusCode`, such as 5 for a class that does not exist.
+    pub status: u32,
+    /// `MessageID`, such as `HRESULT 0x80338000`.
+    pub message_id: String,
 }
 
 impl fmt::Display for Fault {

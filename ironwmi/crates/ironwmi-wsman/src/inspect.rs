@@ -482,6 +482,7 @@ pub fn access_denied(reason: &str) -> Fault {
         reason: reason.to_owned(),
         wsman_code: Some(5),
         message: None,
+        cim_error: None,
     }
 }
 

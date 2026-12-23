@@ -39,6 +39,10 @@ public static class Response
             Reason = Text("Reason", "Text") ?? "",
             WsManCode = (wsman?.Attribute("Code") ?? wmiError?.Child("error_Code")?.Text.Trim()) is { } code ? ParseCode(code) : null,
             Message = string.IsNullOrEmpty(message) ? null : message,
+            CimError = wmiError?.Child("CIMStatusCode")?.Text.Trim() is { } status && ParseCode(status) is { } number
+                && wmiError.Child("MessageID")?.Text.Trim() is { } id
+                    ? new CimError(number, id)
+                    : null,
         };
     }
 

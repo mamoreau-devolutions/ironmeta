@@ -519,6 +519,7 @@ fn refusing(envelope: &str, code: &str, subcode: Option<&str>, reason: &str) -> 
         reason: reason.to_owned(),
         wsman_code: None,
         message: None,
+        cim_error: None,
     };
     fault_envelope(&message_id.unwrap_or_default(), &fault)
 }

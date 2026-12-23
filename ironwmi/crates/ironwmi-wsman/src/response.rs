@@ -1,7 +1,7 @@
 //! Response envelopes: faults, WS-Transfer, WS-Enumeration and method outputs.
 
 use crate::cim::{Instance, Reference};
-use crate::error::{Error, Fault, Result};
+use crate::error::{CimError, Error, Fault, Result};
 use crate::xml::{Element, parse};
 
 /// The `s:Body` of a response; a SOAP fault becomes [`Error::Fault`].
@@ -101,6 +101,12 @@ fn parse_fault(fault: &Element) -> Fault {
             .or_else(|| wmi_error.and_then(|e| e.child("Message")).map(|m| m.text.clone()))
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty()),
+        cim_error: wmi_error.and_then(|e| {
+            Some(Box::new(CimError {
+                status: e.child("CIMStatusCode")?.text.trim().parse().ok()?,
+                message_id: e.child("MessageID")?.text.trim().to_owned(),
+            }))
+        }),
     }
 }
 
@@ -415,5 +421,18 @@ mod tests {
         assert_eq!(fault.subcode.as_deref(), Some("w:InvalidSelectors"));
         assert_eq!(fault.wsman_code, Some(2_150_858_843));
         assert_eq!(fault.message.as_deref(), Some("Not found"));
+        assert_eq!(fault.cim_error, None);
+
+        let doc = format!(
+            r#"{ENVELOPE}<s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code><s:Reason><s:Text>x</s:Text></s:Reason><s:Detail><p:MSFT_WmiError xmlns:p="p"><p:CIMStatusCode>5</p:CIMStatusCode><p:Message>No class. </p:Message><p:MessageID>HRESULT 0x80338000</p:MessageID><p:error_Code>2150858752</p:error_Code></p:MSFT_WmiError></s:Detail></s:Fault></s:Body></s:Envelope>"#
+        );
+        let Err(Error::Fault(fault)) = body(&doc) else { panic!() };
+        assert_eq!(fault.wsman_code, Some(0x8033_8000));
+        assert_eq!(fault.message.as_deref(), Some("No class."));
+        let cim_error = fault.cim_error.unwrap();
+        assert_eq!(
+            (cim_error.status, cim_error.message_id.as_str()),
+            (5, "HRESULT 0x80338000")
+        );
     }
 }

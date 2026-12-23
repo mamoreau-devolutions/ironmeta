@@ -36,6 +36,11 @@ pub const fn from_win32(code: u32) -> u32 {
     }
 }
 
+/// An `HRESULT` as the `MessageId` of Windows' CIM errors: `HRESULT 0x80041010`.
+pub fn message_id(hresult: u32) -> String {
+    format!("HRESULT {hresult:#010x}")
+}
+
 /// The status of an RPC fault: an `HRESULT`, a Win32 error, or an `nca_s_*` code, which Windows gives its callers as the
 /// matching Win32 error.
 pub const fn from_rpc_status(status: u32) -> u32 {
@@ -91,6 +96,7 @@ mod tests {
     fn codes() {
         assert_eq!(from_win32(5), ACCESS_DENIED);
         assert_eq!(from_win32(0x8004_1002), 0x8004_1002);
+        assert_eq!(message_id(0x8004_100E), "HRESULT 0x8004100e");
         assert_eq!(from_rpc_status(5), ACCESS_DENIED);
         assert_eq!(from_rpc_status(0x1C01_0003), UNKNOWN_INTERFACE);
         assert_eq!(from_rpc_status(0x1C01_0009), CALL_FAILED);

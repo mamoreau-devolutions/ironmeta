@@ -10,7 +10,7 @@ use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
 use ironwmi_tokio::connector::{ClassEnum, InstanceEnum, Login, NotificationQuery, PutClass, PutInstance, Query};
 use ironwmi_tokio::pdu::{WbemStatus, flags};
 use ironwmi_tokio::wmio::{AssociationQuery, CimBaseType, CimType, CimValue, ClassType, InstanceType, ObjectBlock};
-use ironwmi_tokio::{AuthPackage, Credentials, DcomClient, Error, Timeouts, WmiClient};
+use ironwmi_tokio::{AuthPackage, CimStatus, Credentials, DcomClient, Error, Timeouts, WmiClient};
 
 const NAMESPACE: &str = "root\\cimv2";
 
@@ -557,6 +557,8 @@ async fn error_codes() {
     let server = server().await;
     let error = connect(&server, "root\\nope").await.expect_err("no namespace");
     assert_eq!(error.hresult(), WbemStatus::WBEM_E_INVALID_NAMESPACE.0, "{error}");
+    assert_eq!(error.cim_status(), CimStatus::INVALID_NAMESPACE);
+    assert_eq!(error.message_id(), "HRESULT 0x8004100e");
 
     let refused = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

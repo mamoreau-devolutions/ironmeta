@@ -494,7 +494,18 @@ public sealed class WmiResponder : IWinRmSession
 
         x.Append("</s:Code><s:Reason><s:Text xml:lang=\"en-US\">").Append(Xml.Escape(fault.Reason))
             .Append("</s:Text></s:Reason>");
-        if (fault.WsManCode is { } code)
+        if (fault.CimError is { } error)
+        {
+            var message = Xml.Escape(fault.Message ?? fault.Reason);
+            x.Append("<s:Detail><p:MSFT_WmiError xmlns:p=\"http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/MSFT_WmiError\" ")
+                .Append("xmlns:b=\"http://schemas.dmtf.org/wbem/wsman/1/cimbinding.xsd\" b:IsCIM_Error=\"true\"><p:CIMStatusCode>")
+                .Append(error.Status.ToString(CultureInfo.InvariantCulture)).Append("</p:CIMStatusCode><p:Message>").Append(message)
+                .Append("</p:Message><p:MessageID>").Append(Xml.Escape(error.MessageId)).Append("</p:MessageID><p:error_Code>")
+                .Append((fault.WsManCode ?? 0).ToString(CultureInfo.InvariantCulture))
+                .Append("</p:error_Code><p:error_Type>HRESULT</p:error_Type><p:error_WindowsErrorMessage>").Append(message)
+                .Append("</p:error_WindowsErrorMessage></p:MSFT_WmiError></s:Detail>");
+        }
+        else if (fault.WsManCode is { } code)
         {
             x.Append("<s:Detail><f:WSManFault xmlns:f=\"http://schemas.microsoft.com/wbem/wsman/1/wsmanfault\" Code=\"")
                 .Append(code.ToString(CultureInfo.InvariantCulture)).Append("\"><f:Message>")

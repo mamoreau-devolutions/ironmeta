@@ -399,6 +399,7 @@ fn fault(subcode: &str, reason: String) -> Fault {
         reason,
         wsman_code: None,
         message: None,
+        cim_error: None,
     }
 }
 

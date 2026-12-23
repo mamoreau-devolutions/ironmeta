@@ -5,7 +5,7 @@
 
 use ironwmi_tokio::wmio::{CimBaseType, CimValue};
 use ironwmi_tokio::wsman::{AssociationFilter, Value};
-use ironwmi_tokio::{AuthPackage, Credentials, WinRmClient};
+use ironwmi_tokio::{AuthPackage, CimStatus, Credentials, WinRmClient};
 
 async fn connect() -> Option<WinRmClient> {
     let server = std::env::var("IRONWMI_WINRM_SERVER").ok()?;
@@ -94,10 +94,21 @@ async fn a_lost_answer_is_asked_for_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn error_codes() {
     let Some(mut client) = connect().await else { return };
-    for query in ["SELECT * FROM Win32_Nope", "SELEKT"] {
+    for (query, status) in [
+        ("SELECT * FROM Win32_Nope", CimStatus::INVALID_CLASS),
+        ("SELECT Nope FROM Win32_Service", CimStatus::INVALID_PARAMETER),
+        ("SELEKT", CimStatus::FAILED),
+    ] {
         let error = client.query(query).await.expect_err(query);
         assert_eq!(error.hresult(), 0x8033_801A, "{error}");
+        assert_eq!(error.cim_status(), status, "{error}");
+        assert_eq!(error.message_id(), "HRESULT 0x8033801a", "{error}");
     }
+    let error = client
+        .get("Win32_Service", &[("Name", "ironwmi-nope")])
+        .await
+        .expect_err("no instance");
+    assert_eq!(error.cim_status(), CimStatus::NOT_FOUND, "{error}");
 }
 
 /// The same `Win32_OperatingSystem` query as over DCOM, then a `Get` and a method call.

@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Tests.Proxy;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.Wmio;
@@ -40,15 +41,18 @@ public class WinRmLiveTests
     [SkippableFact]
     public async Task ErrorCodes()
     {
-        async Task FailsAsync(WinRmOptions options, string query, uint code)
+        async Task FailsAsync(WinRmOptions options, string query, uint code, CimStatus status = CimStatus.Failed)
         {
             await using var client = new WinRmClient(options);
             var error = await Assert.ThrowsAnyAsync<Exception>(async () => await client.QueryAsync(query).ToListAsync());
             Assert.Equal(code, (uint)WmiError.HResultOf(error));
+            Assert.Equal(status, WmiError.StatusOf(error));
+            Assert.Equal($"HRESULT 0x{code:x8}", WmiError.MessageIdOf(error));
         }
 
         var options = Options();
-        await FailsAsync(options, "SELECT * FROM Win32_Nope", 0x8033_801A);
+        await FailsAsync(options, "SELECT * FROM Win32_Nope", 0x8033_801A, CimStatus.InvalidClass);
+        await FailsAsync(options, "SELECT Nope FROM Win32_Service", 0x8033_801A, CimStatus.InvalidParameter);
         await FailsAsync(options, "SELEKT", 0x8033_801A);
         await FailsAsync(
             options with { Credential = new("ironwmi-nobody", "wrong", options.Credential!.Domain) },
