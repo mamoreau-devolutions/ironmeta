@@ -1143,6 +1143,33 @@ async fn pool_keeps_no_open_transaction() {
     assert_eq!(pool.status().idle, 1);
 }
 
+/// Another MARS session of a connection outlives its place in the pool: whoever has it goes on, alone. The next user of
+/// the pool would share the transaction and the temporary tables with them.
+#[tokio::test]
+async fn pool_keeps_no_connection_with_another_session() {
+    let server = start_with(numbers(), |config| config.acceptor.mars = true);
+    let mut config = config(&server, EncryptionMode::On);
+    config.mars = true;
+    let pool = pool_of(config, PoolOptions::default());
+
+    let mut client = pool.get().await.unwrap();
+    let mut other = client.new_session().unwrap();
+    let spid = scalar_i32(&mut other, "SPID").await;
+    assert_eq!(scalar_i32(&mut client, "SPID").await, spid);
+    drop(client);
+    assert_eq!(pool.status().open, 0);
+    let mut client = pool.get().await.unwrap();
+    assert_ne!(scalar_i32(&mut client, "SPID").await, spid);
+    assert_eq!(scalar_i32(&mut other, "SPID").await, spid);
+
+    // One that ended before leaves nothing behind.
+    let spid = scalar_i32(&mut client, "SPID").await;
+    drop(client.new_session().unwrap());
+    drop(client);
+    assert_eq!(pool.status().idle, 1);
+    assert_eq!(scalar_i32(&mut pool.get().await.unwrap(), "SPID").await, spid);
+}
+
 /// The timeouts and the notification subscription one user of a pooled connection set are not the next one's; the
 /// timeouts the pool's own connect function set are.
 #[tokio::test]

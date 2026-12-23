@@ -85,6 +85,8 @@ struct State {
     encrypted: bool,
     endpoints: HashMap<u16, Endpoint>,
     wakers: Arc<Wakers>,
+    /// How many sessions somebody has: those that are closed, and wait for the server's FIN, are not among them.
+    in_use: usize,
     next_id: u16,
     /// The packet being received: its header, then its data.
     incoming: Vec<u8>,
@@ -256,6 +258,7 @@ impl Mux {
             transport,
             endpoints: HashMap::new(),
             wakers: Arc::default(),
+            in_use: 0,
             next_id: 0,
             incoming: Vec::with_capacity(HEADER_SIZE),
             outgoing: VecDeque::new(),
@@ -293,7 +296,13 @@ impl Mux {
                 offset: 0,
             },
         );
+        state.in_use += 1;
         Ok(SmpStream { mux: self.clone(), id })
+    }
+
+    /// `true` while more than one session of the connection is in use.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.state.borrow().in_use > 1
     }
 }
 
@@ -355,6 +364,7 @@ impl SmpStream {
 impl Drop for SmpStream {
     fn drop(&mut self) {
         self.close();
+        self.mux.state.borrow_mut().in_use -= 1;
         // Another session sends the FIN.
         let wakers = Arc::clone(&self.mux.state.borrow().wakers);
         wakers.remove(self.id);

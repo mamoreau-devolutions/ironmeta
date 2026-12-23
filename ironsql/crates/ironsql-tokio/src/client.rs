@@ -375,6 +375,11 @@ impl Client {
         self.transaction_descriptor() != 0 || self.unfinished.is_some()
     }
 
+    /// Whether somebody has another session of the connection, which goes on without this one.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.mux.as_ref().is_some_and(Mux::is_shared)
+    }
+
     /// Opens another session on this MARS connection: a `Client` that runs its own requests while other sessions
     /// have theirs in flight. Sessions share the server process (`    pub(crate) fn recycle(&mut self, timeoutsSPID`), temporary tables and the
     /// transaction; each has its own database context and SET options for the duration of its batches.

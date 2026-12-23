@@ -410,6 +410,11 @@ impl Client {
         self.mux.is_some()
     }
 
+    /// Whether somebody has another session of the connection, which goes on without this one.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.mux.as_ref().is_some_and(Mux::is_shared)
+    }
+
     /// Opens another session on this MARS connection: a `Client` that runs its own requests while other sessions
     /// read theirs, in the same transaction. Nothing runs in the background: a session's bytes move while one
     /// of the connection's sessions is polled. The connection closes with its last session.

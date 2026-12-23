@@ -1515,6 +1515,42 @@ async fn pool_finds_out_what_the_server_closed() {
     }
 }
 
+/// Another MARS session of a connection outlives its place in the pool: whoever has it goes on, alone. The next user of
+/// the pool would share the transaction and the temporary tables with them.
+#[tokio::test]
+async fn pool_keeps_no_connection_with_another_session() {
+    use ironsql_async::{Pool, PoolOptions};
+
+    let server_config = ServerConfig {
+        acceptor: AcceptorConfig {
+            encryption: ServerEncryption::NotSupported,
+            mars: true,
+            ..AcceptorConfig::default()
+        },
+        tls: None,
+        ..ServerConfig::default()
+    };
+    let handle = MemoryServer::start(server_config, Echo);
+    let (address, mut config) = (handle.address(), config_for(&handle));
+    config.mars = true;
+    let pool = Pool::new(PoolOptions::default(), move || {
+        let config = config.clone();
+        async move {
+            let stream = net::connect(address.port()).map_err(Error::Io)?.compat();
+            Client::connect(stream, config, ConnectOptions::default()).await
+        }
+    });
+    let mut client = pool.get().await.unwrap();
+    let mut other = client.new_session().unwrap();
+    let first = scalar(&mut client, "SPID").await;
+    assert_eq!(scalar(&mut other, "SPID").await, first);
+    drop(client);
+    assert_eq!(pool.status().open, 0);
+    let mut client = pool.get().await.unwrap();
+    assert_ne!(scalar(&mut client, "SPID").await, first);
+    assert_eq!(scalar(&mut other, "SPID").await, first);
+}
+
 /// A caller that gives up while an idle connection is tested gives the connection's count back.
 #[tokio::test]
 async fn pool_get_cancelled_while_testing() {

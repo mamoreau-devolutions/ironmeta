@@ -138,7 +138,8 @@ impl Inner {
 /// request: temporary tables, `SET` options, open transactions and prepared statements of the previous user are
 /// gone. So are the timeouts and the notification subscription the previous user set on the client. Broken connections
 /// are dropped instead of being returned, and so are those in the middle of a transaction or of a bulk insert, whose locks
-/// would last until the next request.
+/// would last until the next request. One whose other MARS sessions ([`Client::new_session`]) are still in use is left to
+/// them.
 ///
 /// A connection that logged in as the current Windows user is only handed out to that user, so an application may
 /// impersonate its users while it takes connections.
@@ -401,7 +402,8 @@ impl Drop for PooledClient {
             return;
         };
         // The reset only comes with the next request, and the locks would last until then.
-        if client.is_broken() || client.holds_locks() || self.pool.expired(self.created, None) {
+        // Another session would go on in the middle of the next user's.
+        if client.is_broken() || client.holds_locks() || client.is_shared() || self.pool.expired(self.created, None) {
             self.pool.closed_one();
             return;
         }

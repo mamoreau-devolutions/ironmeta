@@ -4,22 +4,26 @@
 //! received SMP packets to their sessions, and a writer task sends what the sessions queue, in order. Each
 //! session is an [`SmpStream`], a byte stream carrying the TDS packets of one [`Client`](crate::Client).
 
+use core::future::{Future, poll_fn};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use ironsql_connector::mars::{SmpEvent, SmpSession, SmpState};
 use ironsql_core::{ReadCursor, WriteBuf};
 use ironsql_pdu::smp::{HEADER_SIZE, SmpHeader};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf, ReadHalf, WriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::transport::Transport;
 
 /// Largest DATA packet accepted: a TDS packet (at most 32 767 bytes) and its SMP header, with room to spare.
 const MAX_DATA_LEN: usize = 64 * 1024;
+/// How long the last packets of a connection that nobody uses any more may take to go out.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Endpoint {
@@ -46,6 +50,8 @@ impl Endpoint {
 #[derive(Debug, Default)]
 struct State {
     endpoints: HashMap<u16, Endpoint>,
+    /// How many sessions somebody has: those that are closed, and wait for the server's FIN, are not among them.
+    in_use: usize,
     next_id: u16,
     /// Set once the connection failed: every session fails with it.
     error: Option<(io::ErrorKind, String)>,
@@ -82,9 +88,12 @@ impl Shared {
     }
 }
 
-/// Stops the reader task when the last handle on the connection goes away.
+/// Stops the reader task when the last handle on the connection goes away, and tells the writer task.
 #[derive(Debug)]
-struct ReaderTask(tokio::task::AbortHandle);
+struct ReaderTask(
+    tokio::task::AbortHandle,
+    #[expect(dead_code, reason = "dropped")] oneshot::Sender<()>,
+);
 
 impl Drop for ReaderTask {
     fn drop(&mut self) {
@@ -109,12 +118,13 @@ impl Mux {
         });
         let (read, write) = tokio::io::split(transport);
         let (outgoing, queued) = mpsc::unbounded_channel();
-        tokio::spawn(write_loop(write, queued, Arc::clone(&shared)));
+        let (in_use, unused) = oneshot::channel();
+        tokio::spawn(write_while_used(write_loop(write, queued, Arc::clone(&shared)), unused));
         let reader = tokio::spawn(read_loop(read, Arc::clone(&shared)));
         Self {
             shared,
             outgoing,
-            _reader: Arc::new(ReaderTask(reader.abort_handle())),
+            _reader: Arc::new(ReaderTask(reader.abort_handle(), in_use)),
         }
     }
 
@@ -145,8 +155,14 @@ impl Mux {
                 writer: None,
             },
         );
+        state.in_use += 1;
         tracing::debug!(session = id, "MARS session opened");
         Ok(SmpStream { mux: self.clone(), id })
+    }
+
+    /// `true` while more than one session of the connection is in use.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared.lock().in_use > 1
     }
 
     /// Queues a packet for the writer task. Callers hold the state lock, which keeps packets in sequence order.
@@ -197,6 +213,21 @@ async fn read_packet(read: &mut ReadHalf<Transport>, shared: &Shared) -> io::Res
         state.endpoints.remove(&header.session);
     }
     Ok(())
+}
+
+/// Runs [`write_loop`] to its end, but for [`CLOSE_TIMEOUT`] at most once nobody uses the connection: a server that takes
+/// nothing more would keep it open.
+async fn write_while_used(writing: impl Future<Output = ()>, unused: oneshot::Receiver<()>) {
+    let mut writing = pin!(writing);
+    let mut given_up = pin!(async {
+        let _ = unused.await;
+        tokio::time::sleep(CLOSE_TIMEOUT).await;
+    });
+    poll_fn(|cx| match writing.as_mut().poll(cx) {
+        Poll::Ready(()) => Poll::Ready(()),
+        Poll::Pending => given_up.as_mut().poll(cx),
+    })
+    .await;
 }
 
 async fn write_loop(
@@ -250,6 +281,7 @@ impl SmpStream {
 impl Drop for SmpStream {
     fn drop(&mut self) {
         self.close();
+        self.mux.shared.lock().in_use -= 1;
     }
 }
 
@@ -325,5 +357,55 @@ impl AsyncWrite for SmpStream {
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.close();
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::transport::BoxedStream;
+
+    /// A connection to a server that reads nothing, and says nothing either.
+    struct Stuck(Arc<AtomicBool>);
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for Stuck {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// Nobody uses the connection any more, whose last packets the server does not take: it closes all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_connection_closes_whatever_the_server_does() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let mux = Mux::start(Transport::Plain(BoxedStream::new(Stuck(Arc::clone(&closed)))));
+        let session = mux.open().unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!closed.load(Ordering::SeqCst), "in use");
+        drop((mux, session));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(closed.load(Ordering::SeqCst));
     }
 }

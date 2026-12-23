@@ -479,7 +479,8 @@ impl Drop for PooledClient {
         };
         let inner = &self.slot.inner;
         // The reset only comes with the next request, and the locks would last until then.
-        if client.is_broken() || client.holds_locks() || inner.expired(self.created, None) {
+        // Another session would go on in the middle of the next user's.
+        if client.is_broken() || client.holds_locks() || client.is_shared() || inner.expired(self.created, None) {
             inner.closed_one();
             return;
         }

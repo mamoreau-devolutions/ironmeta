@@ -42,7 +42,7 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "macros", "test-util"] }
 # HTTPS KDC proxy tests: a TLS server and its certificate.
 ironsql-tls = { workspace = true, features = ["server"] }
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }

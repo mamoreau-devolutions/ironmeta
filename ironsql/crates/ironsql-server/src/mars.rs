@@ -112,11 +112,19 @@ impl SmpSession {
         Ok(data)
     }
 
-    /// One received DATA packet was handed on: the window moves; send the ACK returned, if any.
-    fn consumed(&mut self) -> Option<SmpHeader> {
+    /// One received DATA packet was handed on: the window moves. `true` when the client should be told.
+    fn consumed(&mut self) -> bool {
         self.high_recv = self.high_recv.wrapping_add(1);
-        let pending = self.high_recv.wrapping_sub(self.last_window_sent);
-        (!self.fin_sent && pending > ACK_THRESHOLD).then(|| self.control(SmpKind::Ack))
+        self.ack_due()
+    }
+
+    fn ack_due(&self) -> bool {
+        !self.fin_sent && self.high_recv.wrapping_sub(self.last_window_sent) > ACK_THRESHOLD
+    }
+
+    /// The ACK that tells the client of the window, unless another packet did.
+    fn ack(&mut self) -> Option<SmpHeader> {
+        self.ack_due().then(|| self.control(SmpKind::Ack))
     }
 
     fn data(&mut self, len: usize) -> SmpHeader {
@@ -264,9 +272,9 @@ where
             if is_data {
                 // A closed request loop reads no more: what it would have read is dropped.
                 let _ = mux.input.write_all(&data).await;
-                let ack = lock(&mux.smp).consumed();
-                if let Some(ack) = ack {
-                    let _ = frames.send(frame(ack, &[])).await;
+                let ack_due = lock(&mux.smp).consumed();
+                if ack_due {
+                    let _ = post(&frames, &mux.smp, SmpSession::ack, &[]).await;
                 }
             } else if header.kind == SmpKind::Fin {
                 // The request loop reads the end of its input, ends, and its pump answers with FIN.
@@ -305,6 +313,27 @@ async fn read_smp_packet<R: AsyncRead + Unpin>(
     Ok(Some((header, data)))
 }
 
+/// Queues a packet of a session, if `make` gives a header for it. `false` once the connection is gone.
+///
+/// The header is made only when there is room for the packet: another task may queue one of the session meanwhile, and a
+/// window that seems to shrink breaks the protocol.
+async fn post(
+    frames: &mpsc::Sender<Vec<u8>>,
+    smp: &Mutex<SmpSession>,
+    make: impl FnOnce(&mut SmpSession) -> Option<SmpHeader>,
+    data: &[u8],
+) -> bool {
+    let Ok(room) = frames.reserve().await else {
+        return false;
+    };
+    // Under the lock until the packet is queued.
+    let mut state = lock(smp);
+    if let Some(header) = make(&mut state) {
+        room.send(frame(header, data));
+    }
+    true
+}
+
 /// Sends what a session's request loop writes, one TDS packet per DATA packet, as the client's window allows;
 /// then FIN.
 async fn pump(
@@ -318,35 +347,22 @@ async fn pump(
             let notified = window.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            // The lock is not held across an await.
-            let next = {
-                let mut state = lock(&smp);
-                if state.fin_received {
-                    // The client reads nothing more on this session.
-                    None
-                } else if state.can_send() {
-                    Some(Some(state.data(packet.len())))
-                } else {
-                    Some(None)
-                }
+            let ready = {
+                let state = lock(&smp);
+                state.fin_received || state.can_send()
             };
-            match next {
-                None => break,
-                Some(Some(header)) => {
-                    if frames.send(frame(header, &packet)).await.is_err() {
-                        return;
-                    }
-                    break;
-                }
-                Some(None) => {}
+            if ready {
+                break;
             }
             notified.await;
         }
+        // After its FIN, the client reads nothing more on this session.
+        let data = |state: &mut SmpSession| (!state.fin_received).then(|| state.data(packet.len()));
+        if !post(&frames, &smp, data, &packet).await {
+            return;
+        }
     }
-    let fin = lock(&smp).fin();
-    if let Some(fin) = fin {
-        let _ = frames.send(frame(fin, &[])).await;
-    }
+    let _ = post(&frames, &smp, SmpSession::fin, &[]).await;
 }
 
 /// The next whole TDS packet, header included; `None` at the end.
@@ -426,6 +442,54 @@ mod tests {
             .unwrap();
         client.await.unwrap();
         assert!(tasks.len() < 10, "{} tasks", tasks.len());
+    }
+
+    /// A response waits for room among the packets to send while the client's data moves the window. The window that the
+    /// packets tell never shrinks, whoever gets the room first: clients end the connection when it does.
+    #[tokio::test]
+    async fn the_window_does_not_shrink() {
+        let smp = Arc::new(Mutex::new(SmpSession::accept(&SmpHeader {
+            kind: SmpKind::Syn,
+            session: 0,
+            length: u32::try_from(HEADER_SIZE).unwrap(),
+            sequence: 0,
+            window: INITIAL_WINDOW,
+        })));
+        let (frames, mut outgoing) = mpsc::channel(2);
+        for _ in 0..2 {
+            frames.try_send(Vec::new()).unwrap();
+        }
+        let (mut session, mux) = tokio::io::duplex(PIPE_SIZE);
+        let (from_session, _input) = tokio::io::split(mux);
+        let pump = tokio::spawn(pump(
+            from_session,
+            Arc::clone(&smp),
+            Arc::new(Notify::new()),
+            frames.clone(),
+        ));
+        session
+            .write_all(&[4, 1, 0, u8::try_from(TDS_HEADER_SIZE).unwrap(), 0, 0, 0, 0])
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        // There is room at once for two, and the response only finds out at its next turn.
+        for _ in 0..2 {
+            outgoing.try_recv().unwrap();
+        }
+        while !lock(&smp).consumed() {}
+        assert!(post(&frames, &smp, SmpSession::ack, &[]).await);
+        drop((session, frames));
+        let mut sent = Vec::new();
+        while let Some(packet) = outgoing.recv().await {
+            let header = SmpHeader::decode(&mut ReadCursor::new(&packet[..HEADER_SIZE])).unwrap();
+            sent.push((header.kind, header.window));
+        }
+        pump.await.unwrap();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent.is_sorted_by_key(|(_, window)| *window), "{sent:?}");
     }
 
     #[tokio::test]
