@@ -65,6 +65,36 @@ public class CachingTests
         Assert.Null(_file.StateOf(Key(1)));
     }
 
+    // What a lease goes on reading after a break must be what there is: a write during the break takes it too.
+    [Fact]
+    public void AWriteDuringABreakBreaksAgain()
+    {
+        var writer = NewOpen(s_clientB);
+        Lease(NewOpen(s_clientA), 1, LeaseState.ReadHandle);
+        _file.Grant(writer, OplockLevel.None, null);
+        WriteDuringBreak();
+        Assert.Equal(LeaseState.ReadHandle, _file.StateOf(Key(1)));
+        Assert.Equal(LeaseState.Read, _file.AcknowledgeLease(s_clientA, Key(1), LeaseState.Read));
+        Assert.Equal(LeaseState.None, _file.StateOf(Key(1)));
+
+        // It is over: the next one is like the first.
+        Assert.Equal(LeaseState.ReadHandle, Lease(NewOpen(s_clientA), 1, LeaseState.ReadHandle));
+        Assert.NotNull(_file.BreakHandles(s_requester, s_timeout));
+        Assert.Equal(LeaseState.Read, _file.AcknowledgeLease(s_clientA, Key(1), LeaseState.Read));
+        Assert.Equal(LeaseState.Read, _file.StateOf(Key(1)));
+
+        Assert.Equal(LeaseState.ReadHandle, Lease(NewOpen(s_clientA), 1, LeaseState.ReadHandle));
+        _file.Expire(WriteDuringBreak());
+        Assert.Equal(LeaseState.None, _file.StateOf(Key(1)));
+
+        TimeSpan WriteDuringBreak()
+        {
+            var deadline = Assert.NotNull(_file.BreakHandles(s_requester, s_timeout));
+            _file.BreakReads(writer.Requester, writer);
+            return deadline;
+        }
+    }
+
     // [MS-SMB2] 3.3.5.9.11: a request that lacks some of what the lease has does not promote it.
     [Fact]
     public void LeasesArePromotedBySupersetsOnly()

@@ -21,12 +21,12 @@ implements the commands a file client needs.
 - CHANGE_NOTIFY: changes made through the server, by any connection, reach the watching directory handles.
 - Oplocks and leases (versions 1 and 2), shared by every connection: an open of a cached file breaks the
   holders' write caching and waits for their acknowledgment (`ServerConfig::oplock_break_timeout`), and a
-  write breaks the other opens' read caching. The rules are a simplified version of [MS-FSA]'s: share modes
-  do not break handle caching, and directories get no leases.
+  write breaks the other opens' read caching. A conflict of share modes breaks handle caching, and a change
+  of its entries the leases on a directory. The rules are a simplified version of [MS-FSA]'s.
 - Durable handles (versions 1 and 2) for opens holding a batch oplock or a lease with handle caching: when
   the connection breaks they wait `ServerConfig::durable_handle_timeout` for a reconnection by the same user
   (and, with a lease, the same client), and a break that leaves them without that caching closes them. Their
-  byte-range locks are released with the connection, and replayed CREATEs are not detected.
+  byte-range locks are released with the connection. A replayed CREATE gets the open it made.
 - Multichannel (SMB 3.x, `ServerConfig::multichannel`): sessions are shared by the connections, a binding
   SESSION_SETUP adds a channel with its own signing key, and `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports the
   address the client connected to. When a channel goes, another channel of the session takes over its opens,

@@ -493,7 +493,7 @@ async fn remote_directory_leases() {
     let Break::Lease { new, .. } = notice else {
         panic!("lease break expected: {notice:?}");
     };
-    assert!(!new.contains(LeaseState::READ), "{new:?}");
+    assert_eq!(new, LeaseState::empty());
     directory.close().await.expect("close");
     holder.remove_file(&own_path).await.expect("rm");
     holder.remove_file(&theirs).await.expect("rm");

@@ -278,7 +278,7 @@ async fn directory_leases_break_on_changes_by_others() {
     assert!(breaks.try_recv().is_err(), "the holder's changes break nothing");
     assert_eq!(lease_state(&directory), LeaseState::RH);
 
-    // Another client adds an entry: read caching goes, handle caching stays (acknowledged).
+    // Another client adds an entry: all of it goes ([MS-FSA] 2.1.4.12), acknowledged.
     other
         .write_file("cached/theirs.txt", b"theirs")
         .await
@@ -286,8 +286,8 @@ async fn directory_leases_break_on_changes_by_others() {
     let Break::Lease { current, new, .. } = next_break(&mut breaks).await else {
         panic!("lease break expected");
     };
-    assert_eq!((current, new), (LeaseState::RH, LeaseState::HANDLE));
-    assert_eq!(lease_state(&directory), LeaseState::HANDLE);
+    assert_eq!((current, new), (LeaseState::RH, LeaseState::empty()));
+    assert_eq!(lease_state(&directory), LeaseState::empty());
 
     // A new lease on the directory (another key) breaks on a removal, a rename and a size change too.
     for change in ["remove", "rename", "truncate"] {
@@ -307,7 +307,7 @@ async fn directory_leases_break_on_changes_by_others() {
         let Break::Lease { new, .. } = next_break(&mut breaks).await else {
             panic!("lease break expected after {change}");
         };
-        assert_eq!(new, LeaseState::HANDLE, "{change}");
+        assert_eq!(new, LeaseState::empty(), "{change}");
         directory.close().await.expect("close");
     }
 

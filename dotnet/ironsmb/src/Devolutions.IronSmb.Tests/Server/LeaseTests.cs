@@ -125,10 +125,10 @@ public abstract class LeaseTests
         await breaks.ExpectNoneAsync();
         Assert.Equal(LeaseState.ReadHandle, directory.Caching.GrantedState);
 
-        // Another client adds an entry: read caching goes, handle caching stays.
+        // Another client adds an entry: all of it goes.
         await other.WriteAllBytesAsync("cached/theirs.txt", new byte[6]);
-        Assert.Equal((LeaseState.ReadHandle, LeaseState.Handle), await breaks.NextLeaseAsync());
-        Assert.Equal(LeaseState.Handle, directory.Caching.GrantedState);
+        Assert.Equal((LeaseState.ReadHandle, LeaseState.None), await breaks.NextLeaseAsync());
+        Assert.Equal(LeaseState.None, directory.Caching.GrantedState);
 
         // A new lease on the directory breaks on the other changes too.
         await BreaksAsync(() => other.DeleteFileAsync("cached/theirs.txt"));
@@ -143,7 +143,7 @@ public abstract class LeaseTests
             await using var again = await OpenDirectoryAsync(LeaseState.ReadWriteHandle);
             Assert.Equal(LeaseState.ReadHandle, again.Caching.GrantedState);
             await change();
-            Assert.Equal((LeaseState.ReadHandle, LeaseState.Handle), await breaks.NextLeaseAsync());
+            Assert.Equal((LeaseState.ReadHandle, LeaseState.None), await breaks.NextLeaseAsync());
         }
 
         // A read-only lease breaks to nothing, without an acknowledgment.

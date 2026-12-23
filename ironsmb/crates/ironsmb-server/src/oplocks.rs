@@ -6,8 +6,8 @@
 //! - an open granted while other opens exist gets at most level II, or a lease without write caching;
 //! - a write or a truncation breaks the level II oplocks and read caching leases of the other opens, without
 //!   waiting;
-//! - directories get leases only (read, or read and handle caching: [MS-SMB2] 3.3.5.9.11), whose read caching
-//!   breaks, without waiting, when an entry of the directory is added, removed, renamed or has its size or
+//! - directories get leases only (read, or read and handle caching: [MS-SMB2] 3.3.5.9.11), which break to
+//!   nothing, without waiting, when an entry of the directory is added, removed, renamed or has its size or
 //!   attributes changed, unless the open that changes it names that lease as its parent ([MS-FSA] 2.1.4.12,
 //!   `ParentOplockKey`).
 
@@ -110,8 +110,55 @@ struct Lease {
     v2: bool,
     epoch: u16,
     breaking_to: Option<(LeaseState, Instant)>,
+    /// What it caches changed during a break that lets it go on reading: it breaks again after that one.
+    outdated: bool,
     parent_key: Option<LeaseKey>,
 }
+
+impl Lease {
+    /// Takes all it has, as what it caches changes ([MS-FSA] 2.1.4.12: read caching never goes alone). Only a lease
+    /// for reads breaks without an acknowledgment. `None` when it reads from no cache, or has a break to finish
+    /// first.
+    fn break_reads(&mut self) -> Option<LeaseBreakNotification> {
+        if !self.state.contains(LeaseState::READ) {
+            return None;
+        }
+        if let Some((state, _)) = self.breaking_to {
+            self.outdated |= state.contains(LeaseState::READ);
+            return None;
+        }
+        let ack_required = self.state != LeaseState::READ;
+        if self.v2 {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        let notification = LeaseBreakNotification {
+            new_epoch: if self.v2 { self.epoch } else { 0 },
+            ack_required,
+            lease_key: self.key,
+            current_state: self.state,
+            new_state: LeaseState::empty(),
+        };
+        if ack_required {
+            self.breaking_to = Some((LeaseState::empty(), Instant::now() + READ_BREAK_TIMEOUT));
+        } else {
+            self.state = LeaseState::empty();
+        }
+        Some(notification)
+    }
+
+    /// Ends a break nobody acknowledged: the holder gets what it offered, if that is still good.
+    fn give_up(&mut self, offered: LeaseState) {
+        self.breaking_to = None;
+        self.state = if core::mem::take(&mut self.outdated) {
+            LeaseState::empty()
+        } else {
+            offered
+        };
+    }
+}
+
+/// How long the holders of read caching have to acknowledge its break.
+const READ_BREAK_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug, Default)]
 struct FileEntry {
@@ -486,33 +533,13 @@ impl OplockTable {
                     ));
                 }
             }
-            let now = Instant::now();
             let mut lease_notices = Vec::new();
             for lease in &mut entry.leases {
-                if writer_lease == Some((lease.client_guid, lease.key))
-                    || !lease.state.contains(LeaseState::READ)
-                    || lease.breaking_to.is_some()
+                if writer_lease != Some((lease.client_guid, lease.key))
+                    && let Some(notification) = lease.break_reads()
                 {
-                    continue;
+                    lease_notices.push(((lease.client_guid, lease.key), notification));
                 }
-                // A read-only lease breaks without an acknowledgment; RH needs one.
-                let ack_required = lease.state != LeaseState::READ;
-                if lease.v2 {
-                    lease.epoch = lease.epoch.wrapping_add(1);
-                }
-                let notification = LeaseBreakNotification {
-                    new_epoch: if lease.v2 { lease.epoch } else { 0 },
-                    ack_required,
-                    lease_key: lease.key,
-                    current_state: lease.state,
-                    new_state: LeaseState::empty(),
-                };
-                if ack_required {
-                    lease.breaking_to = Some((LeaseState::empty(), now + Duration::from_secs(35)));
-                } else {
-                    lease.state = LeaseState::empty();
-                }
-                lease_notices.push(((lease.client_guid, lease.key), notification));
             }
             let connected = self.connected();
             settle_disconnected(entry, &connected);
@@ -557,8 +584,7 @@ impl OplockTable {
                 && deadline <= now
             {
                 debug!(?state, "lease break timed out");
-                lease.state = state;
-                lease.breaking_to = None;
+                lease.give_up(state);
             }
         }
     }
@@ -651,6 +677,7 @@ impl OplockTable {
                             v2: request.v2,
                             epoch: request.epoch.wrapping_add(1),
                             breaking_to: None,
+                            outdated: false,
                             parent_key: parent_key.filter(|_| request.v2),
                         });
                         entry.leases.last_mut().expect("just pushed")
@@ -708,9 +735,8 @@ impl OplockTable {
             })
     }
 
-    /// Breaks the read caching of the leases on the directory of `child`, which `actor` changed (added,
-    /// removed, renamed, resized or changed the attributes of). Nothing waits for these breaks: a lease that
-    /// keeps handle caching needs an acknowledgment, one that keeps nothing does not.
+    /// Breaks the leases on the directory of `child`, which `actor` changed (added, removed, renamed, resized or
+    /// changed the attributes of). Nothing waits for these breaks.
     pub(crate) fn break_parent(&self, child: &Path, actor: Actor) {
         let Some(directory) = child.parent() else {
             return;
@@ -721,31 +747,12 @@ impl OplockTable {
             let Some(entry) = files.get_mut(&file_key(directory)) else {
                 return;
             };
-            let now = Instant::now();
             let mut lease_notices = Vec::new();
             for lease in &mut entry.leases {
                 let own = actor.parent_key == Some(lease.key) && actor.client_guid == lease.client_guid;
-                if own || !lease.state.contains(LeaseState::READ) || lease.breaking_to.is_some() {
-                    continue;
+                if !own && let Some(notification) = lease.break_reads() {
+                    lease_notices.push(((lease.client_guid, lease.key), notification));
                 }
-                let new_state = lease.state - LeaseState::READ - LeaseState::WRITE;
-                let ack_required = !new_state.is_empty();
-                if lease.v2 {
-                    lease.epoch = lease.epoch.wrapping_add(1);
-                }
-                let notification = LeaseBreakNotification {
-                    new_epoch: if lease.v2 { lease.epoch } else { 0 },
-                    ack_required,
-                    lease_key: lease.key,
-                    current_state: lease.state,
-                    new_state,
-                };
-                if ack_required {
-                    lease.breaking_to = Some((new_state, now + Duration::from_secs(35)));
-                } else {
-                    lease.state = new_state;
-                }
-                lease_notices.push(((lease.client_guid, lease.key), notification));
             }
             let connected = self.connected();
             settle_disconnected(entry, &connected);
@@ -862,11 +869,17 @@ impl OplockTable {
         key: LeaseKey,
         state: LeaseState,
     ) -> Result<LeaseState, NtStatus> {
+        let connected = self.connected();
         let mut files = self.lock_files();
-        let lease = files
+        let (opens, lease) = files
             .values_mut()
-            .flat_map(|entry| entry.leases.iter_mut())
-            .find(|l| l.key == key && l.client_guid == client_guid)
+            .find_map(|entry| {
+                let opens = &entry.opens;
+                let mut leases = entry.leases.iter_mut();
+                leases
+                    .find(|l| l.key == key && l.client_guid == client_guid)
+                    .map(|lease| (opens, lease))
+            })
             .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
         let Some((offered, _)) = lease.breaking_to else {
             return Err(NtStatus::UNSUCCESSFUL);
@@ -876,7 +889,18 @@ impl OplockTable {
         }
         lease.state = state;
         lease.breaking_to = None;
+        // What it goes on reading changed in the meantime.
+        let again = if core::mem::take(&mut lease.outdated) {
+            lease.break_reads()
+        } else {
+            None
+        };
+        let holder = lease_holder(opens, lease, &connected).map(|open| open.info);
         drop(files);
+        if let (Some(notification), Some(open)) = (again, holder) {
+            debug!(?notification, "break for a write during another break");
+            self.send(&open, OplockBreakResponse::LeaseNotification(notification));
+        }
         self.changed.notify_waiters();
         Ok(state)
     }
@@ -918,8 +942,7 @@ fn settle_disconnected(entry: &mut FileEntry, connected: &HashSet<u64>) {
         if let Some((state, _)) = lease.breaking_to
             && lease_holder(&entry.opens, lease, connected).is_none()
         {
-            lease.state = state;
-            lease.breaking_to = None;
+            lease.give_up(state);
         }
     }
 }
@@ -1055,6 +1078,54 @@ mod tests {
             None,
             "the lease goes with its last open"
         );
+    }
+
+    /// What a lease goes on reading after a break must be what there is: a write during the break takes it too.
+    #[test]
+    fn writes_during_a_break_break_again() {
+        let requester = Requester {
+            client_guid: GUID_B,
+            lease_key: None,
+        };
+        let writer = info(2, 1, GUID_B);
+        let holder = || {
+            let table = OplockTable::default();
+            let notices = table.add_connection(1);
+            let path = Path::new("/f");
+            table.grant(path, info(1, 1, GUID_A), lease(1, LeaseState::RH), false);
+            table.grant(path, writer, Requested::None, false);
+            table
+                .break_handles(path, requester, Duration::from_secs(1))
+                .expect("waits");
+            table.break_for_write(path, writer.owner);
+            (table, notices)
+        };
+        let path = Path::new("/f");
+        let taken = |notices: &mut mpsc::UnboundedReceiver<Notice>| match notices.try_recv().expect("a break").body {
+            OplockBreakResponse::LeaseNotification(b) => (b.current_state, b.new_state, b.ack_required),
+            other => panic!("{other:?}"),
+        };
+
+        let (table, mut notices) = holder();
+        assert_eq!(taken(&mut notices), (LeaseState::RH, LeaseState::READ, true));
+        assert!(notices.try_recv().is_err(), "one break at a time");
+        table
+            .acknowledge_lease(GUID_A, [1; 16], LeaseState::READ)
+            .expect("acknowledged");
+        assert_eq!(taken(&mut notices), (LeaseState::READ, LeaseState::empty(), false));
+        assert_eq!(table.lease_state(path, [1; 16]), Some(LeaseState::empty()));
+
+        // One that keeps nothing has nothing more to lose.
+        let (table, mut notices) = holder();
+        taken(&mut notices);
+        table
+            .acknowledge_lease(GUID_A, [1; 16], LeaseState::empty())
+            .expect("acknowledged");
+        assert!(notices.try_recv().is_err());
+
+        let (table, _notices) = holder();
+        table.expire(path, Instant::now() + Duration::from_secs(2));
+        assert_eq!(table.lease_state(path, [1; 16]), Some(LeaseState::empty()));
     }
 
     /// [MS-SMB2] 3.3.5.9.11: a request that lacks some of what the lease has does not promote it.

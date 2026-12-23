@@ -28,6 +28,11 @@ internal sealed class Lease
 
     public Break<LeaseState>? Breaking { get; set; }
 
+    /// <summary>
+    /// What it caches changed during a break that lets it go on reading: it breaks again after that one.
+    /// </summary>
+    public bool IsOutdated { get; set; }
+
     public Guid? ParentKey { get; init; }
 
     public bool Is(Guid clientGuid, Guid? key) => Key == key && ClientGuid == clientGuid;
@@ -59,8 +64,8 @@ internal readonly record struct Requester(Guid ClientGuid, Guid? LeaseKey, Guid?
 /// <item>an open granted while other opens exist gets at most level II, or a lease without write caching;</item>
 /// <item>a write or a truncation breaks the level II oplocks and read caching leases of the other opens, without
 /// waiting;</item>
-/// <item>directories get leases only (read, or read and handle caching: [MS-SMB2] 3.3.5.9.11), whose read caching
-/// breaks, without waiting, when an entry of the directory is added, removed, renamed or has its size or attributes
+/// <item>directories get leases only (read, or read and handle caching: [MS-SMB2] 3.3.5.9.11), which break to
+/// nothing, without waiting, when an entry of the directory is added, removed, renamed or has its size or attributes
 /// changed, unless the open that changes it names that lease as its parent ([MS-FSA] 2.1.4.12,
 /// <c>ParentOplockKey</c>).</item>
 /// </list>
@@ -203,12 +208,9 @@ internal sealed class ServerFile(string path)
 
         foreach (var lease in _leases)
         {
-            if (!lease.Is(requester.ClientGuid, requester.LeaseKey) && (lease.State & LeaseState.Read) != 0
-                && lease.Breaking is null)
+            if (!lease.Is(requester.ClientGuid, requester.LeaseKey))
             {
-                // A read lease breaks without an acknowledgment; RH needs one.
-                BreakLease(
-                    lease, LeaseState.None, lease.State != LeaseState.Read, Clock.Now + s_readBreakTimeout, notices);
+                BreakReads(lease, notices);
             }
         }
 
@@ -216,19 +218,16 @@ internal sealed class ServerFile(string path)
     }
 
     /// <summary>
-    /// Breaks the read caching of the leases on this directory, an entry of which <paramref name="requester"/> changed.
-    /// A lease that keeps handle caching needs an acknowledgment, one that keeps nothing does not.
+    /// Breaks the leases on this directory, an entry of which <paramref name="requester"/> changed.
     /// </summary>
     public void BreakListings(Requester requester)
     {
         List<(Open Open, ResponseBody Body)> notices = [];
         foreach (var lease in _leases)
         {
-            if (!lease.Is(requester.ClientGuid, requester.ParentKey) && (lease.State & LeaseState.Read) != 0
-                && lease.Breaking is null)
+            if (!lease.Is(requester.ClientGuid, requester.ParentKey))
             {
-                var kept = lease.State & ~LeaseState.ReadWrite;
-                BreakLease(lease, kept, kept != 0, Clock.Now + s_readBreakTimeout, notices);
+                BreakReads(lease, notices);
             }
         }
 
@@ -310,6 +309,14 @@ internal sealed class ServerFile(string path)
 
         lease.State = state;
         lease.Breaking = null;
+        if (lease.IsOutdated)
+        {
+            lease.IsOutdated = false;
+            List<(Open Open, ResponseBody Body)> notices = [];
+            BreakReads(lease, notices);
+            Send(notices);
+        }
+
         return state;
     }
 
@@ -393,6 +400,26 @@ internal sealed class ServerFile(string path)
         }
     }
 
+    /// <summary>
+    /// Takes all a lease has, as what it caches changes ([MS-FSA] 2.1.4.12: read caching never goes alone). Only a
+    /// lease for reads breaks without an acknowledgment. One break in progress ends first.
+    /// </summary>
+    private void BreakReads(Lease lease, List<(Open Open, ResponseBody Body)> notices)
+    {
+        if ((lease.State & LeaseState.Read) == 0)
+        {
+            return;
+        }
+
+        if (lease.Breaking is { } pending)
+        {
+            lease.IsOutdated |= (pending.To & LeaseState.Read) != 0;
+            return;
+        }
+
+        BreakLease(lease, LeaseState.None, lease.State != LeaseState.Read, Clock.Now + s_readBreakTimeout, notices);
+    }
+
     private void BreakLease(
         Lease lease, LeaseState kept, bool ackRequired, TimeSpan deadline, List<(Open Open, ResponseBody Body)> notices)
     {
@@ -460,7 +487,8 @@ internal sealed class ServerFile(string path)
         {
             if (lease.Breaking is { } pending && ends(HolderOf(lease) is not null, pending.Deadline))
             {
-                lease.State = pending.To;
+                lease.State = lease.IsOutdated ? LeaseState.None : pending.To;
+                lease.IsOutdated = false;
                 lease.Breaking = null;
             }
         }
