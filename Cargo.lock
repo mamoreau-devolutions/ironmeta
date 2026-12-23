@@ -2333,6 +2333,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironwmi-sqlserver"
+version = "0.1.0"
+dependencies = [
+ "ironwmi-server",
+ "ironwmi-tokio",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ironwmi-tokio"
 version = "0.1.0"
 dependencies = [

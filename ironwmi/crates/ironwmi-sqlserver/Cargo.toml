@@ -1,0 +1,36 @@
+[package]
+name = "ironwmi-sqlserver"
+version = "0.1.0"
+readme = "README.md"
+description = "The configuration of SQL Server over WMI: services, protocols, aliases, certificate"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["wmi", "sqlserver", "winrm", "dcom", "windows"]
+categories = ["network-programming"]
+# Not published until ironwmi-tokio is.
+publish = false
+
+[lib]
+doctest = false
+
+[features]
+# WinRM over HTTPS.
+winrm-tls = ["ironwmi-tokio/winrm-tls"]
+# CredSSP authentication for WinRM.
+winrm-credssp = ["ironwmi-tokio/winrm-credssp"]
+
+[dependencies]
+ironwmi-tokio = { workspace = true, features = ["winrm"] } # public
+tokio = { workspace = true, features = ["time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The WinRM and DCOM test servers.
+ironwmi-server = { workspace = true, features = ["dcom"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
