@@ -289,6 +289,23 @@ public static class Schema
         return null;
     }
 
+    /// <summary>
+    /// The properties that a WQL query selects; null for all of them (<c>SELECT *</c>, <c>ASSOCIATORS OF</c>).
+    /// </summary>
+    public static IReadOnlyList<string>? WqlProperties(string query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        var words = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0 || !AsciiCase.Equals(words[0], "select"))
+        {
+            return null;
+        }
+
+        var list = string.Join(' ', words.Skip(1).TakeWhile(w => !AsciiCase.Equals(w, "from")));
+        var names = list.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        return names.Contains("*") ? null : names;
+    }
+
     /// <summary>The class definition in the response of <see cref="WmiRequest.GetClass"/>.</summary>
     /// <exception cref="WsManException">The response is a fault, or holds no well-formed class.</exception>
     public static ClassSchema DecodeClass(string document)

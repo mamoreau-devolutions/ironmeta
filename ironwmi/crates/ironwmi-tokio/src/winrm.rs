@@ -19,6 +19,7 @@ use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
+use crate::row::{self, Row, RowValue};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironwmi_pdu::hresult;
 use ironwmi_winrm::{HttpError, HttpSecurity};
@@ -865,6 +866,72 @@ impl WinRmClient {
             typed.push(TypedInstance::new(&schema, instance));
         }
         Ok(typed)
+    }
+
+    /// Runs a WQL query and returns its instances as [`crate::WmiClient`] gives them too: typed, with embedded objects, and
+    /// with each property selected that has no value, some of which WinRM leaves out.
+    pub async fn query_rows(&mut self, wql: &str) -> Result<Vec<Row>> {
+        let instances = self.query(wql).await?;
+        let selected = schema::wql_properties(wql);
+        let mut rows = Vec::with_capacity(instances.len());
+        for instance in &instances {
+            let class = instance.class_name.as_deref().or_else(|| schema::wql_class(wql));
+            rows.push(self.row(class, instance, selected.as_deref()).await?);
+        }
+        Ok(rows)
+    }
+
+    /// Recursion bounded by the depth of the XML.
+    async fn row(&mut self, class: Option<&str>, instance: &Instance, selected: Option<&[String]>) -> Result<Row> {
+        let class = class.ok_or_else(|| http_error("no class to type the instance with"))?;
+        let schema = self.class_schema(class).await?;
+        // As `Instance::get` finds them: the first, whatever the case.
+        let mut values = HashMap::new();
+        for (name, value) in &instance.properties {
+            values.entry(name.to_ascii_lowercase()).or_insert(value);
+        }
+        let mut properties = Vec::with_capacity(schema.properties.len());
+        for property in &schema.properties {
+            let value = values.get(&property.name.to_ascii_lowercase()).copied();
+            let is_selected = selected.is_none_or(|s| s.iter().any(|n| n.eq_ignore_ascii_case(&property.name)));
+            if value.is_none() && !is_selected {
+                continue;
+            }
+            let items = match value {
+                Some(Value::Array(items)) => items.as_slice(),
+                Some(value) => core::slice::from_ref(value),
+                None => &[],
+            };
+            let value = if let Some(Value::Instance(_)) = items.first() {
+                let mut rows = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Value::Instance(embedded) = item {
+                        rows.push(Box::pin(self.row(embedded.class_name.as_deref(), embedded, None)).await?);
+                    }
+                }
+                if property.ty.array || rows.len() != 1 {
+                    Some(RowValue::Objects(rows))
+                } else {
+                    rows.pop().map(RowValue::Object)
+                }
+            } else if let Some(Value::Reference(_)) = items.first() {
+                let paths = items.iter().filter_map(|item| match item {
+                    Value::Reference(reference) => Some(CimValue::Reference(row::path_of(reference))),
+                    _ => None,
+                });
+                let value = if property.ty.array {
+                    Some(CimValue::Array(paths.collect()))
+                } else {
+                    paths.into_iter().next()
+                };
+                value.and_then(|v| row::from_cim(&v, &self.namespace))
+            } else {
+                let value = value.and_then(|v| v.to_cim(property.ty));
+                value.and_then(|v| row::from_cim(&v, &self.namespace))
+            };
+            properties.push((property.name.clone(), value));
+        }
+        Ok(Row::new(schema.name.clone(), properties))
     }
 
     /// Calls `method` with typed input parameters and returns the typed output parameters

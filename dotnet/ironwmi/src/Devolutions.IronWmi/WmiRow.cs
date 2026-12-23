@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text;
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 
@@ -22,11 +23,81 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
     private readonly List<string> _names = [];
 
     private WmiRow(string className, IEnumerable<(string Name, CimValue? Value)> properties)
+        : this(className, properties.Select(p => (p.Name, p.Value is null ? null : ToObject(p.Value))))
+    {
+    }
+
+    /// <summary>The instance as WinRM gives it: see <see cref="WmiClient.QueryRowsAsync"/>.</summary>
+    internal static WmiRow Portable(InstanceType instance, string ns)
+    {
+        return new(instance.ClassName, instance.Properties().Select(p => (p.Name, p.Value is null ? null : ToPortable(p.Value))));
+
+        object? ToPortable(CimValue value) => value switch
+        {
+            CimValue.Reference v => RelativePath(v.Value, ns),
+            CimValue.Object v when v.Value.AsInstance() is { } embedded => Portable(embedded, ns),
+            CimValue.Array { Items.Count: 0 } => null,
+            CimValue.Array v => TypedArray([.. v.Items.Select(ToPortable)]),
+            _ => ToObject(value),
+        };
+    }
+
+    /// <summary>
+    /// An object path without the server, nor the namespace when it is <paramref name="ns"/>, and with its keys in quotes.
+    /// </summary>
+    internal static string RelativePath(string path, string ns)
+    {
+        // Key values follow the first `=`; a namespace path ends at the last colon before them.
+        var equals = path.IndexOf('=', StringComparison.Ordinal);
+        var colon = path.LastIndexOf(':', equals < 0 ? path.Length - 1 : equals);
+        var (home, relative) = colon < 0 ? ("", path) : (path[..colon].Replace('/', '\\'), path[(colon + 1)..]);
+        if (home.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            var server = home.IndexOf('\\', 2);
+            home = server < 0 ? "" : home[(server + 1)..];
+        }
+
+        var isHere = home.Length == 0 || home.Equals(ns.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase);
+        var result = new StringBuilder(isHere ? "" : $"{home}:");
+        var (isQuoted, start) = (false, -1);
+        for (var i = 0; i < relative.Length; i++)
+        {
+            var c = relative[i];
+            if (start == i && c is not ('"' or '@'))
+            {
+                var end = relative.IndexOf(',', i);
+                end = end < 0 ? relative.Length : end;
+                result.Append('"').Append(relative, i, end - i).Append('"');
+                i = end - 1;
+                continue;
+            }
+
+            result.Append(c);
+            if (isQuoted && c == '\\' && i + 1 < relative.Length)
+            {
+                result.Append(relative[++i]);
+            }
+            else if (c == '"')
+            {
+                isQuoted = !isQuoted;
+            }
+            else if (c == '=' && !isQuoted)
+            {
+                start = i + 1;
+            }
+        }
+
+        return result.ToString();
+    }
+
+    /// <param name="className">The class.</param>
+    /// <param name="properties">The values, of the types above.</param>
+    internal WmiRow(string className, IEnumerable<(string Name, object? Value)> properties)
     {
         ClassName = className;
         foreach (var (name, value) in properties)
         {
-            if (_values.TryAdd(name, value is null ? null : ToObject(value)))
+            if (_values.TryAdd(name, value))
             {
                 _names.Add(name);
             }
@@ -234,7 +305,7 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
         return true;
     }
 
-    private static object? ToObject(CimValue value) => value switch
+    internal static object? ToObject(CimValue value) => value switch
     {
         CimValue.Sint8 v => v.Value,
         CimValue.Uint8 v => v.Value,
@@ -253,35 +324,33 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
         CimValue.DateTime v => ParseDate(v.Value) ?? v.Value,
         CimValue.Object v => v.Value.AsInstance() is { } instance
             ? From(instance)
-            : new WmiRow(v.Value.AsClass()?.Name ?? "", []),
+            : new WmiRow(v.Value.AsClass()?.Name ?? "", Array.Empty<(string, object?)>()),
         CimValue.Array v => ToArray(v.Items),
         _ => null,
     };
 
-    private static Array ToArray(IReadOnlyList<CimValue> items)
+    private static Array ToArray(IReadOnlyList<CimValue> items) => TypedArray([.. items.Select(ToObject)]);
+
+    private static Array TypedArray(object?[] values) => values switch
     {
-        var values = items.Select(ToObject).ToArray();
-        return values switch
-        {
-            [sbyte, ..] => Typed<sbyte>(values),
-            [byte, ..] => Typed<byte>(values),
-            [short, ..] => Typed<short>(values),
-            [ushort, ..] => Typed<ushort>(values),
-            [int, ..] => Typed<int>(values),
-            [uint, ..] => Typed<uint>(values),
-            [long, ..] => Typed<long>(values),
-            [ulong, ..] => Typed<ulong>(values),
-            [float, ..] => Typed<float>(values),
-            [double, ..] => Typed<double>(values),
-            [bool, ..] => Typed<bool>(values),
-            [char, ..] => Typed<char>(values),
-            [string, ..] => Typed<string>(values),
-            [DateTimeOffset, ..] => Typed<DateTimeOffset>(values),
-            [TimeSpan, ..] => Typed<TimeSpan>(values),
-            [WmiRow, ..] => Typed<WmiRow>(values),
-            _ => values,
-        };
-    }
+        [sbyte, ..] => Typed<sbyte>(values),
+        [byte, ..] => Typed<byte>(values),
+        [short, ..] => Typed<short>(values),
+        [ushort, ..] => Typed<ushort>(values),
+        [int, ..] => Typed<int>(values),
+        [uint, ..] => Typed<uint>(values),
+        [long, ..] => Typed<long>(values),
+        [ulong, ..] => Typed<ulong>(values),
+        [float, ..] => Typed<float>(values),
+        [double, ..] => Typed<double>(values),
+        [bool, ..] => Typed<bool>(values),
+        [char, ..] => Typed<char>(values),
+        [string, ..] => Typed<string>(values),
+        [DateTimeOffset, ..] => Typed<DateTimeOffset>(values),
+        [TimeSpan, ..] => Typed<TimeSpan>(values),
+        [WmiRow, ..] => Typed<WmiRow>(values),
+        _ => values,
+    };
 
     /// <summary>As an array of the type, unless an item is of another: a date that is not valid, in an array of dates.</summary>
     private static Array Typed<T>(object?[] values) => values.All(v => v is T) ? values.Cast<T>().ToArray() : values;

@@ -33,6 +33,20 @@ public class WmiRowTests
     [InlineData("99991231235959.000000-840")]
     public void NoDates(string value) => Assert.Null(WmiRow.ParseDate(value));
 
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("A", "A")]
+    [InlineData("A=@", "A=@")]
+    [InlineData("\\\\HOST\\root\\cimv2:A.K=\"v\"", "A.K=\"v\"")]
+    [InlineData("//./ROOT/CIMV2:A.K=\"C:\"", "A.K=\"C:\"")]
+    [InlineData("\\\\HOST\\root\\other:A.K=1", "root\\other:A.K=\"1\"")]
+    [InlineData("root\\cimv2:A=5", "A=\"5\"")]
+    [InlineData("\\\\HOST:A.K=\"v\"", "A.K=\"v\"")]
+    [InlineData("A.I=1,J=TRUE,K=\"a=b,c\\\"=d\\\\\",L=-2", "A.I=\"1\",J=\"TRUE\",K=\"a=b,c\\\"=d\\\\\",L=\"-2\"")]
+    [InlineData("A.K=\"open\\", "A.K=\"open\\")]
+    [InlineData("A.K=", "A.K=")]
+    public void Paths(string path, string expected) => Assert.Equal(expected, WmiRow.RelativePath(path, "root\\cimv2"));
+
     [Fact]
     public void Values()
     {

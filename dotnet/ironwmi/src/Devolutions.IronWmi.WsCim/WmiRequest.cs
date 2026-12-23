@@ -111,6 +111,16 @@ public static class WmiRequest
     public static string WmiResourceUri(string ns, string className) =>
         $"{WmiResourcePrefix}{ns.Replace('\\', '/').Trim('/')}/{className}";
 
+    /// <summary>The namespace (<c>root\cimv2</c>) of the resource URI of a WMI class; null for another URI.</summary>
+    public static string? NamespaceOf(string resourceUri)
+    {
+        ArgumentNullException.ThrowIfNull(resourceUri);
+        var end = resourceUri.LastIndexOf('/');
+        return resourceUri.StartsWith(WmiResourcePrefix, StringComparison.Ordinal) && end > WmiResourcePrefix.Length
+            ? resourceUri[WmiResourcePrefix.Length..end].Replace('/', '\\')
+            : null;
+    }
+
     /// <summary>WS-Transfer <c>Get</c> of the definition of <paramref name="className"/> in <paramref name="ns"/>
     /// (<c>root\cimv2</c>), in CIM-XML, with its qualifiers and inherited properties.</summary>
     public static Request GetClass(string ns, string className)

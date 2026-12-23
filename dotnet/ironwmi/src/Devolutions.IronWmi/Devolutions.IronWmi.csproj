@@ -13,4 +13,8 @@
     <ProjectReference Include="..\Devolutions.IronWmi.WsCim\Devolutions.IronWmi.WsCim.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
+  </ItemGroup>
+
 </Project>

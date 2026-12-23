@@ -4,6 +4,8 @@ using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Server;
 
+using AssociationQuery = Devolutions.IronWmi.Server.AssociationQuery;
+
 public class WqlTests
 {
     private static Instance Process(string name, string handle, string priority) => Instance.New("Win32_Process", "")

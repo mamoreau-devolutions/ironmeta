@@ -350,6 +350,16 @@ pub fn wql_class(query: &str) -> Option<&str> {
     words.next()
 }
 
+/// The properties that a WQL query selects; `None` for all of them (`SELECT *`, `ASSOCIATORS OF`).
+pub fn wql_properties(query: &str) -> Option<Vec<String>> {
+    let mut words = query.split_whitespace();
+    words.next().filter(|w| w.eq_ignore_ascii_case("select"))?;
+    let list: Vec<_> = words.take_while(|w| !w.eq_ignore_ascii_case("from")).collect();
+    let list = list.join(" ");
+    let names: Vec<_> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+    (!names.contains(&"*")).then(|| names.into_iter().map(str::to_owned).collect())
+}
+
 /// The class definition in the response of [`crate::request::get_class`].
 pub fn decode_class(document: &str) -> Result<ClassSchema> {
     fn find(element: &Element) -> Option<&Element> {
@@ -378,6 +388,18 @@ mod tests {
           <PARAMETER NAME="CommandLine" TYPE="string"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
           <PARAMETER NAME="ProcessId" TYPE="uint32"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
         </METHOD></CLASS></s:Body></s:Envelope>"#;
+
+    #[test]
+    fn selected_properties() {
+        let names = |query| wql_properties(query).map(|n| n.join("|"));
+        assert_eq!(names("SELECT * FROM A").as_deref(), None);
+        assert_eq!(
+            names("select Name ,State,\n Id from A").as_deref(),
+            Some("Name|State|Id")
+        );
+        assert_eq!(names("ASSOCIATORS OF {A.K='1'}").as_deref(), None);
+        assert_eq!(names("").as_deref(), None);
+    }
 
     #[test]
     fn parses_class_and_types_instances() {

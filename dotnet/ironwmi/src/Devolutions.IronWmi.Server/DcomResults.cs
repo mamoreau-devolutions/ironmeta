@@ -83,8 +83,7 @@ internal sealed class EventSource(Repository repository, string ns, WqlQuery que
     {
         var events = repository.TakeEvents(ns, query, ref _cursor, count);
         var objects = new WmiObjects(repository, ns);
-        return events.ConvertAll(e => new EncodingUnit(ObjectBlock.Instance(
-            objects.Instance(query.Project(e) with { ClassName = e.ClassName }))));
+        return events.ConvertAll(e => new EncodingUnit(ObjectBlock.Instance(objects.Instance(e, query.Properties))));
     }
 }
 

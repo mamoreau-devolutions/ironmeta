@@ -153,13 +153,78 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>The same as <see cref="QueryTypedAsync"/>, with .NET values.</summary>
+    /// <summary>
+    /// The same as <see cref="QueryTypedAsync"/>, with .NET values, and as over DCOM: with embedded objects, and null for each
+    /// property selected that has no value, some of which WinRM leaves out.
+    /// </summary>
     public async IAsyncEnumerable<WmiRow> QueryRowsAsync(
         string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await foreach (var instance in QueryTypedAsync(wql, cancellationToken).ConfigureAwait(false))
+        var selected = Schema.WqlProperties(wql);
+        await foreach (var instance in QueryAsync(wql, cancellationToken).ConfigureAwait(false))
         {
-            yield return WmiRow.From(instance);
+            var className = instance.ClassName ?? Schema.WqlClass(wql)
+                ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type the instance with");
+            yield return await RowAsync(className, instance, selected, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Recursion bounded by the depth of the XML.</summary>
+    private async Task<WmiRow> RowAsync(
+        string className, Instance instance, IReadOnlyList<string>? selected, CancellationToken cancellationToken)
+    {
+        // As Instance.Get finds them: the first, whatever the case.
+        var values = new Dictionary<string, Value>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in instance.Properties)
+        {
+            values.TryAdd(name, value);
+        }
+
+        var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
+        var properties = new List<(string, object?)>(schema.Properties.Count);
+        foreach (var property in schema.Properties)
+        {
+            if (!values.TryGetValue(property.Name, out var value) && selected?.Contains(property.Name, StringComparer.OrdinalIgnoreCase) == false)
+            {
+                continue;
+            }
+
+            properties.Add((property.Name, value switch
+            {
+                null => null,
+                Value.InstanceValue v => property.Type.IsArray
+                    ? new[] { await EmbeddedAsync(v.Instance).ConfigureAwait(false) }
+                    : await EmbeddedAsync(v.Instance).ConfigureAwait(false),
+                Value.ArrayValue v when v.Items.Count > 0 && v.Items.All(i => i is Value.InstanceValue) =>
+                    await ArrayAsync(v.Items).ConfigureAwait(false),
+                Value.ReferenceValue v => PathOf(v.Reference),
+                Value.ArrayValue v when v.Items.Count > 0 && v.Items.All(i => i is Value.ReferenceValue) =>
+                    v.Items.Select(i => PathOf(((Value.ReferenceValue)i).Reference)).ToArray(),
+                _ => value.ToCim(property.Type) is { } typed ? WmiRow.ToObject(typed) : null,
+            }));
+        }
+
+        return new WmiRow(schema.Name, properties);
+
+        string PathOf(Reference reference) => WmiRow.RelativePath(
+            WmiRequest.NamespaceOf(reference.ResourceUri) is { } home ? $"{home}:{reference.ToPath()}" : reference.ToPath(),
+            Namespace);
+
+        Task<WmiRow> EmbeddedAsync(Instance embedded) => RowAsync(
+            embedded.ClassName ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type an embedded instance with"),
+            embedded,
+            null,
+            cancellationToken);
+
+        async Task<WmiRow[]> ArrayAsync(IReadOnlyList<Value> items)
+        {
+            var rows = new WmiRow[items.Count];
+            for (var i = 0; i < rows.Length; i++)
+            {
+                rows[i] = await EmbeddedAsync(((Value.InstanceValue)items[i]).Instance).ConfigureAwait(false);
+            }
+
+            return rows;
         }
     }
 

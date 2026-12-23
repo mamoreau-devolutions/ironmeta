@@ -23,6 +23,11 @@ for os in client.query_instances("SELECT * FROM Win32_OperatingSystem").await? {
 }
 ```
 
+With the `winrm` feature of `ironwmi-tokio`, `WmiQueryClient` runs queries over WinRM or, when the server does not have
+it, over DCOM. Its `Row`s are the same by both, although WinRM leaves out properties without value and writes dates and
+references its own way. One thing WinRM does not tell: a query that selects some properties gives the class that it names,
+even for an instance of a derived class.
+
 Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`) and
 `IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live`.
 
@@ -39,7 +44,6 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 Next:
 
 - Signing in as the current Windows user
-- The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text

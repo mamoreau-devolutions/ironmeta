@@ -20,6 +20,7 @@ use std::time::Duration;
 use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
 use crate::object::{Object, Timeouts};
+use crate::row::Row;
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
 #[derive(Debug)]
@@ -581,6 +582,12 @@ impl WmiClient {
             .into_iter()
             .filter_map(|unit| unit.object.into_instance())
             .collect())
+    }
+
+    /// Runs a WQL query and returns its instances as [`crate::WinRmClient`] gives them too.
+    pub async fn query_rows(&self, wql: &str) -> Result<Vec<Row>> {
+        let instances = self.query_instances(wql).await?;
+        Ok(instances.iter().map(|i| Row::from_dcom(i, &self.namespace)).collect())
     }
 
     /// The objects associated with `object`, one that this client gave: through any association or only through

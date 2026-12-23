@@ -85,6 +85,37 @@ impl CimDateTime {
         }))
     }
 
+    /// The DMTF form that [`CimDateTime::parse`] reads, to the microsecond; `None` for an interval of 100 million days or
+    /// more, which has none.
+    pub fn to_dmtf(self) -> Option<String> {
+        let (date, time, separator, offset) = match self {
+            Self::Interval(interval) => {
+                let days = interval.as_secs() / 86_400;
+                if days > 99_999_999 {
+                    return None;
+                }
+                let time = (interval.as_secs() % 86_400, interval.subsec_micros());
+                (format!("{days:08}"), time, ':', 0)
+            }
+            Self::Timestamp(timestamp) => {
+                let local = timestamp.unix_micros + i64::from(timestamp.offset_minutes) * 60 * MICROS_PER_SECOND;
+                let seconds = local.div_euclid(MICROS_PER_SECOND);
+                let (year, month, day) = date_of(seconds.div_euclid(SECONDS_PER_DAY));
+                let micros = u32::try_from(local.rem_euclid(MICROS_PER_SECOND)).ok()?;
+                let time = (u64::try_from(seconds.rem_euclid(SECONDS_PER_DAY)).ok()?, micros);
+                let sign = if timestamp.offset_minutes < 0 { '-' } else { '+' };
+                let offset = timestamp.offset_minutes.unsigned_abs();
+                (format!("{year:04}{month:02}{day:02}"), time, sign, offset)
+            }
+        };
+        let (seconds, micros) = time;
+        let (hours, minutes) = (seconds / 3600, seconds / 60 % 60);
+        let seconds = seconds % 60;
+        Some(format!(
+            "{date}{hours:02}{minutes:02}{seconds:02}.{micros:06}{separator}{offset:03}"
+        ))
+    }
+
     /// The point in time, if it is one.
     pub fn timestamp(self) -> Option<Timestamp> {
         match self {
@@ -133,6 +164,19 @@ fn days_since_1970(year: i64, month: i64, day: i64) -> Option<i64> {
     };
     let leap_days = year / 4 - year / 100 + year / 400;
     Some(year * 365 + leap_days + (153 * month + 2) / 5 + day - 1 - 719_468)
+}
+
+/// The year, month and day that are `days` after 1970-01-01: the inverse of [`days_since_1970`].
+fn date_of(days: i64) -> (i64, i64, i64) {
+    // The days since 0000-03-01, in eras of 400 years.
+    let days = days + 719_468;
+    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 { (month + 3, 0) } else { (month - 9, 1) };
+    (era * 400 + year + next, month, day)
 }
 
 /// What follows the `P` of an `xs:duration`. `None` when it is not valid, too long, or has years or months, whose length
@@ -231,6 +275,7 @@ mod tests {
                 for day in 1..=31 {
                     if let Some(days) = days_since_1970(year, month, day) {
                         assert_eq!(days, expected, "{year}-{month}-{day}");
+                        assert_eq!(date_of(days), (year, month, day));
                         expected += 1;
                     }
                 }
@@ -261,6 +306,25 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn dmtf() {
+        for text in [
+            "20261220084529.557429-300",
+            "00010101000000.000000+000",
+            "00010101100000.000000+600",
+            "99991231235959.999999+000",
+            "19691231235959.999999+330",
+            "00000001020304.000005:000",
+            "99999999235959.999999:000",
+        ] {
+            let date = CimDateTime::parse(text).unwrap();
+            assert_eq!(date.to_dmtf().as_deref(), Some(text));
+        }
+        let interval = |text| CimDateTime::parse(text).unwrap().to_dmtf();
+        assert_eq!(interval("P400DT5M").as_deref(), Some("00000400000500.000000:000"));
+        assert_eq!(interval("P100000000D"), None);
     }
 
     #[test]

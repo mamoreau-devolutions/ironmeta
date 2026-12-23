@@ -877,9 +877,13 @@ impl Services {
         Ok(instances
             .filter(|instance| query.selects(instance))
             .map(|instance| {
-                let mut projected = query.project(instance);
-                projected.class_name.clone_from(&instance.class_name);
-                self.instance_unit(&repository, &projected)
+                let selected = query.properties.as_deref();
+                self.decorate(ObjectBlock::instance(select_wmio(
+                    &repository,
+                    &self.namespace,
+                    instance,
+                    selected,
+                )))
             })
             .collect())
     }
@@ -1457,10 +1461,12 @@ impl Context {
         selected
             .iter()
             .map(|event| {
-                EncodingUnit::new(ObjectBlock::instance(to_wmio(
+                let selected = query.properties.as_deref();
+                EncodingUnit::new(ObjectBlock::instance(select_wmio(
                     &repository,
                     namespace,
-                    &query.project_event(event),
+                    event,
+                    selected,
                 )))
             })
             .collect()
@@ -1710,15 +1716,6 @@ impl ComObject for CallResult {
             _ => return Err(status::NCA_S_OP_RNG_ERROR),
         }
         Ok(())
-    }
-}
-
-impl wql::Query {
-    /// An event with the selected properties (`SELECT *` keeps it whole), keeping its class.
-    fn project_event(&self, event: &Instance) -> Instance {
-        let mut projected = self.project(event);
-        projected.class_name.clone_from(&event.class_name);
-        projected
     }
 }
 
@@ -2032,6 +2029,16 @@ fn cim_value(repository: &Repository, namespace: &str, value: &Value, ty: CimTyp
 
 /// An instance of the repository as a WMIO instance, typed by its class when the repository has it.
 fn to_wmio(repository: &Repository, namespace: &str, instance: &Instance) -> InstanceType {
+    select_wmio(repository, namespace, instance, None)
+}
+
+/// [`to_wmio`] with only the properties that a query selects, in the class too, as Windows does; all of them for `None`.
+fn select_wmio(
+    repository: &Repository,
+    namespace: &str,
+    instance: &Instance,
+    selected: Option<&[String]>,
+) -> InstanceType {
     let class = instance.class_name.as_deref().unwrap_or_default();
     let schema = repository.class(namespace, class).and_then(schema_of);
     let properties = instance
@@ -2059,6 +2066,9 @@ fn to_wmio(repository: &Repository, namespace: &str, instance: &Instance) -> Ins
         if !declared.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&property.0)) {
             declared.push(property);
         }
+    }
+    if let Some(selected) = selected {
+        declared.retain(|(name, _, _)| selected.iter().any(|s| s.eq_ignore_ascii_case(name)));
     }
     let mut wmio = InstanceType::of_class(class_part(
         class,

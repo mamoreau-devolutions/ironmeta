@@ -104,7 +104,9 @@ internal sealed class WmiObjects(Repository repository, string ns)
     }
 
     /// <summary>An instance. A value that does not fit its declared type stays NULL.</summary>
-    public InstanceType Instance(Instance instance)
+    /// <param name="instance">The instance.</param>
+    /// <param name="selected">The properties that a query selects, which its class has then only; null for all.</param>
+    public InstanceType Instance(Instance instance, IReadOnlyList<string>? selected = null)
     {
         var className = instance.ClassName ?? "";
         var schema = Schema(className);
@@ -120,6 +122,11 @@ internal sealed class WmiObjects(Repository repository, string ns)
         }
 
         declared.AddRange(Untyped(instance).Where(p => known.Add(AsciiCase.ToLower(p.Name))));
+        if (selected is not null)
+        {
+            declared.RemoveAll(p => !selected.Any(name => AsciiCase.Equals(name, p.Item1)));
+        }
+
         var result = InstanceType.OfClass(Part(className, schema?.Superclass, declared));
         Fill(result, instance);
         return result;
@@ -136,7 +143,8 @@ internal sealed class WmiObjects(Repository repository, string ns)
         return new EncodingUnit(block);
     }
 
-    public EncodingUnit Decorate(Instance instance) => Decorate(ObjectBlock.Instance(Instance(instance)));
+    public EncodingUnit Decorate(Instance instance, IReadOnlyList<string>? selected = null) =>
+        Decorate(ObjectBlock.Instance(Instance(instance, selected)));
 
     /// <summary>The output parameters of a call, typed by the method when it is known; null when there are none.</summary>
     public InstanceType? OutputParameters(MethodSchema? method, IReadOnlyList<(string Name, Value Value)> output)

@@ -231,18 +231,16 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
             ? _repository.ChildNamespaces(ns).ConvertAll(
                 name => Instance.New("__NAMESPACE", "").With("Name", Value.Text(name)))
             : _repository.InstancesOf(ns, query.Class, deep: true);
-        return Results(instances
-            .Where(query.Selects)
-            .Select(instance => query.Project(instance) with { ClassName = instance.ClassName }));
+        return Results(instances.Where(query.Selects), query.Properties);
     }
 
     private ResultSource EventQuery(string text) => new EventSource(
         _repository, ns, Wql.Parse(text) ?? throw new WbemFailure(WbemStatus.InvalidQuery), _repository.EventCursor());
 
-    private ObjectSource Results(IEnumerable<Instance> instances)
+    private ObjectSource Results(IEnumerable<Instance> instances, IReadOnlyList<string>? selected = null)
     {
         var objects = new WmiObjects(_repository, ns);
-        return new ObjectSource([.. instances.Select(objects.Decorate)]);
+        return new ObjectSource([.. instances.Select(i => objects.Decorate(i, selected))]);
     }
 
     /// <summary>Calls a method; gives its output parameters, null when it has none.</summary>

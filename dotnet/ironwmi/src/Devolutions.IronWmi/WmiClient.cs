@@ -157,13 +157,16 @@ public sealed class WmiClient : IAsyncDisposable, IDisposable
     public IAsyncEnumerable<InstanceType> QueryAsync(string wql, CancellationToken cancellationToken = default) =>
         InstancesAsync(ServicesOperation.ExecQuery(wql, ServicesOperation.EnumerationFlags, Context), cancellationToken);
 
-    /// <summary>The same as <see cref="QueryAsync"/>, with .NET values.</summary>
+    /// <summary>
+    /// The same as <see cref="QueryAsync"/>, with .NET values, and as over WinRM: a reference has no server, nor a namespace when
+    /// it is that of the client, and an empty array is null. <see cref="WmiRow.From(InstanceType)"/> keeps them.
+    /// </summary>
     public async IAsyncEnumerable<WmiRow> QueryRowsAsync(
         string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await foreach (var instance in QueryAsync(wql, cancellationToken).ConfigureAwait(false))
         {
-            yield return WmiRow.From(instance);
+            yield return WmiRow.Portable(instance, Namespace);
         }
     }
 

@@ -16,7 +16,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays, and a synchronous API over DCOM
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
@@ -60,7 +59,21 @@ await foreach (var row in winrm.QueryRowsAsync("SELECT * FROM Win32_OperatingSys
 }
 ```
 
-A `WmiRow` has .NET values and is the same with both clients. `QueryAsync`, `QueryTypedAsync` and the other methods give the
+`WmiQueryClient` uses WinRM or, when the server does not have it, DCOM. It does not try DCOM after a refused password or
+certificate:
+
+```csharp
+await using var either = await WmiQueryClient.ConnectAsync(
+    new WinRmOptions { ServerName = "server.example.com", Credential = account },
+    new WmiClientOptions { ServerName = "server.example.com", Credential = account });
+await foreach (var row in either.QueryAsync("SELECT * FROM Win32_LogicalDisk"))
+{
+    Console.WriteLine($"{row["DeviceID"]} {row["FreeSpace"]}");
+}
+```
+
+A `WmiRow` has .NET values and is the same with both clients. One thing WinRM does not tell: a query that selects some
+properties gives the class that it names, even for an instance of a derived class. `QueryAsync`, `QueryTypedAsync` and the other methods give the
 values as CIM has them.
 
 `WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the

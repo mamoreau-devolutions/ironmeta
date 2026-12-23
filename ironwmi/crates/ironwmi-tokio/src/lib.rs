@@ -7,6 +7,7 @@ mod client;
 mod error;
 mod object;
 mod refresher;
+mod row;
 
 pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
@@ -18,12 +19,17 @@ pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironwmi_pdu::{ContextValue, WbemContext};
 pub use object::Timeouts;
 pub use refresher::Refresher;
+pub use row::{Row, RowValue};
 pub use {ironwmi_connector as connector, ironwmi_pdu as pdu, ironwmi_wmio as wmio};
 
 #[cfg(feature = "winrm-credssp")]
 mod credssp;
 mod kdc;
 pub use kdc::KdcProxyConfig;
+#[cfg(feature = "winrm")]
+mod query;
+#[cfg(feature = "winrm")]
+pub use query::{WmiQueryClient, WmiTransport};
 #[cfg(feature = "winrm")]
 pub mod winrm;
 #[cfg(feature = "winrm")]
