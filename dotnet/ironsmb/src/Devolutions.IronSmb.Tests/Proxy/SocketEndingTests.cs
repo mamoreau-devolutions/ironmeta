@@ -1,0 +1,350 @@
+using System.Net;
+using System.Net.Quic;
+using System.Net.Security;
+using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Proxy;
+using Devolutions.IronSmb.Server;
+using Devolutions.IronSmb.Tests.Client;
+using Devolutions.IronSmb.Tests.Server;
+using static Devolutions.IronSmb.Tests.Proxy.TerminateProtocolTests;
+
+namespace Devolutions.IronSmb.Tests.Proxy;
+
+// The tests of QUIC are skipped where it is not supported.
+#pragma warning disable CA1416
+
+/// <summary>Who answers the client of a <see cref="SocketEndingTests"/>.</summary>
+public enum Answering
+{
+    Server,
+    Relay,
+    Termination,
+}
+
+/// <summary>What the connections run on.</summary>
+public enum Transport
+{
+    Tcp,
+    Tls,
+    Quic,
+}
+
+/// <summary>
+/// A socket that is closed before everything was read, or that gets something afterwards, resets the connection, and drops what
+/// is still on its way to the other side. So whoever ends a connection waits for the peer to close it too.
+/// </summary>
+public class SocketEndingTests
+{
+    private const int Reads = 14;
+    private const int ReadLength = 65536;
+
+    /// <summary>
+    /// A client that asks for much, and says at once that nothing more comes, or breaks the protocol and goes on sending, gets
+    /// the answers to what it asked for before, however slowly it reads.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(Answering.Server, Transport.Tcp, false)]
+    [InlineData(Answering.Server, Transport.Tcp, true)]
+    [InlineData(Answering.Server, Transport.Tls, false)]
+    [InlineData(Answering.Server, Transport.Tls, true)]
+    [InlineData(Answering.Server, Transport.Quic, false)]
+    [InlineData(Answering.Server, Transport.Quic, true)]
+    [InlineData(Answering.Relay, Transport.Tcp, false)]
+    [InlineData(Answering.Relay, Transport.Tcp, true)]
+    [InlineData(Answering.Relay, Transport.Tls, false)]
+    [InlineData(Answering.Termination, Transport.Tcp, false)]
+    [InlineData(Answering.Termination, Transport.Tcp, true)]
+    [InlineData(Answering.Termination, Transport.Tls, false)]
+    [InlineData(Answering.Termination, Transport.Tls, true)]
+    public async Task TheLastAnswersGetToASlowClient(Answering answering, Transport transport, bool isViolation)
+    {
+        await using var server = LocalServer.Start();
+        await File.WriteAllBytesAsync(server.PathOf("large.bin"), TestData.Pattern(Reads * ReadLength, 3));
+        await ManageAsync(Reads, async () =>
+        {
+            await using var connection = await PairAsync(transport, server);
+            var serving = ServeAsync(answering, server, connection.Far);
+            using var client = await RawClient.ConnectAsync(connection.Near, server.Options, TestServer.Credential);
+            await client.AuthenticateAsync();
+            var tree = await ConnectTreeAsync(client);
+            await client.SendEncryptedAsync(On(client, tree, PolicyTests.Open("large.bin")));
+            var file = Assert.IsType<CreateResponse>((await FinalsAsync(client, 1))[0].Body).FileId;
+            for (var index = 0; index < Reads; index++)
+            {
+                var read = new ReadRequest { FileId = file, Offset = (ulong)(index * ReadLength), Length = ReadLength };
+                await client.SendEncryptedAsync(On(client, tree, read));
+            }
+
+            var sending = isViolation ? BreakAsync(client) : EndWritingAsync(connection.Near);
+            await Task.Delay(300);
+            var received = 0;
+            while (await client.TryReceiveAsync() is { } responses)
+            {
+                received += responses.Count(response => response.Body is ReadResponse { Data.Length: ReadLength });
+                await Task.Delay(10);
+            }
+
+            client.Dispose();
+            await ((Task)Task.WhenAll(serving, sending)).WaitAsync(TestServer.Patience)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return received;
+        });
+
+        // Then something that nobody reads.
+        static async Task BreakAsync(RawClient client)
+        {
+            await client.SendAsync("this is not SMB"u8.ToArray());
+            for (var index = 0; index < 20; index++)
+            {
+                await client.SendUnframedAsync(new byte[1000]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// What a client wrote gets to a slow server when the client is closed without waiting for the answers.
+    /// </summary>
+    [Fact]
+    public async Task TheLastRequestsGetToASlowServer()
+    {
+        await using var server = LocalServer.Start();
+        await ManageAsync(0, async () =>
+        {
+            await using var connection = await PairAsync(Transport.Tcp);
+            var near = new Counting(((NetworkStream)connection.Near).Socket);
+            var received = 0L;
+            var relaying = Task.Run(async () =>
+            {
+                var upstream = await TestNetwork.Instance.ConnectAsync(server.Address);
+                var answers = upstream.CopyToAsync(connection.Far);
+                var buffer = new byte[16384];
+                while (await connection.Far.ReadAsync(buffer) is var count and not 0)
+                {
+                    received += count;
+                    await upstream.WriteAsync(buffer.AsMemory(0, count));
+                    if (received > 100_000)
+                    {
+                        await Task.Delay(10);
+                    }
+                }
+
+                await upstream.DisposeAsync();
+                await answers.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await connection.Far.DisposeAsync();
+            });
+            var client = await SmbClient.ConnectAsync(near, "localhost", server.Options);
+            var tree = await (await client.AuthenticateAsync(TestServer.Credential)).ConnectTreeAsync(TestServer.Share);
+            var file = await tree.OpenAsync(
+                "written.bin", SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite));
+            var writes = Enumerable.Range(0, Reads)
+                .Select(index => file.WriteAsync((ulong)(index * ReadLength), new byte[ReadLength]))
+                .ToArray();
+            await Task.Delay(100);
+            await client.DisposeAsync();
+            await relaying.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(writes).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Assert.InRange(near.Written, 200_000, long.MaxValue);
+            return (int)(near.Written - received);
+        });
+    }
+
+    /// <summary>
+    /// The end of a QUIC connection drops what the peer did not acknowledge: a stream ends its writes, and waits for that.
+    /// </summary>
+    [SkippableFact]
+    public async Task TheLastRequestsGetThroughQuic()
+    {
+        Skip.IfNot(SmbQuicConnector.IsSupported, "no QUIC here");
+        using var certificate = QuicTests.Certificate("localhost");
+        await using var listener = await SmbServer.ListenQuicAsync(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new SslServerAuthenticationOptions { ServerCertificate = certificate });
+        var accepting = Task.Run(async () =>
+        {
+            var received = 0;
+            await using var connection = await listener.AcceptConnectionAsync();
+            await using var stream = await connection.AcceptInboundStreamAsync();
+            var buffer = new byte[16384];
+            while (await stream.ReadAsync(buffer) is var count and not 0)
+            {
+                received += count;
+                await stream.WriteAsync(buffer.AsMemory(0, 10));
+                await Task.Delay(5);
+            }
+
+            return received;
+        });
+        var trusting = new SmbQuicConnector { CertificateValidationCallback = (_, _, _, _) => true };
+        var connected = await trusting.ConnectAsync("127.0.0.1", listener.LocalEndPoint.Port, "localhost", default);
+        await using (var stream = connected.Stream)
+        {
+            await stream.WriteAsync(new byte[900_000]);
+            using var limit = new CancellationTokenSource(TestServer.Patience);
+            Assert.True(await SmbTransport.EndWritingAsync(stream, limit.Token));
+            await SmbTransport.DrainAsync(stream, limit.Token);
+        }
+
+        Assert.Equal(900_000, await accepting.WaitAsync(TestServer.Patience));
+    }
+
+    /// <summary>Again when the machine itself drops a connection, which some do now and then.</summary>
+    private static async Task ManageAsync(int expected, Func<Task<int>> run)
+    {
+        var got = new List<int>();
+        while (got.Count < 4 && (got.Count == 0 || got[^1] != expected))
+        {
+            try
+            {
+                got.Add(await run());
+            }
+            catch (Exception e) when (e is IOException or SmbConnectionClosedException)
+            {
+                got.Add(-1);
+            }
+        }
+
+        Assert.True(got[^1] == expected, $"{string.Join(", ", got)} instead of {expected}");
+    }
+
+    private static async Task ServeAsync(Answering answering, LocalServer server, Stream client)
+    {
+        switch (answering)
+        {
+            case Answering.Server when client == Stream.Null:
+                // Its listener does.
+                break;
+            case Answering.Server:
+                await server.Server.ServeAsync(client);
+                break;
+            case Answering.Relay:
+                // The server ends its own end well: see above.
+                var pair = await PairAsync(Transport.Tcp);
+                var serving = server.Server.ServeAsync(pair.Far);
+                await SmbProxy.RelayAsync(
+                    client, pair.Near, new SmbPolicy { AllowAnyShare = true, AllowOpaqueFrames = true });
+                await serving;
+                break;
+            default:
+                var upstream = await server.AuthenticateAsync();
+                var inbound = ProxyFixture.Inbound with
+                {
+                    Accounts = [new NetworkCredential(TestServer.User, TestServer.Password)],
+                };
+                await SmbProxy.TerminateAsync(client, upstream, inbound, new SmbPolicy { AllowAnyShare = true });
+                break;
+        }
+    }
+
+    private static async Task EndWritingAsync(Stream stream)
+    {
+        switch (stream)
+        {
+            case NetworkStream network:
+                network.Socket.Shutdown(SocketShutdown.Send);
+                break;
+            case SslStream tls:
+                await tls.ShutdownAsync();
+                break;
+            case QuicStream quic:
+                quic.CompleteWrites();
+                break;
+        }
+    }
+
+    /// <summary>Two ends of a connection, of which the near one takes little before it is read.</summary>
+    private static async Task<Pair> PairAsync(Transport transport, LocalServer? server = null)
+    {
+        if (transport == Transport.Quic)
+        {
+            return await OverQuicAsync(server!);
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var near = new TcpClient { ReceiveBufferSize = 8192, NoDelay = true };
+        await near.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+        var far = await listener.AcceptTcpClientAsync();
+        far.ReceiveBufferSize = 8192;
+        far.NoDelay = true;
+        if (transport == Transport.Tcp)
+        {
+            return new Pair(near.GetStream(), far.GetStream());
+        }
+
+        using var certificate = QuicTests.Certificate("localhost");
+        var client = new SslStream(near.GetStream(), false, (_, _, _, _) => true);
+        var accepting = new SslStream(far.GetStream());
+        await Task.WhenAll(
+            client.AuthenticateAsClientAsync("localhost"), accepting.AuthenticateAsServerAsync(certificate));
+        return new Pair(client, accepting);
+    }
+
+    /// <summary>A connection that the server accepts by itself.</summary>
+    private static async Task<Pair> OverQuicAsync(LocalServer server)
+    {
+        Skip.IfNot(SmbQuicConnector.IsSupported, "no QUIC here");
+        var certificate = QuicTests.Certificate("localhost");
+        var listener = await SmbServer.ListenQuicAsync(
+            new IPEndPoint(IPAddress.Loopback, 0),
+            new SslServerAuthenticationOptions { ServerCertificate = certificate });
+        var stop = new CancellationTokenSource();
+        var serving = server.Server.ListenAsync(listener, stop.Token);
+        var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            DefaultCloseErrorCode = 0,
+            DefaultStreamErrorCode = 0,
+            InitialReceiveWindowSizes = new QuicReceiveWindowSizes
+            {
+                LocallyInitiatedBidirectionalStream = 16384,
+            },
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                ApplicationProtocols = [SmbQuic.ApplicationProtocol],
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = (_, _, _, _) => true,
+            },
+        });
+        var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional);
+        return new Pair(stream, Stream.Null)
+        {
+            EndAsync = async () =>
+            {
+                await connection.DisposeAsync();
+                await stop.CancelAsync();
+                await serving;
+                await listener.DisposeAsync();
+                certificate.Dispose();
+                stop.Dispose();
+            },
+        };
+    }
+
+    private sealed record Pair(Stream Near, Stream Far) : IAsyncDisposable
+    {
+        /// <summary>Ends what the streams run on.</summary>
+        public Func<Task> EndAsync { get; init; } = () => Task.CompletedTask;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Near.DisposeAsync();
+            await Far.DisposeAsync();
+            await EndAsync();
+        }
+    }
+
+    private sealed class Counting(Socket socket) : NetworkStream(socket, ownsSocket: true)
+    {
+        public long Written { get; private set; }
+
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await base.WriteAsync(buffer, cancellationToken);
+            Written += buffer.Length;
+        }
+    }
+}

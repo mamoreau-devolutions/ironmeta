@@ -31,7 +31,7 @@ public static class SmbQuic
         return new ConnectionStream(connection, stream);
     }
 
-    private sealed class ConnectionStream(QuicConnection connection, QuicStream stream) : Stream
+    private sealed class ConnectionStream(QuicConnection connection, QuicStream stream) : Stream, IEndingStream
     {
         private int _disposed;
 
@@ -74,6 +74,21 @@ public static class SmbQuic
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
 
         public override void SetLength(long value) => throw new NotSupportedException();
+
+        public async Task EndWritingAsync(CancellationToken cancellationToken)
+        {
+            // The end of the connection would drop what the peer did not acknowledge.
+            stream.CompleteWrites();
+            await stream.WritesClosed.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        public async Task WaitForPeerAsync(CancellationToken cancellationToken)
+        {
+            // The peer that did not read yet what it acknowledged loses it with the connection. This fails when it closes
+            // that, and at once for a client, which expects no stream: a server ends its own last.
+            var other = await connection.AcceptInboundStreamAsync(cancellationToken).ConfigureAwait(false);
+            await other.DisposeAsync().ConfigureAwait(false);
+        }
 
         public override async ValueTask DisposeAsync()
         {

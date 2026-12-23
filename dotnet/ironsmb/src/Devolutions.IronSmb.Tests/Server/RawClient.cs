@@ -48,7 +48,14 @@ internal sealed class RawClient : IDisposable
     public static async Task<RawClient> ConnectAsync(
         IPEndPoint address, SmbClientOptions options, SmbCredential credential, bool fromSmb1 = false)
     {
-        var client = await OpenAsync(address, credential);
+        return await ConnectAsync(await TestNetwork.Instance.ConnectAsync(address), options, credential, fromSmb1);
+    }
+
+    /// <summary>The same over a stream, which this closes.</summary>
+    public static async Task<RawClient> ConnectAsync(
+        Stream stream, SmbClientOptions options, SmbCredential credential, bool fromSmb1 = false)
+    {
+        var client = new RawClient(stream, credential);
         if (fromSmb1)
         {
             await client.SendAsync(Smb1Negotiate);
@@ -108,9 +115,18 @@ internal sealed class RawClient : IDisposable
     }
 
     /// <summary>The messages of the next frame.</summary>
-    public async Task<IReadOnlyList<ResponseMessage>> ReceiveAsync()
+    public async Task<IReadOnlyList<ResponseMessage>> ReceiveAsync() =>
+        Assert.IsAssignableFrom<IReadOnlyList<ResponseMessage>>(await TryReceiveAsync());
+
+    /// <summary>The messages of the next frame; null once the server closed the connection.</summary>
+    public async Task<IReadOnlyList<ResponseMessage>?> TryReceiveAsync()
     {
-        var opened = Codec.OpenFrame(await ReceiveFrameAsync(), _ => _crypto?.Decryption);
+        if (await TryReceiveFrameAsync() is not { } frame)
+        {
+            return null;
+        }
+
+        var opened = Codec.OpenFrame(frame, _ => _crypto?.Decryption);
         return [.. opened.SplitMessages().Select(ResponseMessage.Decode)];
     }
 

@@ -84,7 +84,9 @@ internal sealed class TerminatedSession : IDisposable
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
-    /// <summary>Serves the client until it leaves.</summary>
+    /// <summary>
+    /// Serves the client until it leaves, or breaks the protocol. It gets the answers to what it asked for before.
+    /// </summary>
     public async Task RunAsync()
     {
         using var login = new Timer(
@@ -116,8 +118,11 @@ internal sealed class TerminatedSession : IDisposable
             error = e;
         }
 
+        // What it still sends is read, or it might not read its answers.
+        var draining = SmbTransport.DrainAsync(_client, _stop.Token);
+        await SettleAsync().ConfigureAwait(false);
+
         // The filter must hear nothing more once this ends.
-        await _stop.CancelAsync().ConfigureAwait(false);
         Task[] tasks;
         lock (_gate)
         {
@@ -133,10 +138,10 @@ internal sealed class TerminatedSession : IDisposable
         await Task.WhenAll(tasks).ConfigureAwait(false);
         await EndPipesAsync(static _ => true).ConfigureAwait(false);
         _answers.Writer.TryComplete();
-        await writing.ConfigureAwait(false);
 
         // The caller may keep the session for other clients.
-        await DisconnectTreesAsync(TakeTrees(null)).ConfigureAwait(false);
+        await Task.WhenAll(EndClientAsync(writing, draining), DisconnectTreesAsync(TakeTrees(null)))
+            .ConfigureAwait(false);
         if ((_failure ?? error) is { } failure)
         {
             ExceptionDispatchInfo.Throw(failure);
@@ -148,6 +153,68 @@ internal sealed class TerminatedSession : IDisposable
         _terminator.Dispose();
         _stop.Dispose();
         _written.Dispose();
+    }
+
+    /// <summary>
+    /// Waits for the calls that the server answers by itself, as it would without the proxy; the others end here.
+    /// </summary>
+    private async Task SettleAsync()
+    {
+        Task[] tasks;
+        lock (_gate)
+        {
+            foreach (var flight in _flights.Values)
+            {
+                if (Waits(flight.Call))
+                {
+                    flight.Cancel();
+                }
+            }
+
+            tasks = [.. _tasks];
+        }
+
+        // Tasks do not fail.
+        await Task.WhenAll(tasks).WaitAsync(s_cleanupTimeout, _stop.Token)
+            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    /// <summary>
+    /// Whether a call may take as long as others please: the other end of the pipe, or whoever holds the range or changes
+    /// the directory. Under the gate.
+    /// </summary>
+    private bool Waits(Call call) => call.Body switch
+    {
+        ChangeNotifyRequest => true,
+        LockRequest request => request.Locks.Any(
+            range => (range.Flags & (LockFlags.FailImmediately | LockFlags.Unlock)) == 0),
+        ReadRequest or IoctlRequest =>
+            _trees.GetValueOrDefault(call.Header.TreeId) is { Response.ShareType: ShareType.Pipe },
+        _ => false,
+    };
+
+    /// <summary>
+    /// Writes the last answers, and waits for the client to close the connection: see
+    /// <see cref="SmbTransport.EndWritingAsync"/>.
+    /// </summary>
+    private async Task EndClientAsync(Task writing, Task draining)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        limit.CancelAfter(SmbTransport.EndingTimeout);
+        try
+        {
+            await writing.WaitAsync(limit.Token).ConfigureAwait(false);
+            if (await SmbTransport.EndWritingAsync(_client, limit.Token).ConfigureAwait(false))
+            {
+                await draining.WaitAsync(limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        await _stop.CancelAsync().ConfigureAwait(false);
+        await Task.WhenAll(writing, draining).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     private async Task WriteAnswersAsync()

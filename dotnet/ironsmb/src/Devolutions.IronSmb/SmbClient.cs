@@ -188,8 +188,18 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
             : throw new SmbProtocolException("SESSION_SETUP ended without a session");
     }
 
-    /// <summary>Closes the connection.</summary>
-    public void Dispose()
+    /// <summary>
+    /// Closes the connection. The server has the requests that were written before, unless it does not take them within five
+    /// seconds: that goes on in the background.
+    /// </summary>
+    public void Dispose() => _ = CloseAsync();
+
+    /// <summary>
+    /// Closes the connection, once the server has the requests that were written before, or after five seconds.
+    /// </summary>
+    public ValueTask DisposeAsync() => new(CloseAsync());
+
+    private Task CloseAsync()
     {
         SmbClient[] owned;
         lock (_lock)
@@ -199,19 +209,8 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
             _owned.Clear();
         }
 
-        foreach (var client in owned)
-        {
-            client.Dispose();
-        }
-
-        Connection.Close("the client was disposed");
-    }
-
-    /// <summary>Closes the connection.</summary>
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
+        return Task.WhenAll(
+            [.. owned.Select(client => client.CloseAsync()), Connection.CloseAsync("the client was disposed")]);
     }
 
     /// <summary>

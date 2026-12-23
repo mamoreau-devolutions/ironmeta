@@ -11,7 +11,8 @@ public static class SmbProxy
 {
     /// <summary>
     /// Relays a connection as it is, but for what the filter denies or rewrites, until either side closes it or a
-    /// refused request ends it (see <see cref="SmbRelay"/>). Closes both streams.
+    /// refused request ends it (see <see cref="SmbRelay"/>). The other side then gets five seconds for its last answers, or to
+    /// read those. Closes both streams.
     /// </summary>
     /// <remarks>
     /// The client authenticates to the server itself. The filter sees requests that are signed, though it cannot answer
@@ -36,15 +37,32 @@ public static class SmbProxy
             // Each direction on its own: a side that does not read holds up nothing but what it is sent.
             var requests = PumpAsync(client, server, relay.FromClient);
             var responses = PumpAsync(server, client, relay.FromServer);
+            var ending = Task.WhenAll(EndAsync(requests, client, server), EndAsync(responses, server, client));
             var first = await Task.WhenAny(requests, responses).ConfigureAwait(false);
-            await stop.CancelAsync().ConfigureAwait(false);
+            stop.CancelAfter(SmbTransport.EndingTimeout);
+            await ending.ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await first.ConfigureAwait(false);
+        }
+
+        // Ends one direction: tells the side it goes to, which may have answers to give, and hears out the one it comes from.
+        async Task EndAsync(Task pumping, Stream from, Stream to)
+        {
+            await pumping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             try
             {
-                await Task.WhenAll(requests, responses).ConfigureAwait(false);
+                if (await SmbTransport.EndWritingAsync(to, stop.Token).ConfigureAwait(false))
+                {
+                    await SmbTransport.DrainAsync(from, stop.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Only its end tells that side.
+                    await stop.CancelAsync().ConfigureAwait(false);
+                }
             }
-            catch (Exception) when (first.IsCompletedSuccessfully && !cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
-                // The other direction, stopped here.
             }
         }
 

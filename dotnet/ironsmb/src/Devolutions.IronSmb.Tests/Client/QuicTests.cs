@@ -260,7 +260,7 @@ public sealed class QuicTests : IDisposable
         return copy.ExportPkcs8PrivateKey();
     }
 
-    private static X509Certificate2 Certificate(string name)
+    internal static X509Certificate2 Certificate(string name)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);

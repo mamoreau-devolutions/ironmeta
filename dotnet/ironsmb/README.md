@@ -31,6 +31,12 @@ await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode
 `SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
 `SmbFile.AsStream` gives a stream.
 
+Disposing of a client whose requests are not all answered lets the server have those that were written: it ends its sending
+half, and waits for the server to close the connection, for five seconds at most (`Dispose` does that in the background).
+Closing a socket at once would reset the connection, and lose them. The proxies and the test server end their connections in
+the same way, unless they are cancelled. That needs a `NetworkStream`, an `SslStream` or a stream of `SmbQuic`: any other
+stream is closed at once.
+
 `SmbCredential.CurrentUser` authenticates as the current Windows user (`new SmbCredential(capturedUser)` as one captured
 earlier, which the caller disposes once the sessions are closed), and `SmbCredential.Anonymous` as nobody, on every platform.
 A guest is a user name that the server makes one of (`SessionInfo.IsGuest` tells). Nothing signs or encrypts the session of

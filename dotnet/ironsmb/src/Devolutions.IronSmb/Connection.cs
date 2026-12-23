@@ -166,6 +166,8 @@ internal sealed class Connection
     /// <summary>Completed, and replaced, when credits, a CANCEL or the end of the connection come.</summary>
     private TaskCompletionSource _change = NewSignal();
 
+    private Task _reading = Task.CompletedTask;
+
     private Connection(Stream stream) => _stream = stream;
 
     public bool LargeMtu { get; set; }
@@ -206,7 +208,7 @@ internal sealed class Connection
     public static Connection Start(Stream stream)
     {
         var connection = new Connection(stream);
-        _ = Task.Run(connection.ReadLoopAsync);
+        connection._reading = Task.Run(connection.ReadLoopAsync);
         return connection;
     }
 
@@ -265,6 +267,46 @@ internal sealed class Connection
     /// </summary>
     public void Close(string reason, Exception? cause = null)
     {
+        End(reason, cause);
+
+        // Ends the read, and a write that a silent server holds up.
+        _stream.Dispose();
+    }
+
+    /// <summary>
+    /// The same, but the server gets the requests written before, in the background: a CLOSE may be among them, for which
+    /// nobody waits.
+    /// </summary>
+    public async Task CloseAsync(string reason)
+    {
+        // With every request answered, nothing is on its way.
+        if (!End(reason, null))
+        {
+            _stream.Dispose();
+            return;
+        }
+
+        using var limit = new CancellationTokenSource(SmbTransport.EndingTimeout);
+        try
+        {
+            await _writer.WaitAsync(limit.Token).ConfigureAwait(false);
+            if (await SmbTransport.EndWritingAsync(_stream, limit.Token).ConfigureAwait(false))
+            {
+                await _reading.WaitAsync(limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            _stream.Dispose();
+        }
+    }
+
+    /// <summary>Fails the requests, and returns whether there were any.</summary>
+    private bool End(string reason, Exception? cause)
+    {
         Pending[] pending;
         SmbConnectionClosedException closed;
         TaskCompletionSource change;
@@ -282,9 +324,7 @@ internal sealed class Connection
         }
 
         change.TrySetResult();
-
-        // Ends the read, and a write that a silent server holds up.
-        _stream.Dispose();
+        return pending.Length != 0;
     }
 
     /// <summary>
@@ -717,7 +757,11 @@ internal sealed class Connection
         {
             while (await SmbTransport.ReadFrameAsync(_stream).ConfigureAwait(false) is { } frame)
             {
-                Dispatch(frame);
+                // Once closed, the server only has to be heard out.
+                if (!IsClosed)
+                {
+                    Dispatch(frame);
+                }
             }
 
             Close("the server closed the connection");

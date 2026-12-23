@@ -154,7 +154,9 @@ internal sealed partial class ServerConnection
         _closing = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
-    /// <summary>Serves the connection until it ends; whatever ends it badly is thrown.</summary>
+    /// <summary>
+    /// Serves the connection until it ends; whatever ends it badly is thrown. The client gets the answers written before.
+    /// </summary>
     public async Task RunAsync()
     {
         lock (_state.Gate)
@@ -181,14 +183,38 @@ internal sealed partial class ServerConnection
         }
         finally
         {
-            await _closing.CancelAsync().ConfigureAwait(false);
+            // Nobody waits for the client: what it has open is closed first.
+            frames.Writer.TryComplete();
             lock (_state.Gate)
             {
                 Disconnect();
             }
 
+            await EndAsync(reading).ConfigureAwait(false);
+            await _closing.CancelAsync().ConfigureAwait(false);
             await reading.ConfigureAwait(false);
             _closing.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Ends the connection so that the client gets the last answers: see <see cref="SmbTransport.EndWritingAsync"/>. Not
+    /// when the server is told to close it.
+    /// </summary>
+    private async Task EndAsync(Task reading)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
+        limit.CancelAfter(SmbTransport.EndingTimeout);
+        try
+        {
+            if (!_closing.IsCancellationRequested
+                && await SmbTransport.EndWritingAsync(_stream, limit.Token).ConfigureAwait(false))
+            {
+                await reading.WaitAsync(limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 
@@ -230,6 +256,9 @@ internal sealed partial class ServerConnection
 
     private void Wake() => _wakes.Writer.TryWrite(true);
 
+    /// <summary>
+    /// Reads until the client ends the connection. What comes once the frames are complete is dropped. Does not fail.
+    /// </summary>
     private async Task ReadFramesAsync(ChannelWriter<byte[]> frames)
     {
         try
@@ -239,12 +268,14 @@ internal sealed partial class ServerConnection
                 await frames.WriteAsync(frame, _closing.Token).ConfigureAwait(false);
             }
 
-            frames.Complete();
+            frames.TryComplete();
         }
         catch (Exception e)
         {
-            frames.Complete(e);
+            frames.TryComplete(e);
         }
+
+        await SmbTransport.DrainAsync(_stream, _closing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     private async Task ServeAsync(ChannelReader<byte[]> frames)
