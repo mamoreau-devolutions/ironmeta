@@ -130,3 +130,27 @@ fn key_security() {
         (None, 0x90, 122)
     );
 }
+
+/// `dwOptions` is between the name and the access.
+#[test]
+fn open_a_link() {
+    let key = ContextHandle::default();
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let plain = open_key_stub(syntax, &key, "AB", 0x20019).unwrap();
+        let link =
+            crate::open_key_with_options_stub(syntax, &key, "AB", crate::key_options::OPEN_LINK, 0x20019).unwrap();
+        let end = plain.len() - 8;
+        assert_eq!(plain[..end], link[..end]);
+        assert_eq!(plain[end..], [0, 0, 0, 0, 0x19, 0, 2, 0]);
+        assert_eq!(link[end..], [8, 0, 0, 0, 0x19, 0, 2, 0]);
+    }
+}
+
+#[test]
+fn operations() {
+    let mut all = [crate::WINREG_READS, crate::WINREG_ACTIONS].concat();
+    all.sort_unstable();
+    // 14 and 28 are reserved.
+    let expected: Vec<u16> = (0..=35).filter(|n| ![14, 28].contains(n)).collect();
+    assert_eq!(all, expected);
+}

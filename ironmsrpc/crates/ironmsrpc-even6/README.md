@@ -5,8 +5,8 @@ their channels, queries and the messages that the server renders. `ironmsrpc-eve
 logs only and without messages.
 
 It reads: queries and subscriptions that the client pulls, seeks, what a log holds, the channels and their configuration,
-the publishers with their levels, tasks, opcodes and keywords, and messages. It does not clear, export or configure logs,
-and has no subscription that the server pushes and no metadata of events.
+the publishers with their levels, tasks, opcodes and keywords, and messages. It clears logs and exports them to files of
+the server. It does not configure logs, and has no subscription that the server pushes and no metadata of events.
 
 The server sends events as BinXml, templates with their values. `parse_binxml` makes an `XmlElement` of one, whose
 `to_string` is the XML text that Windows shows; `EventSystem` has the typed fields of its `System` element.
@@ -30,6 +30,14 @@ loop {
 }
 service.close_query(query).await?;
 ```
+
+```rust,ignore
+service.export_log(Some("System"), "*[System[Level<=2]]", r"C:\Logs\errors.evtx", query_flags::CHANNEL_PATH).await?;
+service.clear_log("Contoso/Operational", Some(r"C:\Logs\contoso.evtx")).await?;
+```
+
+`EVENT_SERVICE_READS` and `EVENT_SERVICE_ACTIONS` have the opnums that read and those that act, for the `Policy` of
+`ironmsrpc-proxy`.
 
 Windows refuses to query the analytic and debug channels that are off, with the status 50 (not supported). The language of a publisher must be a real one, such as 1033, for its messages to be rendered.
 

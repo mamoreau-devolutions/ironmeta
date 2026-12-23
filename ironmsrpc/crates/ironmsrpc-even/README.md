@@ -1,10 +1,13 @@
 # ironmsrpc-even
 
-Reading and writing classic event logs with the EventLog Remoting Protocol ([MS-EVEN], interface `eventlog`
+Reading, writing and clearing classic event logs with the EventLog Remoting Protocol ([MS-EVEN], interface `eventlog`
 v0.0) on top of IronMSRPC: `ElfrOpenELW`, `ElfrCloseEL`, `ElfrNumberOfRecords`, `ElfrOldestRecord`,
 `ElfrGetLogInformation` (whether the log is full), `ElfrReadELW`, `ElfrRegisterEventSourceW`, `ElfrReportEventW`
-(Windows reports no record number) and `ElfrDeregisterEventSource`, with a parser for `EVENTLOGRECORD` (source,
-computer, user SID, insertion strings and data).
+(Windows reports no record number), `ElfrDeregisterEventSource` and `ElfrClearELFW`, with a parser for `EVENTLOGRECORD`
+(source, computer, user SID, insertion strings and data).
+
+`clear` empties a log, and may first save it in a file of the server. `EVENTLOG_READS` and `EVENTLOG_ACTIONS` have the
+opnums that read and those that act, for the `Policy` of `ironmsrpc-proxy`.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `EventLogClient` makes the calls on an `ironmsrpc-tokio` connection, usually the `\PIPE\eventlog`

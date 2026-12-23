@@ -7,12 +7,14 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, TcpTransport, Transport, epm};
 
 use crate::event::{EventSystem, event_values};
 use crate::stubs::{
-    EVENT_SERVICE, EventRecord, MAX_MESSAGE, MAX_RECORDS, MessageRequest, MessageResponse, OPNUM_CANCEL, OPNUM_CLOSE,
-    OPNUM_GET_CHANNEL_CONFIG, OPNUM_GET_CHANNEL_LIST, OPNUM_GET_CLASSIC_LOG_DISPLAY_NAME, OPNUM_GET_LOG_FILE_INFO,
-    OPNUM_GET_PUBLISHER_LIST, OPNUM_GET_PUBLISHER_METADATA, OPNUM_GET_PUBLISHER_RESOURCE_METADATA,
-    OPNUM_MESSAGE_RENDER, OPNUM_MESSAGE_RENDER_DEFAULT, OPNUM_OPEN_LOG_HANDLE, OPNUM_QUERY_NEXT, OPNUM_QUERY_SEEK,
-    OPNUM_REGISTER_LOG_QUERY, OPNUM_REGISTER_REMOTE_SUBSCRIPTION, OPNUM_REMOTE_SUBSCRIPTION_NEXT, RegisterResponse,
-    channel_config_stub, close_response, display_name_response, display_name_stub, error, handle_stub, info_response,
+    EVENT_SERVICE, EventRecord, MAX_MESSAGE, MAX_RECORDS, MessageRequest, MessageResponse, OPNUM_CANCEL,
+    OPNUM_CLEAR_LOG, OPNUM_CLOSE, OPNUM_EXPORT_LOG, OPNUM_GET_CHANNEL_CONFIG, OPNUM_GET_CHANNEL_LIST,
+    OPNUM_GET_CLASSIC_LOG_DISPLAY_NAME, OPNUM_GET_LOG_FILE_INFO, OPNUM_GET_PUBLISHER_LIST,
+    OPNUM_GET_PUBLISHER_METADATA, OPNUM_GET_PUBLISHER_RESOURCE_METADATA, OPNUM_MESSAGE_RENDER,
+    OPNUM_MESSAGE_RENDER_DEFAULT, OPNUM_OPEN_LOG_HANDLE, OPNUM_QUERY_NEXT, OPNUM_QUERY_SEEK,
+    OPNUM_REGISTER_CONTROLLABLE_OPERATION, OPNUM_REGISTER_LOG_QUERY, OPNUM_REGISTER_REMOTE_SUBSCRIPTION,
+    OPNUM_REMOTE_SUBSCRIPTION_NEXT, RegisterResponse, RpcInfo, channel_config_stub, clear_log_stub, close_response,
+    control_response, display_name_response, display_name_stub, error, export_log_stub, handle_stub, info_response,
     list_response, list_stub, log_info_response, log_info_stub, log_property, message_flags, message_render_stub,
     next_response, next_stub, open_log_response, open_log_stub, properties_response, publisher_metadata_response,
     publisher_metadata_stub, publisher_property, publisher_resource_stub, query_seek_stub, register_log_query_stub,
@@ -113,6 +115,15 @@ fn check(operation: &'static str, status: u32) -> Result<()> {
     }
 }
 
+/// Like [`check`], for a method that also says in an [`RpcInfo`] what is wrong. All of it is 0 on success.
+fn check_info(operation: &'static str, (info, status): (RpcInfo, u32)) -> Result<()> {
+    let mut statuses = [status, info.error, info.sub_error].into_iter();
+    check(
+        operation,
+        statuses.find(|s| *s != error::SUCCESS).unwrap_or(error::SUCCESS),
+    )
+}
+
 /// The property at `index`, taken out of the list.
 fn take(properties: &mut [Variant], index: usize) -> Variant {
     properties.get_mut(index).map(core::mem::take).unwrap_or_default()
@@ -151,6 +162,15 @@ fn strings(properties: &mut [Variant], index: usize) -> Vec<String> {
     }
 }
 
+/// The flags of a query, of a channel unless they say otherwise.
+fn with_kind(flags: u32) -> u32 {
+    if flags & (query_flags::CHANNEL_PATH | query_flags::FILE_PATH) == 0 {
+        flags | query_flags::CHANNEL_PATH
+    } else {
+        flags
+    }
+}
+
 impl EventServiceClient<TcpTransport> {
     /// Finds the TCP port of the service on `host` and binds to it. Windows wants an authenticated `binder` for
     /// [`EVENT_SERVICE`], and its firewall lets nobody in until the rules "Remote Event Log Management" are enabled.
@@ -186,12 +206,7 @@ impl<T: Transport> EventServiceClient<T> {
     /// `*` for all of them, or those of a structured query, which names its channels. `flags` are
     /// [`query_flags`]; an exported log is a [`FILE_PATH`](query_flags::FILE_PATH).
     pub async fn query(&self, path: Option<&str>, query: &str, flags: u32) -> Result<LogQuery> {
-        let kinds = query_flags::CHANNEL_PATH | query_flags::FILE_PATH;
-        let flags = if flags & kinds == 0 {
-            flags | query_flags::CHANNEL_PATH
-        } else {
-            flags
-        };
+        let flags = with_kind(flags);
         let (syntax, stub) = self
             .call(OPNUM_REGISTER_LOG_QUERY, |s| {
                 register_log_query_stub(s, path, query, flags)
@@ -270,6 +285,49 @@ impl<T: Transport> EventServiceClient<T> {
     pub async fn cancel(&self, query: &LogQuery) -> Result<()> {
         let (syntax, stub) = self.call(OPNUM_CANCEL, |s| handle_stub(s, &query.control)).await?;
         check("EvtRpcCancel", status_response(syntax, &stub)?)
+    }
+
+    /// `EvtRpcClearLog`: deletes all the events of a channel. With `backup`, the server first saves them in that file
+    /// of its own (`C:\Logs\old.evtx`); it does not clear the channel when it cannot, for example with
+    /// [`FILE_EXISTS`](error::FILE_EXISTS).
+    ///
+    /// Windows writes an event about it to the System log, and for the Security log to that one, which is then not
+    /// empty.
+    pub async fn clear_log(&self, channel: &str, backup: Option<&str>) -> Result<()> {
+        self.controlled("EvtRpcClearLog", OPNUM_CLEAR_LOG, |s, control| {
+            clear_log_stub(s, control, channel, backup)
+        })
+        .await
+    }
+
+    /// `EvtRpcExportLog`: saves the events of `path` that `query` selects (`*` for all of them) in the new file
+    /// `backup` of the server. `flags` are [`query_flags`], as for [`query`](Self::query) but without an order. The
+    /// file has no messages.
+    pub async fn export_log(&self, path: Option<&str>, query: &str, backup: &str, flags: u32) -> Result<()> {
+        let flags = with_kind(flags);
+        self.controlled("EvtRpcExportLog", OPNUM_EXPORT_LOG, |s, control| {
+            export_log_stub(s, control, path, query, backup, flags)
+        })
+        .await
+    }
+
+    /// Makes a call that needs a control handle, which is for this call only.
+    async fn controlled(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        stub: impl FnOnce(NdrSyntax, &ContextHandle) -> EncodeResult<Vec<u8>>,
+    ) -> Result<()> {
+        let (syntax, response) = self
+            .call(OPNUM_REGISTER_CONTROLLABLE_OPERATION, |_| Ok(Vec::new()))
+            .await?;
+        let (control, status) = control_response(syntax, &response)?;
+        check("EvtRpcRegisterControllableOperation", status)?;
+        let result = self.call(opnum, |s| stub(s, &control)).await;
+        // The result of the operation matters more than that of closing the handle.
+        let _ = self.close(&control).await;
+        let (syntax, response) = result?;
+        check_info(operation, info_response(syntax, &response)?)
     }
 
     async fn close(&self, handle: &ContextHandle) -> Result<()> {

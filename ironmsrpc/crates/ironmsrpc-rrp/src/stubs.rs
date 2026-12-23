@@ -35,6 +35,7 @@ pub const OPNUM_BASE_REG_SET_VALUE: u16 = 22;
 pub const OPNUM_BASE_REG_FLUSH_KEY: u16 = 11;
 pub const OPNUM_BASE_REG_GET_KEY_SECURITY: u16 = 12;
 pub const OPNUM_BASE_REG_GET_VERSION: u16 = 26;
+pub const OPNUM_OPEN_CURRENT_CONFIG: u16 = 27;
 
 /// `SECURITY_INFORMATION` bits: the parts of a security descriptor to read.
 pub mod security_information {
@@ -45,13 +46,23 @@ pub mod security_information {
     pub const SACL: u32 = 0x0000_0008;
 }
 
-/// `dwOptions` of `BaseRegCreateKey`.
+/// `dwOptions` of `BaseRegCreateKey` and `BaseRegOpenKey`, whose type is only for a new key.
 pub mod key_options {
     /// The key and its values are kept on disk.
     pub const NON_VOLATILE: u32 = 0x0000_0000;
     /// The key lives in memory until the server restarts; its subkeys must be volatile too.
     pub const VOLATILE: u32 = 0x0000_0001;
+    /// The new key is a symbolic link, to the key that its [`SYMBOLIC_LINK_VALUE`](super::SYMBOLIC_LINK_VALUE) names.
+    pub const CREATE_LINK: u32 = 0x0000_0002;
+    /// The privileges of the caller to back up and restore give the access, not the access asked for.
+    pub const BACKUP_RESTORE: u32 = 0x0000_0004;
+    /// Opens a symbolic link itself, not the key that it points to.
+    pub const OPEN_LINK: u32 = 0x0000_0008;
 }
+
+/// The value of a symbolic link, of type [`value_type::LINK`]: the object name of its target, such as
+/// `\Registry\Machine\SOFTWARE\Target`, in UTF-16 without a terminator.
+pub const SYMBOLIC_LINK_VALUE: &str = "SymbolicLinkValue";
 
 /// `lpdwDisposition` values of `BaseRegCreateKey`.
 pub mod disposition {
@@ -66,6 +77,8 @@ pub mod access {
     pub const KEY_CREATE_SUB_KEY: u32 = 0x0000_0004;
     pub const DELETE: u32 = 0x0001_0000;
     pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0000_0008;
+    /// For a key of type [`CREATE_LINK`](super::key_options::CREATE_LINK).
+    pub const KEY_CREATE_LINK: u32 = 0x0000_0020;
     /// Query values, enumerate subkeys, notify and read the security descriptor.
     pub const KEY_READ: u32 = 0x0002_0019;
     pub const KEY_WOW64_64KEY: u32 = 0x0000_0100;
@@ -79,8 +92,11 @@ pub mod error {
     pub const FILE_NOT_FOUND: u32 = 2;
     pub const ACCESS_DENIED: u32 = 5;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
+    pub const ALREADY_EXISTS: u32 = 183;
     pub const MORE_DATA: u32 = 234;
     pub const NO_MORE_ITEMS: u32 = 259;
+    /// The key of an open handle was deleted.
+    pub const KEY_DELETED: u32 = 1018;
 }
 
 /// Value types.
@@ -265,10 +281,21 @@ pub fn open_key_stub(
     sub_key: &str,
     desired_access: u32,
 ) -> EncodeResult<Vec<u8>> {
+    open_key_with_options_stub(syntax, key, sub_key, 0, desired_access)
+}
+
+/// `BaseRegOpenKey` request with [`key_options`], such as [`key_options::OPEN_LINK`].
+pub fn open_key_with_options_stub(
+    syntax: NdrSyntax,
+    key: &ContextHandle,
+    sub_key: &str,
+    options: u32,
+    desired_access: u32,
+) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(key)?;
     e.write_value(&RrpString::new(sub_key))?;
-    e.write_value(&0u32)?;
+    e.write_value(&options)?;
     e.write_value(&desired_access)?;
     Ok(e.into_inner())
 }

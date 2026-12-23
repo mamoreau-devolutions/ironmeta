@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use ironmsrpc_connector::{AuthPackage, BindConfig, Credentials};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrEnum, NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -72,6 +73,19 @@ struct Svc {
     start_args: Vec<String>,
     security: Vec<u8>,
     deleted: bool,
+    /// How many looks at its status a change of state takes; `u32::MAX` never ends.
+    stop_looks: u32,
+    start_looks: u32,
+    looks_left: u32,
+    /// The codes it stops with instead of running, and those of its status.
+    fails_with: Option<(u32, u32)>,
+    exit_codes: (u32, u32),
+    /// Somebody else does what the next control or start asks for, just before it.
+    is_raced: bool,
+    /// Nobody may open it.
+    is_protected: bool,
+    /// A service that somebody else starts just before this one is told to stop.
+    brings: Option<String>,
 }
 
 impl Svc {
@@ -80,8 +94,37 @@ impl Svc {
             service_type: self.service_type,
             current_state: self.state,
             controls_accepted: if self.state == current_state::RUNNING { 1 } else { 0 },
+            win32_exit_code: self.exit_codes.0,
+            service_specific_exit_code: self.exit_codes.1,
+            // The pace of the client stays the fastest one.
+            wait_hint: self.looks_left.min(400),
             ..ServiceStatus::default()
         }
+    }
+
+    fn change(&mut self, looks: u32, pending: u32, end: u32) {
+        self.looks_left = looks;
+        self.state = if looks == 0 { end } else { pending };
+    }
+
+    /// A look at the status, which moves a pending change on.
+    fn look(&mut self) -> ServiceStatus {
+        if matches!(self.state, current_state::START_PENDING | current_state::STOP_PENDING) {
+            if self.looks_left != u32::MAX {
+                self.looks_left -= 1;
+            }
+            if self.looks_left == 0 {
+                self.state = match (self.state, self.fails_with) {
+                    (current_state::START_PENDING, None) => current_state::RUNNING,
+                    (current_state::START_PENDING, Some(codes)) => {
+                        self.exit_codes = codes;
+                        current_state::STOPPED
+                    }
+                    _ => current_state::STOPPED,
+                };
+            }
+        }
+        self.status()
     }
 }
 
@@ -97,9 +140,75 @@ struct State {
     /// In creation order.
     services: Vec<Svc>,
     handles: HashMap<Uuid, (Target, u32)>,
+    /// What the client asked for, such as `stop Web`.
+    log: Vec<String>,
 }
 
 impl State {
+    fn direct_dependents<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Svc> + 'a {
+        let depends = |s: &&Svc| s.dependencies.iter().any(|d| d.eq_ignore_ascii_case(name));
+        self.services.iter().filter(depends)
+    }
+
+    /// Those that depend on a service, each after those that depend on it.
+    fn dependents(&self, name: &str, found: &mut Vec<Svc>) {
+        for service in self.direct_dependents(name) {
+            self.dependents(&service.name, found);
+            if !found.iter().any(|f| f.name == service.name) {
+                found.push(service.clone());
+            }
+        }
+    }
+
+    fn stop(&mut self, handle: &ContextHandle) -> Result<ServiceStatus, u32> {
+        let name = self.service(handle, access::SERVICE_STOP)?.name.clone();
+        self.log.push(format!("stop {name}"));
+        let brought = self.service(handle, access::SERVICE_STOP)?.brings.take();
+        if let Some(index) = brought.and_then(|b| self.find(&b)) {
+            self.services[index].state = current_state::RUNNING;
+        }
+        let is_needed = self.direct_dependents(&name).any(|s| s.state != current_state::STOPPED);
+        let svc = self.service(handle, access::SERVICE_STOP)?;
+        if std::mem::take(&mut svc.is_raced) {
+            svc.state = current_state::STOPPED;
+        }
+        match svc.state {
+            current_state::STOPPED => Err(error::SERVICE_NOT_ACTIVE),
+            current_state::RUNNING if is_needed => Err(error::DEPENDENT_SERVICES_RUNNING),
+            current_state::RUNNING => {
+                svc.change(svc.stop_looks, current_state::STOP_PENDING, current_state::STOPPED);
+                Ok(svc.status())
+            }
+            _ => Err(error::SERVICE_CANNOT_ACCEPT_CTRL),
+        }
+    }
+
+    fn start(&mut self, handle: &ContextHandle, args: Vec<String>) -> u32 {
+        let (name, dependencies) = match self.service(handle, access::SERVICE_START) {
+            Ok(svc) => (svc.name.clone(), svc.dependencies.clone()),
+            Err(code) => return code,
+        };
+        self.log.push(format!("start {name}"));
+        let is_running = |d: &String| {
+            self.find(d)
+                .is_some_and(|i| self.services[i].state == current_state::RUNNING)
+        };
+        let can_run = dependencies.iter().all(is_running);
+        let svc = self.service(handle, access::SERVICE_START).unwrap();
+        if std::mem::take(&mut svc.is_raced) {
+            svc.state = current_state::RUNNING;
+        }
+        if svc.state != current_state::STOPPED {
+            return error::SERVICE_ALREADY_RUNNING;
+        }
+        if !can_run {
+            return error::SERVICE_DEPENDENCY_FAIL;
+        }
+        svc.change(svc.start_looks, current_state::START_PENDING, current_state::RUNNING);
+        svc.start_args = args;
+        error::SUCCESS
+    }
+
     fn find(&self, name: &str) -> Option<usize> {
         self.services.iter().position(|s| s.name.eq_ignore_ascii_case(name))
     }
@@ -193,6 +302,7 @@ impl Svcctl {
                     svc("WinRM", "Windows Remote Management", current_state::STOPPED, &["RpcSs"]),
                 ],
                 handles: HashMap::new(),
+                log: Vec::new(),
             }),
             next_handle: AtomicU32::new(1),
             stuck: AtomicBool::new(false),
@@ -259,6 +369,7 @@ impl Svcctl {
                     Some((Target::Manager, granted)) => match (state.find(&name.0), new) {
                         (Some(i), _) if state.services[i].deleted => Err(error::SERVICE_MARKED_FOR_DELETE),
                         (Some(_), Some(_)) => Err(error::SERVICE_EXISTS),
+                        (Some(i), None) if state.services[i].is_protected => Err(error::ACCESS_DENIED),
                         (Some(i), None) => Ok(state.services[i].name.to_lowercase()),
                         (None, None) => Err(error::SERVICE_DOES_NOT_EXIST),
                         (None, Some(_)) if granted & access::SC_MANAGER_CREATE_SERVICE == 0 => {
@@ -313,23 +424,17 @@ impl Svcctl {
                 let handle: ContextHandle = d.read_value()?;
                 let result = if opnum == OPNUM_CONTROL_SERVICE {
                     let code: u32 = d.read_value()?;
-                    let wanted = if code == control::STOP {
-                        access::SERVICE_STOP
+                    if code == control::STOP {
+                        state.stop(&handle)
                     } else {
-                        access::SERVICE_INTERROGATE
-                    };
-                    state.service(&handle, wanted).and_then(|svc| match (code, svc.state) {
-                        (control::STOP, current_state::RUNNING) => {
-                            svc.state = current_state::STOPPED;
-                            Ok(svc.status())
-                        }
-                        (_, current_state::STOPPED) => Err(error::SERVICE_NOT_ACTIVE),
-                        _ => Ok(svc.status()),
-                    })
+                        let service = state.service(&handle, access::SERVICE_INTERROGATE);
+                        service.and_then(|svc| match svc.state {
+                            current_state::STOPPED => Err(error::SERVICE_NOT_ACTIVE),
+                            _ => Ok(svc.status()),
+                        })
+                    }
                 } else {
-                    state
-                        .service(&handle, access::SERVICE_QUERY_STATUS)
-                        .map(|svc| svc.status())
+                    state.service(&handle, access::SERVICE_QUERY_STATUS).map(Svc::look)
                 };
                 let (status, code) = match result {
                     Ok(status) => (status, error::SUCCESS),
@@ -532,16 +637,7 @@ impl Svcctl {
                     .map(|a| a.string.map(|s| s.0).unwrap_or_default())
                     .collect();
                 assert_eq!(args.len(), argc as usize);
-                let code = match state.service(&handle, access::SERVICE_START) {
-                    Ok(svc) if svc.state == current_state::RUNNING => error::SERVICE_ALREADY_RUNNING,
-                    Ok(svc) => {
-                        svc.state = current_state::RUNNING;
-                        svc.start_args = args;
-                        error::SUCCESS
-                    }
-                    Err(code) => code,
-                };
-                e.write_value(&code).unwrap();
+                e.write_value(&state.start(&handle, args)).unwrap();
             }
             OPNUM_DELETE_SERVICE => {
                 let handle: ContextHandle = d.read_value()?;
@@ -596,20 +692,16 @@ impl Svcctl {
             }
             OPNUM_ENUM_DEPENDENT_SERVICES_W => {
                 let handle: ContextHandle = d.read_value()?;
-                let _state: u32 = d.read_value()?;
+                let wanted_state: u32 = d.read_value()?;
                 let size: u32 = d.read_value()?;
                 let name = state
                     .service(&handle, access::SERVICE_ENUMERATE_DEPENDENTS)
                     .map(|svc| svc.name.clone());
-                let dependents: Vec<Svc> = match &name {
-                    Ok(name) => state
-                        .services
-                        .iter()
-                        .filter(|s| s.dependencies.iter().any(|d| d.eq_ignore_ascii_case(name)))
-                        .cloned()
-                        .collect(),
-                    Err(_) => Vec::new(),
-                };
+                let mut dependents = Vec::new();
+                if let Ok(name) = &name {
+                    state.dependents(name, &mut dependents);
+                }
+                dependents.retain(|s| wanted_state != service_state::ACTIVE || s.state != current_state::STOPPED);
                 let content = enum_buffer(&dependents);
                 let needed = u32::try_from(content.len()).unwrap();
                 let (mut buffer, returned, code) = match name {
@@ -718,7 +810,7 @@ async fn svcctl_against_the_test_server() {
         // A server that never moves on: the client asked for ever, and kept every page.
         svcctl.stuck.store(true, Ordering::SeqCst);
         let all = scm.enum_services(&manager, service_type::WIN32, service_state::ALL);
-        let stuck = tokio::time::timeout(std::time::Duration::from_secs(10), all).await;
+        let stuck = tokio::time::timeout(Duration::from_secs(10), all).await;
         svcctl.stuck.store(false, Ordering::SeqCst);
         assert_eq!(
             status_of(stuck.expect("the enumeration ends").unwrap_err()),
@@ -952,4 +1044,293 @@ async fn the_password_of_a_service() {
             assert_eq!(password, clear);
         }
     }
+}
+
+const TIME: Duration = Duration::from_secs(30);
+const SHORT: Duration = Duration::from_millis(300);
+
+/// `Db`, on which `Web` and `Report` depend, and `Cache` on `Web`; `Report` is stopped.
+fn with_dependents() -> Arc<Svcctl> {
+    let svcctl = Svcctl::new();
+    for (name, dependency, state) in [
+        ("Db", None, current_state::RUNNING),
+        ("Web", Some("Db"), current_state::RUNNING),
+        ("Cache", Some("Web"), current_state::RUNNING),
+        ("Report", Some("Db"), current_state::STOPPED),
+    ] {
+        svcctl.state.lock().unwrap().services.push(Svc {
+            name: name.to_owned(),
+            dependencies: dependency.into_iter().map(str::to_owned).collect(),
+            state,
+            stop_looks: 3,
+            start_looks: 2,
+            ..Svc::default()
+        });
+    }
+    Arc::new(svcctl)
+}
+
+impl Svcctl {
+    fn set(&self, name: &str, change: impl FnOnce(&mut Svc)) {
+        let mut state = self.state.lock().unwrap();
+        let index = state.find(name).unwrap();
+        change(&mut state.services[index]);
+    }
+
+    /// What was asked for since the last time.
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.lock().unwrap().log)
+    }
+
+    /// The states of `Db`, `Web`, `Cache` and `Report`.
+    fn states(&self) -> Vec<u32> {
+        self.state.lock().unwrap().services[5..]
+            .iter()
+            .map(|s| s.state)
+            .collect()
+    }
+}
+
+async fn manager_of(svcctl: &Arc<Svcctl>) -> (ScmClient<StreamTransport<DuplexStream>>, ContextHandle) {
+    let services = Services::new(vec![Arc::clone(svcctl) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![SVCCTL])).unwrap();
+    let scm = ScmClient::new(RpcClient::bind(server.connect_in_memory(), binder).await.unwrap());
+    let manager = scm.open_sc_manager(access::SC_MANAGER_CONNECT).await.unwrap();
+    (scm, manager)
+}
+
+fn text_of(error: Error) -> String {
+    match error {
+        Error::Protocol(text) => text,
+        other => panic!("expected a text, got {other:?}"),
+    }
+}
+
+const RAN: [u32; 4] = [
+    current_state::RUNNING,
+    current_state::RUNNING,
+    current_state::RUNNING,
+    current_state::STOPPED,
+];
+const RESTARTED: [&str; 6] = [
+    "stop Cache",
+    "stop Web",
+    "stop Db",
+    "start Db",
+    "start Web",
+    "start Cache",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_a_service() {
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+
+    // The dependents first, each stopped before the next one; the stopped one is left alone.
+    scm.restart_service(&manager, "Db", TIME).await.unwrap();
+    assert_eq!(svcctl.take_log(), RESTARTED);
+    assert_eq!(svcctl.states(), RAN);
+
+    // Somebody else stops and starts them at the same time.
+    for name in ["Db", "Web", "Cache"] {
+        svcctl.set(name, |s| s.is_raced = true);
+    }
+    scm.restart_service(&manager, "Db", TIME).await.unwrap();
+    assert_eq!(svcctl.take_log(), RESTARTED);
+    svcctl.set("Report", |s| s.is_raced = true);
+    scm.restart_service(&manager, "Report", TIME).await.unwrap();
+    // It was stopped: it is only started.
+    assert_eq!(svcctl.take_log(), ["start Report"]);
+    scm.stop_with_dependents(&manager, "Report", TIME).await.unwrap();
+    svcctl.take_log();
+
+    // It is already stopping, or still starting.
+    svcctl.set("Cache", |s| s.change(2, current_state::STOP_PENDING, 0));
+    scm.restart_service(&manager, "Web", TIME).await.unwrap();
+    // `Cache` was going to stop: it is not started.
+    assert_eq!(svcctl.take_log(), ["stop Web", "start Web"]);
+    svcctl.set("Cache", |s| s.change(4, current_state::START_PENDING, 0));
+    scm.restart_service(&manager, "Cache", TIME).await.unwrap();
+    let log = svcctl.take_log();
+    assert!(log.len() > 2 && log[..2] == ["stop Cache", "stop Cache"], "{log:?}");
+    assert_eq!(log.last().unwrap(), "start Cache");
+    assert_eq!(svcctl.states(), RAN);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_that_fails() {
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+
+    // It stops instead of running; the dependents that ran are still told to start.
+    svcctl.set("Db", |s| s.fails_with = Some((1066, 7)));
+    let failed = scm.restart_service(&manager, "Db", TIME).await.unwrap_err();
+    let text = text_of(failed);
+    assert!(
+        text.contains("Db") && text.contains("1066") && text.contains("(7 "),
+        "{text}"
+    );
+    assert_eq!(svcctl.take_log(), RESTARTED);
+
+    // It does not stop in time, but later: it starts again, then the one that depends on it.
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    svcctl.set("Web", |s| s.stop_looks = 12);
+    let start = Instant::now();
+    let late = scm.restart_service(&manager, "Web", SHORT).await.unwrap_err();
+    assert!(start.elapsed() >= SHORT);
+    let text = text_of(late);
+    assert!(text.contains("the service Web to stop"), "{text}");
+    assert_eq!(
+        svcctl.take_log(),
+        ["stop Cache", "stop Web", "start Web", "start Cache"]
+    );
+    assert_eq!(svcctl.states(), RAN);
+
+    // It does not start in time. A dependent whose start fails does not keep the others from theirs.
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    svcctl.set("Web", |s| s.start_looks = u32::MAX);
+    let late = scm
+        .restart_service(&manager, "Db", Duration::from_secs(3))
+        .await
+        .unwrap_err();
+    let text = text_of(late);
+    assert!(text.contains("the service Web to run"), "{text}");
+    assert_eq!(svcctl.take_log(), RESTARTED);
+
+    let missing = scm.restart_service(&manager, "Nope", TIME).await.unwrap_err();
+    assert_eq!(status_of(missing), error::SERVICE_DOES_NOT_EXIST);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_wait() {
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    let stopped = scm.stop_with_dependents(&manager, "db", TIME).await.unwrap();
+    assert_eq!(stopped, ["Cache", "Web"]);
+    assert_eq!(svcctl.states(), [current_state::STOPPED; 4]);
+    let again = scm.stop_with_dependents(&manager, "Db", TIME).await.unwrap();
+    assert!(again.is_empty());
+
+    let rights = access::SERVICE_START | access::SERVICE_QUERY_STATUS;
+    let db = scm.open_service(&manager, "Db", rights).await.unwrap();
+    scm.start_service(&db, &[]).await.unwrap();
+    let status = scm.wait_for_state(&db, current_state::RUNNING, TIME).await.unwrap();
+    assert_eq!(status.current_state, current_state::RUNNING);
+    // Without end.
+    scm.wait_for_state(&db, current_state::RUNNING, Duration::MAX)
+        .await
+        .unwrap();
+    let late = scm.wait_for_state(&db, current_state::PAUSED, SHORT).await;
+    assert!(text_of(late.unwrap_err()).contains("state 7"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_fails() {
+    // It does not stop in time, but later.
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    svcctl.set("Db", |s| s.stop_looks = 20);
+    let late = scm.stop_with_dependents(&manager, "Db", Duration::from_secs(1)).await;
+    let text = text_of(late.unwrap_err());
+    assert!(text.contains("the service Db to stop"), "{text}");
+    assert_eq!(svcctl.take_log(), RESTARTED);
+    assert_eq!(svcctl.states(), RAN);
+
+    // A dependent does not: the service itself was not told to stop.
+    svcctl.set("Web", |s| s.stop_looks = 20);
+    let late = scm.stop_with_dependents(&manager, "Db", Duration::from_secs(1)).await;
+    let text = text_of(late.unwrap_err());
+    assert!(text.contains("the service Web to stop"), "{text}");
+    let log = svcctl.take_log();
+    assert_eq!(log[..2], ["stop Cache", "stop Web"]);
+    assert!(!log.iter().any(|l| l.ends_with("Db")), "{log:?}");
+    assert_eq!(log.iter().filter(|l| *l == "start Web").count(), 1, "{log:?}");
+    assert_eq!(log.last().unwrap(), "start Cache");
+    assert_eq!(svcctl.states(), RAN);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependent_without_the_rights() {
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    // `Cache` comes before it.
+    svcctl.set("Web", |s| s.is_protected = true);
+    let refused = scm.stop_with_dependents(&manager, "Db", TIME).await.unwrap_err();
+    assert_eq!(status_of(refused), error::ACCESS_DENIED);
+    let refused = scm.restart_service(&manager, "Db", TIME).await.unwrap_err();
+    assert_eq!(status_of(refused), error::ACCESS_DENIED);
+    assert!(svcctl.take_log().is_empty());
+    assert_eq!(svcctl.states(), RAN);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dependent_that_starts_meanwhile() {
+    let stops = ["stop Cache", "stop Web", "stop Db", "stop Report", "stop Db"];
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    svcctl.set("Db", |s| s.brings = Some("Report".to_owned()));
+    let stopped = scm.stop_with_dependents(&manager, "Db", TIME).await.unwrap();
+    assert_eq!(stopped, ["Cache", "Web", "Report"]);
+    assert_eq!(svcctl.take_log(), stops);
+
+    // One that cannot be opened: those that stopped before start again, and the service still runs.
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    svcctl.set("Db", |s| s.brings = Some("Report".to_owned()));
+    svcctl.set("Report", |s| s.is_protected = true);
+    let refused = scm.restart_service(&manager, "Db", TIME).await.unwrap_err();
+    assert_eq!(status_of(refused), error::ACCESS_DENIED);
+    let mut log = stops[..3].to_vec();
+    log.extend(["start Web", "start Cache"]);
+    assert_eq!(svcctl.take_log(), log);
+    assert_eq!(svcctl.states(), [current_state::RUNNING; 4]);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
+}
+
+/// The clock is that of the test: it goes on when there is nothing else to do.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_a_recovery() {
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    // It never stops, so that its dependents cannot start.
+    svcctl.set("Db", |s| s.stop_looks = u32::MAX);
+    let start = tokio::time::Instant::now();
+    let late = scm.stop_with_dependents(&manager, "Db", Duration::from_secs(5)).await;
+    let time = start.elapsed();
+    let text = text_of(late.unwrap_err());
+    assert!(text.contains("the service Db to stop"), "{text}");
+    assert!(
+        (Duration::from_secs(35)..Duration::from_secs(36)).contains(&time),
+        "{time:?}"
+    );
+    assert_eq!(svcctl.take_log(), RESTARTED[..3]);
+
+    // One limit for all: three dependents never run. The first uses up the time of the restart, the next the rest.
+    let svcctl = with_dependents();
+    let (scm, manager) = manager_of(&svcctl).await;
+    for name in ["Web", "Cache", "Report"] {
+        svcctl.set(name, |s| {
+            s.state = current_state::RUNNING;
+            s.dependencies = vec!["Db".to_owned()];
+            s.start_looks = u32::MAX;
+        });
+    }
+    let start = tokio::time::Instant::now();
+    let late = scm.restart_service(&manager, "Db", Duration::from_secs(5)).await;
+    let time = start.elapsed();
+    let text = text_of(late.unwrap_err());
+    assert!(text.contains("the service Report to run"), "{text}");
+    assert!(
+        (Duration::from_secs(35)..Duration::from_secs(36)).contains(&time),
+        "{time:?}"
+    );
+    assert_eq!(svcctl.take_log()[4..], ["start Db", "start Report", "start Cache"]);
+    assert_eq!(svcctl.state.lock().unwrap().handles.len(), 1, "handles left open");
 }

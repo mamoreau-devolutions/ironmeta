@@ -133,3 +133,54 @@ fn a_record_without_data() {
     buffer[48] = 1;
     assert!(parse_records(&buffer).is_err());
 }
+
+#[test]
+fn clear_a_log() {
+    use crate::{clear_elfw_stub, status_response};
+
+    let handle = ironmsrpc_ndr::ContextHandle::default();
+    for (syntax, size) in [(NdrSyntax::Ndr20, 4), (NdrSyntax::Ndr64, 8)] {
+        let none = clear_elfw_stub(syntax, &handle, None).unwrap();
+        // The handle, then a null pointer.
+        assert!(none.len() >= 20 + size && none[20..].iter().all(|b| *b == 0));
+        assert_eq!(
+            status_response(syntax, &[0x22, 0, 0, 0xC0]).unwrap(),
+            status::ACCESS_DENIED
+        );
+    }
+    let stub = clear_elfw_stub(NdrSyntax::Ndr20, &handle, Some(r"C:\a")).unwrap();
+    // The referent; Length and MaximumLength of `\??\C:\a`, with room for a terminator; the buffer's referent and
+    // counts.
+    assert_eq!(&stub[20..32], &[0, 0, 2, 0, 16, 0, 18, 0, 4, 0, 2, 0]);
+    assert_eq!(&stub[32..44], &[9, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0]);
+    let path: Vec<u8> = r"\??\C:\a".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(&stub[44..], path);
+    let stub = clear_elfw_stub(NdrSyntax::Ndr64, &handle, Some(r"C:\a")).unwrap();
+    assert_eq!(&stub[24..36], &[0, 0, 2, 0, 0, 0, 0, 0, 16, 0, 18, 0]);
+
+    let same = |a: &str, b: &str| {
+        let stub = |p| clear_elfw_stub(NdrSyntax::Ndr20, &handle, Some(p)).unwrap();
+        assert_eq!(stub(a), stub(b));
+    };
+    same(r"C:\a", r"\??\C:\a");
+    same(r"\\?\C:\a", r"\??\C:\a");
+    same(r"\\s\d\a", r"\??\UNC\s\d\a");
+    // The server would clear the log without a copy, or put it somewhere else.
+    for refused in [
+        "", "a.evtx", r"C:a", r"C:\", r"\a", r"\\", r"\??\", r"\\.\a", "C:\\a\0b",
+    ] {
+        assert!(
+            clear_elfw_stub(NdrSyntax::Ndr20, &handle, Some(refused)).is_err(),
+            "{refused:?}"
+        );
+    }
+}
+
+#[test]
+fn operations() {
+    let mut all = [crate::EVENTLOG_READS, crate::EVENTLOG_ACTIONS].concat();
+    all.sort_unstable();
+    // The rest is only used on the machine itself.
+    let expected: Vec<u16> = (0..=26).filter(|n| ![6, 19, 20, 21, 23].contains(n)).collect();
+    assert_eq!(all, expected);
+}

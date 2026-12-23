@@ -9,6 +9,14 @@ descriptor, as bytes), and to change services `RCreateServiceW`, `RDeleteService
 `RControlService`, `RChangeServiceConfigW`, `RChangeServiceConfig2W` (description and delayed automatic start)
 and `RSetServiceObjectSecurity`.
 
+What takes several calls: `restart_service` stops the services that depend on one, then it, and starts them again;
+`stop_with_dependents` only stops, and `wait_for_state` waits. Each has one time limit for all that it does, and its
+error says what it was waiting for. The first two open every service before they stop one, so that a missing right stops
+nothing, and after a later failure they start again what ran, for up to 30 seconds more. They look at the
+service again and again, from every 50 ms to every second.
+
+`SVCCTL_READS` and `SVCCTL_ACTIONS` have the opnums that read and those that act, for the `Policy` of `ironmsrpc-proxy`.
+
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `ScmClient` makes the calls on an `ironmsrpc-tokio` connection, over TCP (the endpoint mapper gives
 the port) or the `\PIPE\svcctl` named pipe.

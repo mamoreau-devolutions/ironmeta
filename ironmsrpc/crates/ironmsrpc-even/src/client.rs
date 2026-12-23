@@ -5,11 +5,11 @@ use ironmsrpc_ndr::{ContextHandle, NdrSyntax};
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    EVENTLOG, EventLogRecord, MAX_READ, NewEvent, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
+    EVENTLOG, EventLogRecord, MAX_READ, NewEvent, OPNUM_CLEAR_ELFW, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
     OPNUM_GET_LOG_INFORMATION, OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW, OPNUM_READ_ELW,
-    OPNUM_REGISTER_EVENT_SOURCE_W, OPNUM_REPORT_EVENT_W, ReadResponse, get_log_information_response,
+    OPNUM_REGISTER_EVENT_SOURCE_W, OPNUM_REPORT_EVENT_W, ReadResponse, clear_elfw_stub, get_log_information_response,
     get_log_information_stub, handle_response, handle_stub, number_response, open_elw_stub, read_elw_stub,
-    register_event_source_stub, report_event_response, report_event_stub, status,
+    register_event_source_stub, report_event_response, report_event_stub, status, status_response,
 };
 
 /// The first room for records; reads grow it to fit a record that does not.
@@ -70,6 +70,19 @@ impl<T: Transport> EventLogClient<T> {
         let (syntax, stub) = self.call(OPNUM_CLOSE_EL, |s| handle_stub(s, handle)).await?;
         let (_, status) = handle_response(syntax, &stub)?;
         check("ElfrCloseEL", status)
+    }
+
+    /// `ElfrClearELFW`: deletes all the events of the log. With `backup`, the server first saves them in that file of
+    /// its own, given by its full path (`C:\Logs\old.evtx`); it does not clear the log when it cannot, for example when
+    /// the file exists.
+    ///
+    /// Windows writes an event about it to the System log, and for the Security log to that one, which is then not
+    /// empty.
+    pub async fn clear(&self, handle: &ContextHandle, backup: Option<&str>) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_CLEAR_ELFW, |s| clear_elfw_stub(s, handle, backup))
+            .await?;
+        check("ElfrClearELFW", status_response(syntax, &stub)?)
     }
 
     async fn number(&self, operation: &'static str, opnum: u16, handle: &ContextHandle) -> Result<u32> {

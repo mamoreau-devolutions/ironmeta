@@ -20,6 +20,7 @@ pub const EVENTLOG: SyntaxId = SyntaxId::new(
 /// The well-known named pipe.
 pub const PIPE: &str = "eventlog";
 
+pub const OPNUM_CLEAR_ELFW: u16 = 0;
 pub const OPNUM_CLOSE_EL: u16 = 2;
 pub const OPNUM_NUMBER_OF_RECORDS: u16 = 4;
 pub const OPNUM_OLDEST_RECORD: u16 = 5;
@@ -97,6 +98,53 @@ pub fn open_elw_stub(syntax: NdrSyntax, name: &str) -> EncodeResult<Vec<u8>> {
     e.write_value(&1u32)?;
     e.write_value(&1u32)?;
     Ok(e.into_inner())
+}
+
+/// The NT object path of a file of the server that has a full path: `C:\x` is `\??\C:\x`, and `\\server\share\x`
+/// is `\??\UNC\server\share\x`. One that begins with `\??\` stays as it is.
+fn object_path(path: &str) -> EncodeResult<String> {
+    let refused = |reason: &str| {
+        Err(EncodeError::invalid_field(
+            "ElfrClearELFW",
+            "BackupFileName",
+            reason.to_owned(),
+        ))
+    };
+    if path.contains('\0') {
+        return refused("has a null character");
+    }
+    let has_drive = matches!(path.as_bytes(), [drive, b':', b'\\', _, ..] if drive.is_ascii_alphabetic());
+    if has_drive {
+        return Ok(format!(r"\??\{path}"));
+    }
+    match path.strip_prefix(r"\??\").or_else(|| path.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.is_empty() => return Ok(format!(r"\??\{rest}")),
+        Some(_) => {}
+        None => {
+            if let Some(rest) = path
+                .strip_prefix(r"\\")
+                .filter(|r| !r.is_empty() && !r.starts_with(['.', '\\']))
+            {
+                return Ok(format!(r"\??\UNC\{rest}"));
+            }
+        }
+    }
+    refused("is not the full path of a file")
+}
+
+/// `ElfrClearELFW` request. `backup` is the full path of a file that the server makes of the log first, and which must
+/// not exist. An empty one, which the server would take for none, is refused here.
+pub fn clear_elfw_stub(syntax: NdrSyntax, handle: &ContextHandle, backup: Option<&str>) -> EncodeResult<Vec<u8>> {
+    let backup = backup.map(|path| LogName::new(&object_path(path)?)).transpose()?;
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&backup)?;
+    Ok(e.into_inner())
+}
+
+/// The response of `ElfrClearELFW`: the NTSTATUS.
+pub fn status_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
+    NdrDecoder::new(syntax, stub).read_value()
 }
 
 /// A request whose only parameter is the log handle (`ElfrCloseEL`, `ElfrNumberOfRecords`,

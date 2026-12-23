@@ -5,14 +5,14 @@ use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    ConnectionInfo1, EnumResponse, FileInfo3, OPNUM_CONNECTION_ENUM, OPNUM_FILE_CLOSE, OPNUM_FILE_ENUM,
+    ConnectionInfo1, EnumResponse, FileInfo3, NewShare, OPNUM_CONNECTION_ENUM, OPNUM_FILE_CLOSE, OPNUM_FILE_ENUM,
     OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_DEL, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD, OPNUM_SHARE_DEL,
     OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101, Session, Share,
-    ShareEnumResponse, TimeOfDay, connection_enum_response, connection_enum_stub, error, error_response,
-    file_close_stub, file_enum_response, file_enum_stub, remote_tod_response, remote_tod_stub,
+    ShareEnumResponse, TimeOfDay, UNLIMITED_USES, connection_enum_response, connection_enum_stub, error,
+    error_response, file_close_stub, file_enum_response, file_enum_stub, remote_tod_response, remote_tod_stub,
     server_get_info_response, server_get_info_stub, session_del_stub, session_enum_response, session_enum_stub,
-    share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response, share_get_info_stub,
-    share_set_remark_stub,
+    share_add_502_stub, share_add_response, share_add_stub, share_del_stub, share_enum_stub, share_get_info_response,
+    share_get_info_stub, share_set_max_uses_stub, share_set_remark_stub, share_set_security_stub,
 };
 
 /// How much a share enumeration asks for at once.
@@ -30,6 +30,16 @@ fn check(operation: &'static str, status: u32) -> Result<()> {
     } else {
         Err(Error::Status { operation, status })
     }
+}
+
+/// A server could take an empty security descriptor for none, which allows everybody.
+fn check_descriptor(descriptor: &[u8]) -> Result<()> {
+    if descriptor.is_empty() {
+        return Err(Error::Protocol(String::from(
+            "the security descriptor of a share is empty",
+        )));
+    }
+    Ok(())
 }
 
 fn missing(operation: &str) -> Error {
@@ -59,8 +69,8 @@ impl<T: Transport> SrvsClient<T> {
         Ok((syntax, self.rpc.call(&SRVSVC, opnum, None, &stub).await?))
     }
 
-    /// `NetrShareEnum` at `level` 1 (names, types and remarks) or 2 (also paths and uses; administrators
-    /// only), following the resume handle until every share is listed.
+    /// `NetrShareEnum` at `level` 1 (names, types and remarks), 2 (also paths and uses) or 502 (also security
+    /// descriptors; 2 and 502 for administrators only), following the resume handle until every share is listed.
     pub async fn enum_shares(&self, level: u32) -> Result<Vec<Share>> {
         let mut shares = Vec::new();
         let mut resume = Some(0);
@@ -86,6 +96,14 @@ impl<T: Transport> SrvsClient<T> {
                 }
             }
         }
+    }
+
+    /// The shares of [`enum_shares`](Self::enum_shares) that are directories. Those that Windows makes for
+    /// administrators (`C$`, `ADMIN$`) are among them: [`Share::is_special`] tells them apart.
+    pub async fn disk_shares(&self, level: u32) -> Result<Vec<Share>> {
+        let mut shares = self.enum_shares(level).await?;
+        shares.retain(Share::is_disk);
+        Ok(shares)
     }
 
     /// Runs an enumeration, following its resume handle until every entry is listed.
@@ -170,7 +188,7 @@ impl<T: Transport> SrvsClient<T> {
         .await
     }
 
-    /// `NetrShareGetInfo` at `level` 1 or 2.
+    /// `NetrShareGetInfo` at `level` 1, 2 or 502 (with the security descriptor).
     pub async fn share_info(&self, name: &str, level: u32) -> Result<Share> {
         let (syntax, stub) = self
             .call(OPNUM_SHARE_GET_INFO, |s| share_get_info_stub(s, name, level))
@@ -190,11 +208,38 @@ impl<T: Transport> SrvsClient<T> {
         check("NetrShareAdd", status)
     }
 
+    /// `NetrShareAdd` at level 502: shares a directory, for the users that a security descriptor allows and for so many
+    /// at once. Its flags for clusters and its type are not to choose: this is a disk share.
+    pub async fn add_share_with(&self, share: &NewShare<'_>) -> Result<()> {
+        if let Some(descriptor) = share.security_descriptor {
+            check_descriptor(descriptor)?;
+        }
+        let (syntax, stub) = self.call(OPNUM_SHARE_ADD, |s| share_add_502_stub(s, share)).await?;
+        let (_, status) = share_add_response(syntax, &stub)?;
+        check("NetrShareAdd", status)
+    }
+
+    /// `NetrShareSetInfo` at level 1006: changes how many users may connect at once; `None` for no limit. The
+    /// connections that are there stay.
+    pub async fn set_share_max_uses(&self, name: &str, max_uses: Option<u32>) -> Result<()> {
+        let max_uses = max_uses.unwrap_or(UNLIMITED_USES);
+        self.set_share(|s| share_set_max_uses_stub(s, name, max_uses)).await
+    }
+
+    /// `NetrShareSetInfo` at level 1501: replaces who may use a share, with a self-relative security descriptor. It
+    /// does not change the permissions of the files.
+    pub async fn set_share_security(&self, name: &str, descriptor: &[u8]) -> Result<()> {
+        check_descriptor(descriptor)?;
+        self.set_share(|s| share_set_security_stub(s, name, descriptor)).await
+    }
+
     /// `NetrShareSetInfo` at level 1004: changes a share's remark.
     pub async fn set_share_remark(&self, name: &str, remark: &str) -> Result<()> {
-        let (syntax, stub) = self
-            .call(OPNUM_SHARE_SET_INFO, |s| share_set_remark_stub(s, name, remark))
-            .await?;
+        self.set_share(|s| share_set_remark_stub(s, name, remark)).await
+    }
+
+    async fn set_share(&self, stub: impl FnOnce(NdrSyntax) -> EncodeResult<Vec<u8>>) -> Result<()> {
+        let (syntax, stub) = self.call(OPNUM_SHARE_SET_INFO, stub).await?;
         // The response is `ParmErr` then the status, as for `NetrShareAdd`.
         let (_, status) = share_add_response(syntax, &stub)?;
         check("NetrShareSetInfo", status)

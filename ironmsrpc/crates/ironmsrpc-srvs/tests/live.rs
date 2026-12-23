@@ -1,10 +1,10 @@
 //! Live tests against a Windows server over the `srvsvc` named pipe; they share `C:\Windows\Temp` as
-//! `ironmsrpc-test-<pid>` and delete the share. They do nothing unless `IRONMSRPC_TEST_SERVER`,
-//! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! `ironmsrpc-test-<pid>` and `ironmsrpc-limit-<pid>` and delete the shares. They do nothing unless
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_srvs::{PIPE, SRVSVC, SrvsClient, error, share_type};
+use ironmsrpc_srvs::{NewShare, PIPE, SRVSVC, SrvsClient, UNLIMITED_USES, error, share_type};
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, RpcClient, smb};
 
@@ -100,6 +100,40 @@ async fn shares_server_info_and_time() {
         "{gone:?}"
     );
 
+    // A share for the administrators, two at once; then for nobody, without limit.
+    let name = format!("ironmsrpc-limit-{}", std::process::id());
+    let administrators = descriptor(&[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0]);
+    let nobody = descriptor(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let added = srvs
+        .add_share_with(&NewShare {
+            name: &name,
+            path: r"C:\Windows\Temp",
+            remark: "ironmsrpc live test",
+            max_uses: Some(2),
+            security_descriptor: Some(&administrators),
+        })
+        .await;
+    let first = srvs.share_info(&name, 502).await;
+    let unlimited = srvs.set_share_max_uses(&name, None).await;
+    let secured = srvs.set_share_security(&name, &nobody).await;
+    let second = srvs.share_info(&name, 502).await;
+    let disks = srvs.disk_shares(1).await;
+    if added.is_ok() {
+        srvs.delete_share(&name).await.expect("NetrShareDel");
+    }
+    added.expect("NetrShareAdd at level 502");
+    unlimited.expect("NetrShareSetInfo at level 1006");
+    secured.expect("NetrShareSetInfo at level 1501");
+    let (first, second) = (first.expect("level 502"), second.expect("level 502 again"));
+    assert_eq!((first.max_uses, second.max_uses), (Some(2), Some(UNLIMITED_USES)));
+    // The server may add an owner and flags, but keeps the user of the entry.
+    let has = |found: Option<Vec<u8>>, user: &[u8]| found.is_some_and(|d| d.windows(user.len()).any(|w| w == user));
+    assert!(has(first.security_descriptor, &administrators[36..]));
+    assert!(has(second.security_descriptor, &nobody[36..]));
+    let disks = disks.expect("disk_shares");
+    assert!(disks.iter().any(|s| s.name == name));
+    assert!(disks.iter().all(|s| s.name != "IPC$"));
+
     let info = srvs.server_info().await.expect("NetrServerGetInfo");
     assert_eq!(info.platform_id, 500, "PLATFORM_ID_NT");
     assert!(info.version_major >= 6, "{info:?}");
@@ -156,4 +190,16 @@ async fn shares_server_info_and_time() {
     }
 
     srvs.into_rpc().close().await.unwrap();
+}
+
+/// A self-relative security descriptor that allows everything to one user, given as a binary SID.
+fn descriptor(sid: &[u8]) -> Vec<u8> {
+    let entry = u8::try_from(8 + sid.len()).unwrap();
+    // Revision 1, self-relative with a DACL at 20; no owner, group nor SACL.
+    let mut descriptor = vec![1, 0, 4, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0];
+    // The list with one entry, which allows FILE_ALL_ACCESS.
+    descriptor.extend([2, 0, 8 + entry, 0, 1, 0, 0, 0]);
+    descriptor.extend([0, 0, entry, 0, 0xFF, 1, 0x1F, 0]);
+    descriptor.extend(sid);
+    descriptor
 }

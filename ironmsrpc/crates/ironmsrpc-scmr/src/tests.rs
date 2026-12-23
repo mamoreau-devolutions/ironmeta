@@ -221,3 +221,13 @@ fn service_passwords() {
     ServicePassword(&"x".repeat(257)).encode(None).unwrap_err();
     ServicePassword("a\0b").encode(None).unwrap_err();
 }
+
+#[test]
+fn operations() {
+    let mut all = [SVCCTL_READS, SVCCTL_ACTIONS].concat();
+    all.sort_unstable();
+    // The rest is reserved or only used on the machine itself.
+    let local = [10, 22, 34, 43, 46, 52, 53, 54, 55, 57, 58, 59, 61, 62, 63];
+    let expected: Vec<u16> = (0..=64).filter(|n| !local.contains(n)).collect();
+    assert_eq!(all, expected);
+}

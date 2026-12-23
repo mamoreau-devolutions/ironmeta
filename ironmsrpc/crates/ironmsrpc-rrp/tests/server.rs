@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
@@ -16,9 +16,10 @@ use ironmsrpc_rrp::{
     FileTime, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_CREATE_KEY, OPNUM_BASE_REG_DELETE_KEY,
     OPNUM_BASE_REG_DELETE_VALUE, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_FLUSH_KEY,
     OPNUM_BASE_REG_GET_KEY_SECURITY, OPNUM_BASE_REG_GET_VERSION, OPNUM_BASE_REG_OPEN_KEY,
-    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_LOCAL_MACHINE,
-    OPNUM_OPEN_USERS, RegValue, RegistryClient, RpcSecurityDescriptor, RrpString, SubKey, WINREG, access, disposition,
-    error, key_options, security_information,
+    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_CLASSES_ROOT,
+    OPNUM_OPEN_CURRENT_CONFIG, OPNUM_OPEN_CURRENT_USER, OPNUM_OPEN_LOCAL_MACHINE, OPNUM_OPEN_USERS, RegValue,
+    RegistryClient, RpcSecurityDescriptor, RrpString, SYMBOLIC_LINK_VALUE, SubKey, WINREG, access, disposition, error,
+    key_options, security_information, value_type,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, sspi_binder};
@@ -39,6 +40,16 @@ struct Key {
     name: String,
     /// In creation order: `(name, type, data)`.
     values: Vec<(String, u32, Vec<u8>)>,
+    /// A symbolic link to this path.
+    link: Option<String>,
+}
+
+/// What somebody else does while the subkeys of a key are listed.
+#[derive(Debug, Clone, Default)]
+struct Meanwhile {
+    listed: String,
+    deleted: Vec<String>,
+    created: Vec<(String, String)>,
 }
 
 /// An open key: its path (lowercase, `\`-separated, from the root) and the access it was opened with.
@@ -53,6 +64,14 @@ struct Winreg {
     handles: Mutex<HashMap<Uuid, Handle>>,
     next_handle: AtomicU32,
     calls: AtomicUsize,
+    /// The calls to delete a link, or to set or delete a value of one.
+    link_changes: AtomicU32,
+    meanwhile: Mutex<Option<Meanwhile>>,
+    /// The key that may not be deleted, and the value that may not be written, by their lowercase names.
+    protected_key: Mutex<Option<String>>,
+    protected_value: Mutex<Option<String>>,
+    /// Deleting a value fails.
+    keeps_values: AtomicBool,
 }
 
 fn granted(access: u32, wanted: u32) -> bool {
@@ -70,10 +89,15 @@ impl Winreg {
             handles: Mutex::new(HashMap::new()),
             next_handle: AtomicU32::new(1),
             calls: AtomicUsize::new(0),
+            link_changes: AtomicU32::new(0),
+            meanwhile: Mutex::default(),
+            protected_key: Mutex::default(),
+            protected_value: Mutex::default(),
+            keeps_values: AtomicBool::new(false),
         };
         {
             let mut keys = registry.keys.lock().unwrap();
-            for root in ["HKLM", "HKU"] {
+            for root in ["HKLM", "HKU", "HKCR", "HKCU", "HKCC"] {
                 keys.insert(
                     root.to_lowercase(),
                     Key {
@@ -155,13 +179,15 @@ impl Winreg {
         let key: ContextHandle = d.read_value()?;
         let sub_key = d.read_value::<RrpString>()?.to_string_lossy();
         let mut want_disposition = false;
-        if create {
+        let opens_link = if create {
             let _class: RrpString = d.read_value()?;
             let options: u32 = d.read_value()?;
-            assert_eq!(options, key_options::NON_VOLATILE);
+            assert_eq!(options & !key_options::OPEN_LINK, key_options::NON_VOLATILE);
+            options & key_options::OPEN_LINK != 0
         } else {
-            let _options: u32 = d.read_value()?;
-        }
+            let options: u32 = d.read_value()?;
+            options & key_options::OPEN_LINK != 0
+        };
         let wanted: u32 = d.read_value()?;
         if create {
             let security: Option<u32> = d.read_value()?;
@@ -176,6 +202,8 @@ impl Winreg {
                     .split('\\')
                     .filter(|p| !p.is_empty())
                     .fold(path.clone(), |full, part| format!("{full}\\{}", part.to_lowercase()));
+                let target = keys.get(&full).and_then(|k| k.link.clone()).filter(|_| !opens_link);
+                let full = target.unwrap_or(full);
                 if keys.contains_key(&full) {
                     Ok((full, disposition::OPENED_EXISTING_KEY))
                 } else if !create {
@@ -247,7 +275,18 @@ impl Winreg {
         let _name: RrpString = d.read_value()?;
         let class: Option<RrpString> = d.read_value()?;
         let time: Option<FileTime> = d.read_value()?;
-        let keys = self.keys.lock().unwrap();
+        let mut keys = self.keys.lock().unwrap();
+        let path = self.handle(&key).map(|(path, _)| path).unwrap_or_default();
+        if index == 1 {
+            let mut meanwhile = self.meanwhile.lock().unwrap();
+            if let Some(change) = meanwhile.take_if(|m| m.listed == path) {
+                keys.retain(|k, _| !change.deleted.contains(k));
+                for (parent, name) in &change.created {
+                    Self::insert(&mut keys, parent, name);
+                }
+            }
+        }
+        let is_deleted = !keys.contains_key(&path);
         let child = self.handle(&key).and_then(|(path, granted_access)| {
             if granted(granted_access, access::KEY_ENUMERATE_SUB_KEYS) {
                 Self::children(&keys, &path).get(index as usize).cloned()
@@ -266,7 +305,12 @@ impl Winreg {
                 e.write_value(&RrpString::default()).unwrap();
                 e.write_value(&class).unwrap();
                 e.write_value(&time).unwrap();
-                e.write_value(&error::NO_MORE_ITEMS).unwrap();
+                e.write_value(&if is_deleted {
+                    error::KEY_DELETED
+                } else {
+                    error::NO_MORE_ITEMS
+                })
+                .unwrap();
             }
         }
         Ok(())
@@ -339,11 +383,19 @@ impl Winreg {
         let result = match self.handle(&key) {
             None => INVALID_HANDLE,
             Some((_, granted_access)) if !granted(granted_access, access::KEY_SET_VALUE) => error::ACCESS_DENIED,
+            Some(_) if self.protected_value.lock().unwrap().as_deref() == Some(name.to_lowercase().as_str()) => {
+                error::ACCESS_DENIED
+            }
             Some((path, _)) => {
                 let mut keys = self.keys.lock().unwrap();
-                let values = &mut keys.get_mut(&path).unwrap().values;
+                let key = keys.get_mut(&path).unwrap();
+                if key.link.is_some() {
+                    self.link_changes.fetch_add(1, Ordering::SeqCst);
+                }
+                let values = &mut key.values;
                 match values.iter_mut().find(|v| v.0.eq_ignore_ascii_case(&name)) {
-                    Some(v) => *v = (name, value_type, data),
+                    // The case that is there stays.
+                    Some(v) => (v.1, v.2) = (value_type, data),
                     None => values.push((name, value_type, data)),
                 }
                 error::SUCCESS
@@ -364,8 +416,13 @@ impl Winreg {
             Some((_, granted_access)) if value && !granted(granted_access, access::KEY_SET_VALUE) => {
                 error::ACCESS_DENIED
             }
+            Some(_) if value && self.keeps_values.load(Ordering::SeqCst) => error::ACCESS_DENIED,
             Some((path, _)) if value => {
-                let values = &mut keys.get_mut(&path).unwrap().values;
+                let key = keys.get_mut(&path).unwrap();
+                if key.link.is_some() {
+                    self.link_changes.fetch_add(1, Ordering::SeqCst);
+                }
+                let values = &mut key.values;
                 let before = values.len();
                 values.retain(|v| !v.0.eq_ignore_ascii_case(&name));
                 if values.len() < before {
@@ -375,9 +432,17 @@ impl Winreg {
                 }
             }
             Some((path, _)) => {
-                let target = format!("{path}\\{}", name.to_lowercase());
+                assert!(!name.is_empty(), "the key of the handle itself");
+                let mut target = format!("{path}\\{}", name.to_lowercase());
+                // As Windows does: it follows a link, and does not find one without a target.
+                if let Some(link) = keys.get(&target).and_then(|k| k.link.clone()) {
+                    self.link_changes.fetch_add(1, Ordering::SeqCst);
+                    target = link;
+                }
                 if !keys.contains_key(&target) {
                     error::FILE_NOT_FOUND
+                } else if self.protected_key.lock().unwrap().as_ref() == Some(&target) {
+                    error::ACCESS_DENIED
                 } else if !Self::children(&keys, &target).is_empty() {
                     // A key with subkeys is not deleted.
                     error::ACCESS_DENIED
@@ -424,10 +489,20 @@ impl Winreg {
         let mut e = NdrEncoder::new(syntax);
         let status_of = |known: bool| if known { error::SUCCESS } else { INVALID_HANDLE };
         match opnum {
-            OPNUM_OPEN_LOCAL_MACHINE | OPNUM_OPEN_USERS => {
+            OPNUM_OPEN_CLASSES_ROOT
+            | OPNUM_OPEN_CURRENT_USER
+            | OPNUM_OPEN_CURRENT_CONFIG
+            | OPNUM_OPEN_LOCAL_MACHINE
+            | OPNUM_OPEN_USERS => {
                 let _server: Option<u16> = d.read_value()?;
                 let wanted: u32 = d.read_value()?;
-                let root = if opnum == OPNUM_OPEN_USERS { "hku" } else { "hklm" };
+                let root = match opnum {
+                    OPNUM_OPEN_CLASSES_ROOT => "hkcr",
+                    OPNUM_OPEN_CURRENT_USER => "hkcu",
+                    OPNUM_OPEN_CURRENT_CONFIG => "hkcc",
+                    OPNUM_OPEN_USERS => "hku",
+                    _ => "hklm",
+                };
                 e.write_value(&self.open_handle(root.to_owned(), wanted)).unwrap();
                 e.write_value(&error::SUCCESS).unwrap();
             }
@@ -622,6 +697,15 @@ async fn winreg_against_the_test_server() {
         let hku = reg.open_users(access::KEY_READ).await.unwrap();
         assert_eq!(names(reg.sub_keys(&hku).await.unwrap()), [".DEFAULT"]);
         reg.close_key(&hku).await.unwrap();
+        for root in [
+            reg.open_classes_root(access::KEY_READ).await,
+            reg.open_current_user(access::KEY_READ).await,
+            reg.open_current_config(access::KEY_READ).await,
+        ] {
+            let root = root.unwrap();
+            assert!(reg.sub_keys(&root).await.unwrap().is_empty());
+            reg.close_key(&root).await.unwrap();
+        }
         reg.into_rpc().close().await.unwrap();
     }
     assert!(winreg.handles.lock().unwrap().is_empty(), "every handle closed");
@@ -680,4 +764,265 @@ async fn a_server_that_always_wants_more() {
         .expect("the client gives up");
     assert_eq!(status_of(error.unwrap_err()), error::INSUFFICIENT_BUFFER);
     assert!(service.calls.load(Ordering::Relaxed) < 30);
+}
+
+/// A client of `winreg`, and `SOFTWARE` opened.
+async fn software(
+    winreg: &Arc<Winreg>,
+    ndr64: bool,
+) -> (
+    RegistryClient<StreamTransport<DuplexStream>>,
+    ContextHandle,
+    ContextHandle,
+) {
+    let services = Services::new(vec![Arc::clone(winreg) as Arc<dyn Service>]);
+    let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+    let binder = Binder::new(BindConfig::new(vec![WINREG]).with_ndr64(ndr64)).unwrap();
+    let reg = RegistryClient::new(RpcClient::bind(server.connect_in_memory(), binder).await.unwrap());
+    let hklm = reg.open_local_machine(access::MAXIMUM_ALLOWED).await.unwrap();
+    let software = reg.open_key(&hklm, "SOFTWARE", access::MAXIMUM_ALLOWED).await.unwrap();
+    (reg, hklm, software)
+}
+
+impl Winreg {
+    /// `HKLM\SOFTWARE\Tree`, with subkeys at three levels, and `HKLM\SOFTWARE\Target`.
+    fn plant(&self) {
+        let mut keys = self.keys.lock().unwrap();
+        for path in [
+            "Tree\\A\\1",
+            "Tree\\A\\2",
+            "Tree\\A\\3\\Deep",
+            "Tree\\B",
+            "Tree\\C",
+            "Target",
+        ] {
+            Self::insert(&mut keys, "hklm\\software", path);
+        }
+    }
+
+    /// A link at `path` under `HKLM\SOFTWARE`, to a key beside it.
+    fn plant_link(&self, path: &str, target: &str) {
+        let mut keys = self.keys.lock().unwrap();
+        let (link, _) = Self::insert(&mut keys, "hklm\\software", path);
+        let data = format!(r"\Registry\Machine\SOFTWARE\{target}");
+        let data = data.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let link = keys.get_mut(&link).unwrap();
+        link.link = Some(format!("hklm\\software\\{}", target.to_lowercase()));
+        link.values = vec![(SYMBOLIC_LINK_VALUE.to_owned(), value_type::LINK, data)];
+    }
+
+    /// The keys under `HKLM\SOFTWARE\Tree`, and it.
+    fn tree(&self) -> Vec<String> {
+        let keys = self.keys.lock().unwrap();
+        keys.keys()
+            .filter_map(|k| k.strip_prefix("hklm\\software\\"))
+            .filter(|k| k.starts_with("tree"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.keys.lock().unwrap().contains_key(path)
+    }
+
+    fn open_handles(&self) -> usize {
+        self.handles.lock().unwrap().len()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_a_tree() {
+    for ndr64 in [false, true] {
+        let winreg = Arc::new(Winreg::new());
+        let (reg, _, software) = software(&winreg, ndr64).await;
+        winreg.plant();
+        reg.delete_tree(&software, "tree").await.unwrap();
+        assert_eq!(winreg.tree(), [""; 0]);
+        assert!(winreg.has("hklm\\software\\target"));
+        assert_eq!(winreg.open_handles(), 2, "handles left open");
+
+        // No name, or one that the server would read as none: nothing is sent.
+        let calls = winreg.calls.load(Ordering::SeqCst);
+        for path in ["", "\\", "Tree\\", "\\Tree", "a\\\\b", "\0Tree"] {
+            let refused = reg.delete_tree(&software, path).await;
+            assert!(matches!(refused, Err(Error::Protocol(_))), "{path:?}: {refused:?}");
+        }
+        assert_eq!(winreg.calls.load(Ordering::SeqCst), calls);
+        let missing = reg.delete_tree(&software, "Nope").await.unwrap_err();
+        assert_eq!(status_of(missing), error::FILE_NOT_FOUND);
+    }
+}
+
+/// A link is neither followed nor changed, and no call that could do so is sent for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_with_a_link() {
+    for ndr64 in [false, true] {
+        // The key to delete, the link that stops it, and what is left: the last subkeys go first.
+        for (path, link, left) in [
+            ("Tree", r"Tree\Link", 9),
+            ("Tree", r"Tree\0Link", 2),
+            ("Tree", r"Tree\B\Link", 8),
+            (r"Tree\Link", r"Tree\Link", 9),
+        ] {
+            for target in ["Target", "Nowhere"] {
+                let winreg = Arc::new(Winreg::new());
+                let (reg, _, software) = software(&winreg, ndr64).await;
+                winreg.plant();
+                winreg.plant_link(link, target);
+                let full = format!("hklm\\software\\{}", link.to_lowercase());
+                let before = winreg.keys.lock().unwrap()[&full].values.clone();
+                let result = reg.delete_tree(&software, path).await;
+                let expected = format!("{link} is a symbolic link");
+                assert!(
+                    matches!(&result, Err(Error::Protocol(reason)) if reason.starts_with(&expected)),
+                    "{result:?}"
+                );
+                assert_eq!(winreg.link_changes.load(Ordering::SeqCst), 0);
+                assert!(winreg.has("hklm\\software\\target"));
+                assert_eq!(winreg.tree().len(), left, "{:?}", winreg.tree());
+                assert_eq!(winreg.keys.lock().unwrap()[&full].values, before);
+                assert_eq!(winreg.open_handles(), 2, "handles left open");
+            }
+        }
+
+        // One without its value looks like a key: the server does not find it, but it is there.
+        let winreg = Arc::new(Winreg::new());
+        let (reg, _, software) = software(&winreg, ndr64).await;
+        winreg.plant_link(r"Tree\Link", "Nowhere");
+        let full = "hklm\\software\\tree\\link";
+        winreg.keys.lock().unwrap().get_mut(full).unwrap().values.clear();
+        let result = reg.delete_tree(&software, "Tree").await;
+        assert!(
+            matches!(&result, Err(Error::Protocol(reason)) if reason.starts_with(r"Tree\Link is")),
+            "{result:?}"
+        );
+        assert!(winreg.has(full));
+        assert_eq!(winreg.open_handles(), 2, "handles left open");
+
+        // Opened itself, or followed.
+        winreg.plant();
+        winreg.plant_link(r"Tree\Link", "Target");
+        let options = key_options::OPEN_LINK;
+        let link = reg.open_key_with_options(&software, r"Tree\Link", options, access::KEY_READ);
+        let link = link.await.unwrap();
+        let target = reg.query_value_data(&link, SYMBOLIC_LINK_VALUE).await.unwrap();
+        assert_eq!(target.value_type, value_type::LINK);
+        reg.close_key(&link).await.unwrap();
+        let followed = reg.open_key(&software, r"Tree\Link", access::KEY_READ).await.unwrap();
+        assert!(reg.values(&followed).await.unwrap().is_empty());
+        reg.close_key(&followed).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_a_tree_that_changes() {
+    let winreg = Arc::new(Winreg::new());
+    let (reg, _, software) = software(&winreg, false).await;
+    let paths = |names: &[&str]| -> Vec<String> { names.iter().map(|n| format!("hklm\\software\\{n}")).collect() };
+
+    // Somebody deletes the first subkey during the listing, which then misses the next one, and creates another.
+    for listed in ["tree", "tree\\a"] {
+        winreg.plant();
+        *winreg.meanwhile.lock().unwrap() = Some(Meanwhile {
+            listed: format!("hklm\\software\\{listed}"),
+            deleted: paths(&["tree\\a", "tree\\a\\1", "tree\\a\\2", "tree\\a\\3", "tree\\a\\3\\deep"]),
+            created: vec![("hklm\\software\\tree".to_owned(), "0New\\Child".to_owned())],
+        });
+        reg.delete_tree(&software, "Tree").await.unwrap();
+        assert!(winreg.meanwhile.lock().unwrap().is_none(), "{listed}");
+        assert_eq!(winreg.tree(), [""; 0]);
+        assert_eq!(winreg.open_handles(), 2);
+    }
+
+    // A key that the server does not delete ends it, and what is above stays.
+    winreg.plant();
+    *winreg.protected_key.lock().unwrap() = Some("hklm\\software\\tree\\a\\2".to_owned());
+    let refused = reg.delete_tree(&software, "Tree").await.unwrap_err();
+    assert_eq!(status_of(refused), error::ACCESS_DENIED);
+    assert!(winreg.has("hklm\\software\\tree\\a\\2"));
+    assert_eq!(winreg.open_handles(), 2, "handles left open");
+}
+
+/// 512 levels are deleted; a server that has a subkey in every key does not keep the client for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_a_deep_tree() {
+    let winreg = Arc::new(Winreg::new());
+    let (reg, _, software) = software(&winreg, false).await;
+    let deep = |levels: usize| vec!["tree"; levels].join("\\");
+    Winreg::insert(&mut winreg.keys.lock().unwrap(), "hklm\\software", &deep(512));
+    reg.delete_tree(&software, "tree").await.unwrap();
+    assert_eq!(winreg.tree(), [""; 0]);
+
+    Winreg::insert(&mut winreg.keys.lock().unwrap(), "hklm\\software", &deep(513));
+    let refused = reg.delete_tree(&software, "tree").await;
+    assert!(matches!(refused, Err(Error::Protocol(_))), "{refused:?}");
+    assert_eq!(winreg.open_handles(), 2, "handles left open");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_a_value() {
+    for ndr64 in [false, true] {
+        let winreg = Arc::new(Winreg::new());
+        let (reg, _, software) = software(&winreg, ndr64).await;
+        let names = || -> Vec<String> {
+            let keys = winreg.keys.lock().unwrap();
+            let values = keys["hklm\\software\\contoso\\app"].values.iter();
+            values.map(|v| v.0.clone()).collect()
+        };
+        let rights = access::KEY_QUERY_VALUE | access::KEY_SET_VALUE;
+        let app = reg.open_key(&software, "Contoso\\App", rights).await.unwrap();
+
+        // The type and the bytes stay, also those of a string without terminator.
+        let odd = RegValue::Other {
+            value_type: value_type::EXPAND_SZ,
+            data: vec![b'a', 0, b'b'],
+        };
+        reg.set_value(&app, "Odd", &odd).await.unwrap();
+        reg.rename_value(&app, "odd", "Strange").await.unwrap();
+        let data = reg.query_value_data(&app, "Strange").await.unwrap();
+        assert_eq!((data.value_type, data.data.as_slice()), (2, &[b'a', 0, b'b'][..]));
+        reg.rename_value(&app, "Blob", "Large").await.unwrap();
+        assert_eq!(reg.query_value(&app, "Large").await.unwrap(), RegValue::Binary(blob()));
+        let before = ["", "Version", "InstallDir", "Count", "Big", "Paths", "Strange", "Large"];
+        assert_eq!(names(), before);
+
+        let exists = reg.rename_value(&app, "Count", "VERSION").await.unwrap_err();
+        assert_eq!(status_of(exists), error::ALREADY_EXISTS);
+        let missing = reg.rename_value(&app, "Nope", "New").await.unwrap_err();
+        assert_eq!(status_of(missing), error::FILE_NOT_FOUND);
+        let calls = winreg.calls.load(Ordering::SeqCst);
+        reg.rename_value(&app, "Count", "Count").await.unwrap();
+        assert!(matches!(
+            reg.rename_value(&app, "Count", "a\0b").await,
+            Err(Error::Protocol(_))
+        ));
+        assert_eq!(winreg.calls.load(Ordering::SeqCst), calls);
+
+        // The old value cannot be deleted: there are not two of them.
+        winreg.keeps_values.store(true, Ordering::SeqCst);
+        let refused = reg.rename_value(&app, "Count", "COUNT").await.unwrap_err();
+        assert_eq!(status_of(refused), error::ACCESS_DENIED);
+        winreg.keeps_values.store(false, Ordering::SeqCst);
+        reg.delete_value(&app, "ironmsrpc-rename-0").await.unwrap();
+        assert_eq!(names(), before);
+
+        // Only the case changes, and the name of a copy is taken.
+        reg.set_value(&app, "IronMsrpc-Rename-0", &RegValue::Dword(1))
+            .await
+            .unwrap();
+        reg.rename_value(&app, "Count", "COUNT").await.unwrap();
+        reg.delete_value(&app, "ironmsrpc-rename-0").await.unwrap();
+        assert_eq!(names().last().unwrap(), "COUNT");
+        assert_eq!(names().len(), before.len());
+        assert_eq!(reg.query_value(&app, "count").await.unwrap(), RegValue::Dword(42));
+
+        // The value cannot be written again: its copy is what is left of it.
+        *winreg.protected_value.lock().unwrap() = Some("count".to_owned());
+        let refused = reg.rename_value(&app, "COUNT", "Count").await.unwrap_err();
+        assert_eq!(status_of(refused), error::ACCESS_DENIED);
+        let copy = reg.query_value(&app, "ironmsrpc-rename-0").await.unwrap();
+        assert_eq!(copy, RegValue::Dword(42));
+        reg.close_key(&app).await.unwrap();
+        assert_eq!(winreg.open_handles(), 2);
+    }
 }

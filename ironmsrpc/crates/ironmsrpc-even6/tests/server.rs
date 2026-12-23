@@ -23,6 +23,9 @@ const EVENTS: usize = 5;
 #[derive(Default)]
 struct EventLog {
     open: Mutex<Vec<(ContextHandle, usize)>>,
+    /// The channels cleared, and the files made.
+    cleared: Mutex<Vec<String>>,
+    files: Mutex<Vec<String>>,
 }
 
 impl EventLog {
@@ -35,6 +38,16 @@ impl EventLog {
         };
         open.push((handle, 0));
         handle
+    }
+
+    /// Makes a file, or tells why not.
+    fn save(&self, path: &str) -> u32 {
+        let mut files = self.files.lock().unwrap();
+        if files.iter().any(|f| f == path) {
+            return error::FILE_EXISTS;
+        }
+        files.push(path.to_owned());
+        0
     }
 }
 
@@ -103,6 +116,45 @@ impl Service for EventLog {
                 e.write_value(&Some(vec![ironmsrpc_even6::QueryChannelInfo { name: path, status: 0 }]))
                     .unwrap();
                 e.write_value(&no_info).unwrap();
+                e.write_value(&result).unwrap();
+            }
+            4 => {
+                assert_eq!(stub, []);
+                e.write_value(&self.open()).unwrap();
+                e.write_value(&0u32).unwrap();
+            }
+            6 | 7 => {
+                find(d.read_value().map_err(malformed)?)?;
+                let mut info = no_info;
+                let result = if opnum == 6 {
+                    let channel: WideString = d.read_value().map_err(malformed)?;
+                    let backup: Option<WideString> = d.read_value().map_err(malformed)?;
+                    let flags: u32 = d.read_value().map_err(malformed)?;
+                    assert_eq!(flags, 0);
+                    let saved = backup.map_or(0, |path| self.save(&path.0));
+                    match (channel.0.as_str(), saved) {
+                        ("System", 0) => {
+                            self.cleared.lock().unwrap().push(channel.0);
+                            0
+                        }
+                        ("System", refused) => refused,
+                        _ => error::CHANNEL_NOT_FOUND,
+                    }
+                } else {
+                    let path: Option<WideString> = d.read_value().map_err(malformed)?;
+                    let query: WideString = d.read_value().map_err(malformed)?;
+                    let backup: WideString = d.read_value().map_err(malformed)?;
+                    let flags: u32 = d.read_value().map_err(malformed)?;
+                    assert_eq!((path, flags), (Some(WideString::from("System")), 0x1001));
+                    if query.0 == "[" {
+                        // Only the structure has the error.
+                        info = [error::INVALID_QUERY, 0, 0];
+                        0
+                    } else {
+                        self.save(&backup.0)
+                    }
+                };
+                e.write_value(&info).unwrap();
                 e.write_value(&result).unwrap();
             }
             2 | 11 => {
@@ -271,5 +323,43 @@ async fn read_events() {
         assert!(matches!(help, Err(Error::Protocol(_))));
         client.close_publisher(publisher).await.unwrap();
         assert_eq!(log.open.lock().unwrap().len(), 0, "handles left open");
+    }
+}
+
+#[tokio::test]
+async fn clear_and_export() {
+    let status_of = |result: Result<(), Error>| match result {
+        Err(Error::Status { status, .. }) => status,
+        other => panic!("{other:?}"),
+    };
+    for ndr64 in [false, true] {
+        let log = Arc::new(EventLog::default());
+        let services = Services::new(vec![Arc::clone(&log) as Arc<dyn Service>]);
+        let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+        let binder = Binder::new(BindConfig::new(vec![EVENT_SERVICE]).with_ndr64(ndr64)).unwrap();
+        let client = EventServiceClient::new(RpcClient::bind(server.connect_in_memory(), binder).await.unwrap());
+
+        let flags = query_flags::TOLERATE_QUERY_ERRORS;
+        client
+            .export_log(Some("System"), "*", r"C:\a.evtx", flags)
+            .await
+            .unwrap();
+        let exists = client.export_log(Some("System"), "*", r"C:\a.evtx", flags).await;
+        assert_eq!(status_of(exists), error::FILE_EXISTS);
+        // The return value is a success, and the structure beside it has the error.
+        let wrong = client.export_log(Some("System"), "[", r"C:\b.evtx", flags).await;
+        assert_eq!(status_of(wrong), error::INVALID_QUERY);
+
+        let exists = client.clear_log("System", Some(r"C:\a.evtx")).await;
+        assert_eq!(status_of(exists), error::FILE_EXISTS);
+        client.clear_log("System", Some("")).await.unwrap_err();
+        let unknown = client.clear_log("Nope", None).await;
+        assert_eq!(status_of(unknown), error::CHANNEL_NOT_FOUND);
+        assert!(log.cleared.lock().unwrap().is_empty());
+        client.clear_log("System", Some(r"C:\b.evtx")).await.unwrap();
+        client.clear_log("System", None).await.unwrap();
+        assert_eq!(*log.cleared.lock().unwrap(), ["System", "System"]);
+        assert_eq!(*log.files.lock().unwrap(), [r"C:\a.evtx", r"C:\b.evtx"]);
+        assert_eq!(log.open.lock().unwrap().len(), 0, "control handles left open");
     }
 }

@@ -23,4 +23,7 @@ The firewall of Windows blocks `WindowsShutdown`, unless its rules "Remote Shutd
 needs SMB. Windows registers the TCP endpoint under an object UUID (`WINDOWS_SHUTDOWN_OBJECT`), without which the
 endpoint mapper does not find it; [MS-RSP] does not mention it.
 
+The protocol has no way to document an unexpected shutdown, which `shutdown /e` does on Windows: that is not a call of
+[MS-RSP].
+
 [MS-RSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rsp/

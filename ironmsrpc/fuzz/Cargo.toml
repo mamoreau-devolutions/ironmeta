@@ -25,6 +25,7 @@ ironmsrpc-dcom = { path = "../crates/ironmsrpc-dcom" }
 ironmsrpc-drsr = { path = "../crates/ironmsrpc-drsr" }
 ironmsrpc-dssp = { path = "../crates/ironmsrpc-dssp" }
 ironmsrpc-even = { path = "../crates/ironmsrpc-even" }
+ironmsrpc-even6 = { path = "../crates/ironmsrpc-even6" }
 ironmsrpc-lsa = { path = "../crates/ironmsrpc-lsa" }
 ironmsrpc-nrpc = { path = "../crates/ironmsrpc-nrpc" }
 ironmsrpc-rprn = { path = "../crates/ironmsrpc-rprn" }

@@ -1,10 +1,13 @@
 //! Live tests against a Windows server; one of them creates and deletes a demand-start service named
-//! `ironmsrpc-test-<pid>` that never runs. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! `ironmsrpc-test-<pid>` that never runs, another one a service `ironmsrpc-restart-<pid>` that runs the program of the
+//! RPC locator, which Windows has and which does nothing. They do nothing unless `IRONMSRPC_TEST_SERVER`,
 //! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The TCP test also needs
 //! `IRONMSRPC_TEST_SCMR_TCP=1`: Windows Firewall blocks svcctl's dynamic port unless the "Remote Service
 //! Management (RPC)" rule is enabled.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::Duration;
 
 use ironmsrpc_scmr::{
     ConfigInfo, NewService, SVCCTL, ScmClient, ServiceConfigChange, access, control, current_state, error,
@@ -270,6 +273,70 @@ async fn create_control_and_delete_over_named_pipe() {
         ),
         "{gone:?}"
     );
+    scm.close(&manager).await.expect("close the manager");
+    scm.into_rpc().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_over_named_pipe() {
+    let Some((server, user, password)) = settings() else {
+        return;
+    };
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let binder = ironmsrpc_tokio::connector::Binder::new(BindConfig::new(vec![SVCCTL])).unwrap();
+    let scm = ScmClient::new(
+        RpcClient::connect_pipe(&ipc, ironmsrpc_scmr::PIPE, binder)
+            .await
+            .expect("bind svcctl"),
+    );
+    let manager = scm
+        .open_sc_manager(access::SC_MANAGER_CONNECT | access::SC_MANAGER_CREATE_SERVICE)
+        .await
+        .expect("ROpenSCManagerW");
+    let name = format!("ironmsrpc-restart-{}", std::process::id());
+    let service = scm
+        .create_service(
+            &manager,
+            &NewService {
+                service_name: &name,
+                display_name: Some("ironmsrpc live test"),
+                service_type: service_type::WIN32_OWN_PROCESS,
+                start_type: start_type::DEMAND_START,
+                error_control: error_control::IGNORE,
+                binary_path_name: r"%SystemRoot%\System32\locator.exe",
+                service_start_name: None,
+                password: None,
+            },
+            access::SERVICE_ALL_ACCESS,
+        )
+        .await
+        .expect("RCreateServiceW");
+
+    let time = Duration::from_secs(60);
+    let started = scm.restart_service(&manager, &name, time).await;
+    let first = scm.query_status_process(&service).await;
+    let restarted = scm.restart_service(&manager, &name, time).await;
+    let second = scm.query_status_process(&service).await;
+    let stopped = scm.stop_with_dependents(&manager, &name, time).await;
+    let status = scm.wait_for_state(&service, current_state::STOPPED, time).await;
+    // Delete first, so that a failed check leaves nothing behind.
+    scm.delete_service(&service).await.expect("RDeleteService");
+    scm.close(&service).await.expect("close the new service");
+
+    started.expect("the first start");
+    restarted.expect("restart");
+    assert!(stopped.expect("stop").is_empty());
+    status.expect("stopped");
+    let (first, second) = (first.expect("status"), second.expect("status"));
+    assert_eq!(second.status.current_state, current_state::RUNNING);
+    assert_ne!(first.process_id, second.process_id);
     scm.close(&manager).await.expect("close the manager");
     scm.into_rpc().close().await.unwrap();
 }

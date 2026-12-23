@@ -8,12 +8,12 @@ use crate::stubs::{
     KeyInfo, OPNUM_BASE_REG_CLOSE_KEY, OPNUM_BASE_REG_CREATE_KEY, OPNUM_BASE_REG_DELETE_KEY,
     OPNUM_BASE_REG_DELETE_VALUE, OPNUM_BASE_REG_ENUM_KEY, OPNUM_BASE_REG_ENUM_VALUE, OPNUM_BASE_REG_FLUSH_KEY,
     OPNUM_BASE_REG_GET_KEY_SECURITY, OPNUM_BASE_REG_GET_VERSION, OPNUM_BASE_REG_OPEN_KEY,
-    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_LOCAL_MACHINE,
-    OPNUM_OPEN_USERS, RegValue, SubKey, ValueData, WINREG, create_key_response, create_key_stub, enum_key_response,
-    enum_key_stub, enum_value_response, enum_value_stub, error, error_response, get_key_security_response,
-    get_key_security_stub, get_version_response, key_and_name_stub, key_response, key_stub, open_key_stub,
-    open_root_stub, query_info_key_response, query_info_key_stub, query_value_response, query_value_stub,
-    set_value_stub,
+    OPNUM_BASE_REG_QUERY_INFO_KEY, OPNUM_BASE_REG_QUERY_VALUE, OPNUM_BASE_REG_SET_VALUE, OPNUM_OPEN_CLASSES_ROOT,
+    OPNUM_OPEN_CURRENT_CONFIG, OPNUM_OPEN_CURRENT_USER, OPNUM_OPEN_LOCAL_MACHINE, OPNUM_OPEN_USERS, RegValue, SubKey,
+    ValueData, WINREG, create_key_response, create_key_stub, enum_key_response, enum_key_stub, enum_value_response,
+    enum_value_stub, error, error_response, get_key_security_response, get_key_security_stub, get_version_response,
+    key_and_name_stub, key_response, key_stub, open_key_with_options_stub, open_root_stub, query_info_key_response,
+    query_info_key_stub, query_value_response, query_value_stub, set_value_stub,
 };
 
 /// The first room for value data; calls grow it to what the server asks for.
@@ -82,10 +82,42 @@ impl<T: Transport> RegistryClient<T> {
         self.open_root("OpenUsers", OPNUM_OPEN_USERS, desired_access).await
     }
 
+    /// `OpenClassesRoot`: `HKEY_CLASSES_ROOT`.
+    pub async fn open_classes_root(&self, desired_access: u32) -> Result<ContextHandle> {
+        self.open_root("OpenClassesRoot", OPNUM_OPEN_CLASSES_ROOT, desired_access)
+            .await
+    }
+
+    /// `OpenCurrentUser`: `HKEY_CURRENT_USER`, that of the account of the connection.
+    pub async fn open_current_user(&self, desired_access: u32) -> Result<ContextHandle> {
+        self.open_root("OpenCurrentUser", OPNUM_OPEN_CURRENT_USER, desired_access)
+            .await
+    }
+
+    /// `OpenCurrentConfig`: `HKEY_CURRENT_CONFIG`.
+    pub async fn open_current_config(&self, desired_access: u32) -> Result<ContextHandle> {
+        self.open_root("OpenCurrentConfig", OPNUM_OPEN_CURRENT_CONFIG, desired_access)
+            .await
+    }
+
     /// `BaseRegOpenKey`: the subkey at `path` (with `\` separators) under `key`.
     pub async fn open_key(&self, key: &ContextHandle, path: &str, desired_access: u32) -> Result<ContextHandle> {
+        self.open_key_with_options(key, path, 0, desired_access).await
+    }
+
+    /// `BaseRegOpenKey` with [`key_options`](crate::key_options):
+    /// [`OPEN_LINK`](crate::key_options::OPEN_LINK) opens a symbolic link itself.
+    pub async fn open_key_with_options(
+        &self,
+        key: &ContextHandle,
+        path: &str,
+        options: u32,
+        desired_access: u32,
+    ) -> Result<ContextHandle> {
         let (syntax, stub) = self
-            .call(OPNUM_BASE_REG_OPEN_KEY, |s| open_key_stub(s, key, path, desired_access))
+            .call(OPNUM_BASE_REG_OPEN_KEY, |s| {
+                open_key_with_options_stub(s, key, path, options, desired_access)
+            })
             .await?;
         let (key, status) = key_response(syntax, &stub)?;
         check("BaseRegOpenKey", status)?;
@@ -179,7 +211,7 @@ impl<T: Transport> RegistryClient<T> {
         Ok(self.query_value_data(key, name).await?.value())
     }
 
-    /// `BaseRegCreateKey`: opens `path` under `key`, creating the missing keys with `options` (a
+    /// `BaseRegCreateKey`: opens `path` under `key`, creating the missing keys with `options` (of
     /// [`key_options`](crate::key_options)); the key and the [`disposition`](crate::disposition). `key` needs
     /// [`KEY_CREATE_SUB_KEY`](crate::access::KEY_CREATE_SUB_KEY).
     pub async fn create_key(
@@ -199,7 +231,9 @@ impl<T: Transport> RegistryClient<T> {
         Ok((key, disposition.unwrap_or_default()))
     }
 
-    /// `BaseRegDeleteKey`: deletes the subkey `name` of `key`, which must have no subkeys of its own.
+    /// `BaseRegDeleteKey`: deletes the subkey `name` of `key`, which must have no subkeys of its own
+    /// ([`delete_tree`](Self::delete_tree) deletes them too). The
+    /// server does not delete a symbolic link by its name: it looks for the target.
     pub async fn delete_key(&self, key: &ContextHandle, name: &str) -> Result<()> {
         let (syntax, stub) = self
             .call(OPNUM_BASE_REG_DELETE_KEY, |s| key_and_name_stub(s, key, name))

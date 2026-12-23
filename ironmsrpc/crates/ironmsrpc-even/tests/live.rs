@@ -1,7 +1,9 @@
 //! Live tests against a Windows server over the `eventlog` named pipe; they write one information event of
 //! the source `ironmsrpc-test` to the Application log. They do nothing unless `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//!
+//! `IRONMSRPC_TEST_EVENT_LOG` names a classic log that a test may clear, such as one made for it: its events are lost.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::print_stdout)]
 
 use ironmsrpc_even::{EVENTLOG, EventLogClient, NewEvent, PIPE, event_type, read_flags};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
@@ -111,5 +113,53 @@ async fn read_the_system_log() {
     assert_eq!(ours.source_name, "ironmsrpc-test");
     assert_eq!(ours.strings[1], "second");
     assert_eq!(ours.data, [1, 2, 3]);
+    log.into_rpc().close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_the_log_of_the_environment() {
+    let (Some(server), Some(user), Some(password), Some(name)) = (
+        env("IRONMSRPC_TEST_SERVER"),
+        env("IRONMSRPC_TEST_USER"),
+        env("IRONMSRPC_TEST_PASSWORD"),
+        env("IRONMSRPC_TEST_EVENT_LOG"),
+    ) else {
+        return;
+    };
+    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB connect");
+    let session = client
+        .authenticate(&smb::Credentials::new(user.clone(), password.clone()))
+        .await
+        .expect("SMB session");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let windows = session.tree_connect("ADMIN$").await.expect("ADMIN$");
+    let binder = sspi_binder(
+        BindConfig::new(vec![EVENTLOG]),
+        &Credentials::new(user, password),
+        &format!("host/{server}"),
+    )
+    .unwrap();
+    let log = EventLogClient::new(
+        RpcClient::connect_pipe(&ipc, PIPE, binder)
+            .await
+            .expect("bind eventlog"),
+    );
+    let handle = log.open(&name).await.expect("ElfrOpenELW");
+    let file = format!("ironmsrpc-even-{}.evtx", std::process::id());
+    let path = format!(r"C:\Windows\Temp\{file}");
+    let saved = log.clear(&handle, Some(&path)).await;
+    let count = log.record_count(&handle).await;
+    let again = log.clear(&handle, Some(&path)).await;
+    let removed = windows.remove_file(&format!(r"Temp\{file}")).await;
+    let cleared = log.clear(&handle, None).await;
+    log.close(&handle).await.expect("ElfrCloseEL");
+    saved.expect("ElfrClearELFW with a file");
+    removed.expect("the file that the server made");
+    // The Security log has an event about it.
+    assert!(count.expect("ElfrNumberOfRecords") <= 1);
+    println!("a file that exists: {}", again.expect_err("the file exists"));
+    cleared.expect("ElfrClearELFW");
     log.into_rpc().close().await.unwrap();
 }

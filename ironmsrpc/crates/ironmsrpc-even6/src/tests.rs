@@ -6,8 +6,8 @@ use ironmsrpc_ndr::{NdrSyntax, decode, encode};
 use crate::binxml::file_time;
 use crate::variant::EvtRpcVariantList;
 use crate::{
-    EventRecord, EventSystem, Variant, error, event_values, log_info_response, next_response, parse_binxml,
-    register_log_query_stub,
+    EventRecord, EventSystem, Variant, clear_log_stub, control_response, error, event_values, export_log_stub,
+    log_info_response, next_response, parse_binxml, register_log_query_stub,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -319,4 +319,60 @@ fn a_property_of_a_log() {
     assert_eq!(response(0x0D).unwrap(), (Some(1), 0));
     assert_eq!(response(0x0A).unwrap(), (Some(0x0909_0909_0000_0001), 0));
     assert!(response(0x01).is_err());
+}
+
+#[test]
+fn clear_and_export_a_log() {
+    let control = ironmsrpc_ndr::ContextHandle {
+        attributes: 0,
+        uuid: ironmsrpc_core::Uuid::new(7, 0, 0, [0; 8]),
+    };
+    let string = |text: &str| -> Vec<u8> {
+        let units: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let count = u8::try_from(units.len() / 2).unwrap();
+        [&[count, 0, 0, 0, 0, 0, 0, 0, count, 0, 0, 0], &units[..]].concat()
+    };
+    let handle = [&[0, 0, 0, 0, 7][..], &[0; 15]].concat();
+
+    let stub = clear_log_stub(NdrSyntax::Ndr20, &control, "Log", None).unwrap();
+    // No file, no flags.
+    assert_eq!(stub, [&handle[..], &string("Log"), &[0; 8]].concat());
+    let stub = clear_log_stub(NdrSyntax::Ndr20, &control, "Log", Some("C:\\a")).unwrap();
+    let expected = [&handle[..], &string("Log"), &[0, 0, 2, 0], &string("C:\\a"), &[0; 6]].concat();
+    assert_eq!(stub, expected);
+
+    let stub = export_log_stub(NdrSyntax::Ndr20, &control, Some("Log"), "*", "C:\\abc", 0x1001).unwrap();
+    let expected = [
+        &handle[..],
+        &[0, 0, 2, 0],
+        &string("Log"),
+        &string("*"),
+        &string("C:\\abc"),
+        &[0, 0, 1, 0x10, 0, 0],
+    ]
+    .concat();
+    assert_eq!(stub, expected);
+
+    // The counts, the pointer and what is after it are aligned to 8.
+    let stub = clear_log_stub(NdrSyntax::Ndr64, &control, "Log", Some("C:\\a")).unwrap();
+    assert_eq!(&stub[24..32], &[4, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&stub[56..72], &[0, 0, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0]);
+    let stub = export_log_stub(NdrSyntax::Ndr64, &control, None, "*", "C:\\a", 2).unwrap();
+    assert_eq!(&stub[24..40], &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(&stub[stub.len() - 4..], &[2, 0, 0, 0]);
+
+    // The server would clear the log without a copy.
+    for path in ["", "C:\\a\0b"] {
+        assert!(clear_log_stub(NdrSyntax::Ndr20, &control, "Log", Some(path)).is_err());
+        assert!(export_log_stub(NdrSyntax::Ndr20, &control, None, "*", path, 1).is_err());
+    }
+    let response = [&handle[..], &[5, 0, 0, 0]].concat();
+    assert_eq!(control_response(NdrSyntax::Ndr20, &response).unwrap(), (control, 5));
+}
+
+#[test]
+fn operations() {
+    let mut all = [crate::EVENT_SERVICE_READS, crate::EVENT_SERVICE_ACTIONS].concat();
+    all.sort_unstable();
+    assert_eq!(all, (0..=28).collect::<Vec<u16>>());
 }

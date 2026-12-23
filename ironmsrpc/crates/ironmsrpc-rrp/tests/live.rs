@@ -1,5 +1,5 @@
-//! Live tests against a Windows server over the `winreg` named pipe; they write only to a volatile key,
-//! `HKLM\SOFTWARE\ironmsrpc-test-<pid>`, which they delete. They do nothing unless
+//! Live tests against a Windows server over the `winreg` named pipe; they write only to volatile keys,
+//! `HKLM\SOFTWARE\ironmsrpc-test-<pid>` and one whose name goes on after it, which they delete. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -8,7 +8,8 @@ use ironmsrpc_rrp::{
     PIPE, RegValue, RegistryClient, WINREG, access, disposition, error, key_options, security_information,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
-use ironmsrpc_tokio::{Error, RpcClient, smb};
+use ironmsrpc_tokio::ndr::ContextHandle;
+use ironmsrpc_tokio::{Error, RpcClient, Transport, smb};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
@@ -191,6 +192,51 @@ async fn read_and_write_the_registry() {
         "{gone:?}"
     );
 
+    // The other roots.
+    for root in [
+        reg.open_classes_root(access::KEY_READ).await,
+        reg.open_current_user(access::KEY_READ).await,
+        reg.open_current_config(access::KEY_READ).await,
+    ] {
+        let root = root.expect("a root");
+        assert!(!reg.sub_keys(&root).await.expect("BaseRegEnumKey").is_empty());
+        reg.close_key(&root).await.expect("close");
+    }
+
+    // A tree of keys, and a value with another name. No symbolic link: the protocol could not delete it.
+    let rights = access::KEY_CREATE_SUB_KEY;
+    let software = reg
+        .open_key(&hklm, "SOFTWARE", rights)
+        .await
+        .expect("SOFTWARE for writing");
+    let tree = format!("{name}-tree");
+    let planted = plant(&reg, &software, &tree).await;
+    let deleted = reg.delete_tree(&software, &tree).await;
+    let left = reg.open_key(&software, &tree, access::KEY_READ).await;
+    reg.close_key(&software).await.expect("close");
+    planted.expect("the keys to delete");
+    deleted.expect("delete_tree");
+    left.expect_err("the tree is deleted");
+
     reg.close_key(&hklm).await.expect("close");
     reg.into_rpc().close().await.unwrap();
+}
+
+/// Creates the key `tree` with subkeys and a value that is renamed twice. They are volatile.
+async fn plant<T: Transport>(reg: &RegistryClient<T>, software: &ContextHandle, tree: &str) -> Result<(), Error> {
+    let rights = access::KEY_READ | access::KEY_SET_VALUE;
+    for path in [r"A\1", r"A\2\Deep", "B"] {
+        let (key, _) = reg
+            .create_key(software, &format!(r"{tree}\{path}"), key_options::VOLATILE, rights)
+            .await?;
+        reg.close_key(&key).await?;
+    }
+    let key = reg.open_key(software, tree, rights).await?;
+    reg.set_value(&key, "Old", &RegValue::Dword(7)).await?;
+    reg.rename_value(&key, "Old", "New").await?;
+    reg.rename_value(&key, "New", "NEW").await?;
+    let values = reg.values(&key).await?;
+    reg.close_key(&key).await?;
+    assert_eq!(values, [(String::from("NEW"), RegValue::Dword(7))]);
+    Ok(())
 }

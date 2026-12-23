@@ -1,6 +1,6 @@
 //! The stubs of the `IEventService` calls ([MS-EVEN6] 3.1.4).
 
-use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, Uuid};
+use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, Uuid};
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct};
 use ironmsrpc_pdu::SyntaxId;
 
@@ -21,7 +21,10 @@ pub const EVENT_SERVICE: SyntaxId = SyntaxId::new(
 
 pub const OPNUM_REGISTER_REMOTE_SUBSCRIPTION: u16 = 0;
 pub const OPNUM_REMOTE_SUBSCRIPTION_NEXT: u16 = 2;
+pub const OPNUM_REGISTER_CONTROLLABLE_OPERATION: u16 = 4;
 pub const OPNUM_REGISTER_LOG_QUERY: u16 = 5;
+pub const OPNUM_CLEAR_LOG: u16 = 6;
+pub const OPNUM_EXPORT_LOG: u16 = 7;
 pub const OPNUM_MESSAGE_RENDER: u16 = 9;
 pub const OPNUM_MESSAGE_RENDER_DEFAULT: u16 = 10;
 pub const OPNUM_QUERY_NEXT: u16 = 11;
@@ -42,7 +45,7 @@ pub const MAX_RECORDS: u32 = 1024;
 /// The largest message, in bytes.
 pub const MAX_MESSAGE: u32 = 2 * 1024 * 1024;
 
-/// How a query reads its log, and from which end.
+/// How a query or an export reads its log, and from which end.
 pub mod query_flags {
     /// The path is the name of a channel.
     pub const CHANNEL_PATH: u32 = 0x0001;
@@ -117,6 +120,7 @@ pub mod error {
     pub const SUCCESS: u32 = 0;
     pub const FILE_NOT_FOUND: u32 = 2;
     pub const ACCESS_DENIED: u32 = 5;
+    pub const FILE_EXISTS: u32 = 80;
     pub const INVALID_PARAMETER: u32 = 87;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
     /// The end of the results.
@@ -339,10 +343,64 @@ pub fn query_seek_stub(
     Ok(e.into_inner())
 }
 
-/// `EvtRpcQuerySeek` response.
+/// The response of `EvtRpcQuerySeek`, `EvtRpcClearLog` and `EvtRpcExportLog`.
 pub fn info_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(RpcInfo, u32)> {
     let mut d = NdrDecoder::new(syntax, stub);
     Ok((d.read_value()?, d.read_value()?))
+}
+
+/// `EvtRpcRegisterControllableOperation` response: the control handle that `EvtRpcClearLog` and `EvtRpcExportLog` need,
+/// and the Win32 error. The request is empty.
+pub fn control_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(ContextHandle, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    Ok((d.read_value()?, d.read_value()?))
+}
+
+/// The path of a file that the server makes: it would take an empty one for none, and stop reading at a null character.
+fn new_file(path: &str) -> EncodeResult<WideString> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(EncodeError::invalid_field(
+            "BackupPath",
+            "path",
+            "is empty or has a null character".to_owned(),
+        ));
+    }
+    Ok(WideString::from(path))
+}
+
+/// `EvtRpcClearLog` request. `backup` is the path of a file that the server makes of the channel first, and which must
+/// not exist. An empty one, which the server would take for none, is refused here.
+pub fn clear_log_stub(
+    syntax: NdrSyntax,
+    control: &ContextHandle,
+    channel: &str,
+    backup: Option<&str>,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(control)?;
+    e.write_value(&WideString::from(channel))?;
+    e.write_value(&backup.map(new_file).transpose()?)?;
+    e.write_value(&0u32)?;
+    Ok(e.into_inner())
+}
+
+/// `EvtRpcExportLog` request: the events of `path` that `query` selects, for the new file `backup` of the server.
+/// `flags` are [`query_flags`] without an order; `path` may be `None` when a structured query names the logs.
+pub fn export_log_stub(
+    syntax: NdrSyntax,
+    control: &ContextHandle,
+    path: Option<&str>,
+    query: &str,
+    backup: &str,
+    flags: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(control)?;
+    e.write_value(&path.map(WideString::from))?;
+    e.write_value(&WideString::from(query))?;
+    e.write_value(&new_file(backup)?)?;
+    e.write_value(&flags)?;
+    Ok(e.into_inner())
 }
 
 /// The request of a method that takes a handle (`EvtRpcClose`, `EvtRpcCancel`).

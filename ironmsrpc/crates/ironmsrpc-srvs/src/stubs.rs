@@ -1,6 +1,6 @@
 //! The stubs of the srvsvc methods this crate implements ([MS-SRVS] 3.1.4).
 
-use ironmsrpc_core::{DecodeResult, EncodeResult, Uuid};
+use ironmsrpc_core::{DecodeResult, EncodeError, EncodeResult, Uuid};
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder, NdrSyntax, WideString, ndr_struct, ndr_union};
 use ironmsrpc_pdu::SyntaxId;
 
@@ -38,6 +38,9 @@ pub mod share_type {
     /// The bits of the type itself, without the flags.
     pub const MASK: u32 = 0x0000_00FF;
 }
+
+/// The maximum of uses of a share without limit.
+pub const UNLIMITED_USES: u32 = u32::MAX;
 
 /// Win32 errors the methods return.
 pub mod error {
@@ -82,6 +85,24 @@ ndr_struct! {
 }
 
 ndr_struct! {
+    /// `SHARE_INFO_502_I`, which needs administrative rights.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ShareInfo502 {
+        pub netname: Option<WideString>,
+        pub share_type: u32,
+        pub remark: Option<WideString>,
+        pub permissions: u32,
+        pub max_uses: u32,
+        pub current_uses: u32,
+        pub path: Option<WideString>,
+        pub passwd: Option<WideString>,
+        /// `shi502_reserved`: the length of the security descriptor.
+        pub security_descriptor_length: u32,
+        pub security_descriptor: Option<Vec<u8>>,
+    }
+}
+
+ndr_struct! {
     /// `SHARE_INFO_1_CONTAINER`.
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct ShareInfo1Container {
@@ -99,12 +120,22 @@ ndr_struct! {
     }
 }
 
+ndr_struct! {
+    /// `SHARE_INFO_502_CONTAINER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ShareInfo502Container {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<ShareInfo502>>,
+    }
+}
+
 ndr_union! {
     /// The arms of `SHARE_ENUM_UNION` this crate handles.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ShareEnumUnion: u32 {
         1 => Level1(Option<ShareInfo1Container>),
         2 => Level2(Option<ShareInfo2Container>),
+        502 => Level502(Option<ShareInfo502Container>),
     }
 }
 
@@ -129,6 +160,7 @@ ndr_union! {
     pub enum ShareInfoUnion: u32 {
         1 => Level1(Option<ShareInfo1>),
         2 => Level2(Option<ShareInfo2>),
+        502 => Level502(Option<ShareInfo502>),
     }
 }
 
@@ -186,23 +218,31 @@ ndr_struct! {
     }
 }
 
-/// A share, from level 1 or level 2.
+/// A share, from level 1, 2 or 502.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Share {
     pub name: String,
     /// A [`share_type`] with its flags.
     pub share_type: u32,
     pub remark: String,
-    /// The local path, current and maximum uses: level 2 only.
+    /// The local path, current and maximum uses ([`UNLIMITED_USES`] for no limit): levels 2 and 502 only.
     pub path: Option<String>,
     pub current_uses: Option<u32>,
     pub max_uses: Option<u32>,
+    /// The self-relative security descriptor, which says who may use the share: level 502 only, and `None` there too if
+    /// the server gives none.
+    pub security_descriptor: Option<Vec<u8>>,
 }
 
 impl Share {
     /// Whether this is an administrative share (`C$`, `ADMIN$`, `IPC$`).
     pub fn is_special(&self) -> bool {
         self.share_type & share_type::SPECIAL != 0
+    }
+
+    /// Whether this is a directory, with or without flags: `C$` and `ADMIN$` are too.
+    pub fn is_disk(&self) -> bool {
+        self.share_type & share_type::MASK == share_type::DISKTREE
     }
 }
 
@@ -230,11 +270,26 @@ impl From<ShareInfo2> for Share {
             path: s.path.map(|p| p.0),
             current_uses: Some(s.current_uses),
             max_uses: Some(s.max_uses),
+            security_descriptor: None,
         }
     }
 }
 
-/// `NetrShareEnum` request at level 1 or 2.
+impl From<ShareInfo502> for Share {
+    fn from(s: ShareInfo502) -> Self {
+        Self {
+            name: string(s.netname),
+            share_type: s.share_type,
+            remark: string(s.remark),
+            path: s.path.map(|p| p.0),
+            current_uses: Some(s.current_uses),
+            max_uses: Some(s.max_uses),
+            security_descriptor: s.security_descriptor,
+        }
+    }
+}
+
+/// `NetrShareEnum` request at level 1, 2 or 502.
 pub fn share_enum_stub(
     syntax: NdrSyntax,
     level: u32,
@@ -243,6 +298,7 @@ pub fn share_enum_stub(
 ) -> EncodeResult<Vec<u8>> {
     let share_info = match level {
         2 => ShareEnumUnion::Level2(Some(ShareInfo2Container::default())),
+        502 => ShareEnumUnion::Level502(Some(ShareInfo502Container::default())),
         _ => ShareEnumUnion::Level1(Some(ShareInfo1Container::default())),
     };
     let mut e = NdrEncoder::new(syntax);
@@ -283,6 +339,12 @@ impl ShareEnumResponse {
                 .into_iter()
                 .map(Share::from)
                 .collect(),
+            ShareEnumUnion::Level502(c) => c
+                .and_then(|c| c.buffer)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Share::from)
+                .collect(),
         };
         Ok(Self {
             shares,
@@ -293,7 +355,7 @@ impl ShareEnumResponse {
     }
 }
 
-/// `NetrShareGetInfo` request at level 1 or 2.
+/// `NetrShareGetInfo` request at level 1, 2 or 502.
 pub fn share_get_info_stub(syntax: NdrSyntax, name: &str, level: u32) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(&None::<WideString>)?;
@@ -309,6 +371,7 @@ pub fn share_get_info_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(
     let share = match info {
         ShareInfoUnion::Level1(s) => s.map(Share::from),
         ShareInfoUnion::Level2(s) => s.map(Share::from),
+        ShareInfoUnion::Level502(s) => s.map(Share::from),
     };
     Ok((share, d.read_value()?))
 }
@@ -697,10 +760,49 @@ pub fn share_add_stub(syntax: NdrSyntax, name: &str, path: &str, remark: &str) -
         share_type: share_type::DISKTREE,
         remark: Some(WideString::from(remark)),
         permissions: 0,
-        max_uses: u32::MAX,
+        max_uses: UNLIMITED_USES,
         current_uses: 0,
         path: Some(WideString::from(path)),
         passwd: None,
+    })))?;
+    e.write_value(&Some(0u32))?;
+    Ok(e.into_inner())
+}
+
+/// A directory of the server to share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NewShare<'a> {
+    pub name: &'a str,
+    /// The local path of the directory, which must exist.
+    pub path: &'a str,
+    pub remark: &'a str,
+    /// How many users may connect at once; `None` for no limit.
+    pub max_uses: Option<u32>,
+    /// Who may use the share, as a self-relative security descriptor; `None` for the default of the server.
+    pub security_descriptor: Option<&'a [u8]>,
+}
+
+fn length(bytes: &[u8]) -> EncodeResult<u32> {
+    u32::try_from(bytes.len())
+        .map_err(|_| EncodeError::invalid_field("SecurityDescriptor", "length", "above 32 bits".to_owned()))
+}
+
+/// `NetrShareAdd` request at level 502.
+pub fn share_add_502_stub(syntax: NdrSyntax, share: &NewShare<'_>) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&None::<WideString>)?;
+    e.write_value(&502u32)?;
+    e.write_value(&ShareInfoUnion::Level502(Some(ShareInfo502 {
+        netname: Some(WideString::from(share.name)),
+        share_type: share_type::DISKTREE,
+        remark: Some(WideString::from(share.remark)),
+        permissions: 0,
+        max_uses: share.max_uses.unwrap_or(UNLIMITED_USES),
+        current_uses: 0,
+        path: Some(WideString::from(share.path)),
+        passwd: None,
+        security_descriptor_length: length(share.security_descriptor.unwrap_or_default())?,
+        security_descriptor: share.security_descriptor.map(<[u8]>::to_vec),
     })))?;
     e.write_value(&Some(0u32))?;
     Ok(e.into_inner())
@@ -752,11 +854,31 @@ ndr_struct! {
     }
 }
 
+ndr_struct! {
+    /// `SHARE_INFO_1006`: how many users may connect at once.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ShareInfo1006 {
+        pub max_uses: u32,
+    }
+}
+
+ndr_struct! {
+    /// `SHARE_INFO_1501_I`: who may use a share.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ShareInfo1501 {
+        /// `shi1501_reserved`: the length of the security descriptor.
+        pub security_descriptor_length: u32,
+        pub security_descriptor: Option<Vec<u8>>,
+    }
+}
+
 ndr_union! {
-    /// The arm of `SHARE_INFO` this crate writes with `NetrShareSetInfo`.
+    /// The arms of `SHARE_INFO` this crate writes with `NetrShareSetInfo`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ShareInfoUpdate: u32 {
         1004 => Remark(Option<ShareInfo1004>),
+        1006 => MaxUses(Option<ShareInfo1006>),
+        1501 => Security(Option<ShareInfo1501>),
     }
 }
 
@@ -768,13 +890,33 @@ impl Default for ShareInfoUpdate {
 
 /// `NetrShareSetInfo` request at level 1004: the share's new remark.
 pub fn share_set_remark_stub(syntax: NdrSyntax, name: &str, remark: &str) -> EncodeResult<Vec<u8>> {
+    let update = ShareInfoUpdate::Remark(Some(ShareInfo1004 {
+        remark: Some(WideString::from(remark)),
+    }));
+    share_set_info_stub(syntax, name, 1004, &update)
+}
+
+/// `NetrShareSetInfo` request at level 1006: how many users may connect at once, [`UNLIMITED_USES`] for no limit.
+pub fn share_set_max_uses_stub(syntax: NdrSyntax, name: &str, max_uses: u32) -> EncodeResult<Vec<u8>> {
+    let update = ShareInfoUpdate::MaxUses(Some(ShareInfo1006 { max_uses }));
+    share_set_info_stub(syntax, name, 1006, &update)
+}
+
+/// `NetrShareSetInfo` request at level 1501: the share's new security descriptor, self-relative.
+pub fn share_set_security_stub(syntax: NdrSyntax, name: &str, descriptor: &[u8]) -> EncodeResult<Vec<u8>> {
+    let update = ShareInfoUpdate::Security(Some(ShareInfo1501 {
+        security_descriptor_length: length(descriptor)?,
+        security_descriptor: Some(descriptor.to_vec()),
+    }));
+    share_set_info_stub(syntax, name, 1501, &update)
+}
+
+fn share_set_info_stub(syntax: NdrSyntax, name: &str, level: u32, update: &ShareInfoUpdate) -> EncodeResult<Vec<u8>> {
     let mut e = NdrEncoder::new(syntax);
     e.write_value(&None::<WideString>)?;
     e.write_value(&WideString::from(name))?;
-    e.write_value(&1004u32)?;
-    e.write_value(&ShareInfoUpdate::Remark(Some(ShareInfo1004 {
-        remark: Some(WideString::from(remark)),
-    })))?;
+    e.write_value(&level)?;
+    e.write_value(update)?;
     e.write_value(&Some(0u32))?;
     Ok(e.into_inner())
 }

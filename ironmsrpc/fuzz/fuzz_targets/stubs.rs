@@ -16,7 +16,7 @@ fuzz_target!(|input: &[u8]| {
         u32::MAX >> (options >> 3)
     };
     let sids = [RpcSid::new(5, vec![32, 544]), RpcSid::new(5, vec![18])];
-    match which % 145 {
+    match which % 149 {
         0 => drop(ironmsrpc_drsr::bind_response(syntax, data)),
         1 => drop(ironmsrpc_drsr::unbind_response(syntax, data)),
         2 => drop(ironmsrpc_drsr::crack_names_response(syntax, data)),
@@ -162,6 +162,10 @@ fuzz_target!(|input: &[u8]| {
         142 => drop(ironmsrpc_tsts::UserToken::from_buffer(data)),
         143 => drop(ironmsrpc_tsts::WinStationRemoteAddress::from_buffer(data)),
         144 => drop(ironmsrpc_tsts::SessionId::read_all(data, count)),
+        145 => drop(ironmsrpc_even::status_response(syntax, data)),
+        146 => drop(ironmsrpc_even6::control_response(syntax, data)),
+        147 => drop(ironmsrpc_even6::info_response(syntax, data)),
+        148 => drop(ironmsrpc_srvs::ShareEnumResponse::from_stub(syntax, data)),
         _ => {}
     }
 });

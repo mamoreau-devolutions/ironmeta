@@ -12,11 +12,11 @@ use ironmsrpc_ndr::{DecodeError, NdrDecoder, NdrEncoder, NdrSyntax, WideString};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_srvs::{
-    OPNUM_FILE_CLOSE, OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_DEL, OPNUM_SESSION_ENUM, OPNUM_SHARE_ADD,
-    OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC, ServerInfo101,
-    ServerInfoUnion, SessionEnumStruct, SessionEnumUnion, SessionInfo10, SessionInfo10Container, ShareEnumStruct,
-    ShareEnumUnion, ShareInfo1, ShareInfo1Container, ShareInfo2, ShareInfo2Container, ShareInfoUnion, ShareInfoUpdate,
-    SrvsClient, TimeOfDay, error, share_type,
+    NewShare, OPNUM_FILE_CLOSE, OPNUM_REMOTE_TOD, OPNUM_SERVER_GET_INFO, OPNUM_SESSION_DEL, OPNUM_SESSION_ENUM,
+    OPNUM_SHARE_ADD, OPNUM_SHARE_DEL, OPNUM_SHARE_ENUM, OPNUM_SHARE_GET_INFO, OPNUM_SHARE_SET_INFO, SRVSVC,
+    ServerInfo101, ServerInfoUnion, SessionEnumStruct, SessionEnumUnion, SessionInfo10, SessionInfo10Container,
+    ShareEnumStruct, ShareEnumUnion, ShareInfo1, ShareInfo1Container, ShareInfo2, ShareInfo2Container, ShareInfo502,
+    ShareInfo502Container, ShareInfoUnion, ShareInfoUpdate, SrvsClient, TimeOfDay, UNLIMITED_USES, error, share_type,
 };
 use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
 
@@ -32,15 +32,17 @@ fn text(s: Option<WideString>) -> String {
 }
 
 struct Srvsvc {
-    shares: Mutex<Vec<ShareInfo2>>,
+    shares: Mutex<Vec<ShareInfo502>>,
     enum_calls: AtomicUsize,
     /// `NetrShareEnum` gives its first page again and again.
     stuck: AtomicBool,
+    /// `NetrShareEnum` is refused.
+    is_closed: AtomicBool,
 }
 
 impl Srvsvc {
     fn new() -> Self {
-        let share = |name: &str, share_type: u32, remark: &str, path: &str| ShareInfo2 {
+        let share = |name: &str, share_type: u32, remark: &str, path: &str| ShareInfo502 {
             netname: wide(name),
             share_type,
             remark: wide(remark),
@@ -49,6 +51,8 @@ impl Srvsvc {
             current_uses: 1,
             path: wide(path),
             passwd: None,
+            security_descriptor_length: 0,
+            security_descriptor: None,
         };
         Self {
             shares: Mutex::new(vec![
@@ -70,6 +74,7 @@ impl Srvsvc {
             ]),
             enum_calls: AtomicUsize::new(0),
             stuck: AtomicBool::new(false),
+            is_closed: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +97,15 @@ impl Srvsvc {
         let request: ShareEnumStruct = d.read_value()?;
         let _max_length: u32 = d.read_value()?;
         let mut resume: Option<u32> = d.read_value()?;
+        if self.is_closed.load(Ordering::SeqCst) {
+            // The structure goes back as it came.
+            let mut e = NdrEncoder::new(syntax);
+            e.write_value(&request).unwrap();
+            e.write_value(&0u32).unwrap();
+            e.write_value(&resume).unwrap();
+            e.write_value(&error::ACCESS_DENIED).unwrap();
+            return Ok(e.into_inner());
+        }
         let stuck = self.stuck.load(Ordering::SeqCst);
         if stuck {
             resume = Some(0);
@@ -105,6 +119,10 @@ impl Srvsvc {
         let count = u32::try_from(page.len()).unwrap();
         let share_info = match request.share_info {
             ShareEnumUnion::Level2(_) => ShareEnumUnion::Level2(Some(ShareInfo2Container {
+                entries_read: count,
+                buffer: Some(page.into_iter().map(level2).collect()),
+            })),
+            ShareEnumUnion::Level502(_) => ShareEnumUnion::Level502(Some(ShareInfo502Container {
                 entries_read: count,
                 buffer: Some(page),
             })),
@@ -125,7 +143,7 @@ impl Srvsvc {
         Ok(e.into_inner())
     }
 
-    fn find(&self, name: &str) -> Option<ShareInfo2> {
+    fn find(&self, name: &str) -> Option<ShareInfo502> {
         let shares = self.shares.lock().unwrap();
         shares
             .iter()
@@ -140,7 +158,8 @@ impl Srvsvc {
         let level: u32 = d.read_value()?;
         let mut e = NdrEncoder::new(syntax);
         match (self.find(&name.0), level) {
-            (Some(share), 2) => e.write_value(&ShareInfoUnion::Level2(Some(share))).unwrap(),
+            (Some(share), 2) => e.write_value(&ShareInfoUnion::Level2(Some(level2(share)))).unwrap(),
+            (Some(share), 502) => e.write_value(&ShareInfoUnion::Level502(Some(share))).unwrap(),
             (Some(share), 1) => e.write_value(&ShareInfoUnion::Level1(Some(level1(share)))).unwrap(),
             (Some(_), _) => {
                 e.write_value(&ShareInfoUnion::Level1(None)).unwrap();
@@ -163,9 +182,22 @@ impl Srvsvc {
         let _level: u32 = d.read_value()?;
         let info: ShareInfoUnion = d.read_value()?;
         let _parm_err: Option<u32> = d.read_value()?;
-        let ShareInfoUnion::Level2(Some(share)) = info else {
-            return Ok(parm_err_response(syntax, error::INVALID_LEVEL));
+        let share = match info {
+            ShareInfoUnion::Level2(Some(share)) => ShareInfo502 {
+                netname: share.netname,
+                share_type: share.share_type,
+                remark: share.remark,
+                permissions: share.permissions,
+                max_uses: share.max_uses,
+                current_uses: share.current_uses,
+                path: share.path,
+                ..ShareInfo502::default()
+            },
+            ShareInfoUnion::Level502(Some(share)) => share,
+            _ => return Ok(parm_err_response(syntax, error::INVALID_LEVEL)),
         };
+        assert_eq!(share.share_type, share_type::DISKTREE);
+        assert_descriptor(share.security_descriptor_length, share.security_descriptor.as_deref());
         let result = if self.find(&text(share.netname.clone())).is_some() {
             error::DUPLICATE_SHARE
         } else {
@@ -180,7 +212,7 @@ impl Srvsvc {
         let _server: Option<WideString> = d.read_value()?;
         let name: WideString = d.read_value()?;
         let _level: u32 = d.read_value()?;
-        let ShareInfoUpdate::Remark(info) = d.read_value()?;
+        let update: ShareInfoUpdate = d.read_value()?;
         let _parm_err: Option<u32> = d.read_value()?;
         let mut shares = self.shares.lock().unwrap();
         let result = match shares
@@ -188,7 +220,16 @@ impl Srvsvc {
             .find(|s| text(s.netname.clone()).eq_ignore_ascii_case(&name.0))
         {
             Some(share) => {
-                share.remark = info.and_then(|i| i.remark);
+                match update {
+                    ShareInfoUpdate::Remark(info) => share.remark = info.and_then(|i| i.remark),
+                    ShareInfoUpdate::MaxUses(info) => share.max_uses = info.unwrap().max_uses,
+                    ShareInfoUpdate::Security(info) => {
+                        let info = info.unwrap();
+                        assert_descriptor(info.security_descriptor_length, info.security_descriptor.as_deref());
+                        share.security_descriptor_length = info.security_descriptor_length;
+                        share.security_descriptor = info.security_descriptor;
+                    }
+                }
                 error::SUCCESS
             }
             None => error::NET_NAME_NOT_FOUND,
@@ -319,12 +360,29 @@ impl Srvsvc {
     }
 }
 
-fn level1(s: ShareInfo2) -> ShareInfo1 {
+fn level1(s: ShareInfo502) -> ShareInfo1 {
     ShareInfo1 {
         netname: s.netname,
         share_type: s.share_type,
         remark: s.remark,
     }
+}
+
+fn level2(s: ShareInfo502) -> ShareInfo2 {
+    ShareInfo2 {
+        netname: s.netname,
+        share_type: s.share_type,
+        remark: s.remark,
+        permissions: s.permissions,
+        max_uses: s.max_uses,
+        current_uses: s.current_uses,
+        path: s.path,
+        passwd: s.passwd,
+    }
+}
+
+fn assert_descriptor(length: u32, descriptor: Option<&[u8]>) {
+    assert_eq!(length as usize, descriptor.unwrap_or_default().len());
 }
 
 /// The response of `NetrShareAdd` and `NetrShareSetInfo`: `ParmErr`, then the Win32 error.
@@ -451,6 +509,62 @@ async fn srvsvc_against_the_test_server() {
             Err(Error::Status { status, .. }) => assert_eq!(status, error::NET_NAME_NOT_FOUND),
             other => panic!("deleting a missing share: {other:?}"),
         }
+
+        // With a limit and a security descriptor of an odd length, both changed after.
+        let descriptor = [vec![1, 0, 4, 0x80], vec![7; 17]].concat();
+        let share = NewShare {
+            name: "team",
+            path: "D:\\team",
+            remark: "Team",
+            max_uses: Some(5),
+            security_descriptor: Some(&descriptor),
+        };
+        client.add_share_with(&share).await.unwrap();
+        let team = client.share_info("team", 502).await.unwrap();
+        assert_eq!((team.path.as_deref(), team.max_uses), (Some("D:\\team"), Some(5)));
+        assert_eq!(team.security_descriptor.as_deref(), Some(&descriptor[..]));
+        assert_eq!(client.share_info("team", 2).await.unwrap().security_descriptor, None);
+        client.set_share_max_uses("team", None).await.unwrap();
+        client.set_share_security("team", &descriptor[..20]).await.unwrap();
+        // The others have no descriptor.
+        let shares = client.disk_shares(502).await.unwrap();
+        let names: Vec<&str> = shares.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ADMIN$", "C$", "data", "team"]);
+        assert!(shares[1].is_special() && !shares[2].is_special());
+        assert_eq!(shares[2].security_descriptor, None);
+        assert_eq!(shares[3].security_descriptor.as_deref(), Some(&descriptor[..20]));
+        assert_eq!(shares[3].max_uses, Some(UNLIMITED_USES));
+        // An empty descriptor could be taken for one that allows everybody.
+        let open = client.set_share_security("team", &[]).await;
+        assert!(matches!(open, Err(Error::Protocol(_))), "{open:?}");
+        let share = NewShare {
+            security_descriptor: Some(&[]),
+            ..share
+        };
+        let open = client.add_share_with(&share).await;
+        assert!(matches!(open, Err(Error::Protocol(_))), "{open:?}");
+        client.delete_share("team").await.unwrap();
+        for result in [
+            client.set_share_max_uses("team", Some(1)).await,
+            client.set_share_security("team", &descriptor).await,
+        ] {
+            assert!(
+                matches!(result, Err(Error::Status { status, .. }) if status == error::NET_NAME_NOT_FOUND),
+                "{result:?}"
+            );
+        }
+
+        // A refused list says so, at each level.
+        srvsvc.is_closed.store(true, Ordering::SeqCst);
+        for level in [1, 2, 502] {
+            for refused in [client.enum_shares(level).await, client.disk_shares(level).await] {
+                assert!(
+                    matches!(refused, Err(Error::Status { status, .. }) if status == error::ACCESS_DENIED),
+                    "{refused:?}"
+                );
+            }
+        }
+        srvsvc.is_closed.store(false, Ordering::SeqCst);
 
         // Sessions: paged, filtered by user, the caller's name as the server authenticated it.
         let sessions = client.enum_sessions(None, None, 10).await.unwrap();

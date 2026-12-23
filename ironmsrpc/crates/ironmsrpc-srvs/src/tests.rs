@@ -212,3 +212,73 @@ fn share_set_remark() {
     assert_eq!(&stub[..4], &[0; 4]);
     assert_eq!(&stub[20..32], &[0xEC, 3, 0, 0, 0xEC, 3, 0, 0, 0, 0, 2, 0]);
 }
+
+#[test]
+fn share_add_502() {
+    let share = crate::NewShare {
+        name: "s",
+        path: "p",
+        remark: "r",
+        max_uses: None,
+        security_descriptor: Some(&[1, 2, 3]),
+    };
+    let stub = crate::share_add_502_stub(NdrSyntax::Ndr20, &share).unwrap();
+    // No server name, level 502, the discriminant, the referent of SHARE_INFO_502_I.
+    assert_eq!(&stub[..16], &[0, 0, 0, 0, 0xF6, 1, 0, 0, 0xF6, 1, 0, 0, 0, 0, 2, 0]);
+    // netname, type, remark, permissions, max uses, current uses, path, password (null), length, descriptor.
+    assert_eq!(&stub[28..40], &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+    assert_eq!(&stub[44..52], &[0, 0, 0, 0, 3, 0, 0, 0]);
+    assert_ne!(&stub[52..56], &[0; 4]);
+    // Three strings of 16 bytes, then the descriptor: its count, its bytes and the padding; ParmErr.
+    assert_eq!(&stub[104..112], &[3, 0, 0, 0, 1, 2, 3, 0]);
+    assert_eq!(stub.len(), 120);
+
+    let stub = crate::share_add_502_stub(NdrSyntax::Ndr64, &share).unwrap();
+    // Level, discriminant and referents are aligned to 8.
+    assert_eq!(
+        &stub[8..32],
+        &[
+            0xF6, 1, 0, 0, 0, 0, 0, 0, 0xF6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0
+        ]
+    );
+    // The descriptor's length and referent, after 32 + netname, type, remark, three numbers, path, password.
+    assert_eq!(&stub[88..104], &[3, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 2, 0, 0, 0, 0, 0]);
+
+    let without = crate::NewShare {
+        max_uses: Some(9),
+        security_descriptor: None,
+        ..share
+    };
+    let stub = crate::share_add_502_stub(NdrSyntax::Ndr20, &without).unwrap();
+    assert_eq!(&stub[32..36], &[9, 0, 0, 0]);
+    assert_eq!(&stub[48..56], &[0; 8]);
+}
+
+#[test]
+fn share_set_limit_and_security() {
+    let stub = crate::share_set_max_uses_stub(NdrSyntax::Ndr20, "s", 5).unwrap();
+    // After the names: level 1006, the discriminant, the referent, the limit, ParmErr.
+    assert_eq!(&stub[20..36], &[0xEE, 3, 0, 0, 0xEE, 3, 0, 0, 0, 0, 2, 0, 5, 0, 0, 0]);
+    assert_eq!(stub.len(), 44);
+    let stub = crate::share_set_security_stub(NdrSyntax::Ndr20, "s", &[1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(
+        &stub[20..56],
+        &[
+            0xDD, 5, 0, 0, 0xDD, 5, 0, 0, 0, 0, 2, 0, 5, 0, 0, 0, 4, 0, 2, 0, 5, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 8, 0,
+            2, 0
+        ]
+    );
+    let stub = crate::share_set_security_stub(NdrSyntax::Ndr64, "s", &[1]).unwrap();
+    // The name takes 28 bytes from 8, the level is at 36, the discriminant at 40.
+    assert_eq!(&stub[36..44], &[0xDD, 5, 0, 0, 0xDD, 5, 0, 0]);
+    assert_eq!(&stub[56..64], &[1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn operations() {
+    let mut all = [crate::SRVSVC_READS, crate::SRVSVC_ACTIONS].concat();
+    all.sort_unstable();
+    // The rest is reserved or only used on the machine itself.
+    let expected: Vec<u16> = (8..=57).filter(|n| ![29, 42, 47].contains(n)).collect();
+    assert_eq!(all, expected);
+}

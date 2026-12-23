@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials};
 use ironmsrpc_core::{DecodeError, Uuid};
 use ironmsrpc_even::{
-    EVENTLOG, EventLogClient, EventLogRecord, NewEvent, OPNUM_CLOSE_EL, OPNUM_DEREGISTER_EVENT_SOURCE,
-    OPNUM_GET_LOG_INFORMATION, OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD, OPNUM_OPEN_ELW, OPNUM_READ_ELW,
-    OPNUM_REGISTER_EVENT_SOURCE_W, OPNUM_REPORT_EVENT_W, encode_record, event_type, read_flags, status as even_status,
+    EVENTLOG, EventLogClient, EventLogRecord, NewEvent, OPNUM_CLEAR_ELFW, OPNUM_CLOSE_EL,
+    OPNUM_DEREGISTER_EVENT_SOURCE, OPNUM_GET_LOG_INFORMATION, OPNUM_NUMBER_OF_RECORDS, OPNUM_OLDEST_RECORD,
+    OPNUM_OPEN_ELW, OPNUM_READ_ELW, OPNUM_REGISTER_EVENT_SOURCE_W, OPNUM_REPORT_EVENT_W, encode_record, event_type,
+    read_flags, status as even_status,
 };
 use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, RpcSid, RpcUnicodeString, ndr_struct};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
@@ -26,6 +27,8 @@ use tokio::io::DuplexStream;
 const BATCH: usize = 3;
 /// `STATUS_INVALID_HANDLE`.
 const INVALID_HANDLE: u32 = 0xC000_0008;
+/// `STATUS_OBJECT_NAME_COLLISION`.
+const NAME_COLLISION: u32 = 0xC000_0035;
 const TIME_WRITTEN: u32 = 1_766_000_000;
 
 ndr_struct! {
@@ -49,6 +52,8 @@ struct EventLogs {
     logs: Mutex<HashMap<String, Vec<EventLogRecord>>>,
     handles: Mutex<HashMap<Uuid, Handle>>,
     next_handle: AtomicU32,
+    /// The logs saved in files, by path.
+    files: Mutex<HashMap<String, Vec<EventLogRecord>>>,
 }
 
 fn sid() -> RpcSid {
@@ -108,7 +113,31 @@ impl EventLogs {
             ])),
             handles: Mutex::new(HashMap::new()),
             next_handle: AtomicU32::new(1),
+            files: Mutex::default(),
         }
+    }
+
+    fn clear(&self, handle: &ContextHandle, backup: Option<String>) -> u32 {
+        let handles = self.handles.lock().unwrap();
+        let Some(open) = handles.get(&handle.uuid) else {
+            return INVALID_HANDLE;
+        };
+        // This server lets nobody clear the System log.
+        if open.log == "system" {
+            return even_status::ACCESS_DENIED;
+        }
+        let mut logs = self.logs.lock().unwrap();
+        let records = logs.get_mut(&open.log).unwrap();
+        // An empty name is no name.
+        if let Some(path) = backup.filter(|p| !p.is_empty()) {
+            let mut files = self.files.lock().unwrap();
+            if files.contains_key(&path) {
+                return NAME_COLLISION;
+            }
+            files.insert(path, records.clone());
+        }
+        records.clear();
+        even_status::SUCCESS
     }
 
     fn open(&self, log: &str, source: Option<String>) -> ContextHandle {
@@ -298,6 +327,12 @@ impl EventLogs {
                 e.write_value(&value).unwrap();
                 e.write_value(&result).unwrap();
             }
+            OPNUM_CLEAR_ELFW => {
+                let handle: ContextHandle = d.read_value()?;
+                let backup: Option<RpcUnicodeString> = d.read_value()?;
+                let result = self.clear(&handle, backup.and_then(|b| b.0));
+                e.write_value(&result).unwrap();
+            }
             OPNUM_READ_ELW => self.read(&mut d, &mut e)?,
             OPNUM_REPORT_EVENT_W => self.report(&mut d, &mut e)?,
             OPNUM_GET_LOG_INFORMATION => {
@@ -478,6 +513,52 @@ async fn eventlog_against_the_test_server() {
         even.into_rpc().close().await.unwrap();
     }
     assert!(logs.handles.lock().unwrap().is_empty(), "every handle closed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_a_log() {
+    for ndr64 in [false, true] {
+        let logs = Arc::new(EventLogs::new());
+        let services = Services::new(vec![Arc::clone(&logs) as Arc<dyn Service>]);
+        let server = Server::new(services, ConnectionConfig::new(Vec::new()));
+        let binder = Binder::new(BindConfig::new(vec![EVENTLOG]).with_ndr64(ndr64)).unwrap();
+        let even = EventLogClient::new(RpcClient::bind(server.connect_in_memory(), binder).await.unwrap());
+        let app = even.open("Application").await.unwrap();
+
+        // A path that the server would take for none sends nothing.
+        even.clear(&app, Some("")).await.unwrap_err();
+        assert_eq!(even.record_count(&app).await.unwrap(), 8);
+        even.clear(&app, Some(r"C:\Logs\old.evtx")).await.unwrap();
+        assert_eq!(even.record_count(&app).await.unwrap(), 0);
+        assert_eq!(logs.files.lock().unwrap()[r"\??\C:\Logs\old.evtx"].len(), 8);
+
+        // The file exists: the log keeps its events.
+        let source = even.register_event_source("IronTest").await.unwrap();
+        let event = NewEvent {
+            time: TIME_WRITTEN,
+            event_type: event_type::INFORMATION,
+            event_category: 0,
+            event_id: 1,
+            computer_name: "CLIENT01",
+            strings: &[],
+            data: &[],
+        };
+        even.report_event(&source, &event).await.unwrap();
+        even.deregister_event_source(&source).await.unwrap();
+        let exists = even.clear(&app, Some(r"C:\Logs\old.evtx")).await.unwrap_err();
+        assert_eq!(status_of(exists), NAME_COLLISION);
+        assert_eq!(even.record_count(&app).await.unwrap(), 1);
+        even.clear(&app, None).await.unwrap();
+        assert_eq!(even.record_count(&app).await.unwrap(), 0);
+        assert_eq!(logs.files.lock().unwrap().len(), 1);
+        even.close(&app).await.unwrap();
+
+        let system = even.open("System").await.unwrap();
+        let denied = even.clear(&system, None).await.unwrap_err();
+        assert_eq!(status_of(denied), even_status::ACCESS_DENIED);
+        assert_eq!(even.record_count(&system).await.unwrap(), 1);
+        even.close(&system).await.unwrap();
+    }
 }
 
 /// Answers every call with the stub that a function makes of the request, and counts them.

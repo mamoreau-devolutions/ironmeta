@@ -4,21 +4,20 @@ A Rust implementation of MS-RPC: connection-oriented DCE/RPC ([C706]) with the M
 ([MS-RPCE]), following the architecture of [IronRDP]: PDU encoding, NDR marshaling and the association
 sequence are sans-I/O, and the I/O layer is a thin driver on top.
 
-**Status: in progress.** Implemented: byte cursors (`ironmsrpc-core`), NDR20 and NDR64 marshaling
-(`ironmsrpc-ndr`), the connection-oriented PDUs (`ironmsrpc-pdu`) and the association state machine
-(`ironmsrpc-connector`: bind and alter context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos
-and SPNEGO through sspi-rs, packet integrity and privacy with header signing and verification trailers,
-fragmentation and reassembly, and
-an endpoint mapper client) and DCOM (`ironmsrpc-dcom`: object references, activation through
-`IRemoteSCMActivator`, and `IActivation` for servers older than COM 5.6, OXID resolution, `IRemUnknown`), and
-the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint mapper, SMB named pipes through ironsmb, RPC over
-HTTP v2 through an RPC proxy or straight to the server's `ncacn_http` endpoint, and a DCOM client with
-background pinging). The interface crates, read-only except for service management, the registry, scheduled
-tasks, accounts, account rights and shares, are `svcctl` (`ironmsrpc-scmr`), `samr` (`ironmsrpc-samr`), `lsarpc`
-(`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`), `winreg` (`ironmsrpc-rrp`),
-Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`, and `ironmsrpc-even6` for the newer protocol), the task scheduler (`ironmsrpc-tsch`), `drsuapi`
-without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal session enumeration
-(`ironmsrpc-tsts`), printers (`ironmsrpc-rprn`) and remote shutdown (`ironmsrpc-rsp`).
+**Status: in progress.** Implemented: byte cursors (`ironmsrpc-core`), NDR20 and NDR64 marshaling (`ironmsrpc-ndr`), the
+connection-oriented PDUs (`ironmsrpc-pdu`) and the association state machine (`ironmsrpc-connector`: bind and alter
+context, NDR64 preference, bind time feature negotiation, NTLM, Kerberos and SPNEGO through sspi-rs, packet integrity
+and privacy with header signing and verification trailers, fragmentation and reassembly, and an endpoint mapper client)
+and DCOM (`ironmsrpc-dcom`: object references, activation through `IRemoteSCMActivator`, and `IActivation` for servers
+older than COM 5.6, OXID resolution, `IRemUnknown`), and the Tokio driver (`ironmsrpc-tokio`: TCP with the endpoint
+mapper, SMB named pipes through ironsmb, RPC over HTTP v2 through an RPC proxy or straight to the server's `ncacn_http`
+endpoint, and a DCOM client with background pinging). The interface crates, read-only except for service management, the
+registry, scheduled tasks, accounts, account rights, shares and event logs, are `svcctl` (`ironmsrpc-scmr`), `samr`
+(`ironmsrpc-samr`), `lsarpc` (`ironmsrpc-lsa`), `srvsvc` (`ironmsrpc-srvs`), `wkssvc` (`ironmsrpc-wkst`), `winreg`
+(`ironmsrpc-rrp`), Netlogon (`ironmsrpc-nrpc`), `eventlog` (`ironmsrpc-even`, and `ironmsrpc-even6` for the newer
+protocol), the task scheduler (`ironmsrpc-tsch`), `drsuapi` without replication (`ironmsrpc-drsr`), `dssetup`
+(`ironmsrpc-dssp`), terminal session enumeration (`ironmsrpc-tsts`), printers (`ironmsrpc-rprn`) and remote shutdown
+(`ironmsrpc-rsp`).
 
 ## Planned scope
 
@@ -31,8 +30,7 @@ without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal s
   `ncacn_http` ([MS-RPCH])
 - A test server for self-tests, and integration tests against Samba
 - Sign-in as the current Windows user, without a password, on Windows
-- Whole operations over the interfaces that exist: deleting a registry key with its subkeys, restarting a service with
-  those that depend on it, finding accounts by name, clearing event logs, shares with their permissions
+- Whole operations over the interfaces that exist: finding accounts by name
 - New interfaces: DNS server management ([MS-DNSP]), and the server side of the group key service ([MS-GKDI])
 
 ## Testing
@@ -53,45 +51,47 @@ serialization, the activation properties BLOB in both directions and the stubs o
 The live tests of `ironmsrpc-connector` (`tests/live.rs`) run an endpoint mapper lookup against a Windows domain
 controller, without authentication and with NTLM, Kerberos and SPNEGO at each authentication level. Those of
 `ironmsrpc-dcom` call `ServerAlive2`, activate the WMI service (`WbemLevel1Login`), resolve its OXID, and call
-`RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an
-administrator). Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run
-concurrent calls on one sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed,
-past the flow control window), RPC over HTTP v2 through an IIS RPC proxy (`IRONMSRPC_TEST_RPC_PROXY`: plain
-HTTP, NTLM, SPNEGO or Kerberos to the proxy, then a sealed bind to the server, recycling IN channels of 128 KiB;
-with `IRONMSRPC_TEST_RPC_PROXY_HTTPS`, a port, over HTTPS with channel binding, which IIS with Extended
-Protection set to Require accepts while it refuses an unbound client), and the DCOM client: activation (also through `IActivation`), concurrent
-`QueryInterface`, pings (`ComplexPing` then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change,
-query and delete a demand-start service that never runs, and read its DACL and write it back, and enumerate the
-services and query `RpcSs` over the `svcctl` named pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows
-Firewall blocks svcctl's dynamic port unless the "Remote Service Management (RPC)" rule is enabled). Those of
-`ironmsrpc-samr` list the domains, read the password and lockout policies, list the users, groups and aliases of
-the account domain, look names and RIDs up, and read the administrator's information and groups and the members
-of its group and of `Administrators`, and create, change and delete a disabled account `irt<pid>`, an alias it
-joins and leaves, and on a domain controller a global group it joins and leaves, over the `samr` named pipe, and
-those of `ironmsrpc-lsa` grant rights to a SID of no real domain and revoke them, create its account object, set
-its logon rights, read its privileges and delete it, translate a privilege name to its LUID and back, query the
-domain policy and translate names to SIDs and back and read who holds a privilege over the `lsarpc` named pipe,
-and those of `ironmsrpc-srvs` add a share, change its remark and delete it, list the shares, read the server's
-information and clock, and find their own SMB session, open pipe and tree connection over the `srvsvc` named
-pipe. The other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
-`ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports, the domain joined and
-the computer's DNS name, `ironmsrpc-rrp` walks and reads registry keys, reads the security descriptor of
-`HKLM\SOFTWARE` (retrying while RemoteRegistry starts on demand) and writes, reads back and deletes a volatile
-key, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts, `ironmsrpc-even` reads
-the System event log backwards and by seeking and writes an event to the Application log and finds it,
-`ironmsrpc-even6` reads the newest events of every channel with their messages (when the firewall lets it),
-`ironmsrpc-tsch` lists task folders and tasks, reads the definition of each, creates and deletes a folder, and registers,
-disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
-names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the
-machine role, `ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state, and
-`ironmsrpc-rprn` lists the printers, opens each and starts, finds and aborts a document on those that accept
-one. They pass without doing anything unless configured:
+`RemQueryInterface` and `RemRelease` on its exporter, with NTLM (any Windows host where the user is an administrator).
+Those of `ironmsrpc-tokio` map an endpoint over TCP and over the `epmapper` named pipe, and run concurrent calls on one
+sealed connection, RPC over HTTP v2 and v1 to the endpoint mapper's port 593 (sealed, past the flow control window), RPC
+over HTTP v2 through an IIS RPC proxy (`IRONMSRPC_TEST_RPC_PROXY`: plain HTTP, NTLM, SPNEGO or Kerberos to the proxy,
+then a sealed bind to the server, recycling IN channels of 128 KiB; with `IRONMSRPC_TEST_RPC_PROXY_HTTPS`, a port, over
+HTTPS with channel binding, which IIS with Extended Protection set to Require accepts while it refuses an unbound
+client), and the DCOM client: activation (also through `IActivation`), concurrent `QueryInterface`, pings (`ComplexPing`
+then `SimplePing`) and release. Those of `ironmsrpc-scmr` create, change, query and delete a demand-start service that
+never runs, and read its DACL and write it back, and enumerate the services and query `RpcSs` over the `svcctl` named
+pipe, and over TCP when `IRONMSRPC_TEST_SCMR_TCP=1` (Windows Firewall blocks svcctl's dynamic port unless the "Remote
+Service Management (RPC)" rule is enabled), and restart and stop a service that they create over the program of the RPC
+locator. Those of `ironmsrpc-samr` list the domains, read the password and lockout policies, list the users, groups and
+aliases of the account domain, look names and RIDs up, and read the administrator's information and groups and the
+members of its group and of `Administrators`, and create, change and delete a disabled account `irt<pid>`, an alias it
+joins and leaves, and on a domain controller a global group it joins and leaves, over the `samr` named pipe, and those
+of `ironmsrpc-lsa` grant rights to a SID of no real domain and revoke them, create its account object, set its logon
+rights, read its privileges and delete it, translate a privilege name to its LUID and back, query the domain policy and
+translate names to SIDs and back and read who holds a privilege over the `lsarpc` named pipe, and those of
+`ironmsrpc-srvs` add shares, change their remark, permissions and limit of users and delete them, list the shares, read
+the server's information and clock, and find their own SMB session, open pipe and tree connection over the `srvsvc`
+named pipe. The other interface crates test the same way over their named pipe, or over TCP for `ironmsrpc-drsr`:
+`ironmsrpc-wkst` reads the workstation information, the logged-on users, the transports, the domain joined and the
+computer's DNS name, `ironmsrpc-rrp` walks and reads registry keys, reads the security descriptor of `HKLM\SOFTWARE`
+(retrying while RemoteRegistry starts on demand) and writes, reads back and deletes a volatile key, renames a value and
+deletes a tree of keys, `ironmsrpc-nrpc` locates a domain controller and lists the site and domain trusts,
+`ironmsrpc-even` reads the System event log backwards and by seeking and writes an event to the Application log and
+finds it, and clears the log that `IRONMSRPC_TEST_EVENT_LOG` names, `ironmsrpc-even6` reads the newest events of every
+channel with their messages (when the firewall lets it) and exports and clears the log of the same variable,
+`ironmsrpc-tsch` lists task folders and tasks, reads the definition of each, creates and deletes a folder, and
+registers, disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System, `ironmsrpc-drsr` cracks
+names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp` reads the machine role,
+`ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state, and `ironmsrpc-rprn`
+lists the printers, opens each and starts, finds and aborts a document on those that accept one. They pass without doing
+anything unless configured:
 
 | Variable | Value |
 | --- | --- |
 | `IRONMSRPC_TEST_SERVER` | a domain controller's host name or address |
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
 | `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
+| `IRONMSRPC_TEST_EVENT_LOG` | a log that the tests of `ironmsrpc-even` and `ironmsrpc-even6` clear, such as one made for them: its events are lost |
 | `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 | `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA` | a KDC proxy URL (`https://dc.example.com/KdcProxy`) and a file with the root of its certificate: a Kerberos bind through it, trusting only that root |
 | `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT`, `IRONMSRPC_TEST_SERVICE_PASSWORD` | an SPN registered on a domain account (`account@REALM`, AES256 allowed) and its password: the test server, and the proxy in front of Windows, accept Kerberos for it (with the KDC proxy variables) |
@@ -150,15 +150,15 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-proxy` | proxy building blocks: a sans-I/O relay with a filter (allow, deny, rewrite), its Tokio driver, terminate and re-originate with injected credentials |
 | `ironmsrpc-async` | runtime-agnostic client over `futures` I/O (any executor, browser WebSockets), endpoint mapper, RPC over HTTP (direct or through an RPC proxy), JMUX client for Devolutions Gateway |
 | `ironmsrpc-web` | WebAssembly bindings for browsers: binds over a gateway WebSocket or JMUX channel, Kerberos through a KDC proxy with `fetch` |
-| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure (with their account), start, control and delete them, read and write their security |
+| `ironmsrpc-scmr` | [MS-SCMR] `svcctl`: enumerate and query services, create, configure (with their account), start, control and delete them, restart them with those that depend on them, read and write their security |
 | `ironmsrpc-samr` | [MS-SAMR] `samr`: domains and their policies, users, groups and aliases, lookups, memberships both ways; create, change and delete users, groups and aliases, set passwords, change members |
 | `ironmsrpc-lsa` | [MS-LSAT]/[MS-LSAD] `lsarpc`: domain information, name and SID translation, accounts and trusts, privileges; grant and revoke account rights, account objects |
-| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added and deleted), server information, time of day, sessions, connections, open files, closing them |
+| `ironmsrpc-srvs` | [MS-SRVS] `srvsvc`: shares (also added, with their permissions and limit of users, and deleted), server information, time of day, sessions, connections, open files, closing them |
 | `ironmsrpc-wkst` | [MS-WKST] `wkssvc`, read-only: workstation information, logged-on users, transports, join status, computer names |
-| `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, set and delete values, key security, version |
+| `ironmsrpc-rrp` | [MS-RRP] `winreg`: open keys, query key information and values, enumerate subkeys and values, create, flush and delete keys, also with their subkeys, set, rename and delete values, key security, version |
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
-| `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
-| `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages |
+| `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events, clear it |
+| `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages, clear and export logs |
 | `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state, planned runs; `all_tasks` in one call; register, enable, run and delete tasks, create folders; a typed task definition |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
