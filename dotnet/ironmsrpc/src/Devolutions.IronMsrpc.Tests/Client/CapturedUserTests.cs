@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -21,6 +22,26 @@ namespace Devolutions.IronMsrpc.Tests.Client;
 public class CapturedUserTests
 {
     private static readonly SyntaxId Interface = Epm.Interface;
+
+    /// <summary>
+    /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
+    /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
+    /// </summary>
+    static CapturedUserTests()
+    {
+        var names = new HashSet<string>();
+        var assemblies = new Stack<Assembly>([typeof(CapturedUserTests).Assembly]);
+        while (assemblies.TryPop(out var assembly))
+        {
+            foreach (var name in assembly.GetReferencedAssemblies())
+            {
+                if (names.Add(name.FullName))
+                {
+                    assemblies.Push(Assembly.Load(name));
+                }
+            }
+        }
+    }
 
     [SkippableFact]
     public async Task AConnectionIsOfItsUser()
