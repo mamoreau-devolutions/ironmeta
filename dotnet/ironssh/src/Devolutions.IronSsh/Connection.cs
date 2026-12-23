@@ -377,20 +377,12 @@ internal sealed class Connection
         catch (Exception e)
         {
             End(e);
-            bool isAllWritten;
             lock (Gate)
             {
-                isAllWritten = _isAllWritten;
                 if (_isDraining)
                 {
                     SayGoodbye();
                 }
-            }
-
-            if (isAllWritten && _stream is TlsStream && e is not SshException)
-            {
-                // TLS that ended its writing may read no more, and the server is not done yet.
-                await IronMeta.Core.LastWrites.DropRawAsync(_stream, static () => { }, _givingUp.Token).ConfigureAwait(false);
             }
         }
 

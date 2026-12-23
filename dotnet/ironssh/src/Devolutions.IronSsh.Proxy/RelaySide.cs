@@ -214,11 +214,6 @@ internal sealed class RelaySide(Stream stream) : IDisposable
                 }
             }
         }
-        catch (Exception) when (_isAllWritten && stream is TlsStream)
-        {
-            // TLS that ended its writing may read no more, and the peer is not done yet. Ends with the stream at the latest.
-            await IronMeta.Core.LastWrites.DropRawAsync(stream, static () => { }, CancellationToken.None).ConfigureAwait(false);
-        }
         catch (Exception)
         {
             // As above.

@@ -114,8 +114,8 @@ public class SocketEndingTests
     }, isServer: true);
 
     /// <summary>
-    /// What still comes is read, even where TLS that ended its writing reads no more. The proxy says nothing in SSH before it closes
-    /// a connection, so that a server over a mere <see cref="SslStream"/> is not told.
+    /// What still comes is read after this side ended its writing. The proxy says nothing in SSH before it closes a connection, so
+    /// that a server over a mere <see cref="SslStream"/> is not told.
     /// </summary>
     [Theory]
     [InlineData(false, Below.Socket)]
