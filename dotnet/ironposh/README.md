@@ -1,7 +1,8 @@
 # IronPosh for .NET
 
 A C# port of [ironposh](https://github.com/Devolutions/ironposh), PowerShell remoting (MS-PSRP) without PowerShell:
-nothing here needs `System.Management.Automation`.
+nothing here needs `System.Management.Automation`, except `Devolutions.IronPosh.Automation`, which is for programs that
+use it.
 
 | Package | Content |
 | --- | --- |
@@ -10,6 +11,7 @@ nothing here needs `System.Management.Automation`.
 | `Devolutions.IronPosh.WinRm` | its transport for WinRM, over the WinRM packages of [ironwmi](../ironwmi/README.md) |
 | `Devolutions.IronPosh.Server` | the server side: WinRM shells in front of any session, and a session whose commands are written in .NET |
 | `Devolutions.IronPosh.Proxy` | for proxies: checks what a client runs before the server gets it |
+| `Devolutions.IronPosh.Automation` | runspaces of PowerShell itself over these transports; .NET 10 only |
 | `Devolutions.IronPosh.Cli` | `ironposh`, a command-line client; not a package |
 
 ## Usage
@@ -82,6 +84,28 @@ run it with a process, WinRM, and a stream that something else opened. `HyperVCl
 machines with the Hyper-V module of the server, over either of them. `Tunnel` takes the connections of WinRM through
 WebSockets, as a gateway does, with a new token for each.
 
+### An application that uses PowerShell itself
+
+`WinRmConnectionInfo` takes the place of PowerShell's `WSManConnectionInfo`: the same runspaces and pools, with our WinRM
+client below them, on any system. `TransportConnectionInfo` does the same for any other transport.
+
+```csharp
+var info = new WinRmConnectionInfo(new() { Connection = connection });
+using var pool = RunspaceFactory.CreateRunspacePool(1, 4, info);
+await pool.OpenAsync();
+```
+
+- After an `await` of PowerShell's own `BeginOpen`, code runs on the thread that handles what the server sends. There,
+  anything that waits for the server, such as `GetAvailableRunspaces`, waits for ever, with `WSManConnectionInfo` as well.
+  `OpenAsync` does not have the problem.
+- Allow two connections more than the pool has runspaces. With one, a lost session may take half a minute to be noticed.
+- Sessions are not disconnected and connected again.
+- Without Windows, PowerShell cannot read the objects that `Get-CimInstance` returns, and the pipeline fails:
+  `| Select-Object *` on the server makes plain objects of them.
+- It needs `Devolutions.PowerShell.SDK.Slim`, which is PowerShell 7.6 with an opening for such transports: Microsoft's
+  packages refuse pools over them. With what it needs it is large, 44 MB to download for itself alone, and
+  `Microsoft.Management.Infrastructure.Runtime.Win` among it has a license of Microsoft's own.
+
 ## Server
 
 `WinRmShellService` offers sessions in WinRM shells, to be served by ironwmi's `WinRmServer`, which has the accounts, TLS
@@ -143,7 +167,7 @@ dotnet test ironposh/Devolutions.IronPosh.slnx --artifacts-path ../target/dotnet
 ```
 
 The tests of the client run the PowerShell of the computer, `pwsh` and on Windows also `powershell`, and are skipped
-where there is none. Those against a server are skipped unless these variables are set:
+where there is none. The package for PowerShell itself has a test project of its own. Those against a server are skipped unless these variables are set:
 
 | Variable | Value |
 | --- | --- |
@@ -153,6 +177,7 @@ where there is none. Those against a server are skipped unless these variables a
 | `IRONPOSH_TEST_KDC` | the KDC, `tcp://dc.example.com:88`, or a KDC proxy |
 | `IRONPOSH_TEST_KDC_CA` | optional: the file of a certificate to trust for the KDC proxy |
 | `IRONPOSH_TEST_CONFIGURATION` | another session configuration of the first server, such as `PowerShell.7` |
+| `IRONPOSH_TEST_DNS_SERVER`, `IRONPOSH_TEST_SQL_SERVER` | a DNS server, where zones are made and removed, and a server with an SQL Server |
 | `IRONPOSH_TEST_SILENCE` | how many seconds a command says nothing; 25 by default |
 
 `IRONPOSH_TEST_RUST_CLIENT` names the Rust client, `cargo build -p ironposh-client-tokio` in the submodule: the tests run

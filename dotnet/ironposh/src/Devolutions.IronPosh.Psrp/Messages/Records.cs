@@ -319,6 +319,12 @@ public sealed record PsInformationRecord(PsValue MessageData) : IPsrpBody
 
     public int? ProcessId { get; init; }
 
+    /// <summary>The number the system has for the thread.</summary>
+    public int? NativeThreadId { get; init; }
+
+    /// <summary>The number .NET has for it.</summary>
+    public int? ManagedThreadId { get; init; }
+
     /// <summary>Whether <c>Write-Host</c> wrote it. A host with a user interface was called for it as well.</summary>
     public bool IsFromHost => Tags.Contains(HostTag);
 
@@ -346,7 +352,11 @@ public sealed record PsInformationRecord(PsValue MessageData) : IPsrpBody
         ("Tags", PsCollection.ArrayList(Tags.Select(t => (PsValue)t))),
         ("User", (PsValue)User),
         ("Computer", (PsValue)Computer),
-        ("ProcessId", ProcessId is { } id ? (uint)id : PsValue.Null));
+        ("ProcessId", Number(ProcessId)),
+        ("NativeThreadId", Number(NativeThreadId)),
+        ("ManagedThreadId", Number(ManagedThreadId)));
+
+    private static PsValue Number(int? value) => value is { } number ? (uint)number : PsValue.Null;
 
     public static PsInformationRecord Read(PsValue value) => new(value["MessageData"] ?? PsValue.Null)
     {
@@ -356,6 +366,8 @@ public sealed record PsInformationRecord(PsValue MessageData) : IPsrpBody
         User = value.OptionalText("User"),
         Computer = value.OptionalText("Computer"),
         ProcessId = value.OptionalInt32("ProcessId"),
+        NativeThreadId = value.OptionalInt32("NativeThreadId"),
+        ManagedThreadId = value.OptionalInt32("ManagedThreadId"),
     };
 
     /// <summary>The text of the object that was written.</summary>

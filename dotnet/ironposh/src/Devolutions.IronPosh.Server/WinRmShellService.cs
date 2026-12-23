@@ -265,14 +265,11 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
                 return "<rsp:SendResponse/>";
             case Shell.Receive:
                 var desired = Required(Required(body, "Receive"), "DesiredStream");
-                var timeout = header.Child("OperationTimeout") is { } element && Request.ParseDuration(element.Text) is { } ms
-                    ? TimeSpan.FromMilliseconds(Math.Min(ms, 3_600_000))
-                    : TimeSpan.FromMinutes(1);
-                return await shell.ReceiveAsync(CommandOf(desired), timeout, cancellationToken).ConfigureAwait(false);
+                return await shell.ReceiveAsync(CommandOf(desired), Timeout(), cancellationToken).ConfigureAwait(false);
             case Shell.Signal:
                 var signal = Required(body, "Signal");
                 await shell.SignalAsync(
-                    CommandOf(signal), signal.Child("Code")?.Text.Trim() == Shell.TerminateCode, cancellationToken).ConfigureAwait(false);
+                    CommandOf(signal), signal.Child("Code")?.Text.Trim() == Shell.TerminateCode, Timeout(), cancellationToken).ConfigureAwait(false);
                 return "<rsp:SignalResponse/>";
             case Actions.Delete:
                 _shells.TryRemove(shell.Id, out _);
@@ -281,6 +278,10 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
             default:
                 throw Refuse("a:ActionNotSupported", $"{action} is not supported");
         }
+
+        TimeSpan Timeout() => header.Child("OperationTimeout") is { } element && Request.ParseDuration(element.Text) is { } ms
+            ? TimeSpan.FromMilliseconds(Math.Min(ms, 3_600_000))
+            : TimeSpan.FromMinutes(1);
 
         static Element Required(Element parent, string name) =>
             parent.Child(name) ?? throw Refuse("w:SchemaValidationError", $"expected rsp:{name}");

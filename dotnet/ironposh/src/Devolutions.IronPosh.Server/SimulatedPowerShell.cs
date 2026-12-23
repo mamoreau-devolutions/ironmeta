@@ -184,7 +184,8 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
                 Answer(setMin.MinRunspaces >= 1 && setMin.MinRunspaces <= _maxRunspaces, setMin.CallId);
                 break;
             case PsrpMessageType.GetAvailableRunspaces:
-                Answer((long)(_maxRunspaces - Volatile.Read(ref _running)), RunspacePoolRequest.Read(message.ReadValue()).CallId);
+                // 32 bits, or PowerShell as a client does not take it.
+                Answer(_maxRunspaces - Volatile.Read(ref _running), RunspacePoolRequest.Read(message.ReadValue()).CallId);
                 break;
             case PsrpMessageType.ResetRunspaceState:
                 Answer(_maxRunspaces == 1, RunspacePoolRequest.Read(message.ReadValue()).CallId);

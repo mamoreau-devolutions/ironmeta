@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- The PowerShell it is for is there for this one only. -->
+    <TargetFrameworks>net10.0</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Runspaces of PowerShell itself (System.Management.Automation) over the transports of Devolutions.IronPosh, such as WinRM.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Devolutions.PowerShell.SDK.Slim" Version="7.6.11" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronPosh\Devolutions.IronPosh.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.WinRm\Devolutions.IronPosh.WinRm.csproj" />
+  </ItemGroup>
+
+</Project>

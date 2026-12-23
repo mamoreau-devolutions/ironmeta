@@ -220,7 +220,11 @@ public sealed class WinRmShellTransport : IPsrpTransport
         async Task SignalAsync()
         {
             await pipeline.Created.Task.ConfigureAwait(false);
-            await RequestAsync(Shell.SignalRequest(pipeline.CommandId, code), CancellationToken.None).ConfigureAwait(false);
+
+            // The server answers when the pipeline has ended, and that waits until its output has been read. A single
+            // connection has to do both, so there the answer must not take long. The signal counts all the same.
+            var timeout = _isSingle ? TimeSpan.FromSeconds(ShortPoll) : _options.OperationTimeout;
+            await RequestAsync(Shell.SignalRequest(pipeline.CommandId, code), CancellationToken.None, timeout).ConfigureAwait(false);
         }
     }
 
@@ -311,7 +315,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
     /// Sends a request for the shell. Canceling only stops waiting for it: canceled for real, it would take a connection
     /// with it.
     /// </summary>
-    private Task<Element> RequestAsync(Request request, CancellationToken cancellationToken)
+    private Task<Element> RequestAsync(Request request, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         request.ResourceUri = _options.ResourceUri;
@@ -323,7 +327,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
             Interlocked.Increment(ref _requests);
             try
             {
-                return await ExchangeAsync(request, _options.OperationTimeout, CancellationToken.None).ConfigureAwait(false);
+                return await ExchangeAsync(request, timeout ?? _options.OperationTimeout, CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {

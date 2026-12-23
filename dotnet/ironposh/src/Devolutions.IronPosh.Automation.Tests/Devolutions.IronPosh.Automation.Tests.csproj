@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- Not among the other tests: these need PowerShell itself, which is large. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+    <PackageReference Include="Xunit.SkippableFact" Version="1.5.85" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Automation\Devolutions.IronPosh.Automation.csproj" />
+    <ProjectReference Include="..\Devolutions.IronPosh.Server\Devolutions.IronPosh.Server.csproj" />
+  </ItemGroup>
+
+  <!-- The server in memory, and its commands. -->
+  <ItemGroup>
+    <Compile Include="..\Devolutions.IronPosh.Tests\Server\Exercise.cs" LinkBase="Server" />
+    <Compile Include="..\Devolutions.IronPosh.Tests\Server\TestShellServer.cs" LinkBase="Server" />
+  </ItemGroup>
+
+</Project>

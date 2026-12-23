@@ -246,19 +246,30 @@ internal sealed class ServerShell : IAsyncDisposable
         return UrgentAsync(_transport.SendAsync(id, stream, data, cancellationToken));
     }
 
-    public async Task SignalAsync(Guid id, bool isEnd, CancellationToken cancellationToken)
+    /// <summary>
+    /// Stops a pipeline, or ends it. It goes on after the time is up: the pipeline may wait until its output has been read,
+    /// and a client with a single connection cannot do that before it has an answer.
+    /// </summary>
+    public async Task SignalAsync(Guid id, bool isEnd, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var output = OutputOf(id);
-        if (!isEnd)
+        try
         {
-            await UrgentAsync(_transport.SignalAsync(id, cancellationToken)).ConfigureAwait(false);
-            return;
+            await UrgentAsync(isEnd ? EndAsync() : _transport.SignalAsync(id, _closing.Token))
+                .WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw WinRmShellService.Refuse("w:TimedOut", "the pipeline has not ended yet", Shell.TimedOut, isSender: false);
         }
 
-        Taken(output.Abandon());
-        await UrgentAsync(_transport.ClosePipelineAsync(id, cancellationToken)).ConfigureAwait(false);
-        output.Add(default, isDone: true);
-        _outputs.TryRemove(id, out _);
+        async Task EndAsync()
+        {
+            Taken(output.Abandon());
+            await _transport.ClosePipelineAsync(id, _closing.Token).ConfigureAwait(false);
+            output.Add(default, isDone: true);
+            _outputs.TryRemove(id, out _);
+        }
     }
 
     public async Task<string> ReceiveAsync(Guid id, TimeSpan timeout, CancellationToken cancellationToken)

@@ -47,11 +47,20 @@ public sealed class ServerPipeline
             VerboseRecord r => (PsrpMessageType.VerboseRecord, r.Verbose.ToValue()),
             DebugRecord r => (PsrpMessageType.DebugRecord, r.Debug.ToValue()),
             ProgressRecord r => (PsrpMessageType.ProgressRecord, r.Progress.ToValue()),
-            InformationRecord r => (PsrpMessageType.InformationRecord, r.Information.ToValue()),
+            InformationRecord r => (PsrpMessageType.InformationRecord, Complete(r.Information).ToValue()),
             _ => throw new ArgumentException($"{record} is not a record of a stream", nameof(record)),
         };
         await PostAsync(type, value).ConfigureAwait(false);
     }
+
+    /// <summary>With what PowerShell as a client insists on: without them it drops the session.</summary>
+    private static PsInformationRecord Complete(PsInformationRecord record) => record with
+    {
+        TimeGenerated = record.TimeGenerated ?? DateTime.UtcNow,
+        ProcessId = record.ProcessId ?? 0,
+        NativeThreadId = record.NativeThreadId ?? 0,
+        ManagedThreadId = record.ManagedThreadId ?? 0,
+    };
 
     /// <summary>Calls the host of the client.</summary>
     /// <returns>What it answered; null for nothing, or when the method has no answer.</returns>

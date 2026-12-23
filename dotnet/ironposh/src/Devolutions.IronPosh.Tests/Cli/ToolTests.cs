@@ -65,7 +65,10 @@ public class ToolTests
             "Write-Warning careful; Write-Host shown; Write-Information note -InformationAction Continue; [pscustomobject]@{ Column = 7 }",
             "a=5", "b='5'", "c=$true", "--secret", "s=SECRET");
         Assert.Equal((0, "WARNING: careful\nINFO: note\n"), (code, error));
-        Assert.StartsWith("Int32\nString\nTrue\nof the environment\nshown\n", output);
+        Assert.StartsWith("Int32\nString\nTrue\nof the environment\n", output.Replace("shown\n", "", StringComparison.Ordinal));
+
+        // What a script tells the host does not wait for its output.
+        Assert.Contains("shown\n", output, StringComparison.Ordinal);
         Assert.Matches(@"Column\s*\n\s*-+\s*\n\s*7", output);
 
         (code, _, error) = await RunLocalAsync("", "run", "Get-Item /there/is/none; 'on'");

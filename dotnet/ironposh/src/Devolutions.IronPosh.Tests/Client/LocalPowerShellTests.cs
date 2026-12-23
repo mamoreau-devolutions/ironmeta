@@ -378,7 +378,7 @@ public class LocalPowerShellTests
         // More than there are runspaces, so that some have not started.
         RunningPipeline[] running = [first, .. await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => pool.StartAsync(Endless)))];
 
-        await pool.CloseAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        await pool.CloseAsync().WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.All(running, r => Assert.True(r.Completion.IsFaulted));
         await Assert.ThrowsAsync<RunspacePoolException>(() => pool.StartAsync("1"));

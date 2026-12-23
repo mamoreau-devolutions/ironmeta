@@ -1,10 +1,10 @@
 using Devolutions.IronPosh.Psrp;
 
-namespace Devolutions.IronPosh.Server;
+namespace Devolutions.IronPosh;
 
 /// <summary>
 /// Tells a transport when the client waits for an answer of the session itself: see
-/// <see cref="IPsrpTransport.ExpectsSessionData"/>. A client behind a server cannot say so itself.
+/// <see cref="IPsrpTransport.ExpectsSessionData"/>. Whoever only passes messages on does not know otherwise.
 /// </summary>
 internal sealed class SessionAnswers(IPsrpTransport shell)
 {

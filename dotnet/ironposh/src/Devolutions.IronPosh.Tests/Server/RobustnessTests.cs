@@ -19,6 +19,8 @@ public class RobustnessTests
 
         public Func<Guid, Task> OnSend { get; init; } = _ => Task.CompletedTask;
 
+        public Func<Task> OnSignal { get; init; } = () => Task.CompletedTask;
+
         public Func<Task> OnClose { get; init; } = () => Task.CompletedTask;
 
         public long Received;
@@ -42,7 +44,11 @@ public class RobustnessTests
             await inner.CreatePipelineAsync(pipelineId, block, cancellationToken);
         }
 
-        public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) => inner.SignalAsync(pipelineId, cancellationToken);
+        public async Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
+        {
+            await OnSignal().WaitAsync(cancellationToken);
+            await inner.SignalAsync(pipelineId, cancellationToken);
+        }
 
         public Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken) =>
             inner.ClosePipelineAsync(pipelineId, cancellationToken);
@@ -72,6 +78,53 @@ public class RobustnessTests
     }
 
     #region Client
+
+    /// <summary>
+    /// Windows answers a request to stop when the pipeline has ended, which may wait until its output has been read: with a
+    /// single connection there must be time for both.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task Output_is_read_while_a_pipeline_stops(int connections)
+    {
+        var stopping = new TaskCompletionSource();
+        var read = new TaskCompletionSource();
+        await using var server = new TestShellServer(() => new Hooked(new SimulatedPowerShell(async (pipeline, cancellationToken) =>
+        {
+            await pipeline.WriteAsync("before");
+            await stopping.Task;
+            await pipeline.WriteAsync("while");
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+        }))
+        {
+            OnSignal = () =>
+            {
+                stopping.TrySetResult();
+                return read.Task;
+            },
+        });
+        await using var pool = await RunspacePool.OpenAsync(new WinRmShellTransport(server.Options(connections)));
+        await using var running = await pool.StartAsync("x");
+        await using var records = running.ReadAllAsync().GetAsyncEnumerator();
+        Assert.True(await records.MoveNextAsync().AsTask().WaitAsync(Limit));
+        var stop = running.StopAsync();
+        var next = records.MoveNextAsync().AsTask();
+        try
+        {
+            Assert.True(await next.WaitAsync(Limit));
+            Assert.Equal("while", ((OutputRecord)records.Current).Value.AsString());
+            Assert.False(stop.IsCompleted);
+        }
+        finally
+        {
+            read.SetResult();
+            await stop.WaitAsync(Limit);
+            await next;
+        }
+
+        Assert.Equal(PsPipelineState.Stopped, running.State);
+    }
 
     [Fact]
     public async Task Input_without_end_ends_with_the_pipeline()
@@ -364,8 +417,8 @@ public class RobustnessTests
         // Ending a pipeline makes room for the others.
         await shell.CreateCommandAsync(second, Creation(poolId, second, "b"), default);
         await Task.Delay(300);
-        await shell.SignalAsync(second, isEnd: true, default).WaitAsync(Limit);
-        await shell.SignalAsync(first, isEnd: true, default).WaitAsync(Limit);
+        await shell.SignalAsync(second, isEnd: true, Limit, default).WaitAsync(Limit);
+        await shell.SignalAsync(first, isEnd: true, Limit, default).WaitAsync(Limit);
         var third = Guid.NewGuid();
         await shell.CreateCommandAsync(third, Creation(poolId, third, "c"), default);
         Assert.Contains("rsp:Stream", await shell.ReceiveAsync(third, Limit, default), StringComparison.Ordinal);
