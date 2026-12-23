@@ -1,14 +1,15 @@
 //! The Tokio driver of the relay.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::sync::Notify;
 
 use crate::filter::Filter;
 use crate::relay::{FrameReader, Output, Relay, RelayError, RelayResult};
 
-/// How long the end of a connection waits for a side that does not read.
+/// How long the end of a connection waits for the sides, once one left: to answer, to read, and to close.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a proxied connection ended, other than by a side that left. That is no error however it does, a stream that fails
@@ -47,6 +48,13 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -
     }
 }
 
+/// Reads what still comes, and drops it, until the peer closes the connection. A socket that is closed before everything
+/// was read, or that gets something afterwards, resets the connection, and what was written last may not get there.
+pub(crate) async fn drain<R: AsyncRead + Unpin>(reader: &mut R) {
+    let mut buf = vec![0u8; 16 * 1024];
+    while read(reader, &mut buf).await != 0 {}
+}
+
 /// Writes frames; `false` when the peer left (see [`ProxyError`]).
 pub(crate) async fn write_frames<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -70,7 +78,8 @@ pub(crate) async fn write_frames<W: AsyncWrite + Unpin>(
 }
 
 /// Relays one connection between two byte streams until either side leaves, or until the relay asks to
-/// close both ([`Output::close`]); returns the relay, with its filter.
+/// close both ([`Output::close`]); returns the relay, with its filter. Once one direction ends, the side it goes to is
+/// told by the end of its stream, and has five seconds to give its last answers, or to read those, and to close too.
 ///
 /// `client` is what a gateway accepted (a TCP stream, or its WebSocket as a Tokio stream) and `server` the
 /// connection it opened to the SMB server (port 445).
@@ -87,19 +96,34 @@ where
         step(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
     };
     // Each direction on its own: a side that does not read holds up nothing but what it is sent.
-    let result = tokio::select! {
-        result = pump(&mut client_read, &mut server_write, |frame| {
-            with_relay(&|relay| relay.from_client(frame)).map(|output| (output.to_server, output.close))
-        }) => result,
-        result = pump(&mut server_read, &mut client_write, |frame| {
-            with_relay(&|relay| relay.from_server(frame)).map(|output| (output.to_client, output.close))
-        }) => result,
+    let (first, ended) = (OnceLock::new(), Notify::new());
+    let end = |result: Result<(), ProxyError>| {
+        if first.set(result).is_ok() {
+            ended.notify_one();
+        }
     };
-    let shutdown = async {
-        let _ = tokio::join!(client_write.shutdown(), server_write.shutdown());
+    let requests = async {
+        let step =
+            |frame: &[u8]| with_relay(&|relay| relay.from_client(frame)).map(|output| (output.to_server, output.close));
+        end(pump(&mut client_read, &mut server_write, step).await);
+        let _ = server_write.shutdown().await;
+        drain(&mut client_read).await;
     };
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await;
-    result.map(|()| relay)
+    let responses = async {
+        let step =
+            |frame: &[u8]| with_relay(&|relay| relay.from_server(frame)).map(|output| (output.to_client, output.close));
+        end(pump(&mut server_read, &mut client_write, step).await);
+        let _ = client_write.shutdown().await;
+        drain(&mut server_read).await;
+    };
+    tokio::select! {
+        _ = async { tokio::join!(requests, responses) } => {}
+        () = async {
+            ended.notified().await;
+            tokio::time::sleep(SHUTDOWN_TIMEOUT).await;
+        } => {}
+    }
+    first.into_inner().unwrap_or(Ok(())).map(|()| relay)
 }
 
 /// Forwards the frames of one direction, until its end or until `step` says to close.

@@ -154,6 +154,13 @@ server, once the service ended. A READ that waited at the server from before is 
 after that, so that nobody else reads the server's pipe. See the crate's README for what a relay sees at
 each protection level.
 
+A socket that is closed before everything was read, or that gets something afterwards, resets the connection and drops what
+is still on its way. So whoever ends a connection after a write that nobody answers ends its sending half, and reads until the
+peer closes too, for five seconds at most: the relay in both directions, the terminated session once the calls that the
+server answers by itself are answered (those that wait for others are cancelled), and the test server, which also waits for a
+QUIC client to close the connection. The clients need none of this: every request gets an answer, and the connection stays
+until a dropped `File` has that of its CLOSE.
+
 ## ironsmb-server
 
 A test server: a Tokio listener, one task per connection processing its requests in order, plus a lock

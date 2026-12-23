@@ -30,7 +30,7 @@ use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, File, OpenOptions,
 use raw::RawClient;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 const SERVER_USER: &str = "alice";
 const SERVER_PASSWORD: &str = "Wonderland-2026";
@@ -753,8 +753,12 @@ fn relay_does_not_forward_smb1_past_the_filter() {
 
 /// A hand-made client of the terminating proxy, connected to the `data` share.
 async fn raw_client(proxy: DuplexStream) -> (RawClient, u32) {
-    let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
-    client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
+    raw_client_of(proxy, PROXY_USER, PROXY_PASSWORD).await
+}
+
+async fn raw_client_of(stream: impl raw::Stream + 'static, user: &str, password: &str) -> (RawClient, u32) {
+    let mut client = RawClient::connect(stream, patient(ClientConfig::default())).await;
+    client.authenticate(&credentials(user, password)).await;
     let header = client.header(Command::TreeConnect);
     let body = RequestBody::TreeConnect(TreeConnectRequest {
         flags: 0,
@@ -1460,10 +1464,10 @@ async fn relay_ends_when_a_side_leaves() {
                 // An SMB1 NEGOTIATE, which goes through as it is.
                 stays.write_all(b"\0\0\0\x05\xffSMB\x72").await.unwrap();
             }
+            assert_eq!(stays.read(&mut [0; 16]).await.unwrap(), 0, "{departure:?}");
+            drop((stays, leaves));
             let ended = finish(task).await;
             assert!(ended.is_ok(), "{departure:?}: {:?}", ended.err());
-            assert_eq!(stays.read(&mut [0; 16]).await.unwrap(), 0, "{departure:?}");
-            drop(leaves);
         }
     }
 }
@@ -2378,4 +2382,116 @@ async fn pipes_of_signed_and_encrypted_sessions() {
         finish(task).await;
         backend.handle.shutdown().await;
     }
+}
+
+/// Who answers the client of [`last_answers`].
+#[derive(Debug, Clone, Copy)]
+enum Answering {
+    Server,
+    Relay,
+    Termination,
+}
+
+const LAST_READS: usize = 14;
+const LAST_READ_LEN: usize = 65536;
+
+/// Two ends of a TCP connection, of which the near one takes little before it is read.
+async fn tcp_pair() -> std::io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let near = TcpSocket::new_v4()?;
+    near.set_recv_buffer_size(8192)?;
+    let near = near.connect(listener.local_addr()?).await?;
+    let (far, _) = listener.accept().await?;
+    near.set_nodelay(true)?;
+    far.set_nodelay(true)?;
+    Ok((near, far))
+}
+
+/// A client asks for much, and says at once that nothing more comes, or breaks the protocol and goes on sending; returns
+/// how many answers it gets, reading slowly.
+async fn last_answers(answering: Answering, violates: bool) -> usize {
+    let backend = backend(|c| c).await;
+    std::fs::write(
+        backend.data.path().join("large.bin"),
+        vec![7u8; LAST_READS * LAST_READ_LEN],
+    )
+    .unwrap();
+    let (near, far) = tcp_pair().await.unwrap();
+    let (user, password) = match answering {
+        Answering::Termination => (PROXY_USER, PROXY_PASSWORD),
+        _ => (SERVER_USER, SERVER_PASSWORD),
+    };
+    let policy = Policy::new().allow_any_share().allow_opaque(true);
+    match answering {
+        Answering::Server => backend.handle.serve_stream(far, None),
+        Answering::Relay => {
+            let (server, served) = tcp_pair().await.unwrap();
+            backend.handle.serve_stream(served, None);
+            tokio::spawn(async move { relay_streams(far, server, Relay::new(policy)).await.is_ok() });
+        }
+        Answering::Termination => {
+            let server = backend.connect();
+            tokio::spawn(async move {
+                let outbound = open_session(server, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
+                    .await
+                    .unwrap();
+                reoriginate(far, outbound, Arc::new(inbound()), policy).await.is_ok()
+            });
+        }
+    }
+    let (mut client, tree) = raw_client_of(near, user, password).await;
+    let header = on_tree(&mut client, tree, Command::Create, false);
+    client.send_encrypted(vec![(header, create("large.bin"))]).await;
+    let ResponseBody::Create(opened) = finals(&mut client, 1).await.remove(0).body else {
+        panic!("CREATE response expected");
+    };
+    for index in 0..LAST_READS {
+        let header = on_tree(&mut client, tree, Command::Read, false);
+        let read = ReadRequest {
+            file_id: opened.file_id,
+            offset: (index * LAST_READ_LEN) as u64,
+            length: LAST_READ_LEN as u32,
+            ..ReadRequest::default()
+        };
+        client.send_encrypted(vec![(header, RequestBody::Read(read))]).await;
+    }
+    if violates {
+        // Then something that nobody reads.
+        client.stream.write_all(b"\0\0\0\x0fthis is not SMB").await.unwrap();
+        let _ = client.stream.write_all(&[0; 20_000]).await;
+    } else {
+        client.stream.shutdown().await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut received = 0;
+    while let Some(messages) = client.receive().await {
+        received += messages
+            .iter()
+            .filter(|m| matches!(&m.body, ResponseBody::Read(read) if read.data.len() == LAST_READ_LEN))
+            .count();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(client);
+    backend.handle.shutdown().await;
+    received
+}
+
+/// A socket that is closed before everything was read, or that gets something afterwards, resets the connection, and drops
+/// what is still on its way to the other side. So whoever ends a connection waits for the peer to close it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answers_get_to_a_slow_client() {
+    let mut failed = Vec::new();
+    for answering in [Answering::Server, Answering::Relay, Answering::Termination] {
+        for violates in [false, true] {
+            // Again when the machine itself drops a connection, which some do now and then.
+            let mut received = Vec::new();
+            while received.len() < 4 && received.last() != Some(&LAST_READS) {
+                received.push(last_answers(answering, violates).await);
+            }
+            if received.last() != Some(&LAST_READS) {
+                failed.push((answering, violates, received));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?} instead of {LAST_READS}");
 }

@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ironsmb_pdu::{
-    Command, CreateContext, FileId, Header, HeaderFlags, NtStatus, RequestBody, ResponseBody, ShareFlags, ShareType,
-    TreeConnectResponse,
+    Command, CreateContext, FileId, Header, HeaderFlags, LockFlags, NtStatus, RequestBody, ResponseBody, ShareFlags,
+    ShareType, TreeConnectResponse,
     fscc::{OplockLevel, fsctl},
 };
 use ironsmb_tokio::Session;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -221,17 +221,19 @@ where
         written: Arc::default(),
     };
     let (queued, written) = (Arc::clone(&tx.queued), Arc::clone(&tx.written));
+    // Gives whether the client got everything, and may still have something to read.
     let mut writer_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let size = frame.len();
             if !matches!(write_frames(&mut writer, vec![frame]).await, Ok(true)) {
-                break;
+                drop(rx);
+                written.notify_one();
+                return false;
             }
             queued.fetch_sub(size, Ordering::Relaxed);
             written.notify_one();
         }
-        drop(rx);
-        written.notify_one();
+        writer.shutdown().await.is_ok()
     });
 
     // A larger request would be one the server refuses.
@@ -392,15 +394,40 @@ where
             }
         }
     };
+    // What the client still sends is read, or it might not read its answers. The set ends its task with this future.
+    let mut draining = JoinSet::new();
+    draining.spawn(async move { driver::drain(&mut reader).await });
+    // The calls that the server answers by itself are answered, as they would be without the proxy; the others end here.
+    for flight in lock(&in_flight).values().filter(|flight| !flight.committed) {
+        if waits(&flight.call, &lock(&tracker)) {
+            flight.cancel.notify_one();
+        }
+    }
+    let settled = async {
+        tokio::select! {
+            () = async { while tasks.join_next().await.is_some() {} } => {}
+            () = tx.tx.closed() => {}
+        }
+    };
+    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, settled).await;
     // The calls hold the filter: they must be gone, not only told to stop.
     tasks.shutdown().await;
     let services = lock(&tracker).services(|_| true);
     pipe::end_all(services).await;
     // The caller may keep the session for other clients.
     let trees = lock(&tracker).take_trees(None);
-    disconnect_trees(&outbound, trees).await;
     drop(tx);
-    if tokio::time::timeout(CLEANUP_TIMEOUT, &mut writer_task).await.is_err() {
+    // Closed before everything was read, a socket would drop the last answers.
+    let ending = async {
+        if matches!((&mut writer_task).await, Ok(true)) {
+            draining.join_next().await;
+        }
+    };
+    let ((), ended) = tokio::join!(
+        disconnect_trees(&outbound, trees),
+        tokio::time::timeout(CLEANUP_TIMEOUT, ending)
+    );
+    if ended.is_err() {
         writer_task.abort();
     }
     let filter = Arc::try_unwrap(filter)
@@ -408,6 +435,23 @@ where
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     result.map(|()| filter)
+}
+
+/// Whether a call may take as long as others please: the other end of the pipe, or whoever holds the range or changes
+/// the directory.
+fn waits(call: &Call, tracker: &Tracker) -> bool {
+    match &call.body {
+        RequestBody::ChangeNotify(_) => true,
+        RequestBody::Lock(request) => request
+            .locks
+            .iter()
+            .any(|range| !range.flags.intersects(LockFlags::FAIL_IMMEDIATELY | LockFlags::UNLOCK)),
+        RequestBody::Read(_) | RequestBody::Ioctl(_) => tracker
+            .trees
+            .get(&call.header.tree_id)
+            .is_some_and(|tree| tree.response.share_type == ShareType::PIPE),
+        _ => false,
+    }
 }
 
 struct CallContext<F> {

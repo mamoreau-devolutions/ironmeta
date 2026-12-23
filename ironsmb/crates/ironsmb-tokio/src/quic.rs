@@ -220,6 +220,7 @@ mod tests {
     use ironsmb_server::{Server, ServerConfig, ServerHandle};
     use rustls::NamedGroup;
     use rustls::crypto::aws_lc_rs::kx_group;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::UdpSocket;
 
     use super::*;
@@ -262,6 +263,26 @@ mod tests {
             matches!(ended, Ok(quinn::ConnectionError::ApplicationClosed(_))),
             "{ended:?}"
         );
+        server.shutdown().await;
+    }
+
+    /// The end of a QUIC connection drops what the peer did not read yet: the server leaves that to the client.
+    #[tokio::test]
+    async fn the_last_answer_gets_to_a_slow_client() {
+        let (server, addr, options) = smb_server().await;
+        let mut stream = connect(addr, "localhost", &options).await.unwrap();
+        // The SMB1 NEGOTIATE of Windows clients.
+        let mut frame = b"\xFFSMB\x72".to_vec();
+        frame.resize(33, 0);
+        frame.extend(b"\x22\0\x02NT LM 0.12\0\x02SMB 2.002\0\x02SMB 2.???\0");
+        let frame = crate::pdu::transport_frame(&frame).unwrap();
+        stream.write_all(&frame).await.unwrap();
+        stream.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        assert_eq!(answer[4..8], *b"\xFESMB");
+        drop(stream);
         server.shutdown().await;
     }
 

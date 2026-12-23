@@ -398,18 +398,40 @@ pub(crate) struct Connection {
     pub(crate) logged_in: Arc<AtomicBool>,
 }
 
+/// How long the end of a connection waits for the client, once the last answer is written.
+const ENDING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Serves one connection: a TCP stream, or the bidirectional stream of a QUIC connection. `local_addr` is the
-/// address the client reached (reported as the server's interface).
+/// address the client reached (reported as the server's interface). `peer_closed` completes when the client closed
+/// the transport, if the end of the stream does not say that.
+///
+/// A socket that is closed before everything was read, or that gets something afterwards, resets the connection, and
+/// the last answers may not get to the client. So this ends the sending half, and reads until the client closes too.
 pub(crate) async fn serve<S>(
     stream: S,
     local_addr: Option<SocketAddr>,
     over_quic: bool,
     shared: Shared,
     id: u64,
+    peer_closed: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    // Reading in its own task keeps `select!` from dropping a half-read frame.
+    let (tx, frames) = mpsc::channel(4);
+    let mut reading = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let frame = read_frame(&mut reader).await;
+            let end = !matches!(frame, Ok(Some(_)));
+            if tx.send(frame).await.is_err() || end {
+                break;
+            }
+        }
+        // Nobody wants the rest.
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    }));
     let notices = shared.oplocks.add_connection(id);
     let locks = Arc::clone(&shared.locks);
     let mut connection = Connection::new(shared, id);
@@ -421,44 +443,37 @@ where
     let logged_in = Arc::clone(&connection.logged_in);
     // Whatever the connection is doing: a client that does not read holds up the writes.
     let result = tokio::select! {
-        result = run(stream, &mut connection, &locks, notices) => result,
+        result = run(&mut writer, frames, &mut connection, &locks, notices) => Some(result),
         () = closer.notified() => {
             debug!("closing connection: its session was replaced, or the server closes it");
-            Ok(())
+            None
         }
         () = nobody_logs_in(login_timeout, &logged_in) => {
             debug!("closing connection: nobody logged in in time");
-            Ok(())
+            None
         }
     };
     connection.shared_sessions.closers().remove(&id);
     connection.with_sessions(Connection::disconnect);
+    let Some(result) = result else { return Ok(()) };
+    let ending = async {
+        if writer.shutdown().await.is_ok() {
+            let _ = (&mut reading.0).await;
+            peer_closed.await;
+        }
+    };
+    let _ = tokio::time::timeout(ENDING_TIMEOUT, ending).await;
     result
 }
 
-async fn run<S>(
-    stream: S,
+async fn run(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut frames: mpsc::Receiver<io::Result<Option<Vec<u8>>>>,
     connection: &mut Connection,
     locks: &LockTable,
     mut notices: mpsc::UnboundedReceiver<Notice>,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Send + 'static,
-{
+) -> io::Result<()> {
     let oplocks = Arc::clone(&connection.oplocks);
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    // Reading in its own task keeps `select!` from dropping a half-read frame.
-    let (tx, mut frames) = mpsc::channel(4);
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let frame = read_frame(&mut reader).await;
-            let end = !matches!(frame, Ok(Some(_)));
-            if tx.send(frame).await.is_err() || end {
-                return;
-            }
-        }
-    });
-    let _abort = AbortOnDrop(reader_task);
     let mut changes = connection.changes.subscribe();
     let pipe_wake = Arc::clone(&connection.pipe_wake);
 
@@ -478,7 +493,7 @@ where
             }
         };
         for response in responses {
-            write_response(&mut writer, &response).await?;
+            write_response(writer, &response).await?;
         }
         let create_deadline = connection.pending_creates.iter().map(|p| p.deadline).min();
 
@@ -488,7 +503,7 @@ where
                     return Ok(());
                 };
                 match connection.with_sessions(|c| c.handle_frame(&frame)) {
-                    Ok(Some(response)) => write_response(&mut writer, &response).await?,
+                    Ok(Some(response)) => write_response(writer, &response).await?,
                     Ok(None) => {}
                     Err(Disconnect(reason)) => {
                         debug!(reason, "closing connection");
@@ -503,7 +518,7 @@ where
             notice = notices.recv() => {
                 if let Some(notice) = notice {
                     match connection.with_sessions(|c| c.encode_notice(&notice)) {
-                        Ok(Some(frame)) => write_response(&mut writer, &frame).await?,
+                        Ok(Some(frame)) => write_response(writer, &frame).await?,
                         Ok(None) => {}
                         Err(Disconnect(reason)) => {
                             debug!(reason, "closing connection");

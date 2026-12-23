@@ -11,12 +11,17 @@ use ironsmb_tokio::pdu::{
     transport_frame_len,
 };
 use ironsmb_tokio::{ClientConfig, ConnectionInfo, Credentials};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// What a client runs on: a stream in memory, or a socket.
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> Stream for S {}
+
 pub(crate) struct RawClient {
-    stream: DuplexStream,
+    pub(crate) stream: Box<dyn Stream>,
     pub(crate) info: ConnectionInfo,
     crypto: Option<SessionCrypto>,
     pub(crate) session_id: u64,
@@ -25,12 +30,12 @@ pub(crate) struct RawClient {
 
 impl RawClient {
     /// A connection past NEGOTIATE.
-    pub(crate) async fn connect(stream: DuplexStream, config: ClientConfig) -> Self {
+    pub(crate) async fn connect(stream: impl Stream + 'static, config: ClientConfig) -> Self {
         Self::negotiate(stream, config, 0).await
     }
 
     /// A connection past NEGOTIATE, begun as Windows clients do: in SMB1, offering SMB2 ([MS-SMB2] 3.3.5.3.1).
-    pub(crate) async fn connect_from_smb1(mut stream: DuplexStream, config: ClientConfig) -> Self {
+    pub(crate) async fn connect_from_smb1(mut stream: impl Stream + 'static, config: ClientConfig) -> Self {
         let response = smb1_negotiate(&mut stream).await.expect("an SMB2 response");
         assert_eq!((response.header.message_id, response.header.credits), (0, 1));
         let ResponseBody::Negotiate(body) = response.body else {
@@ -40,7 +45,7 @@ impl RawClient {
         Self::negotiate(stream, config, 1).await
     }
 
-    async fn negotiate(mut stream: DuplexStream, config: ClientConfig, message_id: u64) -> Self {
+    async fn negotiate(mut stream: impl Stream + 'static, config: ClientConfig, message_id: u64) -> Self {
         let mut negotiator = Negotiator::new(config, "localhost").expect("negotiator");
         let mut header = Header::new(Command::Negotiate);
         header.credits = 1;
@@ -51,7 +56,7 @@ impl RawClient {
         negotiator.request_sent(&message);
         let response = read(&mut stream).await.expect("NEGOTIATE response");
         Self {
-            stream,
+            stream: Box::new(stream),
             info: negotiator.response_received(&response).expect("negotiated"),
             crypto: None,
             session_id: 0,
@@ -149,7 +154,7 @@ impl RawClient {
 }
 
 /// Sends the SMB1 NEGOTIATE of Windows clients; returns the response, or `None` once the server closed the connection.
-pub(crate) async fn smb1_negotiate(stream: &mut DuplexStream) -> Option<Message<ResponseBody>> {
+pub(crate) async fn smb1_negotiate(stream: &mut impl Stream) -> Option<Message<ResponseBody>> {
     let mut frame = b"\xFFSMB\x72".to_vec();
     frame.resize(33, 0);
     frame.extend(b"\x22\0\x02NT LM 0.12\0\x02SMB 2.002\0\x02SMB 2.???\0");
@@ -158,12 +163,12 @@ pub(crate) async fn smb1_negotiate(stream: &mut DuplexStream) -> Option<Message<
     Some(Message::decode_response(&response).expect("response"))
 }
 
-async fn write(stream: &mut DuplexStream, message: &[u8]) {
+async fn write(stream: &mut impl Stream, message: &[u8]) {
     let frame = transport_frame(message).expect("frame");
     stream.write_all(&frame).await.expect("write");
 }
 
-async fn read(stream: &mut DuplexStream) -> Option<Vec<u8>> {
+async fn read(stream: &mut impl Stream) -> Option<Vec<u8>> {
     let mut prefix = [0u8; 4];
     tokio::time::timeout(PATIENCE, stream.read_exact(&mut prefix))
         .await
