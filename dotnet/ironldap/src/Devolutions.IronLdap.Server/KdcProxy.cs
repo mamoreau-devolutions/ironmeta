@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronLdap.Connector;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Server;

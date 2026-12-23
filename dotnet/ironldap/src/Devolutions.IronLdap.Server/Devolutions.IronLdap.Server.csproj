@@ -7,11 +7,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\Devolutions.IronLdap\LastWrites.cs" Link="LastWrites.cs" />
-    <Compile Include="..\Devolutions.IronLdap\TlsStream.cs" Link="TlsStream.cs" />
-  </ItemGroup>
-
-  <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />
   </ItemGroup>
 

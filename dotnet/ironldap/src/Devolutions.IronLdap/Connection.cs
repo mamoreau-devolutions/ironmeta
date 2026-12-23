@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Threading.Channels;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronLdap;
 

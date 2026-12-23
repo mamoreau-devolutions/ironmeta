@@ -1,3 +1,5 @@
+using Devolutions.IronMeta.Core;
+
 namespace Devolutions.IronLdap.Proxy;
 
 /// <summary>

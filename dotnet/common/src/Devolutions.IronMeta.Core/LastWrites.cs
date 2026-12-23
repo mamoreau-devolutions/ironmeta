@@ -2,24 +2,25 @@ using System.Diagnostics;
 using System.Net.Security;
 using System.Net.Sockets;
 
-namespace Devolutions.IronLdap;
+namespace Devolutions.IronMeta.Core;
 
 /// <summary>
 /// Ends a connection so that what was written last gets to the peer. A socket closed before all it received was read, or
-/// that receives more afterwards, resets the connection, and what is still on its way is lost. The test server is built
-/// with this file too.
+/// that receives more afterwards, resets the connection, and what is still on its way is lost. So a side that is done ends
+/// its writing, and reads until the peer closes the connection: as long as the peer goes on, so that one that is only slow
+/// loses nothing, though not for ever.
 /// </summary>
-internal static class LastWrites
+public static class LastWrites
 {
     /// <summary>How long a peer may do nothing.</summary>
-    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
+    public static TimeSpan Patience { get; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>How long a peer may go on sending.</summary>
-    private static readonly TimeSpan Longest = TimeSpan.FromSeconds(30);
+    /// <summary>How long it may take in all, whatever the peer does.</summary>
+    public static TimeSpan Longest { get; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Tells the peer that nothing more follows, then drops what it still sends until it closes its side too, or had
-    /// its time. Only a socket, or TLS, can tell: for another stream this does nothing. Leaves the stream to the caller
+    /// its time. Only a socket, or <see cref="TlsStream"/>, can tell: for another stream this only writes what is left. Leaves the stream to the caller
     /// to dispose, as it may still have a read in progress. Fails only as <paramref name="write"/> does.
     /// </summary>
     /// <param name="stream">The connection.</param>
@@ -34,6 +35,7 @@ internal static class LastWrites
         Func<Task>? write,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(stream);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         long received = 0;
         var dropping = DropAsync(stream, reading, () => Interlocked.Increment(ref received), stop.Token);
@@ -57,8 +59,13 @@ internal static class LastWrites
     }
 
     /// <summary>
-    /// Tells the peer that nothing more follows; false when it is not worth waiting for it to close. Does not fail.
+    /// Tells the peer that nothing more follows; false when it is not worth waiting for it to close. Does not fail. A read may
+    /// be in progress.
     /// </summary>
+    /// <remarks>
+    /// An <see cref="SslStream"/> that is no <see cref="TlsStream"/> must not end its writing while a read may be in progress.
+    /// Its peer is not told, but gets the same time: it closes the connection by itself, or the time runs out.
+    /// </remarks>
     public static async Task<bool> EndWritingAsync(Stream stream, CancellationToken cancellationToken)
     {
         try
@@ -77,8 +84,6 @@ internal static class LastWrites
 
                     return true;
                 case SslStream:
-                    // TLS that the caller set up. A read is or may be in progress, and it must not end its writing at the
-                    // same time (see TlsStream): the peer is not told, but gets the same time.
                     return true;
                 default:
                     return false;
@@ -92,12 +97,17 @@ internal static class LastWrites
     }
 
     /// <summary>Reads and drops what comes, until the end. Does not fail.</summary>
+    /// <param name="stream">The connection.</param>
+    /// <param name="reading">A read in progress, or null.</param>
+    /// <param name="onReceived">Called for whatever comes.</param>
+    /// <param name="cancellationToken">Gives up.</param>
     public static async Task DropAsync(
         Stream stream,
         Task? reading,
         Action onReceived,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(onReceived);
         try
         {
             if (reading is not null)
@@ -133,11 +143,13 @@ internal static class LastWrites
         DropAsync(stream is TlsStream tls ? tls.Transport : stream, null, onReceived, cancellationToken);
 
     /// <summary>
-    /// Waits for the task that reads to end, as long as <paramref name="received"/> changes, up to a limit. Does not
-    /// fail.
+    /// Waits for the task that reads to end, as long as <paramref name="received"/> changes at least once in
+    /// <see cref="Patience"/>, up to <see cref="Longest"/>. Does not fail.
     /// </summary>
     public static async Task WaitAsync(Task reading, Func<long> received, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(reading);
+        ArgumentNullException.ThrowIfNull(received);
         var start = Stopwatch.GetTimestamp();
         var (last, lastAt) = (received(), start);
         while (!reading.IsCompleted
