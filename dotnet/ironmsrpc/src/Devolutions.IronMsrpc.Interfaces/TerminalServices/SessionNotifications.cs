@@ -111,6 +111,11 @@ public sealed class SessionNotificationClient(RpcClient rpc)
     /// Waits until a session is in a state. The connection is busy meanwhile, and stays so for up to the timeout
     /// after a cancellation: see the remarks of the class.
     /// </summary>
+    /// <remarks>
+    /// Windows does not take a session with a locked desktop for an active or a disconnected one here, although an enumeration
+    /// shows it so. As it locks a session that it disconnects, a wait for that often ends with the timeout:
+    /// <see cref="RegisterAsync"/> tells of it always.
+    /// </remarks>
     /// <param name="sessionId">
     /// The session, which is not a listener. That of the services never reaches
     /// <see cref="SessionState.Disconnected"/> here, although an enumeration shows it so.

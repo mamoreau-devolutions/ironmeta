@@ -1,5 +1,6 @@
 //! Live tests against a Windows server over the named pipes of terminal services. They do nothing unless
-//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The `lab`
+//! module has the variables of a gateway.
 //!
 //! `sessions` and `sessions_in_one_call` only read. `a_session_of_its_own` disconnects a session and logs it off: it
 //! needs `IRONMSRPC_TEST_SESSION_CLIENT` as well, the name of the client computer of an RDP session that was opened for
@@ -7,11 +8,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ironmsrpc-tokio/tests/lab/mod.rs"]
+mod lab;
+
 use std::time::Duration;
 
 use ironmsrpc_pdu::SyntaxId;
-use ironmsrpc_tokio::connector::{BindConfig, Credentials};
-use ironmsrpc_tokio::{Error, RpcClient, Transport, smb, sspi_binder};
+use ironmsrpc_tokio::connector::{AuthPackage, BindConfig};
+use ironmsrpc_tokio::{Error, Transport, epm};
 use ironmsrpc_tsts::{
     ALL_SESSIONS, ActivityId, CStruct as _, CURRENT_SESSION, ClientInformation, FileTime, LoadIndicatorData,
     LockedState, MessageBox, PIPE, PdParams, Processes, ProtocolStatusEx, RCM_LISTENER, RCM_PIPE, RCM_PUBLIC,
@@ -20,6 +24,7 @@ use ironmsrpc_tsts::{
     WINSTATION, WINSTATION_PIPE, WdConfig, WinStationClient, WinStationConfig, WinStationCreate, WinStationInformation,
     WinStationRemoteAddress, WinStationType, counter, information_class, notify, server_sessions, session_type, state,
 };
+use lab::{Lab, Pipes, env};
 
 /// `HRESULT_FROM_WIN32(WAIT_TIMEOUT)`.
 const WAIT_TIMEOUT: u32 = 0x8007_0102;
@@ -38,47 +43,16 @@ fn optional<T>(name: &str, result: Result<T, Error>) -> Option<T> {
     }
 }
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
-}
-
-/// The server of the environment variables.
-struct Lab {
-    ipc: smb::Tree,
-    credentials: Credentials,
-    spn: String,
-}
-
-impl Lab {
-    async fn connect() -> Option<Self> {
-        let server = env("IRONMSRPC_TEST_SERVER")?;
-        let user = env("IRONMSRPC_TEST_USER")?;
-        let password = env("IRONMSRPC_TEST_PASSWORD")?;
-        let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+/// A connection to the local session manager.
+async fn lsm(pipes: &Pipes) -> TerminalServicesClient<impl Transport + use<>> {
+    // Windows refuses LSM calls on an unauthenticated binding (fault 5), even over an authenticated pipe.
+    let interfaces = vec![TERMSRV_ENUMERATION, TERMSRV_SESSION, TERMSRV_NOTIFICATION];
+    TerminalServicesClient::new(
+        pipes
+            .connect(PIPE, BindConfig::new(interfaces))
             .await
-            .expect("SMB connect");
-        let session = client
-            .authenticate(&smb::Credentials::new(user.clone(), password.clone()))
-            .await
-            .expect("SMB session");
-        Some(Self {
-            ipc: session.tree_connect("IPC$").await.expect("IPC$"),
-            credentials: Credentials::new(user, password),
-            spn: format!("host/{server}"),
-        })
-    }
-
-    /// A connection to the local session manager.
-    async fn lsm(&self) -> TerminalServicesClient<impl Transport + use<>> {
-        // Windows refuses LSM calls on an unauthenticated binding (fault 5), even over an authenticated pipe.
-        let interfaces = vec![TERMSRV_ENUMERATION, TERMSRV_SESSION, TERMSRV_NOTIFICATION];
-        let binder = sspi_binder(BindConfig::new(interfaces), &self.credentials, &self.spn).unwrap();
-        TerminalServicesClient::new(
-            RpcClient::connect_pipe(&self.ipc, PIPE, binder)
-                .await
-                .expect("bind LSM"),
-        )
-    }
+            .expect("bind LSM"),
+    )
 }
 
 fn status_of<T>(result: Result<T, Error>) -> Option<u32> {
@@ -99,13 +73,16 @@ fn gone<T>(name: &str, result: Result<T, Error>) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions() {
-    let Some(lab) = Lab::connect().await else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
-    let Lab {
-        ipc, credentials, spn, ..
-    } = &lab;
-    let ts = lab.lsm().await;
+    for package in Lab::packages() {
+        read_everything(&lab.pipes(package).await.expect("IPC$")).await;
+    }
+}
+
+async fn read_everything(pipes: &Pipes) {
+    let ts = lsm(pipes).await;
     let sessions = ts.sessions().await.expect("RpcGetEnumResult");
     // Session 0 (services) is always there.
     assert!(sessions.iter().any(|s| s.session_id == 0), "{sessions:?}");
@@ -143,8 +120,10 @@ async fn sessions() {
     notifications(&ts).await;
     ts.into_rpc().close().await.unwrap();
 
-    let binder = sspi_binder(BindConfig::new(vec![RCM_PUBLIC, RCM_LISTENER]), credentials, spn).unwrap();
-    let rcm = RemoteConnectionClient::new(RpcClient::connect_pipe(ipc, RCM_PIPE, binder).await.expect("bind RCM"));
+    let rpc = pipes
+        .connect(RCM_PIPE, BindConfig::new(vec![RCM_PUBLIC, RCM_LISTENER]))
+        .await;
+    let rcm = RemoteConnectionClient::new(rpc.expect("bind RCM"));
     for details in &users {
         let id = details.session.session_id;
         let client = rcm.session_client(id).await.expect("RpcGetClientData");
@@ -171,8 +150,7 @@ async fn sessions() {
     ));
     rcm.into_rpc().close().await.unwrap();
 
-    let binder = sspi_binder(BindConfig::new(vec![WINSTATION]), credentials, spn).unwrap();
-    let rpc = RpcClient::connect_pipe(ipc, WINSTATION_PIPE, binder).await;
+    let rpc = pipes.connect(WINSTATION_PIPE, BindConfig::new(vec![WINSTATION])).await;
     let server = WinStationClient::new(rpc.expect("bind IcaApi"));
     let processes = server.processes().await.expect("RpcWinStationGetAllProcesses_NT6");
     assert!(processes.iter().any(|p| {
@@ -190,8 +168,7 @@ async fn sessions() {
     server.into_rpc().close().await.unwrap();
 
     // The service of the virtual IP addresses only runs on a server with the role.
-    let binder = sspi_binder(BindConfig::new(vec![TSVIP_PUBLIC]), credentials, spn).unwrap();
-    if let Ok(rpc) = RpcClient::connect_pipe(ipc, TSVIP_PIPE, binder).await {
+    if let Ok(rpc) = pipes.connect(TSVIP_PIPE, BindConfig::new(vec![TSVIP_PUBLIC])).await {
         let vip = VirtualIpClient::new(rpc);
         optional("RpcGetSessionIP", vip.session_ip(0).await);
         vip.into_rpc().close().await.unwrap();
@@ -252,7 +229,7 @@ async fn read_sessions<T: Transport>(ts: &TerminalServicesClient<T>, sessions: &
     optional("RpcGetAllSessionsEx", ts.all_sessions_ex().await);
 }
 
-/// Session 0 is never disconnected, and nothing is expected to happen to the sessions: the waits end at their timeout,
+/// A wait does not match the state of session 0, and nothing is expected to happen to the sessions: the waits end at their timeout,
 /// and with their registration.
 async fn notifications<T: Transport>(ts: &TerminalServicesClient<T>) {
     let second = Duration::from_secs(1);
@@ -291,16 +268,65 @@ async fn read_connections<T: Transport>(rcm: &RemoteConnectionClient<T>, ids: &[
     }
 }
 
+/// The endpoint mapper, over TCP and over its pipe, and what it knows of these interfaces. Windows answers calls of
+/// theirs on a TCP port only when the service registers one.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(clippy::print_stderr, reason = "the ports are what a run in the lab is for")]
+async fn over_tcp() {
+    let Some(lab) = Lab::from_env() else {
+        return;
+    };
+    for package in Lab::packages() {
+        let config = || BindConfig::new(vec![epm::EPM]);
+        let mapper = lab.connect_tcp(epm::EPM_PORT, config(), package).await;
+        let mapper = mapper.expect("bind the endpoint mapper over TCP");
+        let pipes = lab.pipes(package).await.expect("IPC$");
+        let piped = pipes.connect("epmapper", config()).await;
+        let piped = piped.expect("bind the endpoint mapper over its pipe");
+        // The service control manager has a port on every server.
+        let services = SyntaxId::new("367abb81-9844-35f1-ad32-98f038001003".parse().unwrap(), 2, 0);
+        let port = epm::map_tcp_with(&mapper, services).await.expect("ept_map over TCP");
+        let other = epm::map_tcp_with(&piped, services).await;
+        assert_eq!(other.expect("ept_map over the pipe"), port);
+        for (name, interface) in [
+            ("TermSrvEnumeration", TERMSRV_ENUMERATION),
+            ("TermSrvSession", TERMSRV_SESSION),
+            ("TermSrvNotification", TERMSRV_NOTIFICATION),
+            ("RCMPublic", RCM_PUBLIC),
+            ("RCMListener", RCM_LISTENER),
+            ("IcaApi", WINSTATION),
+        ] {
+            let port = match epm::map_tcp_with(&mapper, interface).await {
+                Ok(port) => Some(port),
+                Err(Error::EndpointNotFound) => None,
+                Err(error) => panic!("{name}: {error}"),
+            };
+            match epm::map_tcp_with(&piped, interface).await {
+                Ok(other) => assert_eq!(port, Some(other), "{name}"),
+                Err(Error::EndpointNotFound) => assert_eq!(port, None, "{name}"),
+                Err(error) => panic!("{name}: {error}"),
+            }
+            eprintln!("{package:?} {name}: {port:?}");
+            if let (Some(port), true) = (port, interface == TERMSRV_ENUMERATION) {
+                let rpc = lab.connect_tcp(port, BindConfig::new(vec![interface]), package).await;
+                let ts = TerminalServicesClient::new(rpc.expect("bind LSM over TCP"));
+                optional("RpcGetEnumResult over TCP", ts.sessions().await);
+            }
+        }
+        piped.close().await.unwrap();
+        mapper.close().await.unwrap();
+    }
+}
+
 /// All of it in one call, as an administrator.
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_in_one_call() {
-    let Some(Lab { ipc, credentials, spn }) = Lab::connect().await else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
-    let connect = async |pipe: &'static str, interfaces: Vec<SyntaxId>| {
-        let binder = sspi_binder(BindConfig::new(interfaces), &credentials, &spn)?;
-        RpcClient::connect_pipe(&ipc, pipe, binder).await
-    };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let connect =
+        async |pipe: &'static str, interfaces: Vec<SyntaxId>| pipes.connect(pipe, BindConfig::new(interfaces)).await;
     let read = server_sessions(connect, Processes::Read).await.expect("the sessions");
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     let services = read.sessions.iter().find(|s| s.session_id == 0).expect("session 0");
@@ -433,12 +459,12 @@ async fn a_session_of_its_own() {
     let Some(computer) = env("IRONMSRPC_TEST_SESSION_CLIENT") else {
         return;
     };
-    let Some(lab) = Lab::connect().await else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
-    let ts = lab.lsm().await;
-    let binder = sspi_binder(BindConfig::new(vec![RCM_PUBLIC]), &lab.credentials, &lab.spn).unwrap();
-    let rpc = RpcClient::connect_pipe(&lab.ipc, RCM_PIPE, binder).await;
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let ts = lsm(&pipes).await;
+    let rpc = pipes.connect(RCM_PIPE, BindConfig::new(vec![RCM_PUBLIC])).await;
     let rcm = RemoteConnectionClient::new(rpc.expect("bind RCM"));
     let id = find_session(&ts, &rcm, &computer).await;
     let session = ts.open_session(id).await.expect("RpcOpenSession");
@@ -459,7 +485,7 @@ async fn a_session_of_its_own() {
     assert_eq!(answer.expect("RpcShowMessageBox"), 32000);
 
     // The waits have connections of their own: a server may answer the calls of one after the other.
-    let (events, states) = (lab.lsm().await, lab.lsm().await);
+    let (events, states) = (lsm(&pipes).await, lsm(&pipes).await);
     let registration = events.register_notification(id, notify::ALL).await;
     let registration = registration.expect("RpcRegisterAsyncNotification");
     let limit = Duration::from_secs(30);
@@ -470,11 +496,12 @@ async fn a_session_of_its_own() {
         ts.disconnect(&session).await
     };
     let (waited, disconnected) = tokio::join!(
-        states.wait_for_session_state(id, state::DISCONNECTED, limit),
+        states.wait_for_session_state(id, state::DISCONNECTED, limit / 3),
         disconnect
     );
     disconnected.expect("RpcDisconnect");
-    waited.expect("RpcWaitForSessionState");
+    // Windows locks the session at once, and the wait misses it if that comes first.
+    assert!(matches!(status_of(waited), None | Some(WAIT_TIMEOUT)));
     assert_eq!(ts.state(&session).await.expect("RpcGetState"), state::DISCONNECTED);
     let seen = tokio::time::timeout(limit, async {
         // What happened before it may come first.

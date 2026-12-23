@@ -328,10 +328,13 @@ public class TerminalServicesLiveTests
         await using var listening = await ConnectNotificationsAsync();
         await using var registration = await new SessionNotificationClient(listening).RegisterAsync(id);
         var disconnected = new SessionNotificationClient(waiting)
-            .WaitForSessionStateAsync(id, SessionState.Disconnected, TimeSpan.FromSeconds(20));
+            .WaitForSessionStateAsync(id, SessionState.Disconnected, TimeSpan.FromSeconds(10));
         Assert.Equal(id, await FindSessionAsync(client, manager, computer));
         await client.DisconnectAsync(id);
-        await disconnected.WaitAsync(Limit);
+
+        // Windows locks the session at once, and the wait misses it if that comes first.
+        var missed = await Record.ExceptionAsync(() => disconnected.WaitAsync(Limit));
+        Assert.True(missed is null or RpcException { Status: SessionNotification.WaitTimeout }, missed?.ToString());
         SessionEvents events;
         do
         {

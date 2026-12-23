@@ -33,8 +33,12 @@ internal static class TestGateway
     /// <summary>
     /// How the tests connect: through the gateway, if there is one, with a token for each destination.
     /// </summary>
-    public static IStreamConnector Connector { get; } =
-        string.IsNullOrEmpty(Url) ? TcpStreamConnector.Instance : new WebSocketConnector(OpenAsync);
+    public static IStreamConnector Connector { get; } = ConnectorFor(() => LiveServer.Credential);
+
+    /// <summary>The same, with the account that the gateway gets when it injects.</summary>
+    public static IStreamConnector ConnectorFor(Func<NetworkCredential> target) => string.IsNullOrEmpty(Url)
+        ? TcpStreamConnector.Instance
+        : new WebSocketConnector((host, port, cancellationToken) => OpenAsync(host, port, target, cancellationToken));
 
     /// <summary>The KDC of the tests, or what the gateway has in front of it.</summary>
     public static Uri Kdc(Uri kdc, string realm) =>
@@ -42,7 +46,8 @@ internal static class TestGateway
             ? kdc
             : KdcProxy(new() { ["krb_realm"] = realm.ToLowerInvariant(), ["krb_kdc"] = kdc.GetLeftPart(UriPartial.Authority) });
 
-    private static async ValueTask<WebSocketTunnel> OpenAsync(string host, int port, CancellationToken cancellationToken)
+    private static async ValueTask<WebSocketTunnel> OpenAsync(
+        string host, int port, Func<NetworkCredential> target, CancellationToken cancellationToken)
     {
         var (session, id) = (Guid.NewGuid(), Guid.NewGuid());
         var token = Token("ASSOCIATION", id, new()
@@ -61,7 +66,7 @@ internal static class TestGateway
 
         // A name with a realm, for the KDC that the gateway has for this session; it is good for NTLM too.
         var proxy = new NetworkCredential($"{ProxyUser}@PROXY.TEST", Guid.NewGuid().ToString());
-        await ProvisionAsync(token, proxy, cancellationToken);
+        await ProvisionAsync(token, proxy, target(), cancellationToken);
         return new WebSocketTunnel
         {
             Url = tunnel,
@@ -70,7 +75,8 @@ internal static class TestGateway
         };
     }
 
-    private static async Task ProvisionAsync(string token, NetworkCredential proxy, CancellationToken cancellationToken)
+    private static async Task ProvisionAsync(
+        string token, NetworkCredential proxy, NetworkCredential target, CancellationToken cancellationToken)
     {
         JsonNode[] operations =
         [
@@ -80,7 +86,7 @@ internal static class TestGateway
                 ["kind"] = "provision-credentials",
                 ["token"] = token,
                 ["proxy_credential"] = Credential(proxy),
-                ["target_credential"] = Credential(LiveServer.Credential),
+                ["target_credential"] = Credential(target),
                 ["time_to_live"] = 60,
             },
         ];

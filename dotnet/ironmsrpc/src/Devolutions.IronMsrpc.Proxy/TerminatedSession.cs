@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Server;
@@ -110,7 +111,9 @@ internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter fi
             stub = stub is null ? throw Denied(RpcStatus.ErrorAccessDenied) : verdict.Stub;
         }
 
-        var server = await ConnectAsync(client, call.BoundInterfaces, cancellationToken).ConfigureAwait(false);
+        // That of the call comes first: the bind fails without it.
+        SyntaxId[] interfaces = [call.Interface, .. call.BoundInterfaces.Where(i => i != call.Interface)];
+        var server = await ConnectAsync(client, interfaces, cancellationToken).ConfigureAwait(false);
         await BindAsync(server, call, cancellationToken).ConfigureAwait(false);
         if (stub is null)
         {
@@ -159,9 +162,16 @@ internal sealed class TerminatedSession(ConnectServerAsync connect, RpcFilter fi
         {
             return await _connection.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
-            throw Denied(RpcStatus.RpcSServerUnavailable);
+            // Only a status for the client: the message may name the account of the proxy.
+            throw Denied(e switch
+            {
+                RpcException { Error: RpcError.InterfaceNotBound } => RpcStatus.NcaSUnkIf,
+                RpcException { Error: RpcError.Fault } fault => fault.Status,
+                SecurityContextException { Error: not SecurityError.NoAuthority } => RpcStatus.ErrorAccessDenied,
+                _ => RpcStatus.RpcSServerUnavailable,
+            });
         }
 
         async Task<RpcClient> OpenAsync()

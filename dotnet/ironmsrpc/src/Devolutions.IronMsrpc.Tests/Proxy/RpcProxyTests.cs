@@ -255,6 +255,47 @@ public class RpcProxyTests
         await ThrowsAsync(AccessDenied, CallAsync(refused, EchoService.WhoAmI));
     }
 
+    /// <summary>The client gets the reason why the proxy has no association, as a status only.</summary>
+    [Theory]
+    [InlineData(SecurityError.LogonDenied, RpcStatus.ErrorAccessDenied)]
+    [InlineData(SecurityError.UnknownTarget, RpcStatus.ErrorAccessDenied)]
+    [InlineData(SecurityError.NoAuthority, RpcStatus.RpcSServerUnavailable)]
+    public async Task TheServerRefusesTheAccount(SecurityError error, uint status)
+    {
+        var (client, proxy) = DuplexStream.Create();
+        _ = RpcProxy.TerminateAsync(
+            new StreamTransport(proxy),
+            (_, _, _) => throw new SecurityContextException(error, "alice may not log on"),
+            new RpcServerOptions(),
+            new RpcFilter());
+        await using var rpc = await RpcClient.BindAsync(new StreamTransport(client), new Binder(new BindConfig(First)));
+        for (var i = 0; i < 2; i++)
+        {
+            var refused = await Assert.ThrowsAsync<RpcException>(() => CallAsync(rpc, EchoService.WhoAmI));
+            Assert.Equal((RpcError.Fault, status), (refused.Error, refused.Status));
+            Assert.DoesNotContain("alice", refused.ToString(), StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>An interface that the server does not have, alone or before one that it has.</summary>
+    [Fact]
+    public async Task TheServerDoesNotHaveTheInterface()
+    {
+        var fixture = new ProxyFixture();
+        await using (var rpc = await fixture.TerminateAsync(AuthLevel.PacketPrivacy, EchoService.Unknown))
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                await ThrowsAsync(
+                    RpcStatus.NcaSUnkIf, rpc.CallAsync(EchoService.Unknown, EchoService.Echo, new byte[4]));
+            }
+        }
+
+        await using var both = await fixture.TerminateAsync(AuthLevel.PacketPrivacy, EchoService.Unknown, First);
+        Assert.Equal([1, 2, 3, 4], await CallAsync(both, EchoService.Echo, [1, 2, 3, 4]));
+        await ThrowsAsync(RpcStatus.NcaSUnkIf, both.CallAsync(EchoService.Unknown, EchoService.Echo, new byte[4]));
+    }
+
     /// <summary>A request whose stub the filter does not want reaches the server before its end, and the answer the client.</summary>
     [Fact]
     public async Task CallsStreamThroughTheProxy()

@@ -81,7 +81,8 @@ newest events of every channel with their messages (when the firewall lets it) a
 same variable, `ironmsrpc-tsch` lists task folders and tasks, reads the definition of each, creates and deletes a
 folder, and registers, disables, enables, runs and deletes a task that runs `cmd /c exit 3` as Local System,
 `ironmsrpc-drsr` cracks names both ways and lists the domain controllers (on a domain controller only), `ironmsrpc-dssp`
-reads the machine role, `ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state,
+reads the machine role, `ironmsrpc-tsts` lists the terminal sessions and their users and opens each to read its state, and checks the errors of a
+wrong password, of a pipe, an interface and a port that are not there, and clients that leave during a large answer,
 `ironmsrpc-rprn` lists the printers, drivers and ports, opens each printer and starts, finds, pauses, resumes and aborts
 a document on those that accept one, and `ironmsrpc-dnsp` reads the zones, their records and the trust points of a DNS
 server, over TCP, and with its own variable makes a zone, changes records in it and deletes it. They pass without doing
@@ -94,7 +95,8 @@ anything unless configured:
 | `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
 | `IRONMSRPC_TEST_EVENT_LOG` | a log that the tests of `ironmsrpc-even` and `ironmsrpc-even6` clear, such as one made for them: its events are lost |
 | `IRONMSRPC_TEST_DNS_CHANGES` | `1` lets the tests of `ironmsrpc-dnsp` make a zone `ironmsrpc-<random>.test` in a file on the server, and delete it |
-| `IRONMSRPC_TEST_GATEWAY` | `ws://127.0.0.1:7171`: a Devolutions Gateway with `disable_token_validation`, which the DCOM test of `ironmsrpc-async` goes through with JMUX (the C# live tests all do) |
+| `IRONMSRPC_TEST_GATEWAY` | `ws://127.0.0.1:7171`: a Devolutions Gateway with `disable_token_validation`, which the DCOM test of `ironmsrpc-async` goes through with JMUX, and those of `ironmsrpc-tsts`, `ironmsrpc-samr` and `ironmsrpc-lsa` with a WebSocket for each connection (the C# live tests all do) |
+| `IRONMSRPC_TEST_GATEWAY_INJECTION` | `1`: only the gateway gets the account, and the clients of those three crates one that is made up |
 | `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 | `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA` | a KDC proxy URL (`https://dc.example.com/KdcProxy`) and a file with the root of its certificate: a Kerberos bind through it, trusting only that root |
 | `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT`, `IRONMSRPC_TEST_SERVICE_PASSWORD` | an SPN registered on a domain account (`account@REALM`, AES256 allowed) and its password: the test server, and the proxy in front of Windows, accept Kerberos for it (with the KDC proxy variables) |

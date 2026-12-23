@@ -995,9 +995,9 @@ async fn reoriginate_streams_binds_lazily() {
     assert_eq!(bound_with.lock().unwrap().len(), 1);
 }
 
-/// When the proxy cannot bind to the server (here its KDC is unreachable), the client's calls fault with
-/// RPC_S_SERVER_UNAVAILABLE. With a wrong NTLM password the bind ends with an auth3 the server does not answer, so
-/// the server's own refusal reaches the client at its first call.
+/// When the proxy cannot bind to the server, the client's calls fault with the reason: its KDC is unreachable, the
+/// server has none of the interfaces, or does not take the account. With a wrong NTLM password the bind ends with an
+/// auth3 the server does not answer, so the server's own refusal reaches the client at its first call.
 #[tokio::test(flavor = "multi_thread")]
 async fn reoriginate_streams_outbound_failure() {
     let (server, _) = start_server().await;
@@ -1011,13 +1011,24 @@ async fn reoriginate_streams_outbound_failure() {
     assert_eq!(bound_with.lock().unwrap().len(), 1);
     rpc.close().await.unwrap();
 
-    let (proxy, _) = start_lazy(server, ntlm("EXAMPLE\\alice", "wrong")).await;
-    let rpc = bob(proxy, vec![ECHO]).await;
-    assert_eq!(
-        fault_of(rpc.call(&ECHO, OP_WHOAMI, None, b"").await),
-        status::ERROR_ACCESS_DENIED
-    );
+    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!")).await;
+    let rpc = bob(proxy, vec![UNOFFERED]).await;
+    for _ in 0..2 {
+        let result = rpc.call(&UNOFFERED, OP_ECHO, None, b"x").await;
+        assert_eq!(fault_of(result), status::NCA_S_UNK_IF);
+    }
+    assert_eq!(bound_with.lock().unwrap().len(), 1);
     rpc.close().await.unwrap();
+
+    for package in [AuthPackage::Ntlm, AuthPackage::Negotiate] {
+        let (proxy, _) = start_lazy(server, ntlm("EXAMPLE\\alice", "wrong").with_package(package)).await;
+        let rpc = bob(proxy, vec![ECHO]).await;
+        for _ in 0..2 {
+            let result = rpc.call(&ECHO, OP_WHOAMI, None, b"").await;
+            assert_eq!(fault_of(result), status::ERROR_ACCESS_DENIED, "{package:?}");
+        }
+        rpc.close().await.unwrap();
+    }
 }
 
 /// A gateway's read-only policy for `samr` and `drsuapi` (the interface crates' `READ_ONLY_OPNUMS`), against

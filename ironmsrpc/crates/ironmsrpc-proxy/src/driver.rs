@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_server::{ConnectionConfig, Event, IncomingCall, ServerConnection};
-use ironmsrpc_tokio::connector::Binder;
+use ironmsrpc_tokio::connector::sspi::ErrorKind;
+use ironmsrpc_tokio::connector::{Binder, ConnectorError};
 use ironmsrpc_tokio::{
     Error, RpcClient, StreamTransport, StreamingResponse, Transport, TransportReader, TransportWriter,
 };
@@ -129,6 +130,22 @@ where
 /// `RPC_S_SERVER_UNAVAILABLE`: the fault of the calls when the proxy could not bind to the server.
 const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
 
+/// The fault of the calls of a client when the proxy could not bind to the server. The cause itself is for the log: it may
+/// name the account of the proxy.
+fn bind_status(error: &Error) -> u32 {
+    match error {
+        Error::Connector(ConnectorError::NoContextAccepted) => ironmsrpc_pdu::status::NCA_S_UNK_IF,
+        Error::Fault { status, .. } | Error::Connector(ConnectorError::Fault { status, .. }) => *status,
+        // The KDC could not be reached.
+        Error::Connector(ConnectorError::Sspi(e)) if e.error_type == ErrorKind::NoAuthenticatingAuthority => {
+            RPC_S_SERVER_UNAVAILABLE
+        }
+        // The server, or its KDC, does not take the account.
+        Error::Connector(ConnectorError::Sspi(_)) => ironmsrpc_pdu::status::ERROR_ACCESS_DENIED,
+        _ => RPC_S_SERVER_UNAVAILABLE,
+    }
+}
+
 /// Where the calls go: an association bound in advance, or one bound at the first call.
 trait Outbound {
     type Transport: Transport;
@@ -153,7 +170,8 @@ impl<S: Transport> Outbound for &RpcClient<S> {
 enum Connecting<U, S: Transport> {
     Pending(U),
     Bound(RpcClient<S>),
-    Failed,
+    /// The fault of every call.
+    Failed(u32),
 }
 
 impl<U, S, Fut> Outbound for Connecting<U, S>
@@ -170,17 +188,21 @@ where
         interfaces: &[SyntaxId],
     ) -> Result<&RpcClient<S>, u32> {
         if let Self::Pending(_) = self {
-            let Self::Pending(connect) = core::mem::replace(self, Self::Failed) else {
+            let Self::Pending(connect) = core::mem::replace(self, Self::Failed(RPC_S_SERVER_UNAVAILABLE)) else {
                 unreachable!("checked above")
             };
             match connect(client.cloned(), interfaces.to_vec()).await {
                 Ok(association) => *self = Self::Bound(association),
-                Err(error) => tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server"),
+                Err(error) => {
+                    tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server");
+                    *self = Self::Failed(bind_status(&error));
+                }
             }
         }
         match self {
             Self::Bound(association) => Ok(association),
-            Self::Pending(_) | Self::Failed => Err(RPC_S_SERVER_UNAVAILABLE),
+            Self::Failed(status) => Err(*status),
+            Self::Pending(_) => Err(RPC_S_SERVER_UNAVAILABLE),
         }
     }
 }
@@ -189,7 +211,8 @@ where
 enum Lazy<U: AsyncRead + AsyncWrite + Unpin + Send + 'static, B> {
     Pending(U, B),
     Bound(RpcClient<StreamTransport<U>>),
-    Failed,
+    /// The fault of every call.
+    Failed(u32),
 }
 
 impl<U, B> Outbound for Lazy<U, B>
@@ -205,7 +228,8 @@ where
         interfaces: &[SyntaxId],
     ) -> Result<&RpcClient<StreamTransport<U>>, u32> {
         if let Self::Pending(..) = self {
-            let Self::Pending(upstream, binder_for) = core::mem::replace(self, Self::Failed) else {
+            let Self::Pending(upstream, binder_for) = core::mem::replace(self, Self::Failed(RPC_S_SERVER_UNAVAILABLE))
+            else {
                 unreachable!("checked above")
             };
             let bound = match binder_for(interfaces) {
@@ -214,12 +238,16 @@ where
             };
             match bound {
                 Ok(client) => *self = Self::Bound(client),
-                Err(error) => tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server"),
+                Err(error) => {
+                    tracing::warn!(%error, ?interfaces, "the proxy could not bind to the server");
+                    *self = Self::Failed(bind_status(&error));
+                }
             }
         }
         match self {
             Self::Bound(client) => Ok(client),
-            Self::Pending(..) | Self::Failed => Err(RPC_S_SERVER_UNAVAILABLE),
+            Self::Failed(status) => Err(*status),
+            Self::Pending(..) => Err(RPC_S_SERVER_UNAVAILABLE),
         }
     }
 }
@@ -254,7 +282,8 @@ where
 /// builds the outbound binder for the interfaces the client has bound, with the proxy's credentials for the
 /// server, and the outbound association is bound over `upstream`; later interfaces are added with
 /// alter_context. Build the binder with `with_ndr64(false)` unless `inbound.syntaxes` offers NDR64. If
-/// `binder_for` or the bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722).
+/// `binder_for` or the bind fails, every call faults: with `NCA_S_UNK_IF` when the server has none of the interfaces,
+/// `ERROR_ACCESS_DENIED` when it does not take the credentials, and `RPC_S_SERVER_UNAVAILABLE` (1722) otherwise.
 ///
 /// Binding at the first call rather than at the client's bind keeps a client that has not authenticated from
 /// making the proxy authenticate to the server.
@@ -297,7 +326,9 @@ where
 ///   transport: TCP (`RpcClient::connect_tcp`), a stream (`RpcClient::bind`), an SMB named pipe
 ///   (`PipeTransport`) or RPC over HTTP (`HttpTransport`). Later interfaces are added with alter_context. Bind
 ///   it with NDR20 only (`with_ndr64(false)`) unless `inbound.syntaxes` offers NDR64: the stubs are forwarded as
-///   they are. If `connect` fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722).
+///   they are. If `connect` fails, every call faults: with `NCA_S_UNK_IF` when the server has none of the
+///   interfaces, `ERROR_ACCESS_DENIED` when it does not take the credentials, and `RPC_S_SERVER_UNAVAILABLE` (1722)
+///   otherwise.
 ///
 /// Runs until the client closes the connection. Binding at the first call keeps a client that has not
 /// authenticated from making the proxy authenticate to the server.

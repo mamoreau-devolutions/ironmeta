@@ -31,7 +31,7 @@ The one of `DnsServer` that makes a zone of its own, changes it and deletes it n
 
 With `IRONMSRPC_TEST_GATEWAY`, such as `ws://127.0.0.1:7171`, they all go through that Devolutions Gateway, whose configuration
 must have `disable_token_validation`. With `IRONMSRPC_TEST_GATEWAY_INJECTION=1` too, only the gateway gets the account: the
-client has one that is made up for each connection.
+client has one that is made up for each connection. `FailureLiveTests` also check then that no error names the account.
 
 The tests of the server with the Rust client run when `IRONMSRPC_TEST_RUST_CLIENT` has the path of its program, which
 `cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`. The one of `ServerSessions` does with

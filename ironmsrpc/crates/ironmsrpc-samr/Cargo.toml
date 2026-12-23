@@ -34,8 +34,8 @@ getrandom = "0.3"
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
-ironmsrpc-tokio = { workspace = true, features = ["smb"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+ironmsrpc-tokio = { workspace = true, features = ["smb", "kdc-proxy"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
 
 [lints]

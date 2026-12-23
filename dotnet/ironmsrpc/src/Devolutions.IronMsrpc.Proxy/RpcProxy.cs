@@ -104,7 +104,9 @@ public static class RpcProxy
     /// <param name="client">The client's connection. Closed at the end.</param>
     /// <param name="connect">
     /// Connects to the server at the first call, so that a client which does not authenticate cannot make the proxy
-    /// authenticate. When it fails, every call faults with <see cref="RpcStatus.RpcSServerUnavailable"/>.
+    /// authenticate. When it fails, every call faults: with <see cref="RpcStatus.NcaSUnkIf"/> when the server does not have the
+    /// interface, <see cref="RpcStatus.ErrorAccessDenied"/> when it does not take the credentials, and
+    /// <see cref="RpcStatus.RpcSServerUnavailable"/> otherwise.
     /// </param>
     /// <param name="options">
     /// How the client authenticates to the proxy: with <see cref="RpcServerOptions.Accounts"/>, at the

@@ -1,9 +1,12 @@
 //! Live tests against a Windows server over the `samr` named pipe. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
 //! creates a disabled account `irt<pid>` in the server's account domain (the domain, on a domain controller) and
-//! deletes it. The others only read.
+//! deletes it. The others only read. The `lab` module has the variables of a gateway.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../../ironmsrpc-tokio/tests/lab/mod.rs"]
+mod lab;
 
 use ironmsrpc_lsa::{LSARPC, LsaClient};
 use ironmsrpc_samr::{
@@ -11,49 +14,34 @@ use ironmsrpc_samr::{
     SamClient, UserInfoUpdate, access, account, domain_information_class, rid, se_group, sid_type, status,
     user_account_control,
 };
-use ironmsrpc_tokio::connector::{BindConfig, Binder};
-use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
+use ironmsrpc_tokio::connector::{AuthPackage, BindConfig};
+use ironmsrpc_tokio::pdu::AuthLevel;
+use ironmsrpc_tokio::{Error, PipeTransport};
+use lab::{Lab, Pipes};
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
-}
-
-/// The `IPC$` share of the configured server, and the configured user name.
-async fn connect_ipc() -> Option<(smb::Tree, String)> {
-    let (Some(server), Some(user), Some(password)) = (
-        env("IRONMSRPC_TEST_SERVER"),
-        env("IRONMSRPC_TEST_USER"),
-        env("IRONMSRPC_TEST_PASSWORD"),
-    ) else {
-        return None;
-    };
-    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
-        .await
-        .expect("SMB connect");
-    let session = client
-        .authenticate(&smb::Credentials::new(user.clone(), password))
-        .await
-        .expect("SMB session");
-    Some((session.tree_connect("IPC$").await.expect("IPC$"), user))
-}
+/// Without RPC authentication, which SMB makes up for, and with it.
+const LEVELS: [AuthLevel; 2] = [AuthLevel::NONE, AuthLevel::PKT_PRIVACY];
 
 /// A samr client over the `samr` pipe.
-async fn connect_samr(ipc: &smb::Tree) -> SamClient<PipeTransport> {
-    let binder = Binder::new(BindConfig::new(vec![SAMR])).unwrap();
-    SamClient::new(RpcClient::connect_pipe(ipc, PIPE, binder).await.expect("bind samr"))
-}
-
-/// A samr client over the `samr` pipe of the configured server, and the configured user name.
-async fn connect() -> Option<(SamClient<PipeTransport>, String)> {
-    let (ipc, user) = connect_ipc().await?;
-    Some((connect_samr(&ipc).await, user))
+async fn connect_samr(pipes: &Pipes, level: AuthLevel) -> SamClient<PipeTransport> {
+    let config = BindConfig::new(vec![SAMR]).with_auth_level(level);
+    SamClient::new(pipes.connect(PIPE, config).await.expect("bind samr"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn domains_and_users() {
-    let Some((sam, _)) = connect().await else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
+    for package in Lab::packages() {
+        let pipes = lab.pipes(package).await.expect("IPC$");
+        for level in LEVELS {
+            read_domains_and_users(connect_samr(&pipes, level).await).await;
+        }
+    }
+}
+
+async fn read_domains_and_users(sam: SamClient<PipeTransport>) {
     assert!(sam.rpc().session_key().is_some(), "the session key of SMB");
 
     let server = sam
@@ -231,9 +219,11 @@ async fn domains_and_users() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn create_and_delete_a_user() {
-    let Some((sam, _)) = connect().await else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let sam = connect_samr(&pipes, AuthLevel::NONE).await;
     let server = sam
         .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
         .await
@@ -437,16 +427,23 @@ async fn create_and_delete_a_user() {
 /// Over the named pipe: a firewall may block the TCP port of samr.
 #[tokio::test(flavor = "multi_thread")]
 async fn finds_accounts() {
+    let Some(lab) = Lab::from_env() else {
+        return;
+    };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    for level in LEVELS {
+        find_accounts(&pipes, level).await;
+    }
+}
+
+async fn find_accounts(pipes: &Pipes, level: AuthLevel) {
     fn sorted(rids: impl IntoIterator<Item = u32>) -> Vec<u32> {
         let mut rids: Vec<u32> = rids.into_iter().collect();
         rids.sort_unstable();
         rids
     }
 
-    let Some((ipc, _)) = connect_ipc().await else {
-        return;
-    };
-    let sam = connect_samr(&ipc).await;
+    let sam = connect_samr(pipes, level).await;
     let server = sam
         .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
         .await
@@ -529,12 +526,8 @@ async fn finds_accounts() {
         .await
         .expect("without MS-LSAT");
     assert_eq!(everyone.failures.len(), 1, "{everyone:?}");
-    let binder = Binder::new(BindConfig::new(vec![LSARPC])).unwrap();
-    let lsa = LsaClient::new(
-        RpcClient::connect_pipe(&ipc, ironmsrpc_lsa::PIPE, binder)
-            .await
-            .expect("bind lsarpc"),
-    );
+    let config = BindConfig::new(vec![LSARPC]).with_auth_level(level);
+    let lsa = LsaClient::new(pipes.connect(ironmsrpc_lsa::PIPE, config).await.expect("bind lsarpc"));
     let everyone = sam
         .find_accounts("S-1-1-0", AccountKinds::ALL, 100, Some(&lsa))
         .await

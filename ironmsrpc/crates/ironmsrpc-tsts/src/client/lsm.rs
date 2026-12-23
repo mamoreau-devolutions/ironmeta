@@ -363,6 +363,10 @@ impl<T: Transport> TerminalServicesClient<T> {
 
     /// `RpcWaitForSessionState`: waits until a session is in a [`state`](crate::state), for `timeout` at most.
     ///
+    /// Windows does not take a session with a locked desktop for an active or a disconnected one here, although
+    /// [`state`](Self::state) says it is. As it locks a session that it disconnects, a wait for that often ends with
+    /// the timeout: [`register_notification`](Self::register_notification) tells of it always.
+    ///
     /// The server answers when that happens, or with an error at the timeout (0x80070102). Other calls on this
     /// connection go on meanwhile, if the server runs the calls of a connection side by side; one that does not
     /// answers them after this one, so a wait is better on a connection of its own. The future may be dropped: the

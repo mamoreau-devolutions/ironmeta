@@ -118,6 +118,15 @@ fn kdc_error(message: impl Into<String>) -> sspi::Error {
     sspi::Error::new(ErrorKind::NoAuthenticatingAuthority, message.into())
 }
 
+/// Names the proxy, but not the path of its URL: that of a gateway has a token.
+fn proxy_error(request: &NetworkRequest, error: &io::Error) -> sspi::Error {
+    let host = request.url.host_str().unwrap_or_default();
+    match request.url.port() {
+        Some(port) => kdc_error(format!("KDC proxy {host}:{port}: {error}")),
+        None => kdc_error(format!("KDC proxy {host}: {error}")),
+    }
+}
+
 impl KdcNetworkClient {
     /// The POST of a request to a KDC proxy.
     fn post(&self, request: &NetworkRequest) -> sspi::Result<Post> {
@@ -160,7 +169,7 @@ impl AsyncNetworkClient for KdcNetworkClient {
             tokio::time::timeout(self.options.timeout, post.send())
                 .await
                 .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "KDC proxy timed out")))
-                .map_err(|e| kdc_error(format!("KDC proxy {}: {e}", request.url)))
+                .map_err(|e| proxy_error(request, &e))
         })
     }
 }
@@ -174,7 +183,6 @@ impl NetworkClient for KdcNetworkClient {
             .runtime
             .clone()
             .ok_or_else(|| kdc_error("a KDC proxy needs a Tokio runtime: create the client on one"))?;
-        let url = &request.url;
         let post = self.post(request)?;
         let timeout = self.options.timeout;
         let (tx, rx) = mpsc::channel();
@@ -187,7 +195,7 @@ impl NetworkClient for KdcNetworkClient {
         // On the blocking thread of the authentication step: never on a runtime worker.
         rx.recv()
             .map_err(|_| kdc_error("the KDC proxy request was dropped"))?
-            .map_err(|e| kdc_error(format!("KDC proxy {url}: {e}")))
+            .map_err(|e| proxy_error(request, &e))
     }
 }
 
@@ -512,20 +520,30 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         // Accepts and never answers.
         let _server = tokio::spawn(async move {
-            let (_tcp, _) = listener.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut accepted = Vec::new();
+            loop {
+                accepted.push(listener.accept().await.unwrap());
+            }
         });
         let client = KdcNetworkClient::new(KdcProxyOptions::default().with_timeout(Duration::from_millis(200)));
         let request = NetworkRequest {
             protocol: NetworkProtocol::Http,
-            url: format!("http://127.0.0.1:{port}/KdcProxy").parse().unwrap(),
+            url: format!("http://127.0.0.1:{port}/KdcProxy/the-token?key=the-key")
+                .parse()
+                .unwrap(),
             data: b"hello".to_vec(),
         };
-        let error = tokio::task::spawn_blocking(move || NetworkClient::send(&client, &request))
+        let (blocking, same) = (client.clone(), request.clone());
+        let error = tokio::task::spawn_blocking(move || NetworkClient::send(&blocking, &same))
             .await
             .unwrap()
             .unwrap_err();
-        assert!(error.to_string().contains("timed out"), "{error}");
+        for error in [error, AsyncNetworkClient::send(&client, &request).await.unwrap_err()] {
+            let text = format!("{error} {error:?}");
+            assert!(text.contains("timed out") && text.contains("127.0.0.1"), "{text}");
+            // The path of a gateway's URL has a token.
+            assert!(!text.contains("the-"), "{text}");
+        }
     }
 
     #[test]

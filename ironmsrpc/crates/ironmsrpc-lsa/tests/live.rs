@@ -1,48 +1,48 @@
 //! Live tests against a Windows server over the `lsarpc` named pipe; the only rights they change are those of
 //! a SID of no real domain. They do nothing unless `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER`
-//! (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set.
+//! (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. The `lab` module has the variables of a gateway.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../../ironmsrpc-tokio/tests/lab/mod.rs"]
+mod lab;
 
 use ironmsrpc_lsa::{
     LSARPC, LsaClient, OPNUM_LOOKUP_NAMES, PIPE, PolicyInformation, RpcSid, access, information_class, lookup_level,
     lookup_names_response, lookup_names_stub, sid_type, status, system_access,
 };
-use ironmsrpc_tokio::connector::{BindConfig, Binder};
-use ironmsrpc_tokio::{Error, RpcClient, smb};
+use ironmsrpc_tokio::connector::{AuthPackage, BindConfig};
+use ironmsrpc_tokio::pdu::AuthLevel;
+use ironmsrpc_tokio::{Error, PipeTransport};
+use lab::{Lab, Pipes};
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
+/// An lsarpc client over its pipe.
+async fn connect(pipes: &Pipes, level: AuthLevel) -> LsaClient<PipeTransport> {
+    let config = BindConfig::new(vec![LSARPC]).with_auth_level(level);
+    LsaClient::new(pipes.connect(PIPE, config).await.expect("bind lsarpc"))
 }
 
+/// Without RPC authentication, which SMB makes up for, and with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn policy_and_lookups() {
-    let (Some(server), Some(user), Some(password)) = (
-        env("IRONMSRPC_TEST_SERVER"),
-        env("IRONMSRPC_TEST_USER"),
-        env("IRONMSRPC_TEST_PASSWORD"),
-    ) else {
+    let Some(lab) = Lab::from_env() else {
         return;
     };
-    let account = user.rsplit('\\').next().unwrap().to_owned();
-    let client = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
-        .await
-        .expect("SMB connect");
-    let session = client
-        .authenticate(&smb::Credentials::new(user, password))
-        .await
-        .expect("SMB session");
-    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
-    let binder = Binder::new(BindConfig::new(vec![LSARPC])).unwrap();
-    let lsa = LsaClient::new(RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind lsarpc"));
+    let account = lab.user.rsplit('\\').next().unwrap();
+    for package in Lab::packages() {
+        let pipes = lab.pipes(package).await.expect("IPC$");
+        for level in [AuthLevel::NONE, AuthLevel::PKT_PRIVACY] {
+            read_policy(connect(&pipes, level).await, account.to_owned()).await;
+        }
+    }
+}
 
+async fn read_policy(lsa: LsaClient<PipeTransport>, account: String) {
     let (name, _domain) = lsa.get_user_name().await.expect("LsarGetUserName");
     assert!(name.eq_ignore_ascii_case(&account), "{name}");
 
     let policy = lsa
-        .open_policy(
-            access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES | access::POLICY_CREATE_ACCOUNT,
-        )
+        .open_policy(access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES)
         .await
         .expect("LsarOpenPolicy2");
     let PolicyInformation::AccountDomain(account_domain) = lsa
@@ -155,6 +155,37 @@ async fn policy_and_lookups() {
         .expect("LsarEnumerateAccountRights");
     assert!(rights.iter().any(|r| r == "SeBackupPrivilege"), "{rights:?}");
 
+    let accounts = lsa.accounts(&policy).await.expect("LsarEnumerateAccounts");
+    assert!(accounts.contains(&administrators), "{accounts:?}");
+    // The lab may have no trusts: check the call, and the fields of any trust it returns.
+    let trusts = lsa
+        .trusted_domains(&policy)
+        .await
+        .expect("LsarEnumerateTrustedDomainsEx");
+    assert!(
+        trusts.iter().all(|t| t.flat_name.0.is_some() && t.sid.is_some()),
+        "{trusts:?}"
+    );
+
+    lsa.close(&policy).await.expect("LsarClose");
+    lsa.into_rpc().close().await.unwrap();
+}
+
+/// Rights and an account object of a SID of no real domain.
+#[tokio::test(flavor = "multi_thread")]
+async fn rights_of_nobody() {
+    let Some(lab) = Lab::from_env() else {
+        return;
+    };
+    let pipes = lab.pipes(AuthPackage::Ntlm).await.expect("IPC$");
+    let lsa = connect(&pipes, AuthLevel::NONE).await;
+    let policy = lsa
+        .open_policy(
+            access::POLICY_VIEW_LOCAL_INFORMATION | access::POLICY_LOOKUP_NAMES | access::POLICY_CREATE_ACCOUNT,
+        )
+        .await
+        .expect("LsarOpenPolicy2");
+
     // Rights given to, and taken from, a SID of a domain that does not exist: no real account is affected.
     let nobody = RpcSid::new(5, vec![21, 1, 2, std::process::id(), 1000]);
     let added = lsa
@@ -232,18 +263,6 @@ async fn policy_and_lookups() {
             })
         ),
         "{reopened:?}"
-    );
-
-    let accounts = lsa.accounts(&policy).await.expect("LsarEnumerateAccounts");
-    assert!(accounts.contains(&administrators), "{accounts:?}");
-    // The lab may have no trusts: check the call, and the fields of any trust it returns.
-    let trusts = lsa
-        .trusted_domains(&policy)
-        .await
-        .expect("LsarEnumerateTrustedDomainsEx");
-    assert!(
-        trusts.iter().all(|t| t.flat_name.0.is_some() && t.sid.is_some()),
-        "{trusts:?}"
     );
 
     lsa.close(&policy).await.expect("LsarClose");
