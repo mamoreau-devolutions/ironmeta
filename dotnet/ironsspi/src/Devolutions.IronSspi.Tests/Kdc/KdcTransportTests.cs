@@ -32,8 +32,8 @@ public sealed class KdcTransportTests
         });
 
         // This name also has an address of IPv6 on most machines, where nobody listens.
-        Assert.Equal(s_reply, await SendAsync(new Uri($"tcp://localhost:{kdc.Port}")));
-        Assert.Equal(s_reply, await SendAsync(new Uri($"tcp://127.0.0.1:{kdc.Port}")));
+        await SendsAsync(kdc, new Uri($"tcp://localhost:{kdc.Port}"));
+        await SendsAsync(kdc, new Uri($"tcp://127.0.0.1:{kdc.Port}"));
     }
 
     /// <summary>A length is not a reason to reserve memory.</summary>
@@ -51,7 +51,7 @@ public sealed class KdcTransportTests
             _ = await ReadAsync(stream, 9, stop);
             await stream.WriteAsync(Convert.FromHexString(reply), stop);
         });
-        await FailsAsync(new Uri($"tcp://127.0.0.1:{kdc.Port}"));
+        await FailsAsync(new Uri($"tcp://127.0.0.1:{kdc.Port}"), kdc);
     }
 
     [Fact]
@@ -83,6 +83,38 @@ public sealed class KdcTransportTests
         await FailsAsync(new Uri("tcp://kdc.ironsspi.invalid"));
     }
 
+    /// <summary>What the other tests here rely on, with a port that takes no connection until it is tried again.</summary>
+    [Theory]
+    [InlineData("connects", 2)]
+    [InlineData("does not connect", 1)]
+    [InlineData("was heard", 1)]
+    [InlineData("is given up", 2)]
+    public async Task TriesAgainOnlyWhenAConnectionWasLost(string client, int attempts)
+    {
+        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)socket.LocalEndPoint!).Port;
+        var (count, accepted) = (0, 0);
+        var error = await Record.ExceptionAsync(() => LoopbackConnections.RepeatIfLostAsync(port, () => accepted, async () =>
+        {
+            count++;
+            accepted += client == "was heard" ? 1 : 0;
+            if (count == 1 && client == "is given up")
+            {
+                throw new IOException("lost", new SocketException((int)SocketError.TimedOut));
+            }
+
+            if (count == 1 && client != "does not connect")
+            {
+                await SendAsync(new Uri($"tcp://127.0.0.1:{port}"));
+            }
+
+            Assert.Equal(2, count);
+        }));
+        Assert.Equal(attempts, count);
+        Assert.Equal(attempts == 1, error is not null);
+    }
+
     /// <summary>A reply that does not fit in a datagram, or gets lost, is asked for again over TCP.</summary>
     [Theory]
     [InlineData("fits")]
@@ -99,21 +131,26 @@ public sealed class KdcTransportTests
                 await stream.WriteAsync((byte[])[0, 0, 0, 4, .. s_reply], stop);
             },
             tcp);
-        using var transport = new KdcTransport(null)
+        var datagrams = 0;
+        await LoopbackConnections.RepeatIfLostAsync(kdc.Port, () => kdc.Connections + datagrams, async () =>
         {
-            DatagramTimeout = fate == "lost" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30),
-        };
-        var reply = transport.SendAsync(new Uri($"udp://127.0.0.1:{kdc.Port}"), "EXAMPLE.COM", s_request, default).AsTask();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var request = await udp.ReceiveAsync(timeout.Token);
-        Assert.Equal(s_request, request.Buffer);
-        if (fate != "lost")
-        {
-            await udp.SendAsync(
-                fate == "fits" ? s_reply : TestKdc.WriteError(52, DateTimeOffset.UtcNow), request.RemoteEndPoint, timeout.Token);
-        }
+            using var transport = new KdcTransport(null)
+            {
+                DatagramTimeout = fate == "lost" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30),
+            };
+            var reply = transport.SendAsync(new Uri($"udp://127.0.0.1:{kdc.Port}"), "EXAMPLE.COM", s_request, default).AsTask();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var request = await udp.ReceiveAsync(timeout.Token);
+            datagrams++;
+            Assert.Equal(s_request, request.Buffer);
+            if (fate != "lost")
+            {
+                await udp.SendAsync(
+                    fate == "fits" ? s_reply : TestKdc.WriteError(52, DateTimeOffset.UtcNow), request.RemoteEndPoint, timeout.Token);
+            }
 
-        Assert.Equal(s_reply, (await reply).ToArray());
+            Assert.Equal(s_reply, (await reply).ToArray());
+        });
         Assert.Equal(fate == "fits" ? 0 : 1, kdc.Connections);
     }
 
@@ -125,7 +162,7 @@ public sealed class KdcTransportTests
             Assert.Equal(KdcProxyClient.EncodeRequest(s_request, "EXAMPLE.COM"), body);
             return (200, Reply(s_reply));
         });
-        Assert.Equal(s_reply, await SendAsync(new Uri($"http://127.0.0.1:{proxy.Port}{Path}")));
+        await SendsAsync(proxy, new Uri($"http://127.0.0.1:{proxy.Port}{Path}"));
     }
 
     /// <summary>A KDC-PROXY-MESSAGE as MS-KKDCP has it: the message with its length, and the realm.</summary>
@@ -150,7 +187,7 @@ public sealed class KdcTransportTests
         })
         {
             await using var proxy = Proxy(null, _ => (status, body));
-            await FailsAsync(new Uri($"http://127.0.0.1:{proxy.Port}{Path}"));
+            await FailsAsync(new Uri($"http://127.0.0.1:{proxy.Port}{Path}"), proxy);
             Assert.Equal(1, proxy.Connections);
         }
     }
@@ -170,12 +207,12 @@ public sealed class KdcTransportTests
         var url = new Uri($"https://127.0.0.1:{proxy.Port}{Path}");
         if (isAccepted)
         {
-            Assert.Equal(s_reply, await SendAsync(url, roots));
+            await SendsAsync(proxy, url, roots);
             return;
         }
 
-        await FailsAsync(url, roots);
-        await FailsAsync(url);
+        await FailsAsync(url, proxy, roots);
+        await FailsAsync(url, proxy);
     }
 
     [Fact]
@@ -184,7 +221,7 @@ public sealed class KdcTransportTests
         using var authority = CreateAuthority();
         using var certificate = CreateCertificate(authority, "127.0.0.1", "1.3.6.1.5.5.7.3.2");
         await using var proxy = Proxy(certificate, static _ => (200, Reply(s_reply)));
-        await FailsAsync(new Uri($"https://127.0.0.1:{proxy.Port}{Path}"), [authority]);
+        await FailsAsync(new Uri($"https://127.0.0.1:{proxy.Port}{Path}"), proxy, [authority]);
     }
 
     /// <summary>All of it: the factory, its KDC over TCP and through a proxy, and the server of sspi-rs.</summary>
@@ -210,23 +247,26 @@ public sealed class KdcTransportTests
                 var reply = kdc.SendAsync(TestKdc.Realm, true, KdcProxyClient.DecodeReply(body), default);
                 return (200, Reply(reply.AsTask().GetAwaiter().GetResult().Span));
             });
-        using var client = IronSspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
+        await server.RepeatIfLostAsync(async () =>
         {
-            Package = package,
-            Credential = new NetworkCredential("alice", Peers.Password, TestKdc.Realm),
-            TargetName = TestKdc.ServiceName,
-            KdcUrl = new Uri($"{scheme}://127.0.0.1:{server.Port}{(scheme == "tcp" ? string.Empty : Path)}"),
-            KdcCertificateAuthorities = [authority],
+            using var client = IronSspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
+            {
+                Package = package,
+                Credential = new NetworkCredential("alice", Peers.Password, TestKdc.Realm),
+                TargetName = TestKdc.ServiceName,
+                KdcUrl = new Uri($"{scheme}://127.0.0.1:{server.Port}{(scheme == "tcp" ? string.Empty : Path)}"),
+                KdcCertificateAuthorities = [authority],
+            });
+            using var service = SspiSecurityContextFactory.Instance.CreateServer(new ServerSecurityOptions
+            {
+                Package = package,
+                Accounts = [],
+                KerberosKey = TestKdc.Service,
+            });
+            await Peers.AuthenticateAsync(client, service);
+            Assert.Equal("Kerberos", client.PackageName);
+            Peers.ExchangeMessages(client, service);
         });
-        using var service = SspiSecurityContextFactory.Instance.CreateServer(new ServerSecurityOptions
-        {
-            Package = package,
-            Accounts = [],
-            KerberosKey = TestKdc.Service,
-        });
-        await Peers.AuthenticateAsync(client, service);
-        Assert.Equal("Kerberos", client.PackageName);
-        Peers.ExchangeMessages(client, service);
     }
 
     [Theory]
@@ -250,11 +290,26 @@ public sealed class KdcTransportTests
         return (await transport.SendAsync(url, "EXAMPLE.COM", s_request, default)).ToArray();
     }
 
+    private static Task SendsAsync(LoopbackServer server, Uri url, X509Certificate2Collection? authorities = null) =>
+        server.RepeatIfLostAsync(async () => Assert.Equal(s_reply, await SendAsync(url, authorities)));
+
     /// <summary>Nothing that is thrown has the token of the URL in it.</summary>
-    private static async Task FailsAsync(Uri url, X509Certificate2Collection? authorities = null)
+    private static async Task FailsAsync(Uri url)
     {
-        var error = await Assert.ThrowsAsync<KdcUnreachableException>(() => SendAsync(url, authorities));
+        var error = await Assert.ThrowsAsync<KdcUnreachableException>(() => SendAsync(url));
         Assert.DoesNotContain("s3cret", error.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>Fails for what the server answers, not because it was not reached.</summary>
+    private static async Task FailsAsync(Uri url, LoopbackServer server, X509Certificate2Collection? authorities = null)
+    {
+        var before = server.Connections;
+        await server.RepeatIfLostAsync(async () =>
+        {
+            var error = await Assert.ThrowsAsync<KdcUnreachableException>(() => SendAsync(url, authorities));
+            Assert.DoesNotContain("s3cret", error.ToString(), StringComparison.Ordinal);
+        });
+        Assert.True(server.Connections > before, "the server was not reached");
     }
 
     private static byte[] Reply(ReadOnlySpan<byte> message)
@@ -328,7 +383,7 @@ public sealed class KdcTransportTests
         return X509CertificateLoader.LoadPkcs12(withKey.Export(X509ContentType.Pkcs12), null);
     }
 
-    /// <summary>Serves connections to this machine, one after the other.</summary>
+    /// <summary>Serves connections to this machine.</summary>
     private sealed class LoopbackServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;
@@ -342,7 +397,7 @@ public sealed class KdcTransportTests
             _serve = serve;
             _listener = listener ?? new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
-            _serving = Task.Run(ServeAsync);
+            _serving = Task.Run(AcceptAsync);
         }
 
         internal X509Certificate2? Certificate { get; init; }
@@ -350,6 +405,9 @@ public sealed class KdcTransportTests
         internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
         internal int Connections => Volatile.Read(ref _connections);
+
+        internal Task RepeatIfLostAsync(Func<Task> run) =>
+            LoopbackConnections.RepeatIfLostAsync(Port, () => Connections, run);
 
         public async ValueTask DisposeAsync()
         {
@@ -359,33 +417,49 @@ public sealed class KdcTransportTests
             _stop.Dispose();
         }
 
-        private async Task ServeAsync()
+        private async Task AcceptAsync()
         {
-            while (!_stop.IsCancellationRequested)
+            // At the same time: this machine may tell late that a client left, and the next one is not to wait for that.
+            var clients = new List<Task>();
+            try
             {
-                try
+                while (true)
                 {
-                    using var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                    var client = await _listener.AcceptTcpClientAsync(_stop.Token);
                     _ = Interlocked.Increment(ref _connections);
-                    Stream stream = client.GetStream();
-                    if (Certificate is not null)
-                    {
-                        var tls = new SslStream(stream);
-                        await tls.AuthenticateAsServerAsync(
-                            new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stop.Token);
-                        stream = tls;
-                    }
+                    clients.Add(ServeAsync(client));
+                }
+            }
+            catch (Exception) when (_stop.IsCancellationRequested)
+            {
+            }
 
-                    using (stream)
-                    {
-                        await _serve(stream, _stop.Token);
-                    }
-                }
-                catch (Exception e) when (e is IOException or OperationCanceledException or AuthenticationException
-                    || _stop.IsCancellationRequested)
+            await Task.WhenAll(clients);
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            try
+            {
+                using var connection = client;
+                Stream stream = client.GetStream();
+                if (Certificate is not null)
                 {
-                    // The client left, as those that refuse a certificate do, or the test is over.
+                    var tls = new SslStream(stream);
+                    await tls.AuthenticateAsServerAsync(
+                        new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stop.Token);
+                    stream = tls;
                 }
+
+                using (stream)
+                {
+                    await _serve(stream, _stop.Token);
+                }
+            }
+            catch (Exception e) when (e is IOException or OperationCanceledException or AuthenticationException
+                || _stop.IsCancellationRequested)
+            {
+                // The client left, as those that refuse a certificate do, or the test is over.
             }
         }
     }

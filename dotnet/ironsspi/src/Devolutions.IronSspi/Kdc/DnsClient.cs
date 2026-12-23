@@ -35,16 +35,17 @@ internal static partial class DnsClient
                 TaskScheduler.Default).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return await QueryAsync(name, GetServers(), cancellationToken).ConfigureAwait(false);
+        return await QueryAsync(name, GetServers(), s_timeout, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <param name="timeout">For each of the servers.</param>
     internal static async ValueTask<IReadOnlyList<ServiceRecord>> QueryAsync(
-        string name, IEnumerable<IPEndPoint> servers, CancellationToken cancellationToken)
+        string name, IEnumerable<IPEndPoint> servers, TimeSpan timeout, CancellationToken cancellationToken)
     {
         foreach (var server in servers)
         {
             using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            source.CancelAfter(s_timeout);
+            source.CancelAfter(timeout);
             try
             {
                 if (await QueryAsync(name, server, source.Token).ConfigureAwait(false) is { } records)

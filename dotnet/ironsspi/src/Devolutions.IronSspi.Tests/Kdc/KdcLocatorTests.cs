@@ -223,32 +223,38 @@ public sealed class KdcLocatorTests
         using var tcp = new TcpListener(IPAddress.Loopback, 0);
         using var udp = Listen(tcp);
         var endpoint = (IPEndPoint)tcp.LocalEndpoint;
-        var records = DnsClient.QueryAsync(Service, [endpoint], default).AsTask();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var query = await udp.ReceiveAsync(timeout.Token);
-        var id = (ushort)((query.Buffer[0] << 8) | query.Buffer[1]);
-        Assert.Equal(DnsMessage.EncodeQuery(id, Service), query.Buffer);
-        var response = Respond(id, new ServiceRecord(1, 2, 88, "dc.example.com"));
-        var wrong = Respond((ushort)(id + 1), new ServiceRecord(0, 0, 1, "wrong.example.com"));
-        await udp.SendAsync(wrong, query.RemoteEndPoint, timeout.Token);
-        if (isTooLong)
+        var received = 0;
+        await LoopbackConnections.RepeatIfLostAsync(endpoint.Port, () => received, async () =>
         {
-            byte[] cut = [.. response[..query.Buffer.Length]];
-            cut[2] |= 2;
-            await udp.SendAsync(cut, query.RemoteEndPoint, timeout.Token);
-            using var connection = await tcp.AcceptTcpClientAsync(timeout.Token);
-            var stream = connection.GetStream();
-            var framed = new byte[2 + query.Buffer.Length];
-            await stream.ReadExactlyAsync(framed, timeout.Token);
-            Assert.Equal(query.Buffer.Length, framed[1]);
-            Assert.Equal(query.Buffer, framed[2..]);
-            await stream.WriteAsync((byte[])[0, (byte)response.Length, .. response], timeout.Token);
-            Assert.Equal([new ServiceRecord(1, 2, 88, "dc.example.com")], await records);
-            return;
-        }
+            var records = DnsClient.QueryAsync(Service, [endpoint], TimeSpan.FromSeconds(30), default).AsTask();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var query = await udp.ReceiveAsync(timeout.Token);
+            received++;
+            var id = (ushort)((query.Buffer[0] << 8) | query.Buffer[1]);
+            Assert.Equal(DnsMessage.EncodeQuery(id, Service), query.Buffer);
+            var response = Respond(id, new ServiceRecord(1, 2, 88, "dc.example.com"));
+            var wrong = Respond((ushort)(id + 1), new ServiceRecord(0, 0, 1, "wrong.example.com"));
+            await udp.SendAsync(wrong, query.RemoteEndPoint, timeout.Token);
+            if (isTooLong)
+            {
+                byte[] cut = [.. response[..query.Buffer.Length]];
+                cut[2] |= 2;
+                await udp.SendAsync(cut, query.RemoteEndPoint, timeout.Token);
+                using var connection = await tcp.AcceptTcpClientAsync(timeout.Token);
+                received++;
+                var stream = connection.GetStream();
+                var framed = new byte[2 + query.Buffer.Length];
+                await stream.ReadExactlyAsync(framed, timeout.Token);
+                Assert.Equal(query.Buffer.Length, framed[1]);
+                Assert.Equal(query.Buffer, framed[2..]);
+                await stream.WriteAsync((byte[])[0, (byte)response.Length, .. response], timeout.Token);
+                Assert.Equal([new ServiceRecord(1, 2, 88, "dc.example.com")], await records);
+                return;
+            }
 
-        await udp.SendAsync(response, query.RemoteEndPoint, timeout.Token);
-        Assert.Equal([new ServiceRecord(1, 2, 88, "dc.example.com")], await records);
+            await udp.SendAsync(response, query.RemoteEndPoint, timeout.Token);
+            Assert.Equal([new ServiceRecord(1, 2, 88, "dc.example.com")], await records);
+        });
     }
 
     [SkippableFact]
