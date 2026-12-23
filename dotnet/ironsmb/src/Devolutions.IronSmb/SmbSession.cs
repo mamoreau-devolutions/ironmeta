@@ -31,7 +31,9 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     /// </summary>
     internal static readonly TimeSpan DisposeTimeout = TimeSpan.FromSeconds(5);
 
-    /// <summary>How long to wait for a connection to an interface.</summary>
+    /// <summary>
+    /// How long to wait for a connection to an interface. The authentication that follows may take longer.
+    /// </summary>
     private static readonly TimeSpan InterfaceConnectTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>
@@ -255,7 +257,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     public Task<SmbClient> AddChannelAsync(IPEndPoint address, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(address);
-        return AddChannelAsync(address, 0, cancellationToken);
+        return AddChannelAsync(address, 0, null, cancellationToken);
     }
 
     /// <summary>
@@ -652,9 +654,11 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         return channel;
     }
 
-    private async Task<SmbClient> AddChannelAsync(IPEndPoint address, ulong speed, CancellationToken cancellationToken)
+    private async Task<SmbClient> AddChannelAsync(
+        IPEndPoint address, ulong speed, TimeSpan? reachTimeout, CancellationToken cancellationToken)
     {
-        var client = await Client.ConnectOtherAsync(address, cancellationToken).ConfigureAwait(false);
+        var client = await Client.ConnectOtherAsync(address, reachTimeout, cancellationToken)
+            .ConfigureAwait(false);
         try
         {
             await BindAsync(client, speed, true, cancellationToken).ConfigureAwait(false);
@@ -713,16 +717,15 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
                     continue;
                 }
 
-                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                limit.CancelAfter(InterfaceConnectTimeout);
                 try
                 {
-                    added.Add(await AddChannelAsync(candidate.Address, candidate.LinkSpeed, limit.Token)
-                        .ConfigureAwait(false));
+                    var channel = await AddChannelAsync(
+                        candidate.Address, candidate.LinkSpeed, InterfaceConnectTimeout, cancellationToken)
+                        .ConfigureAwait(false);
+                    added.Add(channel);
                     connections[ip] = count + 1;
                 }
-                catch (Exception e) when (IsConnectionFailure(e)
-                    || (e is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+                catch (Exception e) when (IsConnectionFailure(e))
                 {
                     unreachable.Add(ip);
                 }

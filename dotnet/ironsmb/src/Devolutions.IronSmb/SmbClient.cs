@@ -210,14 +210,18 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         return ValueTask.CompletedTask;
     }
 
-    /// <summary>Connects to another address of the server, with the same options.</summary>
-    internal async Task<SmbClient> ConnectOtherAsync(IPEndPoint address, CancellationToken cancellationToken)
+    /// <summary>
+    /// Connects to another address of the server, with the same options. <paramref name="reachTimeout"/> limits the
+    /// transport's part of it: how long an address that nothing answers on is tried.
+    /// </summary>
+    internal async Task<SmbClient> ConnectOtherAsync(
+        IPEndPoint address, TimeSpan? reachTimeout, CancellationToken cancellationToken)
     {
         var endpoint = new Endpoint(
             _endpoint?.Connector ?? Options.Connector ?? SmbTcpConnector.Instance,
             address.Address.ToString(),
             address.Port);
-        return await ConnectAsync(endpoint, ServerName, Options, cancellationToken).ConfigureAwait(false);
+        return await ConnectAsync(endpoint, ServerName, Options, cancellationToken, reachTimeout).ConfigureAwait(false);
     }
 
     /// <summary>Makes <paramref name="client"/> close with this one.</summary>
@@ -278,20 +282,28 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         new(options.Connector ?? SmbTcpConnector.Instance, options.Host ?? server, options.Port);
 
     private static Task<SmbClient> ConnectAsync(
-        Endpoint endpoint, string serverName, SmbClientOptions options, CancellationToken cancellationToken) =>
+        Endpoint endpoint,
+        string serverName,
+        SmbClientOptions options,
+        CancellationToken cancellationToken,
+        TimeSpan? reachTimeout = null) =>
         WithTimeoutAsync(
             async token =>
             {
 #if NET9_0_OR_GREATER
                 if (endpoint.Connector is SmbQuicConnector connector)
                 {
-                    return await ConnectQuicAsync(connector, endpoint, serverName, options, token)
+                    return await ConnectQuicAsync(connector, endpoint, serverName, options, reachTimeout, token)
                         .ConfigureAwait(false);
                 }
 #endif
 
-                var connected = await endpoint.Connector.ConnectAsync(endpoint.Host, endpoint.Port, token)
-                    .ConfigureAwait(false);
+                var connected = await WithTimeoutAsync(
+                    async limited => await endpoint.Connector.ConnectAsync(endpoint.Host, endpoint.Port, limited)
+                        .ConfigureAwait(false),
+                    reachTimeout ?? options.ConnectTimeout,
+                    endpoint.Host,
+                    token).ConfigureAwait(false);
                 return await NegotiateAsync(connected, serverName, options, endpoint, false, token)
                     .ConfigureAwait(false);
             },
@@ -305,6 +317,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         Endpoint endpoint,
         string serverName,
         SmbClientOptions options,
+        TimeSpan? reachTimeout,
         CancellationToken cancellationToken)
     {
         // No other dialect runs over QUIC, whatever the options offer.
@@ -315,8 +328,12 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
 
         // The platforms of the connector: whoever made it has one.
 #pragma warning disable CA1416
-        var connected = await connector.ConnectAsync(endpoint.Host, endpoint.Port, serverName, cancellationToken)
-            .ConfigureAwait(false);
+        var connected = await WithTimeoutAsync(
+            async limited => await connector.ConnectAsync(endpoint.Host, endpoint.Port, serverName, limited)
+                .ConfigureAwait(false),
+            reachTimeout ?? options.ConnectTimeout,
+            endpoint.Host,
+            cancellationToken).ConfigureAwait(false);
         var offersSecurity = connector.AcceptTransportSecurity;
 #pragma warning restore CA1416
         return await NegotiateAsync(
@@ -329,8 +346,8 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     }
 #endif
 
-    private static async Task<SmbClient> WithTimeoutAsync(
-        Func<CancellationToken, Task<SmbClient>> connect,
+    private static async Task<T> WithTimeoutAsync<T>(
+        Func<CancellationToken, Task<T>> connect,
         TimeSpan timeout,
         string host,
         CancellationToken cancellationToken)

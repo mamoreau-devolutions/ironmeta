@@ -1,4 +1,6 @@
 using System.Net;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Tests.Client;
@@ -26,6 +28,18 @@ public abstract class ChannelTests
             Assert.Equal(3, session.ChannelCount);
             Assert.Empty(await session.ConnectInterfacesAsync(3));
             await ExerciseAsync(session);
+        }
+
+        // Only the connection has a short limit: a server that is slow to authenticate is still reachable.
+        [Fact]
+        public async Task ASlowAuthenticationStillMakesAChannel()
+        {
+            await using var server = StartWith(Interface(1, "127.0.0.1", 10));
+            var factory = new SlowFactory();
+            var session = await server.AuthenticateAsync(options => options with { SecurityContextFactory = factory });
+            factory.Delay = TimeSpan.FromSeconds(5.5);
+            Assert.Single(await session.ConnectInterfacesAsync(2));
+            Assert.Equal(2, session.ChannelCount);
         }
 
         // [MS-SMB2] 3.2.6.3: the channels on an address that the server stops reporting go, and come back with it.
@@ -72,6 +86,19 @@ public abstract class ChannelTests
             LinkSpeed = gigabits * 1_000_000_000,
             Address = new IPEndPoint(IPAddress.Parse(address), 0),
         };
+
+        private sealed class SlowFactory : ISecurityContextFactory
+        {
+            public TimeSpan Delay { get; set; }
+
+            public ISecurityContext CreateClient(ClientSecurityOptions options)
+            {
+                Thread.Sleep(Delay);
+                return SspiSecurityContextFactory.Instance.CreateClient(options);
+            }
+
+            public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
+        }
     }
 
     /// <summary>Against the Rust server.</summary>
