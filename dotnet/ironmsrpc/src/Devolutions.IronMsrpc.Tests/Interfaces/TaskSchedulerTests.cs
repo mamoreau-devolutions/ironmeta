@@ -30,6 +30,8 @@ public class TaskSchedulerTests
         Check("Enum", TaskSchedulerService.EnumTasks, (@"\A", 1u, 2u, 256u));
         Check("Retrieve", TaskSchedulerService.RetrieveTask, (@"\A\t", "", 0u));
         Check("LastRun", TaskSchedulerService.GetLastRunInfo, @"\A\t");
+        var start = new SystemTime { Year = 2026, Month = 12, DayOfWeek = 2, Day = 22, Hour = 3 };
+        Check("ScheduledRuntimes", TaskSchedulerService.ScheduledRuntimes, (@"\A\t", start, null, 0u, 5u));
         Check(
             "Register",
             TaskSchedulerService.RegisterTask,
@@ -86,6 +88,11 @@ public class TaskSchedulerTests
         var time = new SystemTime { Year = 2026, Month = 12, Day = 20 };
         Assert.Equal((time, 0u, 0u), Check(TaskSchedulerService.GetLastRunInfo, (time, 0u, 0u)));
 
+        var (count, times, more) = Check(
+            TaskSchedulerService.ScheduledRuntimes, (2u, [time, time with { Day = 21 }], TaskSchedulerError.False));
+        Assert.Equal((2u, TaskSchedulerError.False), (count, more));
+        Assert.Equal([time, time with { Day = 21 }], times!);
+
         var error = new TaskXmlErrorInfo { Line = 3, Column = 7, Node = "Exec" };
         Assert.Equal((null, error, 0x8004_1318), Check(TaskSchedulerService.RegisterTask, (null, error, 0x8004_1318)));
 
@@ -115,6 +122,7 @@ public class TaskSchedulerTests
             Milliseconds = 7,
         };
         Assert.Equal(new DateTime(2026, 2, 28, 23, 59, 58, 7), time.ToDateTime(DateTimeKind.Unspecified));
+        Assert.Equal(time with { DayOfWeek = 6 }, SystemTime.FromDateTime(new DateTime(2026, 2, 28, 23, 59, 58, 7)));
         Assert.Equal(DateTimeKind.Utc, time.ToDateTime(DateTimeKind.Utc)!.Value.Kind);
         Assert.Null((time with { Day = 29 }).ToDateTime(DateTimeKind.Utc));
         Assert.Null((time with { Month = 13 }).ToDateTime(DateTimeKind.Utc));
@@ -295,6 +303,76 @@ public class TaskSchedulerTests
         var delete = client.DeleteAsync(path);
         Assert.Equal((path, 0u), await server.AnswerAsync(TaskSchedulerService.Delete, 0u));
         await delete;
+    }
+
+    [Fact]
+    public async Task SaysWhenTasksAreDue()
+    {
+        const string path = @"\A\t";
+        await using var server = await Scheduler.StartAsync();
+        var client = server.Client;
+        var due = new DateTime(2026, 12, 22, 3, 0, 0);
+        var time = SystemTime.FromDateTime(due);
+
+        var runs = client.GetScheduledRunsAsync(path, due, due.AddDays(9), 2);
+        var request = await server.AnswerAsync(
+            TaskSchedulerService.ScheduledRuntimes, (2u, [time, time with { Day = 23 }], TaskSchedulerError.False));
+        Assert.Equal([due, due.AddDays(1)], await runs);
+        Assert.Equal((path, time, 31, 0u, 2u), (
+            request.Path, request.Start, (int)request.End!.Day, request.Flags, request.Requested));
+
+        foreach (var none in new[] { TaskSchedulerError.NoMoreRuns, TaskSchedulerError.NotScheduled, 0u })
+        {
+            var next = client.GetNextRunAsync(path, due);
+            request = await server.AnswerAsync(TaskSchedulerService.ScheduledRuntimes, (0u, null, none));
+            Assert.Null(await next);
+            Assert.Equal((null, 1u), (request.End, request.Requested));
+        }
+
+        runs = client.GetScheduledRunsAsync(path, null, null, 1);
+        await server.AnswerAsync(TaskSchedulerService.ScheduledRuntimes, (0u, null, TaskSchedulerError.AccessDenied));
+        await Assert.ThrowsAsync<RpcException>(() => runs);
+        runs = client.GetScheduledRunsAsync(path, null, null, 1);
+        await server.AnswerAsync(TaskSchedulerService.ScheduledRuntimes, (1u, [time with { Month = 0 }], 0u));
+        await Assert.ThrowsAsync<WireFormatException>(() => runs);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.GetScheduledRunsAsync(path, null, null, 0));
+    }
+
+    /// <summary>Every task of a tree, but for a task and a folder that the server refuses.</summary>
+    [Fact]
+    public async Task ListsAllTasks()
+    {
+        var due = new DateTime(2026, 12, 22, 3, 0, 0);
+        var service = new RpcService(TaskSchedulerService.Interface)
+            .Serve(TaskSchedulerService.EnumFolders, (_, r) => r.Path == @"\"
+                ? (0u, 2u, ["A", "Closed"], 0u)
+                : (0u, 0u, null, r.Path == @"\Closed" ? TaskSchedulerError.AccessDenied : 0u))
+            .Serve(TaskSchedulerService.EnumTasks, (_, r) => r.Path switch
+            {
+                @"\" => (0u, 2u, ["one", "secret"], 0u),
+                @"\A" => (0u, 1u, ["two"], 0u),
+                _ => (0u, 0u, null, TaskSchedulerError.AccessDenied),
+            })
+            .Serve(TaskSchedulerService.RetrieveTask, (_, r) => r.Path == @"\secret"
+                ? (null, TaskSchedulerError.AccessDenied)
+                : ($"<Task n='{r.Path}'/>", 0u))
+            .Serve(TaskSchedulerService.GetTaskInfo, (_, r) => (true, (uint)TaskState.Ready, 0u))
+            .Serve(TaskSchedulerService.ScheduledRuntimes, (_, r) => r.Path == @"\one"
+                ? (1u, [r.Start! with { Day = 24 }], 0u)
+                : (0u, null, TaskSchedulerError.NotScheduled))
+            .Serve(TaskSchedulerService.GetLastRunInfo, (_, _) => (new(), 0u, TaskSchedulerError.TaskHasNotRun));
+        await using var rpc = await TestServer.ConnectAsync(service);
+
+        var (tasks, failures) = await new TaskSchedulerClient(rpc).GetAllTasksAsync(due);
+        var ready = new TaskStatusInfo(true, TaskState.Ready);
+        Assert.Equal(
+            [
+                new TaskOverview(@"\one", @"<Task n='\one'/>", ready, due.AddDays(2), null),
+                new TaskOverview(@"\A\two", @"<Task n='\A\two'/>", ready, null, null),
+            ],
+            tasks);
+        Assert.Equal([@"\secret", @"\Closed", @"\Closed"], failures.Select(f => f.Path));
+        Assert.All(failures, f => Assert.Equal(TaskSchedulerError.AccessDenied, f.Error.Status));
     }
 
     /// <summary>Truncated or changed, a stub throws nothing but a <see cref="WireFormatException"/>.</summary>

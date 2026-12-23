@@ -82,6 +82,12 @@ public static class TaskSchedulerError
     /// <summary><c>SCHED_S_TASK_HAS_NOT_RUN</c>.</summary>
     public const uint TaskHasNotRun = 0x0004_1303;
 
+    /// <summary><c>SCHED_S_TASK_NO_MORE_RUNS</c>.</summary>
+    public const uint NoMoreRuns = 0x0004_1304;
+
+    /// <summary><c>SCHED_S_TASK_NOT_SCHEDULED</c>: no time starts the task.</summary>
+    public const uint NotScheduled = 0x0004_1305;
+
     /// <summary><c>SCHED_S_BATCH_LOGON_PROBLEM</c>: the task is registered, but may fail to start.</summary>
     public const uint BatchLogonProblem = 0x0004_131C;
     public const uint AccessDenied = 0x8007_0005;
@@ -119,6 +125,19 @@ public sealed record SystemTime
     public ushort Second { get; set; }
 
     public ushort Milliseconds { get; set; }
+
+    /// <summary>The structure of a date, whose <see cref="DateTime.Kind"/> is not in it.</summary>
+    public static SystemTime FromDateTime(DateTime time) => new()
+    {
+        Year = (ushort)time.Year,
+        Month = (ushort)time.Month,
+        DayOfWeek = (ushort)time.DayOfWeek,
+        Day = (ushort)time.Day,
+        Hour = (ushort)time.Hour,
+        Minute = (ushort)time.Minute,
+        Second = (ushort)time.Second,
+        Milliseconds = (ushort)time.Millisecond,
+    };
 
     /// <summary>The date; null if there is no such date, as when every member is 0.</summary>
     public DateTime? ToDateTime(DateTimeKind kind) =>
@@ -251,6 +270,18 @@ public static class TaskSchedulerService
     /// <summary><c>SchRpcDelete</c>: a task, or an empty folder. The flags must be 0.</summary>
     public static readonly RpcOperation<(string Path, uint Flags), uint> Delete =
         new(Interface, 13, "SchRpcDelete", Parameters(WideString, U32), Parameters(U32));
+
+    /// <summary><c>SchRpcScheduledRuntimes</c>: the first runs of a task in an interval. The flags must be
+    /// 0.</summary>
+    public static readonly RpcOperation<
+        (string Path, SystemTime? Start, SystemTime? End, uint Flags, uint Requested),
+        (uint Count, SystemTime[]? Times, uint Status)> ScheduledRuntimes =
+        new(
+            Interface,
+            15,
+            "SchRpcScheduledRuntimes",
+            Parameters(WideString, Unique(SystemTime.Ndr), Unique(SystemTime.Ndr), U32, U32),
+            Parameters(U32, Unique(Conformant(SystemTime.Ndr)), U32));
 
     public static readonly RpcOperation<string, (SystemTime Time, uint ReturnCode, uint Status)> GetLastRunInfo =
         new(Interface, 16, "SchRpcGetLastRunInfo", Parameters(WideString), Parameters(SystemTime.Ndr, U32, U32));

@@ -12,6 +12,20 @@ public sealed record TaskLastRun(DateTime Time, uint ReturnCode);
 /// <summary>Whether a task is enabled, and its state.</summary>
 public sealed record TaskStatusInfo(bool IsEnabled, TaskState State);
 
+/// <summary>A task with what the server knows of it.</summary>
+/// <param name="Path">Its path.</param>
+/// <param name="Xml">Its definition, for <see cref="TaskDefinition.Parse"/>.</param>
+/// <param name="Status">Whether it is enabled, and its state.</param>
+/// <param name="NextRun">
+/// When it is due next, in the local time of the server; null if no time starts it, or not any more.
+/// </param>
+/// <param name="LastRun">Its last run; null if it never ran.</param>
+public sealed record TaskOverview(
+    string Path, string Xml, TaskStatusInfo Status, DateTime? NextRun, TaskLastRun? LastRun);
+
+/// <summary>A task or a folder that the server did not show.</summary>
+public sealed record TaskFailure(string Path, RpcException Error);
+
 /// <summary>
 /// The server found the definition of a task invalid. The message says where, and <see cref="ErrorInfo"/> what: it is
 /// not in the message because a command line may hold a secret.
@@ -29,9 +43,6 @@ public sealed class TaskXmlException(uint status, TaskXmlErrorInfo errorInfo) : 
 /// The scheduled tasks of a server, on a connection bound to <see cref="TaskSchedulerService.Interface"/>. The path of
 /// a task or a folder starts with <c>\</c>, which is the root folder.
 /// </summary>
-/// <remarks>
-/// No password can be given for the account of a task: use a service account, a group, S4U or the interactive token.
-/// </remarks>
 /// <param name="rpc">The connection, which the client does not own.</param>
 public sealed class TaskSchedulerClient(RpcClient rpc)
 {
@@ -109,6 +120,126 @@ public sealed class TaskSchedulerClient(RpcClient rpc)
         RpcException.ThrowIfFailed(TaskSchedulerService.GetTaskInfo.Name, status);
         return new TaskStatusInfo(isEnabled, (TaskState)state);
     }
+
+    /// <summary>
+    /// When a task is due: the first <paramref name="maximum"/> times from <paramref name="start"/> to
+    /// <paramref name="end"/>, or from the first and to the last without them. All are in the local time of the server.
+    /// Empty for a task that no time starts.
+    /// </summary>
+    public async Task<IReadOnlyList<DateTime>> GetScheduledRunsAsync(
+        string path,
+        DateTime? start,
+        DateTime? end,
+        int maximum,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
+        var from = start is { } s ? SystemTime.FromDateTime(s) : null;
+        var to = end is { } e ? SystemTime.FromDateTime(e) : null;
+        var (_, times, status) = await Rpc
+            .CallAsync(TaskSchedulerService.ScheduledRuntimes, (path, from, to, 0u, (uint)maximum), cancellationToken)
+            .ConfigureAwait(false);
+        if (status is TaskSchedulerError.NoMoreRuns or TaskSchedulerError.NotScheduled)
+        {
+            return [];
+        }
+
+        // There may be more than the maximum.
+        if (status != TaskSchedulerError.False)
+        {
+            RpcException.ThrowIfFailed(TaskSchedulerService.ScheduledRuntimes.Name, status);
+        }
+
+        return
+        [
+            .. (times ?? []).Select(t => t.ToDateTime(DateTimeKind.Unspecified)
+                ?? throw new WireFormatException(
+                    $"{TaskSchedulerService.ScheduledRuntimes.Name} returned no valid date")),
+        ];
+    }
+
+    /// <summary>
+    /// The next time that a task is due after <paramref name="now"/>, which is in the local time of the server like the
+    /// result; null if there is none.
+    /// </summary>
+    public async Task<DateTime?> GetNextRunAsync(
+        string path, DateTime now, CancellationToken cancellationToken = default)
+    {
+        var runs = await GetScheduledRunsAsync(path, now, null, 1, cancellationToken).ConfigureAwait(false);
+        return runs is [var next, ..] ? next : null;
+    }
+
+    /// <summary>
+    /// All the tasks in the folder <paramref name="path"/> and the folders under it, with their definition, status and
+    /// runs. It makes several calls for each task.
+    /// </summary>
+    /// <param name="now">The local time of the server, for the next runs.</param>
+    /// <param name="path">The folder.</param>
+    /// <param name="includeHidden">Whether to list hidden tasks too.</param>
+    /// <param name="cancellationToken">Cancels the calls.</param>
+    /// <returns>
+    /// The tasks, and the tasks and folders that the caller may not read or that were deleted meanwhile.
+    /// </returns>
+    public async Task<(IReadOnlyList<TaskOverview> Tasks, IReadOnlyList<TaskFailure> Failures)> GetAllTasksAsync(
+        DateTime now,
+        string path = @"\",
+        bool includeHidden = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var tasks = new List<TaskOverview>();
+        var failures = new List<TaskFailure>();
+        var folders = new Stack<string>([path]);
+        while (folders.TryPop(out var folder))
+        {
+            var prefix = folder.TrimEnd('\\');
+            var children = await TryAsync(folder, () => GetFoldersAsync(folder, cancellationToken))
+                .ConfigureAwait(false);
+            foreach (var child in (children ?? []).Reverse())
+            {
+                folders.Push($@"{prefix}\{child}");
+            }
+
+            var names = await TryAsync(folder, () => GetTasksAsync(folder, includeHidden, cancellationToken))
+                .ConfigureAwait(false);
+            foreach (var name in names ?? [])
+            {
+                var task = $@"{prefix}\{name}";
+                if (await TryAsync(task, () => GetOverviewAsync(task, now, cancellationToken))
+                        .ConfigureAwait(false) is { } overview)
+                {
+                    tasks.Add(overview);
+                }
+            }
+        }
+
+        return (tasks, failures);
+
+        // Only a refusal by the server: a connection that ended is an error of all of it.
+        async Task<T?> TryAsync<T>(string about, Func<Task<T>> call)
+            where T : class
+        {
+            try
+            {
+                return await call().ConfigureAwait(false);
+            }
+            catch (RpcException e) when (e.Error is RpcError.Status or RpcError.Fault)
+            {
+                failures.Add(new TaskFailure(about, e));
+                return null;
+            }
+        }
+    }
+
+    private async Task<TaskOverview> GetOverviewAsync(
+        string path, DateTime now, CancellationToken cancellationToken) =>
+        new(
+            path,
+            await GetTaskXmlAsync(path, cancellationToken).ConfigureAwait(false),
+            await GetStatusAsync(path, cancellationToken).ConfigureAwait(false),
+            await GetNextRunAsync(path, now, cancellationToken).ConfigureAwait(false),
+            await GetLastRunAsync(path, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Registers a task: see the overload that takes its XML.</summary>
     public Task<string> RegisterTaskAsync(

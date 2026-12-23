@@ -128,6 +128,54 @@ public class TaskSchedulerLiveTests
         await FailsAsync(TaskSchedulerError.FileNotFound, () => client.GetTaskAsync(path));
     });
 
+    /// <summary>A task that is due every day at 3:00, from a day far away.</summary>
+    [SkippableFact]
+    public Task SaysWhenTasksAreDue() => InFolderAsync(async (client, folder) =>
+    {
+        var path = $@"{folder}\daily";
+        var first = new DateTime(2100, 1, 1, 3, 0, 0);
+        var xml = NewTask(new ExecAction { Command = "cmd.exe", Arguments = "/c exit 3" }).ToXml().Replace(
+            "<Actions",
+            "<Triggers><CalendarTrigger><StartBoundary>2100-01-01T03:00:00</StartBoundary><ScheduleByDay>"
+                + "<DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers><Actions",
+            StringComparison.Ordinal);
+        await client.RegisterTaskAsync(path, xml, logonType: TaskLogonType.ServiceAccount);
+        try
+        {
+            Assert.Equal(first, await client.GetNextRunAsync(path, DateTime.Now));
+            Assert.Equal(first, await client.GetNextRunAsync(path, first.AddMinutes(-30)));
+            Assert.Equal(first.AddDays(1), await client.GetNextRunAsync(path, first.AddMinutes(30)));
+            Assert.Equal(
+                [first, first.AddDays(1), first.AddDays(2)],
+                await client.GetScheduledRunsAsync(path, null, first.AddDays(2.5), 100));
+            Assert.Equal(2, (await client.GetScheduledRunsAsync(path, null, null, 2)).Count);
+            Assert.Empty(await client.GetScheduledRunsAsync(path, null, first.AddDays(-1), 100));
+
+            var (tasks, failures) = await client.GetAllTasksAsync(DateTime.Now, folder);
+            Assert.Empty(failures);
+            var task = Assert.Single(tasks);
+            Assert.Equal((path, first), (task.Path, task.NextRun));
+            Assert.Null(task.LastRun);
+        }
+        finally
+        {
+            await client.DeleteAsync(path);
+        }
+    });
+
+    [SkippableFact]
+    public async Task ReadsAllTasks()
+    {
+        await using var rpc = await RpcConnection.ConnectAsync(
+            LiveServer.Host, TaskSchedulerService.Interface, LiveServer.Options);
+        var (tasks, failures) = await new TaskSchedulerClient(rpc)
+            .GetAllTasksAsync(DateTime.Now, includeHidden: true);
+        Assert.True(tasks.Count > 50, $"only {tasks.Count} tasks");
+        Assert.True(failures.Count * 10 < tasks.Count, string.Join(", ", failures));
+        Assert.Contains(tasks, t => t.NextRun is not null);
+        Assert.Contains(tasks, t => t.LastRun is not null);
+    }
+
     /// <summary>The server accepts every type of trigger that the model writes, and gives them back.</summary>
     [SkippableFact]
     public Task RegistersAndUpdatesEveryTrigger() => InFolderAsync(async (client, folder) =>
