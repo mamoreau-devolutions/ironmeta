@@ -1,7 +1,10 @@
 //! Bulk load (`INSERT BULK`) data stream ([MS-TDS] 2.2.6.1).
 
+use std::sync::Arc;
+
 use ironsql_core::{EncodeError, EncodeResult, WriteBuf};
 
+use crate::encryption::{CryptoMetadata, EncryptionKeyInfo, encode_cek_table};
 use crate::string::{utf16_bytes, write_b_varchar};
 use crate::token::{ColumnFlags, Done, DoneStatus, token_type};
 use crate::types::{SqlValue, TypeInfo, TypeLength, encode_value};
@@ -14,17 +17,47 @@ pub struct BulkColumn {
     pub name: String,
     pub type_info: TypeInfo,
     pub flags: ColumnFlags,
+    /// How the column is encrypted (Always Encrypted): `type_info` is then `varbinary`, the ciphertext, and
+    /// `base_type` the type of the values.
+    pub crypto: Option<CryptoMetadata>,
 }
 
 /// Writes the COLMETADATA token describing the bulk load columns. When `column_encryption` was negotiated, SQL Server
-/// expects a table of keys in it, which is empty here.
+/// expects a table of the keys of the encrypted columns in it, even empty.
 pub fn encode_bulk_metadata(dst: &mut WriteBuf, columns: &[BulkColumn], column_encryption: bool) -> EncodeResult<()> {
     dst.write_u8(token_type::COLMETADATA);
     dst.write_u16(u16::try_from(columns.len()).map_err(|_| EncodeError::invalid_field(NAME, "Count", "too many"))?);
-    if column_encryption {
-        dst.write_u16(0); // CekTable: EkValueCount
-    }
+    // The keys, without their encrypted values: the server has them.
+    let mut keys: Vec<Arc<EncryptionKeyInfo>> = Vec::new();
+    let mut ordinals = Vec::with_capacity(columns.len());
     for column in columns {
+        let Some(crypto) = &column.crypto else {
+            ordinals.push(0);
+            continue;
+        };
+        let key = match &crypto.key {
+            Some(key) if column_encryption => EncryptionKeyInfo {
+                values: Vec::new(),
+                ..**key
+            },
+            _ => {
+                return Err(EncodeError::invalid_field(
+                    NAME,
+                    "CryptoMetaData",
+                    format!("column {} is encrypted, without a key", column.name),
+                ));
+            }
+        };
+        let ordinal = keys.iter().position(|other| **other == key).unwrap_or_else(|| {
+            keys.push(Arc::new(key));
+            keys.len() - 1
+        });
+        ordinals.push(ordinal);
+    }
+    if column_encryption {
+        encode_cek_table(dst, &keys)?;
+    }
+    for (column, ordinal) in columns.iter().zip(ordinals) {
         dst.write_u32(0); // UserType
         dst.write_u16(column.flags.bits());
         column.type_info.encode(dst)?;
@@ -35,12 +68,21 @@ pub fn encode_bulk_metadata(dst: &mut WriteBuf, columns: &[BulkColumn], column_e
             dst.write_u16(u16::try_from(name.len() / 2).unwrap_or(0));
             dst.write_slice(&name);
         }
+        if let Some(crypto) = &column.crypto {
+            let ordinal =
+                u16::try_from(ordinal).map_err(|_| EncodeError::invalid_field(NAME, "Ordinal", "too many"))?;
+            CryptoMetadata {
+                ordinal,
+                ..crypto.clone()
+            }
+            .encode(dst, true)?;
+        }
         write_b_varchar(dst, &column.name, NAME)?;
     }
     Ok(())
 }
 
-/// Writes a ROW token for a bulk load.
+/// Writes a ROW token for a bulk load. The values of encrypted columns are their ciphertexts.
 pub fn encode_bulk_row(dst: &mut WriteBuf, columns: &[BulkColumn], row: &[SqlValue]) -> EncodeResult<()> {
     if row.len() != columns.len() {
         return Err(EncodeError::invalid_field(

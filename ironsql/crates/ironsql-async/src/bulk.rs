@@ -3,6 +3,7 @@
 //! [MS-TDS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/
 
 use ironsql_connector::bulk::{BulkOptions, BulkPlan};
+use ironsql_connector::column_encryption::ColumnEncryption;
 use ironsql_core::WriteBuf;
 use ironsql_pdu::bulk::{BulkColumn, encode_bulk_done, encode_bulk_metadata, encode_bulk_row};
 use ironsql_pdu::packet::{HEADER_SIZE, PacketStatus, PacketType};
@@ -21,6 +22,14 @@ pub struct BulkInsert<'a> {
     rows: u64,
 }
 
+fn key_stores(client: &Client) -> Result<&ColumnEncryption> {
+    client
+        .config()
+        .column_encryption
+        .as_ref()
+        .ok_or_else(|| Error::Usage(String::from("the configuration has no column encryption")))
+}
+
 impl Client {
     /// Starts a bulk insert into `table` (a possibly qualified and bracketed name).
     ///
@@ -33,13 +42,18 @@ impl Client {
     /// Starts a bulk insert into `table` with options: chosen columns, kept identity values, table hints.
     pub async fn bulk_insert_with(&mut self, table: &str, options: &BulkOptions) -> Result<BulkInsert<'_>> {
         let results = self.simple_query(&format!("SELECT TOP 0 * FROM {table}")).await?;
-        let metadata = results
-            .result_sets
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Protocol(format!("no column metadata for {table}")))?
-            .columns;
+        // Not the columns of the results, which hide how they are encrypted.
+        let metadata = self
+            .decoder
+            .columns()
+            .filter(|_| !results.result_sets.is_empty())
+            .cloned()
+            .ok_or_else(|| Error::Protocol(format!("no column metadata for {table}")))?;
         let BulkPlan { columns, statement } = BulkPlan::new(table, &metadata, options).map_err(Error::Usage)?;
+        // A key that cannot be had is an error of the caller, before the server waits for rows.
+        if columns.iter().any(|column| column.crypto.is_some()) {
+            key_stores(self)?.prepare_bulk(&columns)?;
+        }
         self.simple_query(&statement).await?;
         // The server now takes nothing but the data (error 4022), even if none is sent before the insert is dropped.
         self.writing = Some(PacketType::BulkLoad);
@@ -60,7 +74,8 @@ impl Client {
 }
 
 impl BulkInsert<'_> {
-    /// The destination columns, in the order row values are expected.
+    /// The destination columns, in the order row values are expected. Those of Always Encrypted take values of the
+    /// `base_type` of their `crypto`, which are encrypted here.
     pub fn columns(&self) -> &[BulkColumn] {
         &self.columns
     }
@@ -68,7 +83,12 @@ impl BulkInsert<'_> {
     /// Queues a row; data is sent as packets fill up.
     pub async fn send(&mut self, row: &[SqlValue]) -> Result<()> {
         let mut buf = WriteBuf::new();
-        encode_bulk_row(&mut buf, &self.columns, row)?;
+        if self.columns.iter().any(|column| column.crypto.is_some()) {
+            let row = key_stores(self.client)?.encrypt_bulk_row(&self.columns, row)?;
+            encode_bulk_row(&mut buf, &self.columns, &row)?;
+        } else {
+            encode_bulk_row(&mut buf, &self.columns, row)?;
+        }
         self.pending.extend_from_slice(buf.as_slice());
         self.rows += 1;
 

@@ -118,7 +118,7 @@ pub struct Client {
     pub(crate) io: PacketIo,
     info: ConnectionResult,
     config: Config,
-    decoder: TokenDecoder,
+    pub(crate) decoder: TokenDecoder,
     /// The transaction descriptor, shared by the MARS sessions of a connection (they share its transaction).
     transaction: Rc<Cell<u64>>,
     /// The multiplexed connection, when MARS is enabled.

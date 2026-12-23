@@ -53,7 +53,8 @@ sans-I/O, and the I/O layer is a thin driver on top.
   (AEAD_AES_256_CBC_HMAC_SHA256), checked byte for byte against Microsoft's SqlClient. Column encryption keys are
   decrypted by key store providers: `RsaKeyStoreProvider` holds RSA column master keys by key path (exported
   certificate store keys, for instance), and `KeyStoreProvider` plugs in others (Azure Key Vault, an HSM).
-  Encrypted-column parameters need the exact column type: `Typed::sql(value, "nvarchar(11)")`
+  Encrypted-column parameters need the exact column type: `Typed::sql(value, "nvarchar(11)")`. Bulk inserts encrypt
+  the values of encrypted columns by themselves
 - **Data types**: all fixed and variable types, `(n)varchar(max)`/`varbinary(max)` (PLP), `decimal`/`numeric`,
   `money`, `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset`, legacy `datetime`, `xml`,
   `sql_variant`, UDT bytes, `json` and `vector` (SQL Server 2025), collations and code pages
@@ -177,8 +178,7 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
 - Always Encrypted: enclave computations (secure enclaves) are not supported, nor are the certificate store and
   Azure Key Vault reached directly (hand their RSA keys to `RsaKeyStoreProvider`, or implement
   `KeyStoreProvider`). Encrypted output parameters are decrypted when the call went through `encrypt_parameters`
-  (which `query` does), since only `sp_describe_parameter_encryption` names their key. Bulk inserts refuse
-  encrypted columns.
+  (which `query` does), since only `sp_describe_parameter_encryption` names their key.
 - Extended Protection (SQL Server set to Allowed or Required): SQL Server's channel binding is `tls-unique` (the
   TLS 1.2 Finished message), which rustls does not expose; ironsql's `Channel Binding=true` sends
   `tls-server-end-point`, which SQL Server refuses, so over TDS 7.x Windows logins fail with Required (leave

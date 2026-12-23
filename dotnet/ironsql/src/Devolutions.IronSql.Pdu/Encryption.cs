@@ -217,6 +217,18 @@ public static class ValueNormalization
             var other => other,
         };
         var raw = ValueEncoder.EncodeRaw(baseType with { Type = type }, value);
+
+        // The server only sees the ciphertext: nobody checks this after us.
+        if (baseType.Length.Kind == LengthKind.UShort && raw.Length > baseType.Length.Value)
+        {
+            throw EncodeException.Field(nameof(ValueNormalization), "value", $"too long for {baseType.SqlTypeName()}");
+        }
+
+        if (type is DataType.Flt4 or DataType.Flt8 or DataType.FltN && !IsFinite(raw))
+        {
+            throw EncodeException.Field(nameof(ValueNormalization), "value", $"out of the range of {baseType.SqlTypeName()}");
+        }
+
         switch (type)
         {
             case DataType.Bit or DataType.BitN or DataType.Int1:
@@ -314,6 +326,10 @@ public static class ValueNormalization
                 return ValueDecoder.DecodeRaw(baseType, plaintext);
         }
     }
+
+    private static bool IsFinite(ReadOnlySpan<byte> raw) => raw.Length == 4
+        ? float.IsFinite(BinaryPrimitives.ReadSingleLittleEndian(raw))
+        : double.IsFinite(BinaryPrimitives.ReadDoubleLittleEndian(raw));
 
     private static byte[] Int64Bytes(long value)
     {

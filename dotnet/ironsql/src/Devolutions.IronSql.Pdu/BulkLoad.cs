@@ -8,7 +8,7 @@ public static class BulkLoad
     private const string Name = "BulkLoadBCP";
 
     /// <param name="columnEncryption">
-    /// Whether it was negotiated: SQL Server then expects a table of keys, which is empty here.
+    /// Whether it was negotiated: SQL Server then expects a table of the keys of the encrypted columns, even empty.
     /// </param>
     public static void EncodeColumns(
         WireWriter writer,
@@ -19,16 +19,18 @@ public static class BulkLoad
         writer.WriteUInt16LittleEndian(TdsStrings.ToUInt16(columns.Count, Name, "Count"));
         if (columnEncryption)
         {
-            EncryptionKeyInfo.EncodeTable(writer, []);
+            columns = NumberKeys(columns, out var keys);
+            EncryptionKeyInfo.EncodeTable(writer, keys);
         }
 
         foreach (var column in columns)
         {
             // The server ignores the name of the table, but wants one.
-            (column with { UserType = 0, TableName = [column.Name] }).Encode(writer, columnEncryption: false);
+            (column with { UserType = 0, TableName = [column.Name] }).Encode(writer, columnEncryption);
         }
     }
 
+    /// <param name="values">Of encrypted columns, the ciphertexts.</param>
     public static void EncodeRow(
         WireWriter writer,
         IReadOnlyList<ColumnMetadata> columns,
@@ -65,5 +67,36 @@ public static class BulkLoad
             DataType.Udt => new TypeInfo(DataType.BigVarBinary, TypeLength.Plp),
             _ => type,
         };
+    }
+
+    /// <summary>
+    /// Points the encrypted columns to a table of only their keys, without the encrypted values of these: the server has them.
+    /// </summary>
+    private static ColumnMetadata[] NumberKeys(IReadOnlyList<ColumnMetadata> columns, out List<EncryptionKeyInfo> keys)
+    {
+        var table = new List<EncryptionKeyInfo>();
+        var numbered = columns.Select(column =>
+        {
+            if (column.Crypto is not { } crypto)
+            {
+                return column;
+            }
+
+            var key = (crypto.Key ?? throw EncodeException.Field(Name, column.Name, "encrypted, without a key")) with { Values = [] };
+            var ordinal = table.FindIndex(other => IsSameKey(other, key));
+            if (ordinal < 0)
+            {
+                ordinal = table.Count;
+                table.Add(key);
+            }
+
+            return column with { Crypto = crypto with { Ordinal = (ushort)ordinal } };
+        }).ToArray();
+        keys = table;
+        return numbered;
+
+        static bool IsSameKey(EncryptionKeyInfo a, EncryptionKeyInfo b) =>
+            (a.DatabaseId, a.CekId, a.CekVersion, a.CekMetadataVersion)
+            == (b.DatabaseId, b.CekId, b.CekVersion, b.CekMetadataVersion);
     }
 }

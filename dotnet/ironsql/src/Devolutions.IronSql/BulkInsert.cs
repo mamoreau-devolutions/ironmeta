@@ -19,17 +19,23 @@ public sealed class BulkInsert
 
     /// <summary>The row being encoded: one that fails leaves nothing behind.</summary>
     private readonly WireWriter _row = new();
+    private readonly bool _isEncrypted;
     private ulong _rows;
 
     private BulkInsert(Client client, BulkPlan plan)
     {
         _client = client;
         _plan = plan;
+        Columns = ColumnEncryption.PlaintextColumns(plan.Columns);
+        _isEncrypted = plan.Columns.Any(column => column.Crypto is not null);
         BulkLoad.EncodeColumns(_writer, plan.Columns, client.HasColumnEncryption);
     }
 
-    /// <summary>The columns to give values for, in order.</summary>
-    public IReadOnlyList<ColumnMetadata> Columns => _plan.Columns;
+    /// <summary>
+    /// The columns to give values for, in order. Those of Always Encrypted have the type of their plaintext: the values are
+    /// encrypted here.
+    /// </summary>
+    public IReadOnlyList<ColumnMetadata> Columns { get; }
 
     /// <summary>Starts to insert into <paramref name="table"/>, whose name is quoted as needed.</summary>
     public static async Task<BulkInsert> StartAsync(
@@ -51,11 +57,18 @@ public sealed class BulkInsert
         IReadOnlyList<ColumnMetadata>? columns = null;
         while (await client.Next(async, cancellationToken).ConfigureAwait(false) is { } item)
         {
-            columns = (item as QueryItem.ResultSet)?.Columns ?? columns;
+            if (item is QueryItem.ResultSet)
+            {
+                // Not those of the item, which hide how columns are encrypted.
+                columns = client.ReceivedColumns;
+            }
         }
 
         columns ??= [];
         var plan = BulkPlan.Create(table, columns, choose(columns));
+
+        // A key that cannot be had is an error of the caller, before the server waits for rows.
+        client.KeyStores?.PrepareToEncrypt(plan.Columns);
         await client.StartBulk(async, plan.Statement, cancellationToken).ConfigureAwait(false);
         return new BulkInsert(client, plan);
     }
@@ -75,6 +88,14 @@ public sealed class BulkInsert
         }
 
         _row.Clear();
+        if (_isEncrypted)
+        {
+            // Not in place: the values are the caller's.
+            var row = values.ToArray();
+            _client.KeyStores!.EncryptRow(_plan.Columns, row);
+            values = row;
+        }
+
         BulkLoad.EncodeRow(_row, _plan.Columns, values.Span);
         _writer.WriteBytes(_row.WrittenSpan);
         _rows++;

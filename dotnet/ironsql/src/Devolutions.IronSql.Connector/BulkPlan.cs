@@ -63,7 +63,10 @@ public sealed record BulkOptions
 }
 
 /// <summary>What a bulk insert sends before its rows (<c>INSERT BULK</c>, [MS-TDS] 2.2.6.1).</summary>
-/// <param name="Columns">The destination columns, in the order of the values of the rows.</param>
+/// <param name="Columns">
+/// The destination columns, in the order of the values of the rows. The type of encrypted ones is that of the ciphertext, as
+/// <c>Crypto</c> says.
+/// </param>
 /// <param name="Statement">The <c>INSERT BULK</c> statement, to send as a batch.</param>
 public sealed record BulkPlan(IReadOnlyList<ColumnMetadata> Columns, string Statement)
 {
@@ -73,7 +76,7 @@ public sealed record BulkPlan(IReadOnlyList<ColumnMetadata> Columns, string Stat
     /// Chooses among the columns of <paramref name="table"/>, described by <c>SELECT TOP 0 * FROM table</c>.
     /// </summary>
     /// <param name="table">The name of the table, quoted as needed: it goes into the statement as it is.</param>
-    /// <exception cref="ArgumentException">A column does not exist or takes no values, or is encrypted.</exception>
+    /// <exception cref="ArgumentException">A column does not exist or takes no values.</exception>
     public static BulkPlan Create(string table, IReadOnlyList<ColumnMetadata> metadata, BulkOptions options)
     {
         var selected = options.Columns is null
@@ -84,14 +87,13 @@ public sealed record BulkPlan(IReadOnlyList<ColumnMetadata> Columns, string Stat
             throw new ArgumentException($"{table} has no column that takes values");
         }
 
-        if (Array.Find(selected, column => column.Crypto is not null) is { } encrypted)
-        {
-            throw new ArgumentException($"column {encrypted.Name} of {table} is encrypted, which a bulk insert cannot write");
-        }
-
         var types = selected.Select(column => SentType(column.Type)).ToArray();
         var columns = selected
-            .Select((column, i) => new ColumnMetadata(column.Name, BulkLoad.SendType(types[i])) { Flags = column.Flags })
+            .Select((column, i) => new ColumnMetadata(column.Name, BulkLoad.SendType(types[i]))
+            {
+                Flags = column.Flags,
+                Crypto = column.Crypto,
+            })
             .ToArray();
         var declarations = selected.Select((column, i) => $"{QuoteName(column.Name)} {types[i].SqlTypeName()}");
         return new BulkPlan(columns, $"INSERT BULK {table} ({string.Join(", ", declarations)}){options.Hints()}");

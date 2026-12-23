@@ -356,7 +356,7 @@ public sealed class AdoLiveTests
             procedure.ExecuteNonQuery();
             Assert.Equal("123-45-6789", ssn.Value);
 
-            // Rows go in bulk to other tables, not to encrypted columns.
+            // Rows go in bulk to other tables, too.
             Command(connection, "CREATE TABLE #plain (id int, name nvarchar(20))").ExecuteNonQuery();
             using var rows = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
             rows.Columns.Add("id", typeof(int));
@@ -365,11 +365,23 @@ public sealed class AdoLiveTests
             using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "#plain" };
             bulk.WriteToServer(rows);
             Assert.Equal("seven", Command(connection, "SELECT name FROM #plain WHERE id = 7").ExecuteScalar());
+
+            // And to encrypted columns, unless the key is out of reach. NULL is NULL in clear, too.
             bulk.DestinationTableName = "dbo.People";
             bulk.ColumnMappings.Add("id", "id");
             bulk.ColumnMappings.Add("name", "ssn");
-            Assert.Throws<ArgumentException>(() => bulk.WriteToServer(rows));
-            Assert.Equal(3, Command(connection, "SELECT COUNT(*) FROM dbo.People").ExecuteScalar());
+            bulk.WriteToServer(rows);
+            using (var stranger = Open($"Column Encryption Setting=Enabled;Pooling=False;Database={Database}", wrongKey))
+            {
+                using var refused = new SqlBulkCopy(stranger) { DestinationTableName = "dbo.People" };
+                refused.ColumnMappings.Add("id", "id");
+                refused.ColumnMappings.Add("name", "ssn");
+                var error = Assert.Throws<ColumnEncryptionException>(() => refused.WriteToServer(rows));
+                Assert.Contains("column ssn", error.Message, StringComparison.Ordinal);
+                Assert.Equal(4, Command(stranger, "SELECT COUNT(*) FROM dbo.People").ExecuteScalar());
+            }
+
+            CopiesEveryEncryptedType(admin, connection);
 
             // It is encrypted for a connection that does not ask.
             var stored = Assert.IsType<byte[]>(Command(admin, "SELECT ssn FROM dbo.People WHERE id = 1").ExecuteScalar());
@@ -378,6 +390,51 @@ public sealed class AdoLiveTests
         finally
         {
             Command(admin, Drop).ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>A table with a column of each type, encrypted both ways, copied in bulk and read back.</summary>
+    private static void CopiesEveryEncryptedType(SqlConnection admin, SqlConnection connection)
+    {
+        (string Type, object Value)[] cells =
+        [
+            ("bit", true), ("tinyint", (byte)200), ("smallint", (short)-300), ("int", -123_456),
+            ("bigint", 9_007_199_254_740_993), ("real", -1.5f), ("float", 3.25), ("smallmoney", -2.5m), ("money", 12.3456m),
+            ("decimal(10,2)", -1234.56m), ("numeric(38,6)", 123.456789m), ("date", new DateTime(2024, 2, 29)),
+            ("time(3)", new TimeSpan(0, 1, 2, 3, 456)), ("datetime2(7)", new DateTime(2024, 2, 29, 13, 45, 30, 123)),
+            ("datetimeoffset(2)", new DateTimeOffset(2024, 2, 29, 13, 45, 30, TimeSpan.FromHours(-5))),
+            ("datetime", new DateTime(2024, 2, 29, 13, 45, 30, 123)), ("smalldatetime", new DateTime(2024, 2, 29, 13, 45, 0)),
+            ("uniqueidentifier", Guid.Parse("6F9619FF-8B86-D011-B42D-00C04FC964FF")),
+            ("char(5) COLLATE Latin1_General_BIN2", "é    "), ("varchar(20) COLLATE Latin1_General_BIN2", "café"),
+            ("varchar(20) COLLATE Cyrillic_General_BIN2", "мир"), ("nchar(5) COLLATE Latin1_General_BIN2", "мир  "),
+            ("nvarchar(max) COLLATE Latin1_General_BIN2", new string('м', 20_000)),
+            ("binary(4)", new byte[] { 1, 2, 0, 0 }), ("varbinary(10)", new byte[] { 0xDE, 0xAD }),
+            ("varbinary(max)", new byte[30_000]),
+        ];
+        var columns = cells.SelectMany((cell, i) => new[] { "DETERMINISTIC", "RANDOMIZED" }.Select(type =>
+            $"{type[0]}{i} {cell.Type} ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = k, ENCRYPTION_TYPE = {type}, "
+            + "ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256') NULL"));
+        Command(admin, $"CREATE TABLE dbo.AllTypes (id int NOT NULL, {string.Join(", ", columns)})").ExecuteNonQuery();
+
+        using var table = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
+        table.Columns.Add("id", typeof(int));
+        object[] full = [1, .. cells.SelectMany(cell => new[] { cell.Value, cell.Value })];
+        for (var i = 1; i < full.Length; i++)
+        {
+            table.Columns.Add($"c{i}", full[i].GetType());
+        }
+
+        table.Rows.Add(full);
+        table.Rows.Add([2, .. Enumerable.Repeat<object>(DBNull.Value, full.Length - 1)]);
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "dbo.AllTypes" };
+        bulk.WriteToServer(table);
+        using var reader = Command(connection, "SELECT * FROM dbo.AllTypes ORDER BY id").ExecuteReader();
+        foreach (DataRow row in table.Rows)
+        {
+            Assert.True(reader.Read());
+            var values = new object[reader.FieldCount];
+            reader.GetValues(values);
+            Assert.Equal(row.ItemArray, values);
         }
     }
 }

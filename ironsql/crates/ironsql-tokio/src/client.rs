@@ -65,7 +65,7 @@ pub(crate) struct Timeouts {
 #[derive(Debug)]
 pub struct Client {
     io: PacketIo,
-    decoder: TokenDecoder,
+    pub(crate) decoder: TokenDecoder,
     reader: ResponseReader,
     info: ConnectionResult,
     config: Config,

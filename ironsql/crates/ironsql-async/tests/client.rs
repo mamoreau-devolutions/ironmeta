@@ -594,6 +594,160 @@ async fn encrypted_output_parameter() {
     assert!(ssn.crypto.is_none());
 }
 
+/// A table with encrypted columns, for bulk inserts: `ssn` and `ratio` have the second key.
+#[derive(Clone)]
+struct EncryptedTable {
+    keys: Vec<Arc<ironsql_async::pdu::encryption::EncryptionKeyInfo>>,
+    statements: Arc<std::sync::Mutex<Vec<String>>>,
+    loads: Arc<std::sync::Mutex<Vec<BulkLoad>>>,
+}
+
+impl Handler for EncryptedTable {
+    async fn query(&self, _session: &mut Session, query: Query) -> Vec<Reply> {
+        use ironsql_async::pdu::encryption::{AEAD_AES_256_CBC_HMAC_SHA256, CryptoMetadata, EncryptionType};
+        use ironsql_async::pdu::token::{ColumnFlags, ColumnMetadata};
+        use ironsql_async::pdu::types::TypeInfo;
+
+        self.statements.lock().unwrap().push(query.sql.clone());
+        if !query.sql.contains("TOP 0") {
+            return vec![Reply::Done];
+        }
+        let encrypted = |name: &str, ty: &str, ordinal: u16, encryption_type| {
+            let mut column = ColumnMetadata::new(name, TypeInfo::from_sql_type("varbinary(81)").unwrap());
+            column.flags |= ColumnFlags::ENCRYPTED;
+            column.crypto = Some(CryptoMetadata {
+                ordinal,
+                user_type: 0,
+                base_type: TypeInfo::from_sql_type(ty).unwrap(),
+                algorithm: AEAD_AES_256_CBC_HMAC_SHA256,
+                algorithm_name: None,
+                encryption_type,
+                normalization_version: 1,
+                key: None,
+            });
+            column
+        };
+        vec![Reply::EncryptedRows {
+            keys: self.keys.clone(),
+            columns: vec![
+                ColumnMetadata::new("id", TypeInfo::from_sql_type("int").unwrap()),
+                encrypted("other", "int", 0, EncryptionType::Randomized),
+                encrypted("ssn", "varchar(5)", 1, EncryptionType::Deterministic),
+                encrypted("ratio", "real", 1, EncryptionType::Randomized),
+            ],
+            rows: Vec::new(),
+        }]
+    }
+
+    async fn bulk_load(&self, _session: &mut Session, load: BulkLoad) -> Vec<Reply> {
+        let count = load.rows.len() as u64;
+        self.loads.lock().unwrap().push(load);
+        vec![Reply::Count(count)]
+    }
+}
+
+/// Values of encrypted columns are encrypted; those that do not fit, which no server can check, and a key out of reach
+/// are errors that name the column, the latter before anything is sent.
+#[tokio::test]
+async fn bulk_insert_into_encrypted_columns() {
+    use ironsql_async::BulkOptions;
+    use ironsql_async::connector::column_encryption::{
+        CellKey, ColumnEncryption, RSA_OAEP, RsaKeyStoreProvider, encrypt_column_encryption_key,
+    };
+    use ironsql_async::pdu::encryption::{EncryptionKeyInfo, EncryptionKeyValue};
+
+    const STORE: &str = "TEST_STORE";
+    const PATH: &str = "key";
+    let master = PrivateKey::generate_rsa(2048).unwrap();
+    let cek = [9u8; 32];
+    let key = |cek_id| {
+        Arc::new(EncryptionKeyInfo {
+            database_id: 7,
+            cek_id,
+            cek_version: 1,
+            cek_md_version: 42,
+            values: vec![EncryptionKeyValue {
+                encrypted_key: encrypt_column_encryption_key(PATH, &cek, &master).unwrap(),
+                key_store_name: String::from(STORE),
+                key_path: String::from(PATH),
+                algorithm: String::from(RSA_OAEP),
+            }],
+        })
+    };
+    let table = EncryptedTable {
+        keys: vec![key(1), key(2)],
+        statements: Arc::default(),
+        loads: Arc::default(),
+    };
+    let handle = MemoryServer::start(ServerConfig::default(), table.clone());
+    let config_with = |master| {
+        let mut config = config(&address(&handle), EncryptionMode::NotSupported);
+        config.column_encryption = Some(
+            ColumnEncryption::new().with_provider(Arc::new(RsaKeyStoreProvider::new(STORE).with_key(PATH, master))),
+        );
+        config
+    };
+    let options = BulkOptions {
+        columns: Some(["id", "ssn", "ratio"].map(String::from).to_vec()),
+        ..BulkOptions::default()
+    };
+
+    // Without the key.
+    let mut client = connect(&handle, config_with(PrivateKey::generate_rsa(2048).unwrap()), None)
+        .await
+        .unwrap();
+    match client.bulk_insert_with("t", &options).await {
+        Err(Error::ColumnEncryption(error)) => assert!(error.0.starts_with("column ssn: "), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    client.simple_query("next").await.unwrap();
+    assert_eq!(
+        *table.statements.lock().unwrap(),
+        ["SELECT TOP 0 * FROM t", "next"],
+        "no INSERT BULK"
+    );
+
+    let mut client = connect(&handle, config_with(master), None).await.unwrap();
+    let mut bulk = client.bulk_insert_with("t", &options).await.unwrap();
+    let row = |id, ssn: &str, ratio| [SqlValue::Int(id), SqlValue::from(ssn), SqlValue::Float(ratio)];
+    bulk.send(&row(1, "abc", 1.5)).await.unwrap();
+    for (row, name) in [(row(0, "abcdef", 1.5), "ssn"), (row(0, "abc", 1e300), "ratio")] {
+        match bulk.send(&row).await {
+            Err(Error::ColumnEncryption(error)) => assert!(error.0.contains(name), "{error}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    bulk.send(&row(2, "abc", 1.5)).await.unwrap();
+    bulk.send(&[SqlValue::Int(3), SqlValue::Null, SqlValue::Null])
+        .await
+        .unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 3);
+    assert_eq!(
+        table.statements.lock().unwrap().last().unwrap(),
+        "INSERT BULK t ([id] int, [ssn] varbinary(81), [ratio] varbinary(81))"
+    );
+
+    let loads = table.loads.lock().unwrap();
+    let [BulkLoad { columns, rows }] = loads.as_slice() else {
+        panic!("{loads:?}")
+    };
+    for column in &columns[1..] {
+        let crypto = column.crypto.as_ref().unwrap();
+        let key = crypto.key.as_ref().unwrap();
+        assert_eq!((crypto.ordinal, key.cek_id, key.values.len()), (0, 2, 0));
+    }
+    let cell = |row: usize, column: usize| match &rows[row][column] {
+        SqlValue::Binary(cell) => cell.as_slice(),
+        other => panic!("{other:?}"),
+    };
+    let cells = CellKey::new(&cek).unwrap();
+    assert_eq!(cells.decrypt(cell(0, 1)).unwrap(), b"abc");
+    assert_eq!(cells.decrypt(cell(0, 2)).unwrap(), 1.5f32.to_le_bytes());
+    assert_eq!(cell(0, 1), cell(1, 1), "deterministic");
+    assert_ne!(cell(0, 2), cell(1, 2), "randomized");
+    assert_eq!(rows[2], [SqlValue::Int(3), SqlValue::Null, SqlValue::Null]);
+}
+
 /// A large result read as it arrives; a stream dropped half-read, whose session changes still count; rows before an
 /// error; a cancelled request; and the connection goes on after each.
 #[tokio::test]

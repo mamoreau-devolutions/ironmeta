@@ -363,13 +363,7 @@ public sealed class ColumnEncryption
             throw new ColumnEncryptionException("an encrypted value is not binary");
         }
 
-        if (crypto.Algorithm.Id != CipherAlgorithm.AeadAes256CbcHmacSha256
-            || crypto.NormalizationVersion != ValueNormalization.Version)
-        {
-            throw new ColumnEncryptionException(
-                $"unknown cell encryption: algorithm {crypto.Algorithm.Id}, normalization {crypto.NormalizationVersion}");
-        }
-
+        CheckCipher(crypto);
         var info = crypto.Key ?? key ?? throw new ColumnEncryptionException("an encrypted value comes without its key");
         try
         {
@@ -396,6 +390,51 @@ public sealed class ColumnEncryption
                 {
                     throw new ColumnEncryptionException($"column {columns[i].Name}: {e.Message}", e);
                 }
+            }
+        }
+    }
+
+    /// <summary>Checks that the values of encrypted columns can be encrypted, which decrypts their keys.</summary>
+    public void PrepareToEncrypt(IReadOnlyList<ColumnMetadata> columns)
+    {
+        foreach (var column in columns)
+        {
+            if (column.Crypto is { } crypto)
+            {
+                try
+                {
+                    CheckCipher(crypto);
+                    GetCellKey(crypto);
+                }
+                catch (ColumnEncryptionException e)
+                {
+                    throw new ColumnEncryptionException($"column {column.Name}: {e.Message}", e);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Encrypts the values of the encrypted columns of a row, in place. NULL is not encrypted.
+    /// </summary>
+    /// <exception cref="EncodeException">A value does not fit in its column, which no server can check.</exception>
+    public void EncryptRow(IReadOnlyList<ColumnMetadata> columns, Span<SqlValue> values)
+    {
+        for (var i = 0; i < values.Length; i++)
+        {
+            if (columns[i].Crypto is { } crypto && !values[i].IsNull)
+            {
+                byte[] plaintext;
+                try
+                {
+                    plaintext = ValueNormalization.Normalize(values[i], crypto.BaseType);
+                }
+                catch (EncodeException e)
+                {
+                    throw new EncodeException($"column {columns[i].Name}: {e.Message}");
+                }
+
+                values[i] = SqlValue.Binary(GetCellKey(crypto).Encrypt(plaintext, crypto.Algorithm.EncryptionType));
             }
         }
     }
@@ -494,6 +533,19 @@ public sealed class ColumnEncryption
             };
         }
     }
+
+    private static void CheckCipher(CryptoMetadata crypto)
+    {
+        if (crypto.Algorithm.Id != CipherAlgorithm.AeadAes256CbcHmacSha256
+            || crypto.NormalizationVersion != ValueNormalization.Version)
+        {
+            throw new ColumnEncryptionException(
+                $"unknown cell encryption: algorithm {crypto.Algorithm.Id}, normalization {crypto.NormalizationVersion}");
+        }
+    }
+
+    private CellKey GetCellKey(CryptoMetadata crypto) =>
+        GetCellKey(crypto.Key ?? throw new ColumnEncryptionException("an encrypted column comes without its key"));
 
     private static IKeyStoreProvider? Find(IReadOnlyList<IKeyStoreProvider> providers, string name) =>
         providers.FirstOrDefault(provider => provider.Name.Equals(name, StringComparison.OrdinalIgnoreCase));

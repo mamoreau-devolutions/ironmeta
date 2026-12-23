@@ -198,7 +198,7 @@ which is only verified for a user that was given with a domain.
 - `GetSchema` has `MetaDataCollections`, `Databases`, `Tables` and `Columns`.
 - CLR types (`geometry`, `hierarchyid`...) are read as `byte[]`, and XML as the text the server sent.
 - Parameters take a few more types (`sbyte`, `ushort`, `uint`, `ulong`), and an output parameter needs no `Size`.
-- Conversion errors of `SqlBulkCopy` do not show the value. It refuses columns of Always Encrypted.
+- Conversion errors of `SqlBulkCopy` do not show the value.
 - Disposing a transaction that was not committed stops the commands whose readers are still open, and closes them.
 - Connection strings also take ironsql's keywords (`KDC Proxy`, `Server Certificate SHA256`...) and `Network Library`, and
   `SqlConnectionStringBuilder` writes `TrustServerCertificate` and a few more without spaces, for older versions.

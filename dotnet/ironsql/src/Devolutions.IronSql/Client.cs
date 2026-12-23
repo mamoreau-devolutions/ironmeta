@@ -497,6 +497,12 @@ public sealed class Client : IAsyncDisposable, IDisposable
     /// <summary>Whether column encryption was negotiated: metadata then has a table of keys, both ways.</summary>
     internal bool HasColumnEncryption => _decoder.ColumnEncryption;
 
+    /// <summary>The key stores, when the connection asked for column encryption.</summary>
+    internal ColumnEncryption? KeyStores => _config.ColumnEncryption;
+
+    /// <summary>The columns of the current result set as the server sent them.</summary>
+    internal IReadOnlyList<ColumnMetadata>? ReceivedColumns => _decoder.Columns;
+
     /// <summary>How much data a packet holds.</summary>
     internal int PayloadSize => _channel.PayloadSize;
 

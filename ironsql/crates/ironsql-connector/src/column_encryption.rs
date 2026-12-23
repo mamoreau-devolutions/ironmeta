@@ -18,6 +18,7 @@ use aes::Aes256;
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt as _, BlockModeEncrypt as _, KeyIvInit as _};
 use hmac::{Hmac, KeyInit as _, Mac as _};
+use ironsql_pdu::bulk::BulkColumn;
 use ironsql_pdu::encryption::{
     AEAD_AES_256_CBC_HMAC_SHA256, CryptoMetadata, EncryptionKeyInfo, EncryptionKeyValue, EncryptionType,
     NORMALIZATION_VERSION, ParamCipherInfo, denormalize, normalize,
@@ -465,6 +466,44 @@ impl ColumnEncryption {
             }
         }
         Ok(())
+    }
+
+    /// Checks that values can be encrypted for the encrypted columns of a bulk insert, which decrypts their keys.
+    pub fn prepare_bulk(&self, columns: &[BulkColumn]) -> Result<()> {
+        for column in columns {
+            if let Some(crypto) = &column.crypto {
+                check_cipher(crypto.algorithm, crypto.normalization_version)
+                    .and_then(|()| self.column_key(crypto).map(drop))
+                    .map_err(|e| ColumnEncryptionError::new(format!("column {}: {}", column.name, e.0)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A row of a bulk insert with the values of the encrypted columns encrypted. NULL is not encrypted. An error is a
+    /// value that does not fit in its column, which no server can check.
+    pub fn encrypt_bulk_row(&self, columns: &[BulkColumn], row: &[SqlValue]) -> Result<Vec<SqlValue>> {
+        let mut row = row.to_vec();
+        for (column, value) in columns.iter().zip(&mut row) {
+            if let Some(crypto) = &column.crypto
+                && !value.is_null()
+            {
+                let encrypted = normalize(value, &crypto.base_type)
+                    .map_err(|e| ColumnEncryptionError::new(e.to_string()))
+                    .and_then(|plaintext| self.column_key(crypto)?.encrypt(&plaintext, crypto.encryption_type))
+                    .map_err(|e| ColumnEncryptionError::new(format!("column {}: {}", column.name, e.0)))?;
+                *value = SqlValue::Binary(encrypted);
+            }
+        }
+        Ok(row)
+    }
+
+    fn column_key(&self, crypto: &CryptoMetadata) -> Result<Arc<CellKey>> {
+        let info = crypto
+            .key
+            .as_deref()
+            .ok_or_else(|| ColumnEncryptionError::new("an encrypted column comes without its key"))?;
+        self.cell_key(info)
     }
 
     /// Decrypts an encrypted output parameter in place, giving it its plaintext type. Its crypto metadata names no

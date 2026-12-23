@@ -405,15 +405,60 @@ async fn always_encrypted_round_trip() {
         .await
         .unwrap();
 
-    // Rows go in bulk to other tables, not to encrypted columns.
+    // Rows go in bulk to other tables, too.
     client.execute("CREATE TABLE #plain (id int)", &[]).await.unwrap();
     let mut bulk = client.bulk_insert("#plain").await.unwrap();
     bulk.send(&[SqlValue::Int(7)]).await.unwrap();
     assert_eq!(bulk.finalize().await.unwrap(), 1);
-    assert!(matches!(
-        client.bulk_insert("dbo.People").await,
-        Err(ironsql_tokio::Error::Usage(message)) if message.contains("encrypted")
-    ));
+
+    // And to encrypted columns, of each type and both ways, read back as they were given. NULL is NULL in clear, too.
+    let text = |value: &str| SqlValue::String(String::from(value));
+    let cells = [
+        ("bit", SqlValue::Bit(true)),
+        ("tinyint", SqlValue::TinyInt(200)),
+        ("smallint", SqlValue::SmallInt(-300)),
+        ("int", SqlValue::Int(-123_456)),
+        ("bigint", SqlValue::BigInt(9_007_199_254_740_993)),
+        ("real", SqlValue::Real(-1.5)),
+        ("float", SqlValue::Float(3.25)),
+        ("money", SqlValue::Money(Money(123_456))),
+        ("date", SqlValue::Date(Date::from_ymd(2024, 2, 29).unwrap())),
+        ("char(5) COLLATE Latin1_General_BIN2", text("é    ")),
+        ("varchar(20) COLLATE Cyrillic_General_BIN2", text("мир")),
+        ("nvarchar(max) COLLATE Latin1_General_BIN2", text(&"м".repeat(20_000))),
+        ("binary(4)", SqlValue::Binary(vec![1, 2, 0, 0])),
+        ("varbinary(max)", SqlValue::Binary(vec![7; 30_000])),
+    ];
+    let columns = cells
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (ty, _))| {
+            [
+                format!(", d{i} {ty} {}", encrypted("DETERMINISTIC")),
+                format!(", r{i} {ty} {}", encrypted("RANDOMIZED")),
+            ]
+        })
+        .collect::<String>();
+    admin
+        .execute(&format!("CREATE TABLE dbo.AllTypes (id int{columns})"), &[])
+        .await
+        .unwrap();
+    let mut full = vec![SqlValue::Int(1)];
+    full.extend(cells.iter().flat_map(|(_, value)| [value.clone(), value.clone()]));
+    let mut nulls = vec![SqlValue::Null; full.len()];
+    nulls[0] = SqlValue::Int(2);
+    let mut bulk = client.bulk_insert("dbo.AllTypes").await.unwrap();
+    bulk.send(&full).await.unwrap();
+    bulk.send(&nulls).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 2);
+    let mut stream = client
+        .query("SELECT * FROM dbo.AllTypes ORDER BY id", &[])
+        .await
+        .unwrap();
+    for row in [&full, &nulls] {
+        assert_eq!(stream.next_row().await.unwrap().unwrap().values(), row.as_slice());
+    }
+    assert!(stream.next_row().await.unwrap().is_none());
 
     // Stored encrypted: without column encryption, the column is varbinary.
     let mut plain = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();

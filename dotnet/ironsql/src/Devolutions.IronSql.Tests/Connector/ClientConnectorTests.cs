@@ -287,8 +287,8 @@ public class ClientConnectorTests
         Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", metadata, new BulkOptions { Columns = ["id"] }));
         Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", metadata, new BulkOptions { Columns = ["nope"] }));
 
-        // The values would arrive unencrypted.
-        var secret = Column("secret", "int") with
+        // What is sent is the ciphertext, declared with the type the server gave: SQL Server takes no other.
+        var secret = Column("secret", "varbinary(81)") with
         {
             Flags = ColumnFlags.Encrypted,
             Crypto = new CryptoMetadata(
@@ -296,11 +296,9 @@ public class ClientConnectorTests
                 new CipherAlgorithm(CipherAlgorithm.AeadAes256CbcHmacSha256, ColumnEncryptionType.Randomized),
                 NormalizationVersion: 1),
         };
-        Assert.Contains(
-            "secret",
-            Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", [.. metadata, secret], new BulkOptions())).Message,
-            StringComparison.Ordinal);
-        BulkPlan.Create("t", [.. metadata, secret], new BulkOptions { Columns = ["a"] });
+        var encrypted = BulkPlan.Create("t", [.. metadata, secret], new BulkOptions { Columns = ["secret"] });
+        Assert.Equal("INSERT BULK t ([secret] varbinary(81))", encrypted.Statement);
+        Assert.Equal("int", Assert.Single(encrypted.Columns).Crypto!.BaseType.SqlTypeName());
 
         static ColumnMetadata Column(string name, string type) => new(name, TypeInfo.FromSqlType(type)!);
     }

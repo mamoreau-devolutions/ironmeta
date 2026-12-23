@@ -100,7 +100,7 @@ pub struct BulkPlan {
 
 impl BulkPlan {
     /// Chooses the columns of `table` (its `metadata`) that `options` asks for. An error names a column that does
-    /// not exist or cannot be inserted (computed, `rowversion`, identity without `keep_identity`, encrypted).
+    /// not exist or cannot be inserted (computed, `rowversion`, identity without `keep_identity`).
     pub fn new(table: &str, metadata: &[ColumnMetadata], options: &BulkOptions) -> Result<Self, String> {
         let insertable = |c: &&ColumnMetadata| {
             !c.flags.contains(ColumnFlags::COMPUTED)
@@ -128,12 +128,6 @@ impl BulkPlan {
         if selected.is_empty() {
             return Err(format!("{table} has no insertable column"));
         }
-        if let Some(column) = selected.iter().find(|c| c.crypto.is_some()) {
-            return Err(format!(
-                "column {} of {table} is encrypted, which a bulk insert cannot write",
-                column.name
-            ));
-        }
         let sent: Vec<(&ColumnMetadata, TypeInfo)> =
             selected.into_iter().map(|c| (c, sent_type(&c.type_info))).collect();
         let columns = sent
@@ -142,6 +136,7 @@ impl BulkPlan {
                 name: c.name.clone(),
                 type_info: bulk_type_info(type_info),
                 flags: c.flags,
+                crypto: c.crypto.clone(),
             })
             .collect();
         let declarations = sent

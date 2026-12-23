@@ -284,6 +284,14 @@ fn unsupported(info: &TypeInfo) -> EncodeError {
     EncodeError::invalid_field(NAME, "type", format!("{:?} values cannot be encrypted", info.ty))
 }
 
+fn is_finite(raw: &[u8]) -> bool {
+    match *raw {
+        [a, b, c, d] => f32::from_le_bytes([a, b, c, d]).is_finite(),
+        [a, b, c, d, e, f, g, h] => f64::from_le_bytes([a, b, c, d, e, f, g, h]).is_finite(),
+        _ => false,
+    }
+}
+
 /// Converts time increments at `scale` to 100-nanosecond units, as 5 bytes.
 fn time_to_normalized(raw: &[u8], scale: u8) -> [u8; 5] {
     let mut buf = [0u8; 8];
@@ -318,6 +326,21 @@ pub fn normalize(value: &SqlValue, base: &TypeInfo) -> EncodeResult<Vec<u8>> {
         Some(ty) => encode_raw_value(&TypeInfo { ty, ..base.clone() }, value)?,
         None => encode_raw_value(base, value)?,
     };
+    // The server only sees the ciphertext: nobody checks this after us.
+    if matches!(base.length, TypeLength::UShort(max) if raw.len() > usize::from(max)) {
+        return Err(EncodeError::invalid_field(
+            NAME,
+            "value",
+            format!("too long for {}", base.sql_type_name()),
+        ));
+    }
+    if matches!(base.ty, Flt4 | Flt8 | FltN) && !is_finite(&raw) {
+        return Err(EncodeError::invalid_field(
+            NAME,
+            "value",
+            format!("out of the range of {}", base.sql_type_name()),
+        ));
+    }
     Ok(match base.ty {
         Bit | BitN => i64::from(raw.first().copied().unwrap_or(0) != 0).to_le_bytes().to_vec(),
         Int1 | Int2 | Int4 | Int8 | IntN => {
