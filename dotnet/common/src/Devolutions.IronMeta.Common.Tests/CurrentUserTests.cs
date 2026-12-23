@@ -25,6 +25,7 @@ public sealed class CurrentUserTests
     private const string Password = "Correct horse 9 battery é";
     private static readonly byte[] s_binding = Encoding.ASCII.GetBytes("tls-server-end-point:0123456789abcdef");
     private static readonly NetworkCredential s_alice = new("alice", Password, "EXAMPLE");
+    private static readonly NetworkCredential s_bob = new("bob", "Another horse 7 staple", "EXAMPLE");
 
     [SkippableTheory]
     [InlineData(SecurityPackage.Ntlm, false)]
@@ -278,6 +279,101 @@ public sealed class CurrentUserTests
         await KerberosServerTests.AuthenticatesAsync(client, service, package, dceStyle, live.Credential.UserName);
     }
 
+    /// <summary>The user is the one of the thread that creates the context, whoever the threads of the steps are.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, StepUser.Process)]
+    [InlineData(SecurityPackage.Ntlm, StepUser.Other)]
+    [InlineData(SecurityPackage.Ntlm, StepUser.OtherOnThisThread)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.Process)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.Other)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.OtherOnThisThread)]
+    public async Task SignsInAsTheUserWhoCreatedTheContext(SecurityPackage package, StepUser user)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        using var alice = LogOn(s_alice);
+        using var bob = LogOn(s_bob);
+        using var client = CreateAs(alice, Options(package));
+        using var server = SecurityContext.CreateServer(
+            new ServerSecurityOptions { Package = package, Accounts = [s_alice, s_bob] });
+
+        await AuthenticateAsync(client, server, step => StepAsAsync(user, bob, step));
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+    }
+
+    /// <summary>The same with Kerberos, whose first step gets a ticket on another thread.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos, StepUser.Process)]
+    [InlineData(SecurityPackage.Kerberos, StepUser.Other)]
+    [InlineData(SecurityPackage.Kerberos, StepUser.OtherOnThisThread)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.Process)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.Other)]
+    [InlineData(SecurityPackage.Negotiate, StepUser.OtherOnThisThread)]
+    public async Task GetsTheTicketOfTheUserWhoCreatedTheContext(SecurityPackage package, StepUser user)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        var live = LiveServer.Get();
+        var service = LiveServer.GetService();
+        using var account = LogOn(Account(live));
+        using var bob = LogOn(s_bob);
+        using var client = CreateAs(account, Options(package, service.ServicePrincipalName));
+        using var server = SecurityContext.CreateServer(
+            new ServerSecurityOptions { Package = package, Accounts = [], KerberosKey = service });
+
+        await AuthenticateAsync(client, server, step => StepAsAsync(user, bob, step));
+        Assert.Equal("Kerberos", server.PackageName);
+        Assert.Equal($"{live.Credential.UserName}@{service.Realm}", server.ClientName, ignoreCase: true);
+    }
+
+    /// <summary>Whom a step runs as.</summary>
+    public enum StepUser
+    {
+        Process,
+
+        /// <summary>Another user, whom asynchronous calls keep.</summary>
+        Other,
+
+        /// <summary>Another user, on the calling thread only.</summary>
+        OtherOnThisThread,
+    }
+
+    private static async Task<SecurityStep> StepAsAsync(
+        StepUser user, SafeAccessTokenHandle other, Func<ValueTask<SecurityStep>> step)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        switch (user)
+        {
+            case StepUser.Other:
+                return await WindowsIdentity.RunImpersonatedAsync(other, () => step().AsTask());
+            case StepUser.OtherOnThisThread:
+                Assert.True(ImpersonateLoggedOnUser(other));
+                Task<SecurityStep> running;
+                try
+                {
+                    running = step().AsTask();
+                }
+                finally
+                {
+                    Assert.True(RevertToSelf());
+                }
+
+                return await running;
+            default:
+                return await step();
+        }
+    }
+
     private static ClientSecurityOptions Options(
         SecurityPackage package,
         string target = "host/server.example.com",
@@ -309,9 +405,13 @@ public sealed class CurrentUserTests
             RequireChannelBinding = bound,
         });
 
-    private static async Task AuthenticateAsync(ISecurityContext client, ISecurityContext server)
+    private static async Task AuthenticateAsync(
+        ISecurityContext client,
+        ISecurityContext server,
+        Func<Func<ValueTask<SecurityStep>>, Task<SecurityStep>>? runClient = null)
     {
-        var step = await client.StepAsync(default);
+        runClient ??= async run => await run();
+        var step = await runClient(() => client.StepAsync(default));
         while (!step.Token.IsEmpty)
         {
             step = await server.StepAsync(step.Token);
@@ -320,7 +420,8 @@ public sealed class CurrentUserTests
                 break;
             }
 
-            step = await client.StepAsync(step.Token);
+            var token = step.Token;
+            step = await runClient(() => client.StepAsync(token));
         }
 
         Assert.True(client.IsComplete);
@@ -343,7 +444,7 @@ public sealed class CurrentUserTests
     {
         if (!OperatingSystem.IsWindows())
         {
-            throw new SkipException("only Windows has a current user");
+            throw WindowsOnly();
         }
 
         if (string.Equals(
@@ -354,17 +455,20 @@ public sealed class CurrentUserTests
             return SecurityContext.CreateClient(options);
         }
 
+        using var token = LogOn(account);
+        return CreateAs(token, options);
+    }
+
+    private static SkipException WindowsOnly() => new("only Windows has a current user");
+
+    /// <summary>A logon session of the process's user, with this account for the network.</summary>
+    private static SafeAccessTokenHandle LogOn(NetworkCredential account)
+    {
         const int newCredentials = 9;
         const int winNt50 = 3;
-        if (!LogonUserW(account.UserName, account.Domain, account.Password, newCredentials, winNt50, out var token))
-        {
-            throw new Win32Exception();
-        }
-
-        using (token)
-        {
-            return CreateAs(token, options);
-        }
+        return LogonUserW(account.UserName, account.Domain, account.Password, newCredentials, winNt50, out var token)
+            ? token
+            : throw new Win32Exception();
     }
 
     [SupportedOSPlatform("windows")]
@@ -382,4 +486,12 @@ public sealed class CurrentUserTests
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern bool LogonUserW(
         string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool ImpersonateLoggedOnUser(SafeAccessTokenHandle token);
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool RevertToSelf();
 }

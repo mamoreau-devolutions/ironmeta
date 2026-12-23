@@ -33,6 +33,11 @@ public sealed class ClientSecurityOptions
     /// Windows does it with its own security packages, and finds the KDC itself: it takes a KDC proxy for this user from the
     /// policy of the machine only, so <see cref="KdcUrl"/> must be null. Elsewhere, creating the context throws
     /// <see cref="PlatformNotSupportedException"/>.
+    /// <para>
+    /// A context keeps its user: its steps may run on any thread. Another context takes the user of its own thread, and an
+    /// impersonation does not reach a timer, a callback or a loop that started before it. A client that authenticates again
+    /// later must create that context as the user of the first one.
+    /// </para>
     /// </remarks>
     public bool UseCurrentUser { get; init; }
 
