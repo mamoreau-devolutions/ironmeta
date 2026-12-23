@@ -58,6 +58,9 @@ public sealed class HttpTransport : IRpcTransport
     /// <summary>The receiver found the IN channel nearly used up, and the recycling has not begun.</summary>
     private int _recyclingAsked;
 
+    /// <summary>Why the recycling that nobody waited for failed: the virtual connection ended with it.</summary>
+    private Exception? _recyclingFailure;
+
     /// <summary>Completes with the receive window of the successor of the IN channel, when the proxy took it.</summary>
     private TaskCompletionSource<uint?>? _inAnswer;
 
@@ -189,6 +192,10 @@ public sealed class HttpTransport : IRpcTransport
         {
             pdu = await ReceivePduAsync(cancellationToken).ConfigureAwait(false);
             return pdu;
+        }
+        catch (Exception) when (Volatile.Read(ref _recyclingFailure) is { } failure)
+        {
+            throw new IOException("the IN channel to the RPC proxy could not be recycled", failure);
         }
         finally
         {
@@ -571,10 +578,24 @@ public sealed class HttpTransport : IRpcTransport
                 _sending.Release();
             }
         }
-        catch (Exception)
+        catch (Exception e)
         {
-            // The next one to send learns it.
+            // The next one to send learns it, and so does the receiver: without the acknowledgments, the rest of the responses
+            // would come one window at a time, each after a long wait.
             _inWindow.Close();
+
+            // Another recycling may have been asked for during this one, and fails because of it.
+            Interlocked.CompareExchange(ref _recyclingFailure, e, null);
+            Stream[] connections;
+            lock (_connections)
+            {
+                connections = [.. _connections];
+            }
+
+            foreach (var connection in connections)
+            {
+                await CloseAsync(connection).ConfigureAwait(false);
+            }
         }
     }
 

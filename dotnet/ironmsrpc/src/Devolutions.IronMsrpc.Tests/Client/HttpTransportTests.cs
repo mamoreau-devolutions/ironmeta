@@ -217,6 +217,48 @@ public class HttpTransportTests
         await Assert.ThrowsAsync<TimeoutException>(() => transport.ReceiveAsync().AsTask().WaitAsync(Limit));
     }
 
+    /// <summary>
+    /// The acknowledgments use the IN channel up while nothing is sent, and the proxy does not take its successor: the
+    /// receiver, who alone waits, learns it.
+    /// </summary>
+    [Fact]
+    public async Task ARecyclingThatNobodyWaitsForFailsTheReceiver()
+    {
+        var connector = new ProxyConnector();
+        var connecting = HttpTransport.ConnectProxyAsync(
+            connector.Options with { ChannelLifetime = 128 * 1024, RecycleTimeout = TimeSpan.FromMilliseconds(100) });
+        var (inProxy, outProxy, _) = await connector.AcceptAsync();
+        await using var transport = await connecting.WaitAsync(Limit);
+
+        // Leaves a little more than the reserve of the IN channel.
+        var receiving = transport.ReceiveAsync().AsTask();
+        var sent = 0;
+        foreach (var length in (int[])[.. Enumerable.Repeat(5000, 25), 1800])
+        {
+            await transport.SendAsync(DataPdu(length)).AsTask().WaitAsync(Limit);
+            await ReadAsync(inProxy);
+            sent += length;
+            await outProxy.WriteAsync(RtsPdu.Acknowledge(new((uint)sent, 0x1_0000, connector.InCookie)).Encode());
+        }
+
+        var failure = await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            // Within a window, as the acknowledgments stop. Then nothing more comes.
+            for (var i = 0; i < 1000; i++)
+            {
+                if (connector.Connections == 2)
+                {
+                    await outProxy.WriteAsync(DataPdu(5000));
+                }
+
+                await receiving.WaitAsync(Limit);
+                receiving = transport.ReceiveAsync().AsTask();
+            }
+        });
+        Assert.IsType<TimeoutException>(failure.InnerException);
+        await Assert.ThrowsAsync<IOException>(() => transport.SendAsync(DataPdu(100)).AsTask().WaitAsync(Limit));
+    }
+
     [Fact]
     public async Task RefusalsOfTheProxy()
     {
@@ -448,9 +490,13 @@ public class HttpTransportTests
 
         public Guid InCookie { get; private set; }
 
+        /// <summary>The number of connections so far.</summary>
+        public int Connections { get; private set; }
+
         public ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default)
         {
+            Connections++;
             var (client, server) = DuplexStream.Create();
             _accepted.Writer.TryWrite(server);
             return new(new ConnectedStream(client, IsTlsTerminated));

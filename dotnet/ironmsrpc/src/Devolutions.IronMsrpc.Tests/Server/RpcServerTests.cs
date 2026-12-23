@@ -392,10 +392,10 @@ public class RpcServerTests
             }),
             new Binder(new BindConfig(EchoService.First)));
 
-        // Leaves the IN channel some 7 KB: room for the request, not for the 256 acknowledgments of 8 MiB.
+        // Leaves the IN channel some 7 KB: room for the request, not for the 128 acknowledgments of 4 MiB.
         await CallAsync(rpc, EchoService.Echo, new byte[120_000]);
         Assert.Equal(0, channels.Recycled.In);
-        const int Size = 8 * 1024 * 1024;
+        const int Size = 4 * 1024 * 1024;
         for (var i = 0; i < 2; i++)
         {
             Assert.Equal(Size, (await CallAsync(rpc, EchoService.Download, BitConverter.GetBytes(Size))).Length);
