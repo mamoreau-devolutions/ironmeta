@@ -1,10 +1,10 @@
-using System.ComponentModel;
 using System.Net;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Tests.Connector;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
@@ -26,11 +26,11 @@ public partial class LiveTests
     {
         var options = Options;
         Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has a current user");
-        string? realm;
-        await using (var anonymous = await LdapClient.ConnectAsync(options))
+        var account = NetworkAccount.Get();
+        if (account is null)
         {
-            // A machine of another domain does not find the KDC from the short name of the domain.
-            realm = (await anonymous.ReadRootDseAsync()).KerberosRealm;
+            await using var anonymous = await LdapClient.ConnectAsync(options);
+            account = new NetworkCredential(Account, Password, (await anonymous.ReadRootDseAsync()).KerberosRealm);
         }
 
         var credentials = new LdapCredentials
@@ -39,7 +39,7 @@ public partial class LiveTests
             Credential = null,
             UseCurrentUser = true,
             SecurityContextFactory = new ScriptedFactory(
-                asked => CreateAs(new NetworkCredential(Account, Password, realm), asked)),
+                asked => CreateAs(account, asked)),
         };
         foreach (var connection in new[] { options, Ldaps })
         {
@@ -60,8 +60,6 @@ public partial class LiveTests
     /// </summary>
     private static ISecurityContext CreateAs(NetworkCredential account, ClientSecurityOptions options)
     {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException();
@@ -72,15 +70,8 @@ public partial class LiveTests
             return SecurityContext.CreateClient(options);
         }
 
-        if (!LogonUserW(account.UserName, account.Domain, account.Password, newCredentials, winNt50, out var token))
-        {
-            throw new Win32Exception();
-        }
-
-        using (token)
-        {
-            return CreateAs(token, options);
-        }
+        using var token = WindowsUser.LogOn(account);
+        return CreateAs(token, options);
     }
 
     [SupportedOSPlatform("windows")]
@@ -94,13 +85,30 @@ public partial class LiveTests
             return SecurityContext.CreateClient(options);
         });
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user,
-        string domain,
-        string password,
-        int type,
-        int provider,
-        out SafeAccessTokenHandle token);
+    /// <summary>The account of <see cref="CurrentUser"/>, which logs on before any test makes a key.</summary>
+    internal static class NetworkAccount
+    {
+        [ModuleInitializer]
+        internal static void Prepare()
+        {
+            if (OperatingSystem.IsWindows()
+                && Variable("IRONLDAP_TEST_SERVER") is not null
+                && Variable("IRONLDAP_TEST_USER") is not null
+                && Variable("IRONLDAP_TEST_PASSWORD") is not null
+                && Variable("IRONLDAP_TEST_CURRENT_USER") is null
+                && Get() is { } account)
+            {
+                WindowsUser.Prepare((account, 0));
+            }
+        }
+
+        /// <summary>
+        /// With the domain from the full name of the server: a machine of another domain does not find the KDC from the short
+        /// name. Null when the server has no such name.
+        /// </summary>
+        public static NetworkCredential? Get() =>
+            !IPAddress.TryParse(Host, out _) && Host.Split('.', 2) is [_, var domain]
+                ? new NetworkCredential(Account, Password, domain)
+                : null;
+    }
 }

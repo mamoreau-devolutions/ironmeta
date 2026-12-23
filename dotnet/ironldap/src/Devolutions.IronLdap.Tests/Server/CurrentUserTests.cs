@@ -1,11 +1,12 @@
-using System.ComponentModel;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Proxy;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Microsoft.Win32.SafeHandles;
@@ -32,8 +33,8 @@ public sealed class CurrentUserTests
     [SkippableFact]
     public async Task BindsAsTheUserWhoAskedForIt()
     {
-        using var alice = LogOn("alice");
-        using var bob = LogOn("bob");
+        using var alice = LogOn(Users.Alice);
+        using var bob = LogOn(Users.Bob);
         await using var server = Start();
         var options = Options(server);
         await using var client = await BeginAs(alice, () => LdapClient.ConnectAsync(options));
@@ -58,8 +59,8 @@ public sealed class CurrentUserTests
     [SkippableFact]
     public async Task FollowsReferencesAsTheUserWhoSearched()
     {
-        using var alice = LogOn("alice");
-        using var bob = LogOn("bob");
+        using var alice = LogOn(Users.Alice);
+        using var bob = LogOn(Users.Bob);
         await using var server = Start();
         await using var follower = new ReferralFollower(Options(server) with { Authentication = null })
         {
@@ -89,7 +90,7 @@ public sealed class CurrentUserTests
     [SkippableFact]
     public async Task ProxyBindsAsTheUserWhoStartedIt()
     {
-        using var alice = LogOn("alice");
+        using var alice = LogOn(Users.Alice);
         await using var server = Start();
         var proxy = new LdapProxy(new LdapProxyOptions { Upstream = Options(server) });
         var (near, far) = Client.Duplex.Create();
@@ -157,22 +158,32 @@ public sealed class CurrentUserTests
     }
 
     /// <summary>A session with other credentials for the network, which nobody checks before they go to a server.</summary>
-    private static SafeAccessTokenHandle LogOn(string user)
+    private static SafeAccessTokenHandle LogOn(NetworkCredential user)
     {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
         if (!OperatingSystem.IsWindows())
         {
             throw new SkipException("only Windows has a current user");
         }
 
-        if (!LogonUserW(user, "EXAMPLE", TestServer.Password, newCredentials, winNt50, out var token))
-        {
-            throw new Win32Exception();
-        }
-
+        var token = WindowsUser.LogOn(user);
         CheckLevel(token);
         return token;
+    }
+
+    /// <summary>The users of these tests, apart from them: they log on before any test makes a key.</summary>
+    internal static class Users
+    {
+        public static readonly NetworkCredential Alice = new("alice", TestServer.Password, "EXAMPLE");
+        public static readonly NetworkCredential Bob = new("bob", TestServer.Password, "EXAMPLE");
+
+        [ModuleInitializer]
+        internal static void Prepare()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                WindowsUser.Prepare((Alice, 0), (Bob, 0));
+            }
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -183,11 +194,6 @@ public sealed class CurrentUserTests
             identity.ImpersonationLevel < TokenImpersonationLevel.Impersonation,
             "Windows does not let this process act as another logon session");
     });
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 
     [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

@@ -1,10 +1,8 @@
-using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronMeta.Common.Tests;
-using Microsoft.Win32.SafeHandles;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
 
@@ -267,11 +265,8 @@ public class ReferralTests
         var client = await follower.ConnectAsync(url);
         Assert.Same(client, await follower.ConnectAsync(url));
 
-        // Nobody checks these credentials before they go to a server: another session of the same user.
-        const int newCredentials = 9;
-        const int winNt50 = 3;
-        Assert.True(LogonUserW("alice", "EXAMPLE", "secret", newCredentials, winNt50, out var token));
-        using (token)
+        // Another session of the same user.
+        using (var token = WindowsUser.GetToken(WindowsUserKind.LoggedOn)!)
         {
             var other = await WindowsIdentity.RunImpersonatedAsync(token, () => follower.ConnectAsync(url));
             Assert.NotSame(client, other);
@@ -376,9 +371,4 @@ public class ReferralTests
         Assert.Equal(all.Names(), phantom.Names());
         Assert.Single(phantom.References);
     }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 }
