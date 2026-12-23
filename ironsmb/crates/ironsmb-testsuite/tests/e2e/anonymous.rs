@@ -116,7 +116,10 @@ async fn what_needs_protection_is_refused() {
     let session = client.authenticate(&Credentials::anonymous()).await.expect("anonymous");
     let error = session.tree_connect("secret").await.expect_err("an encrypted share");
     assert_eq!(error.status(), Some(NtStatus::ACCESS_DENIED), "{error}");
-    let error = session.add_channel(fixture.addr()).await.expect_err("a channel");
+    let error = session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect_err("a channel");
     assert!(matches!(error, Error::InvalidInput(_)), "{error}");
 
     for config in [
@@ -167,9 +170,9 @@ async fn forged_flags() {
     })
     .await;
     let connect = async |alter: fn(&mut Vec<u8>)| {
-        let (addr, forging) = altering_relay(fixture.addr(), alter).await;
+        let (addr, forging) = altering_relay(fixture.connect(), alter);
         forging.store(true, Ordering::SeqCst);
-        Client::connect(addr, "localhost", patient(ClientConfig::default()))
+        Client::connect_stream(addr, "localhost", patient(ClientConfig::default()))
             .await
             .expect("connect")
     };

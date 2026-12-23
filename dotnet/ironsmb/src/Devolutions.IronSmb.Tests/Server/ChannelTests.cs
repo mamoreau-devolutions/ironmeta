@@ -34,7 +34,9 @@ public abstract class ChannelTests
         {
             var (here, elsewhere) = (Interface(1, "127.0.0.1", 10), Interface(1, "127.0.0.2", 10));
             await using var server = StartWith(here);
-            var session = await server.AuthenticateAsync();
+
+            // Over TCP: a connection in memory has no address to compare with those of the server.
+            var session = await server.AuthenticateAsync(options => options with { Connector = null });
             Assert.Equal(2, (await session.ConnectInterfacesAsync(3)).Count);
 
             server.Server.SetNetworkInterfaces([elsewhere]);

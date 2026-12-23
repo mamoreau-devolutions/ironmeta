@@ -375,7 +375,7 @@ public abstract class DfsTests
         public ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default) =>
             address(host.ToLowerInvariant()) is { } found
-                ? SmbTcpConnector.Instance.ConnectAsync(found.Address.ToString(), found.Port, cancellationToken)
+                ? TestNetwork.Instance.ConnectAsync(found.Address.ToString(), found.Port, cancellationToken)
                 : throw new IOException($"{host} does not answer");
     }
 

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Net;
-using System.Net.Sockets;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
@@ -11,17 +10,15 @@ namespace Devolutions.IronSmb.Tests.Server;
 /// <summary>A client whose frames the test makes itself, to send what a correct client never does.</summary>
 internal sealed class RawClient : IDisposable
 {
-    private readonly TcpClient _connection;
-    private readonly NetworkStream _stream;
+    private readonly Stream _stream;
     private readonly SmbCredential _credential;
     private SessionCrypto? _crypto;
     private ulong _nextMessageId = 1;
 
-    private RawClient(TcpClient connection, SmbCredential credential)
+    private RawClient(Stream stream, SmbCredential credential)
     {
-        _connection = connection;
+        _stream = stream;
         _credential = credential;
-        _stream = connection.GetStream();
     }
 
     /// <summary>What the NEGOTIATE settled, after <see cref="ConnectAsync"/>.</summary>
@@ -146,14 +143,10 @@ internal sealed class RawClient : IDisposable
         }
     }
 
-    public void Dispose() => _connection.Dispose();
+    public void Dispose() => _stream.Dispose();
 
-    private static async Task<RawClient> OpenAsync(IPEndPoint address, SmbCredential credential)
-    {
-        var connection = new TcpClient(address.AddressFamily) { NoDelay = true };
-        await connection.ConnectAsync(address);
-        return new RawClient(connection, credential);
-    }
+    private static async Task<RawClient> OpenAsync(IPEndPoint address, SmbCredential credential) =>
+        new(await TestNetwork.Instance.ConnectAsync(address), credential);
 
     private async Task<byte[]> ReceiveFrameAsync() => Assert.IsType<byte[]>(await TryReceiveFrameAsync());
 

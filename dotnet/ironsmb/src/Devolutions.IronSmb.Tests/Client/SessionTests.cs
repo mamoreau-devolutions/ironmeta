@@ -314,7 +314,7 @@ public abstract class SessionTests
         var network = new SeverableConnector();
 
         // The same ClientGuid, or the lease is another client's.
-        var options = server.Options;
+        var options = server.Options with { Connector = null };
         async Task<SmbTree> ConnectAsync()
         {
             var connected = await network.ConnectAsync(server.Address.Address.ToString(), server.Address.Port);

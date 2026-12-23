@@ -114,6 +114,10 @@ async fn exercise(tree: &Tree, tag: &str) {
     tree.remove_directory(&dir).await.expect("rmdir");
 }
 
+async fn tcp(address: &str) -> tokio::net::TcpStream {
+    tokio::net::TcpStream::connect(address).await.expect("connect")
+}
+
 #[tokio::test]
 async fn remote_every_dialect() {
     let Some(target) = target() else { return };
@@ -528,7 +532,7 @@ async fn remote_durable_handles() {
             continue;
         }
         let path = format!(r"{dir}\{name}.txt");
-        let (client, relay) = severable_client(target.address.as_str(), &target.host, config.clone()).await;
+        let (client, relay) = severable_client(tcp(&target.address).await, &target.host, config.clone()).await;
         let session = client.authenticate(&credentials).await.expect("authenticate");
         let tree = session.tree_connect(&target.share).await.expect("tree connect");
         let file = tree.open(&path, &open).await.expect("open");
@@ -637,7 +641,7 @@ async fn remote_interfaces_and_replay() {
     session.logoff().await.expect("logoff");
 
     // Replay: the first channel goes in the middle of writes.
-    let (primary, relay) = severable_client(target.address.as_str(), &target.host, config).await;
+    let (primary, relay) = severable_client(tcp(&target.address).await, &target.host, config).await;
     let session = primary.authenticate(&credentials).await.expect("authenticate");
     let address = tokio::net::lookup_host(target.address.as_str())
         .await
@@ -691,7 +695,7 @@ async fn remote_automatic_reclaim() {
     let credentials = credentials_for(&target.user, &target.password);
     for dialect in [Dialect::SMB_2_1, Dialect::SMB_3_1_1] {
         let config = ClientConfig::default().with_dialect_range(dialect, dialect);
-        let (client, relay) = severable_client(target.address.as_str(), &target.host, config).await;
+        let (client, relay) = severable_client(tcp(&target.address).await, &target.host, config).await;
         let client = client.with_reconnect_address(address);
         let session = client.authenticate(&credentials).await.expect("authenticate");
         let tree = session.tree_connect(&target.share).await.expect("tree connect");

@@ -1,5 +1,7 @@
 //! Kerberos logins to the test server, with the tickets of a KDC in the process.
 
+use std::sync::Arc;
+
 use ironsmb_server::{KerberosService, User};
 use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
@@ -19,7 +21,6 @@ async fn log_in(
     let kdc = TestKdc::new(REALM);
     let spn = format!("cifs/{}", kdc::SERVICE_HOST);
     let service = KerberosService::with_key(&spn, realm, kdc.service_key()).with_netbios_domain("CORP");
-    let url = kdc.start().await;
     let fixture = Fixture::with_config(|mut config| {
         config.users = vec![user];
         // Whoever is no user is not let in as a guest instead.
@@ -27,12 +28,13 @@ async fn log_in(
         config.with_kerberos(service)
     })
     .await;
-    let client = Client::connect(fixture.addr(), "localhost", patient(config))
+    let client = Client::connect_stream(fixture.connect(), "localhost", patient(config))
         .await
-        .expect("connect");
+        .expect("connect")
+        .with_network_client(Arc::new(kdc));
     let credentials = Credentials {
         domain: Some(REALM.to_owned()),
-        kdc_url: Some(url),
+        kdc_url: Some(kdc::URL.to_owned()),
         spn: Some(spn),
         ..Credentials::new(kdc::USER, kdc::PASSWORD).with_package(package)
     };

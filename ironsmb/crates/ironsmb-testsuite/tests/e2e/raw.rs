@@ -1,7 +1,6 @@
 //! A client whose frames the test makes itself, to send what a correct client never does. The tests of
 //! ironsmb-proxy use it too (`#[path]`).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,13 +10,12 @@ use ironsmb_tokio::pdu::{
     Command, Header, Message, NtStatus, RequestBody, ResponseBody, chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{ClientConfig, ConnectionInfo, Credentials};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
 pub(crate) struct RawClient {
-    stream: TcpStream,
+    stream: DuplexStream,
     pub(crate) info: ConnectionInfo,
     crypto: Option<SessionCrypto>,
     pub(crate) session_id: u64,
@@ -26,8 +24,7 @@ pub(crate) struct RawClient {
 
 impl RawClient {
     /// A connection past NEGOTIATE.
-    pub(crate) async fn connect(addr: SocketAddr, config: ClientConfig) -> Self {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
+    pub(crate) async fn connect(mut stream: DuplexStream, config: ClientConfig) -> Self {
         let mut negotiator = Negotiator::new(config, "localhost").expect("negotiator");
         let mut header = Header::new(Command::Negotiate);
         header.credits = 1;
@@ -134,12 +131,12 @@ impl RawClient {
     }
 }
 
-async fn write(stream: &mut TcpStream, message: &[u8]) {
+async fn write(stream: &mut DuplexStream, message: &[u8]) {
     let frame = transport_frame(message).expect("frame");
     stream.write_all(&frame).await.expect("write");
 }
 
-async fn read(stream: &mut TcpStream) -> Option<Vec<u8>> {
+async fn read(stream: &mut DuplexStream) -> Option<Vec<u8>> {
     let mut prefix = [0u8; 4];
     tokio::time::timeout(PATIENCE, stream.read_exact(&mut prefix))
         .await

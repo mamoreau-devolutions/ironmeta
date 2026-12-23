@@ -80,7 +80,10 @@ async fn parallel_requests_spread_over_channels() {
     let fixture = Fixture::start().await;
     let session = session(&fixture, ClientConfig::default()).await;
     for _ in 0..3 {
-        session.add_channel(fixture.addr()).await.expect("add a channel");
+        session
+            .add_channel_stream(fixture.connect())
+            .await
+            .expect("add a channel");
     }
     assert_eq!(session.channel_count(), 4);
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
@@ -106,7 +109,10 @@ async fn opens_survive_the_loss_of_their_channel() {
     let config = ClientConfig::default();
     let (primary, relay) = fixture.severable_client(config.clone()).await;
     let session = primary.authenticate(&credentials()).await.expect("authenticate");
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
 
     // Opens, a lease and a lock taken through both channels.
@@ -163,7 +169,10 @@ async fn binding_rules() {
     })
     .await;
     let session = session(&fixture, ClientConfig::default()).await;
-    let error = session.add_channel(fixture.addr()).await.expect_err("disabled");
+    let error = session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect_err("disabled");
     assert!(matches!(error, Error::InvalidInput(_)), "{error}");
     assert_eq!(
         session.network_interfaces().await.expect_err("disabled").status(),
@@ -174,7 +183,7 @@ async fn binding_rules() {
     let smb21 = ClientConfig::default().with_dialect_range(Dialect::SMB_2_1, Dialect::SMB_2_1);
     let session = self::session(&fixture, smb21).await;
     assert!(matches!(
-        session.add_channel(fixture.addr()).await,
+        session.add_channel_stream(fixture.connect()).await,
         Err(Error::InvalidInput(_))
     ));
 
@@ -202,7 +211,10 @@ async fn binding_rules() {
 async fn breaks_reach_the_session_on_any_channel() {
     let fixture = Fixture::start().await;
     let session = session(&fixture, ClientConfig::default()).await;
-    let channel = session.add_channel(fixture.addr()).await.expect("add a channel");
+    let channel = session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let other = fixture.tree(ClientConfig::default()).await;
     let mut breaks = channel.breaks();
@@ -240,7 +252,10 @@ async fn an_idle_channel_that_is_lost_is_counted() {
     let fixture = Fixture::start().await;
     let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
     let session = primary.authenticate(&credentials()).await.expect("authenticate");
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     relay.sever();
     wait_for_channels(&session, 1).await;
@@ -256,7 +271,10 @@ async fn the_session_outlives_its_first_channel() {
     let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
     let primary = primary.with_reconnect_address(fixture.addr());
     let session = primary.authenticate(&credentials()).await.expect("authenticate");
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let durable = OpenOptions::new().read(true).write(true).create(true);
     let file = tree
@@ -282,7 +300,10 @@ async fn requests_lost_with_their_channel_are_replayed() {
     let fixture = Fixture::start().await;
     let (primary, relay) = fixture.severable_client(ClientConfig::default()).await;
     let session = primary.authenticate(&credentials()).await.expect("authenticate");
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     assert_eq!(session.channel_sequence(), 0);
     let file = std::sync::Arc::new(
@@ -343,7 +364,8 @@ async fn connect_interfaces_picks_reachable_interfaces() {
         config
     })
     .await;
-    let session = session(&fixture, ClientConfig::default()).await;
+    let client = fixture.tcp_client(ClientConfig::default()).await;
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
     let added = session.connect_interfaces(3).await.expect("connect interfaces");
     assert_eq!(added.len(), 2);
     assert_eq!(session.channel_count(), 3);
@@ -372,7 +394,8 @@ async fn channels_follow_the_server_interfaces() {
         config
     })
     .await;
-    let session = session(&fixture, ClientConfig::default()).await;
+    let client = fixture.tcp_client(ClientConfig::default()).await;
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
     assert_eq!(session.connect_interfaces(3).await.expect("connect").len(), 2);
     assert_eq!(session.channel_count(), 3);
 
@@ -431,7 +454,10 @@ async fn replays_wait_for_the_requests_of_the_older_sequence() {
     let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
     let busy = tokio::spawn(async move { watcher.next().await });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let file = std::sync::Arc::new(tree.open("contended.bin", &rw).await.expect("open"));
     let waiting = tokio::spawn({
         let file = std::sync::Arc::clone(&file);
@@ -490,7 +516,7 @@ async fn refused_replays_go_again() {
     holder.lock(0, 4, true).await.expect("lock");
 
     // The first channel goes through a relay that, once told, keeps the next request to itself and closes.
-    let mut server = tokio::net::TcpStream::connect(fixture.addr()).await.expect("connect");
+    let mut server = fixture.connect();
     let (client_end, mut relay_end) = tokio::io::duplex(1 << 20);
     let (hold, mut held) = tokio::sync::oneshot::channel::<()>();
     let relay = tokio::spawn(async move {
@@ -513,7 +539,10 @@ async fn refused_replays_go_again() {
     let watcher = tree.watch("", CompletionFilter::FILE_NAME, false).await.expect("watch");
     let busy = tokio::spawn(async move { watcher.next().await });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    session.add_channel(fixture.addr()).await.expect("add a channel");
+    session
+        .add_channel_stream(fixture.connect())
+        .await
+        .expect("add a channel");
     let file = std::sync::Arc::new(tree.open("refused.bin", &rw).await.expect("open"));
     let waiting = tokio::spawn({
         let file = std::sync::Arc::clone(&file);

@@ -5,12 +5,15 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ironsmb_tokio::connector::sspi;
+use ironsmb_tokio::connector::sspi::generator::NetworkRequest;
+use ironsmb_tokio::connector::sspi::network_client::NetworkClient;
 use picky_krb::crypto::CipherSuite;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Correct horse 9 battery é";
+/// Where the clients believe that it is: they reach it in memory, as their [`NetworkClient`].
+pub(crate) const URL: &str = "tcp://kdc.example.com";
 pub(crate) const SERVICE_HOST: &str = "server.example.com";
 
 const SERVICE_PASSWORD: &str = "Another 7 staple ü";
@@ -28,8 +31,18 @@ fn kerberos_key_from_password(password: &str, salt: &str) -> Vec<u8> {
         .expect("key")
 }
 
+#[derive(Clone)]
 pub(crate) struct TestKdc {
     realm: String,
+}
+
+/// The messages have the prefix of TCP, their length (RFC 4120 7.2.2).
+impl NetworkClient for TestKdc {
+    fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        let reply = self.answer(&request.data[4..]);
+        let length = u32::try_from(reply.len()).expect("length");
+        Ok([length.to_be_bytes().as_slice(), &reply].concat())
+    }
 }
 
 impl TestKdc {
@@ -42,26 +55,6 @@ impl TestKdc {
     /// What the service's tickets are encrypted with.
     pub(crate) fn service_key(&self) -> Vec<u8> {
         kerberos_key_from_password(SERVICE_PASSWORD, &format!("{}svc", self.realm))
-    }
-
-    /// Serves until the runtime of the test ends; its URL.
-    pub(crate) async fn start(self) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                self.serve(stream).await.expect("the KDC's client");
-            }
-        });
-        format!("tcp://127.0.0.1:{port}")
-    }
-
-    async fn serve(&self, mut stream: TcpStream) -> std::io::Result<()> {
-        let mut request = vec![0; usize::try_from(stream.read_u32().await?).expect("length")];
-        stream.read_exact(&mut request).await?;
-        let reply = self.answer(&request);
-        stream.write_u32(u32::try_from(reply.len()).expect("length")).await?;
-        stream.write_all(&reply).await
     }
 
     fn answer(&self, request: &[u8]) -> Vec<u8> {

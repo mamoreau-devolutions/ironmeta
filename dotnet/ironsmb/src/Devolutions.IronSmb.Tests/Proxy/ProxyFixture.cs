@@ -19,6 +19,7 @@ internal sealed class ProxyFixture : IAsyncDisposable
     public const string Password = "Builder-2026";
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly TaskCompletionSource<Stream> _inMemory = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<SmbClient> _clients = [];
 
     private ProxyFixture(TestServer server) => Server = server;
@@ -55,9 +56,8 @@ internal sealed class ProxyFixture : IAsyncDisposable
         var fixture = Start(setup);
         fixture.Proxying = fixture.AcceptAsync(async client =>
         {
-            var server = new TcpClient();
-            await server.ConnectAsync(fixture.Server.Address);
-            await SmbProxy.RelayAsync(client, server.GetStream(), filter);
+            var server = await TestNetwork.Instance.ConnectAsync(fixture.Server.Address);
+            await SmbProxy.RelayAsync(client, server, filter);
         });
         return fixture;
     }
@@ -107,6 +107,7 @@ internal sealed class ProxyFixture : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _clients.ForEach(client => client.Dispose());
+        TestNetwork.Close(Address);
         _listener.Dispose();
         await Server.DisposeAsync();
     }
@@ -126,13 +127,19 @@ internal sealed class ProxyFixture : IAsyncDisposable
         File.WriteAllText(server.PathOf("secret.txt"), "secret");
         var fixture = new ProxyFixture(server);
         fixture._listener.Start();
+        TestNetwork.Listen(fixture.Address, stream => fixture._inMemory.TrySetResult(stream));
         return fixture;
     }
 
     private async Task AcceptAsync(Func<Stream, Task> serve)
     {
-        var client = await _listener.AcceptTcpClientAsync();
-        client.NoDelay = true;
-        await serve(client.GetStream());
+        async Task<Stream> AcceptTcpAsync()
+        {
+            var client = await _listener.AcceptTcpClientAsync();
+            client.NoDelay = true;
+            return client.GetStream();
+        }
+
+        await serve(await await Task.WhenAny(_inMemory.Task, AcceptTcpAsync()));
     }
 }

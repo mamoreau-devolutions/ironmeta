@@ -30,7 +30,7 @@ internal sealed class RelayConnector : IStreamConnector
     public async ValueTask<ConnectedStream> ConnectAsync(
         string host, int port, CancellationToken cancellationToken = default)
     {
-        var connected = await SmbTcpConnector.Instance.ConnectAsync(host, port, cancellationToken);
+        var connected = await TestNetwork.Instance.ConnectAsync(host, port, cancellationToken);
         return new ConnectedStream(new RelayStream(this, connected.Stream));
     }
 

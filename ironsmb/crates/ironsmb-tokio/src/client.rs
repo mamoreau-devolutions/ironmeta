@@ -1031,11 +1031,30 @@ impl Session {
     async fn add_channel_over(&self, stream: TcpStream) -> Result<Client> {
         prepare_socket(&stream)?;
         let peer = stream.peer_addr().ok();
-        let mut client =
-            Client::connect_stream(stream, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        let mut client = self.connect_channel(stream).await?;
         client.peer = peer;
-        client.network = Arc::clone(&self.client.network);
         self.bind(&client).await?;
+        Ok(client)
+    }
+
+    /// [`Session::add_channel`] over an established transport (see [`Client::connect_stream`]).
+    pub async fn add_channel_stream<S>(&self, stream: S) -> Result<Client>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let client = self.connect_channel(stream).await?;
+        self.bind(&client).await?;
+        Ok(client)
+    }
+
+    /// Negotiates as the session's own connection did.
+    async fn connect_channel<S>(&self, stream: S) -> Result<Client>
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let config = (*self.client.config).clone();
+        let mut client = Client::connect_stream(stream, &self.client.info.server_name, config).await?;
+        client.network = Arc::clone(&self.client.network);
         Ok(client)
     }
 

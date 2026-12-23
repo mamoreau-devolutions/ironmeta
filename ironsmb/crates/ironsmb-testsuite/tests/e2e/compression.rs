@@ -9,7 +9,7 @@ use ironsmb_tokio::pdu::Dialect;
 use ironsmb_tokio::pdu::compression::{CompressionAlgorithm, CompressionContext};
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Tree};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, pattern};
 
@@ -51,18 +51,17 @@ async fn relay(
 
 /// A client of the test server whose frames go through a relay that looks at them.
 async fn sniffing_client(fixture: &Fixture, config: ClientConfig) -> (Client, Arc<Wire>) {
-    sniffing_client_to(fixture.addr(), "localhost", config).await
+    sniffing_client_to(fixture.connect(), "localhost", config).await
 }
 
 async fn sniffing_client_to(
-    address: impl ToSocketAddrs,
+    server: impl AsyncRead + AsyncWrite + Send + 'static,
     server_name: &str,
     config: ClientConfig,
 ) -> (Client, Arc<Wire>) {
-    let server = TcpStream::connect(address).await.expect("connect");
     let (client_end, relay_end) = tokio::io::duplex(1 << 20);
     let wire = Arc::new(Wire::default());
-    let (server_read, server_write) = server.into_split();
+    let (server_read, server_write) = tokio::io::split(server);
     let (relay_read, relay_write) = tokio::io::split(relay_end);
     let up = Arc::clone(&wire);
     tokio::spawn(relay(
@@ -306,7 +305,12 @@ async fn remote_compression() {
             compress_data: true,
             ..crate::common::patient(ClientConfig::default())
         };
-        let (client, wire) = sniffing_client_to(target.address.as_str(), &target.host, config).await;
+        let (client, wire) = sniffing_client_to(
+            TcpStream::connect(target.address.as_str()).await.expect("connect"),
+            &target.host,
+            config,
+        )
+        .await;
         // Servers without it are fine: Samba has no SMB2 compression, Windows Server 2022 no LZ4.
         let Some(negotiated) = client.connection_info().compression.clone() else {
             continue;
@@ -347,7 +351,12 @@ async fn remote_compression() {
         compress_data: true,
         ..crate::common::patient(ClientConfig::default())
     };
-    let (client, wire) = sniffing_client_to(target.address.as_str(), &target.host, config).await;
+    let (client, wire) = sniffing_client_to(
+        TcpStream::connect(target.address.as_str()).await.expect("connect"),
+        &target.host,
+        config,
+    )
+    .await;
     let tree = client
         .authenticate(&crate::common::credentials_for(&target.user, &target.password))
         .await

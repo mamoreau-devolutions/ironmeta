@@ -551,14 +551,13 @@ async fn a_promoted_lease_is_seen_by_all_its_opens() {
 #[tokio::test]
 async fn late_lease_breaks_are_ignored() {
     let fixture = Fixture::start().await;
-    let (relay, forging) = altering_relay(fixture.addr(), |frame| {
+    let (relay, forging) = altering_relay(fixture.connect(), |frame| {
         // NewEpoch of a lease break notification ([MS-SMB2] 2.2.23.2): the epoch the lease was granted with.
         if u16::from_le_bytes([frame[12], frame[13]]) == 18 && frame[HEADER_SIZE] == 44 {
             frame[HEADER_SIZE + 2..HEADER_SIZE + 4].copy_from_slice(&1u16.to_le_bytes());
         }
-    })
-    .await;
-    let client = Client::connect(relay, "localhost", ClientConfig::default())
+    });
+    let client = Client::connect_stream(relay, "localhost", ClientConfig::default())
         .await
         .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");

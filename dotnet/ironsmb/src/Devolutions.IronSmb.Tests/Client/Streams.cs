@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using Devolutions.IronMeta.Core;
 
@@ -34,6 +35,8 @@ internal abstract class TestStream : Stream
 /// <summary>One end of a connection in memory.</summary>
 internal sealed class DuplexStream(PipeReader reader, PipeWriter writer) : TestStream
 {
+    private int _isClosed;
+
     /// <param name="window">How much an end may write before the other one reads.</param>
     public static (DuplexStream Client, DuplexStream Server) CreatePair(int window = 1 << 20)
     {
@@ -46,24 +49,36 @@ internal sealed class DuplexStream(PipeReader reader, PipeWriter writer) : TestS
     public override async ValueTask<int> ReadAsync(
         Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        var result = await reader.ReadAsync(cancellationToken);
-        var length = (int)Math.Min(buffer.Length, result.Buffer.Length);
-        var data = result.Buffer.Slice(0, length);
-        var position = 0;
-        foreach (var segment in data)
+        try
         {
-            segment.CopyTo(buffer[position..]);
-            position += segment.Length;
+            var result = await reader.ReadAsync(cancellationToken);
+            ObjectDisposedException.ThrowIf(result.IsCanceled, this);
+            var length = (int)Math.Min(buffer.Length, result.Buffer.Length);
+            var data = result.Buffer.Slice(0, length);
+            data.CopyTo(buffer.Span);
+            reader.AdvanceTo(data.End);
+            return length;
         }
-
-        reader.AdvanceTo(data.End);
-        return length;
+        catch (InvalidOperationException e) when (e is not ObjectDisposedException)
+        {
+            throw new ObjectDisposedException("the connection is closed", e);
+        }
     }
 
     public override async ValueTask WriteAsync(
         ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if ((await writer.WriteAsync(buffer, cancellationToken)).IsCompleted)
+        FlushResult result;
+        try
+        {
+            result = await writer.WriteAsync(buffer, cancellationToken);
+        }
+        catch (InvalidOperationException e)
+        {
+            throw new ObjectDisposedException("the connection is closed", e);
+        }
+
+        if (result.IsCompleted)
         {
             throw new IOException("the other end is closed");
         }
@@ -73,8 +88,14 @@ internal sealed class DuplexStream(PipeReader reader, PipeWriter writer) : TestS
 
     protected override void Dispose(bool disposing)
     {
-        writer.Complete();
-        reader.CancelPendingRead();
+        if (Interlocked.Exchange(ref _isClosed, 1) == 0)
+        {
+            // A read in progress ends, as that of a socket does, and so do the writes of the other end.
+            writer.Complete();
+            reader.CancelPendingRead();
+            reader.Complete();
+        }
+
         base.Dispose(disposing);
     }
 }
@@ -87,7 +108,7 @@ internal sealed class SeverableConnector : IStreamConnector
     public async ValueTask<ConnectedStream> ConnectAsync(
         string host, int port, CancellationToken cancellationToken = default)
     {
-        var connected = await SmbTcpConnector.Instance.ConnectAsync(host, port, cancellationToken);
+        var connected = await TestNetwork.Instance.ConnectAsync(host, port, cancellationToken);
         var stream = new SeverableStream(connected.Stream);
         lock (_streams)
         {

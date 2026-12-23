@@ -1,4 +1,4 @@
-//! The futures client against the in-process test server: over TCP and over a WebSocket through a
+//! The futures client against the in-process test server: in memory, over TCP and over a WebSocket through a
 //! `/jet/fwd/tcp` stand-in, with every dialect, signing and encryption, files and named pipes.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -58,7 +58,9 @@ async fn every_dialect_over_tcp() {
     let fixture = Fixture::start().await;
     for (i, dialect) in Dialect::ALL.into_iter().enumerate() {
         let config = ClientConfig::default().with_dialect_range(dialect, dialect);
-        let tree = fixture.tree(config).await;
+        let client = fixture.tcp_client(config).await;
+        let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+        let tree = session.tree_connect(SHARE).await.unwrap();
         assert_eq!(tree.session().client().dialect(), dialect);
         exercise_files(&tree, u8::try_from(i).unwrap()).await;
         tree.session().client().echo().await.unwrap();
@@ -306,8 +308,7 @@ async fn connection_end_fails_requests() {
 async fn forged_responses_are_refused() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.dir.path().join("true.txt"), b"true").unwrap();
-    let (relay, forging) = forger::forging_relay(fixture.addr()).await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let (stream, forging) = forger::forging_relay(fixture.connect());
     let config = ClientConfig {
         require_signing: true,
         ..ClientConfig::default()
@@ -333,8 +334,7 @@ async fn counts_beyond_the_request_are_refused() {
         config
     })
     .await;
-    let (relay, altering) = forger::altering_relay(fixture.addr(), forger::one_byte_more).await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let (stream, altering) = forger::altering_relay(fixture.connect(), forger::one_byte_more);
     let config = ClientConfig {
         require_signing: false,
         always_sign: false,
@@ -361,7 +361,7 @@ async fn counts_beyond_the_request_are_refused() {
 #[tokio::test]
 async fn dropping_the_driver_fails_requests() {
     let fixture = Fixture::start().await;
-    let stream = tokio::net::TcpStream::connect(fixture.addr()).await.unwrap();
+    let stream = fixture.connect();
     let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", ClientConfig::default())
         .await
         .unwrap();
@@ -394,8 +394,7 @@ async fn short_reads_are_continued() {
     .await;
     let data: Vec<u8> = (0..300_000u32).flat_map(u32::to_le_bytes).collect();
     std::fs::write(fixture.dir.path().join("short.bin"), &data).unwrap();
-    let (relay, altering) = forger::altering_relay(fixture.addr(), forger::half_the_data).await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let (stream, altering) = forger::altering_relay(fixture.connect(), forger::half_the_data);
     let config = ClientConfig {
         require_signing: false,
         always_sign: false,
@@ -418,8 +417,7 @@ async fn short_reads_are_continued() {
 #[tokio::test]
 async fn a_doubtful_negotiation_ends_the_connection() {
     let fixture = Fixture::start().await;
-    let (relay, forging) = forger::altering_relay(fixture.addr(), forger::unsigned_ioctls).await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let (stream, forging) = forger::altering_relay(fixture.connect(), forger::unsigned_ioctls);
     let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
     let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
         .await
@@ -438,8 +436,7 @@ async fn a_doubtful_negotiation_ends_the_connection() {
 #[tokio::test]
 async fn an_unfinished_authentication_is_refused() {
     let fixture = Fixture::start().await;
-    let (relay, forging) = forger::altering_relay(fixture.addr(), forger::without_last_token).await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    let (stream, forging) = forger::altering_relay(fixture.connect(), forger::without_last_token);
     let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
     let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
         .await
@@ -482,15 +479,13 @@ async fn an_endless_pipe_message_is_refused() {
     })
     .await;
     // READ responses become STATUS_BUFFER_OVERFLOW without data.
-    let (relay, altering) = forger::altering_relay(fixture.addr(), |frame| {
+    let (stream, altering) = forger::altering_relay(fixture.connect(), |frame| {
         if u16::from_le_bytes([frame[12], frame[13]]) == 8 {
             frame[8..12].copy_from_slice(&0x8000_0005u32.to_le_bytes());
             frame[68..72].fill(0);
             frame.truncate(80);
         }
-    })
-    .await;
-    let stream = tokio::net::TcpStream::connect(relay).await.unwrap();
+    });
     let config = ClientConfig {
         require_signing: false,
         always_sign: false,

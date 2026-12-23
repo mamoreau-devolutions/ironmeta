@@ -180,7 +180,7 @@ let bytes = resolved.tree.read_file(&resolved.path).await?;
 
 `cargo test --workspace` runs the unit tests and the end-to-end tests, in which the client talks to the
 in-process `ironsmb-server` with every dialect, signing algorithm and cipher. Each test starts its own server
-on an ephemeral port. The tests wait for events rather than for fixed delays, give the client a 60-second request
+and reaches it in memory (`ServerHandle::serve_stream`), but for those of what needs addresses, on an ephemeral port. The tests wait for events rather than for fixed delays, give the client a 60-second request
 timeout so that a hang fails, and expire sessions on demand (`ServerHandle::expire_sessions`), so a loaded
 machine slows them down without failing them.
 

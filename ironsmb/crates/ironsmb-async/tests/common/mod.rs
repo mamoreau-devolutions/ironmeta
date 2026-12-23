@@ -45,8 +45,24 @@ impl Fixture {
         self.handle.as_ref().map(ServerHandle::local_addr).unwrap()
     }
 
-    /// A client over TCP, its driver spawned on Tokio.
+    /// A connection to the server in memory: that of a network has hiccups which look like failures of the client.
+    pub(crate) fn connect(&self) -> tokio::io::DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        self.handle.as_ref().unwrap().serve_stream(server, None);
+        client
+    }
+
+    /// A client, its driver spawned on Tokio.
     pub(crate) async fn client(&self, config: ClientConfig) -> Client {
+        let (client, driver) = Client::connect(ws::Compat(self.connect()), "localhost", config)
+            .await
+            .unwrap();
+        tokio::spawn(driver);
+        client
+    }
+
+    /// A client over TCP.
+    pub(crate) async fn tcp_client(&self, config: ClientConfig) -> Client {
         let stream = tokio::net::TcpStream::connect(self.addr()).await.unwrap();
         stream.set_nodelay(true).unwrap();
         let (client, driver) = Client::connect(ws::Compat(stream), "localhost", config).await.unwrap();

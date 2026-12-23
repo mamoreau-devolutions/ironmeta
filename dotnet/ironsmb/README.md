@@ -149,10 +149,9 @@ key derivation, which .NET does not have in this form, are written over its AES 
 - Messages are records, but their buffers and lists are compared by reference.
 - Decoded buffers are slices of the received message, not copies.
 - A time that .NET cannot represent (after the year 9999) reads as "no date".
-- `SecurityPackage.Ntlm` sends NTLM without SPNEGO, which Windows and Samba accept and the Rust test server refuses. In Rust,
+- `SecurityPackage.Ntlm` sends NTLM without SPNEGO, which Windows, Samba and the test servers accept. In the Rust client,
   NTLM is SPNEGO that offers only NTLM. The default, `Negotiate`, is the same in both.
-- There is no workstation name, and no certificate authority for the KDC proxy among the
-  options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
+- There is no workstation name among the options. `SmbClientOptions.SecurityContextFactory` takes any other source of `ISecurityContext`.
 - An empty user name is an error; in Rust it is the current user on Windows.
 - Files are opened with a record, `SmbOpenOptions`, made from a `FileMode` and a `FileAccess`, not with a builder.
 - `DfsResolver` reaches the servers that referrals name through `SmbClientOptions.Connector`, which takes the place of Rust's

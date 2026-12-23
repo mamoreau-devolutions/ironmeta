@@ -8,7 +8,7 @@ use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Session, Tree};
 use tempfile::TempDir;
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::task::JoinHandle;
 
 /// The longest a test waits for something that must happen. Generous, so that a loaded machine (CI, other
@@ -86,6 +86,15 @@ impl Fixture {
             .expect("server running")
     }
 
+    /// A connection to the server in memory: that of a network has hiccups which look like failures of the server or
+    /// the client. The tests of what needs addresses use [`Fixture::addr`].
+    pub(crate) fn connect(&self) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let handle = self.handle.as_ref().expect("server running");
+        handle.serve_stream(server, Some(handle.local_addr()));
+        client
+    }
+
     /// Expires every session of the server now (see `ServerHandle::expire_sessions`).
     pub(crate) fn expire_sessions(&self) {
         self.handle.as_ref().expect("server running").expire_sessions();
@@ -107,6 +116,15 @@ impl Fixture {
     }
 
     pub(crate) async fn client(&self, config: ClientConfig) -> Client {
+        let client = Client::connect_stream(self.connect(), "localhost", patient(config))
+            .await
+            .expect("connect");
+        client.set_request_timeout(Some(PATIENCE));
+        client
+    }
+
+    /// A client over TCP.
+    pub(crate) async fn tcp_client(&self, config: ClientConfig) -> Client {
         let client = Client::connect(self.addr(), "localhost", patient(config))
             .await
             .expect("connect");
@@ -117,7 +135,7 @@ impl Fixture {
 
     /// A client whose connection the test can cut, as a network failure would.
     pub(crate) async fn severable_client(&self, config: ClientConfig) -> (Client, Severable) {
-        severable_client(self.addr(), "localhost", config).await
+        severable_client(self.connect(), "localhost", config).await
     }
 
     pub(crate) async fn session(&self, config: ClientConfig) -> Session {
@@ -166,11 +184,10 @@ pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
 
 /// Connects a client through a relay that [`Severable::sever`] cuts.
 pub(crate) async fn severable_client(
-    addr: impl ToSocketAddrs,
+    mut server: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     server_name: &str,
     config: ClientConfig,
 ) -> (Client, Severable) {
-    let mut server = TcpStream::connect(addr).await.expect("connect");
     let (client_end, mut relay_end) = tokio::io::duplex(1 << 20);
     let (half_tx, mut half_rx) = tokio::sync::oneshot::channel::<()>();
     let relay = tokio::spawn(async move {

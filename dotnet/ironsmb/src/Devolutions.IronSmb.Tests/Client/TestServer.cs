@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -106,6 +107,7 @@ internal abstract class TestServer : IAsyncDisposable
     {
         Host = Address.Address.ToString(),
         Port = Address.Port,
+        Connector = TestNetwork.Instance,
         RequestTimeout = Patience,
     };
 
@@ -159,6 +161,7 @@ internal sealed class LocalServer : TestServer
     private readonly CancellationTokenSource _stop = new();
     private readonly TcpListener _listener;
     private readonly Task _serving;
+    private readonly ConcurrentQueue<Task> _inMemory = new();
 
     private LocalServer(DirectoryInfo root, TcpListener listener, SmbServer server)
         : base(root, (IPEndPoint)listener.LocalEndpoint)
@@ -166,6 +169,7 @@ internal sealed class LocalServer : TestServer
         _listener = listener;
         Server = server;
         _serving = server.ListenAsync(listener, _stop.Token);
+        TestNetwork.Listen(Address, stream => _inMemory.Enqueue(ServeAsync(stream)));
     }
 
     public SmbServer Server { get; }
@@ -190,11 +194,21 @@ internal sealed class LocalServer : TestServer
 
     protected override async Task StopAsync()
     {
+        TestNetwork.Close(Address);
         await _stop.CancelAsync();
         await _serving;
+        await Task.WhenAll(_inMemory);
         _listener.Dispose();
         Server.Dispose();
         _stop.Dispose();
+    }
+
+    /// <summary>Serves a connection as the listener does those over TCP: an error of one ends that one only.</summary>
+    private async Task ServeAsync(Stream stream)
+    {
+        await Task.Yield();
+        await Server.ServeAsync(stream, Address, cancellationToken: _stop.Token)
+            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     private static SmbServerOptions OptionsOf(ServerSetup setup, DirectoryInfo root)

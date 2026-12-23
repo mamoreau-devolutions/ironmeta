@@ -12,8 +12,8 @@ use ironsmb_tokio::pdu::{
     ValidateNegotiateInfoRequest, chain_compound, transport_frame, transport_frame_len,
 };
 use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Error, OpenOptions};
+use tokio::io::DuplexStream;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
 use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more, unsigned_ioctls, without_last_token};
@@ -29,7 +29,7 @@ fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
     Message::request(header, body).encode().expect("encode")
 }
 
-async fn send(stream: &mut TcpStream, message: &[u8]) {
+async fn send(stream: &mut DuplexStream, message: &[u8]) {
     stream
         .write_all(&transport_frame(message).expect("frame"))
         .await
@@ -37,7 +37,7 @@ async fn send(stream: &mut TcpStream, message: &[u8]) {
 }
 
 /// The next frame, or `None` once the server closed the connection.
-async fn receive(stream: &mut TcpStream) -> Option<Vec<u8>> {
+async fn receive(stream: &mut DuplexStream) -> Option<Vec<u8>> {
     let mut prefix = [0u8; 4];
     let read = tokio::time::timeout(PATIENCE, stream.read_exact(&mut prefix))
         .await
@@ -59,8 +59,8 @@ fn negotiate() -> RequestBody {
 }
 
 /// A connection that negotiated SMB 3.0.2 (one credit granted).
-async fn negotiated(fixture: &Fixture) -> TcpStream {
-    let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
+async fn negotiated(fixture: &Fixture) -> DuplexStream {
+    let mut stream = fixture.connect();
     send(&mut stream, &request(0, 1, negotiate())).await;
     receive(&mut stream).await.expect("NEGOTIATE response");
     stream
@@ -95,7 +95,7 @@ async fn an_announced_frame_that_never_comes() {
     let fixture = Fixture::start().await;
     let mut idle = Vec::new();
     for _ in 0..32 {
-        let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
+        let mut stream = fixture.connect();
         stream.write_all(&[0, 0xFF, 0xFF, 0xFF]).await.expect("write");
         idle.push(stream);
     }
@@ -111,7 +111,7 @@ async fn an_announced_frame_that_never_comes() {
 #[tokio::test]
 async fn encrypted_requests_name_their_own_session() {
     let fixture = Fixture::start().await;
-    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    let mut client = RawClient::connect(fixture.connect(), ClientConfig::default()).await;
     client.authenticate(&credentials()).await;
     let header = client.header(Command::Echo);
     client.send_encrypted(vec![(header, RequestBody::Echo)]).await;
@@ -128,12 +128,14 @@ async fn encrypted_requests_name_their_own_session() {
 async fn forged_responses_are_refused() {
     let fixture = Fixture::start().await;
     std::fs::write(fixture.path("true.txt"), b"true").expect("write");
-    let (relay, forging) = forging_relay(fixture.addr()).await;
+    let (relay, forging) = forging_relay(fixture.connect());
     let config = ClientConfig {
         require_signing: true,
         ..patient(ClientConfig::default())
     };
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let file = tree
@@ -167,13 +169,15 @@ async fn the_final_session_setup_response_must_be_signed() {
         })
         .await;
         for dialect in Dialect::ALL {
-            let (relay, altering) = altering_relay(fixture.addr(), unsigned_session_setup).await;
+            let (relay, altering) = altering_relay(fixture.connect(), unsigned_session_setup);
             altering.store(true, Ordering::SeqCst);
             let config = ClientConfig {
                 require_signing: !server_requires,
                 ..patient(ClientConfig::default().with_dialect_range(dialect, dialect))
             };
-            let client = Client::connect(relay, "localhost", config).await.expect("connect");
+            let client = Client::connect_stream(relay, "localhost", config)
+                .await
+                .expect("connect");
             let result = client.authenticate(&credentials()).await;
             assert!(
                 matches!(&result, Err(Error::Connector(e)) if e.to_string().contains("not signed")),
@@ -184,7 +188,7 @@ async fn the_final_session_setup_response_must_be_signed() {
 }
 
 async fn raw_session(fixture: &Fixture) -> RawClient {
-    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    let mut client = RawClient::connect(fixture.connect(), ClientConfig::default()).await;
     client.authenticate(&credentials()).await;
     client
 }
@@ -271,7 +275,7 @@ async fn closes_go_on_during_a_reauthentication() {
 #[tokio::test]
 async fn sessions_being_set_up_are_limited() {
     let fixture = Fixture::start().await;
-    let mut client = RawClient::connect(fixture.addr(), ClientConfig::default()).await;
+    let mut client = RawClient::connect(fixture.connect(), ClientConfig::default()).await;
     let started = client.start_sessions(&credentials(), 200).await;
     assert!((1..200).contains(&started), "{started}");
 }
@@ -291,7 +295,7 @@ async fn an_unknown_command_ends_the_connection() {
 #[tokio::test]
 async fn a_signed_negotiate_is_refused() {
     let fixture = Fixture::start().await;
-    let mut stream = TcpStream::connect(fixture.addr()).await.expect("connect");
+    let mut stream = fixture.connect();
     let mut message = request(0, 1, negotiate());
     message[FLAGS_OFFSET] |= 0x08;
     send(&mut stream, &message).await;
@@ -308,13 +312,15 @@ async fn counts_beyond_the_request_are_refused() {
         config
     })
     .await;
-    let (relay, altering) = altering_relay(fixture.addr(), one_byte_more).await;
+    let (relay, altering) = altering_relay(fixture.connect(), one_byte_more);
     let config = ClientConfig {
         require_signing: false,
         always_sign: false,
         ..patient(ClientConfig::default())
     };
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
     let options = OpenOptions::new().read(true).write(true).create(true);
@@ -336,21 +342,22 @@ async fn a_forged_guest_session_does_not_turn_encryption_off() {
         config
     })
     .await;
-    let (relay, altering) = altering_relay(fixture.addr(), |frame| {
+    let (relay, altering) = altering_relay(fixture.connect(), |frame| {
         let status = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
         // SESSION_SETUP with STATUS_SUCCESS: SMB2_SESSION_FLAG_IS_GUEST, without SMB2_FLAGS_SIGNED.
         if frame.starts_with(b"\xFESMB") && frame[12] == 1 && status == 0 {
             frame[16] &= !0x08;
             frame[66] |= 1;
         }
-    })
-    .await;
+    });
     altering.store(true, Ordering::SeqCst);
     let config = ClientConfig {
         encryption: EncryptionMode::Required,
         ..patient(ClientConfig::default())
     };
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     let result = client.authenticate(&credentials()).await;
     assert!(result.is_err(), "encrypted: {}", result.is_ok_and(|s| s.is_encrypted()));
 }
@@ -393,13 +400,15 @@ async fn short_reads_are_continued() {
     .await;
     let data = crate::common::pattern(300_000, 7);
     std::fs::write(fixture.path("short.bin"), &data).expect("write");
-    let (relay, altering) = altering_relay(fixture.addr(), half_the_data).await;
+    let (relay, altering) = altering_relay(fixture.connect(), half_the_data);
     let config = ClientConfig {
         require_signing: false,
         always_sign: false,
         ..patient(ClientConfig::default())
     };
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree");
     altering.store(true, Ordering::SeqCst);
@@ -504,9 +513,11 @@ async fn malformed_ioctls_are_refused() {
 #[tokio::test]
 async fn a_doubtful_negotiation_ends_the_connection() {
     let fixture = Fixture::start().await;
-    let (relay, forging) = altering_relay(fixture.addr(), unsigned_ioctls).await;
+    let (relay, forging) = altering_relay(fixture.connect(), unsigned_ioctls);
     let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     client.echo().await.expect("echo");
     forging.store(true, Ordering::SeqCst);
@@ -521,7 +532,7 @@ async fn a_doubtful_negotiation_ends_the_connection() {
 async fn a_downgrade_to_smb2_is_noticed() {
     for always_sign in [true, false] {
         let fixture = Fixture::start().await;
-        let mut server = TcpStream::connect(fixture.addr()).await.expect("connect");
+        let mut server = fixture.connect();
         let (client_end, mut relay) = tokio::io::duplex(1 << 20);
         tokio::spawn(async move {
             let mut prefix = [0u8; 4];
@@ -554,9 +565,11 @@ async fn a_downgrade_to_smb2_is_noticed() {
 #[tokio::test]
 async fn an_unfinished_authentication_is_refused() {
     let fixture = Fixture::start().await;
-    let (relay, forging) = altering_relay(fixture.addr(), without_last_token).await;
+    let (relay, forging) = altering_relay(fixture.connect(), without_last_token);
     let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_0_2);
-    let client = Client::connect(relay, "localhost", config).await.expect("connect");
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
     forging.store(true, Ordering::SeqCst);
     let error = client.authenticate(&credentials()).await.expect_err("unfinished");
     assert!(error.to_string().contains("before the authentication"), "{error}");

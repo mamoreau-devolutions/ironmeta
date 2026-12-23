@@ -2,11 +2,13 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, ToSocketAddrs};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
@@ -135,7 +137,8 @@ impl Server {
     /// Accepts connections until the future is dropped.
     pub async fn run(self) -> io::Result<()> {
         let (_tx, rx) = oneshot::channel();
-        self.run_until(rx).await
+        let (_streams, given) = mpsc::unbounded_channel();
+        self.run_until(rx, given).await
     }
 
     /// Runs the server in a background task.
@@ -143,9 +146,10 @@ impl Server {
         let local_addr = self.local_addr();
         let quic_addr = self.quic_addr();
         let (tx, rx) = oneshot::channel();
+        let (streams, given) = mpsc::unbounded_channel();
         let sessions = Arc::clone(&self.sessions);
         let task = tokio::spawn(async move {
-            if let Err(error) = self.run_until(rx).await {
+            if let Err(error) = self.run_until(rx, given).await {
                 warn!(%error, "server stopped");
             }
         });
@@ -153,12 +157,17 @@ impl Server {
             local_addr,
             quic_addr,
             sessions,
+            streams,
             shutdown: Some(tx),
             task,
         }
     }
 
-    async fn run_until(self, mut shutdown: oneshot::Receiver<()>) -> io::Result<()> {
+    async fn run_until(
+        self,
+        mut shutdown: oneshot::Receiver<()>,
+        mut streams: mpsc::UnboundedReceiver<Given>,
+    ) -> io::Result<()> {
         // Dropping the set aborts the connections when the server stops.
         let mut connections = JoinSet::new();
         let shared = Shared {
@@ -213,6 +222,10 @@ impl Server {
                         }
                     });
                 }
+                Some(given) = streams.recv() => {
+                    next_connection += 1;
+                    connections.spawn(given(shared.clone(), next_connection));
+                }
                 Some(incoming) = self.accept_quic() => {
                     let shared = shared.clone();
                     next_connection += 1;
@@ -258,11 +271,15 @@ async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
 #[cfg(not(all(feature = "quic", not(target_family = "wasm"))))]
 async fn serve_quic((): QuicIncoming, _shared: Shared, _id: u64) {}
 
+/// Serves a stream that [`ServerHandle::serve_stream`] was given, as the connection with this number.
+type Given = Box<dyn FnOnce(Shared, u64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
 /// A server running in the background; stops it when dropped.
 pub struct ServerHandle {
     local_addr: SocketAddr,
     quic_addr: Option<SocketAddr>,
     sessions: Arc<SessionTable>,
+    streams: mpsc::UnboundedSender<Given>,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
@@ -275,6 +292,24 @@ impl ServerHandle {
     /// The UDP address of the QUIC endpoint ([`Server::with_quic`]).
     pub fn quic_addr(&self) -> Option<SocketAddr> {
         self.quic_addr
+    }
+
+    /// Serves a connection that did not come through the listener, with the framing of direct TCP: a tunnel, or a
+    /// stream in memory. `local_addr` is the address that the client reached, which the server reports as its network
+    /// interface, unless [`ServerConfig::network_interfaces`] has others.
+    pub fn serve_stream<S>(&self, stream: S, local_addr: Option<SocketAddr>)
+    where
+        S: AsyncRead + AsyncWrite + Send + 'static,
+    {
+        let given: Given = Box::new(move |shared, id| {
+            Box::pin(async move {
+                if let Err(error) = serve(stream, local_addr, false, shared, id).await {
+                    debug!(%error, "connection ended");
+                }
+            })
+        });
+        // A server that stopped drops the stream, as it does those it has.
+        let _ = self.streams.send(given);
     }
 
     /// Expires every session now, as if its lifetime ([`ServerConfig::session_lifetime`]) had run out: their next

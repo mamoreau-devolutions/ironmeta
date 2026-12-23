@@ -165,15 +165,14 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 async fn watches_once_the_server_does() {
     bounded(async {
         let fixture = Fixture::start().await;
-        let (relay, seeing) = altering_relay(fixture.addr(), |frame| {
+        let (relay, seeing) = altering_relay(fixture.connect(), |frame| {
             // CHANGE_NOTIFY and STATUS_PENDING.
             if frame[12] == 15 && frame[8..12] == 0x103_u32.to_le_bytes() {
                 WATCHED.store(true, Ordering::SeqCst);
             }
-        })
-        .await;
+        });
         seeing.store(true, Ordering::SeqCst);
-        let client = Client::connect(relay, "localhost", patient(ClientConfig::default()))
+        let client = Client::connect_stream(relay, "localhost", patient(ClientConfig::default()))
             .await
             .expect("connect");
         let session = client.authenticate(&credentials()).await.expect("log in");

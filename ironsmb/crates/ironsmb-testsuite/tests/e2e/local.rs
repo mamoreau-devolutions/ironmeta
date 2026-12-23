@@ -633,10 +633,10 @@ async fn requests_that_cannot_be_encoded_cost_no_credit() {
 #[tokio::test]
 async fn a_dropped_write_leaves_whole_frames() {
     let fixture = Fixture::start().await;
-    let server = tokio::net::TcpStream::connect(fixture.addr()).await.expect("connect");
+    let server = fixture.connect();
     let (client_end, relay_end) = tokio::io::duplex(4096);
     let (mut from_client, mut to_client) = tokio::io::split(relay_end);
-    let (mut from_server, mut to_server) = server.into_split();
+    let (mut from_server, mut to_server) = tokio::io::split(server);
     // Taken by the test, it stops what the client sends.
     let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let passage = std::sync::Arc::clone(&gate);

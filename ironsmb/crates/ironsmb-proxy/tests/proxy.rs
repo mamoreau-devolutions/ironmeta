@@ -1,4 +1,4 @@
-//! A client, the proxy and the test server, each on its own ephemeral port.
+//! A client, the proxy and the test server, connected in memory.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -8,7 +8,6 @@ mod raw;
 #[path = "../../ironsmb-testsuite/tests/e2e/kdc.rs"]
 mod kdc;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,7 +27,7 @@ use ironsmb_tokio::pdu::{
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, Session};
 use raw::RawClient;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 
 const SERVER_USER: &str = "alice";
@@ -40,6 +39,15 @@ struct Backend {
     data: TempDir,
     _other: TempDir,
     handle: ServerHandle,
+}
+
+impl Backend {
+    /// A connection to the server in memory: that of a network has hiccups which look like failures of the proxy.
+    fn connect(&self) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(1 << 20);
+        self.handle.serve_stream(server, None);
+        client
+    }
 }
 
 async fn backend(customize: impl FnOnce(ServerConfig) -> ServerConfig) -> Backend {
@@ -84,31 +92,28 @@ fn credentials(user: &str, password: &str) -> Credentials {
 }
 
 async fn open_session(
-    addr: SocketAddr,
+    stream: impl AsyncRead + AsyncWrite + Send + 'static,
     config: ClientConfig,
     user: &str,
     password: &str,
 ) -> ironsmb_tokio::Result<Session> {
-    let client = Client::connect(addr, "127.0.0.1", config).await?;
+    let client = Client::connect_stream(stream, "127.0.0.1", config).await?;
     client.authenticate(&credentials(user, password)).await
 }
 
-/// A relay proxy for one connection; the filter comes back through the join handle.
-async fn relay_proxy<F: Filter + 'static>(
-    server: SocketAddr,
+/// A relay proxy for one connection, and the client's end of it; the filter comes back through the join handle.
+fn relay_proxy<F: Filter + 'static>(
+    server: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     filter: F,
-) -> (SocketAddr, tokio::task::JoinHandle<Option<F>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+) -> (DuplexStream, tokio::task::JoinHandle<Option<F>>) {
+    let (end, client) = tokio::io::duplex(1 << 20);
     let task = tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
-        let upstream = TcpStream::connect(server).await.unwrap();
-        relay_streams(client, upstream, Relay::new(filter))
+        relay_streams(client, server, Relay::new(filter))
             .await
             .ok()
             .map(Relay::into_filter)
     });
-    (addr, task)
+    (end, task)
 }
 
 /// No request on a share is signed: SMB 3.1.1 signs TREE_CONNECT, which the relay then cannot answer.
@@ -135,7 +140,7 @@ async fn relay_enforces_a_policy_on_unsigned_sessions() {
     })
     .await;
     let policy = Policy::new().allow_share("data").read_only();
-    let (proxy, task) = relay_proxy(backend.handle.local_addr(), policy).await;
+    let (proxy, task) = relay_proxy(backend.connect(), policy);
 
     let session = open_session(proxy, unsigned(), SERVER_USER, SERVER_PASSWORD)
         .await
@@ -198,12 +203,11 @@ async fn relay_rewrites_unsigned_requests() {
     .await;
     let seen = Arc::new(AtomicUsize::new(0));
     let (proxy, task) = relay_proxy(
-        backend.handle.local_addr(),
+        backend.connect(),
         Alias {
             seen: Arc::clone(&seen),
         },
-    )
-    .await;
+    );
     let session = open_session(proxy, unsigned(), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
@@ -219,11 +223,7 @@ async fn relay_rewrites_unsigned_requests() {
 #[tokio::test]
 async fn relay_closes_on_a_denied_signed_request() {
     let backend = backend(|c| c).await;
-    let (proxy, task) = relay_proxy(
-        backend.handle.local_addr(),
-        Policy::new().allow_share("data").read_only(),
-    )
-    .await;
+    let (proxy, task) = relay_proxy(backend.connect(), Policy::new().allow_share("data").read_only());
     let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
@@ -246,16 +246,15 @@ async fn relay_refuses_encrypted_sessions_unless_allowed() {
         ..c
     })
     .await;
-    let server = backend.handle.local_addr();
 
-    let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data")).await;
+    let (proxy, task) = relay_proxy(backend.connect(), Policy::new().allow_share("data"));
     let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     assert!(session.tree_connect("data").await.is_err());
     finish(task).await;
 
-    let (proxy, task) = relay_proxy(server, Policy::new().allow_share("data").allow_opaque(true)).await;
+    let (proxy, task) = relay_proxy(backend.connect(), Policy::new().allow_share("data").allow_opaque(true));
     let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
@@ -309,7 +308,7 @@ async fn relay_reads_compressed_frames() {
         writes: Arc::clone(&writes),
         reads: Arc::clone(&reads),
     };
-    let (proxy, task) = relay_proxy(backend.handle.local_addr(), filter).await;
+    let (proxy, task) = relay_proxy(backend.connect(), filter);
     let session = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
@@ -334,16 +333,14 @@ async fn relay_reads_compressed_frames() {
 }
 
 /// A terminating proxy for one connection: clients authenticate as the proxy's user, the proxy as the server's.
-async fn terminating_proxy<F: Filter + 'static>(
-    server: SocketAddr,
+fn terminating_proxy<F: Filter + 'static>(
+    server: DuplexStream,
     inbound: InboundConfig,
     filter: F,
-) -> (SocketAddr, tokio::task::JoinHandle<F>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+) -> (DuplexStream, tokio::task::JoinHandle<F>) {
+    let (end, client) = tokio::io::duplex(1 << 20);
     let inbound = Arc::new(inbound);
     let task = tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
         // Credential injection: the proxy's own session to the server, encrypted.
         let config = ClientConfig {
             encryption: ironsmb_tokio::EncryptionMode::Required,
@@ -354,7 +351,7 @@ async fn terminating_proxy<F: Filter + 'static>(
             .unwrap();
         reoriginate(client, outbound, inbound, filter).await.unwrap()
     });
-    (addr, task)
+    (end, task)
 }
 
 fn inbound() -> InboundConfig {
@@ -365,12 +362,7 @@ fn inbound() -> InboundConfig {
 async fn reoriginate_injects_credentials_and_filters_encrypted_sessions() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_share("data").allow_path_prefix("docs");
-    let (proxy, task) = terminating_proxy(
-        backend.handle.local_addr(),
-        inbound().with_encrypted_sessions(true),
-        policy,
-    )
-    .await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound().with_encrypted_sessions(true), policy);
 
     // The client knows only the proxy's account.
     let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
@@ -426,16 +418,17 @@ async fn reoriginate_checks_the_realm_of_kerberos_clients() {
         };
         let inbound = InboundConfig::new(kerberos_users(vec![user], service, "PROXY"));
         let policy = Policy::new().allow_any_share();
-        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+        let (proxy, task) = terminating_proxy(backend.connect(), inbound, policy);
         let credentials = Credentials {
             domain: Some("EXAMPLE.COM".to_owned()),
-            kdc_url: Some(kdc.start().await),
+            kdc_url: Some(kdc::URL.to_owned()),
             spn: Some(spn),
             ..Credentials::new(kdc::USER, kdc::PASSWORD).with_package(SspiPackage::Kerberos)
         };
-        let client = Client::connect(proxy, "127.0.0.1", patient(ClientConfig::default()))
+        let client = Client::connect_stream(proxy, "127.0.0.1", patient(ClientConfig::default()))
             .await
-            .unwrap();
+            .unwrap()
+            .with_network_client(Arc::new(kdc));
         let session = client.authenticate(&credentials).await;
         if accepted {
             let tree = session.unwrap().tree_connect("data").await.unwrap();
@@ -452,8 +445,7 @@ async fn reoriginate_checks_the_realm_of_kerberos_clients() {
 #[tokio::test]
 async fn reoriginate_rejects_unknown_users() {
     let backend = backend(|c| c).await;
-    let (proxy, task) =
-        terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), Policy::new().allow_any_share());
     // The server's own account is not one of the proxy's.
     let error = open_session(proxy, patient(ClientConfig::default()), SERVER_USER, SERVER_PASSWORD)
         .await
@@ -467,8 +459,7 @@ async fn reoriginate_rejects_unknown_users() {
 async fn reoriginate_serves_every_dialect() {
     let backend = backend(|c| c).await;
     for dialect in Dialect::ALL {
-        let (proxy, task) =
-            terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+        let (proxy, task) = terminating_proxy(backend.connect(), inbound(), Policy::new().allow_any_share());
         let config = patient(ClientConfig::default()).with_dialect_range(dialect, dialect);
         let session = open_session(proxy, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
         assert_eq!(session.client().dialect(), dialect);
@@ -490,8 +481,7 @@ async fn reoriginate_goes_async_and_cancels() {
     use ironsmb_tokio::pdu::CompletionFilter;
 
     let backend = backend(|c| c).await;
-    let (proxy, task) =
-        terminating_proxy(backend.handle.local_addr(), inbound(), Policy::new().allow_any_share()).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), Policy::new().allow_any_share());
     let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
         .await
         .unwrap();
@@ -552,8 +542,11 @@ async fn live_relay_and_termination() {
     let marker = format!("ironsmb-proxy-{}.txt", std::process::id());
 
     // Relay: byte for byte, the client's own signed session.
-    let (proxy, task) = relay_proxy(resolved, Policy::new().allow_share(&share)).await;
-    let client = Client::connect(proxy, &host, patient(ClientConfig::default()))
+    let (proxy, task) = relay_proxy(
+        TcpStream::connect(resolved).await.unwrap(),
+        Policy::new().allow_share(&share),
+    );
+    let client = Client::connect_stream(proxy, &host, patient(ClientConfig::default()))
         .await
         .unwrap();
     let session = client.authenticate(&credentials).await.unwrap();
@@ -599,9 +592,14 @@ async fn live_relay_and_termination() {
         .await
         .unwrap()
     });
-    let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
-        .await
-        .unwrap();
+    let session = open_session(
+        TcpStream::connect(proxy).await.unwrap(),
+        patient(ClientConfig::default()),
+        PROXY_USER,
+        PROXY_PASSWORD,
+    )
+    .await
+    .unwrap();
     let tree = session.tree_connect(&share).await.unwrap();
     assert_eq!(tree.read_file(&marker).await.unwrap(), b"through the relay");
     let error = tree.write_file(&marker, b"denied").await.unwrap_err();
@@ -632,7 +630,7 @@ async fn live_relay_and_termination() {
 async fn path_prefixes_hold_for_renames_and_dot_dot() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_share("data").allow_path_prefix("docs");
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let session = open_session(proxy, patient(ClientConfig::default()), PROXY_USER, PROXY_PASSWORD)
         .await
         .unwrap();
@@ -718,7 +716,7 @@ fn relay_does_not_forward_smb1_past_the_filter() {
 }
 
 /// A hand-made client of the terminating proxy, connected to the `data` share.
-async fn raw_client(proxy: SocketAddr) -> (RawClient, u32) {
+async fn raw_client(proxy: DuplexStream) -> (RawClient, u32) {
     let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
     client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;
     let header = client.header(Command::TreeConnect);
@@ -788,7 +786,7 @@ fn statuses(responses: &[Message<ResponseBody>]) -> Vec<NtStatus> {
 async fn a_failed_read_does_not_fail_the_close_after_it() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let chain = vec![
         (
@@ -817,7 +815,7 @@ async fn a_failed_read_does_not_fail_the_close_after_it() {
 async fn related_calls_use_the_handle_the_first_one_names() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let header = on_tree(&mut client, tree, Command::Create, false);
     client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
@@ -868,7 +866,7 @@ async fn pending_watch(client: &mut RawClient, tree: u32) -> u64 {
 async fn cancelling_one_call_of_a_compound_leaves_the_others() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let async_id = pending_watch(&mut client, tree).await;
     let mut cancel = Header::new(Command::Cancel);
@@ -889,7 +887,7 @@ async fn reoriginate_ends_cleanly_with_a_call_pending() {
     let backend = backend(|c| c).await;
     for _ in 0..20 {
         let policy = Policy::new().allow_any_share();
-        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+        let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
         let (mut client, tree) = raw_client(proxy).await;
         pending_watch(&mut client, tree).await;
         drop(client);
@@ -904,7 +902,7 @@ async fn reoriginate_ends_cleanly_with_a_call_pending() {
 async fn reoriginate_ends_clients_that_overspend_credits() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, _) = raw_client(proxy).await;
     let mut header = client.header(Command::Echo);
     header.credit_charge = u16::MAX;
@@ -919,7 +917,7 @@ async fn reoriginate_ends_clients_that_overspend_credits() {
 async fn reoriginate_ends_clients_that_mix_sessions() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, _) = raw_client(proxy).await;
     let mut header = client.header(Command::Echo);
     header.session_id += 1;
@@ -1029,7 +1027,7 @@ fn policy_refuses_odd_share_paths() {
 async fn reoriginate_ends_clients_that_replay_a_message() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, _) = raw_client(proxy).await;
     let header = client.header(Command::Echo);
     client.send_encrypted(vec![(header.clone(), RequestBody::Echo)]).await;
@@ -1045,7 +1043,7 @@ async fn reoriginate_ends_clients_that_replay_a_message() {
 async fn reoriginate_refuses_undercharged_requests() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let header = on_tree(&mut client, tree, Command::Read, false);
     let body = RequestBody::Read(ReadRequest {
@@ -1064,7 +1062,7 @@ async fn reoriginate_refuses_undercharged_requests() {
 async fn reoriginate_limits_sessions_being_set_up() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let mut client = RawClient::connect(proxy, patient(ClientConfig::default())).await;
     let started = client
         .start_sessions(&credentials(PROXY_USER, PROXY_PASSWORD), 200)
@@ -1342,14 +1340,12 @@ async fn relay_keeps_the_directions_apart() {
 #[tokio::test]
 async fn reoriginate_does_not_answer_tree_connects_async() {
     let backend = backend(|c| c).await;
-    let server = backend.handle.local_addr();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let link = listener.local_addr().unwrap();
+    let far = backend.connect();
+    let (link, near) = tokio::io::duplex(1 << 20);
     // A link that delivers what the server answers late.
     tokio::spawn(async move {
-        let (near, _) = listener.accept().await.unwrap();
-        let far = TcpStream::connect(server).await.unwrap();
-        let ((mut near_read, mut near_write), (mut far_read, mut far_write)) = (near.into_split(), far.into_split());
+        let (mut near_read, mut near_write) = tokio::io::split(near);
+        let (mut far_read, mut far_write) = tokio::io::split(far);
         let late = async {
             let mut buf = vec![0; 64 * 1024];
             while let Ok(n @ 1..) = far_read.read(&mut buf).await {
@@ -1361,7 +1357,7 @@ async fn reoriginate_does_not_answer_tree_connects_async() {
         };
         let _ = tokio::join!(late, tokio::io::copy(&mut near_read, &mut far_write));
     });
-    let (proxy, task) = terminating_proxy(link, inbound(), Policy::new().allow_any_share()).await;
+    let (proxy, task) = terminating_proxy(link, inbound(), Policy::new().allow_any_share());
     let (mut client, tree) = raw_client(proxy).await;
     assert_ne!(tree, 0);
     let header = on_tree(&mut client, tree, Command::Create, false);
@@ -1379,7 +1375,7 @@ async fn reoriginate_refuses_oversized_requests() {
     let mut inbound = inbound();
     inbound.max_io_size = 65536;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound, policy);
     let (mut client, tree) = raw_client(proxy).await;
     let mut header = on_tree(&mut client, tree, Command::Read, false);
     header.credit_charge = 2;
@@ -1399,7 +1395,7 @@ async fn reoriginate_refuses_oversized_requests() {
 async fn reoriginate_drops_the_calls_of_a_frame_that_logs_off() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let open = on_tree(&mut client, tree, Command::Create, false);
     let logoff = client.header(Command::Logoff);
@@ -1420,7 +1416,7 @@ async fn reoriginate_drops_the_calls_of_a_frame_that_logs_off() {
 async fn reoriginate_closes_the_files_of_a_logged_off_session() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, tree) = raw_client(proxy).await;
     let RequestBody::Create(mut exclusive) = create(r"docs\real.txt") else {
         unreachable!()
@@ -1433,7 +1429,7 @@ async fn reoriginate_closes_the_files_of_a_logged_off_session() {
     assert_eq!(statuses(&finals(&mut client, 1).await), [NtStatus::SUCCESS]);
 
     let config = patient(ClientConfig::default());
-    let direct = open_session(backend.handle.local_addr(), config, SERVER_USER, SERVER_PASSWORD)
+    let direct = open_session(backend.connect(), config, SERVER_USER, SERVER_PASSWORD)
         .await
         .unwrap();
     let share = direct.tree_connect("data").await.unwrap();
@@ -1454,7 +1450,7 @@ async fn reoriginate_closes_the_files_of_a_logged_off_session() {
 async fn reoriginate_keeps_the_sessions_of_a_client_apart() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let (mut client, first_tree) = raw_client(proxy).await;
     let header = on_tree(&mut client, first_tree, Command::Create, false);
     client.send_encrypted(vec![(header, create(r"docs\real.txt"))]).await;
@@ -1503,7 +1499,7 @@ async fn reoriginate_offers_what_the_server_takes() {
     let data = vec![7u8; 700_000];
     std::fs::write(backend.data.path().join("large.bin"), &data).unwrap();
     let policy = Policy::new().allow_any_share();
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let config = patient(ClientConfig::default());
     let session = open_session(proxy, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
     assert_eq!(session.client().max_io_size(), 128 * 1024);
@@ -1522,7 +1518,7 @@ async fn reoriginate_refuses_unsigned_tree_connects() {
     let backend = backend(|c| c).await;
     let policy = Policy::new().allow_any_share();
     let inbound = inbound().with_signing_required(false);
-    let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound, policy);
     let (mut client, _) = raw_client(proxy).await;
     let header = client.header(Command::TreeConnect);
     let body = RequestBody::TreeConnect(TreeConnectRequest {
@@ -1542,7 +1538,7 @@ async fn reoriginate_ends_clients_whose_negotiation_was_changed() {
     let backend = backend(|c| c).await;
     for changed in [false, true] {
         let policy = Policy::new().allow_any_share();
-        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound(), policy).await;
+        let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
         let config = patient(ClientConfig::default()).with_dialect_range(Dialect::SMB_2_0_2, Dialect::SMB_3_0_2);
         let mut client = RawClient::connect(proxy, config).await;
         client.authenticate(&credentials(PROXY_USER, PROXY_PASSWORD)).await;

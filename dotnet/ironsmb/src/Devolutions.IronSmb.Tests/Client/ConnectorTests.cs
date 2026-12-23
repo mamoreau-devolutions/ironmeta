@@ -54,10 +54,29 @@ public class ConnectorTests
         Assert.Equal(NtStatus.LogonFailure, error.Status);
     }
 
+    /// <summary>
+    /// The other tests of the server in this process go through <see cref="TestNetwork"/>: this one has both ends on
+    /// TCP.
+    /// </summary>
+    [Fact]
+    public async Task ConnectsOverTcpByDefault()
+    {
+        await using var server = LocalServer.Start();
+        var client = await server.ConnectAsync(options => options with { Connector = null });
+        var session = await client.AuthenticateAsync(TestServer.Credential);
+        await session.AddChannelAsync(server.Address);
+        var tree = await session.ConnectTreeAsync(TestServer.Share);
+        var data = new byte[1_000_000];
+        Random.Shared.NextBytes(data);
+        await tree.WriteAllBytesAsync("tcp.bin", data);
+        Assert.Equal(data, await tree.ReadAllBytesAsync("tcp.bin"));
+        Assert.Equal(2, session.ChannelCount);
+    }
+
     private sealed class Injecting(NetworkCredential? credential) : IStreamConnector
     {
         public async ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default) =>
-            await SmbTcpConnector.Instance.ConnectAsync(host, port, cancellationToken) with { Credential = credential };
+            await TestNetwork.Instance.ConnectAsync(host, port, cancellationToken) with { Credential = credential };
     }
 }
