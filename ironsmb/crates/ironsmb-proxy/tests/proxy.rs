@@ -1075,28 +1075,37 @@ fn policy_refuses_odd_share_paths() {
     }
 }
 
-/// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends; one with a session stays, however quiet.
+/// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends at the limit; one with a session stays, however quiet.
+/// The limit is far longer than any login takes, and its time passes only once these are done.
 #[tokio::test]
 async fn reoriginate_ends_connections_without_a_login() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
     let backend = backend(|c| c).await;
     let inbound = || {
         let mut inbound = inbound();
-        inbound.login_timeout = std::time::Duration::from_secs(3);
+        inbound.login_timeout = LIMIT;
         inbound
     };
     let policy = Policy::new().allow_any_share();
     let (proxy, serving) = terminating_proxy(backend.connect(), inbound(), policy.clone());
     let (mut logged_in, _) = raw_client(proxy).await;
 
-    let (_silent, task) = terminating_proxy(backend.connect(), inbound(), policy.clone());
-    finish(task).await;
+    let (_silent, silent) = terminating_proxy(backend.connect(), inbound(), policy.clone());
     let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
     let mut half_way = RawClient::connect(proxy, patient(ClientConfig::default())).await;
     let started = half_way
         .start_sessions(&credentials(PROXY_USER, PROXY_PASSWORD), 1)
         .await;
     assert_eq!(started, 1);
+
+    // The clock jumps to the next timer whenever there is nothing else to do.
+    tokio::time::pause();
+    tokio::time::sleep(LIMIT / 2).await;
+    assert!(!silent.is_finished() && !task.is_finished(), "ended before the limit");
+    tokio::time::sleep(LIMIT / 2).await;
+    finish(silent).await;
     finish(task).await;
+    tokio::time::resume();
 
     let header = logged_in.header(Command::Echo);
     logged_in.send_encrypted(vec![(header, RequestBody::Echo)]).await;

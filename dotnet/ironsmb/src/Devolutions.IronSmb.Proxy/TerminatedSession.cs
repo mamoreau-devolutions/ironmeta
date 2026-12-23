@@ -37,6 +37,7 @@ internal sealed class TerminatedSession : IDisposable
     private readonly IPipeInterceptor? _interceptor;
     private readonly CancellationToken _cancellationToken;
     private readonly TimeSpan _loginTimeout;
+    private readonly TimeProvider _time;
     private readonly Terminator _terminator;
     private readonly CancellationTokenSource _stop;
 
@@ -84,6 +85,7 @@ internal sealed class TerminatedSession : IDisposable
         _interceptor = interceptor;
         _cancellationToken = cancellationToken;
         _loginTimeout = options.LoginTimeout;
+        _time = options.Time;
 
         // The server would refuse a larger request.
         var maxIO = (int)Math.Min((uint)options.MaxIOSize, upstream.MaxIOSize);
@@ -98,7 +100,7 @@ internal sealed class TerminatedSession : IDisposable
     /// </summary>
     public async Task RunAsync()
     {
-        using var login = new Timer(
+        using var login = _time.CreateTimer(
             static state => ((TerminatedSession)state!).EndWithoutLogin(), this, _loginTimeout, Timeout.InfiniteTimeSpan);
         var writing = WriteAnswersAsync();
         Exception? error = null;

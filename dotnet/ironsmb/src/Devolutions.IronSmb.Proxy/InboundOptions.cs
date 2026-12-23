@@ -84,4 +84,7 @@ public sealed record InboundOptions
     /// then is closed ([MS-SMB2] 3.3.6.3). <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
     /// </summary>
     public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>The clock of <see cref="LoginTimeout"/>.</summary>
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
 }

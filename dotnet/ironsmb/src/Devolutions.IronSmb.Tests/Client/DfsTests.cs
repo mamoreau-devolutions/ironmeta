@@ -378,15 +378,4 @@ public abstract class DfsTests
                 ? TestNetwork.Instance.ConnectAsync(found.Address.ToString(), found.Port, cancellationToken)
                 : throw new IOException($"{host} does not answer");
     }
-
-    private sealed class ManualTime : TimeProvider
-    {
-        private long _now = 1;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public void Advance(TimeSpan by) => _now += by.Ticks;
-
-        public override long GetTimestamp() => _now;
-    }
 }

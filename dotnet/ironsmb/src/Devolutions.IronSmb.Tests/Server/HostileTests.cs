@@ -19,16 +19,22 @@ public abstract class HostileTests
         private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
             Task.FromResult<TestServer>(LocalServer.Start(setup));
 
-        // [MS-SMB2] 3.3.6.3: connections on which nobody logs in end, wherever they stopped; the others stay.
+        // [MS-SMB2] 3.3.6.3: connections on which nobody logs in end at the limit, wherever they stopped; the others stay.
+        // The limit is by the clock of the test: how long the logins take does not matter.
         [Fact]
         public async Task ConnectionsWithoutALoginEnd()
         {
-            await using var server = LocalServer.Start(
-                customize: options => options with { LoginTimeout = TimeSpan.FromSeconds(3) });
+            var time = new ManualTime();
+            await using var server = LocalServer.Start(customize: options => options with { Time = time });
             using var loggedIn = await RawClient.AuthenticateAsync(server);
             using var silent = await RawClient.OpenAsync(server);
             using var halfWay = await RawClient.ConnectAsync(server);
             Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+            await time.TimersAsync(3);
+            var limit = new SmbServerOptions { SecurityContextFactory = SspiSecurityContextFactory.Instance }.LoginTimeout;
+            time.Advance(limit - TimeSpan.FromTicks(1));
+            Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+            time.Advance(TimeSpan.FromTicks(1));
             await silent.ExpectEndAsync();
             await halfWay.ExpectEndAsync();
             Assert.Equal(NtStatus.Success, await loggedIn.RequestAsync(loggedIn.NextHeader(), new EchoRequest()));

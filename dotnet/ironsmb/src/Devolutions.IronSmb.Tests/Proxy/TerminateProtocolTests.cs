@@ -101,12 +101,14 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends; one with a session stays, however quiet.
+    /// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends at the limit; one with a session stays, however
+    /// quiet. The limit is by the clock of the test: how long the logins take does not matter.
     /// </summary>
     [Fact]
     public async Task EndsConnectionsWithoutALogin()
     {
-        var inbound = ProxyFixture.Inbound with { LoginTimeout = TimeSpan.FromSeconds(3) };
+        var time = new Client.ManualTime();
+        var inbound = ProxyFixture.Inbound with { Time = time };
         var policy = new SmbPolicy { AllowAnyShare = true };
         await using var quiet = ProxyFixture.Terminate(policy, inbound);
         using var client = await ConnectAsync(quiet);
@@ -114,6 +116,9 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         using var halfWay = await RawClient.ConnectAsync(
             fixture.Address, fixture.Server.Options, ProxyFixture.ProxyCredential);
         Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+        time.Advance(inbound.LoginTimeout - TimeSpan.FromTicks(1));
+        Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+        time.Advance(TimeSpan.FromTicks(1));
         await Assert.ThrowsAsync<TimeoutException>(() => fixture.Proxying.WaitAsync(Client.TestServer.Patience));
         Assert.True(fixture.Proxying.IsFaulted);
 

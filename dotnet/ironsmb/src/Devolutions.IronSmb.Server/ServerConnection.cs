@@ -170,7 +170,7 @@ internal sealed partial class ServerConnection
         var frames = Channel.CreateBounded<byte[]>(4);
 
         // Whatever the connection is doing: a client that does not read holds up the writes.
-        using var login = new Timer(
+        using var login = _options.Time.CreateTimer(
             static state => ((ServerConnection)state!).EndWithoutLogin(),
             this,
             _options.LoginTimeout,

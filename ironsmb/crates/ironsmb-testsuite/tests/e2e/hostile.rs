@@ -122,11 +122,13 @@ async fn connections_close_while_the_client_does_not_read() {
     closed(&mut client).await;
 }
 
-/// [MS-SMB2] 3.3.6.3: connections on which nobody logs in end, wherever they stopped; the others stay.
+/// [MS-SMB2] 3.3.6.3: connections on which nobody logs in end at the limit, wherever they stopped; the others stay.
+/// The limit is far longer than any login takes, and its time passes only once these are done.
 #[tokio::test]
 async fn connections_without_a_login_end() {
+    const LIMIT: Duration = Duration::from_secs(3600);
     let fixture = Fixture::with_config(|mut config| {
-        config.login_timeout = Duration::from_secs(3);
+        config.login_timeout = LIMIT;
         config
     })
     .await;
@@ -138,9 +140,16 @@ async fn connections_without_a_login_end() {
     let mut half_way = RawClient::connect(fixture.connect(), config()).await;
     assert_eq!(half_way.start_sessions(&credentials(), 1).await, 1);
     let mut held_up = held_up(&fixture).await;
+
+    // The clock jumps to the next timer whenever there is nothing else to do.
+    tokio::time::pause();
+    tokio::time::sleep(LIMIT / 2).await;
+    assert_eq!(half_way.start_sessions(&credentials(), 1).await, 1);
+    tokio::time::sleep(LIMIT / 2).await;
     assert!(receive(&mut silent).await.is_none());
     assert!(half_way.receive().await.is_none());
     closed(&mut held_up).await;
+    tokio::time::resume();
 
     let header = logged_in.header(Command::Echo);
     logged_in.send_encrypted(vec![(header, RequestBody::Echo)]).await;

@@ -56,6 +56,9 @@ public sealed record SmbServerOptions
     /// </summary>
     public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
 
+    /// <summary>The clock of <see cref="LoginTimeout"/>.</summary>
+    internal TimeProvider Time { get; init; } = TimeProvider.System;
+
     /// <summary>Grants leases (<c>SMB2_GLOBAL_CAP_LEASING</c>) for 2.1 and later.</summary>
     public bool Leasing { get; init; } = true;
 
