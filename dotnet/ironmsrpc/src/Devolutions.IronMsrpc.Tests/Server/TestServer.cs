@@ -54,6 +54,19 @@ internal static class TestServer
         }
     })}");
 
+    /// <summary>
+    /// Waits until the proxy has counted that many recycled channels: it counts one after it told the client to go on.
+    /// </summary>
+    public static async Task RecycledAsync(HttpProxyChannels channels, int atLeastIn, int atLeastOut)
+    {
+        using var limit = new CancellationTokenSource(EchoService.Limit);
+        while (channels.Recycled.In < atLeastIn || channels.Recycled.Out < atLeastOut)
+        {
+            Assert.False(limit.IsCancellationRequested, $"recycled only {channels.Recycled}");
+            await Task.Delay(10);
+        }
+    }
+
     /// <summary>Starts to listen on a free port of this machine; the server stops when the token is canceled.</summary>
     public static int Listen(Func<TcpListener, Task> listen)
     {

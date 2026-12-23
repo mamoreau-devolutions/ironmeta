@@ -364,8 +364,7 @@ public class RpcServerTests
             })).WaitAsync(EchoService.Limit);
         }
 
-        var (recycledIn, recycledOut) = channels.Recycled;
-        Assert.True(recycledIn >= 8 && recycledOut >= 10, $"{recycledIn} {recycledOut}");
+        await TestServer.RecycledAsync(channels, 8, 10);
         var wrong = new NetworkCredential(EchoService.Alice.UserName, "wrong", EchoService.Alice.Domain);
         foreach (var credential in new[] { null, wrong })
         {
@@ -402,6 +401,7 @@ public class RpcServerTests
             Assert.Equal(Size, (await CallAsync(rpc, EchoService.Download, BitConverter.GetBytes(Size))).Length);
         }
 
+        await TestServer.RecycledAsync(channels, 1, 0);
         Assert.Equal(1, channels.Recycled.In);
     }
 

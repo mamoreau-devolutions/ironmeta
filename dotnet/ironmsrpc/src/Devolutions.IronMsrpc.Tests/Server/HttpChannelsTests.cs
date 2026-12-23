@@ -67,6 +67,7 @@ public class HttpChannelsTests
         await ExchangeAsync(client, connection.Transport, 100, 5000);
 
         // 500 kB each way.
+        await TestServer.RecycledAsync(channels, 3, 4);
         Assert.InRange(channels.Recycled.In, 3, 6);
         Assert.InRange(channels.Recycled.Out, 4, 7);
         await connection.Transport.DisposeAsync();
@@ -101,6 +102,7 @@ public class HttpChannelsTests
         }
 
         await sending.WaitAsync(Limit);
+        await TestServer.RecycledAsync(channels, 1, 0);
         Assert.Equal(1, channels.Recycled.In);
     }
 
