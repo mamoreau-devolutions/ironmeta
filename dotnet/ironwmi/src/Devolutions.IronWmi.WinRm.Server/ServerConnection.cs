@@ -100,7 +100,6 @@ internal sealed class ServerConnection : IDisposable
     }
 
     /// <summary>The read of the connection that is still under way, or null.</summary>
-    /// <param name="transport">What is below TLS; otherwise the stream itself.</param>
     public Task? Reading => _reader.Reading;
 
     public void Dispose()

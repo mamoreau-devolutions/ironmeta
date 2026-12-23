@@ -149,6 +149,48 @@ public partial class TransportTests
         }
     }
 
+    /// <summary>The server is about to close it: a request that crosses that end is lost.</summary>
+    [Fact]
+    public async Task AConnectionThatIsIdleForLongIsReplaced()
+    {
+        foreach (var (options, connections) in new (Func<WinRmOptions, WinRmOptions>, int[])[]
+        {
+            (o => o, [1, 1, 1, 2]),
+            (o => o with { IdleTimeout = TimeSpan.FromSeconds(99) }, [1, 1, 2, 3]),
+            (o => o with { IdleTimeout = null }, [1, 1, 1, 1]),
+        })
+        {
+            var clock = new StoppedClock();
+            var server = new ScriptedServer();
+            await using var transport = new WinRmTransport(options(Options(server) with { TimeProvider = clock }));
+            foreach (var (seconds, connection) in new[] { 0, 60, 99, 100 }.Zip(connections))
+            {
+                // Looking at it is no use of it.
+                clock.Now += TimeSpan.FromSeconds(seconds / 2);
+                if (seconds > 0)
+                {
+                    await transport.ConnectAsync().WaitAsync(Limit);
+                }
+
+                clock.Now += TimeSpan.FromSeconds(seconds - (seconds / 2));
+                var send = transport.SendAsync("a", Limit);
+                var request = await server.NextAsync();
+                Assert.Equal(connection, request.Connection);
+                await request.AnswerAsync("a");
+                await send.WaitAsync(Limit);
+            }
+        }
+    }
+
+    private sealed class StoppedClock : TimeProvider
+    {
+        public TimeSpan Now { get; set; }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Now.Ticks;
+    }
+
     /// <summary>The server may have processed a request that it received: it must not run twice.</summary>
     [Theory]
     [InlineData(false)]

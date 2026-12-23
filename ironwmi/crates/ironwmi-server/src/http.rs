@@ -198,39 +198,46 @@ async fn write_response(
     within(idle, stream.flush()).await
 }
 
-/// How long the client may take to close the connection, after the server ended it.
+/// How long the client may take to give a sign of life, after the server ended the connection.
 pub(crate) const ENDING_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Ends the sending half of `stream`, then reads until the client closes the connection too, for [`ENDING_TIMEOUT`] at
-/// most. A socket that is closed before everything was read, or that gets something afterwards, resets the connection,
+/// How long it may take in all to close it.
+const MAX_ENDING: Duration = Duration::from_secs(30);
+
+/// Ends the sending half of `stream`, then reads until the client closes the connection too: for [`ENDING_TIMEOUT`] after
+/// the last sign of life, and for [`MAX_ENDING`] at most. A socket that is closed before everything was read, or that gets something afterwards, resets the connection,
 /// and an answer that is still on its way is lost.
 async fn end(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     let mut buffer = [0u8; 8192];
     let (mut is_shut, mut has_left) = (false, false);
+    let mut silence = core::pin::pin!(tokio::time::sleep(ENDING_TIMEOUT));
     // Both at once: a client may write before it reads again.
     let ending = core::future::poll_fn(|cx| {
+        let mut is_alive = false;
         if !is_shut {
             match Pin::new(&mut *stream).poll_shutdown(cx) {
-                Poll::Ready(Ok(())) => is_shut = true,
-                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Ready(Ok(())) => (is_shut, is_alive) = (true, true),
+                Poll::Ready(Err(_)) => return Poll::Ready(true),
                 Poll::Pending => {}
             }
         }
         while !has_left {
             let mut read = ReadBuf::new(&mut buffer);
             match Pin::new(&mut *stream).poll_read(cx, &mut read) {
-                Poll::Ready(Ok(())) => has_left = read.filled().is_empty(),
-                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Ready(Ok(())) => (has_left, is_alive) = (read.filled().is_empty(), true),
+                Poll::Ready(Err(_)) => return Poll::Ready(true),
                 Poll::Pending => break,
             }
         }
         if is_shut && has_left {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+            return Poll::Ready(true);
         }
+        if is_alive {
+            silence.as_mut().reset(tokio::time::Instant::now() + ENDING_TIMEOUT);
+        }
+        silence.as_mut().poll(cx).map(|()| false)
     });
-    if tokio::time::timeout(ENDING_TIMEOUT, ending).await.is_err() {
+    if !tokio::time::timeout(MAX_ENDING, ending).await.unwrap_or(false) {
         tracing::debug!("the client did not close the connection in time");
     }
 }
@@ -1032,6 +1039,29 @@ mod tests {
         drop(client);
         let served = tokio::time::timeout(std::time::Duration::from_secs(10), serving).await;
         assert!(served.expect("still waiting").unwrap().is_err());
+    }
+
+    // Five seconds in all were not enough for the end of an answer on a slow line.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_has_time_to_leave_while_it_gives_signs_of_life() {
+        // A write every so many seconds, and how long the server waits.
+        for (pause, writes, expected) in [(1, 0, 5), (4, 2, 13), (4, 100, 30), (6, 100, 5)] {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let start = tokio::time::Instant::now();
+            let writing = tokio::spawn(async move {
+                for _ in 0..writes {
+                    tokio::time::sleep(std::time::Duration::from_secs(pause)).await;
+                    if client.write_all(b"x").await.is_err() {
+                        break;
+                    }
+                }
+                core::future::pending::<()>().await;
+                drop(client);
+            });
+            super::end(&mut server).await;
+            assert_eq!(start.elapsed().as_secs(), expected, "{writes} writes");
+            writing.abort();
+        }
     }
 
     // 16 MiB of XML, read into a tree many times larger, of a client that is nobody.

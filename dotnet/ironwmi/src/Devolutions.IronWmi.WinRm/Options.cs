@@ -156,6 +156,15 @@ public sealed record WinRmOptions
     /// </summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(90);
 
+    /// <summary>
+    /// How long a connection may be idle and still get a request; null for any time. WinRM closes the ones that are idle for
+    /// about two minutes: a request that crosses such an end is lost, and nobody knows whether the server ran it.
+    /// </summary>
+    public TimeSpan? IdleTimeout { get; init; } = TimeSpan.FromSeconds(100);
+
+    /// <summary>The clock of <see cref="IdleTimeout"/>.</summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
     /// <summary>The largest response the client reads, in bytes.</summary>
     public int MaxResponseSize { get; init; } = Http.MaxBody;
 
@@ -180,6 +189,8 @@ public sealed record WinRmOptions
         CheckHeaderText(ServerName, nameof(ServerName));
         CheckHeaderText(Path, nameof(Path));
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxConnections, 1, nameof(MaxConnections));
+        ArgumentOutOfRangeException.ThrowIfLessThan(IdleTimeout ?? default, TimeSpan.Zero, nameof(IdleTimeout));
+        ArgumentNullException.ThrowIfNull(TimeProvider);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxResponseSize, nameof(MaxResponseSize));
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxResponseSize, Http.MaxBody, nameof(MaxResponseSize));
         if (UserAgent.AsSpan().ContainsAny('\r', '\n'))

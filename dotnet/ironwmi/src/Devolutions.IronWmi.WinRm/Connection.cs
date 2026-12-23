@@ -46,6 +46,9 @@ internal sealed class Connection : IAsyncDisposable
     /// </summary>
     public bool IsUsable { get; private set; } = true;
 
+    /// <summary>The timestamp of its last answer, or else of when it opened.</summary>
+    public long LastUsed { get; set; }
+
     /// <summary>Whether the server closed the connection since <see cref="Watch"/>.</summary>
     public bool IsClosed => _input.HasEnded;
 

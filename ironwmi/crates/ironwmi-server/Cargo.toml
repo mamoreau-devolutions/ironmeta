@@ -63,7 +63,7 @@ ironwmi-pdu = { workspace = true, optional = true }
 ironwmi-wmio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros", "test-util", "time"] }
 # The certificate of the CredSSP tests; same version as sspi uses.
 picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"] }
 # Kerberos messages of the channel-binding tests (the version picky-krb uses).

@@ -88,7 +88,8 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
     /// them.
     /// </summary>
     /// <remarks>
-    /// A server closes connections that stay idle: those are replaced before the request is sent. A request that was sent
+    /// A server closes connections that stay idle: those, and the ones that are idle for longer than
+    /// <see cref="WinRmOptions.IdleTimeout"/>, are replaced before the request is sent. A request that was sent
     /// whole is never sent again. If the connection is lost before the response, or the request is canceled or times out,
     /// the server may have processed it.
     /// </remarks>
@@ -159,7 +160,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         {
             try
             {
-                return await Connection.OpenAsync(Options, _user, _digest, cancellationToken).ConfigureAwait(false);
+                var connection = await Connection.OpenAsync(Options, _user, _digest, cancellationToken).ConfigureAwait(false);
+                connection.LastUsed = Options.TimeProvider.GetTimestamp();
+                return connection;
             }
             catch (NotSentException) when (IsDigestRetried(i))
             {
@@ -180,7 +183,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         timer.CancelAfter(timeout ?? Options.RequestTimeout);
         try
         {
-            return await connection.SendAsync(envelope, timer.Token).ConfigureAwait(false);
+            var response = await connection.SendAsync(envelope, timer.Token).ConfigureAwait(false);
+            connection.LastUsed = Options.TimeProvider.GetTimestamp();
+            return response;
         }
         catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
         {
@@ -211,7 +216,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>An idle connection that is still open.</summary>
+    /// <summary>An idle connection that is still open, and that the server is not about to close.</summary>
     private async ValueTask<Connection?> TakeIdleAsync()
     {
         while (true)
@@ -225,7 +230,8 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
                 }
             }
 
-            if (!connection.IsClosed)
+            if (!connection.IsClosed
+                && !(Options.TimeProvider.GetElapsedTime(connection.LastUsed) >= Options.IdleTimeout))
             {
                 return connection;
             }

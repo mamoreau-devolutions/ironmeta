@@ -139,6 +139,8 @@ pub struct WinRmClient {
     broken: bool,
     /// The last request could not be written whole: the server never processed it.
     unsent: bool,
+    /// When the server answered last, or else when the connection opened.
+    last_used: tokio::time::Instant,
 }
 
 /// How to open (and open again) the connection of a client.
@@ -155,6 +157,8 @@ struct Connector {
     supplied: bool,
     /// HTTP Digest, for a server that is not Windows.
     digest: bool,
+    /// How long a connection may be idle and still get a request.
+    idle_timeout: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -247,6 +251,15 @@ impl WinRmConnector {
         self
     }
 
+    /// How long a connection may be idle and still get a request (100 s by default); the next request opens another one
+    /// then. `None` for any time. WinRM closes the ones that are idle for about two minutes: a request that crosses such an
+    /// end is lost, and nobody knows whether the server ran it.
+    #[must_use]
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.0.idle_timeout = timeout;
+        self
+    }
+
     /// Opens the connections with `dial` instead of TCP connections to the server: the host given to the
     /// connector still names the server (its SPN `HTTP/server`, the TLS server name, the `wsman` URL).
     #[must_use]
@@ -275,6 +288,9 @@ impl WinRmConnector {
         WinRmClient::open_over(self.0, stream, namespace).await?.checked().await
     }
 }
+
+/// How long a connection may be idle and still get a request, by default.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// The longest a TCP connection may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -440,6 +456,7 @@ impl WinRmClient {
             timeout,
             broken: false,
             unsent: false,
+            last_used: tokio::time::Instant::now(),
             request_timeout: timeout,
         }
     }
@@ -599,6 +616,7 @@ impl WinRmClient {
             self.credssp = fresh.credssp;
         }
         self.encrypt = fresh.encrypt;
+        self.last_used = fresh.last_used;
         self.broken = false;
         self.unsent = false;
         Ok(())
@@ -650,7 +668,8 @@ impl WinRmClient {
     /// Sends one request envelope, encrypted, and returns the decrypted response envelope.
     ///
     /// The connection is opened again (and authenticated) first when it was lost: the last request failed, or
-    /// the server closed the connection since, as it does with idle ones. A request that was sent whole is never
+    /// the server closed the connection since, as it does with idle ones, or is about to
+    /// ([`WinRmConnector::with_idle_timeout`]). A request that was sent whole is never
     /// sent again: when the connection closes before the response, the server may have processed it, and this
     /// fails.
     pub async fn send(&mut self, request: &Request) -> Result<String> {
@@ -690,9 +709,14 @@ impl WinRmClient {
         Identity::decode(&document).map_err(Error::WsMan)
     }
 
-    /// Whether the server closed the connection since the last response, or sent something unasked: no request
-    /// goes over it then.
+    /// Whether the server closed the connection since the last response, is about to, or sent something unasked: no
+    /// request goes over it then.
     async fn is_stale(&mut self) -> bool {
+        // There is no other one when the caller gave the only one.
+        let is_replaceable = !self.connector.supplied || self.connector.dial.is_some();
+        if is_replaceable && (self.connector.idle_timeout).is_some_and(|limit| self.last_used.elapsed() >= limit) {
+            return true;
+        }
         // Lets a single-threaded runtime see what happened to the socket while its thread was busy.
         tokio::task::yield_now().await;
         let mut octet = [0; 1];
@@ -1197,6 +1221,7 @@ impl WinRmClient {
         // A connection that failed, or that the server closed, is not used again.
         self.unsent = unsent && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
         self.broken = result.as_ref().map_or(true, Reply::closes);
+        self.last_used = tokio::time::Instant::now();
         result
     }
 }
@@ -1266,6 +1291,7 @@ impl Connector {
             dial: None,
             supplied: false,
             digest: false,
+            idle_timeout: Some(IDLE_TIMEOUT),
         }
     }
 
@@ -1393,6 +1419,59 @@ mod tests {
             let envelope = format!("<e><Header><OperationTimeout>{timeout}</OperationTimeout></Header></e>");
             let answer = client.forward(&envelope).await;
             assert_eq!(answer.is_ok(), is_answered, "{answer:?}");
+        }
+    }
+
+    // A request that crosses the end of an idle connection is lost, and a PowerShell session with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_is_idle_for_long_is_replaced() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let default = Some(IDLE_TIMEOUT);
+        for (idle, has_dialer, connections) in [
+            (default, true, [1, 1, 1, 2]),
+            (Some(Duration::from_secs(99)), true, [1, 1, 2, 3]),
+            (None, true, [1, 1, 1, 1]),
+            // The caller gave the only connection.
+            (default, false, [1, 1, 1, 1]),
+        ] {
+            let opened = std::sync::Arc::new(AtomicUsize::new(0));
+            let count = std::sync::Arc::clone(&opened);
+            let open = move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (client, server) = tokio::io::duplex(1 << 16);
+                // Always the same challenge: only the first request of a connection is answered twice.
+                tokio::spawn(async move {
+                    let mut server = server;
+                    let mut buffer = vec![0; 65536];
+                    while let Ok(n @ 1..) = server.read(&mut buffer).await {
+                        let asked = String::from_utf8_lossy(buffer.get(..n).unwrap_or_default()).into_owned();
+                        let answer: &[u8] = if asked.contains("Authorization: Digest") {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n<a/>"
+                        } else {
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n"
+                        };
+                        if server.write_all(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                UpstreamStream::plain(client)
+            };
+            let credentials = Credentials::new("a".to_owned(), "b".to_owned());
+            let mut connector = WinRmConnector::http("server", credentials)
+                .with_digest()
+                .with_idle_timeout(idle);
+            let first = open();
+            if has_dialer {
+                connector = connector.with_dialer(move || core::future::ready(Ok(open())));
+            }
+            let mut client = connector.connect_over(first, "root\\cimv2").await.unwrap();
+            for (seconds, expected) in [0, 60, 99, 100].into_iter().zip(connections) {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                assert_eq!(client.forward("<e/>").await.unwrap(), "<a/>");
+                assert_eq!(opened.load(Ordering::SeqCst), expected, "{idle:?}, {seconds} s");
+            }
         }
     }
 

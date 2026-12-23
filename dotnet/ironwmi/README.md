@@ -200,7 +200,7 @@ WinRM server:
   the connection, as in Rust.
 - A client that closes its side of the connection cancels its request.
 - A connection that the server closes ends its sending half first, and is read until the client closes it too: a
-  slow client gets its last answer. It has five seconds for each sign of life and thirty in all; in Rust, five in all. That
+  slow client gets its last answer. It has five seconds for each sign of life and thirty in all. That
   needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any other stream is disposed of at once, and has to see to it
   itself, as `WebSocketTunnelStream` does.
 - A caller that does TLS itself (`WinRmServerTls.Terminated`) passes a `TlsStream` of `Devolutions.IronMeta.Core`. Any other
