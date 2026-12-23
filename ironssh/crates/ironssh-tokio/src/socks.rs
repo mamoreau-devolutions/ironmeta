@@ -49,10 +49,17 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
 }
 
-/// Reads a SOCKS handshake up to the destination. Requests this side cannot serve (another command, a
+/// How long a client may take to say where to connect: one that never does would keep its connection for good.
+const LIMIT: core::time::Duration = core::time::Duration::from_secs(30);
+
+/// Reads a SOCKS handshake up to the destination, within [`LIMIT`]. Requests this side cannot serve (another command, a
 /// SOCKS5 authentication it does not offer) are answered with the protocol's refusal and reported as an
 /// error.
 pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<SocksRequest> {
+    tokio::time::timeout(LIMIT, read_request(stream)).await?
+}
+
+async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<SocksRequest> {
     match stream.read_u8().await? {
         SOCKS5 => accept_socks5(stream).await,
         SOCKS4 => accept_socks4(stream).await,
@@ -193,6 +200,23 @@ mod tests {
         let (request, output) = handshake(b"\x05\x01\x00\x05\x02\x00\x01\x7f\x00\x00\x01\x00\x16").await;
         assert!(request.is_err());
         assert_eq!(output[2..4], [5, 7]);
+    }
+
+    /// A client that stops anywhere in its handshake, and leaves its connection open, kept it for good.
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_handshakes() {
+        for input in [
+            b"\x05\x01\x00\x05\x01\x00\x03\x04echo\x00\x07".as_slice(),
+            b"\x04\x01\x00\x07\x00\x00\x00\x01user\x00echo\x00",
+        ] {
+            for length in 0..input.len() {
+                let (mut ours, mut theirs) = tokio::io::duplex(1024);
+                theirs.write_all(&input[..length]).await.expect("write");
+                let start = tokio::time::Instant::now();
+                let error = accept(&mut ours).await.expect_err("cut short");
+                assert_eq!((error.kind(), start.elapsed()), (io::ErrorKind::TimedOut, LIMIT));
+            }
+        }
     }
 
     #[tokio::test]

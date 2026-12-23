@@ -25,13 +25,25 @@ internal sealed record SocksRequest(byte Version, string Host, ushort Port)
     /// <summary>The longest SOCKS4 user ID or host name accepted.</summary>
     private const int MaxField = 255;
 
+    /// <summary>How long a client may take to say where to connect: one that never does would keep its connection for good.</summary>
+    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(30);
+
     private static readonly UTF8Encoding s_utf8 = new(false, true);
 
     /// <summary>
     /// Reads a handshake up to the destination. A request that cannot be served is answered with the refusal of the protocol,
-    /// and reported as an <see cref="InvalidDataException"/>.
+    /// and reported as an <see cref="InvalidDataException"/>. A client that takes longer than <paramref name="limit"/>, 30
+    /// seconds by default, is an <see cref="OperationCanceledException"/>.
     /// </summary>
-    public static async Task<SocksRequest> AcceptAsync(Stream stream, CancellationToken cancellationToken) =>
+    public static async Task<SocksRequest> AcceptAsync(
+        Stream stream, CancellationToken cancellationToken, TimeSpan? limit = null)
+    {
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        ending.CancelAfter(limit ?? s_limit);
+        return await ReadRequestAsync(stream, ending.Token).ConfigureAwait(false);
+    }
+
+    private static async Task<SocksRequest> ReadRequestAsync(Stream stream, CancellationToken cancellationToken) =>
         await ReadByteAsync(stream, cancellationToken).ConfigureAwait(false) switch
         {
             Socks5 => await AcceptSocks5Async(stream, cancellationToken).ConfigureAwait(false),

@@ -339,7 +339,8 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Listens on this side as a SOCKS proxy (SOCKS5 without authentication, SOCKS4 and SOCKS4a), and has the server connect
-    /// where each client asks (<c>ssh -D</c>). Anyone who can reach the port can use it.
+    /// where each client asks (<c>ssh -D</c>). Anyone who can reach the port can use it. A client that
+    /// has not said where after 30 seconds is hung up on.
     /// </summary>
     /// <inheritdoc cref="ForwardLocal(EndPoint, string, int)"/>
     public PortForward ForwardDynamic(EndPoint listen) => PortForward.Listen(listen, _connection, async (client, token) =>

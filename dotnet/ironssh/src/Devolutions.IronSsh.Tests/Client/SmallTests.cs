@@ -46,6 +46,24 @@ public class SmallTests
         Assert.Null(request);
     }
 
+    /// <summary>A client that stops anywhere in its handshake, and leaves its connection open, kept it for good.</summary>
+    [Theory]
+    [InlineData("05010005010003046563686f0007")]
+    [InlineData("0401000700000001757365720065636800")]
+    public async Task UnfinishedSocksHandshakes(string input)
+    {
+        var bytes = Convert.FromHexString(input);
+        await Task.WhenAll(Enumerable.Range(0, bytes.Length).Select(async length =>
+        {
+            var (ours, theirs) = DuplexStream.Create();
+            await using var _ = ours;
+            await using var __ = theirs;
+            await theirs.WriteAsync(bytes.AsMemory(0, length));
+            var accepting = SocksRequest.AcceptAsync(ours, CancellationToken.None, TimeSpan.FromMilliseconds(200));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => accepting.WaitAsync(ClientFixture.Limit));
+        }));
+    }
+
     private static async Task<(SocksRequest? Request, string Output)> HandshakeAsync(byte[] input)
     {
         var (ours, theirs) = DuplexStream.Create();

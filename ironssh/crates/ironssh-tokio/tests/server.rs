@@ -266,6 +266,49 @@ async fn dynamic_port_forwarding() {
     .await;
 }
 
+/// A client that does not speak SOCKS is hung up on at once, wherever what it sends is cut.
+#[tokio::test]
+async fn nonsense_to_the_socks_proxy() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    common::over_sockets(async || {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let forwarding = client.forward_dynamic(listener);
+        for nonsense in [
+            b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+            b"\x05\x01\x00GET /",
+            b"\x05\x01\x02",
+        ] {
+            for cut in 0..nonsense.len() {
+                let (first, rest) = nonsense.split_at(cut);
+                for ended in [false, true] {
+                    let mut socket = tokio::net::TcpStream::connect(address).await?;
+                    let talk = async {
+                        socket.write_all(first).await?;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        socket.write_all(rest).await?;
+                        if ended {
+                            socket.shutdown().await?;
+                        }
+                        socket.read_to_end(&mut Vec::new()).await
+                    };
+                    // Less than what a client may take for its handshake. The system may have lost the connection: one
+                    // that the proxy leaves open is so again.
+                    if tokio::time::timeout(Duration::from_secs(10), talk).await.is_err() {
+                        forwarding.abort();
+                        return Err(std::io::ErrorKind::ConnectionAborted.into());
+                    }
+                }
+            }
+        }
+        forwarding.abort();
+        Ok(())
+    })
+    .await;
+}
+
 /// Host key rotation: the test server lists its key and an extra one, and `wait_host_keys` gives both once
 /// the client verified the extra one's proof.
 #[tokio::test]

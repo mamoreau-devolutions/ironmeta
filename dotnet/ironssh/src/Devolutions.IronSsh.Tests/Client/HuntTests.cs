@@ -171,18 +171,30 @@ public class HuntTests
         }
     }
 
-    /// <summary>A client that does not speak SOCKS is hung up on, without an exception that nobody sees.</summary>
+    /// <summary>
+    /// A client that does not speak SOCKS is hung up on, wherever what it sends is cut, without an exception that nobody sees.
+    /// Over a Unix socket: a loopback connection that the machine loses would look like a client that is left waiting.
+    /// </summary>
     [Fact]
     public async Task ANonsenseSocksClient()
     {
         await using var client = await ClientFixture.ConnectAsync();
-        using var forward = client.ForwardDynamic(new IPEndPoint(IPAddress.Loopback, 0));
+        var path = Path.Combine(Path.GetTempPath(), $"ironssh-{Guid.NewGuid():N}");
+        using var forward = client.ForwardDynamic(new UnixDomainSocketEndPoint(path));
         var unseen = new List<Exception>();
         EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) => unseen.AddRange(e.Exception.InnerExceptions);
         TaskScheduler.UnobservedTaskException += handler;
         try
         {
-            await SendNonsenseAsync(forward);
+            foreach (var nonsense in new byte[][] { [.. "GET / HTTP/1.1\r\n\r\n"u8], [5, 1, 0, .. "GET /"u8], [5, 1, 2] })
+            {
+                await Task.WhenAll(Enumerable.Range(0, nonsense.Length).SelectMany(cut => new[]
+                {
+                    SendNonsenseAsync(forward, nonsense, cut, isEnded: false),
+                    SendNonsenseAsync(forward, nonsense, cut, isEnded: true),
+                }));
+            }
+
             await Task.Delay(100);
             GC.Collect();
             GC.WaitForPendingFinalizers();
@@ -191,22 +203,36 @@ public class HuntTests
         finally
         {
             TaskScheduler.UnobservedTaskException -= handler;
+            File.Delete(path);
         }
 
         Assert.DoesNotContain(unseen, e => e is InvalidDataException);
     }
 
-    private static async Task SendNonsenseAsync(PortForward forward)
+    private static async Task SendNonsenseAsync(PortForward forward, byte[] nonsense, int cut, bool isEnded)
     {
-        using var program = new TcpClient();
-        await program.ConnectAsync((IPEndPoint)forward.LocalEndPoint!);
-        await program.GetStream().WriteAsync(Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\n\r\n"));
+        using var program = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        await program.ConnectAsync(forward.LocalEndPoint!);
+
+        // Less than what a client may take for its handshake.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         try
         {
-            Assert.Equal(0, await program.GetStream().ReadAsync(new byte[10]).AsTask().WaitAsync(ClientFixture.Limit));
+            await program.SendAsync(nonsense.AsMemory(0, cut), limit.Token);
+            await Task.Delay(20);
+            await program.SendAsync(nonsense.AsMemory(cut), limit.Token);
+            if (isEnded)
+            {
+                program.Shutdown(SocketShutdown.Send);
+            }
+
+            while (await program.ReceiveAsync(new byte[10], limit.Token) > 0)
+            {
+            }
         }
-        catch (IOException)
+        catch (SocketException)
         {
+            // Hung up on before all was read.
         }
     }
 

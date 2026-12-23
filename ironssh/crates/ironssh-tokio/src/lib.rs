@@ -305,7 +305,7 @@ impl Client {
     /// Dynamic port forwarding (`ssh -D`): serves SOCKS5 (`CONNECT`, no authentication) and SOCKS4 / SOCKS4a
     /// clients on `listener`, and joins each to a `direct-tcpip` channel to the destination it names, which the
     /// server connects to. A destination the server refuses gets the protocol's refusal; host names are
-    /// passed to the server unresolved. The task runs until the listener fails or the connection ends.
+    /// passed to the server unresolved. A client that has not said where after 30 seconds is hung up on. The task runs until the listener fails or the connection ends.
     pub fn forward_dynamic(&self, listener: TcpListener) -> tokio::task::JoinHandle<TokioResult<()>> {
         let client = self.clone();
         tokio::spawn(async move {
