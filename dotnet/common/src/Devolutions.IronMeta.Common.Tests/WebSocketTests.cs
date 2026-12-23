@@ -651,7 +651,12 @@ public sealed class WebSocketTests
             {
                 var tls = new SslStream(stream);
                 await tls.AuthenticateAsServerAsync(
-                    new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stopping.Token);
+                    new SslServerAuthenticationOptions
+                    {
+                        // Offline: it would look for the issuer on the network.
+                        ServerCertificateContext = SslStreamCertificateContext.Create(Certificate, null, offline: true),
+                    },
+                    _stopping.Token);
                 LastProtocol = tls.SslProtocol;
                 stream = tls;
             }

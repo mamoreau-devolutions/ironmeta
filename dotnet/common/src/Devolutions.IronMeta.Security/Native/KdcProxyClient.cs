@@ -42,12 +42,20 @@ internal sealed class KdcProxyClient : IDisposable
     [ThreadStatic]
     private static KdcProxyClient? s_current;
 
-    private readonly X509Certificate2Collection _authorities;
     private readonly HttpClient _client;
 
     internal KdcProxyClient(X509Certificate2Collection authorities)
     {
-        _authorities = new X509Certificate2Collection(authorities);
+        // Our authorities first, without the network: the system may look there for a root that it does not know, which can
+        // outlast the exchange, and which nothing cancels.
+        var policy = new X509ChainPolicy
+        {
+            TrustMode = X509ChainTrustMode.CustomRootTrust,
+            RevocationMode = X509RevocationMode.NoCheck,
+            DisableCertificateDownloads = true,
+        };
+        policy.CustomTrustStore.AddRange(authorities);
+        policy.ApplicationPolicy.Add(new Oid(ServerAuthentication));
         var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
@@ -55,6 +63,7 @@ internal sealed class KdcProxyClient : IDisposable
             SslOptions =
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateChainPolicy = policy,
                 RemoteCertificateValidationCallback = (_, certificate, chain, errors) => Validate(certificate, chain, errors),
             },
         };
@@ -168,8 +177,8 @@ internal sealed class KdcProxyClient : IDisposable
         }
     }
 
-    /// <summary>A chain that the system does not trust may lead to our authorities; any other fault stays one.</summary>
-    private bool Validate(X509Certificate? certificate, X509Chain? sent, SslPolicyErrors errors)
+    /// <summary>A chain that does not lead to our authorities may be one that the system trusts; any other fault stays one.</summary>
+    private static bool Validate(X509Certificate? certificate, X509Chain? sent, SslPolicyErrors errors)
     {
         if (errors != SslPolicyErrors.RemoteCertificateChainErrors || certificate is null)
         {
@@ -177,10 +186,7 @@ internal sealed class KdcProxyClient : IDisposable
         }
 
         using var chain = new X509Chain();
-        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-        chain.ChainPolicy.CustomTrustStore.AddRange(_authorities);
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-        chain.ChainPolicy.DisableCertificateDownloads = true;
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid(ServerAuthentication));
         if (sent is not null)
         {

@@ -68,12 +68,35 @@ public sealed class KdcProxyTests
         using var authority = new Authority();
         await using var proxy = new Proxy(authority.Issue("localhost")) { Answering = answer.Task };
         var trusting = FailAsync(proxy, authority.Certificates);
-        await proxy.Requested.WaitAsync(s_patience);
+        await ReachAsync(proxy, trusting);
         _ = await FailAsync(proxy, null);
         Assert.False(trusting.IsCompleted);
         answer.SetResult();
         _ = await trusting;
         Assert.Equal(1, proxy.Requests);
+    }
+
+    /// <summary>
+    /// The authorities of the options are enough: the system does not look for the issuer on the network first, which can take
+    /// longer than the step may where that network is closed.
+    /// </summary>
+    [Fact]
+    public async Task LooksForNoIssuerThatItHas()
+    {
+        using var issuer = new TcpListener(IPAddress.Loopback, 0);
+        issuer.Start();
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue(
+            "localhost", issuer: $"http://127.0.0.1:{((IPEndPoint)issuer.LocalEndpoint).Port}/authority.cer"));
+        var failing = FailAsync(proxy, authority.Certificates);
+
+        // Nobody answers there: the exchange would wait for it.
+        var asked = issuer.AcceptTcpClientAsync();
+        Assert.Same(proxy.Requested, await Task.WhenAny(proxy.Requested, asked).WaitAsync(s_patience));
+        _ = await failing;
+        Assert.False(asked.IsCompleted);
+        issuer.Stop();
+        _ = await Record.ExceptionAsync(() => asked);
     }
 
     /// <summary>
@@ -88,7 +111,7 @@ public sealed class KdcProxyTests
         await using var busy = new Proxy(authority.Issue("localhost")) { Answering = answer.Task };
         await using var proxy = new Proxy(null);
         var trusting = FailAsync(busy, authority.Certificates);
-        await busy.Requested.WaitAsync(s_patience);
+        await ReachAsync(busy, trusting);
         _ = await FailAsync(proxy, null);
         _ = await FailAsync(proxy, null);
         answer.SetResult();
@@ -130,7 +153,7 @@ public sealed class KdcProxyTests
         await using var proxy = new Proxy(authority.Issue("localhost")) { Answering = new TaskCompletionSource().Task };
         var context = SecurityContext.CreateClient(Options(proxy, authority.Certificates));
         var step = context.StepAsync(default).AsTask();
-        await proxy.Requested.WaitAsync(s_patience);
+        await ReachAsync(proxy, step);
         context.Dispose();
         await Assert.ThrowsAsync<ObjectDisposedException>(() => step.WaitAsync(s_patience));
     }
@@ -145,7 +168,7 @@ public sealed class KdcProxyTests
         using var source = new CancellationTokenSource();
         var context = SecurityContext.CreateClient(options);
         var step = context.StepAsync(default, source.Token).AsTask();
-        await proxy.Requested.WaitAsync(s_patience);
+        await ReachAsync(proxy, step);
         await source.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.WaitAsync(s_patience));
         context.Dispose();
@@ -228,6 +251,16 @@ public sealed class KdcProxyTests
         KdcCertificateAuthorities = authorities,
     };
 
+    /// <summary>Waits until the step has asked the proxy, or tells why it did not.</summary>
+    private static async Task ReachAsync(Proxy proxy, Task step)
+    {
+        if (await Task.WhenAny(proxy.Requested, step).WaitAsync(s_patience) == step)
+        {
+            await step;
+            Assert.Fail("the step ended without the proxy");
+        }
+    }
+
     private static async Task<SecurityContextException> FailAsync(Proxy proxy, X509Certificate2Collection? authorities)
     {
         using var context = SecurityContext.CreateClient(Options(proxy, authorities));
@@ -254,7 +287,10 @@ public sealed class KdcProxyTests
 
         internal X509Certificate2Collection Certificates { get; }
 
-        internal X509Certificate2 Issue(string name, bool serverAuthentication = true)
+        /// <param name="name">The host.</param>
+        /// <param name="serverAuthentication">Whether it is for a server.</param>
+        /// <param name="issuer">Where the certificate says that the one of the authority is.</param>
+        internal X509Certificate2 Issue(string name, bool serverAuthentication = true, string? issuer = null)
         {
             using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var request = new CertificateRequest($"CN={name}", key, HashAlgorithmName.SHA256);
@@ -263,6 +299,11 @@ public sealed class KdcProxyTests
             request.CertificateExtensions.Add(names.Build());
             request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
                 [new Oid(serverAuthentication ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2")], false));
+            if (issuer is not null)
+            {
+                request.CertificateExtensions.Add(new X509AuthorityInformationAccessExtension(null, [issuer]));
+            }
+
             using var certificate = request.Create(
                 _certificate, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1), [1, 2, 3]);
             using var withKey = certificate.CopyWithPrivateKey(key);
@@ -283,6 +324,7 @@ public sealed class KdcProxyTests
     private sealed class Proxy : IAsyncDisposable
     {
         private readonly X509Certificate2? _certificate;
+        private readonly SslStreamCertificateContext? _context;
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stopping = new();
         private readonly TaskCompletionSource _requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -293,6 +335,9 @@ public sealed class KdcProxyTests
         internal Proxy(X509Certificate2? certificate)
         {
             _certificate = certificate;
+
+            // Offline: it would look for the issuer on the network too.
+            _context = certificate is null ? null : SslStreamCertificateContext.Create(certificate, null, offline: true);
             _listener.Start();
             _running = RunAsync();
         }
@@ -352,7 +397,7 @@ public sealed class KdcProxyTests
                     if (tls is not null)
                     {
                         await tls.AuthenticateAsServerAsync(
-                            new SslServerAuthenticationOptions { ServerCertificate = _certificate }, _stopping.Token);
+                            new SslServerAuthenticationOptions { ServerCertificateContext = _context }, _stopping.Token);
                     }
 
                     Stream stream = tls is null ? connection.GetStream() : tls;
