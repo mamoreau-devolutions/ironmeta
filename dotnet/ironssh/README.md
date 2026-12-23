@@ -131,6 +131,13 @@ only closed, once the peer closes or a few seconds later.
 (`--current-user` with the tool): the one of the thread that calls `ConnectAsync`, impersonated or not. A KDC proxy whose
 certificate comes from a private authority needs that one in `KdcCertificateAuthorities` (`--kdc-ca`).
 
+`SshKerberosOptions.Backend` chooses the security library at run time (`--sspi`): `Portable` (`sspi-rs`), `System` (`system`, the
+SSPI of Windows, for the current user or an account with its password), or `Auto` (`auto`, the default), which is Windows for the
+current user and sspi-rs for an account. Windows finds the KDC itself, so `System` with a `KdcUrl` is an error, as is what else a
+library cannot do. An account or a KDC that comes with the connection is for sspi-rs. A proxy chooses the same way for its login
+to the server, with `ProxyUpstream.Kerberos = options.CreateContext`. See
+[Portable or Windows SSPI](../README.md#portable-or-windows-sspi).
+
 Windows refuses elliptic curve keys, even temporary ones, to a thread that impersonates a user it may only identify (in a process
 without the privilege to impersonate) or the anonymous one. They are used as the process, so the caller may impersonate anyone
 to log in with a password or a key. The login of `UseCurrentUser` is that user's, and needs more than an identification.

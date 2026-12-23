@@ -1,4 +1,5 @@
 using System.Globalization;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronSsh.Cli;
 
@@ -32,6 +33,7 @@ internal sealed class Arguments
               --forward-agent      let the server use the SSH agent
               --kerberos           log in with Kerberos, with the password of the account
               --current-user       log in with Kerberos as the current Windows user
+              --sspi LIBRARY       that of Kerberos: auto (default), sspi-rs or system (Windows', also with a password)
               --kdc URL            the KDC, tcp://host:port, or a KDC proxy, https://host/KdcProxy
               --kdc-ca FILE        certificates to trust for that KDC proxy, PEM or DER, besides the system's
           -F, --config FILE        an ssh_config file
@@ -120,6 +122,8 @@ internal sealed class Arguments
 
     public bool UsesCurrentUser { get; private set; }
 
+    public SecurityBackend Backend { get; private set; }
+
     public Uri? Kdc { get; private set; }
 
     public string? KdcAuthorities { get; private set; }
@@ -196,6 +200,9 @@ internal sealed class Arguments
                 case "--current-user":
                     result.UsesCurrentUser = true;
                     result.UsesKerberos = true;
+                    break;
+                case "--sspi":
+                    result.Backend = ParseBackend(option, Next());
                     break;
                 case "--kdc":
                     result.Kdc = Uri.TryCreate(Next(), UriKind.Absolute, out var kdc)
@@ -276,6 +283,14 @@ internal sealed class Arguments
         result.Operands = operands[2..];
         return result;
     }
+
+    private static SecurityBackend ParseBackend(string option, string value) => value.ToLowerInvariant() switch
+    {
+        "auto" => SecurityBackend.Auto,
+        "sspi-rs" => SecurityBackend.Portable,
+        "system" => SecurityBackend.System,
+        _ => throw new UsageException($"{option} is one of auto, sspi-rs, system, not {value}"),
+    };
 
     /// <summary>Reads <c>user@host:port</c>. A user name may hold an <c>@</c>, and an IPv6 address is in brackets.</summary>
     private void ParseHost(string text)

@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Cli;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
@@ -270,6 +271,41 @@ public sealed class ToolTests : IDisposable
         await run.StartAsync(["exec", "--fingerprint", _fingerprint, "--kerberos", "--kdc-ca", file, Host, "echo", "x"])
             .WaitAsync(ClientFixture.Limit);
         Assert.Contains("no certificate", run.Errors, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null, SecurityBackend.Auto)]
+    [InlineData("auto", SecurityBackend.Auto)]
+    [InlineData("sspi-rs", SecurityBackend.Portable)]
+    [InlineData("SYSTEM", SecurityBackend.System)]
+    public void ReadsTheSecurityLibrary(string? name, SecurityBackend expected)
+    {
+        string[] option = name is null ? [] : ["--sspi", name];
+        Assert.Equal(expected, Arguments.Parse(["exec", "--kerberos", .. option, Host, "echo"]).Backend);
+    }
+
+    [Fact]
+    public void RefusesAnotherSecurityLibrary()
+    {
+        var error = Assert.Throws<UsageException>(() => Arguments.Parse(["exec", "--sspi", "windows", Host, "echo"]));
+        Assert.Contains("auto, sspi-rs, system", error.Message);
+    }
+
+    /// <summary>What the library cannot do is an error, and the other one does not take over.</summary>
+    [Fact]
+    public async Task TheSecurityLibraryIsThatOfTheLogin()
+    {
+        using var server = new TcpServer(
+            stream => new SshServer(ClientFixture.ServerConfig() with { AcceptGssapi = true }).ServeAsync(stream));
+        // Not the password of the server, with which the login would go on.
+        var run = new Run { Variables = new() { ["IRONSSH_PASSWORD"] = "other" } };
+        await run.StartAsync(Accepted(
+                "exec", "--kerberos", "--sspi", "system", "--kdc", "tcp://127.0.0.1:1", $"user@127.0.0.1:{server.Port}", "echo"))
+            .WaitAsync(ClientFixture.Limit);
+        Assert.Contains(
+            OperatingSystem.IsWindows() ? "finds the KDC itself" : "only Windows has its SSPI",
+            run.Errors,
+            StringComparison.Ordinal);
     }
 
     [Fact]

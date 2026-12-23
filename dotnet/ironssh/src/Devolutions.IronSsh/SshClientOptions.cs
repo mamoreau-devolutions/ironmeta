@@ -129,6 +129,13 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     public bool UseCurrentUser { get; init; }
 
     /// <summary>
+    /// The security library: by default the SSPI of Windows for <see cref="UseCurrentUser"/>, and the portable one, which is that
+    /// of <see cref="ContextFactory"/>, for an account. <see cref="SecurityBackend.System"/> is Windows for an account too, without
+    /// a <see cref="KdcUrl"/>. An account or a KDC that the connection brings is always for the portable one.
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
+    /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP). Null finds the KDC through DNS.
     /// </summary>
     public Uri? KdcUrl { get; init; }
@@ -139,7 +146,7 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     /// </summary>
     public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
-    /// <summary>What implements Kerberos: sspi-rs by default.</summary>
+    /// <summary>What implements Kerberos, with the library that <see cref="Backend"/> chooses: sspi-rs or Windows by default.</summary>
     public ISecurityContextFactory ContextFactory { get; init; } = SspiSecurityContextFactory.Instance;
 
     /// <summary>
@@ -148,6 +155,7 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     public ISecurityContext CreateContext() => ContextFactory.CreateClient(new ClientSecurityOptions
     {
         Package = SecurityPackage.Kerberos,
+        Backend = Backend,
         Credential = Credential,
         UseCurrentUser = UseCurrentUser,
         TargetName = $"host/{ServiceHost}",
@@ -172,8 +180,13 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
         public ISecurityContext CreateServer(ServerSecurityOptions options) => factory.CreateServer(options);
     }
 
+    /// <summary>As <see cref="ClientSecurityOptions.For"/> does.</summary>
     internal SshKerberosOptions For(ConnectedStream connection) => this with
     {
+        Backend = Backend == SecurityBackend.System
+            && (connection.Credential is not null || (connection.KdcUrl is not null && !UseCurrentUser))
+            ? SecurityBackend.Portable
+            : Backend,
         Credential = connection.Credential ?? Credential,
         UseCurrentUser = UseCurrentUser && connection.Credential is null,
         KdcUrl = connection.KdcUrl ?? KdcUrl,
@@ -184,7 +197,8 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
     /// </summary>
     private bool PrintMembers(StringBuilder builder)
     {
-        builder.Append("ServiceHost = ").Append(ServiceHost).Append(", UseCurrentUser = ").Append(UseCurrentUser);
+        builder.Append("ServiceHost = ").Append(ServiceHost).Append(", UseCurrentUser = ").Append(UseCurrentUser)
+            .Append(", Backend = ").Append(Backend);
         if (KdcUrl is not null)
         {
             builder.Append(", KdcUrl = ").Append(KdcUrl.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped));

@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
@@ -198,6 +199,26 @@ public class LiveClientTests
     }
 
     /// <summary>
+    /// With the SSPI of Windows and the account, by both of its names. Windows finds the KDC itself, so this computer must.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KerberosThroughWindows(bool isDomainApart)
+    {
+        var account = Kerberos(Live.Require("IRONSSH_TEST_KDC"));
+        Skip.If(!OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.GssapiWithMic]))
+        {
+            Kerberos = new SshKerberosOptions(isDomainApart ? NetworkAccount(account) : account.Credential, account.ServiceHost)
+            {
+                Backend = SecurityBackend.System,
+            },
+        });
+        await CheckAsync(client);
+    }
+
+    /// <summary>
     /// As the current Windows user: a logon session that keeps the account for the network, as <c>runas /netonly</c> makes.
     /// Only an elevated process may act as another one; with <c>IRONSSH_TEST_CURRENT_USER</c>, the tests already run in it.
     /// </summary>
@@ -245,11 +266,14 @@ public class LiveClientTests
 
     private static async Task LogInAsCurrentUserAsync(string serviceHost)
     {
-        await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.GssapiWithMic]))
+        foreach (var backend in new[] { SecurityBackend.Auto, SecurityBackend.System })
         {
-            Kerberos = new SshKerberosOptions(null, serviceHost) { UseCurrentUser = true },
-        });
-        await CheckAsync(client);
+            await using var client = await ConnectAsync(new SshClientOptions(Config([AuthMethodKind.GssapiWithMic]))
+            {
+                Kerberos = new SshKerberosOptions(null, serviceHost) { UseCurrentUser = true, Backend = backend },
+            });
+            await CheckAsync(client);
+        }
     }
 
     [SupportedOSPlatform("windows")]

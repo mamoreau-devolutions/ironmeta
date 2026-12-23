@@ -76,6 +76,7 @@ internal sealed partial class Tool
                 ? new SshKerberosOptions(args.UsesCurrentUser ? null : new NetworkCredential(user, password), host.HostName)
                 {
                     UseCurrentUser = args.UsesCurrentUser,
+                    Backend = args.Backend,
                     KdcUrl = args.Kdc,
                     KdcCertificateAuthorities = args.KdcAuthorities is { } file ? LoadCertificates(file) : null,
                 }

@@ -585,6 +585,82 @@ public class ClientTests
         Assert.DoesNotContain("a-token", (kerberos with { KdcUrl = url }).ToString());
     }
 
+    /// <summary>
+    /// The context gets the library of the options, but for what the connection gave: that is for the portable one, except the
+    /// KDC of the current user, whom only Windows knows.
+    /// </summary>
+    [Fact]
+    public async Task TheSecurityLibraryOfTheConnection()
+    {
+        var factory = new RecordingFactory();
+        var own = new NetworkCredential("own", "secret", "EXAMPLE");
+        var given = new NetworkCredential("user", "secret", "EXAMPLE");
+        var url = new Uri("tcp://kdc.example.com:88");
+        var (auto, portable, system) = (SecurityBackend.Auto, SecurityBackend.Portable, SecurityBackend.System);
+        foreach (var (isCurrentUser, backend, account, kdc, expected) in new (bool, SecurityBackend, NetworkCredential?, Uri?,
+            SecurityBackend)[]
+        {
+            (false, auto, null, null, auto),
+            (false, portable, null, null, portable),
+            (false, system, null, null, system),
+            (true, system, null, null, system),
+            (false, system, given, null, portable),
+            (true, system, given, null, portable),
+            (false, system, null, url, portable),
+            (true, system, null, url, system),
+            (true, auto, given, url, auto),
+        })
+        {
+            var options = ClientFixture.Options() with
+            {
+                Kerberos = new SshKerberosOptions(isCurrentUser ? null : own, "server.example.com")
+                {
+                    UseCurrentUser = isCurrentUser,
+                    Backend = backend,
+                    ContextFactory = factory,
+                },
+            };
+            options = options with { Config = options.Config with { AuthMethods = [AuthMethodKind.GssapiWithMic] } };
+            var stream = ClientFixture.Serve(ClientFixture.ServerConfig() with { AcceptGssapi = true });
+            var connection = new ConnectedStream(stream) { Credential = account, KdcUrl = kdc };
+            await Assert.ThrowsAsync<SshException>(
+                () => SshClient.ConnectAsync(connection, options).WaitAsync(ClientFixture.Limit));
+            Assert.Equal(expected, factory.Last!.Backend);
+
+            // The same as dotnet/common does.
+            Assert.Equal(expected, new ClientSecurityOptions
+            {
+                Credential = options.Kerberos.Credential,
+                UseCurrentUser = isCurrentUser,
+                Backend = backend,
+                TargetName = "",
+            }.For(connection).Backend);
+        }
+    }
+
+    /// <summary>What the library cannot do is why the login failed.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityBackend.Portable, true, null, "only the SSPI of Windows")]
+    [InlineData(SecurityBackend.System, false, "tcp://127.0.0.1:1", "finds the KDC itself")]
+    public async Task ASecurityLibraryThatCannot(SecurityBackend backend, bool isCurrentUser, string? kdc, string reason)
+    {
+        Skip.If(!OperatingSystem.IsWindows(), "the reason is another one elsewhere");
+        var options = ClientFixture.Options() with
+        {
+            Kerberos = new SshKerberosOptions(isCurrentUser ? null : new NetworkCredential("user", "secret"), "server.example.com")
+            {
+                UseCurrentUser = isCurrentUser,
+                Backend = backend,
+                KdcUrl = kdc is null ? null : new Uri(kdc),
+            },
+        };
+        options = options with { Config = options.Config with { AuthMethods = [AuthMethodKind.GssapiWithMic] } };
+        var error = await Assert.ThrowsAsync<SshException>(
+            () => ClientFixture.ConnectAsync(ClientFixture.ServerConfig() with { AcceptGssapi = true }, options));
+        Assert.Equal(SshError.AuthenticationFailed, error.Error);
+        Assert.Contains(reason, error.Message, StringComparison.Ordinal);
+    }
+
     private sealed class Connector(Queue<ConnectedStream> connections) : IStreamConnector
     {
         public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
