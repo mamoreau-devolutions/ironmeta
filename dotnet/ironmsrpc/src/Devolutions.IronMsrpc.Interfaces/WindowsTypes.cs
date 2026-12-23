@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Devolutions.IronMsrpc.Ndr;
 using static Devolutions.IronMsrpc.Ndr.NdrType;
 
@@ -6,6 +7,29 @@ namespace Devolutions.IronMsrpc.Interfaces;
 /// <summary>Types that several interfaces share.</summary>
 internal static class WindowsTypes
 {
+    /// <summary>A SID in its binary form; null if that is none.</summary>
+    internal static RpcSid? ParseSid(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 8 || bytes[0] != 1 || bytes[1] > 15 || bytes.Length < 8 + (4 * bytes[1]))
+        {
+            return null;
+        }
+
+        var parts = new uint[bytes[1]];
+        for (var i = 0; i < parts.Length; i++)
+        {
+            parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(8 + (4 * i))..]);
+        }
+
+        return new RpcSid
+        {
+            Revision = bytes[0],
+            SubAuthorityCount = bytes[1],
+            IdentifierAuthority = bytes[2..8].ToArray(),
+            SubAuthority = parts,
+        };
+    }
+
     /// <summary>
     /// A <c>FILETIME</c> or <c>LARGE_INTEGER</c> as a 64-bit integer: a UTC time, or null for 0 and what is no date ("never").
     /// </summary>

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Runtime.InteropServices;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
@@ -8,65 +9,55 @@ using static Devolutions.IronMsrpc.Ndr.NdrType;
 
 namespace Devolutions.IronMsrpc.Interfaces.TerminalServices;
 
-/// <summary>
-/// The client connected to a session: the start of <c>WINSTATIONCLIENT</c> (MS-TSTS 2.2.2.19), a C structure in a buffer.
-/// </summary>
-public sealed record SessionClient
+/// <summary><c>LISTENERENUM</c>: a listener, which takes the connections of clients.</summary>
+public sealed record Listener
 {
-    private const int MinimumSize = 1268;
-
-    /// <summary>The name of the client's computer.</summary>
-    public string ComputerName { get; init; } = "";
-
-    public string Domain { get; init; } = "";
-
-    public string UserName { get; init; } = "";
-
-    public string WorkingDirectory { get; init; } = "";
-
-    public string InitialProgram { get; init; } = "";
-
-    /// <summary>The address that the client gives as its own, which may be a private one behind a NAT.</summary>
-    public string Address { get; init; } = "";
-
-    public ushort HorizontalResolution { get; init; }
-
-    public ushort VerticalResolution { get; init; }
-
-    public ushort ColorDepth { get; init; }
-
-    /// <summary>0 for the console, 2 for RDP.</summary>
-    public ushort ProtocolType { get; init; }
-
-    /// <summary>Reads the structure. The password it may hold is ignored.</summary>
-    internal static SessionClient Decode(ReadOnlySpan<byte> buffer)
+    /// <summary>The IDL has an empty default arm: a level other than 1 is a structure without a listener.</summary>
+    internal static readonly NdrType<Listener> Ndr = new LeveledType<Listener>(
+        l => l.Level,
+        (l, v) => l.Level = v,
+        (1, Struct<Listener>()
+            .Field(I32, l => l.Id, (l, v) => l.Id = v)
+            .Field(Bool32, l => l.IsListening, (l, v) => l.IsListening = v)
+            .Field(TerminalServicesTypes.FixedText(33), l => l.Name, (l, v) => l.Name = v)))
     {
-        if (buffer.Length < MinimumSize)
-        {
-            throw new IronMeta.Core.WireFormatException("WINSTATIONCLIENT is cut short");
-        }
+        HasDefault = true,
+    };
 
-        return new SessionClient
-        {
-            ComputerName = Text(buffer, 4, 21),
-            Domain = Text(buffer, 46, 18),
-            UserName = Text(buffer, 82, 21),
-            WorkingDirectory = Text(buffer, 154, 257),
-            InitialProgram = Text(buffer, 668, 257),
-            Address = Text(buffer, 1196, 31),
-            HorizontalResolution = BinaryPrimitives.ReadUInt16LittleEndian(buffer[1258..]),
-            VerticalResolution = BinaryPrimitives.ReadUInt16LittleEndian(buffer[1260..]),
-            ColorDepth = BinaryPrimitives.ReadUInt16LittleEndian(buffer[1262..]),
-            ProtocolType = BinaryPrimitives.ReadUInt16LittleEndian(buffer[1264..]),
-        };
+    /// <summary>The level of the structure, which is 1.</summary>
+    public uint Level { get; set; } = 1;
 
-        static string Text(ReadOnlySpan<byte> buffer, int offset, int length) =>
-            WindowsTypes.Text(MemoryMarshal.Cast<byte, ushort>(buffer.Slice(offset, length * 2)));
-    }
+    public int Id { get; set; }
+
+    public bool IsListening { get; set; }
+
+    /// <summary>The WinStation, such as <c>RDP-Tcp</c>.</summary>
+    public string Name { get; set; } = "";
+}
+
+/// <summary><c>QUERY_SESSION_DATA_TYPE</c>.</summary>
+public enum SessionDataType : ushort
+{
+    Module,
+
+    /// <summary><c>WDCONFIG</c>, which <see cref="DriverConfiguration.Decode"/> reads.</summary>
+    DriverConfiguration,
+
+    /// <summary>The state of a virtual channel, whose name is the input.</summary>
+    VirtualChannel,
+    License,
+    DeviceId,
+
+    /// <summary>
+    /// <c>WINSTATIONVALIDATIONINFORMATION</c>, which <see cref="TerminalServices.LicenseValidation.Decode"/> reads
+    /// when it is whole.
+    /// </summary>
+    LicenseValidation,
 }
 
 /// <summary>
-/// The operations of the remote connection manager, <c>RCMPublic</c> (MS-TSTS 3.5), on the named pipe <see cref="Pipe"/>.
+/// The operations of the remote connection manager, <c>RCMPublic</c> (MS-TSTS 3.5), on the named pipe
+/// <see cref="Pipe"/>.
 /// </summary>
 public static class RemoteConnectionManager
 {
@@ -77,14 +68,78 @@ public static class RemoteConnectionManager
     public static readonly RpcOperation<uint, (byte[]? Buffer, uint Length, uint Status)> GetClientData =
         new(Interface, 0, "RpcGetClientData", Parameters(U32), Parameters(Unique(ConformantBytes), U32, U32));
 
+    /// <summary>The largest input and output of <c>RpcQuerySessionData</c>.</summary>
+    internal const uint MaxSessionData = 8192;
+
+    /// <summary>
+    /// The buffer is a <c>WINSTATIONCONFIG</c>, which <see cref="WinStationConfiguration.DecodeStructure"/> reads.
+    /// </summary>
+    public static readonly RpcOperation<uint, (byte[]? Buffer, uint Status)> GetConfigData =
+        new(
+            Interface,
+            1,
+            "RpcGetConfigData",
+            Parameters(U32),
+            Parameters(TerminalServicesTypes.CountedBytes(), U32));
+
+    /// <summary>The information type is 0 for <c>PROTOCOLSTATUS</c> and 1 for <c>PROTOCOLSTATUSEX</c>.</summary>
+    public static readonly RpcOperation<
+        (uint SessionId, ushort InformationType), (byte[]? ProtocolStatus, uint Status)> GetProtocolStatus =
+        new(
+            Interface,
+            2,
+            "RpcGetProtocolStatus",
+            Parameters(U32, Enum16),
+            Parameters(TerminalServicesTypes.CountedBytes(), U32));
+
     public static readonly RpcOperation<uint, (DateTime? Time, uint Status)> GetLastInputTime =
         new(Interface, 3, "RpcGetLastInputTime", Parameters(U32), Parameters(WindowsTypes.FileTime, U32));
 
     public static readonly RpcOperation<uint, (IPEndPoint Address, uint Status)> GetRemoteAddress =
         new(Interface, 4, "RpcGetRemoteAddress", Parameters(U32), Parameters(RemoteAddress.Ndr, U32));
+
+    /// <summary>For level 1.</summary>
+    public static readonly RpcOperation<uint, (Listener[]? Listeners, uint Status)> GetAllListeners =
+        new(
+            Interface,
+            8,
+            "RpcGetAllListeners",
+            Parameters(U32),
+            Parameters(TerminalServicesTypes.CountedArray(Listener.Ndr), U32));
+
+    public static readonly RpcOperation<
+        (uint SessionId, ushort InformationType),
+        (byte[]? ProtocolStatus, DateTime? Time, uint Status)> GetSessionProtocolLastInputTime =
+        new(
+            Interface,
+            9,
+            "RpcGetSessionProtocolLastInputTime",
+            Parameters(U32, Enum16),
+            Parameters(TerminalServicesTypes.CountedBytes(), WindowsTypes.FileTime, U32));
+
+    public static readonly RpcOperation<
+        uint, (uint Count, byte[]? Certificates, uint Status)> GetUserCertificates =
+        new(
+            Interface,
+            10,
+            "RpcGetUserCertificates",
+            Parameters(U32),
+            Parameters(U32, TerminalServicesTypes.CountedBytes(), U32));
+
+    public static readonly RpcOperation<
+        (uint SessionId, ushort Type, byte[]? Input, uint MaximumLength),
+        (ConformantVaryingArray<byte> Data, uint Length, uint RequiredLength, uint Status)> QuerySessionData =
+        new(
+            Interface,
+            11,
+            "RpcQuerySessionData",
+            Parameters(U32, Enum16, TerminalServicesTypes.CountedBytes(MaxSessionData), Ranged(U32, 0, MaxSessionData)),
+            Parameters(ConformantVarying(U8), U32, U32, U32));
 }
 
-/// <summary><c>RCM_REMOTEADDRESS</c>: a union of <c>sockaddr</c> structures. The port is in network byte order.</summary>
+/// <summary>
+/// <c>RCM_REMOTEADDRESS</c>: a union of <c>sockaddr</c> structures. The port is in network byte order.
+/// </summary>
 internal abstract record RemoteAddress
 {
     public static readonly NdrType<IPEndPoint> Ndr = Map<IPEndPoint, RemoteAddress>(
@@ -158,7 +213,7 @@ public sealed class RemoteConnectionClient(RpcClient rpc)
     {
         var (buffer, _, status) = await Rpc
             .CallAsync(RemoteConnectionManager.GetClientData, (uint)sessionId, cancellationToken).ConfigureAwait(false);
-        RpcException.ThrowIfFailed(RemoteConnectionManager.GetClientData.Name, status);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetClientData.Name, status);
         return SessionClient.Decode(buffer);
     }
 
@@ -168,7 +223,7 @@ public sealed class RemoteConnectionClient(RpcClient rpc)
         var (time, status) = await Rpc
             .CallAsync(RemoteConnectionManager.GetLastInputTime, (uint)sessionId, cancellationToken)
             .ConfigureAwait(false);
-        RpcException.ThrowIfFailed(RemoteConnectionManager.GetLastInputTime.Name, status);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetLastInputTime.Name, status);
         return time;
     }
 
@@ -182,7 +237,91 @@ public sealed class RemoteConnectionClient(RpcClient rpc)
         var (address, status) = await Rpc
             .CallAsync(RemoteConnectionManager.GetRemoteAddress, (uint)sessionId, cancellationToken)
             .ConfigureAwait(false);
-        RpcException.ThrowIfFailed(RemoteConnectionManager.GetRemoteAddress.Name, status);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetRemoteAddress.Name, status);
         return address;
+    }
+
+    /// <summary>The configuration of the WinStation of a session.</summary>
+    public async Task<WinStationConfiguration> GetConfigurationAsync(
+        int sessionId, CancellationToken cancellationToken = default)
+    {
+        var (buffer, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.GetConfigData, (uint)sessionId, cancellationToken).ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetConfigData.Name, status);
+        return WinStationConfiguration.DecodeStructure(buffer);
+    }
+
+    /// <summary>The traffic of a session.</summary>
+    /// <param name="sessionId">The session.</param>
+    /// <param name="extended">Whether to ask for <see cref="ProtocolStatus.ExtendedCounters"/> too.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    public async Task<ProtocolStatus> GetProtocolStatusAsync(
+        int sessionId, bool extended = false, CancellationToken cancellationToken = default)
+    {
+        var request = ((uint)sessionId, extended ? (ushort)1 : (ushort)0);
+        var (buffer, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.GetProtocolStatus, request, cancellationToken).ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetProtocolStatus.Name, status);
+        return ProtocolStatus.Decode(buffer);
+    }
+
+    /// <summary>The listeners that the caller may query.</summary>
+    public async Task<IReadOnlyList<Listener>> GetListenersAsync(CancellationToken cancellationToken = default)
+    {
+        var (listeners, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.GetAllListeners, 1u, cancellationToken).ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetAllListeners.Name, status);
+        return listeners ?? [];
+    }
+
+    /// <summary>The traffic of a session, and when its protocol last had input, in UTC.</summary>
+    public async Task<(ProtocolStatus Status, DateTime? LastInputTime)> GetProtocolLastInputTimeAsync(
+        int sessionId, bool extended = false, CancellationToken cancellationToken = default)
+    {
+        var request = ((uint)sessionId, extended ? (ushort)1 : (ushort)0);
+        var (buffer, time, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.GetSessionProtocolLastInputTime, request, cancellationToken)
+            .ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetSessionProtocolLastInputTime.Name, status);
+        return (ProtocolStatus.Decode(buffer), time);
+    }
+
+    /// <summary>
+    /// The certificates with which the client of a session connected: how many, and their bytes, whose format the
+    /// protocol does not give. Windows Server 2025 fails with 0x80090302 when there are none.
+    /// </summary>
+    public async Task<(uint Count, byte[] Certificates)> GetUserCertificatesAsync(
+        int sessionId, CancellationToken cancellationToken = default)
+    {
+        var (count, certificates, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.GetUserCertificates, (uint)sessionId, cancellationToken)
+            .ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.GetUserCertificates.Name, status);
+        return (count, certificates ?? []);
+    }
+
+    /// <summary>Data that the protocol driver of a session has. The largest answer is 8192 bytes.</summary>
+    /// <remarks>
+    /// Windows Server 2025 has <see cref="SessionDataType.DriverConfiguration"/> and
+    /// <see cref="SessionDataType.DeviceId"/>. It answers 0x80070057 for <see cref="SessionDataType.License"/>, and
+    /// <c>E_NOTIMPL</c> (0x80004001) for the others.
+    /// </remarks>
+    /// <param name="sessionId">The session.</param>
+    /// <param name="type">What to ask for.</param>
+    /// <param name="input">
+    /// For <see cref="SessionDataType.VirtualChannel"/>, the name of the channel. The protocol does not give its
+    /// encoding.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    public async Task<byte[]> QuerySessionDataAsync(
+        int sessionId, SessionDataType type, byte[]? input = null, CancellationToken cancellationToken = default)
+    {
+        var request = ((uint)sessionId, (ushort)type, input, RemoteConnectionManager.MaxSessionData);
+        var (data, length, _, status) = await Rpc
+            .CallAsync(RemoteConnectionManager.QuerySessionData, request, cancellationToken).ConfigureAwait(false);
+        TerminalServicesTypes.ThrowIfFailed(RemoteConnectionManager.QuerySessionData.Name, status);
+        return data.Items.Length == length
+            ? data.Items
+            : throw new WireFormatException($"a length of {length} for {data.Items.Length} bytes");
     }
 }

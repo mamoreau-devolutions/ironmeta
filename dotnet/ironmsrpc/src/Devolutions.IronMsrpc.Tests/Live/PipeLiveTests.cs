@@ -1,3 +1,4 @@
+using System.Net;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Registry;
@@ -201,12 +202,12 @@ public class PipeLiveTests
             var details = await client.GetSessionClientAsync(session.Session.Id);
             Assert.DoesNotContain('\0', details.ComputerName);
             Assert.DoesNotContain('\0', details.UserName);
-            _ = await client.GetLastInputTimeAsync(session.Session.Id);
             if (session.Session.State == SessionState.Active)
             {
+                _ = await client.GetLastInputTimeAsync(session.Session.Id);
                 Assert.NotEmpty(details.ComputerName);
                 Assert.NotEmpty(details.Address);
-                Assert.NotEqual(0, (await client.GetRemoteAddressAsync(session.Session.Id)).Port);
+                Assert.NotEqual(IPAddress.Any, (await client.GetRemoteAddressAsync(session.Session.Id)).Address);
             }
         }
     }

@@ -12,7 +12,7 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | done: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy) |
 | `Devolutions.IronMsrpc.NamedPipes` | `ironmsrpc-async`, `ironmsrpc-tokio` (feature `smb`) | done: calls over the named pipes of [ironsmb](../ironsmb/README.md) |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`) |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`: all of MS-TSTS, that is sessions, their enumeration and notifications, connections, listeners, virtual IP addresses, shadowing and the legacy `IcaApi` with its typed information classes; and `InterfaceOperations`, the operations that read and those that act, for the rules of a proxy), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`) |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
@@ -24,10 +24,18 @@ dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotn
 
 Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
 `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. Those of `Services` also need
-`IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP.
+`IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP. The one of `TerminalServices` that
+disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
+session that was opened for it.
 
 The tests of the server with the Rust client run when `IRONMSRPC_TEST_RUST_CLIENT` has the path of its program, which
-`cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`.
+`cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`. The one of `ServerSessions` does with
+`IRONMSRPC_TEST_RUST_SESSIONS`, for `cargo build -p ironmsrpc-tsts --example sessions`.
+
+## Planned scope
+
+The same as [in Rust](../../ironmsrpc/README.md#planned-scope): what is missing there is missing here, but for the sign-in as
+the current Windows user, which C# has.
 
 ## Calling a server
 

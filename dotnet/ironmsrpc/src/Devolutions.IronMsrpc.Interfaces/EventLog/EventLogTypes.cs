@@ -227,7 +227,7 @@ public sealed record EventLogRecord
             Category = BinaryPrimitives.ReadUInt16LittleEndian(record[28..]),
             SourceName = names.ElementAtOrDefault(0) ?? "",
             ComputerName = names.ElementAtOrDefault(1) ?? "",
-            UserSid = ReadSid(sid),
+            UserSid = WindowsTypes.ParseSid(sid),
             Strings = strings,
             Data = data.ToArray(),
         };
@@ -265,29 +265,6 @@ public sealed record EventLogRecord
         }
 
         return texts;
-    }
-
-    /// <summary>A binary SID; null when there is none, or it is cut.</summary>
-    private static RpcSid? ReadSid(ReadOnlySpan<byte> bytes)
-    {
-        if (bytes.Length < 8 || bytes.Length < 8 + (4 * bytes[1]))
-        {
-            return null;
-        }
-
-        var parts = new uint[bytes[1]];
-        for (var i = 0; i < parts.Length; i++)
-        {
-            parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(8 + (4 * i))..]);
-        }
-
-        return new RpcSid
-        {
-            Revision = bytes[0],
-            SubAuthorityCount = bytes[1],
-            IdentifierAuthority = bytes[2..8].ToArray(),
-            SubAuthority = parts,
-        };
     }
 }
 
