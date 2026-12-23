@@ -157,6 +157,19 @@ impl Repository {
         self.instances.entry(normalize(namespace)).or_default().push(instance);
     }
 
+    /// Adds `instance`, in the place of the one that has the same keys if there is one. The class has declared keys.
+    pub fn replace(&mut self, namespace: &str, instance: Instance) {
+        let class = instance.class_name.clone().unwrap_or_default();
+        let keys = self.keys(namespace, &class).iter();
+        let selectors: Vec<_> = keys
+            .filter_map(|key| Some((key.clone(), instance.text(key)?.to_owned())))
+            .collect();
+        if !selectors.is_empty() {
+            self.remove(namespace, &class, &selectors);
+        }
+        self.add(namespace, instance);
+    }
+
     /// Declares the key properties of `class`, which make the selectors of the references `Create` returns.
     pub fn set_keys(&mut self, namespace: &str, class: &str, keys: &[&str]) {
         self.keys.insert(

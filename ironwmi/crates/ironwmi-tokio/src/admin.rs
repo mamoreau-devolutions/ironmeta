@@ -166,9 +166,9 @@ impl Registry<'_> {
 }
 
 /// The output of a method, unless its `ReturnValue` is an error.
-fn check(method: &str, output: Option<InstanceType>) -> Result<InstanceType> {
+pub(crate) fn check(method: &str, output: Option<InstanceType>) -> Result<InstanceType> {
     let output = output.ok_or_else(|| protocol("a method without output"))?;
-    match output.get("ReturnValue").and_then(CimValue::as_i64) {
+    match return_value(&output) {
         Some(0) => Ok(output),
         // Some methods return an HRESULT as a signed number.
         Some(code) => Err(Error::Method {
@@ -177,6 +177,10 @@ fn check(method: &str, output: Option<InstanceType>) -> Result<InstanceType> {
         }),
         None => Err(protocol("a method without ReturnValue")),
     }
+}
+
+pub(crate) fn return_value(output: &InstanceType) -> Option<i64> {
+    output.get("ReturnValue").and_then(CimValue::as_i64)
 }
 
 fn items(value: Option<&CimValue>) -> &[CimValue] {
@@ -193,6 +197,6 @@ fn texts(value: Option<&CimValue>) -> Vec<String> {
         .collect()
 }
 
-fn protocol(message: &str) -> Error {
+pub(crate) fn protocol(message: &str) -> Error {
     Error::Wmi(ironwmi_connector::Error::Protocol(message.to_owned()))
 }

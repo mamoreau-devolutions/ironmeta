@@ -40,6 +40,7 @@
   <!-- The Rust test vectors, linked, not copied. -->
   <ItemGroup>
     <None Include="..\..\..\..\ironwmi\crates\ironwmi-wmio\tests\vectors\*.bin" LinkBase="vectors\wmio" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\..\..\ironwmi\crates\ironwmi-wmio\tests\vectors\*.xml" LinkBase="vectors\wmio" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

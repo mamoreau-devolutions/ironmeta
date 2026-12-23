@@ -16,6 +16,8 @@ pub enum Error {
     Property(ironwmi_wmio::PropertyError),
     /// A method ran and returned an error: `code` is its `ReturnValue`.
     Method { method: String, code: u32 },
+    /// A job that a method started failed, or was cancelled.
+    Job(crate::jobs::JobStatus),
     /// A socket failed (WinRM).
     Io(std::io::Error),
     /// The server did not answer a request in time.
@@ -46,6 +48,8 @@ impl Error {
             Self::Wmi(_) => hresult::INVALID_DATA,
             Self::Property(_) => hresult::INVALID_ARGUMENT,
             Self::Method { code, .. } => hresult::from_win32(*code),
+            Self::Job(job) if job.error_code != 0 => hresult::from_win32(u32::from(job.error_code)),
+            Self::Job(_) => 0x8000_4005,
             Self::Io(e) => io_hresult(e),
             Self::Timeout(_) => hresult::TIMEOUT,
             #[cfg(feature = "winrm")]
@@ -100,6 +104,11 @@ impl fmt::Display for Error {
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
             Self::Method { method, code } => write!(f, "{method} returned {code}"),
+            Self::Job(job) => {
+                let reason = Some(job.error_description.as_str()).filter(|reason| !reason.is_empty());
+                let reason = reason.unwrap_or("the job did not complete");
+                write!(f, "{reason} (state {}, error {})", job.state, job.error_code)
+            }
             Self::Io(e) => write!(f, "I/O: {e}"),
             Self::Timeout(e) => write!(f, "I/O: {e}"),
             #[cfg(feature = "winrm")]
@@ -116,7 +125,7 @@ impl std::error::Error for Error {
             Self::Rpc(e) => Some(e),
             Self::Wmi(e) => Some(e),
             Self::Property(e) => Some(e),
-            Self::Method { .. } => None,
+            Self::Method { .. } | Self::Job(_) => None,
             Self::Io(e) => Some(e),
             Self::Timeout(_) => None,
             #[cfg(feature = "winrm")]

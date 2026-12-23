@@ -69,6 +69,27 @@ public sealed class Repository
         }
     }
 
+    /// <summary>
+    /// Adds an instance, in the place of the one that has the same keys if there is one. The class has declared keys.
+    /// </summary>
+    public void Replace(string ns, Instance instance)
+    {
+        ArgumentNullException.ThrowIfNull(ns);
+        ArgumentNullException.ThrowIfNull(instance);
+        var className = instance.ClassName ?? "";
+        List<(string Name, string Value)> selectors =
+            [.. Keys(ns, className).Where(key => instance.Text(key) is not null).Select(key => (key, instance.Text(key)!))];
+        lock (_lock)
+        {
+            if (selectors.Count > 0)
+            {
+                Remove(ns, className, selectors);
+            }
+
+            Add(ns, instance);
+        }
+    }
+
     /// <summary>Declares the key properties of a class: they name the instance that a <c>Create</c> makes.</summary>
     public void SetKeys(string ns, string className, params string[] keys)
     {

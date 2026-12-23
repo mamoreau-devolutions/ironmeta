@@ -16,8 +16,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- Methods that return a job: wait for it, with its progress, its error and cancellation
-- Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
 - HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
@@ -89,6 +87,11 @@ foreach (var name in await registry.GetKeysAsync(RegistryHive.LocalMachine, @"SO
 
 await client.ShutDownAsync(WmiShutdown.Restart);
 ```
+
+`InvokeAndWaitAsync` calls a method and waits for the job that it may give, with its progress; cancelling the call ends the
+job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to start and stop virtual machines and to make, apply,
+rename and delete their checkpoints. It is written from the classes of Windows and not tried on virtual machines yet.
+`InstanceType.ToCimXml` gives an instance as text, which some methods take.
 
 With `UseCurrentUser`, a client is of the user of the thread that makes it, also on the connections it opens later.
 

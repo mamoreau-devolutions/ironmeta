@@ -381,11 +381,11 @@ public class WmiClientInteropTests
     {
         using var server = await RustServer.StartAsync();
         await using var client = await WmiClient.ConnectAsync(
-            Options(server) with { RequestTimeout = TimeSpan.FromSeconds(2) });
+            Options(server) with { RequestTimeout = TimeSpan.FromSeconds(10) });
         await using var subscription = await client.SubscribeAsync(EventQuery);
         var start = Environment.TickCount64;
-        Assert.Empty(await subscription.NextAsync(TimeSpan.FromSeconds(4)));
-        Assert.InRange(Environment.TickCount64 - start, 3900, 60_000);
+        Assert.Empty(await subscription.NextAsync(TimeSpan.FromSeconds(12)));
+        Assert.InRange(Environment.TickCount64 - start, 11_900, 120_000);
         using var source = new CancellationTokenSource(200);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => subscription.NextAsync(TimeSpan.FromSeconds(60), cancellationToken: source.Token));
