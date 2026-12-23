@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Devolutions.IronMeta.Common.Tests;
 
+[Collection(NativeHttpTests.Name)]
 public sealed class ClientAccountsTests
 {
     [Theory]
@@ -63,6 +64,11 @@ public sealed class ClientAccountsTests
     [InlineData("alice@example.com", "alice", "example.com", true)]
     [InlineData("alice@example.com", "alice@example.com", "", true)]
     [InlineData("alice@example.com", "alice", "", true)]
+    [InlineData(@"example.com\alice", "alice@example.com", "", true)]
+    [InlineData("alice", "alice@example.com", "", true)]
+    [InlineData(@"other.com\alice", "alice@example.com", "", false)]
+    [InlineData("alice@other.com", "alice@example.com", "", false)]
+    [InlineData(@"example.com\bob", "alice@example.com", "", false)]
     [InlineData(@"OTHER\alice", "alice", "EXAMPLE", false)]
     [InlineData("alice@other.com", "alice", "example.com", false)]
     [InlineData(@"EXAMPLE\bob", "alice", "EXAMPLE", false)]
@@ -71,6 +77,33 @@ public sealed class ClientAccountsTests
     [InlineData("@example.com", "", "example.com", false)]
     public void MatchesNtlmClients(string name, string user, string domain, bool expected) =>
         Assert.Equal(expected, ClientAccounts.IsNtlmClient(name, new NetworkCredential(user, "x", domain)));
+
+    /// <summary>Two accounts can have the same user name. Which one comes first in the list does not matter.</summary>
+    [Theory]
+    [InlineData("", "without", true)]
+    [InlineData("", "without", false)]
+    [InlineData("EXAMPLE", "with", true)]
+    [InlineData("EXAMPLE", "with", false)]
+    [InlineData("OTHER", "without", true)]
+    public async Task PrefersTheAccountThatSaysAsMuchAsTheClient(string domain, string password, bool isFirst)
+    {
+        List<NetworkCredential> accounts = [new("alice", "without"), new("alice", "with", "EXAMPLE")];
+        if (!isFirst)
+        {
+            accounts.Reverse();
+        }
+
+        var options = new ServerSecurityOptions { Package = SecurityPackage.Ntlm, Accounts = accounts };
+        using var client = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = SecurityPackage.Ntlm,
+            Credential = new NetworkCredential("alice", password, domain),
+            TargetName = "host/server.example.com",
+        });
+        using var server = SecurityContext.CreateServer(options);
+        await SecurityContextTests.AuthenticateAsync(client, server);
+        Assert.Equal(password, ClientAccounts.Find(server, options)!.Password);
+    }
 
     /// <summary>Real contexts, of both mechanisms, for the accounts of a server.</summary>
     [Fact]
@@ -92,7 +125,7 @@ public sealed class ClientAccountsTests
                 Package = package,
                 Credential = TestKdc.Client,
                 TargetName = kdc.Service.ServicePrincipalName,
-                KdcUrl = kdc.Url,
+                KdcUrl = kdc.MemoryUrl,
             });
             using var server = SecurityContext.CreateServer(options);
             Assert.Throws<InvalidOperationException>(() => ClientAccounts.Find(server, options));

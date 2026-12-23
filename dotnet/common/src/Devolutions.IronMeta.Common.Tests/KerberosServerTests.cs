@@ -1,11 +1,14 @@
+using System.Collections.Concurrent;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Devolutions.IronMeta.Security;
 using Xunit;
 
 namespace Devolutions.IronMeta.Common.Tests;
 
-/// <summary>Our Kerberos client against our server, with tickets of a KDC on this machine.</summary>
+/// <summary>Our Kerberos client against our server, with tickets of a KDC in memory.</summary>
+[Collection(NativeHttpTests.Name)]
 public sealed class KerberosServerTests
 {
     internal static readonly byte[] s_binding = Encoding.ASCII.GetBytes("tls-server-end-point:0123456789abcdef");
@@ -362,23 +365,77 @@ public sealed class KerberosServerTests
             Account = new NetworkCredential(user, "x"),
         }));
 
-    /// <summary>
-    /// The first token of a client, with a ticket. When the KDC takes too long, as on a busy machine, Negotiate offers NTLM
-    /// instead: that is another client, and no failure.
-    /// </summary>
-    private static async Task<ReadOnlyMemory<byte>> TicketAsync(TestKdc kdc, SecurityPackage package)
+    /// <summary>The KDC of a context may be slow, and the threads of the pool are few: a step has its own.</summary>
+    [Fact]
+    public async Task AStepWaitsOnItsOwnThread()
     {
-        for (var attempt = 0; attempt < 5; attempt++)
+        var isOfThePool = true;
+        await using var kdc = new TestKdc
         {
-            using var client = Client(kdc, package);
-            var token = (await client.StepAsync(default)).Token;
-            if (token.Span.IndexOf("NTLMSSP"u8) < 0)
+            Altering = reply =>
             {
-                return token;
+                isOfThePool = Thread.CurrentThread.IsThreadPoolThread;
+                return reply;
+            },
+        };
+        using var client = Client(kdc, SecurityPackage.Kerberos);
+        _ = await client.StepAsync(default);
+        Assert.False(isOfThePool);
+    }
+
+    /// <summary>The native call of a cancelled step goes on, and its failure is nobody's concern.</summary>
+    [Fact]
+    public async Task ACancelledStepFailsInSilence()
+    {
+        var unobserved = new ConcurrentQueue<Exception>();
+        void Report(object? sender, UnobservedTaskExceptionEventArgs e) => unobserved.Enqueue(e.Exception);
+        TaskScheduler.UnobservedTaskException += Report;
+        try
+        {
+            await CancelAsync();
+            for (var i = 0; i < 20 && unobserved.IsEmpty; i++)
+            {
+                await Task.Delay(20);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
             }
         }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Report;
+        }
 
-        throw new TimeoutException("the test KDC did not answer in time");
+        Assert.DoesNotContain(unobserved, static error => error.GetBaseException() is SecurityContextException);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static async Task CancelAsync()
+        {
+            var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var answer = new ManualResetEventSlim();
+            await using var kdc = new TestKdc
+            {
+                Altering = _ =>
+                {
+                    asked.SetResult();
+                    answer.Wait();
+                    throw new IOException();
+                },
+            };
+            using var source = new CancellationTokenSource();
+            using var client = Client(kdc, SecurityPackage.Kerberos);
+            var step = client.StepAsync(default, source.Token).AsTask();
+            await asked.Task;
+            await source.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step);
+            answer.Set();
+        }
+    }
+
+    /// <summary>The first token of a client, with a ticket.</summary>
+    private static async Task<ReadOnlyMemory<byte>> TicketAsync(TestKdc kdc, SecurityPackage package)
+    {
+        using var client = Client(kdc, package);
+        return (await client.StepAsync(default)).Token;
     }
 
     private static ISecurityContext Client(
@@ -393,7 +450,7 @@ public sealed class KerberosServerTests
             Package = package,
             Credential = TestKdc.Client,
             TargetName = "host/server.example.com",
-            KdcUrl = kdc.Url,
+            KdcUrl = kdc.MemoryUrl,
             DceStyle = dceStyle,
             ChannelBinding = binding,
             Sign = sign,

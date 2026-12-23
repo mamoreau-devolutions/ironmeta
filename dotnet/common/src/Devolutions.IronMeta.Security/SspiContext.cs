@@ -22,7 +22,7 @@ internal abstract class SspiContext : ISecurityContext
 
     private bool _failed;
     private int _busy;
-    private bool _disposed;
+    private volatile bool _disposed;
     private SecuritySizes _sizes;
     private ulong? _receivedSequence;
     private string? _packageName;
@@ -132,11 +132,7 @@ internal abstract class SspiContext : ISecurityContext
         SecurityStep step;
         if (MayBlock)
         {
-            // The native call may outlive the caller's buffer when it is cancelled.
-            var input = token.ToArray();
-            step = await Task.Run(() => Step(input), CancellationToken.None)
-                .WaitAsync(cancellationToken)
-                .ConfigureAwait(false);
+            step = await StepApartAsync(token, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -154,6 +150,39 @@ internal abstract class SspiContext : ISecurityContext
         _failed = false;
         Volatile.Write(ref _busy, 0);
         return step;
+    }
+
+    /// <summary>
+    /// A step on a thread of its own: it blocks for as long as the KDC takes, and those of the pool may be few.
+    /// </summary>
+    private async Task<SecurityStep> StepApartAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
+    {
+        // The native call may outlive the caller's buffer when it is cancelled.
+        var input = token.ToArray();
+        var step = Task.Factory.StartNew(
+            () => Step(input),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+            TaskScheduler.Default);
+        try
+        {
+            return await step.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Nobody waits for it anymore: observed, so that nothing reports its failure.
+            _ = step.ContinueWith(
+                static abandoned => abandoned.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            throw;
+        }
+        catch (Exception exception) when (_disposed && exception is not ObjectDisposedException)
+        {
+            // Such as that of an exchange with the KDC, which disposing ends.
+            throw new ObjectDisposedException("the security context was disposed during the authentication", exception);
+        }
     }
 
     public byte[] GetSessionKey()

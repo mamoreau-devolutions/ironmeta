@@ -384,6 +384,59 @@ public sealed class WebSocketTests
         }
     }
 
+    /// <summary>A client always has a read in progress. Its last write needs the other side's answer to the close all the same.</summary>
+    [Fact]
+    public async Task DisposingDuringAReadWaitsForTheOtherSide()
+    {
+        var webSocket = new ScriptedWebSocket();
+        var stream = new WebSocketTunnelStream(webSocket);
+        var reading = stream.ReadAsync(new byte[1]).AsTask();
+        await stream.WriteAsync(new byte[] { 1 });
+        var disposing = stream.DisposeAsync().AsTask();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => reading.WaitAsync(s_patience));
+        await webSocket.CloseSent.WaitAsync(s_patience);
+        Assert.False(webSocket.IsDisposed);
+        webSocket.CloseFromTheOtherSide();
+        await disposing.WaitAsync(s_patience);
+        Assert.True(webSocket.IsDisposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => _ = await stream.ReadAsync(new byte[1]));
+    }
+
+    [Fact]
+    public async Task ACancelledWriteIsACancellation()
+    {
+        using var source = new CancellationTokenSource();
+        await using var stream = new WebSocketTunnelStream(new ScriptedWebSocket
+        {
+            Sending = _ =>
+            {
+                // What a WebSocket throws depends on where the cancellation finds it.
+                source.Cancel();
+                throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);
+            },
+        });
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await stream.WriteAsync(new byte[1], source.Token));
+        Assert.Equal(source.Token, error.CancellationToken);
+    }
+
+    [Fact]
+    public void ASynchronousWriteKeepsNoCopy()
+    {
+        ArraySegment<byte> sent = default;
+        using var stream = new WebSocketTunnelStream(new ScriptedWebSocket
+        {
+            Sending = data =>
+            {
+                sent = data;
+                Assert.Equal("secret"u8.ToArray(), data.ToArray());
+                return Task.CompletedTask;
+            },
+        });
+        stream.Write("secret"u8);
+        Assert.Equal(new byte[6], sent.ToArray());
+    }
+
     private static async Task<Stream> ConnectAsync(
         Uri url, WebSocketConnectorOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -406,10 +459,41 @@ public sealed class WebSocketTests
         return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pkcs12), null);
     }
 
-    /// <summary>One that takes everything, and answers nothing but a close.</summary>
-    private sealed class IdleWebSocket : WebSocket
+    /// <summary>One whose other side does what the test says.</summary>
+    private sealed class ScriptedWebSocket : IdleWebSocket
     {
-        private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _closeSent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Func<ArraySegment<byte>, Task> Sending { get; init; } = _ => Task.CompletedTask;
+
+        internal Task CloseSent => _closeSent.Task;
+
+        internal bool IsDisposed { get; private set; }
+
+        internal void CloseFromTheOtherSide() => Closed.TrySetResult();
+
+        public override Task CloseOutputAsync(
+            WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _closeSent.TrySetResult();
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+            IsDisposed = true;
+            Closed.TrySetException(new ObjectDisposedException(null));
+        }
+
+        public override Task SendAsync(
+            ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken) =>
+            Sending(buffer);
+    }
+
+    /// <summary>One that takes everything, and answers nothing but a close.</summary>
+    private class IdleWebSocket : WebSocket
+    {
+        protected TaskCompletionSource Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public override WebSocketCloseStatus? CloseStatus => WebSocketCloseStatus.NormalClosure;
 
@@ -430,7 +514,7 @@ public sealed class WebSocketTests
         public override Task CloseOutputAsync(
             WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
         {
-            _closed.TrySetResult();
+            Closed.TrySetResult();
             return Task.CompletedTask;
         }
 
@@ -441,7 +525,7 @@ public sealed class WebSocketTests
         public override async Task<WebSocketReceiveResult> ReceiveAsync(
             ArraySegment<byte> buffer, CancellationToken cancellationToken)
         {
-            await _closed.Task;
+            await Closed.Task;
             return new WebSocketReceiveResult(0, WebSocketMessageType.Close, true);
         }
 

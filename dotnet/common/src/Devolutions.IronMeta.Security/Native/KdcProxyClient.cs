@@ -1,3 +1,4 @@
+using System.Formats.Asn1;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
@@ -28,8 +29,13 @@ internal sealed class KdcProxyClient : IDisposable
 
     private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(30);
     private static readonly object s_lock = new();
-    private static readonly Lazy<HttpClient> s_system =
-        new(() => new HttpClient { Timeout = s_timeout, MaxResponseContentBufferSize = MaxReplySize });
+
+    /// <summary>For contexts of any user, so without cookies, which the library does not keep either.</summary>
+    private static readonly Lazy<HttpClient> s_system = new(() => new HttpClient(new SocketsHttpHandler { UseCookies = false })
+    {
+        Timeout = s_timeout,
+        MaxResponseContentBufferSize = MaxReplySize,
+    });
 
     private static int s_running;
 
@@ -139,8 +145,28 @@ internal sealed class KdcProxyClient : IDisposable
                     $"the KDC proxy answered with HTTP {(int)response.StatusCode}", null, response.StatusCode);
             }
 
-            return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+            var reply = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+            return IsReply(reply)
+                ? reply
+                : throw new InvalidDataException("the KDC proxy answered with something else than a Kerberos message");
         }).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Whether this is a KDC-PROXY-MESSAGE (MS-KKDCP 2.2.2) with a message in it, which has its length before it. Others, such
+    /// as the page of a portal, would pass for a mistake of the server that the client authenticates to.
+    /// </summary>
+    private static bool IsReply(byte[] reply)
+    {
+        try
+        {
+            var message = new AsnReader(reply, AsnEncodingRules.BER).ReadSequence();
+            return NegotiationToken.Enter(message, 0)?.ReadOctetString().Length > sizeof(uint);
+        }
+        catch (AsnContentException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>A chain that the system does not trust may lead to our authorities; any other fault stays one.</summary>
     private bool Validate(X509Certificate? certificate, X509Chain? sent, SslPolicyErrors errors)

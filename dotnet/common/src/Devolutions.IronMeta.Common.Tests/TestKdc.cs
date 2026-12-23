@@ -16,7 +16,7 @@ namespace Devolutions.IronMeta.Common.Tests;
 /// <remarks>
 /// The tests of other projects also compile this file, with those of <c>Devolutions.IronMeta.Security</c> that it needs.
 /// </remarks>
-internal sealed class TestKdc : IAsyncDisposable
+internal sealed partial class TestKdc : IAsyncDisposable
 {
     internal const string Realm = "EXAMPLE.COM";
 
@@ -62,8 +62,12 @@ internal sealed class TestKdc : IAsyncDisposable
     /// <summary>Added to the start and the end of the service's tickets.</summary>
     internal TimeSpan TicketShift { get; init; }
 
+    /// <summary>For the other part of this class, in tests that have it.</summary>
+    partial void Forget();
+
     public async ValueTask DisposeAsync()
     {
+        Forget();
         _isStopping = true;
         _listener.Stop();
         await _serving;
@@ -92,13 +96,20 @@ internal sealed class TestKdc : IAsyncDisposable
                 var request = new byte[BinaryPrimitives.ReadInt32BigEndian(length)];
                 await stream.ReadExactlyAsync(request);
                 var reply = Answer(request);
-                BinaryPrimitives.WriteInt32BigEndian(length, reply.Length);
-                await stream.WriteAsync((byte[])[.. length, .. reply]);
+                await stream.WriteAsync(Frame(reply));
             }
             catch (IOException)
             {
             }
         }
+    }
+
+    private static byte[] Frame(byte[] message)
+    {
+        var framed = new byte[4 + message.Length];
+        BinaryPrimitives.WriteInt32BigEndian(framed, message.Length);
+        message.CopyTo(framed, 4);
+        return framed;
     }
 
     private byte[] Answer(byte[] request)

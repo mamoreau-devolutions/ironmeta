@@ -34,11 +34,24 @@ public static class ClientAccounts
 
         return context.PackageName switch
         {
-            "NTLM" => options.Accounts.FirstOrDefault(account => IsNtlmClient(name, account)),
+            "NTLM" => FindNtlm(name, options.Accounts),
             "Kerberos" when options.KerberosKey is { Realm: var realm } => options.Accounts.FirstOrDefault(
                 account => IsKerberosClient(name, account, realm, options.NetBiosDomainName)),
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// The account that the name a client gave to NTLM means. Several can match when one of them has no domain: the one that
+    /// says as much as the client does comes first. The server's context checks the password of the same one.
+    /// </summary>
+    internal static NetworkCredential? FindNtlm(string name, IReadOnlyList<NetworkCredential> accounts)
+    {
+        var hasDomain = HasDomain(Split(name));
+        return accounts.FirstOrDefault(account => HasDomain(Split(account)) == hasDomain && IsNtlmClient(name, account))
+            ?? accounts.FirstOrDefault(account => IsNtlmClient(name, account));
+
+        static bool HasDomain((string User, string Domain) name) => SplitPrincipal(name).Domain.Length != 0;
     }
 
     /// <summary>Whether the client that a Kerberos ticket names is this account.</summary>
@@ -92,23 +105,16 @@ public static class ClientAccounts
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(account);
-        var (user, domain) = Split(name);
-        var (accountUser, accountDomain) = Split(account);
-        if (user.Length == 0)
-        {
-            return false;
-        }
+        var client = Split(name);
+        var other = Split(account);
 
-        if (Same(user, accountUser))
-        {
-            return domain.Length == 0 || accountDomain.Length == 0 || Same(domain, accountDomain);
-        }
+        // As they are, since a user name may have an '@' next to a domain, then with a user@domain of either side split.
+        return Match(client, other) || Match(SplitPrincipal(client), SplitPrincipal(other));
 
-        var separator = user.LastIndexOf('@');
-        return domain.Length == 0
-            && separator > 0
-            && Same(user[..separator], accountUser)
-            && (accountDomain.Length == 0 || Same(user[(separator + 1)..], accountDomain));
+        static bool Match((string User, string Domain) client, (string User, string Domain) account) =>
+            client.User.Length != 0
+            && Same(client.User, account.User)
+            && (client.Domain.Length == 0 || account.Domain.Length == 0 || Same(client.Domain, account.Domain));
     }
 
     private static (string User, string Domain) Split(NetworkCredential account) =>
@@ -118,6 +124,15 @@ public static class ClientAccounts
     {
         var separator = name.IndexOf('\\', StringComparison.Ordinal);
         return separator < 0 ? (name, string.Empty) : (name[(separator + 1)..], name[..separator]);
+    }
+
+    /// <summary>Also splits <c>user@domain</c>, when there is no other domain.</summary>
+    private static (string User, string Domain) SplitPrincipal((string User, string Domain) name)
+    {
+        var separator = name.User.LastIndexOf('@');
+        return name.Domain.Length != 0 || separator <= 0
+            ? name
+            : (name.User[..separator], name.User[(separator + 1)..]);
     }
 
     private static bool Same(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);

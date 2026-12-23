@@ -26,6 +26,8 @@ public sealed class WebSocketTunnelStream : Stream
     private readonly WebSocket _webSocket;
     private readonly IDisposable? _owner;
     private readonly SemaphoreSlim _sending = new(1, 1);
+    private readonly SemaphoreSlim _reading = new(1, 1);
+    private readonly CancellationTokenSource _disposing = new();
     private readonly byte[] _buffer = new byte[ReceiveSize];
     private ReadOnlyMemory<byte> _available;
 
@@ -35,7 +37,6 @@ public sealed class WebSocketTunnelStream : Stream
     /// </summary>
     private Task<int>? _receiving;
 
-    private int _isReading;
     private int _isDisposed;
 
     /// <summary>Takes over an open WebSocket, of a client or of a server, and closes it at the end.</summary>
@@ -74,8 +75,9 @@ public sealed class WebSocketTunnelStream : Stream
             return 0;
         }
 
-        if (Interlocked.Exchange(ref _isReading, 1) != 0)
+        if (!_reading.Wait(0, CancellationToken.None))
         {
+            ThrowIfDisposed();
             throw new InvalidOperationException("another read is in progress");
         }
 
@@ -84,7 +86,7 @@ public sealed class WebSocketTunnelStream : Stream
             if (_available.IsEmpty)
             {
                 _receiving ??= ReceiveAsync();
-                var received = await _receiving.WaitAsync(cancellationToken).ConfigureAwait(false);
+                var received = await WaitAsync(_receiving, cancellationToken).ConfigureAwait(false);
                 if (received == 0)
                 {
                     return 0;
@@ -105,7 +107,7 @@ public sealed class WebSocketTunnelStream : Stream
         }
         finally
         {
-            Volatile.Write(ref _isReading, 0);
+            _reading.Release();
         }
     }
 
@@ -126,8 +128,9 @@ public sealed class WebSocketTunnelStream : Stream
                 buffer = buffer[message.Length..];
             }
         }
-        catch (Exception exception) when (IsBroken(exception) && !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (IsBroken(exception))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ThrowIfDisposed();
             throw new WebSocketTunnelException("the tunnel is closed", exception);
         }
@@ -170,7 +173,18 @@ public sealed class WebSocketTunnelStream : Stream
     public override void Write(byte[] buffer, int offset, int count) =>
         WriteAsync(buffer, offset, count, CancellationToken.None).GetAwaiter().GetResult();
 
-    public override void Write(ReadOnlySpan<byte> buffer) => Write(buffer.ToArray(), 0, buffer.Length);
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        var copy = buffer.ToArray();
+        try
+        {
+            Write(copy, 0, copy.Length);
+        }
+        finally
+        {
+            copy.AsSpan().Clear();
+        }
+    }
 
     // The base class does not let a read and a write run at the same time in this form.
     public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state) =>
@@ -223,6 +237,8 @@ public sealed class WebSocketTunnelStream : Stream
         var isSending = false;
         try
         {
+            // A read in progress fails now, and leaves what it waited for to the end of this.
+            await _disposing.CancelAsync().ConfigureAwait(false);
             await _sending.WaitAsync(timeout.Token).ConfigureAwait(false);
             isSending = true;
             if (_webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
@@ -233,12 +249,11 @@ public sealed class WebSocketTunnelStream : Stream
             }
 
             // Closing a socket with unread data resets it, and what is still on its way to the other side is lost.
-            if (Interlocked.Exchange(ref _isReading, 1) == 0)
+            // Never released: nobody else reads anymore.
+            await _reading.WaitAsync(timeout.Token).ConfigureAwait(false);
+            while (await (_receiving ??= ReceiveAsync()).WaitAsync(timeout.Token).ConfigureAwait(false) != 0)
             {
-                while (await (_receiving ??= ReceiveAsync()).WaitAsync(timeout.Token).ConfigureAwait(false) != 0)
-                {
-                    _receiving = null;
-                }
+                _receiving = null;
             }
         }
         catch (Exception exception) when (IsBroken(exception) || exception is WebSocketTunnelException)
@@ -262,6 +277,28 @@ public sealed class WebSocketTunnelStream : Stream
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
+    }
+
+    /// <summary>Waits for data until the read is cancelled or the stream is disposed, neither of which loses any.</summary>
+    private async ValueTask<int> WaitAsync(Task<int> receiving, CancellationToken cancellationToken)
+    {
+        if (receiving.IsCompleted)
+        {
+            return await receiving.ConfigureAwait(false);
+        }
+
+        using var linked = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposing.Token)
+            : null;
+        try
+        {
+            return await receiving.WaitAsync(linked?.Token ?? _disposing.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new ObjectDisposedException(GetType().FullName);
+        }
     }
 
     private async Task<int> ReceiveAsync()

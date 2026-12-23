@@ -5,6 +5,7 @@ using Xunit;
 namespace Devolutions.IronMeta.Common.Tests;
 
 /// <summary>Our client against a Windows domain controller: see <see cref="LiveServer"/> for what enables these.</summary>
+[Collection(NativeHttpTests.Name)]
 public sealed class LiveTests
 {
     [SkippableTheory]

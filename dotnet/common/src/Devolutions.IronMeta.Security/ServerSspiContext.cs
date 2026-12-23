@@ -301,20 +301,16 @@ internal sealed class ServerSspiContext : SspiContext
             throw NoChannelBinding();
         }
 
+        // An empty name is an anonymous logon, which no account stands for.
         var client = new AccountName(_authenticate.User, _authenticate.Domain);
-        foreach (var account in _accounts)
+        if (client.User.Length == 0 || ClientAccounts.FindNtlm(client.ToString(), _accounts) is not { } account)
         {
-            // An empty name is an anonymous logon, which no account stands for.
-            if (client.User.Length != 0 && ClientAccounts.IsNtlmClient(client.ToString(), account))
-            {
-                var placeholder = _credentials;
-                _credentials = Acquire(client.User, client.Domain, account.Password);
-                placeholder.Dispose();
-                return;
-            }
+            throw new SecurityContextException(SecurityError.LogonDenied, "the client's account is not accepted here");
         }
 
-        throw new SecurityContextException(SecurityError.LogonDenied, "the client's account is not accepted here");
+        var placeholder = _credentials;
+        _credentials = Acquire(client.User, client.Domain, account.Password);
+        placeholder.Dispose();
     }
 
     /// <summary>The first steps take credentials, but do not use them: the client has not named its account yet.</summary>

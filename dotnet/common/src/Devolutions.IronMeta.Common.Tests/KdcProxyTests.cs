@@ -14,6 +14,7 @@ using Xunit;
 namespace Devolutions.IronMeta.Common.Tests;
 
 /// <summary>A KDC proxy (MS-KKDCP) on this machine, with a certificate of an authority that only the options know.</summary>
+[Collection(NativeHttpTests.Name)]
 public sealed class KdcProxyTests
 {
     private const string Token = "token-that-must-not-show";
@@ -73,6 +74,65 @@ public sealed class KdcProxyTests
         answer.SetResult();
         _ = await trusting;
         Assert.Equal(1, proxy.Requests);
+    }
+
+    /// <summary>
+    /// While one context uses its authorities, those without any share a client, but not the cookies of a proxy: they may be of
+    /// different users.
+    /// </summary>
+    [Fact]
+    public async Task KeepsNoCookies()
+    {
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var authority = new Authority();
+        await using var busy = new Proxy(authority.Issue("localhost")) { Answering = answer.Task };
+        await using var proxy = new Proxy(null);
+        var trusting = FailAsync(busy, authority.Certificates);
+        await busy.Requested.WaitAsync(s_patience);
+        _ = await FailAsync(proxy, null);
+        _ = await FailAsync(proxy, null);
+        answer.SetResult();
+        _ = await trusting;
+        Assert.Equal(2, proxy.Requests);
+        Assert.False(proxy.HasReceivedACookie);
+    }
+
+    /// <summary>Such as the page of a portal, with a status of success.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("<html>Please sign in.</html>")]
+    [InlineData("0\0")]
+    [InlineData("0\u0008\u00a0\u0006\u0004\u0004\0\0\0\0")]
+    public async Task TellsWhatIsNotAKdc(string page)
+    {
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Page = Encoding.Latin1.GetBytes(page) };
+        Assert.IsType<InvalidDataException>((await FailAsync(proxy, authority.Certificates)).InnerException);
+    }
+
+    /// <summary>A redirection would give the request, and the token of the URL, to someone else.</summary>
+    [Fact]
+    public async Task DoesNotFollowARedirection()
+    {
+        using var authority = new Authority();
+        await using var elsewhere = new Proxy(authority.Issue("localhost"));
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Location = elsewhere.Url };
+        Assert.Contains(
+            "307", (await FailAsync(proxy, authority.Certificates)).InnerException!.Message, StringComparison.Ordinal);
+        Assert.Equal(0, elsewhere.Requests);
+    }
+
+    /// <summary>Disposing ends the exchange, and the step says why.</summary>
+    [Fact]
+    public async Task DisposingEndsAStep()
+    {
+        using var authority = new Authority();
+        await using var proxy = new Proxy(authority.Issue("localhost")) { Answering = new TaskCompletionSource().Task };
+        var context = SecurityContext.CreateClient(Options(proxy, authority.Certificates));
+        var step = context.StepAsync(default).AsTask();
+        await proxy.Requested.WaitAsync(s_patience);
+        context.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => step.WaitAsync(s_patience));
     }
 
     [Fact]
@@ -222,14 +282,15 @@ public sealed class KdcProxyTests
     /// <summary>One request per connection, over TLS.</summary>
     private sealed class Proxy : IAsyncDisposable
     {
-        private readonly X509Certificate2 _certificate;
+        private readonly X509Certificate2? _certificate;
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stopping = new();
         private readonly TaskCompletionSource _requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _running;
         private int _requests;
 
-        internal Proxy(X509Certificate2 certificate)
+        /// <param name="certificate">Null for no TLS.</param>
+        internal Proxy(X509Certificate2? certificate)
         {
             _certificate = certificate;
             _listener.Start();
@@ -242,11 +303,19 @@ public sealed class KdcProxyTests
         /// <summary>What an answer waits for.</summary>
         internal Task Answering { get; init; } = Task.CompletedTask;
 
+        /// <summary>What it answers instead of a KDC's reply, with a status of success.</summary>
+        internal byte[]? Page { get; init; }
+
+        /// <summary>Where it redirects.</summary>
+        internal Uri? Location { get; init; }
+
+        internal bool HasReceivedACookie { get; private set; }
+
         internal int Requests => _requests;
 
         internal Task Requested => _requested.Task;
 
-        internal Uri Url => new($"https://localhost:{((IPEndPoint)_listener.LocalEndpoint).Port}/KdcProxy/{Token}");
+        internal Uri Url => new($"{(_certificate is null ? "http" : "https")}://localhost:{((IPEndPoint)_listener.LocalEndpoint).Port}/KdcProxy/{Token}");
 
         public async ValueTask DisposeAsync()
         {
@@ -254,7 +323,7 @@ public sealed class KdcProxyTests
             _listener.Stop();
             await _running;
             _stopping.Dispose();
-            _certificate.Dispose();
+            _certificate?.Dispose();
         }
 
         private async Task RunAsync()
@@ -279,9 +348,14 @@ public sealed class KdcProxyTests
             {
                 try
                 {
-                    await using var stream = new SslStream(connection.GetStream());
-                    await stream.AuthenticateAsServerAsync(
-                        new SslServerAuthenticationOptions { ServerCertificate = _certificate }, _stopping.Token);
+                    await using var tls = _certificate is null ? null : new SslStream(connection.GetStream());
+                    if (tls is not null)
+                    {
+                        await tls.AuthenticateAsServerAsync(
+                            new SslServerAuthenticationOptions { ServerCertificate = _certificate }, _stopping.Token);
+                    }
+
+                    Stream stream = tls is null ? connection.GetStream() : tls;
                     var header = new StringBuilder();
                     var one = new byte[1];
                     while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
@@ -293,20 +367,26 @@ public sealed class KdcProxyTests
                     const string name = "Content-Length: ";
                     var length = header.ToString().Split("\r\n").Single(
                         line => line.StartsWith(name, StringComparison.OrdinalIgnoreCase))[name.Length..];
+                    HasReceivedACookie |= header.ToString().Contains("\nCookie:", StringComparison.OrdinalIgnoreCase);
                     var body = new byte[int.Parse(length, null)];
                     await stream.ReadExactlyAsync(body, _stopping.Token);
                     Interlocked.Increment(ref _requests);
                     _requested.TrySetResult();
                     await Answering.WaitAsync(_stopping.Token);
 
-                    var reply = Kdc is null ? [] : await ForwardAsync(body);
+                    var reply = Page ?? (Kdc is null ? [] : await ForwardAsync(body));
+                    var status = Location is not null ? $"307 Temporary Redirect\r\nLocation: {Location}"
+                        : Page is null && Kdc is null ? "503 Service Unavailable" : "200 OK";
                     await stream.WriteAsync(
                         Encoding.ASCII.GetBytes(
-                            $"HTTP/1.1 {(Kdc is null ? "503 Service Unavailable" : "200 OK")}\r\nConnection: close\r\n"
+                            $"HTTP/1.1 {status}\r\nConnection: close\r\nSet-Cookie: user=alice\r\n"
                             + $"Content-Length: {reply.Length}\r\n\r\n"),
                         _stopping.Token);
                     await stream.WriteAsync(reply, _stopping.Token);
-                    await stream.ShutdownAsync();
+                    if (tls is not null)
+                    {
+                        await tls.ShutdownAsync();
+                    }
                 }
                 catch (Exception exception) when (exception is IOException or OperationCanceledException
                     or AuthenticationException)

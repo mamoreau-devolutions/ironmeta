@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Devolutions.IronMeta.Common.Tests;
 
+[Collection(NativeHttpTests.Name)]
 public sealed class DpapiNgTests
 {
     private const string Sid = "S-1-5-21-1-2-3-500";

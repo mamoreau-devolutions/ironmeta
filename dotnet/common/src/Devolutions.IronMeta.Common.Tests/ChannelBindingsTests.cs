@@ -65,12 +65,35 @@ public sealed class ChannelBindingsTests
     [Theory]
     [InlineData("1.2.840.113549.1.1.15")]
     [InlineData("1.2.840.113549.1.1.16")]
+    [InlineData("2.16.840.1.101.3.4.3.1")]
+    [InlineData("2.16.840.1.101.3.4.3.5")]
+    [InlineData("2.16.840.1.101.3.4.3.8")]
     [InlineData("2.16.840.1.101.3.4.3.9")]
     [InlineData("2.16.840.1.101.3.4.3.11")]
     [InlineData("2.16.840.1.101.3.4.3.16")]
     [InlineData("1.2.840.113549.1.1.10", "2.16.840.1.101.3.4.2.6")]
     [InlineData("1.2.840.113549.1.1.10", "2.16.840.1.101.3.4.2.9")]
     public void RefusesTheHashFunctionsThatItDoesNotHave(string signature, string? hash = null)
+    {
+        var certificate = Unsigned(signature, hash);
+        Assert.Throws<NotSupportedException>(() => ChannelBindings.TlsServerEndPoint(certificate));
+    }
+
+    /// <summary>DSA, from SHA-256 to SHA-512, then Ed25519 and Ed448, which name no hash function.</summary>
+    [Theory]
+    [InlineData("2.16.840.1.101.3.4.3.2", 32)]
+    [InlineData("2.16.840.1.101.3.4.3.3", 48)]
+    [InlineData("2.16.840.1.101.3.4.3.4", 64)]
+    [InlineData("1.3.101.112", 32)]
+    [InlineData("1.3.101.113", 32)]
+    public void KnowsTheOtherSignatures(string signature, int length)
+    {
+        var binding = ChannelBindings.TlsServerEndPoint(Unsigned(signature, null));
+        Assert.Equal(length, binding.Length - "tls-server-end-point:".Length);
+    }
+
+    /// <summary>As much of a certificate as tells its signature.</summary>
+    private static byte[] Unsigned(string signature, string? hash)
     {
         var writer = new AsnWriter(AsnEncodingRules.DER);
         using (writer.PushSequence())
@@ -94,8 +117,7 @@ public sealed class ChannelBindingsTests
             }
         }
 
-        var certificate = writer.Encode();
-        Assert.Throws<NotSupportedException>(() => ChannelBindings.TlsServerEndPoint(certificate));
+        return writer.Encode();
     }
 
     [Fact]
