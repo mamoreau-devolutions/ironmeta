@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -146,6 +147,74 @@ public sealed class SecurityBackendTests : IDisposable
         Assert.IsType(OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
     }
 
+    /// <summary>Another try over the other transport could lock the account.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task ARefusedLoginIsNotTriedAgain(SecurityPackage package)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        await using var server = new TestServer(
+            new ScriptedService((envelope, _) => Task.FromResult(envelope)), ServerOptions(useTls: false));
+        await using var host = new DcomHost(account: s_alice);
+        var wrong = new NetworkCredential("alice", "wrong", "EXAMPLE");
+        var network = new Counting(host);
+        var dcom = host.Client with { Credential = wrong, Authentication = package, Backend = SecurityBackend.System, Connector = network };
+        var winRm = server.Client() with
+        {
+            Credential = wrong,
+            Authentication = package == SecurityPackage.Ntlm ? WinRmAuthentication.Ntlm : WinRmAuthentication.Negotiate,
+            Backend = SecurityBackend.System,
+        };
+        var error = await Assert.ThrowsAsync<WinRmException>(() => WmiQueryClient.ConnectAsync(winRm, dcom));
+        Assert.Equal((WinRmError.AuthenticationFailed, 0), (error.Error, network.Connections));
+
+        var refusal = await Assert.ThrowsAsync<SecurityContextException>(() => WmiClient.ConnectAsync(dcom));
+        Assert.Equal(SecurityError.LogonDenied, refusal.Error);
+        Assert.False(WmiQueryClient.IsUnavailable(refusal));
+        Assert.Equal(1, network.Connections);
+    }
+
+    /// <summary>The caller has its thread back while the login over DCOM waits for a KDC that says nothing.</summary>
+    [Fact]
+    public async Task ASilentKdcDoesNotHoldTheCaller()
+    {
+        using var kdc = new TcpListener(IPAddress.Loopback, 0);
+        kdc.Start();
+        await using var host = new DcomHost();
+        using var stop = new CancellationTokenSource();
+        var connecting = WmiClient.ConnectAsync(
+            host.Client with
+            {
+                Credential = new NetworkCredential("alice", "s3cret!", "EXAMPLE.COM"),
+                Authentication = SecurityPackage.Kerberos,
+                Backend = SecurityBackend.Portable,
+                KdcUrl = new Uri($"tcp://127.0.0.1:{((IPEndPoint)kdc.LocalEndpoint).Port}"),
+            },
+            stop.Token);
+        using var question = await kdc.AcceptSocketAsync();
+        Assert.False(connecting.IsCompleted);
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
+    }
+
+    /// <summary>Nor while Windows looks for the KDC of a domain that does not exist.</summary>
+    [SkippableFact]
+    public async Task WindowsDoesNotHoldTheCaller()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        await using var host = new DcomHost();
+        var connecting = WmiClient.ConnectAsync(host.Client with
+        {
+            Credential = new NetworkCredential("alice@nowhere.invalid", "s3cret!"),
+            Authentication = SecurityPackage.Kerberos,
+            Backend = SecurityBackend.System,
+        });
+        Assert.False(connecting.IsCompleted);
+        var error = await Assert.ThrowsAsync<SecurityContextException>(() => connecting);
+        Assert.False(WmiQueryClient.IsUnavailable(error));
+    }
+
     /// <summary>What Devolutions Gateway gives with a connection is not for Windows.</summary>
     [Fact]
     public async Task TheCredentialOfAConnectionIsForThePortableOne()
@@ -232,6 +301,17 @@ public sealed class SecurityBackendTests : IDisposable
             {
                 Credential = new NetworkCredential("alice", TestServer.Password),
             };
+    }
+
+    private sealed class Counting(DcomHost server) : IStreamConnector
+    {
+        public int Connections { get; private set; }
+
+        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+        {
+            Connections++;
+            return server.ConnectAsync(host, port, cancellationToken);
+        }
     }
 
     private sealed class Nowhere : IStreamConnector
