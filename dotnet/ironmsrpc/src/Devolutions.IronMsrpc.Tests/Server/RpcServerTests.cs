@@ -342,6 +342,7 @@ public class RpcServerTests
             Server = "server.example.com",
             Credential = EchoService.Alice,
             Authentication = authentication,
+            KdcUrl = TestServer.AbsentKdc,
             ChannelLifetime = 128 * 1024,
         };
         await using (var rpc = await RpcClient.BindAsync(

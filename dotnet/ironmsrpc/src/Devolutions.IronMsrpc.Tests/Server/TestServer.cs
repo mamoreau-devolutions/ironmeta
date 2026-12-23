@@ -35,11 +35,24 @@ internal static class TestServer
             Package = package,
             Credential = credential ?? EchoService.Alice,
             TargetName = "host/server.example.com",
+            KdcUrl = AbsentKdc,
             DceStyle = true,
             Sign = true,
             Encrypt = true,
         }),
         BindConfig.AuthTypeOf(package));
+
+    /// <summary>
+    /// A KDC that closes every connection, with which Negotiate goes on with NTLM at once. Without one it looks for the KDC of
+    /// the account's domain, and waits for the machine's DNS servers.
+    /// </summary>
+    public static Uri AbsentKdc { get; } = new($"tcp://127.0.0.1:{Listen(async listener =>
+    {
+        while (true)
+        {
+            (await listener.AcceptTcpClientAsync()).Dispose();
+        }
+    })}");
 
     /// <summary>Starts to listen on a free port of this machine; the server stops when the token is canceled.</summary>
     public static int Listen(Func<TcpListener, Task> listen)

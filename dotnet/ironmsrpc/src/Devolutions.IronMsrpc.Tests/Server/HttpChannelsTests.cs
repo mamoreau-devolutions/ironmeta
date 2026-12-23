@@ -120,6 +120,7 @@ public class HttpChannelsTests
         {
             Credential = new NetworkCredential("alice", password, "CONTOSO"),
             Authentication = authentication,
+            KdcUrl = TestServer.AbsentKdc,
         });
         if (!isAccepted)
         {
