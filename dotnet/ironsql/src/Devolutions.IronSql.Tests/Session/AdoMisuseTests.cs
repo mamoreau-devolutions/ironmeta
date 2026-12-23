@@ -1,0 +1,276 @@
+using System.Data;
+using System.Diagnostics;
+using System.Globalization;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronSql.Connector;
+using Devolutions.IronSql.Pdu;
+using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
+using Devolutions.IronSql.Tests.Server;
+using Xunit;
+
+namespace Devolutions.IronSql.Tests.Session;
+
+/// <summary>Bulk copies, transactions and readers when something else happens meanwhile. In memory.</summary>
+public sealed class AdoMisuseTests
+{
+    private static readonly SqlServer Server = new(
+        new DelegateHandler((_, query) => query.Sql switch
+        {
+            "rows" => [new Reply.Rows([Int("a")], Enumerable.Range(1, 3).Select(i => new SqlValue[] { i }))],
+            "endless" => [new Reply.Rows([Int("a")], Enumerable.Repeat(new SqlValue[] { 1 }, int.MaxValue))],
+            "close" => [new Reply.Close()],
+            _ when query.Sql.Contains("TOP 0", StringComparison.OrdinalIgnoreCase) => [new Reply.Rows([Int("a")], [])],
+            _ => [Reply.Scalar("sql", query.Sql)],
+        }),
+        new SqlServerOptions
+        {
+            Certificate = TestTdsClient.Certificate,
+            Acceptor = new() { Mars = true },
+        });
+
+    private static readonly ClientOptions Options = new() { StreamConnector = new MemoryListener(Server.ServeAsync) };
+
+    private static int _pools;
+
+    [Fact]
+    public void Bulk_copy_never_takes_deleted_rows()
+    {
+        using var connection = Open();
+        using var table = Table(2);
+        table.AcceptChanges();
+        table.Rows[0].Delete();
+        table.Rows.Add(3);
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" };
+        bulk.WriteToServer(table, DataRowState.Deleted | DataRowState.Added);
+        Assert.Equal(1, bulk.RowsCopied);
+        bulk.WriteToServer(table, DataRowState.Deleted);
+        Assert.Equal(2, bulk.RowsCopied);
+    }
+
+    /// <summary>Another command would end the insert, whose rows would then go into nothing.</summary>
+    [Fact]
+    public void A_connection_that_copies_is_busy()
+    {
+        using var connection = Open();
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t", NotifyAfter = 1 };
+        Exception? error = null;
+        bulk.SqlRowsCopied += (_, _) => error = Record.Exception(() => Command(connection, "x").ExecuteScalar());
+        using var table = Table(2);
+        bulk.WriteToServer(table);
+        Assert.IsType<InvalidOperationException>(error);
+        Assert.Equal(2, bulk.RowsCopied);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    /// <summary>The connection may be somebody else's by then.</summary>
+    [Fact]
+    public void Bulk_copy_stops_when_its_connection_closes()
+    {
+        var settings = Settings();
+        using var connection = Create(settings);
+        connection.Open();
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t", NotifyAfter = 10_000 };
+        using var other = Create(settings);
+        bulk.SqlRowsCopied += (_, _) =>
+        {
+            connection.Close();
+            other.Open();
+        };
+        using var table = Table(19_999);
+        Assert.Throws<InvalidOperationException>(() => bulk.WriteToServer(table));
+        Assert.Equal("ok", Command(other, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public void Bulk_copy_reads_from_its_own_connection_with_mars()
+    {
+        using var connection = Open("MultipleActiveResultSets=True");
+        using var reader = Command(connection, "rows").ExecuteReader();
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" };
+        bulk.WriteToServer(reader);
+        Assert.Equal(3, bulk.RowsCopied);
+    }
+
+    /// <summary>The error of the command is what matters, for applications that connect again after some of them.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_transaction_on_a_lost_connection_is_disposed_of(bool async)
+    {
+        using var connection = Open();
+        var error = await Assert.ThrowsAnyAsync<Exception>(async () =>
+        {
+            var transaction = connection.BeginTransaction();
+            try
+            {
+                new SqlCommand("close", connection, transaction).ExecuteScalar();
+            }
+            finally
+            {
+                if (async)
+                {
+                    await transaction.DisposeAsync();
+                }
+                else
+                {
+                    transaction.Dispose();
+                }
+            }
+        });
+        Assert.IsType<SqlException>(error);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("MultipleActiveResultSets=True")]
+    public void A_transaction_ends_with_its_readers(string settings)
+    {
+        using var connection = Open(settings);
+        var transaction = connection.BeginTransaction();
+        var reader = new SqlCommand("endless", connection, transaction).ExecuteReader();
+        Assert.True(reader.Read());
+        transaction.Dispose();
+
+        // It must not look as if there were no more rows.
+        Assert.True(reader.IsClosed);
+        Assert.Throws<InvalidOperationException>(() => reader.Read());
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    [Fact]
+    public async Task A_cancelled_token_commits_nothing()
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        var cancelled = new CancellationToken(canceled: true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transaction.CommitAsync(cancelled));
+        Assert.Same(connection, transaction.Connection);
+        await transaction.CommitAsync();
+    }
+
+    [Theory]
+    [InlineData("rows")]
+    [InlineData("endless")]
+    public async Task A_cancelled_token_reads_nothing(string sql)
+    {
+        using var connection = Open();
+        using (var reader = Command(connection, sql).ExecuteReader())
+        {
+            var cancelled = new CancellationToken(canceled: true);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.ReadAsync(cancelled));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reader.NextResultAsync(cancelled));
+        }
+
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    /// <summary>Waiting for a place in the pool and connecting take the connect timeout together.</summary>
+    [Fact]
+    public async Task The_pool_waits_no_longer_than_the_timeout()
+    {
+        var options = new ClientOptions { StreamConnector = new Once(Options.StreamConnector!) };
+        var settings = Settings("Max Pool Size=1;Connect Timeout=4;Connect Retry Count=0");
+        using var first = new SqlConnection(settings) { Options = options };
+        using var second = new SqlConnection(settings) { Options = options };
+        first.Open();
+        var watch = Stopwatch.StartNew();
+        var opening = second.OpenAsync();
+        await Task.Delay(2500);
+        SqlConnection.ClearPool(first);
+        first.Close();
+        await Assert.ThrowsAsync<SqlException>(() => opening);
+        Assert.InRange(watch.Elapsed.TotalSeconds, 3.5, 5.5);
+    }
+
+    /// <summary>How an application gives up a sign-in that takes no token.</summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("Pooling=False")]
+    public async Task Closing_gives_up_opening(string settings)
+    {
+        await using var mute = new MemoryListener((_, stop) => Task.Delay(Timeout.Infinite, stop));
+        using var connection = new SqlConnection(Settings($"Connect Timeout=60;{settings}"))
+        {
+            Options = new() { StreamConnector = mute },
+        };
+        var opening = Task.Run(connection.Open);
+        while (connection.State != ConnectionState.Connecting || mute.Connections.Count == 0)
+        {
+            await Task.Delay(10);
+        }
+
+        connection.Close();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => opening.WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Equal(ConnectionState.Closed, connection.State);
+    }
+
+    /// <summary>What a server picker shows: one answer may tell of several instances.</summary>
+    [Fact]
+    public void Reads_what_sql_server_browser_tells()
+    {
+        const string Text =
+            "ServerName;DB1;InstanceName;MSSQLSERVER;IsClustered;No;Version;16.0.1000.6;tcp;1433;;"
+            + "ServerName;DB1;InstanceName;SQLEXPRESS;IsClustered;Yes;Version;15.0.2000.5;np;\\\\DB1\\pipe\\MSSQL$SQLEXPRESS\\sql\\query;;";
+        var instances = SqlServerBrowser.Parse([5, (byte)Text.Length, (byte)(Text.Length >> 8), .. System.Text.Encoding.ASCII.GetBytes(Text)]);
+        Assert.Equal(
+            [
+                new("DB1", "MSSQLSERVER", false, "16.0.1000.6", 1433, null),
+                new("DB1", "SQLEXPRESS", true, "15.0.2000.5", null, @"\\DB1\pipe\MSSQL$SQLEXPRESS\sql\query"),
+            ],
+            instances);
+    }
+
+    /// <summary>A value that does not fit says which one, whatever its type.</summary>
+    [Fact]
+    public void A_connection_works_after_a_value_that_does_not_fit()
+    {
+        using var connection = Open();
+        using var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        table.Columns.Add("a", typeof(string));
+        table.Rows.Add("1");
+        table.Rows.Add("one");
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" };
+        Assert.Contains("Row 2", Assert.Throws<InvalidOperationException>(() => bulk.WriteToServer(table)).Message, StringComparison.Ordinal);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
+    private static DataTable Table(int rows)
+    {
+        var table = new DataTable { Locale = CultureInfo.InvariantCulture };
+        table.Columns.Add("a", typeof(int));
+        for (var i = 0; i < rows; i++)
+        {
+            table.Rows.Add(i);
+        }
+
+        return table;
+    }
+
+    private static ColumnMetadata Int(string name) => new(name, TypeInfo.FromSqlType("int")!);
+
+    private static string Settings(string more = "") =>
+        "Server=tcp:memory;User Id=sa;Password=secret;TrustServerCertificate=True;"
+        + $"Application Name=misuse{Interlocked.Increment(ref _pools)};{more}";
+
+    private static SqlConnection Create(string settings) => new(settings) { Options = Options };
+
+    private static SqlConnection Open(string more = "")
+    {
+        var connection = Create(Settings(more));
+        connection.Open();
+        return connection;
+    }
+
+    private static SqlCommand Command(SqlConnection connection, string sql) => new(sql, connection);
+
+    /// <summary>Connects once; the servers after it say nothing.</summary>
+    private sealed class Once(IStreamConnector connector) : IStreamConnector
+    {
+        private readonly MemoryListener _mute = new((_, stop) => Task.Delay(Timeout.Infinite, stop));
+        private int _connections;
+
+        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
+            (Interlocked.Increment(ref _connections) == 1 ? connector : _mute).ConnectAsync(host, port, cancellationToken);
+    }
+}

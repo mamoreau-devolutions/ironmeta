@@ -1,5 +1,7 @@
 using System.Data;
 using System.Data.Common;
+using System.Data.SqlTypes;
+using System.Text;
 using Devolutions.IronSql.Pdu;
 
 namespace Devolutions.IronSql;
@@ -7,6 +9,16 @@ namespace Devolutions.IronSql;
 /// <summary>Table-valued parameters, from a <see cref="DataTable"/> or a reader.</summary>
 internal static class TableParameters
 {
+    private static readonly (Type Type, SqlDbType Kind)[] SqlTypes =
+    [
+        (typeof(SqlString), SqlDbType.NVarChar), (typeof(SqlChars), SqlDbType.NVarChar), (typeof(SqlInt32), SqlDbType.Int),
+        (typeof(SqlInt64), SqlDbType.BigInt), (typeof(SqlInt16), SqlDbType.SmallInt), (typeof(SqlByte), SqlDbType.TinyInt),
+        (typeof(SqlBoolean), SqlDbType.Bit), (typeof(SqlDecimal), SqlDbType.Decimal), (typeof(SqlMoney), SqlDbType.Money),
+        (typeof(SqlSingle), SqlDbType.Real), (typeof(SqlDouble), SqlDbType.Float), (typeof(SqlGuid), SqlDbType.UniqueIdentifier),
+        (typeof(SqlDateTime), SqlDbType.DateTime), (typeof(SqlBinary), SqlDbType.VarBinary),
+        (typeof(SqlBytes), SqlDbType.VarBinary), (typeof(SqlXml), SqlDbType.Xml),
+    ];
+
     public static TableValuedParameter Create(SqlParameter parameter)
     {
         if (parameter.TypeName.Length == 0)
@@ -26,8 +38,8 @@ internal static class TableParameters
             DbDataReader reader => (
                 Enumerable.Range(0, reader.FieldCount).Select(reader.GetFieldType).ToArray(),
                 Read(reader)),
-            null or DBNull => throw new NotSupportedException(
-                "a table-valued parameter cannot be NULL: leave it out for an empty table"),
+            null => ([], []),
+            DBNull => throw new NotSupportedException("a table-valued parameter cannot be NULL: null is an empty table"),
             _ => throw new ArgumentException("a table-valued parameter takes a DataTable or a DbDataReader"),
         };
 
@@ -39,17 +51,62 @@ internal static class TableParameters
         }
 
         var columns = kinds.Select((kind, i) => new TvpColumn(ColumnType(kind, values, i))).ToArray();
-        var name = parameter.TypeName.Split('.').Select(part => part.Trim('[', ']')).ToArray();
-        if (name.Length > 2)
+        var name = SplitName(parameter.TypeName);
+        if (name.Count > 2)
         {
             throw new ArgumentException($"the name of the type, {parameter.TypeName}, has more than two parts");
         }
 
         return new TableValuedParameter(name[^1], columns)
         {
-            Schema = name.Length == 2 ? name[0] : "",
+            Schema = name.Count == 2 ? name[0] : "",
             Rows = [.. values.Select(row => row.Select((value, i) => ClrTypes.Fit(value, columns[i].Type)).ToArray())],
         };
+    }
+
+    /// <summary>The parts of a name, which may be quoted: <c>dbo.[a.b]</c> has two.</summary>
+    private static List<string> SplitName(string name)
+    {
+        var parts = new List<string>();
+        var part = new StringBuilder();
+        var closing = '\0';
+        for (var i = 0; i < name.Length; i++)
+        {
+            var character = name[i];
+            if (closing != '\0')
+            {
+                if (character != closing)
+                {
+                    part.Append(character);
+                }
+                else if (i + 1 < name.Length && name[i + 1] == closing)
+                {
+                    // Doubled, it is part of the name.
+                    part.Append(character);
+                    i++;
+                }
+                else
+                {
+                    closing = '\0';
+                }
+            }
+            else if (character == '.')
+            {
+                parts.Add(part.ToString());
+                part.Clear();
+            }
+            else if (part.Length == 0 && character is ('[' or '"'))
+            {
+                closing = character == '[' ? ']' : '"';
+            }
+            else
+            {
+                part.Append(character);
+            }
+        }
+
+        parts.Add(part.ToString());
+        return parts;
     }
 
     private static SqlDbType Kind(Type type, int column, List<object?[]> rows)
@@ -59,10 +116,16 @@ internal static class TableParameters
             return ClrTypes.FromValue(rows.Select(row => row[column]).FirstOrDefault(value => value is not (null or DBNull)));
         }
 
+        if (Array.Find(SqlTypes, pair => pair.Type == type) is { Type: not null } known)
+        {
+            return known.Kind;
+        }
+
         // One value of the type tells, and value types have a default one.
         return type switch
         {
-            _ when type == typeof(string) => SqlDbType.NVarChar,
+            _ when type.IsEnum => Kind(Enum.GetUnderlyingType(type), column, rows),
+            _ when type == typeof(string) || type == typeof(char[]) => SqlDbType.NVarChar,
             _ when type == typeof(byte[]) => SqlDbType.VarBinary,
             _ when type == typeof(DateTime) => SqlDbType.DateTime2,
             _ => ClrTypes.FromValue(Default(type)),

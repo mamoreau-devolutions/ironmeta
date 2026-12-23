@@ -70,6 +70,7 @@ internal sealed class ConnectionPool
     /// <exception cref="InvalidOperationException">All of them stay in use: what SqlClient throws.</exception>
     public async ValueTask<PooledClient> Rent(bool async, CancellationToken cancellationToken)
     {
+        var started = Stopwatch.GetTimestamp();
         var timeout = _config.ConnectTimeout > TimeSpan.Zero ? _config.ConnectTimeout : Timeout.InfiniteTimeSpan;
         var entered = async
             ? await _slots.WaitAsync(timeout, cancellationToken).ConfigureAwait(false)
@@ -94,7 +95,14 @@ internal sealed class ConnectionPool
             }
 
             var generation = Volatile.Read(ref _generation);
-            var client = await Client.Connect(async, _config, _options, cancellationToken).ConfigureAwait(false);
+            TimeSpan? left = null;
+            if (_config.ConnectTimeout > TimeSpan.Zero)
+            {
+                left = _config.ConnectTimeout - Stopwatch.GetElapsedTime(started);
+                left = left > TimeSpan.FromMilliseconds(1) ? left : TimeSpan.FromMilliseconds(1);
+            }
+
+            var client = await Client.Connect(async, _config, _options, cancellationToken, left).ConfigureAwait(false);
             return new PooledClient(client, this, generation, Stopwatch.GetTimestamp());
         }
         catch

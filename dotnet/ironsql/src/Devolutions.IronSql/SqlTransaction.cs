@@ -4,7 +4,9 @@ using Devolutions.IronSql.Pdu;
 
 namespace Devolutions.IronSql;
 
-/// <summary>A transaction of a connection. Disposing it rolls it back, unless it was committed.</summary>
+/// <summary>
+/// A transaction of a connection. Disposing it rolls it back, unless it was committed, and closes the readers still open.
+/// </summary>
 public sealed class SqlTransaction : DbTransaction
 {
     private readonly Client _client;
@@ -86,16 +88,30 @@ public sealed class SqlTransaction : DbTransaction
 
     private async ValueTask Close(bool async)
     {
-        if (Connection is null)
+        if (Connection is not { } connection)
         {
+            return;
+        }
+
+        if (_client.IsBroken)
+        {
+            // What broke it was told already, and must not be hidden behind another exception.
+            Detach();
             return;
         }
 
         try
         {
+            await connection.AbandonReaders(async).ConfigureAwait(false);
+            if (Connection is null)
+            {
+                // One of them closed the connection with it, as it was asked to.
+                return;
+            }
+
             await End(async, new TmRequest.Rollback(""), default).ConfigureAwait(false);
         }
-        catch (SqlException)
+        catch (Exception e) when (e is SqlException || (e is InvalidOperationException && _client.IsBroken))
         {
             // The server rolls back what it lost.
             Detach();

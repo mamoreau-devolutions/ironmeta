@@ -66,12 +66,15 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
 
     public override bool Read() => Read(async: false, default).GetAwaiter().GetResult();
 
-    public override Task<bool> ReadAsync(CancellationToken cancellationToken) => Read(async: true, cancellationToken).AsTask();
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
+        IsGivenUp(cancellationToken) ? Task.FromCanceled<bool>(cancellationToken) : Read(async: true, cancellationToken).AsTask();
 
     public override bool NextResult() => NextResult(async: false, default).GetAwaiter().GetResult();
 
     public override Task<bool> NextResultAsync(CancellationToken cancellationToken) =>
-        NextResult(async: true, cancellationToken).AsTask();
+        IsGivenUp(cancellationToken)
+            ? Task.FromCanceled<bool>(cancellationToken)
+            : NextResult(async: true, cancellationToken).AsTask();
 
     /// <summary>
     /// Reads the rest of the results, for the statements behind them to run and the output parameters to get their values.
@@ -508,6 +511,21 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         part = part[..Math.Min(length, part.Length)];
         part.CopyTo(buffer.AsSpan(bufferOffset));
         return part.Length;
+    }
+
+    /// <summary>
+    /// Whether the caller gave up between two rows, which are in memory more often than not. The command stops as when it
+    /// happens while waiting for one, so that closing the reader does not read the rest.
+    /// </summary>
+    private bool IsGivenUp(CancellationToken cancellationToken)
+    {
+        if (_closed || !cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        _client?.Cancel();
+        return true;
     }
 
     private async ValueTask<bool> NextResult(bool async, CancellationToken cancellationToken)

@@ -139,7 +139,11 @@ public sealed record RpcCall
         }));
 
     private static string QualifiedName(TableValuedParameter table) =>
-        string.Join('.', new[] { table.DatabaseName, table.Schema, table.TypeName }.SkipWhile(part => part.Length == 0));
+        string.Join(
+            '.',
+            new[] { table.DatabaseName, table.Schema, table.TypeName }
+                .SkipWhile(part => part.Length == 0)
+                .Select(part => part.Length == 0 ? "" : $"[{part.Replace("]", "]]", StringComparison.Ordinal)}]"));
 }
 
 /// <summary>An RPC message ([MS-TDS] 2.2.6.6): one call, or several.</summary>

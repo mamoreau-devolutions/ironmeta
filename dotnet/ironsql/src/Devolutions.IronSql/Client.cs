@@ -130,13 +130,15 @@ public sealed class Client : IAsyncDisposable, IDisposable
         return new Client(config, options, established, new SharedState());
     }
 
+    /// <param name="timeout">What is left of the connect timeout, when some of it was spent waiting.</param>
     internal static async ValueTask<Client> Connect(
         bool async,
         SqlConfig config,
         ClientOptions options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
     {
-        using var deadline = new Deadline(config.ConnectTimeout, cancellationToken);
+        using var deadline = new Deadline(timeout ?? config.ConnectTimeout, cancellationToken);
         var established = await Establish.Connect(async, config, options, null, deadline).ConfigureAwait(false);
         return new Client(config, options, established, new SharedState());
     }
@@ -630,6 +632,8 @@ public sealed class Client : IAsyncDisposable, IDisposable
             throw new InvalidOperationException("the connection is closed");
         }
 
+        // A request that was given up before it was sent must not run: a COMMIT could end before its ATTENTION.
+        cancellationToken.ThrowIfCancellationRequested();
         await FinishResponse(async, cancellationToken).ConfigureAwait(false);
         if (IsBroken)
         {

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Data;
 using System.Data.Common;
+using System.Data.SqlTypes;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 
@@ -140,7 +141,10 @@ public sealed class SqlBulkCopy : IDisposable
 
     public void WriteToServer(DataTable table) => WriteToServer(table, 0);
 
-    /// <summary>Inserts the rows of <paramref name="table"/> in one of the states, those that are not deleted if it is 0.</summary>
+    /// <summary>
+    /// Inserts the rows of <paramref name="table"/> in one of the states, or all of them if it is 0. Deleted rows, which have
+    /// no values, are never inserted.
+    /// </summary>
     public void WriteToServer(DataTable table, DataRowState rowState) =>
         Write(async: false, new RowSource(table, rowState), default).GetAwaiter().GetResult();
 
@@ -193,14 +197,17 @@ public sealed class SqlBulkCopy : IDisposable
                 "The transaction is either not associated with the current connection or has been completed.");
         }
 
-        var client = _connection.OpenClient;
+        _ = _connection.OpenClient;
         if (_transaction is null && _connection.PendingTransaction is not null)
         {
             throw new InvalidOperationException("Unexpected existing transaction.");
         }
 
-        _connection.ThrowIfReading(client);
+        cancellationToken.ThrowIfCancellationRequested();
         RowsCopied = 0;
+
+        // Nothing else may use the session until the end, not even what the source or the event does.
+        var client = await _connection.Acquire(async, null).ConfigureAwait(false);
         var timeout = client.CommandTimeout;
         client.CommandTimeout = TimeSpan.FromSeconds(BulkCopyTimeout);
         try
@@ -209,12 +216,26 @@ public sealed class SqlBulkCopy : IDisposable
             var hasRow = await source.Read(async, cancellationToken).ConfigureAwait(false);
             while (hasRow)
             {
+                ThrowIfClosed(client);
                 hasRow = await WriteBatch(async, client, source, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            client.CommandTimeout = timeout;
+            if (_connection.IsAcquired(client))
+            {
+                client.CommandTimeout = timeout;
+                _connection.Release(client);
+            }
+        }
+    }
+
+    /// <summary>The source, and the event, run code of the application, which may close the connection.</summary>
+    private void ThrowIfClosed(Client client)
+    {
+        if (!_connection.IsAcquired(client))
+        {
+            throw new InvalidOperationException("The connection was closed during the bulk copy.");
         }
     }
 
@@ -245,7 +266,7 @@ public sealed class SqlBulkCopy : IDisposable
                         values[i] = Convert(value, types[i], bulk.Columns[i]);
                     }
                     catch (Exception e) when (e is FormatException or OverflowException or InvalidCastException
-                        or ArgumentException or EncodeException)
+                        or ArgumentException or EncodeException or SqlTypeException)
                     {
                         throw new InvalidOperationException(
                             $"The given value of type {value?.GetType().Name} from the data source cannot be converted to type "
@@ -278,6 +299,7 @@ public sealed class SqlBulkCopy : IDisposable
                 }
 
                 more = await source.Read(async, cancellationToken).ConfigureAwait(false);
+                ThrowIfClosed(client);
             }
             while (more && (BatchSize <= 0 || rows < BatchSize));
 
@@ -304,7 +326,7 @@ public sealed class SqlBulkCopy : IDisposable
                 };
             }
         }
-        catch when (!client.IsBroken)
+        catch when (!client.IsBroken && _connection.IsAcquired(client))
         {
             // The rows sent so far are withdrawn, for the caller to have a connection that works.
             await client.FinishResponse(async, default).ConfigureAwait(false);
@@ -423,8 +445,9 @@ public sealed class SqlBulkCopy : IDisposable
         {
             ArgumentNullException.ThrowIfNull(table);
             _table = table;
+            state &= ~DataRowState.Deleted;
             _rows = table.Rows.Cast<DataRow>()
-                .Where(row => state == 0 ? row.RowState != DataRowState.Deleted : (row.RowState & state) != 0)
+                .Where(row => row.RowState != DataRowState.Deleted && (state == 0 || (row.RowState & state) != 0))
                 .GetEnumerator();
         }
 

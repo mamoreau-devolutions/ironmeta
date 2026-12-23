@@ -32,7 +32,9 @@ public sealed class SqlConnection : DbConnection, ICloneable
 {
     private readonly object _gate = new();
     private readonly List<Client> _sessions = [];
-    private readonly Dictionary<Client, SqlDataReader> _readers = [];
+
+    /// <summary>Who uses each session: a reader, or a bulk copy, which is null.</summary>
+    private readonly Dictionary<Client, SqlDataReader?> _readers = [];
     private string _connectionString = "";
     private SqlConfig _config = new();
     private bool _enlist = true;
@@ -251,7 +253,8 @@ public sealed class SqlConnection : DbConnection, ICloneable
     /// <summary>
     /// The session for a command: the connection's, or another one while a reader uses it (Multiple Active Result Sets).
     /// </summary>
-    internal async ValueTask<Client> Acquire(bool async, SqlDataReader reader)
+    /// <param name="reader">Null for a bulk copy.</param>
+    internal async ValueTask<Client> Acquire(bool async, SqlDataReader? reader)
     {
         var client = OpenClient;
         lock (_gate)
@@ -285,6 +288,37 @@ public sealed class SqlConnection : DbConnection, ICloneable
         lock (_gate)
         {
             _readers.Remove(client);
+        }
+    }
+
+    /// <summary>Whether a session taken by <see cref="Acquire"/> is still the caller's: the connection may have closed.</summary>
+    internal bool IsAcquired(Client client)
+    {
+        lock (_gate)
+        {
+            return _readers.ContainsKey(client);
+        }
+    }
+
+    /// <summary>Closes the readers and stops their commands, without reading the rest.</summary>
+    internal async ValueTask AbandonReaders(bool async)
+    {
+        List<(Client Session, SqlDataReader Reader)> abandoned = [];
+        lock (_gate)
+        {
+            foreach (var (session, reader) in _readers)
+            {
+                if (reader is not null)
+                {
+                    abandoned.Add((session, reader));
+                }
+            }
+        }
+
+        foreach (var (session, reader) in abandoned)
+        {
+            session.Cancel();
+            await reader.Close(async).ConfigureAwait(false);
         }
     }
 
@@ -422,7 +456,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
     {
         PooledClient? pooled;
         List<Client> sessions;
-        List<SqlDataReader> readers;
+        List<SqlDataReader?> readers;
         lock (_gate)
         {
             _opening?.Cancel();
@@ -442,7 +476,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
         }
 
         // What is left of the responses is of no use to anyone.
-        readers.ForEach(reader => reader.Detach());
+        readers.ForEach(reader => reader?.Detach());
         foreach (var session in sessions)
         {
             await session.Close(async).ConfigureAwait(false);

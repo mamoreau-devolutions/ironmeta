@@ -138,7 +138,11 @@ public sealed class SqlParameter : DbParameter, ICloneable
             : ParamStatus.None;
         if (type == SqlDbType.Structured)
         {
-            return new RpcParam(NameWithAt, new ParamValue.Table(TableParameters.Create(this)));
+            // Without a value it is an empty table, which only a default can be.
+            return new RpcParam(
+                NameWithAt,
+                new ParamValue.Table(TableParameters.Create(this)),
+                Value is null ? ParamStatus.Default : ParamStatus.None);
         }
 
         // The value of an output parameter is not looked at, and may be anything.

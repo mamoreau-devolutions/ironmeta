@@ -8,7 +8,7 @@ namespace Devolutions.IronSql.Tests.Session;
 /// <summary>The ADO.NET classes against a real SQL Server, set up as for <see cref="LiveTests"/>.</summary>
 public sealed class AdoLiveTests
 {
-    private static SqlConnection Open(string settings = "", ClientOptions? options = null)
+    internal static SqlConnection Open(string settings = "", ClientOptions? options = null)
     {
         var login = ((SqlCredentials.Integrated)LiveTests.Lab().Credentials).Options;
         var builder = new SqlConnectionStringBuilder($"Encrypt=True;TrustServerCertificate=True;Integrated Security=True;{settings}")

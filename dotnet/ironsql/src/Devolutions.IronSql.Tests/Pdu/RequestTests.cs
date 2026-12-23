@@ -110,7 +110,7 @@ public class RequestTests
 
         var typed = new ParamValue.Scalar("123-45-6789", TypeInfo.FromSqlType("nvarchar(11)")!);
         Assert.Equal(
-            "@a nvarchar(11), @b bigint OUTPUT, @c dbo.Ids READONLY",
+            "@a nvarchar(11), @b bigint OUTPUT, @c [dbo].[Ids] READONLY",
             RpcCall.Declare(
             [
                 new RpcParam("@a", typed),
