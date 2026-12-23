@@ -414,6 +414,31 @@ async fn a_read_only_policy_through_the_proxy() {
     assert!(!log.sftp.iter().any(|r| r.contains("secret")), "{:?}", log.sftp);
 }
 
+/// Servers may keep the data that comes before the request for a subsystem, and give it to that subsystem: SFTP requests
+/// sent that way went past the filter.
+#[tokio::test]
+async fn sftp_requests_ahead_of_the_subsystem_do_not_pass_the_proxy() {
+    for early in [false, true] {
+        let handler: common::SubsystemHandler = Box::new(|_, stream| {
+            tokio::spawn(serve(stream, SftpServer::new(MemoryFs::new())));
+            true
+        });
+        let mut config = ironssh_tokio::Config::new(
+            ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+            ironssh_tokio::HostKeyPolicy::AcceptAny,
+        );
+        config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+        let (client, _) = common::connect_through_proxy(config, Some(handler), None).await;
+        let client = client.expect("login through the proxy");
+        let mut channel = client.open_session().await.expect("session");
+        if early {
+            channel.write(b"\0\0\0\x05\x01\0\0\0\x03").await.expect("write");
+        }
+        let result = channel.subsystem("sftp").await;
+        assert_eq!(result.is_err(), early, "{result:?}");
+    }
+}
+
 /// Names that are not UTF-8 keep their bytes through the proxy, both ways, so what is listed can be used, and the
 /// rule on a path compares the same bytes: decoded as text, `caf\xE8` and `caf\xE9` would be one name.
 #[tokio::test]

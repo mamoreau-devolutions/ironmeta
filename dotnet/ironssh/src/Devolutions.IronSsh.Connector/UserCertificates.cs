@@ -33,7 +33,9 @@ public enum UserCertificateError
 public static class UserCertificates
 {
     /// <summary>
-    /// Checks a certificate for a login. The request's own signature is checked apart, with the certified key.
+    /// Checks a certificate for a login. The request's own signature is checked apart, with the certified key. The login may do
+    /// only what <see cref="SshCertificate.Extensions"/> permit (<c>permit-pty</c>, <c>permit-port-forwarding</c>,
+    /// <c>permit-agent-forwarding</c>, <c>permit-X11-forwarding</c>), which is for the caller to see to as well.
     /// </summary>
     /// <param name="publicKey">The key blob of the <c>publickey</c> request.</param>
     /// <param name="user">The user, who must be one of the principals.</param>

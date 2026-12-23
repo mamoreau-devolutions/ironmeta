@@ -92,7 +92,8 @@ public abstract class ProxyFilter
 
     /// <summary>
     /// Whether to pass on an SFTP request. The proxy answers one that is refused itself, with
-    /// <see cref="SftpStatus.PermissionDenied"/>.
+    /// <see cref="SftpStatus.PermissionDenied"/>. The <c>sftp</c> subsystem is refused after other data on its channel, which
+    /// this did not see.
     /// </summary>
     public virtual bool AllowSftpRequest(ChannelId channel, uint id, SftpRequest request) => true;
 

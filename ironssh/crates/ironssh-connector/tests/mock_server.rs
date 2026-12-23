@@ -71,6 +71,8 @@ struct MockServer {
     endless_prompts: bool,
     /// Answers `password` with a request to change it, and offers no other method.
     password_expired: bool,
+    /// The methods to take, in this order, each with the key for `publickey`.
+    stages: Vec<(String, Vec<u8>)>,
     /// The methods the client tried.
     tried: Vec<String>,
 }
@@ -107,6 +109,7 @@ impl MockServer {
             refused_opens: Vec::new(),
             endless_prompts: false,
             password_expired: false,
+            stages: Vec::new(),
             tried: Vec::new(),
         };
         let line = encode_vec(&server.identification).expect("mock server");
@@ -246,6 +249,25 @@ impl MockServer {
                 self.send(&Message::ServiceAccept(ServiceAccept {
                     service_name: request.service_name,
                 }));
+            }
+            Message::UserauthRequest(request) if !self.stages.is_empty() => {
+                let (method, key) = match &request.method {
+                    AuthMethod::PublicKey { public_key, .. } => ("publickey", public_key.as_slice()),
+                    method => (method.name(), &[][..]),
+                };
+                self.tried.push(method.to_owned());
+                let taken = self.stages[0] == (method.to_owned(), key.to_vec());
+                if taken {
+                    self.stages.remove(0);
+                }
+                if self.stages.is_empty() {
+                    self.send(&Message::UserauthSuccess);
+                } else {
+                    self.send(&Message::UserauthFailure(UserauthFailure {
+                        authentications_that_can_continue: NameList::from(["publickey", "password"]),
+                        partial_success: taken,
+                    }));
+                }
             }
             Message::UserauthRequest(request) if self.password_expired => {
                 self.tried.push(request.method.name().to_owned());
@@ -799,6 +821,61 @@ fn a_gssapi_step_after_the_end_of_the_method() {
         let events = pump(&mut client, &mut server).unwrap();
         assert_eq!(events, [Event::Authenticated]);
     }
+}
+
+/// A server that wants several methods: after a partial success, what it refused before is tried again, as OpenSSH
+/// does, but no key that it took.
+#[test]
+fn partial_successes_start_over() {
+    use ironssh_connector::UserKey;
+    use picky::ssh::SshPrivateKey;
+
+    let key = || UserKey::from_picky(SshPrivateKey::generate_ed25519(None, None).unwrap()).unwrap();
+    let (first, second) = (key(), key());
+    let publickey = |key: &UserKey| ("publickey".to_owned(), key.public_key_blob().to_vec());
+    let password = || ("password".to_owned(), Vec::new());
+    for (stages, tried) in [
+        // The keys count only once the password does.
+        (
+            vec![password(), publickey(&first)],
+            vec!["none", "publickey", "publickey", "password", "publickey"],
+        ),
+        (
+            vec![publickey(&second), publickey(&first)],
+            vec!["none", "publickey", "publickey", "password", "publickey"],
+        ),
+        (
+            vec![publickey(&first), password()],
+            vec!["none", "publickey", "password"],
+        ),
+        (
+            vec![password(), password()],
+            vec![
+                "none",
+                "publickey",
+                "publickey",
+                "password",
+                "publickey",
+                "publickey",
+                "password",
+            ],
+        ),
+    ] {
+        let mut server = MockServer::new();
+        server.stages = stages;
+        let mut config = config(vec![AuthMethodKind::PublicKey, AuthMethodKind::Password], PASSWORD);
+        config.credentials.private_keys = vec![first.clone(), second.clone()];
+        let mut client = ClientConnector::new(config).unwrap();
+        let events = pump(&mut client, &mut server).unwrap();
+        assert_eq!(events.last(), Some(&Event::Authenticated));
+        assert_eq!(server.tried, tried);
+    }
+
+    // One that is never satisfied does not keep the client for ever.
+    let mut server = MockServer::new();
+    server.stages = vec![password(); 100];
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    assert!(pump(&mut client, &mut server).is_err());
 }
 
 /// A request that waits for its signature is not sent: the server cannot answer it.

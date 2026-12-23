@@ -108,6 +108,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   empty) and refuses critical options the caller does not say it honours. `ServerConnector` uses it with
   `ServerConfig::trusted_user_ca_keys` and honours none; in delegate mode the certificate blob reaches the
   application in `AuthAttempt::PublicKey`, for it (a proxy filter) to check the same way.
+  The certificate's extensions limit the login as in sshd: without `permit-pty`, `permit-port-forwarding`,
+  `permit-agent-forwarding` or `permit-X11-forwarding`, the server refuses that. A proxy filter sees to it itself.
+- After a partial success, the client tries the keys and methods refused before again, as OpenSSH does, except the
+  keys that the server took; the method that it took comes last. Eight times at most.
 - `KerberosAcceptor` is the other side, for the test server and the proxy: sspi-rs's Kerberos server with the
   service key checks the AP-REQ (ticket, authenticator, clock skew, a replay cache shared by the clones of one
   `KerberosAcceptorSettings`) and builds the AP-REP; it needs no KDC, so `ServerConnector` runs it inline and
@@ -177,7 +181,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   for the filter but passed on byte for byte, and inspection stops (not the data) if they do not parse.
 - `PolicyFilter` puts a declarative `ProxyPolicy` in front of any filter, so the common rules need no code:
   channel types, `exec` commands, subsystems, `env` names, `direct-tcpip` destinations and `tcpip-forward`
-  binds as wildcard allow lists, and `SftpPolicy` (read-only, roots). It fails closed where it can: unknown
+  binds as wildcard allow lists, and `SftpPolicy` (read-only, roots). Hosts and ports are matched apart, at the last colon of the
+  pattern, since an IPv6 address has colons too. It fails closed where it can: unknown
   channel types and requests are refused under `deny_all` (window changes, signals and keepalives always
   pass), commands with line breaks never match, and SFTP extensions it cannot decode are refused once any
   SFTP restriction is set. Under roots, SFTP paths are checked lexically (relative ones only against

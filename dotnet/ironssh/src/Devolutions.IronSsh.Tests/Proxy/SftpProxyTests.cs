@@ -63,6 +63,35 @@ public class SftpProxyTests
         await proxy.ExpectAsync("answer", proxy.Count("sftp "));
     }
 
+    /// <summary>
+    /// Servers may keep the data that comes before the request for a subsystem, and give it to that subsystem: SFTP requests
+    /// sent that way went past the filter.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RequestsAheadOfTheSubsystem(bool isEarly)
+    {
+        var proxy = Before(new MemoryFileSystem());
+        await using var client = await proxy.ConnectAsync();
+        await using var channel = await client.OpenSessionAsync();
+        if (isEarly)
+        {
+            await channel.StandardInput.WriteAsync(new byte[] { 0, 0, 0, 5, 1, 0, 0, 0, 3 });
+            await channel.StandardInput.FlushAsync();
+        }
+
+        var start = channel.StartSubsystemAsync("sftp").WaitAsync(ClientFixture.Limit);
+        if (isEarly)
+        {
+            await Assert.ThrowsAsync<SshException>(() => start);
+        }
+        else
+        {
+            await start;
+        }
+    }
+
     [Fact]
     public async Task AReadOnlyPolicy()
     {

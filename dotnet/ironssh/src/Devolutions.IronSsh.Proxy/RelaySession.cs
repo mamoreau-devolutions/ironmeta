@@ -532,8 +532,10 @@ internal sealed class RelaySession(
             EndForUnansweredRequests();
         }
 
-        // To the filter, a malformed request of a known type (a command that is not UTF-8) would look like an unknown one.
-        if (link is null || request.IsMalformed || !filter.AllowChannelRequest(channel, request))
+        // To the filter, a malformed request of a known type (a command that is not UTF-8) would look like an unknown one. Nor
+        // would it hear of the SFTP requests that went before the one for the subsystem.
+        var isSftp = request is ChannelRequestKind.Subsystem { SubsystemId: "sftp" };
+        if (link is null || request.IsMalformed || (isSftp && link.HasRawData) || !filter.AllowChannelRequest(channel, request))
         {
             if (wantReply && link is { Requests.Count: > 0 })
             {
@@ -556,7 +558,6 @@ internal sealed class RelaySession(
             _x11Session = channel;
         }
 
-        var isSftp = request is ChannelRequestKind.Subsystem { SubsystemId: "sftp" };
         if (isSftp)
         {
             link.Sftp ??= new SftpInspector(channel, filter);
@@ -634,6 +635,10 @@ internal sealed class RelaySession(
 
             data = allowed;
             SendRefusals(link);
+        }
+        else
+        {
+            link.HasRawData = true;
         }
 
         if (!data.IsEmpty)
@@ -943,6 +948,12 @@ internal sealed class RelaySession(
 
         /// <summary>Whether the server took such a request, or was not asked to say: it speaks SFTP for good.</summary>
         public bool IsSftpAccepted { get; set; }
+
+        /// <summary>
+        /// Whether data of the client went to the server without inspection. Many servers keep what comes before a request
+        /// and give it to the program or subsystem that it starts.
+        /// </summary>
+        public bool HasRawData { get; set; }
 
         /// <summary>The requests of the client that wait for an answer, in order.</summary>
         public Queue<PendingRequest> Requests { get; } = [];

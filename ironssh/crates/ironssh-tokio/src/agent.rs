@@ -38,6 +38,8 @@ pub struct AgentIdentity {
 /// A connection to an SSH agent.
 pub struct Agent {
     stream: Box<dyn AgentStream>,
+    /// A request was given up or failed before its answer was read: the next one would get that answer.
+    is_broken: bool,
 }
 
 impl core::fmt::Debug for Agent {
@@ -54,6 +56,7 @@ impl Agent {
     {
         Self {
             stream: Box::new(stream),
+            is_broken: false,
         }
     }
 
@@ -158,6 +161,9 @@ impl Agent {
         let mut framed = Vec::with_capacity(message.len() + 4);
         framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(message);
+        if core::mem::replace(&mut self.is_broken, true) {
+            return Err(agent_error("an earlier request was given up, or failed"));
+        }
         self.stream.write_all(&framed).await?;
         self.stream.flush().await?;
         let mut len = [0u8; 4];
@@ -168,6 +174,7 @@ impl Agent {
         }
         let mut reply = vec![0u8; len];
         self.stream.read_exact(&mut reply).await?;
+        self.is_broken = false;
         Ok(reply)
     }
 }

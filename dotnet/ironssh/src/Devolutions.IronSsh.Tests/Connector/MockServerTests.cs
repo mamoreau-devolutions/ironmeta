@@ -385,6 +385,47 @@ public class MockServerTests
         Assert.Equal(["none", "password"], server.Tried);
     }
 
+    /// <summary>
+    /// A server that wants several methods: after a partial success, what it refused before is tried again, as OpenSSH does,
+    /// but no key that it took.
+    /// </summary>
+    [Fact]
+    public void PartialSuccessesStartOver()
+    {
+        using var first = UserKey.Generate();
+        using var second = UserKey.Generate();
+        (string, byte[]) password = ("password", []);
+        (string, byte[]) one = ("publickey", first.PublicKeyBlob);
+        (string, byte[]) two = ("publickey", second.PublicKeyBlob);
+        const string Keys = "publickey publickey";
+        foreach (var (stages, tried) in new ((string, byte[])[], string)[]
+            {
+                // The keys count only once the password does.
+                ([password, one], $"none {Keys} password publickey"),
+                ([two, one], $"none {Keys} password publickey"),
+                ([one, password], "none publickey password"),
+                ([password, password], $"none {Keys} password {Keys} password"),
+            })
+        {
+            using var server = new MockServer { Stages = new(stages) };
+            using var client = new ClientConnector(new ClientConfig(
+                new ClientCredentials(UserName) { Password = Password, PrivateKeys = [first, second] },
+                new HostKeyPolicy.AcceptAny())
+            {
+                Algorithms = Algorithms,
+                AuthMethods = [AuthMethodKind.PublicKey, AuthMethodKind.Password],
+            });
+            Pump(client, server);
+            Assert.True(client.IsAuthenticated);
+            Assert.Equal(tried, string.Join(' ', server.Tried));
+        }
+
+        // One that is never satisfied does not keep the client for ever.
+        using var greedy = new MockServer { Stages = new(Enumerable.Repeat(password, 100)) };
+        using var patient = Create(greedy, [AuthMethodKind.Password]);
+        Assert.Throws<SshConnectionException>(() => Pump(patient, greedy));
+    }
+
     /// <summary>Round 6 bug: texts that are not UTF-8, such as a Latin-1 banner, ended the connection.</summary>
     [Fact]
     public void TextThatIsNotUtf8DoesNotEndTheConnection()
@@ -502,6 +543,9 @@ public class MockServerTests
 
         /// <summary>Answers a password with a request to change it, and offers no other method.</summary>
         public bool PasswordExpired { get; init; }
+
+        /// <summary>The methods to take, in this order, each with the key for <c>publickey</c>.</summary>
+        public Queue<(string Method, byte[] Key)> Stages { get; init; } = [];
 
         public bool TakesEveryone { get; init; }
 
@@ -679,6 +723,18 @@ public class MockServerTests
         {
             switch (request.Method)
             {
+                case var method when Stages.TryPeek(out var stage):
+                    var isTaken = method.Name == stage.Method
+                        && ((method as AuthMethod.PublicKey)?.Key ?? []).AsSpan().SequenceEqual(stage.Key);
+                    if (isTaken)
+                    {
+                        Stages.Dequeue();
+                    }
+
+                    Send(Stages.Count == 0
+                        ? new UserauthSuccess()
+                        : new UserauthFailure(["publickey", "password"], isTaken));
+                    break;
                 case AuthMethod.None when TakesEveryone:
                     Send(new UserauthSuccess());
                     break;

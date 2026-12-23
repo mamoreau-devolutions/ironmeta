@@ -374,3 +374,20 @@ async fn the_proxy_logs_in_upstream_with_an_agent_key() {
     assert_eq!(client.exec("echo agent-up").await.expect("exec").stdout, b"agent-up\n");
     drop(key);
 }
+
+/// A signature that was given up came as the answer to the next request.
+#[tokio::test(start_paused = true)]
+async fn an_agent_whose_answer_was_given_up() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (near, mut far) = tokio::io::duplex(4096);
+    let mut agent = Agent::new(near);
+    let given_up = tokio::time::timeout(core::time::Duration::from_secs(1), agent.identities()).await;
+    assert!(given_up.is_err());
+    let mut request = [0; 5];
+    far.read_exact(&mut request).await.expect("the request");
+    far.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0])
+        .await
+        .expect("the late answer");
+    assert!(agent.identities().await.is_err());
+}

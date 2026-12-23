@@ -45,7 +45,9 @@ impl core::error::Error for UserCertificateError {}
 /// `now` (seconds since the Unix epoch): the CA signature, a CA among `trusted_ca_keys` (plain public key
 /// blobs), the validity period, `user` among the principals, and only critical options listed in
 /// `honoured_options`, which the caller then enforces. The request's own signature is checked apart, with
-/// the certified key. Returns the parsed key, whose [`HostKey::certificate`] holds the extensions.
+/// the certified key. Returns the parsed key, whose [`HostKey::certificate`] holds the extensions: the login may do
+/// only what they permit (`permit-pty`, `permit-port-forwarding`, `permit-agent-forwarding`,
+/// `permit-X11-forwarding`), which is for the caller to see to as well.
 pub fn check_user_certificate(
     public_key: &[u8],
     user: &str,
@@ -161,8 +163,6 @@ mod tests {
         );
     }
 
-    /// Certificates issued by `UserKey::sign_user_certificate`, with Ed25519 and RSA CAs and subjects, pass
-    /// the server's check; principals, validity and critical options are as asked.
     /// Round 3 bug: any certificate type but 2 (host) passed for a user certificate; only 1 is one.
     #[test]
     fn unknown_certificate_types_are_refused() {
@@ -201,6 +201,8 @@ mod tests {
         }
     }
 
+    /// Certificates issued by `UserKey::sign_user_certificate`, with Ed25519 and RSA CAs and subjects, pass
+    /// the server's check; principals, validity and critical options are as asked.
     #[test]
     fn issued_certificates() {
         use crate::{UserCertificateOptions, UserKey};

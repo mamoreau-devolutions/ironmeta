@@ -35,6 +35,11 @@ public sealed class ClientConnector : IDisposable
     /// <summary>The attempts of a method that must not be tried again, whatever the limit.</summary>
     private const int Abandoned = int.MaxValue / 2;
 
+    /// <summary>
+    /// How often a server may take a method and ask for more: past it, its answers are failures like others.
+    /// </summary>
+    private const int MaxPartialSuccesses = 8;
+
     private readonly Identification _identification;
     private readonly ByteQueue _input = new();
     private readonly ByteQueue _output = new();
@@ -76,6 +81,13 @@ public sealed class ClientConnector : IDisposable
 
     /// <summary>The next key <c>publickey</c> tries.</summary>
     private int _nextKey;
+
+    /// <summary>The keys that the server took with a partial success.</summary>
+    private readonly HashSet<int> _usedKeys = [];
+    private int _partialSuccesses;
+
+    /// <summary>The method of the last partial success.</summary>
+    private AuthMethodKind? _lastSuccess;
     private UserauthRequest? _pendingSignature;
     private bool _awaitsPassword;
     private int? _awaitedAnswers;
@@ -593,7 +605,7 @@ public sealed class ClientConnector : IDisposable
                 _events.Enqueue(new ClientEvent.Banner(banner.Text));
                 break;
             case UserauthFailure failure:
-                HandleAuthFailure(failure.CanContinue);
+                HandleAuthFailure(failure);
                 break;
             case UserauthSuccess:
                 HandleAuthSuccess();
@@ -650,7 +662,7 @@ public sealed class ClientConnector : IDisposable
         && _pendingSignature is null
         && _gssapi != GssapiPhase.AwaitApplication;
 
-    private void HandleAuthFailure(NameList canContinue)
+    private void HandleAuthFailure(UserauthFailure failure)
     {
         // The server may also end a method while the application answers for it, but not one it was not asked for.
         if (_auth != AuthState.Pending || _awaitsPassword || _pendingSignature is not null)
@@ -658,8 +670,52 @@ public sealed class ClientConnector : IDisposable
             throw SshConnectionException.Protocol("unexpected SSH_MSG_USERAUTH_FAILURE");
         }
 
-        _canContinue = canContinue;
-        FailMethod();
+        _canContinue = failure.CanContinue;
+        if (failure.PartialSuccess && _method is { } method && _partialSuccesses < MaxPartialSuccesses)
+        {
+            StartOver(method);
+            TryNextMethod();
+        }
+        else
+        {
+            FailMethod();
+        }
+    }
+
+    /// <summary>
+    /// After the server took a method, and wants more: what it refused before may do now, as in OpenSSH.
+    /// </summary>
+    private void StartOver(AuthMethodKind taken)
+    {
+        _partialSuccesses++;
+        _lastSuccess = taken;
+        _gssapi = GssapiPhase.None;
+        _awaitedAnswers = null;
+        foreach (var (method, attempts) in _attempts.ToArray())
+        {
+            // Not what the user gave up.
+            if (attempts < Abandoned)
+            {
+                _attempts.Remove(method);
+            }
+        }
+
+        if (taken == AuthMethodKind.PublicKey)
+        {
+            _usedKeys.Add(_nextKey);
+        }
+
+        _nextKey = 0;
+        SkipUsedKeys();
+    }
+
+    /// <summary>Past the keys that the server took already: none counts twice.</summary>
+    private void SkipUsedKeys()
+    {
+        while (_usedKeys.Contains(_nextKey))
+        {
+            _nextKey++;
+        }
     }
 
     /// <summary>Records that the current method failed, and tries the next one.</summary>
@@ -671,6 +727,7 @@ public sealed class ClientConnector : IDisposable
         {
             // Each key is an attempt of its own.
             _nextKey++;
+            SkipUsedKeys();
         }
         else if (_method is { } method)
         {
@@ -694,15 +751,12 @@ public sealed class ClientConnector : IDisposable
 
     private void TryNextMethod()
     {
-        _method = null;
-        foreach (var method in Config.AuthMethods)
-        {
-            if (_canContinue.Contains(method.GetName()) && CanTry(method))
-            {
-                _method = method;
-                break;
-            }
-        }
+        // The method that the server took last comes after the others: it rarely wants the same one twice.
+        _method = Config.AuthMethods
+            .Where(method => _canContinue.Contains(method.GetName()) && CanTry(method))
+            .OrderBy(method => method == _lastSuccess)
+            .Select(method => (AuthMethodKind?)method)
+            .FirstOrDefault();
 
         _infoRequests = 0;
         switch (_method)

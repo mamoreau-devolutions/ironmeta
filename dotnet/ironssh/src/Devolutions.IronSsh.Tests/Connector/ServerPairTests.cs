@@ -133,6 +133,71 @@ public class ServerPairTests
         }
     }
 
+    /// <summary>
+    /// A certificate without <c>permit-pty</c> and the like logged in to a server that let it do everything. When its key is
+    /// listed as well, the certificate says nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void ACertificateLoginDoesWhatTheCertificatePermits(bool permitsAll, bool isListed)
+    {
+        using var authority = UserKey.Generate();
+        using var key = UserKey.Generate();
+        var options = UserCertificateOptions.Create("id", ["user"], TimeSpan.FromMinutes(10)) with { PermitAll = permitsAll };
+        using var certified = key.WithCertificate(
+            authority.SignUserCertificate(HostKey.Parse(key.PublicKeyBlob, Algorithms), options), Algorithms);
+        using var pair = Pair.LoggedIn(
+            client: c => c with
+            {
+                Credentials = new ClientCredentials("user") { PrivateKeys = [certified] },
+                AuthMethods = [AuthMethodKind.PublicKey],
+            },
+            server: s => s with
+            {
+                AuthorizedKeys = isListed ? [("user", certified.AuthenticationBlob)] : [],
+                TrustedUserAuthorities = [authority.PublicKeyBlob],
+                AllowTcpipForward = true,
+                AllowStreamlocalForward = true,
+                AllowAgentForwarding = true,
+                AllowX11Forwarding = true,
+                DirectTcpipTargets = [("echo", 7)],
+                DirectStreamlocalTargets = ["/run/echo"],
+            });
+        var isPermitted = permitsAll || isListed;
+        var channel = pair.OpenSession();
+        Assert.Equal(isPermitted, pair.Ask(channel, new ChannelRequestKind.Pty("xterm", 80, 24, 0, 0, TerminalModes.Empty)));
+        Assert.Equal(isPermitted, pair.Ask(channel, new ChannelRequestKind.Other(Agent, [])));
+        Assert.Equal(isPermitted, pair.Ask(channel, new ChannelRequestKind.X11(false, "MIT-MAGIC-COOKIE-1", "00", 0)));
+        Assert.True(pair.Ask(channel, new ChannelRequestKind.Shell()));
+
+        pair.Forward("localhost", 8080);
+        pair.Client.SendGlobalRequest(new GlobalRequestKind.StreamlocalForward("/run/forwarded"), true);
+        Assert.Equal([isPermitted, isPermitted], pair.GlobalResults());
+        foreach (var type in new ChannelType[]
+            { new ChannelType.DirectTcpip("echo", 7, "h", 1), new ChannelType.DirectStreamlocal("/run/echo") })
+        {
+            pair.Client.OpenChannel(type);
+            Assert.Equal(isPermitted, pair.Pump().OfType<ClientEvent.ChannelOpened>().Any());
+        }
+    }
+
+    /// <summary>
+    /// While the application decides on a login, no more than a few further requests are kept, however many tries there are.
+    /// </summary>
+    [Fact]
+    public void LoginRequestsThatWaitAreFew()
+    {
+        using var pair = Pair.BeforeLogin(s => s with { Delegate = true, MaxAuthTries = int.MaxValue });
+        for (var i = 0; i < 17; i++)
+        {
+            pair.SendAuth(new AuthMethod.Password("x"));
+        }
+
+        Assert.Throws<SshConnectionException>(() => pair.SendAuth(new AuthMethod.Password("x")));
+    }
+
     [Fact]
     public void KeyboardInteractiveLogin()
     {

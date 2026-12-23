@@ -188,7 +188,8 @@ pub trait ProxyFilter: Send {
         let _ = (channel, exit);
     }
 
-    /// An SFTP request from the client, on a channel where the `sftp` subsystem was let through. `false`
+    /// An SFTP request from the client, on a channel where the `sftp` subsystem was let through (which it is not after
+    /// other data on the channel, that this did not see). `false`
     /// refuses it: the proxy answers `SSH_FX_PERMISSION_DENIED` itself and the server never sees it.
     fn sftp_request(&mut self, channel: ChannelId, id: u32, request: &Request) -> bool {
         let _ = (channel, id, request);
@@ -228,6 +229,9 @@ struct Link {
     sftp: Option<SftpInspector>,
     /// Whether the server took an `sftp` request (or was not asked to say): it then speaks SFTP for good.
     sftp_accepted: bool,
+    /// Whether data of the client went to the server without inspection. Many servers keep what comes before a request
+    /// and give it to the program or subsystem that it starts.
+    has_raw_data: bool,
     /// The client's channel requests waiting for an answer, in order.
     requests: VecDeque<PendingRequest>,
 }
@@ -725,18 +729,22 @@ impl<F: ProxyFilter> Relay<F> {
                 if want_reply && link.as_ref().is_some_and(|link| link.requests.len() >= MAX_UNANSWERED) {
                     return Err(self.too_many_unanswered());
                 }
+                let sftp = matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp");
+                // The filter would not hear of the SFTP requests that went before it.
+                let is_late = sftp && link.as_ref().is_some_and(|link| link.has_raw_data);
                 let up = link.map(|link| link.up);
                 match up {
                     // A malformed request of a known type (an `exec` command that is not UTF-8) would look
                     // like an unknown one to the filter: always refused.
-                    Some(up) if !request.is_malformed() && self.filter.channel_request(channel, &request) => {
+                    Some(up)
+                        if !is_late && !request.is_malformed() && self.filter.channel_request(channel, &request) =>
+                    {
                         if matches!(&request, ChannelRequestKind::Other { name, .. } if name == AGENT_REQUEST) {
                             self.agent_session = Some(channel);
                         }
                         if matches!(&request, ChannelRequestKind::X11 { .. }) {
                             self.x11_session = Some(channel);
                         }
-                        let sftp = matches!(&request, ChannelRequestKind::Subsystem { name } if name == "sftp");
                         if let Some(link) = self.link_by_down(channel) {
                             if sftp {
                                 link.sftp.get_or_insert_default();
@@ -1070,6 +1078,7 @@ impl<F: ProxyFilter> Relay<F> {
             owed_down: 0,
             sftp: None,
             sftp_accepted: false,
+            has_raw_data: false,
             requests: VecDeque::new(),
         });
     }
@@ -1172,6 +1181,7 @@ impl<F: ProxyFilter> Relay<F> {
             return Ok(SftpVerdict::Forward(data.to_vec()));
         };
         let Some(sftp) = &mut link.sftp else {
+            link.has_raw_data = true;
             return Ok(SftpVerdict::Forward(data.to_vec()));
         };
         sftp.to_server.push(data);

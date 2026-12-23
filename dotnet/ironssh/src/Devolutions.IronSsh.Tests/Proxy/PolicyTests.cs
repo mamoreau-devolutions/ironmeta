@@ -22,6 +22,32 @@ public class PolicyTests
     public void Wildcards(string pattern, string text, bool matches) =>
         Assert.Equal(matches, Allow.Only(pattern).Allows(text));
 
+    /// <summary><c>2001:db8::1:*</c> let the host <c>2001:db8::1:5</c> through.</summary>
+    [Theory]
+    [InlineData("2001:db8::1:*", "2001:db8::1", 22, true)]
+    [InlineData("[2001:db8::1]:22", "2001:db8::1", 22, true)]
+    [InlineData("2001:db8::*:443", "2001:db8::1:5", 443, true)]
+    [InlineData("db?.corp:54*", "db1.corp", 5432, true)]
+    [InlineData("*:443", "anything", 443, true)]
+    [InlineData("*", "::1", 22, true)]
+    [InlineData(":8080", "", 8080, true)]
+    [InlineData("2001:db8::1:*", "2001:db8::1:5", 22, false)]
+    [InlineData("[2001:db8::1]:*", "2001:db8::1:5", 22, false)]
+    [InlineData("db.corp:*", "db.corp:x", 22, false)]
+    [InlineData("*:443", "host:443", 22, false)]
+    [InlineData("db.corp:443", "db.corp", 4430, false)]
+    [InlineData("*:443", "a\0b", 443, false)]
+    public void ForwardingPatternsTellTheHostFromThePort(string pattern, string host, uint port, bool matches)
+    {
+        var policy = ProxyPolicy.DenyAll with
+        {
+            LocalForwarding = Allow.Only(pattern),
+            RemoteForwarding = Allow.Only(pattern),
+        };
+        Assert.Equal(matches, policy.Allows(new ChannelType.DirectTcpip(host, port, "", 0)));
+        Assert.Equal(matches, policy.Allows(new GlobalRequestKind.TcpipForward(host, port)));
+    }
+
     [Theory]
     [InlineData("/a/./b/../c//", null, "/a/c")]
     [InlineData("/../..", null, "/")]

@@ -2031,3 +2031,109 @@ fn connections_before_the_login_are_bounded() {
     drop(first);
     assert_eq!(config.login_slots.used(), 0);
 }
+
+/// A certificate without `permit-pty` and the like logged in to a server that let it do everything.
+#[test]
+fn a_certificate_login_does_what_the_certificate_permits() {
+    use ironssh_connector::UserCertificateOptions;
+    use ironssh_pdu::ChannelRequestKind::{Other, Pty, Shell, X11};
+
+    let (authority, key) = (ed25519(), ed25519());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    // The last one is a listed key as well, whose certificate then says nothing.
+    for (permit_all, is_listed) in [(true, false), (false, false), (false, true)] {
+        let mut options = UserCertificateOptions::new("id", vec!["user".to_owned()], now, 600);
+        options.permit_all = permit_all;
+        let line = authority.sign_user_certificate(&key, &options).expect("certificate");
+        let certified = key.clone().with_certificate(&line).expect("certificate");
+        let mut server_config = ServerConfig::new(ed25519());
+        if is_listed {
+            server_config
+                .authorized_keys
+                .push(("user".to_owned(), certified.userauth_public_key().to_vec()));
+        } else {
+            server_config.trusted_user_ca_keys = vec![authority.public_key_blob().to_vec()];
+        }
+        server_config.allow_tcpip_forward = true;
+        server_config.allow_streamlocal_forward = true;
+        server_config.allow_agent_forwarding = true;
+        server_config.allow_x11_forwarding = true;
+        server_config.direct_tcpip_targets.push(("echo".to_owned(), 7));
+        server_config.direct_streamlocal_targets.push("/run/echo".to_owned());
+        let mut server = ServerConnector::new(server_config).expect("server");
+        let mut config = Config::new(Credentials::private_key("user", certified), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::PublicKey];
+        let mut client = ClientConnector::new(config).expect("client");
+        pump(&mut client, &mut server);
+        assert!(client.is_authenticated());
+
+        let permitted = permit_all || is_listed;
+        let channel = client.open_session().expect("open");
+        open(&mut client, &mut server);
+        let pty = Pty(ironssh_pdu::PtyRequest {
+            term: "xterm".to_owned(),
+            width_chars: 80,
+            height_rows: 24,
+            width_pixels: 0,
+            height_pixels: 0,
+            modes: ironssh_pdu::TerminalModes::default(),
+        });
+        let agent = Other {
+            name: "auth-agent-req@openssh.com".to_owned(),
+            data: Vec::new(),
+        };
+        let x11 = X11 {
+            single_connection: false,
+            auth_protocol: "MIT-MAGIC-COOKIE-1".to_owned(),
+            auth_cookie: "00".to_owned(),
+            screen_number: 0,
+        };
+        for request in [pty, agent, x11] {
+            assert_eq!(ask(&mut client, &mut server, channel, request).0, permitted);
+        }
+        assert!(ask(&mut client, &mut server, channel, Shell).0);
+
+        client.open_direct_tcpip("echo", 7, "h", 1).expect("open");
+        client.open_direct_streamlocal("/run/echo").expect("open");
+        client.tcpip_forward("localhost", 8080).expect("forward");
+        client.streamlocal_forward("/run/forwarded").expect("forward");
+        let events = pump(&mut client, &mut server);
+        let refusals = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::ChannelOpenFailed { .. } | Event::GlobalRequestResult { success: false, .. }
+                )
+            })
+            .count();
+        assert_eq!(refusals, if permitted { 0 } else { 4 }, "{events:?}");
+    }
+}
+
+/// While the application decides on a login, no more than a few further requests are kept, however many tries there are.
+#[test]
+fn login_requests_that_wait_are_few() {
+    let mut server_config = ServerConfig::new(ed25519());
+    server_config.delegate = true;
+    server_config.max_auth_tries = u32::MAX;
+    let mut server = ServerConnector::new(server_config).expect("server");
+    let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+    config.auth_methods = vec![AuthMethodKind::Password];
+    let mut client = ClientConnector::new(config).expect("client");
+    pump(&mut client, &mut server);
+    let request = ironssh_pdu::Message::UserauthRequest(ironssh_pdu::UserauthRequest {
+        user_name: "user".to_owned(),
+        service_name: "ssh-connection".to_owned(),
+        method: ironssh_pdu::AuthMethod::None,
+    });
+    for _ in 0..16 {
+        send(&mut client, &request);
+    }
+    server.receive(&client.take_output()).expect("these wait");
+    send(&mut client, &request);
+    server.receive(&client.take_output()).expect_err("one too many");
+}

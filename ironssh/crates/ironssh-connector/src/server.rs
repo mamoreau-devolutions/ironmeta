@@ -85,8 +85,13 @@ fn can_verify(algorithm: &str, public_key: &[u8]) -> bool {
         })
 }
 
+/// The certificate extension for forwarding ports and sockets, either way.
+const PERMIT_PORT_FORWARDING: &str = "permit-port-forwarding";
+
 /// The most login requests on a connection, those that never fail included, as in OpenSSH.
 const MAX_AUTH_REQUESTS: u32 = 1024;
+/// The most login requests held while the application decides on one, whatever [`ServerConfig::max_auth_tries`].
+const MAX_QUEUED_AUTH: usize = 16;
 
 const LOCAL_WINDOW: u32 = 1 << 20;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
@@ -113,7 +118,8 @@ pub struct ServerConfig {
     pub authorized_keys: Vec<(String, Vec<u8>)>,
     /// CA public key blobs whose user certificates log in as their principals (sshd's `TrustedUserCAKeys`),
     /// checked with [`check_user_certificate`](crate::check_user_certificate); certificates with critical
-    /// options are refused, since this server honours none.
+    /// options are refused, since this server honours none. The login may do no more than the certificate's
+    /// extensions permit: terminals, and forwarding of ports and sockets, of the agent and of X11.
     pub trusted_user_ca_keys: Vec<Vec<u8>>,
     /// `gssapi-with-mic` with Kerberos: the service key tickets are checked with.
     pub kerberos: Option<KerberosAcceptorSettings>,
@@ -233,7 +239,8 @@ impl ServerConfig {
 pub enum AuthAttempt {
     /// Wiped when dropped.
     Password(Zeroizing<String>),
-    /// A public key whose signature already verified (the key itself is for the application to judge).
+    /// A public key whose signature already verified (the key itself is for the application to judge, and with
+    /// it what a certificate permits: see [`check_user_certificate`](crate::check_user_certificate)).
     PublicKey { algorithm: String, public_key: Vec<u8> },
     /// The answers to [`ServerConfig::keyboard_interactive`]'s prompts, in order.
     KeyboardInteractive(Vec<String>),
@@ -474,6 +481,8 @@ pub struct ServerConnector {
     /// Until the login.
     login_slot: Option<LoginSlot>,
     auth_failure_counts: bool,
+    /// What the certificate of the login permits; `None` after any other login, which may do everything.
+    certificate_extensions: Option<Vec<String>>,
     /// Sessions that asked for agent forwarding.
     agent_sessions: BTreeSet<u32>,
     /// Sessions that asked for X11 forwarding.
@@ -540,12 +549,20 @@ impl ServerConnector {
             auth_requests: 0,
             login_slot: Some(login_slot),
             auth_failure_counts: false,
+            certificate_extensions: None,
             next_forward_port: 40000,
             next_channel: 0,
             events: VecDeque::new(),
         };
         server.start_kex()?;
         Ok(server)
+    }
+
+    /// Whether the login permits what the certificate extension `name` stands for.
+    fn permits(&self, name: &str) -> bool {
+        self.certificate_extensions
+            .as_ref()
+            .is_none_or(|extensions| extensions.iter().any(|extension| extension == name))
     }
 
     /// The configuration the connector was created with.
@@ -1062,6 +1079,7 @@ impl ServerConnector {
                         address_to_bind,
                         port_to_bind,
                     } if self.config.allow_tcpip_forward
+                        && self.permits(PERMIT_PORT_FORWARDING)
                         && self.forward_count() < self.config.max_forwards
                         && u16::try_from(port_to_bind).is_ok()
                         && !self
@@ -1106,6 +1124,7 @@ impl ServerConnector {
                     }
                     GlobalRequestKind::StreamlocalForward { socket_path }
                         if self.config.allow_streamlocal_forward
+                            && self.permits(PERMIT_PORT_FORWARDING)
                             && self.forward_count() < self.config.max_forwards
                             && !self.socket_forwards.contains(&socket_path) =>
                     {
@@ -1188,6 +1207,14 @@ impl ServerConnector {
             Message::ChannelOpen(open) => {
                 let refusal = match &open.channel_type {
                     ChannelType::Session => None,
+                    ChannelType::DirectTcpip { .. } | ChannelType::DirectStreamlocal { .. }
+                        if !self.permits(PERMIT_PORT_FORWARDING) =>
+                    {
+                        Some((
+                            ChannelOpenFailureReason::ADMINISTRATIVELY_PROHIBITED,
+                            "the certificate permits no forwarding",
+                        ))
+                    }
                     ChannelType::DirectTcpip {
                         host_to_connect,
                         port_to_connect,
@@ -1289,6 +1316,14 @@ impl ServerConnector {
             }
             Message::ChannelRequest(request) => {
                 let id = request.recipient_channel;
+                let permitted = match &request.request {
+                    ChannelRequestKind::Pty(_) => self.permits("permit-pty"),
+                    ChannelRequestKind::X11 { .. } => self.permits("permit-X11-forwarding"),
+                    ChannelRequestKind::Other { name, .. } if name == AUTH_AGENT_REQUEST => {
+                        self.permits("permit-agent-forwarding")
+                    }
+                    _ => true,
+                };
                 let open = self.confirmed_channel(id)?;
                 let (remote_id, close_sent) = (open.remote_id, open.close_sent);
                 let starts = matches!(
@@ -1296,7 +1331,7 @@ impl ServerConnector {
                     ChannelRequestKind::Exec { .. } | ChannelRequestKind::Shell | ChannelRequestKind::Subsystem { .. }
                 );
                 // Every request below is for a session, and only one program runs on it (RFC 4254 section 6.5).
-                let refused = !open.session || (starts && open.started);
+                let refused = !permitted || !open.session || (starts && open.started);
                 open.started |= starts && !refused;
                 let accepted = match request.request {
                     _ if refused => false,
@@ -1553,7 +1588,8 @@ impl ServerConnector {
         }
         if self.pending_auth.is_some() {
             // A client need not wait for an answer before its next request (RFC 4252 section 5.1).
-            let limit = usize::try_from(self.config.max_auth_tries).unwrap_or(usize::MAX);
+            let limit =
+                usize::try_from(self.config.max_auth_tries).map_or(MAX_QUEUED_AUTH, |max| max.min(MAX_QUEUED_AUTH));
             if self.queued_auth.len() >= limit {
                 return Err(ConnectorError::protocol("too many authentication requests at once"));
             }
@@ -1618,19 +1654,19 @@ impl ServerConnector {
             return self.delegate_userauth(request);
         }
         let user = request.user_name.clone();
+        // Whether the key may log in, with the certificate that says so, if one does.
         let authorized_key = |config: &ServerConfig, public_key: &[u8]| {
-            config
+            let is_listed = config
                 .authorized_keys
                 .iter()
-                .any(|(name, key)| *name == user && key == public_key)
-                || crate::check_user_certificate(
-                    public_key,
-                    &user,
-                    &config.trusted_user_ca_keys,
-                    &[],
-                    crate::user_cert::unix_now(),
-                )
-                .is_ok()
+                .any(|(name, key)| *name == user && key == public_key);
+            if is_listed {
+                return Some(None);
+            }
+            let now = crate::user_cert::unix_now();
+            crate::check_user_certificate(public_key, &user, &config.trusted_user_ca_keys, &[], now)
+                .ok()
+                .map(Some)
         };
         // A query (RFC 4252 section 7), as OpenSSH sends before signing: `SSH_MSG_USERAUTH_PK_OK` for a key
         // that would be accepted.
@@ -1640,7 +1676,7 @@ impl ServerConnector {
             signature: None,
         } = &request.method
         {
-            if !authorized_key(&self.config, public_key) {
+            if authorized_key(&self.config, public_key).is_none() {
                 return self.auth_failure();
             }
             let pk_ok = UserauthPkOk {
@@ -1663,10 +1699,15 @@ impl ServerConnector {
             } => {
                 let authorized = authorized_key(&self.config, public_key);
                 let session_id = self.session_id.clone().unwrap_or_default();
-                let verified = authorized
+                let verified = authorized.is_some()
                     && request.signed_data(&session_id).is_ok_and(|data| {
                         HostKey::parse(public_key).is_ok_and(|key| key.verify(algorithm, &data, signature).is_ok())
                     });
+                if verified {
+                    self.certificate_extensions = authorized
+                        .flatten()
+                        .and_then(|key| key.certificate().map(|certificate| certificate.extensions().to_vec()));
+                }
                 verified.then_some("publickey")
             }
             _ => None,

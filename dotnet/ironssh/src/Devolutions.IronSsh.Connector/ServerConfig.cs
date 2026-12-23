@@ -76,6 +76,8 @@ public sealed record ServerConfig(UserKey HostKey)
     /// <summary>
     /// The public key blobs of the authorities whose certificates log in as their principals, sshd's
     /// <c>TrustedUserCAKeys</c>. Those with critical options are refused, since this server honours none.
+    /// The login may do no more than the certificate's extensions permit: terminals, and forwarding of ports and sockets, of the
+    /// agent and of X11.
     /// </summary>
     public IReadOnlyList<byte[]> TrustedUserAuthorities { get; init; } = [];
 

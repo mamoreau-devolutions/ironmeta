@@ -66,7 +66,9 @@ public sealed record ProxyPolicy
 
     /// <summary>
     /// The destinations of the local forwardings, as <c>host:port</c>. It is the text of the client, which the server resolves:
-    /// <c>10.0.0.*:*</c> also lets the name <c>10.0.0.example.com</c> through, wherever it leads.
+    /// <c>10.0.0.*:*</c> also lets the name <c>10.0.0.example.com</c> through, wherever it leads. The
+    /// last colon of a pattern is before the port, so IPv6 addresses need one too: <c>2001:db8::*:443</c>, or
+    /// <c>[2001:db8::*]:443</c>.
     /// </summary>
     public Allow LocalForwarding { get; init; } = Allow.All;
 
@@ -89,7 +91,7 @@ public sealed record ProxyPolicy
     {
         ChannelType.Session => Sessions,
         ChannelType.X11 => X11Forwarding,
-        ChannelType.DirectTcpip t => LocalForwarding.Allows($"{t.Host}:{t.Port}"),
+        ChannelType.DirectTcpip t => LocalForwarding.AllowsAddress(t.Host, t.Port),
         ChannelType.ForwardedTcpip => RemoteForwarding.AllowsAny,
         ChannelType.DirectStreamlocal t => SocketForwarding.AllowsSocket(t.SocketPath),
         ChannelType.ForwardedStreamlocal => SocketForwarding.AllowsAny,
@@ -118,7 +120,7 @@ public sealed record ProxyPolicy
     /// <summary>Whether a request of the client for the connection goes through.</summary>
     public bool Allows(GlobalRequestKind request) => request switch
     {
-        GlobalRequestKind.TcpipForward r => RemoteForwarding.Allows($"{r.Address}:{r.Port}"),
+        GlobalRequestKind.TcpipForward r => RemoteForwarding.AllowsAddress(r.Address, r.Port),
         GlobalRequestKind.StreamlocalForward r => SocketForwarding.AllowsSocket(r.SocketPath),
         GlobalRequestKind.CancelTcpipForward or GlobalRequestKind.CancelStreamlocalForward => true,
         _ => Other || Harmless.Contains(request.Name),

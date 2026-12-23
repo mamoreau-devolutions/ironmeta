@@ -23,6 +23,14 @@ public sealed class ServerConnector : IDisposable
     /// <summary>The most login requests on a connection, those that never fail included, as in OpenSSH.</summary>
     private const int MaxAuthRequests = 1024;
 
+    /// <summary>
+    /// The most login requests held while the application decides on one, whatever <see cref="ServerConfig.MaxAuthTries"/>.
+    /// </summary>
+    private const int MaxQueuedAuth = 16;
+
+    /// <summary>The certificate extension for forwarding ports and sockets, either way.</summary>
+    private const string PermitPortForwarding = "permit-port-forwarding";
+
     private readonly Identification _identification;
     private readonly NameList _hostKeyAlgorithms;
     private readonly List<UserKey> _hostKeys;
@@ -45,6 +53,9 @@ public sealed class ServerConnector : IDisposable
 
     /// <summary>The requests that the client sent without waiting for the decision under way.</summary>
     private readonly Queue<UserauthRequest> _queuedAuth = new();
+
+    /// <summary>What the certificate of the login permits; null after any other login, which may do everything.</summary>
+    private IReadOnlyList<string>? _certificateExtensions;
 
     private string? _clientIdentification;
     private Kex? _kex;
@@ -515,7 +526,7 @@ public sealed class ServerConnector : IDisposable
         if (_pendingAuth is not null)
         {
             // A client need not wait for an answer before its next request (RFC 4252 section 5.1).
-            if (_queuedAuth.Count >= Config.MaxAuthTries)
+            if (_queuedAuth.Count >= Math.Min(Config.MaxAuthTries, MaxQueuedAuth))
             {
                 throw SshConnectionException.Protocol("too many authentication requests at once");
             }
@@ -580,7 +591,9 @@ public sealed class ServerConnector : IDisposable
     private void HandlePublicKey(UserauthRequest request, AuthMethod.PublicKey method)
     {
         // Nor is a key worth a signature, which may take the user's touch, when this side cannot check it.
-        if (ParseUserKey(method) is not { } key || (!Config.Delegate && !IsAuthorized(request.UserName, method.Key)))
+        SshCertificate? certificate = null;
+        if (ParseUserKey(method) is not { } key
+            || (!Config.Delegate && !IsAuthorized(request.UserName, method.Key, out certificate)))
         {
             FailAuth();
             return;
@@ -610,6 +623,7 @@ public sealed class ServerConnector : IDisposable
             return;
         }
 
+        _certificateExtensions = isVerified ? certificate?.Extensions : null;
         CompleteAuth(request.UserName, AuthMethod.PublicKeyName, isVerified);
     }
 
@@ -628,11 +642,23 @@ public sealed class ServerConnector : IDisposable
         }
     }
 
-    private bool IsAuthorized(string user, byte[] publicKey) =>
-        Config.AuthorizedKeys.Any(key => key.UserName == user && key.PublicKey.AsSpan().SequenceEqual(publicKey))
-        || UserCertificates.Check(
-            publicKey, user, Config.TrustedUserAuthorities, [], DateTimeOffset.UtcNow, out _, Config.Algorithms)
-            == UserCertificateError.None;
+    /// <summary>Whether the key may log in, with the certificate that says so, if one does.</summary>
+    private bool IsAuthorized(string user, byte[] publicKey, out SshCertificate? certificate)
+    {
+        certificate = null;
+        if (Config.AuthorizedKeys.Any(key => key.UserName == user && key.PublicKey.AsSpan().SequenceEqual(publicKey)))
+        {
+            return true;
+        }
+
+        var error = UserCertificates.Check(
+            publicKey, user, Config.TrustedUserAuthorities, [], DateTimeOffset.UtcNow, out var key, Config.Algorithms);
+        certificate = key?.Certificate;
+        return error == UserCertificateError.None;
+    }
+
+    /// <summary>Whether the login permits what a certificate extension stands for.</summary>
+    private bool Permits(string extension) => _certificateExtensions?.Contains(extension) ?? true;
 
     private bool IsPassword(string user, string password)
     {
@@ -849,6 +875,7 @@ public sealed class ServerConnector : IDisposable
         {
             case GlobalRequestKind.TcpipForward forward:
                 if (!Config.AllowTcpipForward
+                    || !Permits(PermitPortForwarding)
                     || ForwardCount >= Config.MaxForwards
                     || forward.Port > ushort.MaxValue
                     || _forwards.Contains((forward.Address, forward.Port))
@@ -871,6 +898,7 @@ public sealed class ServerConnector : IDisposable
                 break;
             case GlobalRequestKind.StreamlocalForward forward:
                 if (!Config.AllowStreamlocalForward
+                    || !Permits(PermitPortForwarding)
                     || ForwardCount >= Config.MaxForwards
                     || _socketForwards.Contains(forward.SocketPath))
                 {
@@ -1242,6 +1270,8 @@ public sealed class ServerConnector : IDisposable
         (ChannelOpenFailureReason Reason, string Description)? refusal = open.Type switch
         {
             ChannelType.Session => null,
+            ChannelType.DirectTcpip or ChannelType.DirectStreamlocal when !Permits(PermitPortForwarding) =>
+                (ChannelOpenFailureReason.AdministrativelyProhibited, "the certificate permits no forwarding"),
             ChannelType.DirectTcpip type => Config.DirectTcpipTargets.Contains((type.Host, type.Port))
                 ? null
                 : (ChannelOpenFailureReason.ConnectFailed, "target refused"),
@@ -1286,9 +1316,11 @@ public sealed class ServerConnector : IDisposable
         {
             // Every request below is for a session, and only one program runs on it (RFC 4254 section 6.5).
             _ when !channel.IsSession || (starts && channel.IsStarted) => false,
-            ChannelRequestKind.Other { Name: ChannelRequestKind.AuthAgentName } => Config.AllowAgentForwarding,
-            ChannelRequestKind.X11 => Config.AllowX11Forwarding,
-            ChannelRequestKind.Pty or ChannelRequestKind.WindowChange or ChannelRequestKind.Env
+            ChannelRequestKind.Other { Name: ChannelRequestKind.AuthAgentName } =>
+                Config.AllowAgentForwarding && Permits("permit-agent-forwarding"),
+            ChannelRequestKind.X11 => Config.AllowX11Forwarding && Permits("permit-X11-forwarding"),
+            ChannelRequestKind.Pty => Permits("permit-pty"),
+            ChannelRequestKind.WindowChange or ChannelRequestKind.Env
                 or ChannelRequestKind.Signal => true,
             _ => starts,
         };

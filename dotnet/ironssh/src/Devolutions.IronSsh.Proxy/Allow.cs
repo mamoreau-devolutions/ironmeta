@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Devolutions.IronSsh.Proxy;
 
 /// <summary>Which values of one kind a policy lets through: all, none, or those that match one of the patterns.</summary>
@@ -34,6 +36,36 @@ public sealed class Allow
     /// out of <c>/run/app/*</c>.
     /// </summary>
     internal bool AllowsSocket(string path) => Allows(path) && (_patterns is null || !RemotePath.HasParent(path));
+
+    /// <summary>
+    /// The same for an address and a port, compared apart: the pattern <c>2001:db8::1:*</c> is for every port of
+    /// <c>2001:db8::1</c>, not for the host <c>2001:db8::1:5</c>. One without a colon is for all of it.
+    /// </summary>
+    internal bool AllowsAddress(string host, uint port)
+    {
+        if (_patterns is null)
+        {
+            return true;
+        }
+
+        var portText = port.ToString(CultureInfo.InvariantCulture);
+        return !host.Contains('\0', StringComparison.Ordinal) && _patterns.Any(pattern =>
+        {
+            var colon = pattern.LastIndexOf(':');
+            if (colon < 0)
+            {
+                return Matches(pattern, $"{host}:{portText}");
+            }
+
+            var hosts = pattern[..colon];
+            if (hosts is ['[', .. var inner, ']'])
+            {
+                hosts = inner;
+            }
+
+            return Matches(hosts, host) && Matches(pattern[(colon + 1)..], portText);
+        });
+    }
 
     private static bool Matches(string pattern, string text)
     {

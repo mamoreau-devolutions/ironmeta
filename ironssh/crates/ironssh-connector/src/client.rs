@@ -10,9 +10,9 @@ use ironssh_pdu::{
     AuthMethod, ChannelClose, ChannelData, ChannelEof, ChannelFailure, ChannelOpen, ChannelOpenConfirmation,
     ChannelOpenFailure, ChannelOpenFailureReason, ChannelRequest, ChannelRequestKind, ChannelType, ChannelWindowAdjust,
     DecodeErrorKind, Disconnect, DisconnectReason, GlobalRequest, GlobalRequestKind, Identification, KexEcdhReply,
-    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Unimplemented, UserauthGssapiMic, UserauthGssapiResponse,
-    UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest, VersionLine, encode_vec,
-    gssapi_mic_data, msg, read_version_line,
+    KexInit, Message, NameList, PasswordAuth, ServiceRequest, Unimplemented, UserauthFailure, UserauthGssapiMic,
+    UserauthGssapiResponse, UserauthGssapiToken, UserauthInfoRequest, UserauthInfoResponse, UserauthRequest,
+    VersionLine, encode_vec, gssapi_mic_data, msg, read_version_line,
 };
 
 use crate::hostkeys;
@@ -26,6 +26,8 @@ const LOCAL_WINDOW: u32 = 2 * 1024 * 1024;
 const LOCAL_MAX_PACKET: u32 = 32 * 1024;
 /// Rounds of `keyboard-interactive` prompts answered before giving up on the method.
 const MAX_INFO_REQUESTS: usize = 8;
+/// How often a server may take a method and ask for more: past it, its answers are failures like others.
+const MAX_PARTIAL_SUCCESSES: u32 = 8;
 /// The longest server preamble (lines before its identification) accepted.
 const MAX_PREAMBLE: usize = 64 * 1024;
 
@@ -264,6 +266,11 @@ pub struct ClientConnector {
     tried_methods: Vec<AuthMethodKind>,
     /// The next private key `publickey` tries.
     next_key: usize,
+    /// The keys that the server took with a partial success.
+    used_keys: Vec<usize>,
+    partial_successes: u32,
+    /// The method of the last partial success.
+    last_success: Option<AuthMethodKind>,
     /// A `publickey` request for an external key, waiting for its signature.
     pending_signature: Option<UserauthRequest>,
     gssapi: Option<GssapiPhase>,
@@ -341,6 +348,9 @@ impl ClientConnector {
             auth: AuthState::NotStarted,
             tried_methods: Vec::new(),
             next_key: 0,
+            used_keys: Vec::new(),
+            partial_successes: 0,
+            last_success: None,
             pending_signature: None,
             gssapi: None,
             bytes_since_kex: 0,
@@ -696,7 +706,7 @@ impl ClientConnector {
                 self.events.push_back(Event::Banner(banner.message));
                 Ok(())
             }
-            Message::UserauthFailure(failure) => self.handle_auth_failure(&failure.authentications_that_can_continue),
+            Message::UserauthFailure(failure) => self.handle_auth_failure(&failure),
             Message::UserauthSuccess => self.handle_auth_success(),
             Message::UserauthMethod(raw) => self.handle_auth_method(&raw),
             Message::GlobalRequest(GlobalRequest {
@@ -977,7 +987,7 @@ impl ClientConnector {
         self.send(&self.auth_request(AuthMethod::None))
     }
 
-    fn handle_auth_failure(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
+    fn handle_auth_failure(&mut self, failure: &UserauthFailure) -> ConnectorResult<()> {
         let AuthState::Pending { method, .. } = self.auth else {
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         };
@@ -985,23 +995,43 @@ impl ClientConnector {
             // The request is not sent yet: there is nothing to refuse.
             return Err(ConnectorError::protocol("unexpected SSH_MSG_USERAUTH_FAILURE"));
         }
+        self.gssapi = None;
         match method {
-            // Each key is a separate attempt: move on to the next one.
-            Some(AuthMethodKind::PublicKey) => self.next_key += 1,
-            Some(AuthMethodKind::GssapiWithMic) => {
-                self.gssapi = None;
-                self.tried_methods.push(AuthMethodKind::GssapiWithMic);
+            // The server took it, and wants more: what it refused before may do now, as in OpenSSH.
+            Some(method) if failure.partial_success && self.partial_successes < MAX_PARTIAL_SUCCESSES => {
+                self.partial_successes += 1;
+                self.last_success = Some(method);
+                self.tried_methods.clear();
+                if method == AuthMethodKind::PublicKey {
+                    self.used_keys.push(self.next_key);
+                }
+                self.next_key = 0;
+                self.skip_used_keys();
             }
+            // Each key is a separate attempt: move on to the next one.
+            Some(AuthMethodKind::PublicKey) => self.move_to_next_key(),
             Some(method) => self.tried_methods.push(method),
             None => {}
         }
-        self.can_continue = can_continue.clone();
-        self.try_next_method(can_continue)
+        self.can_continue = failure.authentications_that_can_continue.clone();
+        self.try_next_method(&failure.authentications_that_can_continue)
+    }
+
+    fn move_to_next_key(&mut self) {
+        self.next_key += 1;
+        self.skip_used_keys();
+    }
+
+    /// Past the keys that the server took already: none counts twice.
+    fn skip_used_keys(&mut self) {
+        while self.used_keys.contains(&self.next_key) {
+            self.next_key += 1;
+        }
     }
 
     fn try_next_method(&mut self, can_continue: &NameList) -> ConnectorResult<()> {
         let credentials = &self.config.credentials;
-        let next = self.config.auth_methods.iter().copied().find(|&method| {
+        let usable = |&method: &AuthMethodKind| {
             can_continue.contains(method.name())
                 && match method {
                     AuthMethodKind::PublicKey => {
@@ -1013,7 +1043,16 @@ impl ClientConnector {
                     // The application runs the GSS-API context: listing the method is enough.
                     AuthMethodKind::GssapiWithMic => !self.tried_methods.contains(&method),
                 }
-        });
+        };
+        // The method that the server took last comes after the others: it rarely wants the same one twice.
+        let next = self
+            .config
+            .auth_methods
+            .iter()
+            .copied()
+            .filter(|&method| Some(method) != self.last_success)
+            .find(usable)
+            .or_else(|| self.last_success.filter(usable));
         let Some(next) = next else {
             return Err(ConnectorError::AuthenticationFailed {
                 methods_that_can_continue: can_continue.iter().map(str::to_owned).collect(),
@@ -1142,7 +1181,7 @@ impl ClientConnector {
                 reason: "no signature was requested",
             });
         }
-        self.next_key += 1;
+        self.move_to_next_key();
         let can_continue = self.can_continue.clone();
         self.try_next_method(&can_continue)
     }

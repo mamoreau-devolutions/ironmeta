@@ -54,6 +54,26 @@ impl Allow {
         }
     }
 
+    /// Whether `host:port` is let through. The host and the port are compared apart: the pattern `2001:db8::1:*` is for
+    /// every port of `2001:db8::1`, not for the host `2001:db8::1:5`. One without a colon is for all of it.
+    fn allows_address(&self, host: &str, port: u32) -> bool {
+        let Self::Only(patterns) = self else {
+            return *self == Self::All;
+        };
+        let port = port.to_string();
+        !host.contains('\0')
+            && patterns.iter().any(|pattern| match pattern.rsplit_once(':') {
+                Some((hosts, ports)) => {
+                    let hosts = hosts
+                        .strip_prefix('[')
+                        .and_then(|hosts| hosts.strip_suffix(']'))
+                        .unwrap_or(hosts);
+                    wildcard_match(hosts, host) && wildcard_match(ports, &port)
+                }
+                None => wildcard_match(pattern, &format!("{host}:{port}")),
+            })
+    }
+
     /// Whether the socket path `path` is let through: patterns do not vouch for one with `..`, which leads
     /// `/run/app/../docker.sock` out of `/run/app/*`.
     fn allows_socket(&self, path: &str) -> bool {
@@ -212,7 +232,8 @@ impl ProxyPolicy {
 
     /// Local port forwarding (`direct-tcpip`), matched against `host:port` of the destination, as the client
     /// names it (`db.internal:5432`, `*.internal:443`, `*:443`). It is text, resolved by the server: `10.0.0.*:*`
-    /// also lets the name `10.0.0.example.com` through, wherever that leads.
+    /// also lets the name `10.0.0.example.com` through, wherever that leads. The last colon of a pattern is before the
+    /// port, so IPv6 addresses need one too: `2001:db8::*:443`, or `[2001:db8::*]:443`.
     #[must_use]
     pub fn with_local_forwarding(mut self, destinations: Allow) -> Self {
         self.local_forwarding = destinations;
@@ -266,9 +287,7 @@ impl ProxyPolicy {
                 host_to_connect,
                 port_to_connect,
                 ..
-            } => self
-                .local_forwarding
-                .allows(&format!("{host_to_connect}:{port_to_connect}")),
+            } => self.local_forwarding.allows_address(host_to_connect, *port_to_connect),
             ChannelType::ForwardedTcpip { .. } => self.remote_forwarding != Allow::Nothing,
             ChannelType::DirectStreamlocal { socket_path } => self.streamlocal.allows_socket(socket_path),
             ChannelType::ForwardedStreamlocal { .. } => self.streamlocal != Allow::Nothing,
@@ -305,9 +324,7 @@ impl ProxyPolicy {
             GlobalRequestKind::TcpipForward {
                 address_to_bind,
                 port_to_bind,
-            } => self
-                .remote_forwarding
-                .allows(&format!("{address_to_bind}:{port_to_bind}")),
+            } => self.remote_forwarding.allows_address(address_to_bind, *port_to_bind),
             GlobalRequestKind::CancelTcpipForward { .. } => true,
             GlobalRequestKind::StreamlocalForward { socket_path } => self.streamlocal.allows_socket(socket_path),
             GlobalRequestKind::CancelStreamlocalForward { .. } => true,
@@ -690,6 +707,49 @@ mod tests {
         assert!(!wildcard_match("db?.corp:5432", "db12.corp:5432"));
         assert!(wildcard_match("*a*b*", "xxaYYbzz"));
         assert!(!wildcard_match("*a*b", "xxaYYbzz"));
+    }
+
+    /// `2001:db8::1:*` let the host `2001:db8::1:5` through.
+    #[test]
+    fn forwarding_patterns_tell_the_host_from_the_port() {
+        let allows = |pattern: &str, host: &str, port| {
+            let policy = ProxyPolicy::deny_all()
+                .with_local_forwarding(Allow::only([pattern]))
+                .with_remote_forwarding(Allow::only([pattern]));
+            let channel = policy.allows_channel_open(&ChannelType::DirectTcpip {
+                host_to_connect: host.to_owned(),
+                port_to_connect: port,
+                originator_address: String::new(),
+                originator_port: 0,
+            });
+            let request = policy.allows_global_request(&GlobalRequestKind::TcpipForward {
+                address_to_bind: host.to_owned(),
+                port_to_bind: port,
+            });
+            assert_eq!(channel, request);
+            channel
+        };
+        for (pattern, host, port) in [
+            ("2001:db8::1:*", "2001:db8::1", 22),
+            ("[2001:db8::1]:22", "2001:db8::1", 22),
+            ("2001:db8::*:443", "2001:db8::1:5", 443),
+            ("db?.corp:54*", "db1.corp", 5432),
+            ("*:443", "anything", 443),
+            ("*", "::1", 22),
+            (":8080", "", 8080),
+        ] {
+            assert!(allows(pattern, host, port), "{pattern} {host} {port}");
+        }
+        for (pattern, host, port) in [
+            ("2001:db8::1:*", "2001:db8::1:5", 22),
+            ("[2001:db8::1]:*", "2001:db8::1:5", 22),
+            ("db.corp:*", "db.corp:x", 22),
+            ("*:443", "host:443", 22),
+            ("db.corp:443", "db.corp", 4430),
+            ("*:443", "a\0b", 443),
+        ] {
+            assert!(!allows(pattern, host, port), "{pattern} {host} {port}");
+        }
     }
 
     #[test]
