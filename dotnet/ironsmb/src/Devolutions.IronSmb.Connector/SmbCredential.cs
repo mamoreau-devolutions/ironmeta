@@ -22,6 +22,20 @@ public sealed record SmbCredential
     {
     }
 
+    /// <summary>
+    /// The Windows user that the caller captured, maybe on another thread or long before: like
+    /// <see cref="CurrentUser"/>, but whoever the thread that authenticates runs as.
+    /// </summary>
+    /// <param name="user">
+    /// Stays the caller's to dispose, once the sessions and resolvers that use it are closed: a session needs it again
+    /// to reauthenticate, add a channel or reconnect, which then throws <see cref="ObjectDisposedException"/>.
+    /// </param>
+    public SmbCredential(CapturedUser user)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        CapturedUser = user;
+    }
+
     private SmbCredential()
     {
     }
@@ -46,7 +60,7 @@ public sealed record SmbCredential
     /// <summary>Negotiate (Kerberos, falling back to NTLM) by default.</summary>
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
-    /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/> and
+    /// <summary>The account, with its password and domain; null for <see cref="CurrentUser"/>, a captured user and
     /// <see cref="Anonymous"/>.</summary>
     public NetworkCredential? Credential { get; }
 
@@ -66,8 +80,9 @@ public sealed record SmbCredential
     public string? ServicePrincipalName { get; init; }
 
     /// <summary>
-    /// Who <see cref="CurrentUser"/> is, once <see cref="WithCapturedUser"/> found out; null for other credentials.
-    /// Nobody disposes it, as sessions may share it: its handle closes when nothing refers to it any more.
+    /// The Windows user that the caller gave, or who <see cref="CurrentUser"/> is, once <see cref="WithCapturedUser"/>
+    /// found out; null for other credentials. One that <see cref="WithCapturedUser"/> captured is not to be disposed,
+    /// as sessions may share it: its handle closes when nothing refers to it any more.
     /// </summary>
     public CapturedUser? CapturedUser { get; private init; }
 

@@ -59,6 +59,7 @@ async fn a_session_stays_with_its_user() {
     let client = fixture.client(ClientConfig::default()).await;
     let session = client.authenticate(&current_user()).await.expect("authenticate");
     let other = fixture.client(ClientConfig::default()).await;
+    let captured = current_user().with_current_logon().expect("capture");
     {
         let _anonymous = Anonymous::impersonate();
         session.reauthenticate().await.expect("reauthenticate");
@@ -66,6 +67,8 @@ async fn a_session_stays_with_its_user() {
         session.reestablish(&other).await.expect("reestablish");
         let somebody = fixture.client(ClientConfig::default()).await;
         assert!(somebody.authenticate(&current_user()).await.is_err());
+        let known = fixture.client(ClientConfig::default()).await;
+        known.authenticate(&captured).await.expect("authenticate as captured");
     }
 }
 

@@ -282,6 +282,9 @@ impl Credentials {
     /// When these stand for the current user, makes them stand for the user of the calling thread from now on, on any
     /// thread. The clients do this for a session, which may authenticate again long after. Does nothing for other
     /// credentials, or when it was done already. The package cannot change afterwards.
+    ///
+    /// A caller that impersonates its users calls this while it does, and may then connect from another thread. The
+    /// credentials and their clones share the logon, which is freed with the last of them: there is nothing to close.
     pub fn with_current_logon(self) -> ConnectorResult<Self> {
         #[cfg(windows)]
         if !self.anonymous

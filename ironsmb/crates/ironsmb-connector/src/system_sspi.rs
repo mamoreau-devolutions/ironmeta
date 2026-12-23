@@ -426,7 +426,11 @@ fn wide_no_nul(s: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::Security::{ImpersonateAnonymousToken, RevertToSelf};
+    use windows_sys::Win32::Foundation::SEC_E_NO_CREDENTIALS;
+    use windows_sys::Win32::Security::{
+        ImpersonateAnonymousToken, ImpersonateLoggedOnUser, LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50,
+        LogonUserW, RevertToSelf,
+    };
 
     use super::*;
 
@@ -439,6 +443,33 @@ mod tests {
         let result = f();
         // SAFETY: no arguments.
         assert_ne!(unsafe { RevertToSelf() }, 0);
+        result
+    }
+
+    /// Runs `f` as this user with other credentials for the network, as `runas /netonly` does: a logon session of its
+    /// own. `None` when Windows does not let this process impersonate it.
+    fn as_another_logon<T>(f: impl FnOnce() -> T) -> Option<T> {
+        let mut token = ptr::null_mut();
+        let (user, domain, password) = (wide("alice"), wide("EXAMPLE"), wide("not checked"));
+        // SAFETY: nul-terminated strings, and a place for the handle.
+        let logged_on = unsafe {
+            LogonUserW(
+                user.as_ptr(),
+                domain.as_ptr(),
+                password.as_ptr(),
+                LOGON32_LOGON_NEW_CREDENTIALS,
+                LOGON32_PROVIDER_WINNT50,
+                &raw mut token,
+            )
+        };
+        assert_ne!(logged_on, 0);
+        // SAFETY: the token of the logon above.
+        let impersonated = unsafe { ImpersonateLoggedOnUser(token) };
+        let result = (impersonated != 0).then(f);
+        // SAFETY: no arguments; does nothing to a thread that impersonates nobody.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        // SAFETY: owned here.
+        unsafe { CloseHandle(token) };
         result
     }
 
@@ -480,6 +511,27 @@ mod tests {
         assert_eq!(alice.logon, None);
         assert_eq!(Credentials::anonymous().with_current_logon().unwrap().logon, None);
         assert!(SystemContext::new(&kept.with_package(SspiPackage::Kerberos), "cifs/server").is_err());
+    }
+
+    #[test]
+    fn a_user_captured_earlier_is_used_from_another_thread() {
+        let current = Credentials::current_user().with_package(SspiPackage::Ntlm);
+        let own = SystemContext::new(&current, "cifs/server").unwrap();
+        let theirs = match as_another_logon(|| current.with_current_logon()) {
+            Some(Err(ConnectorError::SystemSspi { status, .. })) if status == SEC_E_NO_CREDENTIALS => None,
+            theirs => theirs,
+        };
+        let Some(theirs) = theirs else {
+            // Only administrators may act as another logon.
+            return;
+        };
+        let theirs = theirs.unwrap();
+        let logon = theirs.logon.clone().unwrap();
+        let context = std::thread::spawn(move || SystemContext::new(&theirs, "cifs/server").unwrap())
+            .join()
+            .unwrap();
+        assert!(is_shared(&context.credentials, &logon.0));
+        assert!(!is_shared(&context.credentials, &own.credentials));
     }
 
     #[test]

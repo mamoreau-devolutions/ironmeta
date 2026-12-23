@@ -58,6 +58,36 @@ public class CurrentUserTests
         Assert.Equal([Users.Own, Users.Anonymous], users.Seen);
     }
 
+    [SkippableFact]
+    public async Task ACapturedUserConnectsFromAnyThread()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has a current user");
+        await using var server = LocalServer.Start();
+        var users = new Users();
+        using var anonymous = GetAnonymousToken();
+        using var user = WindowsIdentity.RunImpersonated(anonymous, CapturedUser.Capture);
+        var credential = new SmbCredential(user) { Package = SecurityPackage.Ntlm };
+        Assert.Same(user, credential.WithCapturedUser().CapturedUser);
+
+        // This thread impersonates nobody.
+        var client = await server.ConnectAsync(users.Record);
+        var session = await client.AuthenticateAsync(credential);
+        await session.ReauthenticateAsync();
+        await using (var resolver = new DfsResolver(
+            credential, users.Record(server.Options with { Host = null })))
+        {
+            await resolver.ResolveAsync($@"\\localhost\{TestServer.Share}\a.txt");
+        }
+
+        Assert.Equal([Users.Anonymous, Users.Anonymous, Users.Anonymous], users.Seen);
+
+        // Nothing of the client disposed it, and it does not fall back to the user of the process.
+        Assert.Equal(user, credential.CapturedUser);
+        user.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReauthenticateAsync());
+        Assert.Equal(3, users.Seen.Count);
+    }
+
     [Fact]
     public void OnlyTheCurrentUserIsCaptured()
     {

@@ -31,9 +31,10 @@ await using var stream = await tree.OpenStreamAsync("reports/2026.txt", FileMode
 `SmbOpenOptions.Pipe`: `SmbFile.TransceiveAsync` writes a message and reads the answer in one request, and
 `SmbFile.AsStream` gives a stream.
 
-`SmbCredential.CurrentUser` authenticates as the current Windows user, and `SmbCredential.Anonymous` as nobody, on every
-platform. A guest is a user name that the server makes one of (`SessionInfo.IsGuest` tells). Nothing signs or encrypts the
-session of either: a client that requires that refuses them.
+`SmbCredential.CurrentUser` authenticates as the current Windows user (`new SmbCredential(capturedUser)` as one captured
+earlier, which the caller disposes once the sessions are closed), and `SmbCredential.Anonymous` as nobody, on every platform.
+A guest is a user name that the server makes one of (`SessionInfo.IsGuest` tells). Nothing signs or encrypts the session of
+either: a client that requires that refuses them.
 
 A request that the server does not answer fails with a `TimeoutException` after a minute (`SmbClientOptions.RequestTimeout`);
 on a slow link, the time starts again as the server answers the requests ahead of it. Locks that wait, change notifications and
