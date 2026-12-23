@@ -6,6 +6,7 @@ using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Client;
+using Devolutions.IronMeta.Security;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
 
@@ -162,6 +163,46 @@ public sealed class TlsTests : IDisposable
                 Assert.Equal(ResultCode.OperationsError, response.Result.ResultCode);
                 Assert.Equal(ExtendedOids.StartTls, response.ResponseName);
             }
+        }
+    }
+
+    /// <summary>
+    /// RFC 4511 section 4.14.1: nor does TLS start while a request is in progress, or between the steps of a bind.
+    /// </summary>
+    [Fact]
+    public async Task StartTlsWithOperationsInProgress()
+    {
+        var server = new LdapServer(Directory(), new LdapServerOptions
+        {
+            Certificate = _certificates.IssueServer(),
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        });
+        var (client, end) = Duplex.Create();
+        var serving = server.ServeAsync(end);
+        var peer = new ScriptedServer(client);
+        await peer.SendAsync(1, BindRequest.Simple(Admin, Password));
+        await peer.ReceiveAsync<BindResponse>();
+        await peer.SendAsync(
+            2,
+            new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll),
+            Control.Create(new Notification(), true));
+        await RefusedAsync(3);
+
+        // The bind ends the search, and goes on after the refusal.
+        using var bind = Bind.Sasl(Credentials(), "localhost", new SaslOptions());
+        await peer.SendAsync(4, await bind.StartAsync());
+        var step = await bind.HandleResponseAsync((BindResponse)(await peer.ReceiveAsync()).ProtocolOp);
+        await RefusedAsync(5);
+        await peer.SendAsync(6, Assert.IsType<BindStep.Send>(step).Request);
+        Assert.True(((BindResponse)(await peer.ReceiveAsync()).ProtocolOp).Result.IsSuccess);
+        await client.DisposeAsync();
+        await serving.WaitAsync(ScriptedServer.Patience);
+
+        async Task RefusedAsync(int id)
+        {
+            await peer.SendAsync(id, ExtendedRequest.StartTls());
+            var response = (ExtendedResponse)(await peer.ReceiveAsync()).ProtocolOp;
+            Assert.Equal(ResultCode.OperationsError, response.Result.ResultCode);
         }
     }
 

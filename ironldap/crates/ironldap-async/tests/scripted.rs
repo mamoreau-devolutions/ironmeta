@@ -107,6 +107,30 @@ async fn page_size_zero_is_refused() {
     );
 }
 
+/// Once there is a next page, one without the control is not the last: the rest is missing.
+#[tokio::test]
+async fn page_without_its_control() {
+    use ironldap_async::pdu::Control;
+    use ironldap_async::pdu::controls::PagedResults;
+
+    let (client_side, mut server) = tokio::io::duplex(64 * 1024);
+    let mut client = Client::new(Compat(client_side));
+    let serve = async {
+        let id = recv(&mut server).await.message_id;
+        let more = PagedResults {
+            size: 0,
+            cookie: vec![1],
+        };
+        let first = LdapMessage::new(id, ProtocolOp::SearchResultDone(LdapResult::success()))
+            .with_controls(vec![Control::from_value(&more, false).unwrap()]);
+        server.write_all(&encode_vec(&first).unwrap()).await.unwrap();
+        let id = recv(&mut server).await.message_id;
+        send(&mut server, id, ProtocolOp::SearchResultDone(LdapResult::success())).await;
+    };
+    let (result, ()) = tokio::join!(client.search_paged(search_request(), Vec::new(), 2), serve);
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+}
+
 /// Values that do not go on where the last ones ended would be missing or there twice.
 #[tokio::test]
 async fn ranges_that_do_not_follow() {

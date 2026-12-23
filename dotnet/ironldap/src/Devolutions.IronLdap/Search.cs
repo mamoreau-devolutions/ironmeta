@@ -259,14 +259,20 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
             Response = _current.Response;
             _current = null;
             Pages++;
-            if (Response is { Result.IsSuccess: true, Controls: var controls }
-                && controls.Find<PagedResults>() is { HasMore: true } page)
+            var isSuccess = Response?.Result.IsSuccess == true;
+            var page = isSuccess ? Response!.Controls.Find<PagedResults>() : null;
+            if (page is { HasMore: true })
             {
                 _cookie = page.Cookie;
+                continue;
             }
-            else
+
+            _isOver = true;
+            if (isSuccess && page is null && _cookie.Length > 0)
             {
-                _isOver = true;
+                // The first page may lack it: Active Directory pages everything but its rootDSE.
+                throw new LdapProtocolException(
+                    "a page of a search came without its control: the entries after it are missing");
             }
         }
 

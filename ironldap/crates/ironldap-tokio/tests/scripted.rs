@@ -150,6 +150,36 @@ async fn paged_search_follows_the_cookie() {
     server_task.await.unwrap();
 }
 
+/// Once there is a next page, one without the control is not the last: the rest is missing. The first page may lack
+/// it, as that of the rootDSE does on a domain controller.
+#[tokio::test]
+async fn page_without_its_control() {
+    let (client, mut server) = connect().await;
+    let mut paged = client.search_paged(search_request(), 2, Vec::new());
+    let answer = async {
+        let id = server.recv().await.message_id;
+        server.send(id, done(), Vec::new()).await;
+    };
+    let (item, ()) = tokio::join!(paged.next(), answer);
+    assert!(item.unwrap().is_none());
+
+    let mut paged = client.search_paged(search_request(), 2, Vec::new());
+    let answer = async {
+        let id = server.recv().await.message_id;
+        let more = PagedResults {
+            size: 0,
+            cookie: vec![1],
+        };
+        server
+            .send(id, done(), vec![Control::from_value(&more, false).unwrap()])
+            .await;
+        let id = server.recv().await.message_id;
+        server.send(id, done(), Vec::new()).await;
+    };
+    let (item, ()) = tokio::join!(paged.next(), answer);
+    assert!(matches!(item, Err(Error::Protocol(_))), "{item:?}");
+}
+
 #[tokio::test]
 async fn failed_operations_and_abandon() {
     let (client, mut server) = connect().await;

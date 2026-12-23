@@ -611,6 +611,26 @@ public sealed class TerminateTests : IDisposable
         }
     }
 
+    /// <summary>TLS does not start between the steps of a bind, whose channel binding is that of the start.</summary>
+    [Fact]
+    public async Task StartTlsWithinABind()
+    {
+        await using var server = Start();
+        var options = WithAccounts(Options(server, Simple)) with { Certificate = _certificates.IssueServer() };
+        var (client, end) = Duplex.Create();
+        _ = new LdapProxy(options).TerminateAsync(end, new Everyone());
+        await using var closing = client;
+        var peer = new ScriptedServer(client);
+        using var bind = Bind.Sasl(Account("operator"), "localhost", new SaslOptions());
+        await peer.SendAsync(1, await bind.StartAsync());
+        var step = await bind.HandleResponseAsync((BindResponse)(await peer.ReceiveAsync()).ProtocolOp);
+        await peer.SendAsync(2, ExtendedRequest.StartTls());
+        var response = (ExtendedResponse)(await peer.ReceiveAsync()).ProtocolOp;
+        Assert.Equal(ResultCode.OperationsError, response.Result.ResultCode);
+        await peer.SendAsync(3, Assert.IsType<BindStep.Send>(step).Request);
+        Assert.True(((BindResponse)(await peer.ReceiveAsync()).ProtocolOp).Result.IsSuccess);
+    }
+
     /// <summary>A message over 256 KiB before a bind closes the connection: its header is enough.</summary>
     [Fact]
     public async Task LargeRequestBeforeTheBind()

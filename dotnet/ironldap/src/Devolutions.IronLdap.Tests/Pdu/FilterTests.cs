@@ -151,6 +151,64 @@ public class FilterTests
         Assert.Throws<LdapFormatException>(() => Decode(writer.ToArray()));
     }
 
+    /// <summary>
+    /// The name of an attribute comes from the client too: whatever it holds, the text is not that of another filter.
+    /// </summary>
+    [Theory]
+    [InlineData("a=1)(b")]
+    [InlineData("cn~")]
+    [InlineData("cn>")]
+    [InlineData("cn<")]
+    [InlineData("cn:")]
+    [InlineData("cn:dn:1.2:")]
+    [InlineData("cn\0")]
+    [InlineData("a*")]
+    [InlineData("a b")]
+    [InlineData("a\\29")]
+    public void HostileAttributeNames(string name)
+    {
+        Filter[] filters =
+        [
+            Filter.Equal(name, "x"),
+            new Filter.Present(name),
+            new Filter.Substrings(name, "x"u8.ToArray(), [], null),
+            new Filter.ExtensibleMatch(null, name, "x"u8.ToArray(), false),
+            new Filter.ExtensibleMatch(name, "sn", "x"u8.ToArray(), false),
+        ];
+        foreach (var filter in filters)
+        {
+            var text = Filter.AllOf(Decode(Encode(filter))).ToString();
+            Assert.Throws<FilterParseException>(() => Filter.Parse(text));
+        }
+
+        // The rule named dn is not the mark for the attributes of the DN.
+        var rule = new Filter.ExtensibleMatch("dn", "cn", "x"u8.ToArray(), false).ToString();
+        Assert.Throws<FilterParseException>(() => Filter.Parse(rule));
+    }
+
+    /// <summary>Spaces around a filter are ignored, but not those of an escaped value at its end.</summary>
+    [Theory]
+    [InlineData(" a ")]
+    [InlineData(" ")]
+    [InlineData("a\u3000")]
+    [InlineData("a\u00A0")]
+    public void EscapedValuesKeepTheirSpaces(string value)
+    {
+        var filter = Assert.IsType<Filter.EqualityMatch>(Filter.Parse($"cn={Filter.Escape(value)}"));
+        Assert.Equal(value, System.Text.Encoding.UTF8.GetString(filter.Value));
+    }
+
+    /// <summary>What a lenient parse accepts can be sent.</summary>
+    [Fact]
+    public void LenientNestingIsBounded()
+    {
+        static string Nested(int count) =>
+            string.Concat(Enumerable.Repeat("(!", count)) + "cn=a" + new string(')', count);
+
+        Encode(Filter.ParseLenient(Nested(Filter.MaxDepth)));
+        Assert.Throws<FilterParseException>(() => Filter.ParseLenient(Nested(Filter.MaxDepth + 1)));
+    }
+
     [Fact]
     public void KnownVectors()
     {

@@ -304,7 +304,20 @@ impl<F: MessageFilter> Relay<F> {
         let id = message.message_id;
         match &message.protocol_op {
             ProtocolOp::ExtendedRequest(request) if request.request_name == START_TLS_OID => {
+                let binding = |pending: &Pending| matches!(pending, Pending::LayeredBind | Pending::Bind);
                 match self.options.start_tls {
+                    // RFC 4511 4.14.1. The response to the bind tells how to read what follows it.
+                    StartTlsMode::Forward | StartTlsMode::Local if self.pending.values().any(binding) => {
+                        let response = ExtendedResponse {
+                            result: LdapResult::new(ResultCode::OPERATIONS_ERROR, "a bind is in progress"),
+                            response_name: Some(START_TLS_OID.to_owned()),
+                            response_value: None,
+                        };
+                        out.push(to_client(&LdapMessage::new(
+                            id,
+                            ProtocolOp::ExtendedResponse(response),
+                        ))?);
+                    }
                     StartTlsMode::Deny => {
                         let result = LdapResult::new(ResultCode::UNAVAILABLE, "StartTLS is not available");
                         let response = ExtendedResponse {
@@ -403,7 +416,7 @@ impl<F: MessageFilter> Relay<F> {
             }
         };
         match pending {
-            Some(Pending::StartTls) => {
+            Some(Pending::StartTls) if final_response => {
                 if succeeded {
                     if !delivered {
                         // The server runs TLS now; the client, told otherwise, would not.
@@ -602,6 +615,60 @@ mod tests {
         )));
         relay.from_server(&answers).unwrap();
         assert!(relay.tls_started().is_err());
+    }
+
+    /// Only its final response answers StartTLS: until then, the client sends nothing.
+    #[test]
+    fn intermediate_response_to_start_tls() {
+        let mut relay = forwarding();
+        let start_tls = LdapMessage::new(1, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+        relay.from_client(&bytes(&start_tls)).unwrap();
+        let intermediate = ironldap_pdu::IntermediateResponse {
+            response_name: Some(String::from("1.2.3")),
+            response_value: None,
+        };
+        let intermediate = LdapMessage::new(1, ProtocolOp::IntermediateResponse(intermediate));
+        relay.from_server(&bytes(&intermediate)).unwrap();
+        assert!(relay.from_client(&bytes(&search(2, ""))).is_err());
+        let out = relay.from_server(&start_tls_answered(1)).unwrap();
+        assert_eq!(out.last(), Some(&Output::StartTls { upstream: true }));
+        relay.tls_started().unwrap();
+    }
+
+    /// StartTLS does not go out while a bind waits for its response, which tells what follows it.
+    #[test]
+    fn start_tls_behind_a_bind() {
+        for start_tls in [StartTlsMode::Forward, StartTlsMode::Local] {
+            let mut relay = Relay::new(
+                allow_all,
+                RelayOptions {
+                    start_tls,
+                    ..RelayOptions::default()
+                },
+            );
+            let bind = LdapMessage::new(1, ProtocolOp::BindRequest(BindRequest::sasl("GSS-SPNEGO", None)));
+            relay.from_client(&bytes(&bind)).unwrap();
+            let ask = LdapMessage::new(2, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+            let out = relay.from_client(&bytes(&ask)).unwrap();
+            let [Output::ToClient(refused)] = out.as_slice() else {
+                panic!("{out:?}");
+            };
+            let refused: LdapMessage = decode_exact(refused).unwrap();
+            assert_eq!(
+                refused.protocol_op.result().map(|result| result.result_code),
+                Some(ResultCode::OPERATIONS_ERROR)
+            );
+            let bound = ProtocolOp::BindResponse(BindResponse {
+                result: LdapResult::success(),
+                server_sasl_creds: None,
+            });
+            assert_eq!(relay.from_server(&bytes(&LdapMessage::new(1, bound))).unwrap().len(), 1);
+            let wrapped = [0, 0, 0, 1, 9];
+            assert_eq!(
+                relay.from_client(&wrapped).unwrap(),
+                [Output::SaslLayer, Output::ToServer(wrapped.to_vec())]
+            );
+        }
     }
 
     /// An abandoned request is forgotten, since no response will end it; a bind is not.

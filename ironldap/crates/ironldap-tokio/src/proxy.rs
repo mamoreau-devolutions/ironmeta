@@ -1347,6 +1347,10 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     // RFC 4511 4.14.1: TLS is already established.
                     _ if self.client_tls => LdapResult::new(ResultCode::OPERATIONS_ERROR, "TLS is already in effect"),
                     (None, _) => LdapResult::new(ResultCode::UNAVAILABLE, "StartTLS is not available"),
+                    // RFC 4511 4.14.1.
+                    (Some(_), _) if self.negotiation.is_some() => {
+                        LdapResult::new(ResultCode::OPERATIONS_ERROR, "a bind is in progress")
+                    }
                     (Some(_), false) => LdapResult::new(ResultCode::OPERATIONS_ERROR, "requests are in progress"),
                     (Some(_), true) => LdapResult::success(),
                 };

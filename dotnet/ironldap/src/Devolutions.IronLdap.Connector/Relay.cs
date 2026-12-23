@@ -399,6 +399,15 @@ public sealed class Relay
 
     private void HandleStartTls(int id, byte[] frame, List<RelayOutput> output)
     {
+        if (_options.StartTls != StartTlsMode.Deny
+            && _pending.Values.Any(p => p is Pending.LayeredBind or Pending.Bind))
+        {
+            // RFC 4511 section 4.14.1. The response to the bind tells how to read what follows it.
+            var busy = new LdapResult(ResultCode.OperationsError, "a bind is in progress");
+            output.Add(ToClient(id, new ExtendedResponse(busy, ExtendedOids.StartTls)));
+            return;
+        }
+
         switch (_options.StartTls)
         {
             case StartTlsMode.Forward:
@@ -458,7 +467,7 @@ public sealed class Relay
                 break;
         }
 
-        if (pending == Pending.StartTls)
+        if (pending == Pending.StartTls && isFinal)
         {
             if (!succeeded)
             {

@@ -92,6 +92,30 @@ public class ClientTests
         Assert.Throws<ArgumentOutOfRangeException>(() => client.SearchPaged(Everything, 0));
     }
 
+    /// <summary>
+    /// Once there is a next page, one without the control is not the last: the rest is missing. The first page may lack
+    /// it, as that of the rootDSE does on a domain controller.
+    /// </summary>
+    [Fact]
+    public async Task APageWithoutItsControl()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync();
+        await using var closing = client;
+        var searching = client.SearchPaged(Everything).ToResultsAsync();
+        var id = await server.ReceiveAsync<SearchRequest>();
+        await server.SendAsync(id, Entry("a"));
+        await server.SendAsync(id, Done);
+        Assert.Single((await Soon(searching)).Entries);
+
+        searching = client.SearchPaged(Everything).ToResultsAsync();
+        await server.SendAsync(
+            await server.ReceiveAsync<SearchRequest>(),
+            Done,
+            Control.Create(new PagedResults(0, [1])));
+        await server.SendAsync(await server.ReceiveAsync<SearchRequest>(), Done);
+        await Assert.ThrowsAsync<LdapProtocolException>(() => Soon(searching));
+    }
+
     /// <summary>What a search found before an error, such as the size limit, is not lost.</summary>
     [Fact]
     public async Task PartialResults()

@@ -1503,6 +1503,11 @@ impl Connection<'_> {
                 Some("TLS is already in effect")
             } else if self.layer.is_some() {
                 Some("a SASL security layer is in effect")
+            } else if self.negotiation.is_some() {
+                // RFC 4511 4.14.1.
+                Some("a bind is in progress")
+            } else if !self.watches.is_empty() {
+                Some("requests are in progress")
             } else {
                 None
             };

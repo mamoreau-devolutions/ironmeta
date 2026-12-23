@@ -240,6 +240,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         let mut all = SearchResult::default();
         let mut cookie = Vec::new();
         loop {
+            let first = cookie.is_empty();
             let mut page_controls = controls.clone();
             let paged = PagedResults {
                 size: page_size,
@@ -254,6 +255,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             all.controls = page.controls;
             match response {
                 Some(response) if response.has_more() => cookie = response.cookie,
+                // The first page may lack it: Active Directory pages everything but its rootDSE.
+                None if !first => {
+                    return Err(Error::Protocol(String::from(
+                        "a page of a search came without its control: the entries after it are missing",
+                    )));
+                }
                 _ => return Ok(all),
             }
         }

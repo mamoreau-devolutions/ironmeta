@@ -19,7 +19,12 @@ public sealed class FilterParseException : FormatException
 /// <summary>Parses the string representation of filters (RFC 4515).</summary>
 internal static class FilterParser
 {
-    private static readonly SearchValues<byte> NotInAttribute = SearchValues.Create("()*\\=&|! \t\n\f\r"u8);
+    private static readonly SearchValues<byte> NotInAttribute = SearchValues.Create(
+        [.. "()*\\=~<>:&|! \x7F"u8, .. Enumerable.Range(0, 0x20).Select(control => (byte)control)]);
+
+    /// <summary>Whether the name of an attribute or of a rule can hold a character: no name can escape it.</summary>
+    public static bool IsInAttribute(char character) =>
+        !char.IsAscii(character) || !NotInAttribute.Contains((byte)character);
 
     public static Filter Parse(string text, bool isLenient)
     {
@@ -57,16 +62,20 @@ internal static class FilterParser
     /// <summary><c>filter = "(" filtercomp ")"</c>.</summary>
     private static Filter ParseFilter(ReadOnlySpan<byte> text, ref int position, int depth, bool isLenient)
     {
-        if (depth > Filter.MaxDepth)
-        {
-            throw new FilterParseException(position, "filter nested too deeply");
-        }
-
+        CheckDepth(position, depth);
         Expect(text, ref position, '(');
         var filter = ParseComponent(text, ref position, depth, isLenient);
         SkipSpaces(text, ref position, isLenient);
         Expect(text, ref position, ')');
         return filter;
+    }
+
+    private static void CheckDepth(int position, int depth)
+    {
+        if (depth > Filter.MaxDepth)
+        {
+            throw new FilterParseException(position, "filter nested too deeply");
+        }
     }
 
     /// <summary><c>filtercomp = and / or / not / item</c>.</summary>
@@ -84,6 +93,7 @@ internal static class FilterParser
             case '!':
                 position++;
                 SkipSpaces(text, ref position, isLenient);
+                CheckDepth(position, depth + 1);
                 return new Filter.Not(
                     isLenient && Peek(text, position) is not ('(' or '&' or '|' or '!')
                         ? ParseItem(text, ref position)

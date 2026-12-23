@@ -56,12 +56,18 @@ public abstract record Filter
     public static Filter ParseLenient(string text) => FilterParser.Parse(text, isLenient: true);
 
     /// <summary>
-    /// Escapes text for use as a value in a filter string, so that it cannot change the filter's structure.
+    /// Escapes text for use as a value in a filter string, so that it cannot change the filter's structure, nor lose the
+    /// spaces around it.
     /// </summary>
     public static string Escape(string value)
     {
+        ArgumentNullException.ThrowIfNull(value);
         var builder = new StringBuilder();
-        AppendEscaped(builder, BerReader.StrictUtf8.GetBytes(value));
+        var start = value.Length > 0 && char.IsWhiteSpace(value[0]) ? 1 : 0;
+        var end = value.Length > start && char.IsWhiteSpace(value[^1]) ? 1 : 0;
+        AppendHex(builder, BerReader.StrictUtf8.GetBytes(value[..start]));
+        AppendEscaped(builder, BerReader.StrictUtf8.GetBytes(value[start..^end]));
+        AppendHex(builder, BerReader.StrictUtf8.GetBytes(value[^end..]));
         return builder.ToString();
     }
 
@@ -241,13 +247,37 @@ public abstract record Filter
             }
             else
             {
-                foreach (var octet in value[..length])
-                {
-                    text.Append('\\').Append(octet.ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
-                }
+                AppendHex(text, value[..length]);
             }
 
             value = value[length..];
+        }
+    }
+
+    private static void AppendHex(StringBuilder text, ReadOnlySpan<byte> octets)
+    {
+        foreach (var octet in octets)
+        {
+            text.Append('\\').Append(octet.ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+        }
+    }
+
+    /// <summary>
+    /// Writes the name of an attribute or of a rule, which may come from a hostile client. RFC 4515 has no escapes in
+    /// it: what it cannot hold is written as one all the same, so that the text is no filter rather than another one.
+    /// </summary>
+    private static void AppendName(StringBuilder text, string? name)
+    {
+        foreach (var character in name ?? "")
+        {
+            if (FilterParser.IsInAttribute(character))
+            {
+                text.Append(character);
+            }
+            else
+            {
+                AppendHex(text, [(byte)character]);
+            }
         }
     }
 
@@ -318,7 +348,9 @@ public abstract record Filter
 
         private protected sealed override void Append(StringBuilder text)
         {
-            text.Append('(').Append(Attribute).Append(Operator);
+            text.Append('(');
+            AppendName(text, Attribute);
+            text.Append(Operator);
             AppendEscaped(text, Value);
             text.Append(')');
         }
@@ -384,7 +416,9 @@ public abstract record Filter
 
         private protected override void Append(StringBuilder text)
         {
-            text.Append('(').Append(Attribute).Append('=');
+            text.Append('(');
+            AppendName(text, Attribute);
+            text.Append('=');
             AppendEscaped(text, Initial);
             text.Append('*');
             foreach (var piece in Any)
@@ -406,7 +440,12 @@ public abstract record Filter
         private protected override void EncodeContents(BerWriter destination, int depth) =>
             destination.WriteString(Tag, Attribute);
 
-        private protected override void Append(StringBuilder text) => text.Append('(').Append(Attribute).Append("=*)");
+        private protected override void Append(StringBuilder text)
+        {
+            text.Append('(');
+            AppendName(text, Attribute);
+            text.Append("=*)");
+        }
     }
 
     /// <summary><c>(attribute:dn:rule:=value)</c>.</summary>
@@ -444,7 +483,8 @@ public abstract record Filter
 
         private protected override void Append(StringBuilder text)
         {
-            text.Append('(').Append(Attribute);
+            text.Append('(');
+            AppendName(text, Attribute);
             if (DnAttributes)
             {
                 text.Append(":dn");
@@ -452,7 +492,10 @@ public abstract record Filter
 
             if (MatchingRule is not null)
             {
-                text.Append(':').Append(MatchingRule);
+                // A rule of that name would pass for the mark above.
+                var isMark = !DnAttributes && MatchingRule.Equals("dn", StringComparison.OrdinalIgnoreCase);
+                text.Append(isMark ? ":\\" : ":");
+                AppendName(text, MatchingRule);
             }
 
             text.Append(":=");

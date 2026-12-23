@@ -1053,6 +1053,13 @@ impl PagedSearch {
             };
             match response {
                 Some(response) if response.has_more() => self.cookie = response.cookie,
+                // The first page may lack it: Active Directory pages everything but its rootDSE.
+                None if self.pages > 1 => {
+                    self.finished = true;
+                    return Err(Error::Protocol(String::from(
+                        "a page of a search came without its control: the entries after it are missing",
+                    )));
+                }
                 _ => self.finished = true,
             }
         }

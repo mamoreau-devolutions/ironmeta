@@ -206,6 +206,8 @@ internal sealed partial class ServerConnection
                 var refusal = Options.Certificate is null ? "TLS is not configured"
                     : _isTls ? "TLS is already in effect"
                     : _layer is not null ? "a SASL security layer is in effect"
+                    : _negotiation is not null ? "a bind is in progress"
+                    : _watches.Count > 0 ? "requests are in progress"
                     : null;
                 if (refusal is not null)
                 {

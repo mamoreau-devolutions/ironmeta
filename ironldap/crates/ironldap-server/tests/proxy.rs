@@ -1580,6 +1580,70 @@ async fn credential_injection_by_certificate() {
     );
 }
 
+/// Sends a message as it is, and returns the response.
+async fn ask(stream: &mut DuplexStream, id: u32, op: ProtocolOp) -> ProtocolOp {
+    use ironldap_pdu::{decode_exact, encode_vec, message_len};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let message = LdapMessage::new(id, op);
+    stream.write_all(&encode_vec(&message).unwrap()).await.unwrap();
+    let mut received = Vec::new();
+    loop {
+        if let Ok(len) = message_len(&received)
+            && received.len() >= len
+        {
+            return decode_exact::<LdapMessage>(&received).unwrap().protocol_op;
+        }
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), stream.read_buf(&mut received)).await;
+        assert!(read.unwrap().unwrap() > 0, "the connection closed");
+    }
+}
+
+/// TLS does not start between the steps of a bind, whose channel binding is that of the start.
+#[tokio::test]
+async fn proxy_start_tls_within_a_bind() {
+    use ironldap_connector::{Bind, BindStep, KdcClient, SaslOptions};
+    use ironldap_pdu::{BindRequest, ExtendedRequest};
+
+    let (_, chain, key) = certificates();
+    let (server, _) = start_server(None).await;
+    let mut upstream = memory::client_config(server).with_auth(simple());
+    upstream.allow_cleartext_password = true;
+    let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
+    config.client_sasl = Some(proxy::ClientSasl::new(
+        "GATEWAY",
+        "GATEWAY",
+        vec![NtlmUser::new("operator", "proxy-secret")],
+    ));
+    let mut listener = Listener::bind();
+    let mut client = memory::connect(listener.port()).unwrap();
+    let stream = listener.accept().await;
+    tokio::spawn(async move {
+        let everyone = |_: &BindRequest| Ok(());
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        proxy::terminate(stream, &config, everyone, forward).await
+    });
+    let credentials = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
+    let mut bind = Bind::sasl(&credentials, "localhost", &SaslOptions::default(), Arc::new(KdcClient)).unwrap();
+    let first = ProtocolOp::BindRequest(bind.start().unwrap());
+    let ProtocolOp::BindResponse(challenge) = ask(&mut client, 1, first).await else {
+        panic!("expected a bind response");
+    };
+    let BindStep::Send(next) = bind.handle_response(challenge).unwrap() else {
+        panic!("expected another step");
+    };
+    let refused = ask(
+        &mut client,
+        2,
+        ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()),
+    )
+    .await;
+    let code = refused.result().map(|result| result.result_code);
+    assert_eq!(code, Some(ResultCode::OPERATIONS_ERROR), "{refused:?}");
+    let bound = ask(&mut client, 3, ProtocolOp::BindRequest(next)).await;
+    assert!(bound.result().is_some_and(LdapResult::is_success), "{bound:?}");
+}
+
 /// A bind's steps stay in their mechanism: an NTLM exchange started with a Sicily NEGOTIATE cannot be finished
 /// by a `GSS-SPNEGO` (or `GSSAPI`) bind, whose acceptor would check the AUTHENTICATE message against no password.
 /// A wrong password is refused however the last step is sent, and the client stays anonymous.

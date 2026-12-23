@@ -475,14 +475,19 @@ impl Parser<'_> {
 
     /// `filter = "(" filtercomp ")"`.
     fn filter(&mut self, depth: usize) -> Result<Filter, FilterParseError> {
-        if depth > MAX_FILTER_DEPTH {
-            return Err(FilterParseError::new(self.pos, "filter nested too deeply"));
-        }
+        self.check_depth(depth)?;
         self.expect(b'(')?;
         let filter = self.component(depth)?;
         self.skip_spaces();
         self.expect(b')')?;
         Ok(filter)
+    }
+
+    fn check_depth(&self, depth: usize) -> Result<(), FilterParseError> {
+        if depth > MAX_FILTER_DEPTH {
+            return Err(FilterParseError::new(self.pos, "filter nested too deeply"));
+        }
+        Ok(())
     }
 
     /// `filtercomp = and / or / not / item`.
@@ -500,6 +505,7 @@ impl Parser<'_> {
             Some(b'!') => {
                 self.pos += 1;
                 self.skip_spaces();
+                self.check_depth(depth + 1)?;
                 let inner = if self.lenient && !matches!(self.peek(), Some(b'(' | b'&' | b'|' | b'!')) {
                     self.item()?
                 } else {
@@ -629,18 +635,23 @@ fn parse_extensible(left: &[u8], value: &[u8], offset: usize, value_offset: usiz
     }))
 }
 
+/// Whether the name of an attribute or of a matching rule can hold a byte: no name can escape it.
+fn in_attribute(byte: u8) -> bool {
+    !byte.is_ascii_control() && !b"()*\\=~<>:&|! ".contains(&byte)
+}
+
 /// Validates an attribute description (or matching rule) of a filter string.
 fn attribute(bytes: &[u8], offset: usize) -> Result<String, FilterParseError> {
     if bytes.is_empty() {
         return Err(FilterParseError::new(offset, "empty attribute description"));
     }
-    if let Some(i) = bytes
-        .iter()
-        .position(|&b| matches!(b, b'(' | b')' | b'*' | b'\\' | b'=' | b'&' | b'|' | b'!') || b.is_ascii_whitespace())
-    {
+    if let Some(i) = bytes.iter().position(|&b| !in_attribute(b)) {
         return Err(FilterParseError::new(
             offset + i,
-            format!("unexpected `{}` in attribute description", char::from(bytes[i])),
+            format!(
+                "unexpected `{}` in attribute description",
+                char::from(bytes[i]).escape_default()
+            ),
         ));
     }
     String::from_utf8(bytes.to_vec()).map_err(|_| FilterParseError::new(offset, "attribute description is not UTF-8"))
@@ -709,13 +720,28 @@ fn write_escaped(f: &mut fmt::Formatter<'_>, value: &[u8]) -> fmt::Result {
     Ok(())
 }
 
+/// Writes the name of an attribute or of a matching rule, which may come from a hostile client. RFC 4515 has no
+/// escapes in it: what it cannot hold is written as one all the same, so that the text is no filter rather than
+/// another one.
+fn write_name(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
+    for c in name.chars() {
+        match u8::try_from(c) {
+            Ok(b) if b.is_ascii() && !in_attribute(b) => write!(f, "\\{b:02x}")?,
+            _ => f.write_char(c)?,
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for Filter {
     /// Writes the string representation of [RFC 4515].
     ///
     /// [RFC 4515]: https://www.rfc-editor.org/rfc/rfc4515
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ava = |f: &mut fmt::Formatter<'_>, ava: &AttributeValueAssertion, op: &str| {
-            write!(f, "({}{op}", ava.attribute_desc)?;
+            f.write_char('(')?;
+            write_name(f, &ava.attribute_desc)?;
+            f.write_str(op)?;
             write_escaped(f, &ava.assertion_value)?;
             f.write_char(')')
         };
@@ -732,9 +758,15 @@ impl fmt::Display for Filter {
             Self::GreaterOrEqual(a) => ava(f, a, ">="),
             Self::LessOrEqual(a) => ava(f, a, "<="),
             Self::ApproxMatch(a) => ava(f, a, "~="),
-            Self::Present(attr) => write!(f, "({attr}=*)"),
+            Self::Present(attr) => {
+                f.write_char('(')?;
+                write_name(f, attr)?;
+                f.write_str("=*)")
+            }
             Self::Substrings(sub) => {
-                write!(f, "({}=", sub.attr_type)?;
+                f.write_char('(')?;
+                write_name(f, &sub.attr_type)?;
+                f.write_char('=')?;
                 let mut star_written = false;
                 for s in &sub.substrings {
                     match s {
@@ -768,13 +800,16 @@ impl fmt::Display for Filter {
             Self::ExtensibleMatch(mra) => {
                 f.write_char('(')?;
                 if let Some(attr) = &mra.attr_type {
-                    f.write_str(attr)?;
+                    write_name(f, attr)?;
                 }
                 if mra.dn_attributes {
                     f.write_str(":dn")?;
                 }
                 if let Some(rule) = &mra.matching_rule {
-                    write!(f, ":{rule}")?;
+                    // A rule of that name would pass for the mark above.
+                    let mark = !mra.dn_attributes && rule.eq_ignore_ascii_case("dn");
+                    f.write_str(if mark { ":\\" } else { ":" })?;
+                    write_name(f, rule)?;
                 }
                 f.write_str(":=")?;
                 write_escaped(f, &mra.match_value)?;
@@ -862,6 +897,56 @@ mod tests {
     fn escape_needs_two_hex_digits() {
         assert!(Filter::parse("(cn=\\+f)").is_err());
         assert!(Filter::parse("(cn=\\0f)").is_ok());
+    }
+
+    /// The name of an attribute comes from the client too: whatever it holds, the text is not that of another filter.
+    #[test]
+    fn hostile_attribute_names() {
+        for name in [
+            "a=1)(b",
+            "cn~",
+            "cn>",
+            "cn<",
+            "cn:",
+            "cn:dn:1.2:",
+            "cn\0",
+            "a*",
+            "a b",
+            "a\\29",
+        ] {
+            let extensible = |rule: Option<&str>, attribute: &str| {
+                Filter::ExtensibleMatch(MatchingRuleAssertion {
+                    matching_rule: rule.map(str::to_owned),
+                    attr_type: Some(attribute.to_owned()),
+                    match_value: b"x".to_vec(),
+                    dn_attributes: false,
+                })
+            };
+            for filter in [
+                Filter::eq(name, "x"),
+                Filter::present(name),
+                Filter::Substrings(SubstringFilter {
+                    attr_type: name.to_owned(),
+                    substrings: vec![Substring::Initial(b"x".to_vec())],
+                }),
+                extensible(None, name),
+                extensible(Some(name), "sn"),
+                // The rule named dn is not the mark for the attributes of the DN.
+                extensible(Some("dn"), "cn"),
+            ] {
+                let bytes = encode_vec(&Filter::and([filter])).unwrap();
+                let text = decode_exact::<Filter>(&bytes).unwrap().to_string();
+                assert!(Filter::parse(&text).is_err(), "{text}");
+            }
+        }
+    }
+
+    /// What a lenient parse accepts can be sent.
+    #[test]
+    fn lenient_nesting_is_bounded() {
+        let nested = |count: usize| format!("{}cn=a{}", "(!".repeat(count), ")".repeat(count));
+        encode_vec(&Filter::parse_lenient(&nested(MAX_FILTER_DEPTH)).unwrap()).unwrap();
+        assert!(Filter::parse_lenient(&nested(MAX_FILTER_DEPTH + 1)).is_err());
     }
 
     fn roundtrip_string(s: &str) {

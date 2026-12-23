@@ -302,6 +302,7 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
             ? new LdapResult(ResultCode.OperationsError, "a SASL security layer is in effect")
             : _isTls ? new LdapResult(ResultCode.OperationsError, "TLS is already in effect")
             : Options.Certificate is null ? new LdapResult(ResultCode.Unavailable, "StartTLS is not available")
+            : _negotiation is not null ? new LdapResult(ResultCode.OperationsError, "a bind is in progress")
             : _inFlight.Count > 0 ? new LdapResult(ResultCode.OperationsError, "requests are in progress")
             : LdapResult.Success;
         await ReplyAsync(id, new ExtendedResponse(result, ExtendedOids.StartTls)).ConfigureAwait(false);

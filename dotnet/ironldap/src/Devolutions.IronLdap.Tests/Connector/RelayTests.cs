@@ -81,6 +81,33 @@ public class RelayTests
         Assert.Throws<LdapProtocolException>(relay.TlsStarted);
     }
 
+    /// <summary>Only its final response answers StartTLS: until then, the client sends nothing.</summary>
+    [Fact]
+    public void IntermediateResponseToStartTls()
+    {
+        var relay = Forwarding();
+        relay.FromClient(AskStartTls(1));
+        relay.FromServer(Message(1, new IntermediateResponse("1.2.3", null)));
+        Assert.Throws<LdapProtocolException>(() => relay.FromClient(Search(2, "")));
+        Assert.Equal($"{ToClient(AnswerStartTls(1))} tls:both", Show(relay.FromServer(AnswerStartTls(1))));
+        relay.TlsStarted();
+    }
+
+    /// <summary>StartTLS does not go out while a bind waits for its response, which tells what follows it.</summary>
+    [Theory]
+    [InlineData(StartTlsMode.Forward)]
+    [InlineData(StartTlsMode.Local)]
+    public void StartTlsBehindABind(StartTlsMode mode)
+    {
+        var relay = NewRelay(new RelayOptions { StartTls = mode });
+        relay.FromClient(SaslBind(1));
+        var refused = Decode<ExtendedResponse>(Assert.Single(relay.FromClient(AskStartTls(2))));
+        Assert.Equal(ResultCode.OperationsError, refused.Result.ResultCode);
+        Assert.Equal(ToClient(AnswerBind(1)), Show(relay.FromServer(AnswerBind(1))));
+        byte[] wrapped = [0, 0, 0, 1, 9];
+        Assert.Equal($"sasl {ToServer(wrapped)}", Show(relay.FromClient(wrapped)));
+    }
+
     /// <summary>An abandoned request is forgotten, since no response will end it; a bind is not.</summary>
     [Fact]
     public void AbandonedRequestsAreForgotten()
