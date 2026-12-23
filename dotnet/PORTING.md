@@ -53,7 +53,9 @@ file and class after its Rust module (`login7.rs` becomes `Login7.cs`).
   the same rule.
   `WebSocketConnector` opens a WebSocket per connection, for Devolutions Gateway.
 - **The current Windows user** is an explicit option of each client (`ClientSecurityOptions.UseCurrentUser`), never what a
-  missing credential or an empty user name means: those are errors.
+  missing credential or an empty user name means: those are errors. A client that authenticates again later (it
+  reconnects, adds a channel, follows a referral) keeps its user with `CapturedUser`, as another thread may run as
+  someone else.
 - **.NET idioms at the edge.** Offer the shape callers expect (`DbConnection`, `Stream`, `IAsyncEnumerable`), and keep the
   Rust structure inside.
 - **Trimming and AOT safe.** No reflection-based serialization, no `dynamic`, no `Reflection.Emit`.
