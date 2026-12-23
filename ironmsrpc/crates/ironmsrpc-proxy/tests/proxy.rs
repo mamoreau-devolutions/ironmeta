@@ -792,6 +792,15 @@ impl KerberosLab {
         let user = self.user.rsplit('\\').next().unwrap_or(&self.user);
         user.split('@').next().unwrap_or(user).to_ascii_lowercase()
     }
+
+    /// Accepts the client, whose password Kerberos does not check, next to the user of NTLM.
+    fn authenticator(&self, service_password: &str) -> Arc<SspiAuthenticator> {
+        let users = vec![
+            User::new("alice", "EXAMPLE", "Passw0rd!"),
+            User::new(self.user_name(), "", "not used"),
+        ];
+        Arc::new(SspiAuthenticator::new("PROXY", users).with_kerberos(self.service(service_password)))
+    }
 }
 
 /// The test server accepts Kerberos with a service key, raw and through SPNEGO: the client gets its ticket from
@@ -799,12 +808,7 @@ impl KerberosLab {
 #[tokio::test(flavor = "multi_thread")]
 async fn live_kerberos_acceptance() {
     let Some(lab) = kerberos_lab() else { return };
-    let with_kerberos = Arc::new(
-        authenticator()
-            .as_ref()
-            .clone()
-            .with_kerberos(lab.service(&lab.service_password)),
-    );
+    let with_kerberos = lab.authenticator(&lab.service_password);
     let (server, _) = start_server_with(with_kerberos).await;
     let expected = format!("{}@{}", lab.user_name(), lab.realm.to_ascii_lowercase());
     for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
@@ -833,12 +837,7 @@ async fn live_kerberos_acceptance() {
     );
     rpc.close().await.unwrap();
 
-    let wrong = Arc::new(
-        authenticator()
-            .as_ref()
-            .clone()
-            .with_kerberos(lab.service("not the password")),
-    );
+    let wrong = lab.authenticator("not the password");
     let (server, served) = start_server_with(wrong).await;
     let bound = RpcClient::connect_tcp(
         "127.0.0.1",
@@ -863,8 +862,7 @@ async fn live_kerberos_into_and_out_of_the_proxy() {
     let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
         return;
     };
-    let clients =
-        Arc::new(SspiAuthenticator::new("PROXY", Vec::new()).with_kerberos(lab.service(&lab.service_password)));
+    let clients = lab.authenticator(&lab.service_password);
     let mut outbound = Credentials::new(lab.user.clone(), lab.password.clone()).with_kdc_url(lab.kdc_proxy.clone());
     outbound.package = AuthPackage::Kerberos;
     let (proxy, filter) = start_reoriginating(

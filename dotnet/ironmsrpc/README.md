@@ -176,7 +176,8 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
 - A service of `RpcServer` is asynchronous, and a named pipe takes the same path as the other connections. A streaming service
   learns that its client left on every transport; in Rust, on named pipes only.
 - The server and the proxies take Kerberos, alone or in SPNEGO, given a `KerberosKey`. The client must also be one of the
-  `Accounts`: Rust accepts any client with a ticket, and leaves the decision to the caller.
+  `Accounts`, realm included, as in Rust. An account without a domain is of the service's own realm only, and
+  `NetBiosDomainName` is the short name that accounts may have instead.
 - `Services` sends the password of a service's account over a connection with `PacketPrivacy` only, as Rust does. Over a named
   pipe the protocol also encrypts it, with DES.
 - `TaskScheduler` has a model of the XML of tasks, which keeps what it does not know. The last run of a task is in the local time

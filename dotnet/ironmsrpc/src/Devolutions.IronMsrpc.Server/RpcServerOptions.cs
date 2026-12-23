@@ -44,10 +44,26 @@ public sealed record RpcServerOptions
     /// </summary>
     /// <remarks>
     /// A ticket is not enough: the client must also be one of <see cref="Accounts"/>, whose password Kerberos does not check.
-    /// The domain of the account is the realm of the client, or its first label for clients of this service's realm. An
-    /// account without a domain accepts this service's realm only: the user of that name in a trusted realm is someone else.
+    /// The domain of the account is the realm of the client, or <see cref="NetBiosDomainName"/> for clients of this service's
+    /// realm. An account without a domain accepts this service's realm only: the user of that name in a trusted realm is
+    /// someone else.
     /// </remarks>
     public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>
+    /// The NetBIOS name of the server's own domain. NTLM clients get it, and <see cref="Accounts"/> may have it as the domain of
+    /// Kerberos clients.
+    /// </summary>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <summary>A name of the server that NTLM clients get, before they authenticate. Null sends an empty one.</summary>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosComputerName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosComputerName"/>
+    public string? DnsComputerName { get; init; }
 
     /// <summary>
     /// Creates the security contexts that authenticate clients: <c>SspiSecurityContextFactory.Instance</c> of

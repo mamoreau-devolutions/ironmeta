@@ -57,6 +57,9 @@ public sealed record HttpProxyOptions
     /// <inheritdoc cref="RpcConnectionOptions.KdcUrl"/>
     public Uri? KdcUrl { get; init; }
 
+    /// <inheritdoc cref="ClientSecurityOptions.KdcCertificateAuthorities"/>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
+
     /// <summary>
     /// Opens the connections to the proxy: two at first, then one for each channel that is recycled. When it did TLS
     /// itself, the authentication is not bound to the certificate of the proxy, which some proxies refuse.
@@ -199,6 +202,7 @@ public sealed record HttpProxyOptions
             },
             TargetName = TargetName ?? $"HTTP/{Proxy.IdnHost}",
             KdcUrl = KdcUrl,
+            KdcCertificateAuthorities = KdcCertificateAuthorities,
             ChannelBinding = binding,
             Sign = false,
             Encrypt = false,
@@ -218,10 +222,12 @@ public sealed record HttpProxyOptions
             switch (head.Status)
             {
                 case 200:
-                    // The last token of a mutual authentication, if the context waits for it.
-                    if (answer is not null && !step.IsComplete)
+                    // The last token of a mutual authentication, if the context waits for it: it proves who the proxy is.
+                    if (!step.IsComplete
+                        && (answer is null
+                            || !(await context.StepAsync(answer, cancellationToken).ConfigureAwait(false)).IsComplete))
                     {
-                        await context.StepAsync(answer, cancellationToken).ConfigureAwait(false);
+                        throw new HttpRequestException("the RPC proxy did not complete the authentication");
                     }
 
                     return;

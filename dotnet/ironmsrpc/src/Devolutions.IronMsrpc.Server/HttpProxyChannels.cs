@@ -48,10 +48,26 @@ public sealed record HttpProxyChannelsOptions
     /// </summary>
     public KerberosServiceKey? KerberosKey { get; init; }
 
+    /// <inheritdoc cref="RpcServerOptions.NetBiosDomainName"/>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="RpcServerOptions.NetBiosComputerName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosComputerName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosComputerName"/>
+    public string? DnsComputerName { get; init; }
+
     /// <summary>Creates the security contexts, as <see cref="RpcServerOptions.SecurityContextFactory"/>.</summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
-    public HttpChannelBinding ChannelBinding { get; init; }
+    /// <summary>
+    /// By default, <see cref="HttpChannelBinding.WhenSupported"/> with a <see cref="ServerCertificate"/>: otherwise a login made
+    /// for another server could be relayed to this one.
+    /// </summary>
+    public HttpChannelBinding? ChannelBinding { get; init; }
 
     /// <summary>The certificate of the TLS endpoint in DER, for <see cref="ChannelBinding"/>.</summary>
     public ReadOnlyMemory<byte> ServerCertificate { get; init; }
@@ -107,7 +123,9 @@ public sealed class HttpProxyChannels
         _options = options ?? new HttpProxyChannelsOptions();
         _ = RpcServerOptions.FactoryFor(_options.Accounts, _options.KerberosKey, _options.SecurityContextFactory);
         _pending = new PendingChannels<Half>(_options.RequestTimeout);
-        if (_options.ChannelBinding != HttpChannelBinding.None)
+        var policy = _options.ChannelBinding
+            ?? (_options.ServerCertificate.IsEmpty ? HttpChannelBinding.None : HttpChannelBinding.WhenSupported);
+        if (policy != HttpChannelBinding.None)
         {
             _binding = ChannelBindings.TlsServerEndPoint(_options.ServerCertificate.Span);
         }
@@ -203,6 +221,7 @@ public sealed class HttpProxyChannels
     private async Task<ProxiedConnection?> ServeAsync(Stream stream, CancellationToken cancellationToken)
     {
         ISecurityContext? context = null;
+        ServerSecurityOptions? options = null;
         string? scheme = null, user = null, lastChallenge = null;
         var isAuthenticated = _options.Accounts is null;
         try
@@ -234,9 +253,10 @@ public sealed class HttpProxyChannels
                             context?.Dispose();
                             context = null;
                             scheme = sent.Scheme;
-                            context = CreateContext(scheme) ?? throw await RefuseAsync(
+                            options = OptionsFor(scheme) ?? throw await RefuseAsync(
                                 stream, Unauthorized("Negotiate", "NTLM"), "the client uses a scheme that is not offered")
                                 .ConfigureAwait(false);
+                            context = _options.SecurityContextFactory!.CreateServer(options);
                         }
 
                         SecurityStep step;
@@ -253,9 +273,9 @@ public sealed class HttpProxyChannels
                         var challenge = step.Token.IsEmpty ? null : $"{scheme} {Convert.ToBase64String(step.Token.Span)}";
                         isAuthenticated = step.IsComplete;
                         if (isAuthenticated
-                            && !KerberosClients.IsAccepted(context, _options.KerberosKey, _options.Accounts!))
+                            && ClientAccounts.Find(context, options!) is null)
                         {
-                            throw await RefuseAsync(stream, Unauthorized(), "the Kerberos client has no account")
+                            throw await RefuseAsync(stream, Unauthorized(), "the client has no account")
                                 .ConfigureAwait(false);
                         }
 
@@ -305,7 +325,7 @@ public sealed class HttpProxyChannels
         throw new WireFormatException("too many requests on a connection to the RPC proxy");
     }
 
-    private ISecurityContext? CreateContext(string scheme)
+    private ServerSecurityOptions? OptionsFor(string scheme)
     {
         SecurityPackage package;
         if (scheme.Equals("NTLM", StringComparison.OrdinalIgnoreCase))
@@ -321,14 +341,18 @@ public sealed class HttpProxyChannels
             return null;
         }
 
-        return _options.SecurityContextFactory!.CreateServer(new ServerSecurityOptions
+        return new ServerSecurityOptions
         {
             Package = package,
             Accounts = _options.Accounts!,
             KerberosKey = _options.KerberosKey,
+            NetBiosDomainName = _options.NetBiosDomainName,
+            NetBiosComputerName = _options.NetBiosComputerName,
+            DnsDomainName = _options.DnsDomainName,
+            DnsComputerName = _options.DnsComputerName,
             ChannelBinding = _binding,
             RequireChannelBinding = _options.ChannelBinding == HttpChannelBinding.Required,
-        });
+        };
     }
 
     private Task<T> WithinRequestAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken) =>

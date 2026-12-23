@@ -102,10 +102,16 @@ impl PipeHandler for RpcPipe {
     }
 }
 
-/// The users of the stand-in's servers: alice by NTLM, and the service account's Kerberos when it is given.
+/// The users of the stand-in's servers: alice by NTLM, and `IRONMSRPC_TEST_USER` by Kerberos when the service account is
+/// given.
 fn authenticator() -> Arc<SspiAuthenticator> {
-    let mut authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let mut users = vec![User::new("alice", "EXAMPLE", "Passw0rd!")];
+    if let Some(user) = var("IRONMSRPC_TEST_USER") {
+        let user = user.rsplit('\\').next().unwrap_or(&user);
+        users.push(User::new(user.split('@').next().unwrap_or(user), "", "not used"));
+    }
+    let mut authenticator = SspiAuthenticator::new("TESTSERVER", users);
     if let (Some(spn), Some(account), Some(password)) = (
         var("IRONMSRPC_TEST_SERVICE_SPN"),
         var("IRONMSRPC_TEST_SERVICE_ACCOUNT"),

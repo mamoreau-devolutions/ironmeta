@@ -302,7 +302,7 @@ public sealed class ServerConnection : IDisposable
             || (sent.Interface == context.Interface && sent.TransferSyntax == SyntaxId.From(context.Syntax)))
         && (trailer.Header is not { } sentHeader || sentHeader == header);
 
-    private ISecurityContext? CreateSecurityContext(AuthType authType)
+    private (ISecurityContext Context, ServerSecurityOptions Options)? CreateSecurityContext(AuthType authType)
     {
         SecurityPackage? package = authType switch
         {
@@ -318,13 +318,18 @@ public sealed class ServerConnection : IDisposable
 
         try
         {
-            return _options.SecurityContextFactory!.CreateServer(new ServerSecurityOptions
+            var options = new ServerSecurityOptions
             {
                 Package = package.Value,
                 Accounts = _options.Accounts,
                 KerberosKey = _options.KerberosKey,
+                NetBiosDomainName = _options.NetBiosDomainName,
+                NetBiosComputerName = _options.NetBiosComputerName,
+                DnsDomainName = _options.DnsDomainName,
+                DnsComputerName = _options.DnsComputerName,
                 DceStyle = true,
-            });
+            };
+            return (_options.SecurityContextFactory!.CreateServer(options), options);
         }
         catch (NotSupportedException)
         {
@@ -345,12 +350,12 @@ public sealed class ServerConnection : IDisposable
         AuthVerifier? answer = null;
         if (pdu.Auth is { } auth)
         {
-            if (CreateSecurityContext(auth.AuthType) is not { } context)
+            if (CreateSecurityContext(auth.AuthType) is not var (context, options))
             {
                 return Nak(pdu.CallId, RejectReason.AuthenticationTypeNotRecognized);
             }
 
-            _security = new Security(context, _options, auth, pdu.Flags.HasFlag(PfcFlags.SupportHeaderSign));
+            _security = new Security(context, options, auth, pdu.Flags.HasFlag(PfcFlags.SupportHeaderSign));
             if (auth.AuthLevel is < AuthLevel.Connect or > AuthLevel.PacketPrivacy
                 || await _security.StepAsync(auth.Token, cancellationToken).ConfigureAwait(false) is not { } token)
             {
@@ -656,7 +661,7 @@ public sealed class ServerConnection : IDisposable
 
     /// <summary>The security context of the association.</summary>
     private sealed class Security(
-        ISecurityContext context, RpcServerOptions options, AuthVerifier first, bool signsHeader)
+        ISecurityContext context, ServerSecurityOptions options, AuthVerifier first, bool signsHeader)
     {
         public ISecurityContext Context => context;
 
@@ -687,7 +692,7 @@ public sealed class ServerConnection : IDisposable
                 var step = await context.StepAsync(token, cancellationToken).ConfigureAwait(false);
                 if (step.IsComplete)
                 {
-                    if (!KerberosClients.IsAccepted(context, options.KerberosKey, options.Accounts!))
+                    if (ClientAccounts.Find(context, options) is null)
                     {
                         HasFailed = true;
                         return null;

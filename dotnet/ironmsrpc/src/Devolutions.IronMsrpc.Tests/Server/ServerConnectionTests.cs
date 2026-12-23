@@ -1,3 +1,4 @@
+using System.Net;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Pdu;
@@ -307,7 +308,7 @@ public class ServerConnectionTests
 
     private PipeServer OpenNumbering(int legs) => new RpcServer([_echo], new RpcServerOptions
     {
-        Accounts = [],
+        Accounts = [new NetworkCredential("alice", "x")],
         SecurityContextFactory = new NumberingFactory(legs),
     }).OpenPipe();
 
@@ -327,7 +328,7 @@ public class ServerConnectionTests
 
         public string PackageName => "NTLM";
 
-        public string? ClientName => null;
+        public string? ClientName => "alice";
 
         public bool? IsChannelBound => null;
 

@@ -167,13 +167,19 @@ impl ProxyAuth {
                     server_token = Some(token);
                 }
                 200 => {
-                    // The last token of a mutual authentication (Kerberos), if the context wants it.
+                    // The last token of a mutual authentication (Kerberos), if the context wants it: it proves who the
+                    // proxy is.
+                    let mut complete = step.complete;
                     if let Some(token) = token
-                        && !step.complete
+                        && !complete
                     {
-                        let _ = tokio::task::spawn_blocking(move || provider.step(Some(&token)))
+                        let last = tokio::task::spawn_blocking(move || provider.step(Some(&token)))
                             .await
                             .map_err(|e| Error::protocol(format!("the security context task failed: {e}")))??;
+                        complete = last.complete;
+                    }
+                    if !complete {
+                        return Err(Error::protocol("the RPC proxy did not complete the authentication"));
                     }
                     return Ok(());
                 }
@@ -391,7 +397,30 @@ pub(crate) mod base64 {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::base64;
+    use std::sync::Arc;
+
+    use ironmsrpc_connector::{AuthPackage, Credentials, KdcClient};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::{ProxyAuth, base64};
+
+    /// A proxy that lets the client in before it proved who it is, as one that cannot would.
+    #[tokio::test]
+    async fn a_proxy_that_does_not_complete_the_authentication() {
+        let credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!").with_package(AuthPackage::Ntlm);
+        let auth = ProxyAuth::with_credentials(credentials, "HTTP/proxy.example.com", Arc::new(KdcClient));
+        let (mut client, mut proxy) = tokio::io::duplex(8192);
+        let answer = async {
+            let mut byte = [0];
+            proxy.read_exact(&mut byte).await.unwrap();
+            let response = b"HTTP/1.1 200 Success\r\nContent-Length: 0\r\n\r\n";
+            proxy.write_all(response).await.unwrap();
+        };
+        let request = |authorization: &str| authorization.as_bytes().to_vec();
+        let (result, ()) = tokio::join!(auth.authenticate(&mut client, None, request), answer);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("did not complete the authentication"), "{error}");
+    }
 
     #[test]
     fn base64_round_trips() {

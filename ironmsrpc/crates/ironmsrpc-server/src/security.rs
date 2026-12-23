@@ -96,13 +96,19 @@ impl User {
 /// The largest clock difference a Kerberos authenticator may show.
 const MAX_TIME_SKEW: Duration = Duration::from_secs(300);
 
-/// A Kerberos service principal and its long-term key: what a keytab entry holds. Any client with a valid ticket
-/// for the principal is accepted, under the name `user@REALM`.
+/// A Kerberos service principal and its long-term key: what a keytab entry holds.
+///
+/// Any user of the realm can get a ticket for it, and so can those of the realms that it trusts: see
+/// [`SspiAuthenticator::with_kerberos`] for who is accepted. A client is named `user@REALM`.
 #[derive(Clone)]
 pub struct KerberosService {
     /// The name components, `["host", "server.example.com"]` for `host/server.example.com`.
     components: Vec<String>,
     key: Arc<Vec<u8>>,
+    /// The service's own realm, that of the users without a domain.
+    realm: Option<String>,
+    /// The short name of that realm's domain.
+    netbios_domain: Option<String>,
     /// The replay cache, shared by every context of the service.
     cache: Arc<Mutex<AuthenticatorsCache>>,
 }
@@ -116,11 +122,14 @@ impl fmt::Debug for KerberosService {
 }
 
 impl KerberosService {
-    /// `spn` (`service/host`, without the realm) and the key its tickets are encrypted with.
+    /// `spn` (`service/host`, without the realm) and the key its tickets are encrypted with. Name the service's
+    /// realm with [`KerberosService::with_realm`].
     pub fn with_key(spn: &str, key: Vec<u8>) -> Self {
         Self {
             components: spn.split('/').map(str::to_owned).collect(),
             key: Arc::new(key),
+            realm: None,
+            netbios_domain: None,
             cache: Arc::default(),
         }
     }
@@ -132,7 +141,40 @@ impl KerberosService {
         let salt = format!("{}{account}", realm.to_ascii_uppercase());
         let key = derive_key_from_password(password, salt, &AesSize::Aes256)
             .map_err(|e| ServerError::protocol(format!("Kerberos key derivation: {e:?}")))?;
-        Ok(Self::with_key(spn, key))
+        Ok(Self::with_key(spn, key).with_realm(realm))
+    }
+
+    /// The service's own realm. A user without a domain is a Kerberos client of this realm only, and of none when it
+    /// is not given.
+    #[must_use]
+    pub fn with_realm(mut self, realm: impl Into<String>) -> Self {
+        self.realm = Some(realm.into());
+        self
+    }
+
+    /// The NetBIOS name of the service's own domain, which users may have in place of the realm.
+    #[must_use]
+    pub fn with_netbios_domain(mut self, name: impl Into<String>) -> Self {
+        self.netbios_domain = Some(name.into());
+        self
+    }
+
+    /// Whether the client `name` of `realm` is `user`: the realm always counts, since the same name in another one is
+    /// someone else.
+    fn is_client(&self, user: &User, name: &str, realm: &str) -> bool {
+        let (user_name, domain) = if !user.domain.is_empty() {
+            (user.name.as_str(), user.domain.as_str())
+        } else if let Some((domain, user_name)) = user.name.split_once('\\') {
+            (user_name, domain)
+        } else {
+            user.name.rsplit_once('@').unwrap_or((user.name.as_str(), ""))
+        };
+        if name.is_empty() || realm.is_empty() || !user_name.eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let is = |own: &Option<String>, other: &str| own.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(other));
+        domain.eq_ignore_ascii_case(realm)
+            || (is(&self.realm, realm) && (domain.is_empty() || is(&self.netbios_domain, domain)))
     }
 
     fn server_config(&self, computer_name: &str) -> ServerResult<KerberosServerConfig> {
@@ -168,7 +210,8 @@ impl SspiAuthenticator {
         }
     }
 
-    /// Accepts Kerberos tickets for `service`.
+    /// Accepts Kerberos tickets for `service`, from the clients that are one of the users, realm included. Their
+    /// passwords do not count.
     #[must_use]
     pub fn with_kerberos(mut self, service: KerberosService) -> Self {
         self.kerberos = Some(service);
@@ -182,9 +225,12 @@ impl Authenticator for SspiAuthenticator {
             AuthType::WINNT => SspiAcceptor::ntlm(&self.computer_name, Arc::clone(&self.users)),
             AuthType::GSS_NEGOTIATE => SspiAcceptor::negotiate(&self.computer_name, &self.users).map(|mut acceptor| {
                 acceptor.kerberos = self.kerberos.clone().map(|k| (k, self.computer_name.clone()));
+                acceptor.kerberos_users = self.kerberos.clone().map(|k| (k, Arc::clone(&self.users)));
                 acceptor
             }),
-            AuthType::GSS_KERBEROS => SspiAcceptor::kerberos(&self.computer_name, self.kerberos.as_ref()?),
+            AuthType::GSS_KERBEROS => {
+                SspiAcceptor::kerberos(&self.computer_name, self.kerberos.as_ref()?, Arc::clone(&self.users))
+            }
             _ => return None,
         };
         match acceptor {
@@ -206,6 +252,8 @@ pub struct SspiAcceptor {
     ntlm_users: Option<Arc<Vec<User>>>,
     /// SPNEGO before its first token: if the client prefers Kerberos, the context becomes SPNEGO with Kerberos.
     kerberos: Option<(KerberosService, String)>,
+    /// The service of Kerberos clients, and the users that they may be.
+    kerberos_users: Option<(KerberosService, Arc<Vec<User>>)>,
     client: Option<String>,
     /// The `SEC_CHANNEL_BINDINGS` of the connection, given to every step.
     channel_bindings: Option<Vec<u8>>,
@@ -242,13 +290,14 @@ impl SspiAcceptor {
             auth_type: AuthType::WINNT,
             ntlm_users: Some(users),
             kerberos: None,
+            kerberos_users: None,
             client: None,
             channel_bindings: None,
             ntlm_bound: None,
         })
     }
 
-    fn kerberos(computer_name: &str, service: &KerberosService) -> ServerResult<Self> {
+    fn kerberos(computer_name: &str, service: &KerberosService, users: Arc<Vec<User>>) -> ServerResult<Self> {
         let config = service.server_config(computer_name)?;
         let kerberos = Kerberos::new_server_from_config(config.kerberos_config, config.server_properties)?;
         Ok(Self {
@@ -257,14 +306,14 @@ impl SspiAcceptor {
             auth_type: AuthType::GSS_KERBEROS,
             ntlm_users: None,
             kerberos: None,
+            kerberos_users: Some((service.clone(), users)),
             client: None,
             channel_bindings: None,
             ntlm_bound: None,
         })
     }
 
-    /// SPNEGO with Kerberos only: any principal with a ticket for the service is accepted, and named after the
-    /// ticket.
+    /// SPNEGO with Kerberos only: `admit_kerberos` decides on the client, once its ticket names it.
     fn negotiate_kerberos(&mut self, service: &KerberosService, computer_name: &str) -> ServerResult<()> {
         let config = NegotiateConfig::new(
             Box::new(service.server_config(computer_name)?),
@@ -304,6 +353,7 @@ impl SspiAcceptor {
             auth_type: AuthType::GSS_NEGOTIATE,
             ntlm_users: None,
             kerberos: None,
+            kerberos_users: None,
             client: None,
             channel_bindings: None,
             ntlm_bound: None,
@@ -425,7 +475,11 @@ impl SspiAcceptor {
         if complete {
             self.client = Some(match self.kerberos_client() {
                 // `user@REALM`, as the ticket names the client.
-                Some(principal) => format!("{}@{}", principal.components().join("/"), principal.realm()),
+                Some(principal) => {
+                    let (name, realm) = (principal.components().join("/"), principal.realm().to_owned());
+                    self.admit_kerberos(&name, &realm)?;
+                    format!("{name}@{realm}")
+                }
                 // `DOMAIN\user`, `user@suffix` or `user`, as the client gave it.
                 None => self.context.query_context_names()?.username.inner().to_owned(),
             });
@@ -439,6 +493,21 @@ impl SspiAcceptor {
 }
 
 impl SspiAcceptor {
+    /// A ticket tells who the client is, not that it may come in: it must be one of the users.
+    fn admit_kerberos(&self, name: &str, realm: &str) -> ServerResult<()> {
+        let is_user = self
+            .kerberos_users
+            .as_ref()
+            .is_some_and(|(service, users)| users.iter().any(|user| service.is_client(user, name, realm)));
+        if is_user {
+            return Ok(());
+        }
+        Err(ServerError::Sspi(sspi::Error::new(
+            sspi::ErrorKind::LogonDenied,
+            format!("unknown Kerberos client {name}@{realm}"),
+        )))
+    }
+
     fn kerberos_client(&self) -> Option<&ClientPrincipal> {
         match &self.context {
             SspiContext::Kerberos(kerberos) => kerberos.client_principal(),
@@ -634,7 +703,7 @@ impl ironmsrpc_tokio::http::HttpAcceptor for HttpSspiAcceptor {
 
 #[cfg(test)]
 mod tests {
-    use super::prefers_kerberos;
+    use super::{KerberosService, User, prefers_kerberos};
 
     #[test]
     fn spnego_mechanism_preference() {
@@ -649,5 +718,41 @@ mod tests {
         assert!(!prefers_kerberos(&[&spnego[..], &ntlm, &kerberos].concat()));
         assert!(!prefers_kerberos(&[&spnego[..], &ntlm].concat()));
         assert!(!prefers_kerberos(b"NTLMSSP\0"));
+    }
+
+    /// The realm counts: the user of the same name in a trusted realm is someone else.
+    #[test]
+    fn the_users_that_kerberos_clients_are() {
+        let service = KerberosService::with_key("host/server.example.com", vec![0; 32]);
+        let named = service.clone().with_realm("example.com").with_netbios_domain("CORP");
+        let is = |service: &KerberosService, (domain, user): (&str, &str), name: &str, realm: &str| {
+            service.is_client(&User::new(user, domain, "not used"), name, realm)
+        };
+        for user in [
+            ("", "ALICE"),
+            ("corp", "alice"),
+            ("Example.com", "alice"),
+            ("", "corp\\alice"),
+            ("", "alice@example.com"),
+        ] {
+            assert!(is(&named, user, "alice", "EXAMPLE.COM"), "{user:?}");
+            assert!(!is(&named, user, "alice", "OTHER.COM"), "{user:?}");
+            assert!(!is(&named, user, "alice@EXAMPLE.COM", "OTHER.COM"), "{user:?}");
+        }
+        for user in [
+            ("", "bob"),
+            ("", ""),
+            ("EXAMPLE", "alice"),
+            ("OTHER.COM", "alice"),
+            ("", "alice@other.com"),
+        ] {
+            assert!(!is(&named, user, "alice", "EXAMPLE.COM"), "{user:?}");
+        }
+        assert!(!is(&named, ("", ""), "", "EXAMPLE.COM"));
+        assert!(is(&named, ("OTHER.COM", "alice"), "alice", "OTHER.COM"));
+
+        // Without the realm of the service, only a user with a full domain can be told.
+        assert!(!is(&service, ("", "alice"), "alice", "EXAMPLE.COM"));
+        assert!(is(&service, ("EXAMPLE.COM", "alice"), "alice", "EXAMPLE.COM"));
     }
 }

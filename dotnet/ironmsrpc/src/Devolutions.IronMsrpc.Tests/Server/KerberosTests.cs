@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
@@ -46,7 +48,14 @@ public class KerberosTests
     public async Task ATicketWithoutAnAccount(SecurityPackage package)
     {
         await using var kdc = new TestKdc();
-        foreach (var account in new NetworkCredential[] { new("bob", "x", TestKdc.Realm), new("alice", "x", "OTHER") })
+        foreach (var account in new NetworkCredential[]
+        {
+            new("bob", "x", TestKdc.Realm),
+            new("alice", "x", "OTHER"),
+
+            // The first label of a realm need not be the short name of its domain: it could be that of another one.
+            new("alice", "x", "EXAMPLE"),
+        })
         {
             await RefusesAsync(Options(kdc, account));
         }
@@ -66,26 +75,107 @@ public class KerberosTests
         }
     }
 
+    /// <summary>The user of a trusted realm is not the one of the same name here, for the server and for the HTTP proxy.</summary>
     [Theory]
-    [InlineData("alice", "EXAMPLE.COM", true)]
-    [InlineData("ALICE", "example.com", true)]
-    [InlineData("alice", "EXAMPLE", true)]
-    [InlineData("alice", "", true)]
-    [InlineData(@"EXAMPLE\alice", "", true)]
-    [InlineData("alice@example.com", "", true)]
-    [InlineData("alice@other.com", "", false)]
-    [InlineData("alice", "OTHER", false)]
-    [InlineData("bob", "EXAMPLE.COM", false)]
-    public void Accounts(string user, string domain, bool isAccepted)
+    [InlineData(Principal, "alice", "", true)]
+    [InlineData(Principal, "ALICE", "example.com", true)]
+    [InlineData(Principal, "alice", "CORP", true)]
+    [InlineData(Principal, @"CORP\alice", "", true)]
+    [InlineData(Principal, "alice@example.com", "", true)]
+    [InlineData(Principal, "bob", "", false)]
+    [InlineData(Principal, "alice", "EXAMPLE", false)]
+    [InlineData(Principal, "alice", "OTHER.COM", false)]
+    [InlineData("alice@OTHER.COM", "alice", "", false)]
+    [InlineData("alice@OTHER.COM", "alice", "CORP", false)]
+    [InlineData("alice@OTHER.COM", "alice", "EXAMPLE.COM", false)]
+    [InlineData("alice@OTHER.COM", "alice", "OTHER.COM", true)]
+    [InlineData("alice@EXAMPLE.COM@OTHER.COM", "alice", "", false)]
+    public async Task OtherRealms(string principal, string user, string domain, bool isAccepted)
     {
-        NetworkCredential[] accounts = [new(user, "x", domain)];
-        Assert.Equal(isAccepted, KerberosClients.HasAccount(Principal, "Example.com", accounts));
+        await using var kdc = new TestKdc();
+        var factory = new OfClient(principal);
+        var options = Options(kdc, new NetworkCredential(user, "x", domain)) with
+        {
+            SecurityContextFactory = factory,
+            NetBiosDomainName = "CORP",
+            NetBiosComputerName = "SERVER",
+            DnsDomainName = "corp.example.com",
+            DnsComputerName = "server.corp.example.com",
+        };
+        var connection = new ServerConnection(options, [EchoService.First], 1);
+        var bind = new RpcPdu(1, new Bind { Contexts = [new ContextElement(0, EchoService.First, SyntaxId.Ndr20)] })
+        {
+            Auth = new AuthVerifier
+            {
+                AuthType = AuthType.GssKerberos,
+                AuthLevel = AuthLevel.Connect,
+                ContextId = 1,
+                Token = [1],
+            },
+        };
+        _ = await connection.ReceiveAsync(bind.Encode());
+        Assert.Equal(isAccepted ? principal : null, connection.ClientName);
+        CheckNames(factory.Options!);
 
-        // The same user of a realm that is trusted is someone else, unless the account names that realm.
-        Assert.Equal(
-            domain == "OTHER", KerberosClients.HasAccount("alice@other", "example.com", accounts));
-        Assert.False(KerberosClients.HasAccount("alice", "example.com", accounts));
-        Assert.False(KerberosClients.HasAccount("alice@", "example.com", accounts));
+        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            Accounts = options.Accounts,
+            KerberosKey = options.KerberosKey,
+            SecurityContextFactory = factory,
+            NetBiosDomainName = options.NetBiosDomainName,
+            NetBiosComputerName = options.NetBiosComputerName,
+            DnsDomainName = options.DnsDomainName,
+            DnsComputerName = options.DnsComputerName,
+        });
+        var (client, server) = DuplexStream.Create();
+        var offered = channels.OfferAsync(server);
+        await client.WriteAsync(
+            "RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 4\r\nAuthorization: Negotiate AQ==\r\n\r\n1234"u8
+                .ToArray());
+        var answer = new byte[64];
+        var length = await client.ReadAsync(answer).AsTask().WaitAsync(EchoService.Limit);
+        Assert.StartsWith(isAccepted ? "HTTP/1.1 200" : "HTTP/1.1 401", Encoding.ASCII.GetString(answer, 0, length));
+        CheckNames(factory.Options!);
+        await client.DisposeAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => offered.WaitAsync(EchoService.Limit));
+
+        static void CheckNames(ServerSecurityOptions options) => Assert.Equal(
+            ("CORP", "SERVER", "corp.example.com", "server.corp.example.com"),
+            (options.NetBiosDomainName, options.NetBiosComputerName, options.DnsDomainName, options.DnsComputerName));
+    }
+
+    /// <summary>
+    /// Without a KDC, Negotiate goes on with NTLM, for which the server has another password: see
+    /// <see cref="KerberosContextFactory"/>.
+    /// </summary>
+    [Fact]
+    public async Task NegotiateWithoutAKdc()
+    {
+        await using var kdc = new TestKdc();
+        var client = new ClientSecurityOptions
+        {
+            Package = SecurityPackage.Negotiate,
+            Credential = TestKdc.Client,
+            TargetName = kdc.Service.ServicePrincipalName,
+            KdcUrl = new Uri("tcp://127.0.0.1:1"),
+            DceStyle = true,
+        };
+        using (var first = SspiSecurityContextFactory.Instance.CreateClient(client))
+        {
+            Assert.True(KerberosContextFactory.IsNtlm((await first.StepAsync(default)).Token));
+        }
+
+        var binder = new Binder(
+            new BindConfig(EchoService.First) { AuthLevel = AuthLevel.PacketPrivacy },
+            SspiSecurityContextFactory.Instance.CreateClient(client),
+            AuthType.GssNegotiate);
+        var error = await Assert.ThrowsAnyAsync<RpcException>(async () =>
+        {
+            await using var rpc = await TestServer.ConnectAsync(
+                new RpcServer([new EchoService(EchoService.First)], Options(kdc, Account)), binder);
+            await rpc.CallAsync(EchoService.First, EchoService.WhoAmI, default).WaitAsync(EchoService.Limit);
+        });
+        Assert.Contains("ERROR_ACCESS_DENIED", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -115,6 +205,17 @@ public class KerberosTests
             Package = package,
             TargetName = kdc.Service.ServicePrincipalName,
             KdcUrl = kdc.Url,
+        };
+        options = options with
+        {
+            SecurityContextFactory = target => KerberosContextFactory.Instance.CreateClient(new ClientSecurityOptions
+            {
+                Package = package,
+                Credential = TestKdc.Client,
+                TargetName = target,
+                KdcUrl = kdc.Url,
+                DceStyle = true,
+            }),
         };
         await using var rpc = await PipeConnection.BindAsync(ipc, SmbPipes.Name, EchoService.First, options);
         await CheckAsync(rpc, AuthLevel.PacketPrivacy);
@@ -168,6 +269,7 @@ public class KerberosTests
             Authentication = HttpProxyAuthentication.Negotiate,
             TargetName = kdc.Service.ServicePrincipalName,
             KdcUrl = kdc.Url,
+            SecurityContextFactory = KerberosContextFactory.Instance,
         });
         if (!isAccepted)
         {
@@ -271,7 +373,7 @@ public class KerberosTests
             MaxTransmitFragment = Bind.MinMaxFragment,
             MaxReceiveFragment = Bind.MinMaxFragment,
         },
-        SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
+        KerberosContextFactory.Instance.CreateClient(new ClientSecurityOptions
         {
             Package = package,
             Credential = TestKdc.Client,
@@ -288,6 +390,92 @@ public class KerberosTests
         foreach (var length in new[] { 0, 1, 15, 16, 17, 50_001 })
         {
             Assert.Equal(Bytes(length), await rpc.CallAsync(EchoService.First, EchoService.Echo, Bytes(length)));
+        }
+    }
+
+    /// <summary>With the certificate of its endpoint, the proxy refuses a login made for another server, unless told not to.</summary>
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(HttpChannelBinding.None, false)]
+    [InlineData(HttpChannelBinding.WhenSupported, true)]
+    public async Task ChannelBindingOfTheHttpProxy(HttpChannelBinding? policy, bool isChecked)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var certificate = new CertificateRequest("CN=proxy.example.com", key, HashAlgorithmName.SHA256)
+            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var factory = new OfClient("alice@OTHER.COM");
+        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            Accounts = [Account],
+            SecurityContextFactory = factory,
+            ServerCertificate = certificate.RawData,
+            ChannelBinding = policy,
+        });
+        var (client, server) = DuplexStream.Create();
+        var offered = channels.OfferAsync(server);
+        await client.WriteAsync(
+            "RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 0\r\nAuthorization: NTLM AQ==\r\n\r\n"u8
+                .ToArray());
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => offered.WaitAsync(EchoService.Limit));
+        Assert.Equal(isChecked, factory.Options!.ChannelBinding is not null);
+        await client.DisposeAsync();
+    }
+
+    /// <summary>Server contexts of a client with a ticket.</summary>
+    private sealed class OfClient(string principal) : ISecurityContextFactory
+    {
+        public ServerSecurityOptions? Options { get; private set; }
+
+        public ISecurityContext CreateClient(ClientSecurityOptions options) => throw new NotSupportedException();
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options)
+        {
+            Options = options;
+            return new Context(principal);
+        }
+
+        private sealed class Context(string principal) : ISecurityContext
+        {
+            public bool IsComplete { get; private set; }
+
+            public string PackageName => "Kerberos";
+
+            public string? ClientName => IsComplete ? principal : null;
+
+            public bool? IsChannelBound => null;
+
+            public SecuritySizes Sizes => default;
+
+            public ValueTask<SecurityStep> StepAsync(
+                ReadOnlyMemory<byte> token, CancellationToken cancellationToken = default)
+            {
+                IsComplete = true;
+                return new(new SecurityStep(default, true));
+            }
+
+            public byte[] GetSessionKey() => throw new NotSupportedException();
+
+            public byte[] Seal(ReadOnlySpan<byte> signedPrefix, Span<byte> data, ReadOnlySpan<byte> signedSuffix) =>
+                throw new NotSupportedException();
+
+            public void Unseal(
+                ReadOnlySpan<byte> signedPrefix,
+                Span<byte> data,
+                ReadOnlySpan<byte> signedSuffix,
+                ReadOnlySpan<byte> token) => throw new NotSupportedException();
+
+            public byte[] Sign(ReadOnlySpan<byte> data) => throw new NotSupportedException();
+
+            public void VerifySignature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> token) =>
+                throw new NotSupportedException();
+
+            public byte[] Wrap(ReadOnlySpan<byte> data) => throw new NotSupportedException();
+
+            public byte[] Unwrap(ReadOnlySpan<byte> token, out bool encrypted) => throw new NotSupportedException();
+
+            public void Dispose()
+            {
+            }
         }
     }
 

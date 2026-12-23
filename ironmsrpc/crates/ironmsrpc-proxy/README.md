@@ -97,8 +97,8 @@ server with the target credential.
 
 - `client` is any ironmsrpc-tokio `Transport`: TCP or any byte stream (`StreamTransport`: a WebSocket, the
   byte stream of a named pipe), or RPC over HTTP (`HttpChannels` / `RpcProxyChannels`).
-- `inbound` authenticates the client with an `SspiAuthenticator`: NTLM for its users, Kerberos and SPNEGO
-  with a `KerberosService` (a service key). Clients may bind at the connect, integrity or privacy level, no
+- `inbound` authenticates the client with an `SspiAuthenticator`: NTLM for its users, and Kerberos and SPNEGO
+  too with a `KerberosService` (a service key). Clients may bind at the connect, integrity or privacy level, no
   lower than `with_min_auth_level`.
 - At the client's first call, `Filter::on_client` gets the verified `ClientIdentity` (name, `auth_type`,
   `auth_level`); `false` denies every call.

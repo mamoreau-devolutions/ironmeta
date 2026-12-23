@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -34,6 +35,12 @@ public sealed record RpcConnectionOptions
     /// DNS.
     /// </summary>
     public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// The authorities of an <c>https://</c> <see cref="KdcUrl"/> that the system does not trust: see
+    /// <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>. The SMB session of a named pipe does not use them.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
     /// <summary>Opens the connections: directly over TCP by default.</summary>
     public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
@@ -84,6 +91,7 @@ public sealed record RpcConnectionOptions
                 Package = Package,
                 TargetName = target,
                 KdcUrl = KdcUrl,
+                KdcCertificateAuthorities = KdcCertificateAuthorities,
                 DceStyle = true,
             });
         }

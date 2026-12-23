@@ -288,7 +288,7 @@ where
 ///   ([`StreamTransport`]: a gateway's WebSocket, the byte stream of a named pipe an SMB server accepted, TLS),
 ///   or RPC over HTTP (`ironmsrpc_tokio::http::HttpServerTransport`, from `HttpChannels` or `RpcProxyChannels`).
 /// - `inbound` is an ironmsrpc-server [`ConnectionConfig`] with an `Authenticator`: `SspiAuthenticator` accepts
-///   NTLM for its users, and Kerberos and SPNEGO with a `KerberosService` (a service key, such as the acceptor key
+///   NTLM for its users, and also Kerberos and SPNEGO for them with a `KerberosService` (a service key, such as the acceptor key
 ///   of a gateway's own KDC, or a service account's password), at the connect, integrity and privacy levels;
 ///   `with_min_auth_level` sets the lowest level a client may use. The client may bind any interface.
 /// - Once the client has authenticated and makes its first call, [`Filter::on_client`] gets the verified

@@ -353,6 +353,25 @@ public class HttpTransportTests
         Assert.Equal(HttpStatusCode.Unauthorized, error.StatusCode);
     }
 
+    /// <summary>A proxy that lets the client in before it proved who it is, as one that cannot would.</summary>
+    [Fact]
+    public async Task AProxyThatDoesNotCompleteTheAuthentication()
+    {
+        var factory = new Factory();
+        var connector = new ProxyConnector();
+        var options = connector.Options with
+        {
+            Credential = new NetworkCredential("user", "pass"),
+            SecurityContextFactory = factory,
+            KdcCertificateAuthorities = [],
+        };
+        var connecting = HttpTransport.ConnectProxyAsync(options);
+        var proxy = await connector.NextAsync();
+        await proxy.WriteAsync("HTTP/1.1 200 Success\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+        await Assert.ThrowsAsync<HttpRequestException>(() => connecting.WaitAsync(Limit));
+        Assert.Same(options.KdcCertificateAuthorities, factory.Options[0].KdcCertificateAuthorities);
+    }
+
     [Fact]
     public async Task DirectVirtualConnection()
     {

@@ -11,8 +11,9 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   of users, with sspi-rs; other security packages plug in through `Authenticator`;
 - `KerberosService` (a service principal and its AES256 key, given or derived from the account's password):
   with `SspiAuthenticator::with_kerberos`, Kerberos (`RPC_C_AUTHN_GSS_KERBEROS`) and SPNEGO whose client offers
-  Kerberos first are accepted, for any client with a ticket for the principal, named `user@REALM`. SPNEGO
-  clients that start with NTLM still get NTLM;
+  Kerberos first are accepted. A ticket is not enough: the client, named `user@REALM`, must be one of the users. A user
+  without a domain is of the service's own realm only: the same name in a realm that it trusts is someone else. Name
+  the realm with `with_realm` when the key is given. SPNEGO clients that start with NTLM still get NTLM;
 - `Service`: the server side of an interface, one call at a time on the request stub; `Services` dispatches by
   interface. Operations with pipes can stream instead (`streams`, `call_streaming`, with the Tokio driver):
   they read the request's stub data as it arrives (`StubInput`, decoded with `ironmsrpc_ndr::StreamDecoder`)
@@ -43,7 +44,6 @@ let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authe
 let (address, _task) = Server::new(services, config).spawn_local().await?;
 ```
 
-Kerberos is not accepted yet: it needs a service key and tickets from a KDC.
 
 [C706]: https://pubs.opengroup.org/onlinepubs/9629399/
 [MS-RPCE]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rpce/
