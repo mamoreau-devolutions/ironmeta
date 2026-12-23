@@ -831,6 +831,20 @@ mod tests {
             PasswordModifyResponse::decode(&ExtendedResponse::default()).unwrap(),
             PasswordModifyResponse::default()
         );
+        // Neither shows its passwords.
+        let modify = PasswordModify {
+            user_identity: Some("u:alice".into()),
+            old_password: Some(b"old".to_vec()),
+            new_password: Some(b"new".to_vec()),
+        };
+        assert_eq!(
+            format!("{modify:?}"),
+            r#"PasswordModify { user_identity: Some("u:alice"), .. }"#
+        );
+        let modified = PasswordModifyResponse {
+            gen_password: Some(b"pw".to_vec()),
+        };
+        assert_eq!(format!("{modified:?}"), "PasswordModifyResponse { .. }");
 
         let who = ExtendedResponse {
             response_value: Some(b"u:EXAMPLE\\alice".to_vec()),

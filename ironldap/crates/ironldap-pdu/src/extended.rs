@@ -284,7 +284,7 @@ impl TtlRefreshResponse {
 /// The value of a password modify request ([RFC 3062]).
 ///
 /// [RFC 3062]: https://www.rfc-editor.org/rfc/rfc3062
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct PasswordModify {
     /// `userIdentity [0]`: the user, or the bound user when absent.
     pub user_identity: Option<String>,
@@ -294,13 +294,29 @@ pub struct PasswordModify {
     pub new_password: Option<Vec<u8>>,
 }
 
+/// Without the passwords.
+impl core::fmt::Debug for PasswordModify {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PasswordModify")
+            .field("user_identity", &self.user_identity)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The value of a password modify response ([RFC 3062]).
 ///
 /// [RFC 3062]: https://www.rfc-editor.org/rfc/rfc3062
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub struct PasswordModifyResponse {
     /// `genPasswd [0]`: the password the server generated.
     pub gen_password: Option<Vec<u8>>,
+}
+
+/// Without the password.
+impl core::fmt::Debug for PasswordModifyResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PasswordModifyResponse").finish_non_exhaustive()
+    }
 }
 
 impl PasswordModifyResponse {
