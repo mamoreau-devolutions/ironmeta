@@ -14,6 +14,9 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>What an event takes, besides its data.</summary>
     private const int EventSize = 128;
 
+    /// <summary>How long a client gets to close a connection that the server ended.</summary>
+    private static readonly TimeSpan LastReads = TimeSpan.FromSeconds(5);
+
     private readonly Channel<byte[]> _incoming = Channel.CreateBounded<byte[]>(BufferLength);
 
     /// <summary>What came and is not handled yet, in order.</summary>
@@ -22,7 +25,10 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>The wait for the next PDU, which outlives the streaming call that started it.</summary>
     private Task<bool>? _arrival;
 
-    /// <summary>Serves the connection until its end, then closes the transport.</summary>
+    /// <summary>
+    /// Serves the connection until its end, then closes the transport. When the server ends it, after it refused a bind for
+    /// example, that waits until the client closes it too: closing at once could lose what was sent last.
+    /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -31,13 +37,41 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         var reading = ReadAsync(stop.Token);
         try
         {
-            await ServeAsync(stop.Token).ConfigureAwait(false);
+            if (!await ServeAsync(stop.Token).ConfigureAwait(false))
+            {
+                await EndAsync(stop.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception e) when (e is not (IOException or OperationCanceledException or ObjectDisposedException))
+        {
+            await EndAsync(stop.Token).ConfigureAwait(false);
+            throw;
         }
         finally
         {
             await stop.CancelAsync().ConfigureAwait(false);
             await transport.DisposeAsync().ConfigureAwait(false);
             await reading.ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Ends the sending half, then drops what still comes until the client closes the connection. Does not fail.</summary>
+    private async Task EndAsync(CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(LastReads);
+        try
+        {
+            if (await transport.EndSendingAsync(limit.Token).ConfigureAwait(false))
+            {
+                await foreach (var _ in _incoming.Reader.ReadAllAsync(limit.Token).ConfigureAwait(false))
+                {
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // It ended.
         }
     }
 
@@ -59,7 +93,8 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
         }
     }
 
-    private async Task ServeAsync(CancellationToken cancellationToken)
+    /// <summary>False when the server ended the connection, not the client.</summary>
+    private async Task<bool> ServeAsync(CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -67,7 +102,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
             {
                 if (await ReceiveAsync(cancellationToken).ConfigureAwait(false) is not { } pdu)
                 {
-                    return;
+                    return true;
                 }
 
                 foreach (var received in await connection.ReceiveAsync(pdu, cancellationToken).ConfigureAwait(false))
@@ -88,14 +123,14 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
                     await transport.SendAsync(refusal, cancellationToken).ConfigureAwait(false);
                     break;
                 case ServerEvent.Close:
-                    return;
+                    return false;
                 case ServerEvent.Call call:
                     await CallAsync(call.Incoming, cancellationToken).ConfigureAwait(false);
                     break;
                 case ServerEvent.StreamStart start:
                     if (!await StreamAsync(start.Incoming, start.IsLast, cancellationToken).ConfigureAwait(false))
                     {
-                        return;
+                        return true;
                     }
 
                     break;

@@ -1,12 +1,11 @@
 //! SMB connections for named pipes: the SMB session and `IPC$` over a WebSocket or a JMUX channel to port 445.
 
-use gloo_net::websocket::futures::WebSocket;
 use ironmsrpc_async::jmux;
 use ironmsrpc_async::np::{self, smb};
 use wasm_bindgen::prelude::*;
 
 use crate::network::FetchNetworkClient;
-use crate::session::{ConnectOptions, JmuxConnection, js_error};
+use crate::session::{ConnectOptions, JmuxConnection, js_error, open_socket};
 
 /// An SMB connection to a server's port 445, authenticated with the credentials of the options (Kerberos through
 /// their KDC proxy), connected to `IPC$`. [`RpcSession::connect_pipe`](crate::RpcSession::connect_pipe) opens
@@ -21,7 +20,7 @@ impl SmbConnection {
     /// Over the WebSocket at `url` (`wss://gateway/jet/fwd/tcp/{id}?token=...` to port 445). `server` is the
     /// server's name, for Kerberos (`cifs/<server>`).
     pub async fn connect(url: String, server: String, options: ConnectOptions) -> Result<SmbConnection, JsValue> {
-        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let socket = open_socket(&url)?;
         Self::over(socket, &server, &options).await
     }
 

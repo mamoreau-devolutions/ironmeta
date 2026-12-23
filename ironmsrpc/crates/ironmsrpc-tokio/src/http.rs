@@ -353,7 +353,7 @@ impl core::fmt::Debug for HttpTransport {
 }
 
 /// How to reach the server through an RPC proxy.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyOptions {
     /// The `Host` header: the proxy's name.
     pub proxy_host: String,
@@ -375,6 +375,22 @@ pub struct ProxyOptions {
     /// How long each step of a channel recycling may wait for the proxy before the virtual connection fails; 30 s
     /// by default.
     pub recycle_timeout: Duration,
+}
+
+/// Without the password of `authorization`, nor the path, which can have a token in it.
+impl core::fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("proxy_host", &self.proxy_host)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("authorization", &self.authorization.as_ref().map(|_| "<redacted>"))
+            .field("auth", &self.auth)
+            .field("channel_lifetime", &self.channel_lifetime)
+            .field("timeout", &self.timeout)
+            .field("recycle_timeout", &self.recycle_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyOptions {
@@ -1149,6 +1165,16 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     use super::*;
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let mut options = ProxyOptions::new("proxy.example.com", "server", 593);
+        options.path = String::from("/made-up-token/rpcproxy.dll");
+        options.authorization = Some(String::from("Basic made-up"));
+        let shown = format!("{options:?}");
+        assert!(shown.contains("proxy.example.com"), "{shown}");
+        assert!(!shown.contains("made-up"), "{shown}");
+    }
 
     async fn read_request<R: AsyncRead + Unpin>(stream: &mut BufReader<R>) -> (String, Vec<String>) {
         let mut request_line = String::new();

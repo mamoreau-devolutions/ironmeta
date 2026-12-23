@@ -145,14 +145,43 @@ impl fmt::Debug for Credentials {
             .field("password", &"<redacted>")
             .field("domain", &self.domain)
             .field("package", &self.package)
-            .field("kdc_url", &self.kdc_url)
+            .field("kdc_url", &self.kdc_url.as_deref().map(url_host))
             .field("client_name", &self.client_name)
             .finish()
     }
+}
+
+/// The host and port of `url`, to name it in a log or an error: the rest of a gateway's URL has a token.
+pub fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
 }
 
 fn default_client_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| String::from("ironmsrpc"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_no_secret() {
+        for url in [
+            "https://gw:7171/jet/KdcProxy/made-up-token",
+            "https://made-up:made-up@gw:7171?token=made-up",
+            "https://gw:7171#made-up",
+        ] {
+            let credentials = Credentials::new("user", "made-up").with_kdc_url(url);
+            let shown = format!("{credentials:?}");
+            assert!(shown.contains(r#"kdc_url: Some("gw:7171")"#), "{shown}");
+            assert!(!shown.contains("made-up"), "{shown}");
+        }
+        assert_eq!(url_host("tcp://[2001:db8::1]:88"), "[2001:db8::1]:88");
+        assert_eq!(url_host("kdc.example.com"), "kdc.example.com");
+        assert_eq!(url_host(""), "");
+    }
 }

@@ -288,6 +288,9 @@ public sealed class HttpChannels
             await HttpWire.WriteAsync(_out, pdu, cancellationToken).ConfigureAwait(false);
         }
 
+        public ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) =>
+            StreamTransport.EndSendingAsync(_out, cancellationToken);
+
         public async ValueTask DisposeAsync()
         {
             _outWindow.Close();

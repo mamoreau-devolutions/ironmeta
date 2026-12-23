@@ -1,3 +1,5 @@
+using System.Net.Security;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Pdu;
 
@@ -13,6 +15,16 @@ public interface IRpcTransport : IAsyncDisposable
 
     /// <summary>Sends one PDU.</summary>
     ValueTask SendAsync(ReadOnlyMemory<byte> pdu, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Tells the peer that nothing more will be sent, after the last send. The peer can still send. Returns whether it could:
+    /// some transports can only close both ways.
+    /// </summary>
+    /// <remarks>
+    /// Receive to the end after this, then dispose: a socket that is closed before all of it was read resets the connection, and
+    /// what was sent last may not get there.
+    /// </remarks>
+    ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) => new(false);
 
     /// <summary>
     /// The session key of the transport, if it has one: that of SMB, for a named pipe. Some interfaces encrypt passwords
@@ -48,7 +60,35 @@ public sealed class StreamTransport : IRpcTransport
         await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc/>
+    public ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) =>
+        EndSendingAsync(_stream, cancellationToken);
+
     public ValueTask DisposeAsync() => _stream.DisposeAsync();
+
+    /// <summary><see cref="IRpcTransport.EndSendingAsync"/> of a socket, or of TLS.</summary>
+    internal static async ValueTask<bool> EndSendingAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        try
+        {
+            switch (stream)
+            {
+                case NetworkStream network:
+                    network.Socket.Shutdown(SocketShutdown.Send);
+                    return true;
+                case SslStream tls:
+                    await tls.ShutdownAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException or InvalidOperationException)
+        {
+            // It is broken already.
+            return false;
+        }
+    }
 
     /// <summary>Reads one PDU from a byte stream; null at its end.</summary>
     internal static async ValueTask<byte[]?> ReadPduAsync(Stream stream, CancellationToken cancellationToken)

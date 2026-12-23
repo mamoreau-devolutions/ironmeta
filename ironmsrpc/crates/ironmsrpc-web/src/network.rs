@@ -4,6 +4,8 @@ use ironmsrpc_connector::sspi::network_client::NetworkClient;
 use ironmsrpc_connector::sspi::{self, NetworkProtocol, NetworkRequest};
 use ironmsrpc_connector::{AsyncNetworkClient, LocalBoxFuture};
 
+use crate::session::without_token;
+
 /// The largest KDC proxy reply accepted; Kerberos replies are a few kilobytes.
 const MAX_REPLY: usize = 1024 * 1024;
 
@@ -29,15 +31,16 @@ impl AsyncNetworkClient for FetchNetworkClient {
             }
             // Not the path: that of a gateway has a token.
             let host = request.url.host_str().unwrap_or_default();
+            let hide = |e: &gloo_net::Error| without_token(e, request.url.as_str());
             tracing::debug!(host, len = request.data.len(), "KDC proxy request");
             let body = js_sys::Uint8Array::from(request.data.as_slice());
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
                 .body(body)
-                .map_err(|e| error(format!("KDC proxy request: {e}")))?
+                .map_err(|e| error(format!("KDC proxy request: {}", hide(&e))))?
                 .send()
                 .await
-                .map_err(|e| error(format!("KDC proxy {host}: {e}")))?;
+                .map_err(|e| error(format!("KDC proxy {host}: {}", hide(&e))))?;
             if !response.ok() {
                 return Err(error(format!(
                     "KDC proxy {host} answered {} {}",
@@ -48,7 +51,7 @@ impl AsyncNetworkClient for FetchNetworkClient {
             let reply = response
                 .binary()
                 .await
-                .map_err(|e| error(format!("KDC proxy reply: {e}")))?;
+                .map_err(|e| error(format!("KDC proxy reply: {}", hide(&e))))?;
             if reply.len() > MAX_REPLY {
                 return Err(error("the KDC proxy reply is too large"));
             }

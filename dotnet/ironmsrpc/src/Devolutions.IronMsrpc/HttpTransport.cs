@@ -256,6 +256,20 @@ public sealed class HttpTransport : IRpcTransport
         }
     }
 
+    /// <inheritdoc/>
+    public async ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default)
+    {
+        await _writingIn.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await StreamTransport.EndSendingAsync(_in, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writingIn.Release();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         Stream[] connections;

@@ -173,16 +173,19 @@ async fn calls_during_an_endless_request_are_bounded() {
     let (mut client, proxy, _) = connect(move || server.connect_in_memory(), AllowAll).await;
     client.fragment(2, OP_ECHO, PfcFlags::FIRST_FRAG, b"a1").await;
     let call = encode_vec(&fragment(3, OP_ECHO, PfcFlags::SINGLE_FRAG, &[0; 5000])).unwrap();
-    // Twice the limit; the proxy closes the connection before the end.
-    let sent = tokio::time::timeout(Duration::from_secs(60), async {
+    // Twice the limit; the proxy ends the connection before the end, and drops the rest.
+    let answer = tokio::time::timeout(Duration::from_secs(60), async {
         for _ in 0..(2 * ironmsrpc_proxy::MAX_HELD_STUB) / 5000 {
             if client.0.write_all(&call).await.is_err() {
-                return false;
+                break;
             }
         }
-        true
+        let mut answer = Vec::new();
+        client.0.read_to_end(&mut answer).await.map(|_| answer)
     });
-    assert!(!sent.await.expect("the proxy reads"), "everything was kept");
+    let answer = answer.await.expect("everything was kept").unwrap();
+    assert!(answer.is_empty());
+    drop(client);
     assert!(proxy.await.unwrap().is_err());
 }
 

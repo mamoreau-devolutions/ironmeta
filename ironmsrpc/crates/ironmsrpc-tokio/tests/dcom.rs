@@ -62,7 +62,8 @@ fn add_stub(a: u32, b: u32) -> Vec<u8> {
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+/// The clock is that of the test, which stands still while anything runs: the pings come when they should.
+#[tokio::test(start_paused = true)]
 async fn dcom_against_the_test_server() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
@@ -169,7 +170,7 @@ impl Connector for InMemory {
 
 /// The connections to the resolver, the exporter and those of the pinger all come from the connector, whichever
 /// `with_` method follows it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn every_connection_comes_from_the_connector() {
     const EXPORTER_PORT: u16 = 49_999;
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
@@ -211,20 +212,17 @@ async fn every_connection_comes_from_the_connector() {
 
 /// Objects whose client stops pinging are reclaimed after the ping time-out ([MS-DCOM] 3.1.2.6); those still
 /// pinged live on.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn unpinged_objects_are_reclaimed() {
     const PING_TIMEOUT: Duration = Duration::from_secs(5);
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
-    // A hundred ping periods of the pinging client: a loaded machine delays its pings, not by that much (pings
-    // held up for the whole time-out expire its ping set, and the pinged object is reclaimed).
     server.set_ping_timeout(PING_TIMEOUT);
     let address = export(&server, ConnectionConfig::new(Vec::new()));
     let client = |period| in_memory(DcomClient::unauthenticated(HOST), address.port()).with_ping_period(period);
     let pinging = client(Duration::from_millis(50));
     let silent = client(Duration::from_secs(3600));
     let kept = pinging.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
-    // The pinger connects to the resolver on its first ping, which a loaded machine can delay: until then no ping
-    // set holds the object. Wait for it before the other object's time-out starts.
+    // No ping set holds the object until the first ping.
     tokio::time::timeout(Duration::from_secs(10), async {
         while !server.pinged_oids().contains(&kept.oid()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -501,7 +499,7 @@ async fn a_failed_exporter_connection_is_not_reused() {
 }
 
 /// The object resolver closes a connection that is idle: the next activation opens another one, instead of failing.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_resolver_connection_closed_while_idle() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let address = export(&server, ConnectionConfig::new(Vec::new()));
@@ -534,7 +532,7 @@ async fn a_resolver_connection_closed_while_idle() {
 
 /// The resolver forgets the ping set, as when it restarts: a new one takes the objects at once, on the same connection.
 /// The pinger took it for a failure, dropped the connection, and left the objects without a ping for one more period.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_forgotten_ping_set() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let address = export(&server, ConnectionConfig::new(Vec::new()));

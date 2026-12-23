@@ -271,10 +271,10 @@ public sealed record HttpProxyOptions
         throw new HttpRequestException("the authentication to the RPC proxy does not complete");
     }
 
-    /// <summary>What <see cref="object.ToString"/> shows: the URL of a KDC proxy can have a token in it.</summary>
+    /// <summary>What <see cref="object.ToString"/> shows: a URL can have a token in it, of the RPC proxy as of a KDC proxy.</summary>
     private bool PrintMembers(StringBuilder builder)
     {
-        builder.Append($"{nameof(Proxy)} = {Proxy}, {nameof(Server)} = {Server}, {nameof(Port)} = {Port}");
+        builder.Append($"{nameof(Proxy)} = {(Proxy.IsAbsoluteUri ? Proxy.Authority : null)}, {nameof(Server)} = {Server}, {nameof(Port)} = {Port}");
         return true;
     }
 

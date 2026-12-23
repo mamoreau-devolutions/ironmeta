@@ -239,6 +239,8 @@ impl PipeTransport {
 #[derive(Debug)]
 pub struct PipeReader {
     pipe: Arc<ironsmb_tokio::File>,
+    /// The writing half closed the pipe, which has no halves.
+    closed: Arc<tokio::sync::Notify>,
     buffer: Vec<u8>,
 }
 
@@ -247,6 +249,7 @@ pub struct PipeReader {
 #[derive(Debug)]
 pub struct PipeWriter {
     pipe: Arc<ironsmb_tokio::File>,
+    closed: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(feature = "smb")]
@@ -260,12 +263,14 @@ impl Transport for PipeTransport {
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         let pipe = Arc::new(self.pipe);
+        let closed = Arc::new(tokio::sync::Notify::new());
         (
             PipeReader {
                 pipe: Arc::clone(&pipe),
+                closed: Arc::clone(&closed),
                 buffer: Vec::new(),
             },
-            PipeWriter { pipe },
+            PipeWriter { pipe, closed },
         )
     }
 }
@@ -280,7 +285,13 @@ impl TransportReader for PipeReader {
                     return Ok(self.buffer.drain(..len).collect());
                 }
             }
-            let more = self.pipe.read_at(0, PipeTransport::READ_SIZE).await?;
+            let more = tokio::select! {
+                more = self.pipe.read_at(0, PipeTransport::READ_SIZE) => more?,
+                () = self.closed.notified() => {
+                    self.closed.notify_one();
+                    return Err(Error::Closed);
+                }
+            };
             if more.is_empty() {
                 return Err(Error::Closed);
             }
@@ -299,7 +310,11 @@ impl TransportWriter for PipeWriter {
     async fn close(self) -> Result<()> {
         match Arc::try_unwrap(self.pipe) {
             Ok(pipe) => Ok(pipe.close().await?),
-            Err(_) => Err(Error::protocol("the pipe is still being read")),
+            // It closes once its reader, which learns so, is gone.
+            Err(_) => {
+                self.closed.notify_one();
+                Ok(())
+            }
         }
     }
 }

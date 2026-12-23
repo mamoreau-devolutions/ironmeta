@@ -15,6 +15,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 
 use ironmsrpc_ndr::NdrSyntax;
 use ironmsrpc_pdu::SyntaxId;
@@ -25,7 +26,8 @@ use ironmsrpc_tokio::{
     Error, RpcClient, StreamTransport, StreamingResponse, Transport, TransportReader, TransportWriter,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::Instant;
 
 use crate::filter::{ClientIdentity, Filter, RequestInfo, StubVisibility, Verdict};
 use crate::relay::{MAX_HELD_STUB, Output, Relay};
@@ -57,19 +59,101 @@ impl From<Error> for ProxyError {
     }
 }
 
-async fn send_all<W: TransportWriter>(writer: &Mutex<W>, pdus: Vec<Vec<u8>>) -> Result<(), ProxyError> {
-    if pdus.is_empty() {
-        return Ok(());
+/// How long a side of an ended connection gets to take what is left for it and to close, from the last PDU that it took.
+const LAST_WRITES: Duration = Duration::from_secs(5);
+
+/// The sending half of one side, until it is closed.
+struct Side<W>(Mutex<Option<W>>);
+
+impl<W: TransportWriter> Side<W> {
+    fn new(writer: W) -> Self {
+        Self(Mutex::new(Some(writer)))
     }
-    let mut writer = writer.lock().await;
-    for pdu in pdus {
-        writer.send(&pdu).await?;
+
+    async fn send_all(&self, pdus: Vec<Vec<u8>>) -> Result<(), ProxyError> {
+        if pdus.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self.0.lock().await;
+        let writer = writer.as_mut().ok_or(Error::Closed)?;
+        for pdu in pdus {
+            writer.send(&pdu).await?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// Tells the side that nothing more comes. It can still send.
+    async fn close(&self) {
+        let writer = self.0.lock().await.take();
+        if let Some(writer) = writer {
+            let _ = writer.close().await;
+        }
+    }
+}
+
+/// Reads what a side still sends, until it closes the connection too. A socket that is closed before it read everything
+/// resets the connection, and what was just written may not get there.
+async fn drain<R: TransportReader>(reader: &mut R) {
+    while reader.receive().await.is_ok() {}
+}
+
+/// How a relayed connection ended.
+struct Ending {
+    /// What the first direction to end gave.
+    result: StdMutex<Option<Result<(), ProxyError>>>,
+    /// When a PDU last passed, once a direction has ended.
+    moved: watch::Sender<Option<Instant>>,
+}
+
+impl Ending {
+    fn new() -> Self {
+        Self {
+            result: StdMutex::new(None),
+            moved: watch::Sender::new(None),
+        }
+    }
+
+    fn begin(&self, result: Result<(), ProxyError>) {
+        self.result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(result);
+        self.moved
+            .send_if_modified(|moved| moved.is_none() && moved.replace(Instant::now()).is_none());
+    }
+
+    fn passed(&self) {
+        self.moved
+            .send_if_modified(|moved| moved.is_some() && moved.replace(Instant::now()).is_some());
+    }
+
+    /// Waits until nothing passed for [`LAST_WRITES`] after the end of a direction.
+    async fn give_up(&self) {
+        let mut moved = self.moved.subscribe();
+        loop {
+            let last = *moved.borrow_and_update();
+            match last {
+                Some(last) => {
+                    if tokio::time::timeout_at(last + LAST_WRITES, moved.changed())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                None => {
+                    let _ = moved.changed().await;
+                }
+            }
+        }
+    }
 }
 
 /// Relays one connection until either side closes it, or until a denied call on a protected association
 /// ([`Output::close`](crate::Output::close)); returns the relay, with its filter.
+///
+/// What one side wrote last still goes to the other one, which then learns that nothing more comes. A side that neither
+/// takes anything nor closes the connection for 5 seconds is given up.
 pub async fn relay<C, S, F>(client: C, server: S, relay: Relay<F>) -> Result<Relay<F>, ProxyError>
 where
     C: Transport,
@@ -78,39 +162,60 @@ where
 {
     let (mut client_reader, client_writer) = client.split();
     let (mut server_reader, server_writer) = server.split();
-    let client_writer = Mutex::new(client_writer);
-    let server_writer = Mutex::new(server_writer);
+    let to_client = Side::new(client_writer);
+    let to_server = Side::new(server_writer);
+    let ending = Ending::new();
     let relay = StdMutex::new(relay);
     let process =
         |output: Result<Output, crate::relay::RelayError>| output.map_err(|e| ProxyError::Protocol(e.to_string()));
 
     let upstream = async {
-        loop {
-            let pdu = client_reader.receive().await?;
-            let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_client(&pdu))?;
-            send_all(&client_writer, output.to_client).await?;
-            send_all(&server_writer, output.to_server).await?;
-            if output.close {
-                return Ok(());
+        let result: Result<(), ProxyError> = async {
+            loop {
+                let pdu = client_reader.receive().await?;
+                let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_client(&pdu))?;
+                to_client.send_all(output.to_client).await?;
+                to_server.send_all(output.to_server).await?;
+                ending.passed();
+                if output.close {
+                    return Ok(());
+                }
             }
         }
+        .await;
+        // After a denied call that ends the connection, or an error of the relay, nothing passes any more. Else what the
+        // server still answers does.
+        let is_over = !matches!(result, Err(ProxyError::Transport(_)));
+        ending.begin(result);
+        if is_over {
+            to_client.close().await;
+        }
+        to_server.close().await;
+        drain(&mut client_reader).await;
     };
     let downstream = async {
-        loop {
-            let pdu = server_reader.receive().await?;
-            let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_server(&pdu))?;
-            send_all(&client_writer, output.to_client).await?;
-            send_all(&server_writer, output.to_server).await?;
+        let result: Result<(), ProxyError> = async {
+            loop {
+                let pdu = server_reader.receive().await?;
+                let output = process(relay.lock().unwrap_or_else(PoisonError::into_inner).from_server(&pdu))?;
+                to_client.send_all(output.to_client).await?;
+                to_server.send_all(output.to_server).await?;
+                ending.passed();
+            }
         }
+        .await;
+        ending.begin(result);
+        to_client.close().await;
+        to_server.close().await;
+        drain(&mut server_reader).await;
     };
-    let result: Result<(), ProxyError> = tokio::select! {
-        result = upstream => result,
-        result = downstream => result,
-    };
-    let _ = client_writer.into_inner().close().await;
-    let _ = server_writer.into_inner().close().await;
+    tokio::select! {
+        _ = async { tokio::join!(upstream, downstream) } => {}
+        () = ending.give_up() => {}
+    }
     let relay = relay.into_inner().unwrap_or_else(PoisonError::into_inner);
-    match result {
+    let result = ending.result.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match result.unwrap_or(Ok(())) {
         Ok(()) | Err(ProxyError::Transport(Error::Closed)) => Ok(relay),
         Err(error) => Err(error),
     }
@@ -375,8 +480,6 @@ where
     // Read on a task of its own, so that the client is heard while the server is waited for.
     let (pdus, reader) = mpsc::channel(READ_AHEAD);
     let _reading = AbortOnDrop(tokio::spawn(read_pdus(client_reader, pdus)));
-    // The verified client and the filter's answer about it, from the first call on.
-    let mut client_checked: Option<(Option<ClientIdentity>, bool)> = None;
     let mut inbound = Inbound {
         connection: &mut connection,
         reader,
@@ -384,6 +487,38 @@ where
         waiting: 0,
         searched: 0,
     };
+    let result = serve_calls(&mut inbound, &mut writer, &mut outbound, filter).await;
+    if !matches!(result, Ok(End::Client) | Err(ProxyError::Transport(_))) {
+        // Closing at once could lose what was written last: see `drain`.
+        let _ = tokio::time::timeout(LAST_WRITES, async {
+            let _ = writer.close().await;
+            while let Some(Ok(_)) = inbound.reader.recv().await {}
+        })
+        .await;
+    }
+    result.map(|_| ())
+}
+
+/// Who ended a terminated association.
+enum End {
+    Client,
+    Proxy,
+}
+
+/// Makes the calls of a client again on `outbound`, to the end of its association.
+async fn serve_calls<W, O, F>(
+    inbound: &mut Inbound<'_>,
+    writer: &mut W,
+    outbound: &mut O,
+    filter: &mut F,
+) -> Result<End, ProxyError>
+where
+    W: TransportWriter,
+    O: Outbound,
+    F: Filter,
+{
+    // The verified client and the filter's answer about it, from the first call on.
+    let mut client_checked: Option<(Option<ClientIdentity>, bool)> = None;
     loop {
         let event = match inbound.pop() {
             Some(event) => event,
@@ -392,7 +527,7 @@ where
                     inbound.take(&pdu)?;
                     continue;
                 }
-                None => return Ok(()),
+                None => return Ok(End::Client),
             },
         };
         let (call, stub, streamed) = match event {
@@ -412,10 +547,7 @@ where
                 writer.send(&fault).await?;
                 continue;
             }
-            Event::Close => {
-                let _ = writer.close().await;
-                return Ok(());
-            }
+            Event::Close => return Ok(End::Proxy),
             Event::Call(call) => {
                 let stub = call.stub.clone();
                 (call, stub, None)
@@ -436,7 +568,7 @@ where
                                 done = last;
                             }
                             Part::Aborted => break,
-                            Part::Closed => return Ok(()),
+                            Part::Closed => return Ok(End::Client),
                         }
                     }
                     if !done {
@@ -486,7 +618,7 @@ where
                     });
                     match forwarded.await? {
                         Some(result) => result,
-                        None => return Ok(()),
+                        None => return Ok(End::Client),
                     }
                 }
                 Err(status) => Err(status),
@@ -515,14 +647,14 @@ where
                 .await?
             {
                 Some(association) => association,
-                None => return Ok(()),
+                None => return Ok(End::Client),
             },
             Some(status) => Err(status),
         };
         let result = match association {
-            Ok(association) => inbound.stream(association, &call, last, &mut writer).await?,
+            Ok(association) => inbound.stream(association, &call, last, writer).await?,
             Err(status) => match inbound.skip(call.call_id, last).await? {
-                Part::Closed => return Ok(()),
+                Part::Closed => return Ok(End::Client),
                 Part::Aborted => None,
                 Part::Data(..) => {
                     let fragments = inbound

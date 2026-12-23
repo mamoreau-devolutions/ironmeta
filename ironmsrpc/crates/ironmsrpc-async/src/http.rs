@@ -191,7 +191,7 @@ impl HttpHead {
 }
 
 /// How to reach the server through an RPC proxy.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyOptions {
     /// The `Host` header: the proxy's name.
     pub proxy_host: String,
@@ -205,6 +205,19 @@ pub struct ProxyOptions {
     /// The content length of the IN channel request, which bounds what the virtual connection can send (there is
     /// no recycling). 1 GiB by default, as Windows clients; at least 128 KiB.
     pub channel_lifetime: u32,
+}
+
+/// Without the password of `authorization`, nor the path, which can have a token in it.
+impl core::fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("proxy_host", &self.proxy_host)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("authorization", &self.authorization.as_ref().map(|_| "<redacted>"))
+            .field("channel_lifetime", &self.channel_lifetime)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProxyOptions {
@@ -831,6 +844,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let mut options = ProxyOptions::new("proxy.example.com", "server", 593);
+        options.path = String::from("/made-up-token/rpcproxy.dll");
+        options.authorization = Some(String::from("Basic made-up"));
+        let shown = format!("{options:?}");
+        assert!(shown.contains("proxy.example.com"), "{shown}");
+        assert!(!shown.contains("made-up"), "{shown}");
+    }
 
     /// A connection whose reads give what the test put in, pending otherwise, and whose writes are kept.
     #[derive(Clone, Default)]

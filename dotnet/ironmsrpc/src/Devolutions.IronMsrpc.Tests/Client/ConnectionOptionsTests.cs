@@ -42,13 +42,14 @@ public class ConnectionOptionsTests
         var rpc = new RpcConnectionOptions { Credential = EchoService.Alice, KdcUrl = Kdc };
         var http = new HttpProxyOptions
         {
-            Proxy = new Uri("https://proxy.example.com"),
+            Proxy = new Uri($"https://proxy.example.com/{Secret}/rpcproxy.dll"),
             Server = "server",
             Credential = EchoService.Alice,
             KdcUrl = Kdc,
         };
         Assert.DoesNotContain(Secret, rpc.ToString());
         Assert.DoesNotContain(Secret, http.ToString());
+        Assert.Contains("proxy.example.com", http.ToString());
     }
 
     /// <summary>With the credential of each connection.</summary>

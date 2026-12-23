@@ -583,6 +583,19 @@ public sealed class HttpProxyChannels
             }
         }
 
+        public async ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default)
+        {
+            await _writingOut.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await StreamTransport.EndSendingAsync(_out, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writingOut.Release();
+            }
+        }
+
         public async ValueTask DisposeAsync()
         {
             lock (_owner._open)

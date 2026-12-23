@@ -241,15 +241,15 @@ fn parse_request_line(line: &str) -> Result<(bool, String, u16)> {
     let url = parts.next().unwrap_or_default();
     let (_, target) = url
         .split_once('?')
-        .ok_or_else(|| Error::protocol(format!("no server in the RPC over HTTP URL: {url}")))?;
+        .ok_or_else(|| Error::protocol("no server in the URL of an RPC over HTTP request"))?;
     let (server, port) = target
         .rsplit_once(':')
-        .ok_or_else(|| Error::protocol(format!("no port in the RPC over HTTP URL: {url}")))?;
+        .ok_or_else(|| Error::protocol("no port in the URL of an RPC over HTTP request"))?;
     let port = port
         .parse()
-        .map_err(|_| Error::protocol(format!("a malformed port in the RPC over HTTP URL: {url}")))?;
+        .map_err(|_| Error::protocol("a malformed port in the URL of an RPC over HTTP request"))?;
     if server.is_empty() {
-        return Err(Error::protocol(format!("no server in the RPC over HTTP URL: {url}")));
+        return Err(Error::protocol("no server in the URL of an RPC over HTTP request"));
     }
     Ok((out, server.to_owned(), port))
 }

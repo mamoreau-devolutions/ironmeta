@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gloo_net::websocket::futures::WebSocket;
 use ironmsrpc_async::http::{HttpStream, ProxyAuth, ProxyOptions};
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux, np};
-use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, ConnectorError, Credentials, SspiProvider};
+use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, ConnectorError, Credentials, SspiProvider, url_host};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
 use wasm_bindgen::prelude::*;
@@ -15,6 +15,21 @@ use crate::smb::SmbConnection;
 
 pub(crate) fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
+}
+
+/// What the browser says about `url`, which it may repeat, with only the host of it: the rest has a token.
+pub(crate) fn without_token(message: &impl core::fmt::Display, url: &str) -> String {
+    let host = url_host(url);
+    let mut message = message.to_string().replace(url, host);
+    // The browser may write the scheme and the host in another way.
+    if let Some((_, target)) = url.split_once(host).filter(|(_, target)| target.len() > 1) {
+        message = message.replace(target, "/...");
+    }
+    message
+}
+
+pub(crate) fn open_socket(url: &str) -> Result<WebSocket, JsValue> {
+    WebSocket::open(url).map_err(|error| js_error(without_token(&error, url)))
 }
 
 /// An interface as `"uuid"` (version 1.0) or `"uuid:major.minor"`.
@@ -38,7 +53,7 @@ pub(crate) fn parse_interface(text: &str) -> Result<SyntaxId, JsValue> {
 
 /// How to bind: the interfaces, and the credentials if the association is authenticated.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectOptions {
     interfaces: Vec<String>,
     username: Option<String>,
@@ -51,6 +66,24 @@ pub struct ConnectOptions {
     ndr64: bool,
     /// `None`: offer header signing (the default).
     header_signing: Option<bool>,
+}
+
+/// Without the password, and with only the host of the KDC proxy: its path has a token.
+impl core::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("interfaces", &self.interfaces)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("domain", &self.domain)
+            .field("package", &self.package)
+            .field("kdc_proxy_url", &self.kdc_proxy_url.as_deref().map(url_host))
+            .field("spn", &self.spn)
+            .field("auth_level", &self.auth_level)
+            .field("ndr64", &self.ndr64)
+            .field("header_signing", &self.header_signing)
+            .finish()
+    }
 }
 
 #[wasm_bindgen]
@@ -236,7 +269,7 @@ pub struct JmuxConnection {
 impl JmuxConnection {
     /// Opens the WebSocket at `url` and runs JMUX on it, in the background of the page.
     pub fn connect(url: String) -> Result<JmuxConnection, JsValue> {
-        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let socket = open_socket(&url)?;
         let (mux, driver) = jmux::connect(socket);
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(error) = driver.await {
@@ -321,7 +354,7 @@ impl RpcSession {
     /// Opens the WebSocket at `url` and binds.
     pub async fn connect(url: String, options: ConnectOptions) -> Result<RpcSession, JsValue> {
         let binder = options.binder()?;
-        let socket = WebSocket::open(&url).map_err(js_error)?;
+        let socket = open_socket(&url)?;
         let client = AsyncRpcClient::bind(Stream::WebSocket(socket), binder, Some(&FetchNetworkClient))
             .await
             .map_err(js_error)?;
@@ -486,6 +519,30 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn urls_show_only_their_host() {
+        let url = "wss://gw:7171/jet/jmux?token=made-up";
+        for (message, expected) in [
+            (format!("The URL '{url}' is invalid"), "The URL 'gw:7171' is invalid"),
+            (
+                String::from("cannot open WSS://GW:7171/jet/jmux?token=made-up"),
+                "cannot open WSS://GW:7171/...",
+            ),
+            (String::from("Failed to fetch"), "Failed to fetch"),
+        ] {
+            assert_eq!(without_token(&message, url), expected);
+        }
+        assert_eq!(without_token(&"a/b", "https://gw/"), "a/b");
+        let options = ConnectOptions {
+            password: Some(String::from("made-up")),
+            kdc_proxy_url: Some(String::from("https://gw:7171/jet/KdcProxy/made-up")),
+            ..ConnectOptions::default()
+        };
+        let shown = format!("{options:?}");
+        assert!(shown.contains("gw:7171"), "{shown}");
+        assert!(!shown.contains("made-up"), "{shown}");
+    }
 
     #[test]
     fn interfaces() {

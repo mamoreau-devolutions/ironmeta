@@ -215,6 +215,9 @@ impl Server {
 
     /// Serves one connection on any transport, until the client closes it.
     ///
+    /// When the server ends it, after it refused a bind for example, it goes on reading until the client closes the
+    /// connection too, for 5 seconds at most: closing at once could lose what it wrote last.
+    ///
     /// Calls are served one at a time, in order. A streaming call ([`Service::streams`](crate::Service::streams))
     /// runs on a blocking thread while its request comes in and its response goes out; the PDUs of other calls
     /// that arrive meanwhile wait for its end.
@@ -230,6 +233,22 @@ impl Server {
         let (pdus, mut incoming) = mpsc::channel(STREAM_BUFFER);
         let reading = tokio::spawn(read_pdus(reader, pdus));
         let _reading = AbortOnDrop(reading);
+        let result = self.serve_calls(&mut connection, &mut writer, &mut incoming).await;
+        match result {
+            Ok(End::Client) => return Ok(()),
+            Err(ServerError::Io(_)) => {}
+            Ok(End::Server) | Err(_) => end(writer, &mut incoming).await,
+        }
+        result.map(|_| ())
+    }
+
+    /// Serves the calls of a connection to its end.
+    async fn serve_calls<W: TransportWriter>(
+        &self,
+        connection: &mut ServerConnection,
+        writer: &mut W,
+        incoming: &mut mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>,
+    ) -> ServerResult<End> {
         let mut pending: VecDeque<Event> = VecDeque::new();
         loop {
             let event = match pending.pop_front() {
@@ -237,7 +256,7 @@ impl Server {
                 None => {
                     let pdu = match incoming.recv().await {
                         Some(Ok(pdu)) => pdu,
-                        None | Some(Err(ironmsrpc_tokio::Error::Closed)) => return Ok(()),
+                        None | Some(Err(ironmsrpc_tokio::Error::Closed)) => return Ok(End::Client),
                         Some(Err(error)) => return Err(transport_error(error)),
                     };
                     pending.extend(connection.receive(&pdu)?);
@@ -254,10 +273,7 @@ impl Server {
                     let fault = connection.refuse(call_id, context_id, status)?;
                     writer.send(&fault).await.map_err(transport_error)?;
                 }
-                Event::Close => {
-                    let _ = writer.close().await;
-                    return Ok(());
-                }
+                Event::Close => return Ok(End::Server),
                 Event::Call(call) => {
                     // Off the runtime's threads: a service may block, and would stall the other connections, or
                     // the timers and sockets of the whole runtime, with it.
@@ -286,10 +302,10 @@ impl Server {
                 }
                 Event::StreamStart { call, last } => {
                     let ended = self
-                        .stream_call(&mut connection, &mut writer, &mut incoming, &mut pending, call, last)
+                        .stream_call(connection, writer, incoming, &mut pending, call, last)
                         .await?;
                     if ended {
-                        return Ok(());
+                        return Ok(End::Client);
                     }
                 }
                 // Parts of a call that ended.
@@ -463,6 +479,25 @@ impl Server {
         }
         Ok(!reading)
     }
+}
+
+/// Who ended a connection.
+enum End {
+    Client,
+    Server,
+}
+
+/// How long a client gets to close a connection that the server ended.
+const LAST_READS: Duration = Duration::from_secs(5);
+
+/// Ends the sending half, then reads until the client closes the connection too. A socket that is closed before it read
+/// everything resets the connection, and what was just written may not get there.
+async fn end<W: TransportWriter>(writer: W, incoming: &mut mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>) {
+    let _ = tokio::time::timeout(LAST_READS, async {
+        let _ = writer.close().await;
+        while let Some(Ok(_)) = incoming.recv().await {}
+    })
+    .await;
 }
 
 /// The next connection. Errors of one connection (reset before it was accepted, as Windows reports), or a passing

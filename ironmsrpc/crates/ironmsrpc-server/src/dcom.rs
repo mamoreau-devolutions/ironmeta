@@ -19,7 +19,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(feature = "tokio"))]
+use std::time::Instant;
+
+#[cfg(feature = "tokio")]
+use tokio::time::Instant;
 
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::activation::{
