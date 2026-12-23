@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -408,6 +409,60 @@ public class LiveTests
     }
 
     /// <summary>
+    /// A client that is closed while its writes are unanswered: the server gets those that it sent, and has nothing open
+    /// afterwards.
+    /// </summary>
+    [SkippableFact]
+    public async Task ClosesWithWritesUnanswered() => await WithDirectoryAsync(
+        o => o,
+        async (tree, directory) =>
+        {
+            const int Length = 65536;
+            const int Count = 200;
+            var path = $"{directory}/unanswered.bin";
+            var closing = await ConnectAsync(o => o);
+            var file = await closing.OpenAsync(
+                path, SmbOpenOptions.Create(FileMode.Create, FileAccess.Write, FileShare.None));
+            var writes = Enumerable.Range(0, Count)
+                .Select(index => file.WriteAsync((ulong)(index * Length), TestData.Pattern(Length, 9)))
+                .ToArray();
+            await writes[0];
+            Assert.Contains(writes, write => !write.IsCompleted);
+            var clock = Stopwatch.StartNew();
+            await closing.Session.Client.DisposeAsync();
+            Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(8));
+            await Task.WhenAll(writes).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+            // Nobody else may have the file open for this to work.
+            clock.Restart();
+            while (true)
+            {
+                try
+                {
+                    await using var again = await tree.OpenAsync(
+                        path, SmbOpenOptions.Create(FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+                    break;
+                }
+                catch (SmbStatusException e) when (
+                    e.Status == NtStatus.SharingViolation && clock.Elapsed < TimeSpan.FromSeconds(20))
+                {
+                    await Task.Delay(50);
+                }
+            }
+
+            // Those that were answered are there, whole.
+            var written = await tree.ReadAllBytesAsync(path);
+            var expected = TestData.Pattern(Length, 9);
+            for (var index = 0; index < Count; index++)
+            {
+                if (writes[index].IsCompletedSuccessfully)
+                {
+                    Same(expected, written.AsSpan(index * Length, Length).ToArray());
+                }
+            }
+        });
+
+    /// <summary>
     /// Through the proxy: relayed as it is, signed, then terminated, the client with an account of the proxy and the
     /// proxy with that of the server, encrypting and read-only.
     /// </summary>
@@ -418,6 +473,7 @@ public class LiveTests
         {
             var (server, options, share, user, password) = Settings();
             var path = $"{directory}/proxy.txt";
+            var large = TestData.Pattern(32_000_017, 7);
             await using (var proxy = new OneConnection(async client =>
             {
                 var connected = await SmbTcpConnector.Instance.ConnectAsync(server, options.Port);
@@ -427,9 +483,10 @@ public class LiveTests
                 await using var tree = await ConnectAsync(proxy.Redirect);
                 await tree.WriteAllBytesAsync(path, "relayed"u8.ToArray());
                 Assert.Equal("relayed"u8.ToArray(), await tree.ReadAllBytesAsync(path));
+                await tree.WriteAllBytesAsync($"{path}.large", large);
+                Same(large, await tree.ReadAllBytesAsync($"{path}.large"));
                 await tree.Session.LogoffAsync();
-                tree.Session.Client.Dispose();
-                await proxy.Finished;
+                await LeavesAsync(tree.Session.Client, proxy);
             }
 
             await using (var proxy = new OneConnection(async client =>
@@ -446,9 +503,18 @@ public class LiveTests
                 var tree = await session.ConnectTreeAsync(share);
                 Assert.Equal("relayed"u8.ToArray(), await tree.ReadAllBytesAsync(path));
                 await FailsAsync(NtStatus.AccessDenied, () => tree.WriteAllBytesAsync(path, "denied"u8.ToArray()));
+                Same(large, await tree.ReadAllBytesAsync($"{path}.large"));
                 await session.LogoffAsync();
-                inbound.Dispose();
+                await LeavesAsync(inbound, proxy);
+            }
+
+            // A client that has all its answers holds up neither itself nor the proxy, which wait for others.
+            static async Task LeavesAsync(SmbClient client, OneConnection proxy)
+            {
+                var clock = Stopwatch.StartNew();
+                await client.DisposeAsync();
                 await proxy.Finished;
+                Assert.InRange(clock.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(3));
             }
         });
 

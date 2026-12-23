@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
@@ -118,6 +121,47 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         Assert.Equal([NtStatus.Success], Statuses(await FinalsAsync(client, 1)));
         client.Dispose();
         await quiet.FinishAsync();
+    }
+
+    /// <summary>
+    /// Clients that never log in, and do not close, end with the time to log in: the proxy does not wait for them any
+    /// longer, as it does for others. Until then their tasks run, for the limit that a caller sets on connections.
+    /// </summary>
+    [Fact]
+    public async Task DoesNotWaitForClientsWithoutALogin()
+    {
+        var timeToLogIn = TimeSpan.FromMilliseconds(500);
+        var inbound = ProxyFixture.Inbound with { LoginTimeout = timeToLogIn };
+        await using var upstream = await _fixture.Server.AuthenticateAsync();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var sockets = new List<TcpClient>();
+        try
+        {
+            for (var index = 0; index < 40; index++)
+            {
+                var client = new TcpClient();
+                sockets.Add(client);
+                await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+                sockets.Add(await listener.AcceptTcpClientAsync());
+            }
+
+            var clock = Stopwatch.StartNew();
+            var proxying = sockets.Where((_, index) => index % 2 == 1)
+                .Select(end => SmbProxy.TerminateAsync(end.GetStream(), upstream, inbound, new SmbPolicy()))
+                .ToArray();
+            foreach (var one in proxying)
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => one.WaitAsync(Client.TestServer.Patience));
+                Assert.True(one.IsFaulted);
+            }
+
+            Assert.InRange(clock.Elapsed, timeToLogIn - TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(4));
+        }
+        finally
+        {
+            sockets.ForEach(socket => socket.Dispose());
+        }
     }
 
     /// <summary>[MS-SMB2] 3.3.5.3: Windows clients begin in SMB1.</summary>
