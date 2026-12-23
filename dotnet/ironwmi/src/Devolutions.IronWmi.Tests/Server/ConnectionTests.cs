@@ -286,14 +286,15 @@ public class ConnectionTests
     {
         var service = new ScriptedService(async (envelope, token) =>
         {
-            await Task.Delay(1000, token);
+            await Task.Delay(5000, token);
             return envelope;
         });
         await using var server = new TestServer(service, new WinRmServerOptions
         {
             Accounts = TestServer.Options().Accounts,
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
-            IdleTimeout = TimeSpan.FromMilliseconds(300),
+            // Long enough for the steps of the login on a busy machine.
+            IdleTimeout = TimeSpan.FromSeconds(3),
         });
         var (client, serving) = Connect(service, server.Server.Options);
         await using (client)
