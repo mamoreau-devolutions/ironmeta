@@ -89,10 +89,6 @@ public sealed class Relay
 
     internal int CallCount => _calls.Count;
 
-    /// <summary>Whether the server still has something to answer.</summary>
-    internal bool IsAwaitingServer =>
-        _offers.Count > 0 || _calls.Values.Any(call => call is { State: CallState.Forwarded, IsMaybe: false });
-
     internal int OfferCount => _offers.Count;
 
     /// <summary>How much of a stub is visible at a level.</summary>

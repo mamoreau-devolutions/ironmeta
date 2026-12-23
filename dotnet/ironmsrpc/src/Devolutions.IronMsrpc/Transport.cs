@@ -26,12 +26,6 @@ public interface IRpcTransport : IAsyncDisposable
     ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) => new(false);
 
     /// <summary>
-    /// Whether what the peer sends can still be received after <see cref="EndSendingAsync"/>. If not, receive what is still
-    /// needed first: then only <see cref="DropAsync"/> is of use.
-    /// </summary>
-    bool ReceivesAfterEnding => true;
-
-    /// <summary>
     /// Drops what the peer still sends, until it closes the connection. Not while a receive is in progress. Does not fail.
     /// </summary>
     /// <param name="onReceived">Called for whatever comes: the peer goes on.</param>
@@ -93,9 +87,6 @@ public sealed class StreamTransport : IRpcTransport
     /// <inheritdoc/>
     public ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) =>
         new(LastWrites.EndWritingAsync(_stream, cancellationToken));
-
-    /// <summary>Not over TLS, which decrypts nothing more on Windows once its own writing ended.</summary>
-    public bool ReceivesAfterEnding => _stream is not SslStream;
 
     /// <inheritdoc/>
     public Task DropAsync(Action onReceived, CancellationToken cancellationToken = default) =>

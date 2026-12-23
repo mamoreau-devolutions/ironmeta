@@ -99,12 +99,10 @@ public class RelayTests
     {
         var relay = new Relay(new RpcFilter());
         relay.FromClient(Fragment(1, PfcFlags.FirstFragment, [1]));
-        Assert.True(relay.IsAwaitingServer);
         var answer = isFault
             ? new RpcPdu(1, new Fault { Status = 5 }).Encode()
             : Response(1, PfcFlags.SingleFragment, 1);
         Assert.Equal([answer], relay.FromServer(answer).ToClient);
-        Assert.False(relay.IsAwaitingServer);
         foreach (var flags in new[] { PfcFlags.None, PfcFlags.LastFragment })
         {
             var rest = Fragment(1, flags, [2]);

@@ -57,45 +57,23 @@ public sealed class EndingTests
         await relaying.WaitAsync(Limit).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
     }
 
-    /// <summary>A client that ends its sending half still gets what the server answers.</summary>
-    [Fact]
-    public async Task TheAnswersToAClientThatSendsNothingMore()
-    {
-        var (client, near) = await TestTls.ConnectSocketsAsync(isTls: false);
-        var (far, server) = await TestTls.ConnectSocketsAsync(isTls: false);
-        await using var ofClient = client;
-        var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
-        await client.WriteAsync(Orphaned);
-        Assert.True(await LastWrites.EndWritingAsync(client, CancellationToken.None));
-        Assert.Equal(Orphaned, await ReadToEndAsync(server));
-        await server.WriteAsync(Answer);
-        await server.DisposeAsync();
-        Assert.Equal(Answer, await ReadToEndAsync(client));
-        await client.DisposeAsync();
-        await relaying.WaitAsync(Limit);
-    }
-
     /// <summary>
-    /// TLS to the server may decrypt nothing more once the relay ended its writing: that waits for the answer to the last call,
-    /// and not for more.
+    /// A client that ends its sending half still gets what the server answers, though the server learns the end at once.
     /// </summary>
-    [Fact]
-    public async Task TheAnswerOfATlsServerToAClientThatSendsNothingMore()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheAnswersToAClientThatSendsNothingMore(bool isTls)
     {
-        var (client, near) = await TestTls.ConnectSocketsAsync(isTls: false);
-        var (far, server) = await TestTls.ConnectSocketsAsync(isTls: true);
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls);
+        var (far, server) = await TestTls.ConnectSocketsAsync(isTls);
         await using var ofClient = client;
-        await using var ofServer = server;
         var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
         var request = new RpcPdu(7, new Request { StubData = new byte[24] }).Encode();
         await client.WriteAsync(request);
         Assert.True(await LastWrites.EndWritingAsync(client, CancellationToken.None));
-        var received = new byte[request.Length];
-        await server.ReadExactlyAsync(received).AsTask().WaitAsync(Limit);
-        Assert.Equal(request, received);
-        await Task.Delay(500);
+        Assert.Equal(request, await ReadToEndAsync(server));
         await server.WriteAsync(Answer);
-        Assert.Empty(await ReadToEndAsync(server));
         await server.DisposeAsync();
         Assert.Equal(Answer, await ReadToEndAsync(client));
         await client.DisposeAsync();

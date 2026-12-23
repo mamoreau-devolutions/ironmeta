@@ -497,7 +497,6 @@ public sealed class HttpProxyChannels
 
         /// <summary>The OUT channel whose end is that of the virtual connection; none while a successor replaces it.</summary>
         private Stream? _watched;
-        private volatile bool _isEnding;
 
         public Transport(HttpProxyChannels owner, Guid connection, string? user, Half inHalf, Half outHalf)
         {
@@ -590,7 +589,6 @@ public sealed class HttpProxyChannels
             await _writingOut.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                _isEnding = true;
                 return await LastWrites.EndWritingAsync(_out, cancellationToken).ConfigureAwait(false);
             }
             finally
@@ -726,23 +724,7 @@ public sealed class HttpProxyChannels
         /// </summary>
         private async Task WatchOutAsync(Stream channel)
         {
-            var buffer = new byte[256];
-            try
-            {
-                while (await channel.ReadAsync(buffer).ConfigureAwait(false) > 0)
-                {
-                }
-            }
-            catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException)
-            {
-                // It ended.
-            }
-
-            if (_isEnding)
-            {
-                // TLS may decrypt no more, but the client is still there.
-                await LastWrites.DropRawAsync(channel, static () => { }, CancellationToken.None).ConfigureAwait(false);
-            }
+            await LastWrites.DropAsync(channel, null, static () => { }, CancellationToken.None).ConfigureAwait(false);
 
             // Not during the switch to a successor.
             await _writingOut.WaitAsync().ConfigureAwait(false);

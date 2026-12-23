@@ -314,8 +314,8 @@ public sealed class HttpChannels
             await _outWindow.ReadAcknowledgmentsAsync(_out).ConfigureAwait(false);
             if (_isEnding)
             {
-                // TLS may decrypt no more, but the client is still there.
-                await LastWrites.DropRawAsync(_out, static () => { }, CancellationToken.None).ConfigureAwait(false);
+                // It sent something else than a PDU, but the client is still there.
+                await LastWrites.DropAsync(_out, null, static () => { }, CancellationToken.None).ConfigureAwait(false);
             }
 
             await _outEnded.CancelAsync().ConfigureAwait(false);

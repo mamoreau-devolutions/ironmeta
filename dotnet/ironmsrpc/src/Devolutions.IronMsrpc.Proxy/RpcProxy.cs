@@ -46,8 +46,6 @@ public static class RpcProxy
         var stop = ending.Token;
         using var toClient = new SemaphoreSlim(1);
         var moved = 0L;
-        var isAnswered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var isClientDone = false;
         Task? endingClient = null, endingServer = null;
         var upstream = PumpAsync(client, relay.FromClient);
         var downstream = PumpAsync(server, relay.FromServer);
@@ -82,17 +80,6 @@ public static class RpcProxy
             {
                 await EndClientAsync().ConfigureAwait(false);
             }
-            else if (upstream.IsCompletedSuccessfully && !server.ReceivesAfterEnding)
-            {
-                // The answers would be lost.
-                lock (relay)
-                {
-                    isClientDone = true;
-                    SetAnswered();
-                }
-
-                await Task.WhenAny(isAnswered.Task, downstream).ConfigureAwait(false);
-            }
 
             await EndServerAsync().ConfigureAwait(false);
             await client.DropAsync(Progress, stop).ConfigureAwait(false);
@@ -107,15 +94,6 @@ public static class RpcProxy
         }
 
         void Progress() => Interlocked.Increment(ref moved);
-
-        // With the relay locked.
-        void SetAnswered()
-        {
-            if (isClientDone && !relay.IsAwaitingServer)
-            {
-                isAnswered.TrySetResult();
-            }
-        }
 
         // Each once: the second time would fail.
         Task EndClientAsync()
@@ -192,11 +170,6 @@ public static class RpcProxy
                 // Only from what the client sends, so one at a time.
                 await SendAsync(server, output.ToServer).ConfigureAwait(false);
                 Progress();
-                lock (relay)
-                {
-                    SetAnswered();
-                }
-
                 if (output.Close)
                 {
                     return true;

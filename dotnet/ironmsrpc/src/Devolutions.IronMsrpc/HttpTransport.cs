@@ -407,13 +407,13 @@ public sealed class HttpTransport : IRpcTransport
         LastWrites.DropAsync(stream, null, static () => { }, CancellationToken.None);
 
     /// <summary>
-    /// Takes the acknowledgments of a server on the IN channel. TLS may decrypt no more of them once the sending ended: they are
-    /// read all the same, as the connection would be reset otherwise.
+    /// Takes the acknowledgments of a server on the IN channel. What comes after something else than a PDU is read all the same,
+    /// as the connection would be reset otherwise.
     /// </summary>
     private static async Task ReadInAsync(SendWindow window, Stream stream)
     {
         await window.ReadAcknowledgmentsAsync(stream).ConfigureAwait(false);
-        await LastWrites.DropRawAsync(stream, static () => { }, CancellationToken.None).ConfigureAwait(false);
+        await LastWrites.DropAsync(stream, null, static () => { }, CancellationToken.None).ConfigureAwait(false);
     }
 
     private static async ValueTask CloseAsync(Stream? stream)
