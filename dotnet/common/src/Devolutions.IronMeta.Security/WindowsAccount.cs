@@ -66,6 +66,19 @@ internal sealed class WindowsAccount : IDisposable
         return await AccountGate.EnterAsync(_key.Name, acquires: false, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Leaves the handle to the contexts that have it: the next one acquires another. Those who acquire credentials of the user
+    /// without <see cref="AccountGate"/>, such as <see cref="System.Net.Security.NegotiateAuthentication"/>, can break a handle
+    /// for as long as it is open.
+    /// </summary>
+    internal void StopSharing()
+    {
+        lock (s_handles)
+        {
+            Forget(_shared);
+        }
+    }
+
     public void Dispose()
     {
         lock (s_handles)
@@ -73,11 +86,20 @@ internal sealed class WindowsAccount : IDisposable
             _disposed = true;
             if (_shared is { } shared && --shared.Users == 0)
             {
-                s_handles.Remove(_key);
+                Forget(shared);
                 shared.Handle.Dispose();
             }
 
             _shared = null;
+        }
+    }
+
+    /// <summary>Under the lock. The handle of the key may be another one by now, which stays.</summary>
+    private void Forget(Shared? shared)
+    {
+        if (shared is not null && s_handles.TryGetValue(_key, out var current) && current == shared)
+        {
+            s_handles.Remove(_key);
         }
     }
 

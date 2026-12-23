@@ -114,6 +114,12 @@ internal sealed class WindowsClientContext : SspiContext
                 : status == SspiStatus.CompleteNeeded ? SspiStatus.Ok : SspiStatus.ContinueNeeded;
         }
 
+        if (status is not (SspiStatus.Ok or SspiStatus.ContinueNeeded))
+        {
+            // The handle may be what failed, and then every login with it would: no status tells for certain.
+            _account?.StopSharing();
+        }
+
         switch (status)
         {
             case SspiStatus.ContinueNeeded:

@@ -234,6 +234,62 @@ public sealed class SystemBackendTests
         Assert.False(AccountGate.IsInUse(name));
     }
 
+    /// <summary>
+    /// Others in the process, who do not wait for our first steps, can break a handle for good. The next login gets another
+    /// one, however long a context keeps the first. A broken handle fails with one status or another.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, "NTLM", null)]
+    [InlineData(SecurityPackage.Negotiate, "Negotiate", "kerberos,ntlm")]
+    public async Task AHandleThatMayBeBrokenIsNotSharedAnyMore(SecurityPackage package, string name, string? packageList)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        var erin = new NetworkCredential("erin", "Yet another horse 3", "EXAMPLE");
+        using var open = new WindowsAccount(name, packageList, erin);
+        (await open.EnterFirstStepAsync(default)).Dispose();
+        await FailAsync(static token => token[..8], 0x80090308);
+
+        using var next = new WindowsAccount(name, packageList, erin);
+        (await next.EnterFirstStepAsync(default)).Dispose();
+        Assert.NotSame(open.Handle, next.Handle);
+        Assert.False(open.Handle.IsClosed);
+
+        // The end of the first one takes nothing from the next, and neither does a second report of its failure.
+        open.StopSharing();
+        open.Dispose();
+        using (var other = new WindowsAccount(name, packageList, erin))
+        {
+            (await other.EnterFirstStepAsync(default)).Dispose();
+            Assert.Same(next.Handle, other.Handle);
+        }
+
+        // Without EXTENDED_SESSIONSECURITY, which Windows does not accept.
+        await FailAsync(
+            static token =>
+            {
+                token[token.AsSpan().IndexOf("NTLMSSP\0"u8) + 22] &= 0xF7;
+                return token;
+            },
+            0x80090302);
+        using var last = new WindowsAccount(name, packageList, erin);
+        (await last.EnterFirstStepAsync(default)).Dispose();
+        Assert.NotSame(next.Handle, last.Handle);
+
+        async Task FailAsync(Func<byte[], byte[]> alter, uint status)
+        {
+            using var server = Server(package, erin);
+            using var client = SecurityContext.CreateClient(Options(erin, package));
+            var challenge = await server.StepAsync((await client.StepAsync(default)).Token);
+            var error = await Assert.ThrowsAsync<SecurityContextException>(
+                async () => await client.StepAsync(alter(challenge.Token.ToArray())));
+            Assert.Equal(status, error.Status);
+        }
+    }
+
     /// <summary>One that is disposed, before or after the end, takes nothing from the others.</summary>
     [SkippableFact]
     public async Task SharesNothingThatEnds()
