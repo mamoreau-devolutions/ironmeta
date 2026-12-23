@@ -72,7 +72,7 @@ public class DcomServerTests
     [Fact]
     public async Task UnpingedObjectsAreReclaimed()
     {
-        var clock = new Clock();
+        var clock = new ManualClock();
         var server = CreateAdders(clock);
         var network = new Network(server);
         await using var pinging = Connect(network, PingPeriod);
@@ -105,7 +105,7 @@ public class DcomServerTests
     [Fact]
     public async Task ADroppedPingSetIsReplaced()
     {
-        var clock = new Clock();
+        var clock = new ManualClock();
         var server = CreateAdders(clock);
         await using var dcom = Connect(new Network(server), PingPeriod);
         await using var first = await dcom.ActivateAsync(ClsidAdder, IidAdder);
@@ -255,7 +255,7 @@ public class DcomServerTests
         }
     }
 
-    private static DcomServer CreateAdders(Clock? clock = null)
+    private static DcomServer CreateAdders(ManualClock? clock = null)
     {
         var server = new DcomServer { Clock = clock ?? TimeProvider.System };
         server.SetEndpoint("testserver", ExporterPort);
@@ -380,17 +380,6 @@ public class DcomServerTests
     }
 
     /// <summary>A clock that the test moves.</summary>
-    private sealed class Clock : TimeProvider
-    {
-        private long _now;
-
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-        public override long GetTimestamp() => Interlocked.Read(ref _now);
-
-        public void Advance(TimeSpan time) => Interlocked.Add(ref _now, time.Ticks);
-    }
-
     /// <summary>Connections in memory to a server, which the test can cut.</summary>
     private sealed class Network(DcomServer server, bool isAuthenticating = false) : IStreamConnector
     {

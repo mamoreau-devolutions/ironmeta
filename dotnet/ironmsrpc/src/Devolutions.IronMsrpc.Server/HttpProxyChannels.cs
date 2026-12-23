@@ -85,6 +85,9 @@ public sealed record HttpProxyChannelsOptions
 
     /// <summary>How long a client may take to send each request of a connection, and to open the other channel.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>For the tests of the time limits.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 
 /// <summary>A virtual connection that a client opened through the proxy.</summary>
@@ -122,7 +125,7 @@ public sealed class HttpProxyChannels
     {
         _options = options ?? new HttpProxyChannelsOptions();
         _ = RpcServerOptions.FactoryFor(_options.Accounts, _options.KerberosKey, _options.SecurityContextFactory);
-        _pending = new PendingChannels<Half>(_options.RequestTimeout);
+        _pending = new PendingChannels<Half>(_options.RequestTimeout, _options.Clock);
         var policy = _options.ChannelBinding
             ?? (_options.ServerCertificate.IsEmpty ? HttpChannelBinding.None : HttpChannelBinding.WhenSupported);
         if (policy != HttpChannelBinding.None)
@@ -357,7 +360,11 @@ public sealed class HttpProxyChannels
 
     private Task<T> WithinRequestAsync<T>(Func<CancellationToken, Task<T>> action, CancellationToken cancellationToken) =>
         HttpWire.LimitAsync(
-            action, _options.RequestTimeout, "the client did not send its request to the proxy in time", cancellationToken);
+            action,
+            _options.RequestTimeout,
+            _options.Clock,
+            "the client did not send its request to the proxy in time",
+            cancellationToken);
 
     private Task SkipBodyAsync(HttpHead head, Stream stream, CancellationToken cancellationToken) =>
         WithinRequestAsync(
@@ -602,14 +609,17 @@ public sealed class HttpProxyChannels
             await HttpWire.CloseAsync(_in).ConfigureAwait(false);
         }
 
-        private static async Task<Successor> TakeAsync(
+        private async Task<Successor> TakeAsync(
             Channel<Successor> successors, TimeSpan limit, string failure, CancellationToken cancellationToken)
         {
             try
             {
-                return await HttpWire
-                    .LimitAsync(token => successors.Reader.ReadAsync(token).AsTask(), limit, failure, cancellationToken)
-                    .ConfigureAwait(false);
+                return await HttpWire.LimitAsync(
+                    token => successors.Reader.ReadAsync(token).AsTask(),
+                    limit,
+                    _owner._options.Clock,
+                    failure,
+                    cancellationToken).ConfigureAwait(false);
             }
             catch (ChannelClosedException e)
             {
@@ -755,6 +765,7 @@ public sealed class HttpProxyChannels
                 await HttpWire.LimitAsync(
                     token => HttpWire.ReadFirstAsync(successor.Stream, token),
                     limit,
+                    _owner._options.Clock,
                     "the client did not complete the successor of the OUT channel",
                     cancellationToken).ConfigureAwait(false);
                 if (isSameProxy)

@@ -42,12 +42,16 @@ internal static class HttpWire
             : throw new WireFormatException("an HTTP channel does not start with an RTS PDU");
     }
 
-    /// <summary>Runs <paramref name="action"/> within a time limit.</summary>
+    /// <summary>Runs <paramref name="action"/> within a time limit of <paramref name="clock"/>.</summary>
     public static async Task<T> LimitAsync<T>(
-        Func<CancellationToken, Task<T>> action, TimeSpan limit, string failure, CancellationToken cancellationToken)
+        Func<CancellationToken, Task<T>> action,
+        TimeSpan limit,
+        TimeProvider clock,
+        string failure,
+        CancellationToken cancellationToken)
     {
-        using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        source.CancelAfter(limit);
+        using var timer = new CancellationTokenSource(limit, clock);
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token);
         try
         {
             return await action(source.Token).ConfigureAwait(false);
@@ -75,7 +79,7 @@ internal static class HttpWire
 /// Pairs the channels of virtual connections by the cookie of the connection. A channel whose other half does not come in
 /// time is closed: abandoned ones would otherwise fill the table, and shut every new client out.
 /// </summary>
-internal sealed class PendingChannels<T>(TimeSpan timeout)
+internal sealed class PendingChannels<T>(TimeSpan timeout, TimeProvider clock)
     where T : IAsyncDisposable
 {
     private const int MaxPending = 1024;
@@ -119,7 +123,7 @@ internal sealed class PendingChannels<T>(TimeSpan timeout)
 
     private async Task ExpireAsync(Guid connection, T channel)
     {
-        await Task.Delay(timeout).ConfigureAwait(false);
+        await Task.Delay(timeout, clock).ConfigureAwait(false);
         lock (_waiting)
         {
             // The cookie may be that of another channel by now.
@@ -144,7 +148,7 @@ public sealed class HttpChannels
 {
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
 
-    private readonly PendingChannels<Channel> _pending = new(HandshakeTimeout);
+    private readonly PendingChannels<Channel> _pending = new(HandshakeTimeout, TimeProvider.System);
 
     /// <summary>Takes a connection of version 1: plain RPC after a banner.</summary>
     public static async Task<StreamTransport> AcceptV1Async(Stream stream, CancellationToken cancellationToken = default)
@@ -168,6 +172,7 @@ public sealed class HttpChannels
             var rts = await HttpWire.LimitAsync(
                 token => HttpWire.ReadFirstAsync(stream, token),
                 HandshakeTimeout,
+                TimeProvider.System,
                 "no RTS PDU on the ncacn_http connection",
                 cancellationToken).ConfigureAwait(false);
             var isOut = rts.Flags.HasFlag(RtsFlags.OutChannel);

@@ -163,13 +163,16 @@ public class HttpChannelsTests
     [Fact]
     public async Task ClientsThatOpenNothing()
     {
-        var channels = new HttpProxyChannels(
-            new HttpProxyChannelsOptions { RequestTimeout = TimeSpan.FromMilliseconds(100) });
+        var clock = new ManualClock();
+        var options = new HttpProxyChannelsOptions { Clock = clock };
+        var channels = new HttpProxyChannels(options);
         var (_, silent) = DuplexStream.Create();
-        await Assert.ThrowsAsync<TimeoutException>(() => channels.OfferAsync(silent).WaitAsync(Limit));
+        var offering = channels.OfferAsync(silent);
+        await clock.AdvanceUntilAsync(offering, options.RequestTimeout);
+        await Assert.ThrowsAsync<TimeoutException>(() => offering);
 
         var (client, proxy) = DuplexStream.Create();
-        var offering = channels.OfferAsync(proxy);
+        offering = channels.OfferAsync(proxy);
         var echo = "RPC_IN_DATA /rpc/rpcproxy.dll?server:593 HTTP/1.1\r\nContent-Length: 4\r\n\r\necho"u8.ToArray();
         for (var i = 0; i < 16; i++)
         {
@@ -184,23 +187,25 @@ public class HttpChannelsTests
         await client.WriteAsync(
             Request("RPC_OUT_DATA", RtsPdu.ConnA1(Guid.NewGuid(), Guid.NewGuid(), 0x1_0000)));
         Assert.Null(await offering.WaitAsync(Limit));
+        clock.Advance(options.RequestTimeout);
         Assert.Equal(0, await client.ReadAsync(new byte[1]).AsTask().WaitAsync(Limit));
     }
 
     /// <summary>An expired entry does not take the one that came later under the same cookie with it.</summary>
     [Fact]
-    public async Task AnExpiryOnlyClosesItsOwnChannel()
+    public void AnExpiryOnlyClosesItsOwnChannel()
     {
-        var pending = new PendingChannels<StreamTransport>(TimeSpan.FromMilliseconds(300));
+        var clock = new ManualClock();
+        var pending = new PendingChannels<StreamTransport>(TimeSpan.FromSeconds(30), clock);
         var connection = Guid.NewGuid();
         StreamTransport first = new(new MemoryStream()), second = new(new MemoryStream());
         Assert.Null(pending.Pair(connection, first));
         Assert.Same(first, pending.Pair(connection, second));
-        await Task.Delay(150);
+        clock.Advance(TimeSpan.FromSeconds(15));
         Assert.Null(pending.Pair(connection, second));
-        await Task.Delay(200);
+        clock.Advance(TimeSpan.FromSeconds(29));
         Assert.Equal(1, pending.Count);
-        await Task.Delay(400);
+        clock.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(0, pending.Count);
     }
 
