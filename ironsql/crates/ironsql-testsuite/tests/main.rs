@@ -1300,13 +1300,12 @@ async fn connection_pool() {
     let spid: i16 = scalar(&mut first, "SELECT @@SPID").await;
     let login_database = scalar::<String>(&mut first, "SELECT DB_NAME()").await;
     first
-        .simple_query("CREATE TABLE #pooled (n int); SET CONTEXT_INFO 0x01; BEGIN TRANSACTION; USE tempdb")
+        .simple_query("CREATE TABLE #pooled (n int); SET CONTEXT_INFO 0x01; USE tempdb")
         .await
         .unwrap()
         .into_results()
         .await
         .unwrap();
-    assert_eq!(scalar::<i32>(&mut first, "SELECT @@TRANCOUNT").await, 1);
     assert_eq!(first.database(), Some("tempdb"));
     drop(first);
     assert_eq!(pool.status().idle, 1);
@@ -1337,6 +1336,19 @@ async fn connection_pool() {
     second.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
     assert_eq!(scalar::<i32>(&mut second, "SELECT @@TRANCOUNT").await, 1);
     second.commit().await.unwrap();
+
+    // A connection in a transaction is closed instead, and the server rolls back: its locks do not wait for the next user.
+    let lock = "DECLARE @result int; BEGIN TRANSACTION; \
+                EXEC @result = sp_getapplock 'ironsql_connection_pool', 'Exclusive', 'Transaction', 10000; SELECT @result";
+    let mut locking = pool.get().await.unwrap();
+    assert_eq!(pool.status().open, 2);
+    assert_eq!(scalar::<i32>(&mut locking, lock).await, 0);
+    assert_eq!(scalar::<i32>(&mut locking, "SELECT @@TRANCOUNT").await, 1);
+    drop(locking);
+    assert_eq!((pool.status().open, pool.status().idle), (1, 0));
+    // 0 is a lock granted at once, and 1 after others let go of it.
+    assert!(matches!(scalar::<i32>(&mut second, lock).await, 0 | 1));
+    second.rollback().await.unwrap();
 
     // A response left unread is cancelled before the connection is handed out again.
     {
