@@ -2,13 +2,14 @@
 //! messages; `CredSSP`, then messages sealed with its TLS session; or Basic on each request, with plain SOAP
 //! messages (HTTPS, or HTTP with `allow_unencrypted`).
 
+use core::pin::Pin;
 use core::task::Poll;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ironwmi_winrm::digest::{Answer, Challenge};
 use ironwmi_wsman::encryption::{self, Protocol};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::auth::{Acceptor, AuthStep};
@@ -182,6 +183,43 @@ async fn write_response(
     within(idle, stream.flush()).await
 }
 
+/// How long the client may take to close the connection, after the server ended it.
+pub(crate) const ENDING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ends the sending half of `stream`, then reads until the client closes the connection too, for [`ENDING_TIMEOUT`] at
+/// most. A socket that is closed before everything was read, or that gets something afterwards, resets the connection,
+/// and an answer that is still on its way is lost.
+async fn end(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
+    let mut buffer = [0u8; 8192];
+    let (mut is_shut, mut has_left) = (false, false);
+    // Both at once: a client may write before it reads again.
+    let ending = core::future::poll_fn(|cx| {
+        if !is_shut {
+            match Pin::new(&mut *stream).poll_shutdown(cx) {
+                Poll::Ready(Ok(())) => is_shut = true,
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Pending => {}
+            }
+        }
+        while !has_left {
+            let mut read = ReadBuf::new(&mut buffer);
+            match Pin::new(&mut *stream).poll_read(cx, &mut read) {
+                Poll::Ready(Ok(())) => has_left = read.filled().is_empty(),
+                Poll::Ready(Err(_)) => return Poll::Ready(()),
+                Poll::Pending => break,
+            }
+        }
+        if is_shut && has_left {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    });
+    if tokio::time::timeout(ENDING_TIMEOUT, ending).await.is_err() {
+        tracing::debug!("the client did not close the connection in time");
+    }
+}
+
 /// The TLS settings of an HTTPS server, and the `SEC_CHANNEL_BINDINGS` of its certificate.
 pub(crate) struct Tls {
     pub(crate) acceptor: tokio_rustls::TlsAcceptor,
@@ -202,19 +240,22 @@ pub(crate) async fn serve(
         // The handshake is bounded like a request: a client that connects and sends nothing must not hold the
         // connection (idle_timeout only starts once the handshake is over).
         Some(tls) => {
-            let handshake = tls.acceptor.accept(stream);
+            let handshake = tls.acceptor.accept(stream).into_fallible();
             let handshake = match config.idle_timeout {
-                Some(idle) => tokio::time::timeout(idle, handshake).await.unwrap_or_else(|_| {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "TLS handshake timed out",
-                    ))
-                }),
-                None => handshake.await,
+                Some(idle) => tokio::time::timeout(idle, handshake).await.ok(),
+                None => Some(handshake.await),
             };
             match handshake {
-                Ok(mut stream) => connection(&mut stream, &config, service.as_ref(), Some(&tls.bindings)).await,
-                Err(error) => Err(error),
+                Some(Ok(mut stream)) => connection(&mut stream, &config, service.as_ref(), Some(&tls.bindings)).await,
+                Some(Err((error, mut stream))) => {
+                    // The client learns why from the alert.
+                    end(&mut stream).await;
+                    Err(error)
+                }
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TLS handshake timed out",
+                )),
             }
         }
     };
@@ -285,6 +326,21 @@ async fn respond_plain(
 
 /// `bindings`: over HTTPS, the channel bindings of the certificate; messages are then not encrypted.
 pub(crate) async fn connection(
+    stream: &mut impl Stream,
+    config: &ServerConfig,
+    service: &dyn crate::Service,
+    bindings: Option<&[u8]>,
+) -> std::io::Result<()> {
+    let result = requests(stream, config, service, bindings).await;
+    // Not a client that left, or that does not read. The session is over already.
+    if !matches!(&result, Err(error) if error.kind() != std::io::ErrorKind::InvalidData) {
+        end(stream).await;
+    }
+    result
+}
+
+/// Answers the requests of a client until it leaves, or the server ends the connection.
+async fn requests(
     stream: &mut impl Stream,
     config: &ServerConfig,
     service: &dyn crate::Service,

@@ -64,6 +64,8 @@ machine. It is not a WMI implementation: it serves the instances, methods and ev
 - Lost connections, for client tests: `ServerConfig::idle_timeout` closes idle connections (as HTTP.sys,
   after 2 minutes by default),
   `requests_per_connection` answers with `Connection: close` and closes after that many requests.
+  A connection that the server closes ends its sending half first, and is read until the client closes it too, for five
+  seconds at most: closed at once, a socket would be reset, and a slow client lose the last answer.
 - Methods (`{resource URI}/{method}` actions) through `Repository::on_method` handlers.
 - WS-Eventing `Subscribe` with pull delivery: events queued with `Repository::raise_event` go to the
   subscriptions whose query selects them (`TargetInstance ISA 'Class'` and conditions on `TargetInstance.Prop`

@@ -320,12 +320,8 @@ async fn upstream(
         let Ok(adjustment) = u32::try_from(data.len()) else {
             break;
         };
-        if send(&writer, Message::WindowAdjust { recipient, adjustment })
-            .await
-            .is_err()
-        {
-            break;
-        }
+        // The client may have left, and what it wrote last is still for the target.
+        let _ = send(&writer, Message::WindowAdjust { recipient, adjustment }).await;
     }
     let _ = target.shutdown().await;
 }
@@ -363,6 +359,11 @@ impl Downstream {
                     data: chunk.to_vec(),
                 };
                 if send(&self.writer, data).await.is_err() {
+                    // The client left. A socket closed with something left to read would reset the connection, and the
+                    // target lose what the client wrote last.
+                    let mut dropped = tokio::io::sink();
+                    let ending = tokio::io::copy(&mut target, &mut dropped);
+                    let _ = tokio::time::timeout(crate::http::ENDING_TIMEOUT, ending).await;
                     return;
                 }
                 rest = tail;

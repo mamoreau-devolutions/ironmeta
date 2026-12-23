@@ -99,6 +99,10 @@ internal sealed class ServerConnection : IDisposable
         }
     }
 
+    /// <summary>Lets the client have its last answer before the connection is closed: see <see cref="Ending"/>.</summary>
+    /// <param name="transport">What is below TLS; otherwise the stream itself.</param>
+    public Task EndAsync(Stream transport) => Ending.EndAsync(_stream, transport, _reader.DrainAsync, _stop);
+
     public void Dispose()
     {
         _security?.Dispose();

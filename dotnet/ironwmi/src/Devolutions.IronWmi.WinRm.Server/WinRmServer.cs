@@ -75,6 +75,7 @@ public sealed class WinRmServer
     {
         ArgumentNullException.ThrowIfNull(stream);
         CheckTls(tls, channelBinding);
+        var transport = stream;
 
         // Some streams do not cancel their reads.
         await using var closing = cancellationToken.Register(stream.Dispose).ConfigureAwait(false);
@@ -87,7 +88,17 @@ public sealed class WinRmServer
             }
 
             using var connection = new ServerConnection(this, stream, tls != WinRmServerTls.None, channelBinding, cancellationToken);
-            await connection.RunAsync().ConfigureAwait(false);
+            try
+            {
+                await connection.RunAsync().ConfigureAwait(false);
+            }
+            catch (BadRequestException)
+            {
+                await connection.EndAsync(transport).ConfigureAwait(false);
+                throw;
+            }
+
+            await connection.EndAsync(transport).ConfigureAwait(false);
         }
         catch (Exception e) when (cancellationToken.IsCancellationRequested && e is not OperationCanceledException)
         {
@@ -137,6 +148,13 @@ public sealed class WinRmServer
         }
         catch (Exception e)
         {
+            if (e is AuthenticationException && !timeout.IsCancellationRequested)
+            {
+                // The client learns why from the alert.
+                await Ending.EndAsync(inner, inner, token => Ending.DrainAsync(inner, token), timeout.Token)
+                    .ConfigureAwait(false);
+            }
+
             await tls.DisposeAsync().ConfigureAwait(false);
             if (timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {

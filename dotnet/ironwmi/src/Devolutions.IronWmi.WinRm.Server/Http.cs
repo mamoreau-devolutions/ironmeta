@@ -251,6 +251,15 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
         }
     }
 
+    /// <summary>Reads until the client closes the connection, and drops what comes.</summary>
+    public async Task DrainAsync(CancellationToken cancellationToken)
+    {
+        while (await FillAsync(cancellationToken).ConfigureAwait(false))
+        {
+            _start = _end;
+        }
+    }
+
     /// <summary>Forgets the read under way: the stream is closed.</summary>
     public void Abandon() => _read?.ContinueWith(
         static read => _ = read.Exception,

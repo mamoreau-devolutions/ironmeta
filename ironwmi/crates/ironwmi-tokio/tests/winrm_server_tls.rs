@@ -292,3 +292,104 @@ async fn post_quantum_key_exchange_by_default() {
     let os = client.query("SELECT * FROM Win32_OperatingSystem").await.unwrap();
     assert_eq!(os[0].text("Caption"), Some("ironwmi TLS OS"));
 }
+
+/// What makes the server close a connection by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ending {
+    /// The last request that it takes on a connection.
+    LastRequest,
+    /// Something that is not HTTP.
+    Refusal,
+    /// A request that does not come to its end in time.
+    TimeLimit,
+}
+
+/// Answers with as much as its own number of octets.
+struct Big(usize);
+
+impl ironwmi_server::Service for Big {
+    fn session(&self, _user: &str) -> Box<dyn ironwmi_server::Session> {
+        Box::new(Big(self.0))
+    }
+}
+
+impl ironwmi_server::Session for Big {
+    fn respond<'a>(&'a mut self, _envelope: &'a str) -> ironwmi_server::BoxFuture<'a, String> {
+        Box::pin(async { "x".repeat(self.0) })
+    }
+}
+
+trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for S {}
+
+/// A socket that is closed with something left to read, or that gets something afterwards, resets the connection, and what
+/// the client did not read yet is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_is_behind_gets_the_last_answer() {
+    use core::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const ANSWER: usize = 900_000;
+
+    let (ca, chain, key) = certificates(HashAlgorithm::SHA2_256);
+    let tls_client = tokio_rustls::TlsConnector::from(client_config(&ca));
+    for (tls, ending) in [false, true]
+        .into_iter()
+        .flat_map(|tls| [Ending::LastRequest, Ending::Refusal, Ending::TimeLimit].map(|ending| (tls, ending)))
+    {
+        let mut config = ServerConfig::with_user("alice", "s3cret!");
+        config.allow_basic = true;
+        config.allow_unencrypted = true;
+        config.requests_per_connection = (ending == Ending::LastRequest).then_some(1);
+        if ending == Ending::TimeLimit {
+            config.idle_timeout = Some(Duration::from_secs(1));
+        }
+        let address = ([127, 0, 0, 1], 0).into();
+        let service = Arc::new(Big(ANSWER));
+        let server = if tls {
+            WinRmServer::bind_service_tls(address, config, service, chain.clone(), key.clone()).await
+        } else {
+            WinRmServer::bind_service(address, config, service).await
+        }
+        .unwrap();
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let tcp = socket.connect(server.address()).await.unwrap();
+        let stream: Box<dyn Stream> = if tls {
+            Box::new(tls_client.connect("localhost".try_into().unwrap(), tcp).await.unwrap())
+        } else {
+            Box::new(tcp)
+        };
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        // Goes on sending, whatever the server does.
+        let sending = tokio::spawn(async move {
+            // alice:s3cret!
+            let request =
+                "POST /wsman HTTP/1.1\r\nAuthorization: Basic YWxpY2U6czNjcmV0IQ==\r\nContent-Length: 1\r\n\r\nx";
+            writer.write_all(request.as_bytes()).await.unwrap();
+            if ending == Ending::Refusal {
+                writer.write_all(b"HELLO\r\n\r\n").await.unwrap();
+            }
+            while writer.write_all(&[b'x'; 100]).await.is_ok() && writer.flush().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let (mut buffer, mut answer) = (vec![0; 16 * 1024], Vec::new());
+        let end = loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break Ok(()),
+                Ok(count) => answer.extend_from_slice(&buffer[..count]),
+                Err(error) => break Err(error),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        sending.abort();
+        let head = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(answer.len() - head, ANSWER, "TLS {tls}, {ending:?}: {end:?}");
+        // With TLS, the end is announced too.
+        end.unwrap_or_else(|error| panic!("TLS {tls}, {ending:?}: {error}"));
+    }
+}
