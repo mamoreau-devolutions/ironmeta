@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.Server;
@@ -61,7 +62,7 @@ public class KerberosTests
     [Theory]
     [InlineData("alice", "", true)]
     [InlineData("ALICE", "example.com", true)]
-    [InlineData("alice", "EXAMPLE", true)]
+    [InlineData("alice", "EXAMPLE", false)]
     [InlineData("alice", "CORP", true)]
     [InlineData("CORP\\alice", "", true)]
     [InlineData("alice@example.com", "", true)]
@@ -128,6 +129,24 @@ public class KerberosTests
         Assert.NotEmpty(await client.QueryAsync(ProxyHost.Query).ToListAsync());
     }
 
+    /// <summary>The library of the security contexts tests what they do.</summary>
+    [Fact]
+    public async Task TheAuthoritiesOfAKdcProxyReachTheContext()
+    {
+        using var certificates = new Certificates();
+        var authorities = new X509Certificate2Collection(certificates.Authority);
+        await using var kdc = new TestKdc { Service = Key };
+        await using var server = new TestServer(new WmiService(TestRepository.Create()), Options(Account()));
+        var factory = new RecordingFactory();
+        await using var client = new WinRmClient(Client(server, kdc, WinRmAuthentication.Kerberos) with
+        {
+            KdcCertificateAuthorities = authorities,
+            SecurityContextFactory = factory,
+        });
+        await client.ConnectAsync();
+        Assert.Same(authorities, factory.Options?.KdcCertificateAuthorities);
+    }
+
     [Fact]
     public async Task OffersKerberosWithAKeyOnly()
     {
@@ -136,5 +155,19 @@ public class KerberosTests
         var url = new Uri($"http://127.0.0.1:{server.Port}/wsman");
         using var response = await http.PostAsync(url, new ByteArrayContent([]));
         Assert.Equal(["Negotiate", "Kerberos"], response.Headers.WwwAuthenticate.Select(h => h.Scheme));
+    }
+
+    private sealed class RecordingFactory : ISecurityContextFactory
+    {
+        public ClientSecurityOptions? Options { get; private set; }
+
+        public ISecurityContext CreateClient(ClientSecurityOptions options)
+        {
+            Options = options;
+            return SspiSecurityContextFactory.Instance.CreateClient(options);
+        }
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) =>
+            SspiSecurityContextFactory.Instance.CreateServer(options);
     }
 }

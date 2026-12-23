@@ -108,6 +108,11 @@ public sealed record WinRmOptions
     public Uri? KdcUrl { get; init; }
 
     /// <summary>
+    /// More authorities to trust for a KDC proxy: see <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
+
+    /// <summary>
     /// Binds the authentication to the server's TLS certificate, which a server can require
     /// (<c>CbtHardeningLevel</c> <c>Strict</c>).
     /// </summary>

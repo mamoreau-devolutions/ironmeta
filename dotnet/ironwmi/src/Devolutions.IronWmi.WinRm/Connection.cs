@@ -157,6 +157,7 @@ internal sealed class Connection : IAsyncDisposable
             UseCurrentUser = _options.UseCurrentUser,
             TargetName = $"HTTP/{_options.ServerName}",
             KdcUrl = _options.KdcUrl,
+            KdcCertificateAuthorities = _options.KdcCertificateAuthorities,
             ChannelBinding = binding,
         };
         _security = _options.SecurityContextFactory!.CreateClient(security.For(connected));

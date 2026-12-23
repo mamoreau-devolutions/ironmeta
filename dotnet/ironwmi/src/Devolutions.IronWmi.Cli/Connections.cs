@@ -74,9 +74,7 @@ internal static class Connections
                 ExcludeSystemRoots = true,
             },
             Connector = Connector(args, log),
-            SecurityContextFactory = kdcAuthorities is null
-                ? SspiSecurityContextFactory.Instance
-                : new KdcAuthorities(kdcAuthorities),
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
             Authentication = args.Package switch
             {
                 _ when args.Transport == Transport.CredSsp => WinRmAuthentication.CredSsp,
@@ -86,6 +84,7 @@ internal static class Connections
             },
             Credential = args.Credential,
             KdcUrl = Kdc(args),
+            KdcCertificateAuthorities = kdcAuthorities,
         };
     }
 
@@ -169,27 +168,5 @@ internal static class Connections
             await log.WriteAsync($"connected to {host}, port {port}\n");
             return connected;
         }
-    }
-
-    /// <summary>Trusts more authorities for a KDC proxy.</summary>
-    private sealed class KdcAuthorities(X509Certificate2Collection authorities) : ISecurityContextFactory
-    {
-        public ISecurityContext CreateClient(ClientSecurityOptions options) =>
-            SspiSecurityContextFactory.Instance.CreateClient(new ClientSecurityOptions
-            {
-                Package = options.Package,
-                Credential = options.Credential,
-                UseCurrentUser = options.UseCurrentUser,
-                TargetName = options.TargetName,
-                KdcUrl = options.KdcUrl,
-                KdcCertificateAuthorities = authorities,
-                ChannelBinding = options.ChannelBinding,
-                Sign = options.Sign,
-                Encrypt = options.Encrypt,
-                DceStyle = options.DceStyle,
-            });
-
-        public ISecurityContext CreateServer(ServerSecurityOptions options) =>
-            SspiSecurityContextFactory.Instance.CreateServer(options);
     }
 }

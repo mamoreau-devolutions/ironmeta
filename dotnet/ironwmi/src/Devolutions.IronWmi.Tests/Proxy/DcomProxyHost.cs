@@ -28,7 +28,17 @@ internal sealed class DcomProxyHost : IStreamConnector, IAsyncDisposable
     {
     }
 
-    public DcomProxyHost(SelectDcomUpstream upstream, IDcomPolicy? policy = null, AuthLevel minimum = AuthLevel.None) =>
+    /// <param name="upstream">The server and the credentials.</param>
+    /// <param name="policy">What clients may do.</param>
+    /// <param name="minimum">The authentication level that they need.</param>
+    /// <param name="kerberosKey">For clients of Kerberos.</param>
+    /// <param name="account">The only account; <see cref="Bob"/> by default.</param>
+    public DcomProxyHost(
+        SelectDcomUpstream upstream,
+        IDcomPolicy? policy = null,
+        AuthLevel minimum = AuthLevel.None,
+        KerberosServiceKey? kerberosKey = null,
+        NetworkCredential? account = null) =>
         Proxy = new WmiDcomProxy(
             (client, token) =>
             {
@@ -37,7 +47,8 @@ internal sealed class DcomProxyHost : IStreamConnector, IAsyncDisposable
             },
             new RpcServerOptions
             {
-                Accounts = [Bob],
+                Accounts = [account ?? Bob],
+                KerberosKey = kerberosKey,
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 MinimumAuthLevel = minimum,
                 OnFailure = Failures.Enqueue,

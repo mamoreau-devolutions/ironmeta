@@ -1,4 +1,5 @@
 using System.Net;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronWmi.WinRm.Server;
 
@@ -78,38 +79,17 @@ public sealed record ClientIdentity(string User, string? Domain, AuthenticationM
     /// </summary>
     internal static ClientIdentity? OfPrincipal(string principal, WinRmServerOptions options)
     {
-        var at = principal.LastIndexOf('@');
-        if (at <= 0 || at == principal.Length - 1)
+        if (options.KerberosKey is not { Realm: var realm }
+            || options.Accounts.FirstOrDefault(
+                a => ClientAccounts.IsKerberosClient(principal, a, realm, options.NetBiosDomainName)) is not { } account)
         {
             return null;
         }
 
-        var (user, realm) = (principal[..at], principal[(at + 1)..]);
-        var isOwnRealm = Same(realm, options.KerberosKey?.Realm);
-        foreach (var candidate in options.Accounts)
-        {
-            var (accountUser, domain) = candidate.Domain.Length == 0
-                ? Split(candidate.UserName)
-                : (candidate.UserName, candidate.Domain);
-            if (domain.Length == 0 && accountUser.LastIndexOf('@') is > 0 and var separator)
-            {
-                (accountUser, domain) = (accountUser[..separator], accountUser[(separator + 1)..]);
-            }
-
-            if (Same(user, accountUser)
-                && (Same(realm, domain)
-                    || (isOwnRealm
-                        && (domain.Length == 0
-                            || Same(domain, options.NetBiosDomainName)
-                            || Same(domain, realm.Split('.')[0])))))
-            {
-                return new ClientIdentity(accountUser, realm, AuthenticationMethod.Kerberos);
-            }
-        }
-
-        return null;
-
-        static bool Same(string text, string? other) => text.Equals(other, StringComparison.OrdinalIgnoreCase);
+        // The client's name with a realm, as the account spells the user.
+        var at = principal.LastIndexOf('@');
+        var name = account.Domain.Length == 0 ? Split(account.UserName).User : account.UserName;
+        return new ClientIdentity(name[..at], principal[(at + 1)..], AuthenticationMethod.Kerberos);
     }
 
     /// <summary>A domain that either side leaves out matches any.</summary>

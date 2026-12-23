@@ -28,9 +28,9 @@ public sealed class WinRmServerOptions
     /// </summary>
     /// <remarks>
     /// A ticket is not enough: the client must also be one of <see cref="Accounts"/>, whose password Kerberos does not check.
-    /// The domain of the account is the realm of the client, or for clients of this service's realm its first label or
-    /// <see cref="NetBiosDomainName"/>. An account without a domain accepts this service's realm only: the user of that name in
-    /// a trusted realm is someone else.
+    /// The domain of the account is the realm of the client, or <see cref="NetBiosDomainName"/> for clients of this service's
+    /// realm. An account without a domain accepts this service's realm only: the user of that name in a trusted realm is
+    /// someone else. See <see cref="ClientAccounts"/>.
     /// </remarks>
     public KerberosServiceKey? KerberosKey { get; init; }
 

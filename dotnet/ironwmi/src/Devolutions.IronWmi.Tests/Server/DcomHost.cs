@@ -50,11 +50,20 @@ internal sealed class DcomHost : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _running;
 
-    public DcomHost(Repository? repository = null, int? maxObjects = null)
+    /// <param name="repository">The data; <see cref="CreateRepository"/> by default.</param>
+    /// <param name="maxObjects">The objects that clients may have.</param>
+    /// <param name="kerberosKey">For clients of Kerberos.</param>
+    /// <param name="account">The only account; <see cref="Account"/> by default.</param>
+    public DcomHost(
+        Repository? repository = null,
+        int? maxObjects = null,
+        KerberosServiceKey? kerberosKey = null,
+        NetworkCredential? account = null)
     {
         var options = new RpcServerOptions
         {
-            Accounts = [Account],
+            Accounts = [account ?? Account],
+            KerberosKey = kerberosKey,
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
             MinimumAuthLevel = AuthLevel.PacketIntegrity,
         };
