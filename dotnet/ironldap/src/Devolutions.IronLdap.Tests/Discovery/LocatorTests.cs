@@ -1,22 +1,29 @@
-using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
 using Devolutions.IronLdap.Tests.Client;
 using Devolutions.IronLdap.Tests.Server;
+using Devolutions.IronMeta.Core;
 using Xunit;
 
 namespace Devolutions.IronLdap.Tests.Discovery;
 
-/// <summary>Finding the domain controllers of a domain, and choosing one.</summary>
+/// <summary>
+/// Finding the domain controllers of a domain, and choosing one: servers in memory, and time limits that only a silent
+/// one reaches.
+/// </summary>
 public class LocatorTests
 {
     private const string Service = "_ldap._tcp.dc._msdcs.example.com";
     private const DomainControllerFlags Closest = DomainControllerFlags.ClosestSite | DomainControllerFlags.Writable;
 
+    /// <summary>Long enough for a busy computer: only a test that hangs gets there.</summary>
+    private static readonly TimeSpan Ample = TimeSpan.FromMinutes(5);
+
     private static readonly LdapClientOptions Options = new()
     {
+        ConnectTimeout = Ample,
         ServerName = "example.com",
         Authentication = TestServer.Simple,
         AllowCleartextPassword = true,
@@ -35,10 +42,9 @@ public class LocatorTests
             ClientSiteName = clientSite,
         };
 
-    private static TestServer Start(NetlogonResponse? ping) =>
-        TestServer.Start(new LdapServerOptions { Netlogon = ping });
+    private static LdapServer Server(NetlogonResponse? ping) => Server(new LdapServerOptions { Netlogon = ping });
 
-    private static IPEndPoint At(TestServer server) => new(IPAddress.Loopback, server.Port);
+    private static LdapServer Server(LdapServerOptions options) => new(TestServer.Directory(), options);
 
     [Fact]
     public async Task OrderOfTheControllers()
@@ -60,7 +66,7 @@ public class LocatorTests
                 Record("bad_name!.example.com"),
             ],
         };
-        var locator = new DomainControllerLocator { Resolver = resolver };
+        var locator = new DomainControllerLocator { Resolver = resolver, AttemptTimeout = Ample };
         var firsts = new Dictionary<string, int>();
         for (var i = 0; i < 2000; i++)
         {
@@ -90,30 +96,22 @@ public class LocatorTests
     [Fact]
     public async Task Failover()
     {
-        await using var other = Start(Ping("other.example.com") with { DnsDomainName = "example.org" });
-        await using var paused = Start(Ping("paused.example.com") with { IsPaused = true });
-        await using var readOnly = Start(Ping("ro.example.com", DomainControllerFlags.ClosestSite));
-        await using var plain = Start(null);
-        await using var good = Start(Ping("good.example.com"));
-        using var silent = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        silent.Start();
-        var servers = new Dictionary<string, IPEndPoint?>
+        var servers = new Dictionary<string, LdapServer?>
         {
             ["unreachable.example.com"] = null,
-            ["silent.example.com"] = (IPEndPoint)silent.LocalEndpoint,
-            ["other.example.com"] = At(other),
-            ["paused.example.com"] = At(paused),
-            ["ro.example.com"] = At(readOnly),
-            ["plain.example.com"] = At(plain),
-            ["good.example.com"] = At(good),
+            ["other.example.com"] = Server(Ping("other.example.com") with { DnsDomainName = "example.org" }),
+            ["paused.example.com"] = Server(Ping("paused.example.com") with { IsPaused = true }),
+            ["ro.example.com"] = Server(Ping("ro.example.com", DomainControllerFlags.ClosestSite)),
+            ["plain.example.com"] = Server((NetlogonResponse?)null),
+            ["good.example.com"] = Server(Ping("good.example.com")),
         };
-        var connector = new RecordingConnector((host, _) => servers[host]);
+        await using var connector = new MemoryConnector(host => servers[host]);
         var resolver = new Records { [Service] = [.. servers.Keys.Select((host, i) => Record(host, i))] };
         var locator = new DomainControllerLocator
         {
             Resolver = resolver,
             Required = DomainControllerFlags.Writable,
-            AttemptTimeout = TimeSpan.FromSeconds(5),
+            AttemptTimeout = Ample,
         };
         var options = Options with { Connector = connector };
         await using (var client = await locator.ConnectAsync(options))
@@ -133,7 +131,6 @@ public class LocatorTests
         var error = await Assert.ThrowsAsync<LdapServerNotFoundException>(() => locator.ConnectAsync(options));
         Assert.Equal(servers.Keys.SkipLast(1), error.Failures.Select(failure => failure.Server));
         Assert.IsType<InvalidOperationException>(error.Failures[0].Error);
-        Assert.IsType<TimeoutException>(error.Failures[1].Error);
         Assert.Contains("ro.example.com: the domain controller is not Writable",
             error.Message, StringComparison.Ordinal);
         Assert.Empty((await Assert.ThrowsAsync<LdapServerNotFoundException>(
@@ -143,15 +140,30 @@ public class LocatorTests
         await Assert.ThrowsAsync<ArgumentException>(() => locator.ConnectAsync(options with { Host = "10.0.0.1" }));
     }
 
+    /// <summary>A server that says nothing has its own time only: the next one is tried after it.</summary>
+    [Fact]
+    public async Task SilentServers()
+    {
+        await using var connector = new MemoryConnector(_ => null) { IsSilent = true };
+        var locator = new DomainControllerLocator
+        {
+            Resolver = new Records { [Service] = [Record("dc1.example.com"), Record("dc2.example.com", 1)] },
+            AttemptTimeout = TimeSpan.FromMilliseconds(100),
+        };
+        var error = await Assert.ThrowsAsync<LdapServerNotFoundException>(
+            () => locator.ConnectAsync(Options with { Connector = connector }));
+        Assert.Equal(["dc1.example.com:389", "dc2.example.com:389"], connector.Calls);
+        Assert.All(error.Failures, failure => Assert.IsType<TimeoutException>(failure.Error));
+    }
+
     /// <summary>A wrong password goes to one controller: several would lock the account out.</summary>
     [Fact]
     public async Task RefusedPasswordEndsTheSearch()
     {
-        await using var first = Start(Ping("dc1.example.com"));
-        await using var second = Start(Ping("dc2.example.com"));
-        var connector = new RecordingConnector((host, _) => At(host[2] == '1' ? first : second));
+        await using var connector = new MemoryConnector(host => Server(Ping(host)));
         var locator = new DomainControllerLocator
         {
+            AttemptTimeout = Ample,
             Resolver = new Records { [Service] = [Record("dc1.example.com"), Record("dc2.example.com", 1)] },
         };
         var options = Options with
@@ -168,13 +180,12 @@ public class LocatorTests
     public async Task RefusedCertificateEndsTheSearch()
     {
         using var certificates = new Certificates();
-        await using var server = TestServer.Start(new LdapServerOptions
+        var server = Server(new LdapServerOptions
         {
             Netlogon = Ping("dc1.example.com"),
             Certificate = certificates.IssueServer("dc1.example.com"),
         });
-        var port = server.Listen(isLdaps: true);
-        var connector = new RecordingConnector((_, _) => new IPEndPoint(IPAddress.Loopback, port));
+        await using var connector = new MemoryConnector(_ => server);
         var shown = new List<string>();
         var locator = new DomainControllerLocator
         {
@@ -208,18 +219,18 @@ public class LocatorTests
     public async Task ClosestSite()
     {
         const string SiteService = "_ldap._tcp.Here._sites.dc._msdcs.example.com";
-        await using var far = Start(Ping("far.example.com", DomainControllerFlags.Writable));
-        await using var near = Start(Ping("near.example.com"));
+        var far = Server(Ping("far.example.com", DomainControllerFlags.Writable));
+        var near = Server(Ping("near.example.com"));
         var reachable = new HashSet<string> { "far.example.com", "near.example.com" };
-        var connector = new RecordingConnector(
-            (host, _) => reachable.Contains(host) ? At(host[0] == 'f' ? far : near) : null);
+        await using var connector = new MemoryConnector(
+            host => reachable.Contains(host) ? host[0] == 'f' ? far : near : null);
         var options = Options with { Connector = connector };
         var resolver = new Records
         {
             [Service] = [Record("far.example.com"), Record("near.example.com", 1)],
             [SiteService] = [Record("near.example.com")],
         };
-        var locator = new DomainControllerLocator { Resolver = resolver };
+        var locator = new DomainControllerLocator { Resolver = resolver, AttemptTimeout = Ample };
         async Task<string> HostAsync(DomainControllerLocator of)
         {
             connector.Calls.Clear();
@@ -232,7 +243,12 @@ public class LocatorTests
         Assert.Equal(["far.example.com:389", "near.example.com:389"], connector.Calls);
 
         // Given the site, it goes there first.
-        Assert.Equal("near.example.com", await HostAsync(new() { Resolver = resolver, SiteName = "Here" }));
+        Assert.Equal("near.example.com", await HostAsync(new()
+        {
+            Resolver = resolver,
+            SiteName = "Here",
+            AttemptTimeout = Ample,
+        }));
         Assert.Equal(["near.example.com:389"], connector.Calls);
 
         // Without a controller there, or if DNS fails, the first one does.
@@ -252,12 +268,13 @@ public class LocatorTests
         using var certificates = new Certificates();
         LdapServerOptions Of(string host, string certificate, DomainControllerFlags flags) =>
             new() { Netlogon = Ping(host, flags), Certificate = certificates.IssueServer(certificate) };
-        await using var far = TestServer.Start(
+        var far = Server(
             Of("far.example.com", "far.example.com", DomainControllerFlags.Writable));
-        await using var near = TestServer.Start(Of("near.example.com", "other.example.com", Closest));
-        var connector = new RecordingConnector((host, _) => At(host[0] == 'f' ? far : near));
+        var near = Server(Of("near.example.com", "other.example.com", Closest));
+        await using var connector = new MemoryConnector(host => host[0] == 'f' ? far : near);
         var locator = new DomainControllerLocator
         {
+            AttemptTimeout = Ample,
             Resolver = new Records
             {
                 [Service] = [Record("far.example.com")],
@@ -284,7 +301,7 @@ public class LocatorTests
             [Service] = [Record("dc.example.com")],
             [SiteService] = [Record("near.example.com")],
         };
-        var locator = new DomainControllerLocator { Resolver = resolver };
+        var locator = new DomainControllerLocator { Resolver = resolver, AttemptTimeout = Ample };
         resolver.Failing.Add(SiteService);
         Assert.Equal(["dc.example.com"], await locator.FindAsync("example.com", "Here"));
         resolver.Failing.Add(Service);
@@ -301,9 +318,9 @@ public class LocatorTests
     [Fact]
     public async Task ListOfServers()
     {
-        await using var server = Start(null);
-        var connector = new RecordingConnector((host, _) => host == "b" ? At(server) : null);
-        await using var client = await new DomainControllerLocator().ConnectAsync(
+        var server = Server((NetlogonResponse?)null);
+        await using var connector = new MemoryConnector(host => host == "b" ? server : null);
+        await using var client = await new DomainControllerLocator { AttemptTimeout = Ample }.ConnectAsync(
             Options with { Connector = connector, Port = 1389 },
             ["a", "b", "c"]);
         Assert.NotEmpty(await client.WhoAmIAsync());
@@ -314,12 +331,13 @@ public class LocatorTests
     [Fact]
     public async Task ReferralToADomain()
     {
-        await using var server = Start(Ping("dc.child.example.com") with { DnsDomainName = "child.example.com" });
-        var connector = new RecordingConnector((_, _) => At(server));
+        var server = Server(Ping("dc.child.example.com") with { DnsDomainName = "child.example.com" });
+        await using var connector = new MemoryConnector(_ => server);
         await using var follower = new ReferralFollower(Options with { Connector = connector })
         {
             Locator = new DomainControllerLocator
             {
+                AttemptTimeout = Ample,
                 Resolver = new Records
                 {
                     ["_ldap._tcp.dc._msdcs.child.example.com"] =
@@ -342,5 +360,49 @@ public class LocatorTests
             Failing.Contains(name)
                 ? throw new IOException("DNS does not answer")
                 : ValueTask.FromResult<IReadOnlyList<SrvRecord>>(this.GetValueOrDefault(name, []));
+    }
+
+    /// <summary>
+    /// Connects to servers in memory, with TLS from the start on port 636, and records where the client wanted to go.
+    /// </summary>
+    private sealed class MemoryConnector(Func<string, LdapServer?> map) : IStreamConnector, IAsyncDisposable
+    {
+        private readonly CancellationTokenSource _stop = new();
+        private readonly List<Task> _serving = [];
+
+        public List<string> Calls { get; } = [];
+
+        /// <summary>Connections open, and nobody answers.</summary>
+        public bool IsSilent { get; init; }
+
+        public ValueTask<ConnectedStream> ConnectAsync(
+            string host, int port, CancellationToken cancellationToken = default)
+        {
+            Calls.Add($"{host}:{port}");
+            var (client, end) = Duplex.Create();
+            if (!IsSilent)
+            {
+                // The error of an application's own tunnel, of a type the client does not know.
+                var server = map(host) ?? throw new InvalidOperationException($"the gateway cannot reach {host}");
+                _serving.Add(server.ServeAsync(end, port == 636, _stop.Token));
+            }
+
+            return ValueTask.FromResult(new ConnectedStream(client));
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            try
+            {
+                await Task.WhenAll(_serving).WaitAsync(Ample);
+            }
+            catch (Exception e) when (e is OperationCanceledException or IOException or AuthenticationException)
+            {
+                // Stopped, or the client left, or refused the certificate.
+            }
+
+            _stop.Dispose();
+        }
     }
 }
