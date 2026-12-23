@@ -41,9 +41,11 @@ sha2 = "0.11"
 # The system SSPI library, to log in as the current user.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Credentials",
     "Win32_System_Rpc",
+    "Win32_System_Threading",
 ] }
 
 [lints]

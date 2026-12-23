@@ -7,7 +7,8 @@
 //! `Kerberos` (`GSSAPI`) and raw NTLM messages with `NTLM` (Sicily), and protects the messages after the bind with
 //! `EncryptMessage` and `DecryptMessage`.
 //!
-//! Credentials handles are shared by all the contexts of one identity: acquiring explicit credentials for a user
+//! Credentials handles are shared by all the contexts of one identity, which for the current user is the logon session
+//! of the thread, as a process may impersonate several users: acquiring explicit credentials for a user
 //! while another context of that user is between rounds makes that context fail with `SEC_E_INVALID_TOKEN`.
 
 #![expect(unsafe_code, reason = "calls into secur32.dll")]
@@ -18,7 +19,8 @@ use std::hash::RandomState;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED, SEC_I_CONTINUE_NEEDED,
+    CloseHandle, ERROR_NO_TOKEN, GetLastError, HANDLE, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED,
+    SEC_I_CONTINUE_NEEDED,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, CompleteAuthToken, DecryptMessage, DeleteSecurityContext, EncryptMessage,
@@ -29,7 +31,9 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_Sizes,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
 use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
 use crate::config::Credentials;
 use crate::{ConnectorError, ConnectorResult};
@@ -278,6 +282,61 @@ impl Drop for SystemContext {
     }
 }
 
+/// The logon session of the calling thread's user, or of the process when the thread does not impersonate anyone. Two
+/// sessions of one user can have different credentials for the network.
+///
+/// Windows does not use the number of a session again before it restarts, and a token keeps its session: what is kept
+/// under the number of a session that ended is out of reach of every other.
+pub(crate) fn current_logon() -> ConnectorResult<u64> {
+    struct Token(HANDLE);
+    impl Drop for Token {
+        fn drop(&mut self) {
+            // SAFETY: the handle is open, and closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    fn last_error(function: &'static str) -> ConnectorError {
+        ConnectorError::config(format!("{function}: {}", std::io::Error::last_os_error()))
+    }
+
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: no arguments; a pseudo handle, which needs no closing.
+    let thread = unsafe { GetCurrentThread() };
+    // SAFETY: `handle` is valid for the call. The process opens the token (1), as the impersonated user may not be
+    // allowed to.
+    if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut handle) } == 0 {
+        // SAFETY: no pointers.
+        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
+            return Err(last_error("OpenThreadToken"));
+        }
+        // SAFETY: no arguments; a pseudo handle, which needs no closing.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `handle` is valid for the call.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+    }
+    let token = Token(handle);
+
+    let mut statistics = TOKEN_STATISTICS::default();
+    let mut len = 0u32;
+    // SAFETY: the buffer is a TOKEN_STATISTICS, as large as the size says.
+    let read = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenStatistics,
+            ptr::from_mut(&mut statistics).cast(),
+            len_u32(size_of::<TOKEN_STATISTICS>())?,
+            &mut len,
+        )
+    };
+    if read == 0 {
+        return Err(last_error("GetTokenInformation"));
+    }
+    let id = statistics.AuthenticationId;
+    Ok(u64::from(id.HighPart.cast_unsigned()) << 32 | u64::from(id.LowPart))
+}
+
 /// Package and identity a credentials handle was acquired for. A keyed hash of the password is part of it, so
 /// that a changed password gets new credentials without keeping the password in the table.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -286,8 +345,8 @@ struct CredentialsKey {
     user: Vec<u16>,
     domain: Vec<u16>,
     password_hash: u64,
-    /// `false` for the current user's credentials.
-    explicit: bool,
+    /// The logon session for the current user's credentials: another thread may run as another user.
+    logon: Option<u64>,
 }
 
 struct CredentialsEntry {
@@ -324,7 +383,7 @@ impl SharedCredentials {
             } else {
                 0
             },
-            explicit,
+            logon: if explicit { None } else { Some(current_logon()?) },
         };
 
         let mut table = CREDENTIALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -367,11 +426,8 @@ fn acquire_credentials_handle(key: &CredentialsKey, password: &str) -> Connector
     // SSPI takes mutable pointers to the identity strings but copies them; these copies keep that sound.
     let mut user = key.user.clone();
     let mut domain = key.domain.clone();
-    let mut password = if key.explicit {
-        wide_no_nul(password)
-    } else {
-        Vec::new()
-    };
+    let explicit = key.logon.is_none();
+    let mut password = if explicit { wide_no_nul(password) } else { Vec::new() };
     let identity = SEC_WINNT_AUTH_IDENTITY_W {
         User: user.as_mut_ptr(),
         UserLength: len_u32(user.len())?,
@@ -381,7 +437,7 @@ fn acquire_credentials_handle(key: &CredentialsKey, password: &str) -> Connector
         PasswordLength: len_u32(password.len())?,
         Flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
     };
-    let auth_data = if key.explicit {
+    let auth_data = if explicit {
         ptr::from_ref(&identity).cast()
     } else {
         ptr::null()
@@ -441,4 +497,53 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn wide_no_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::Security::{ImpersonateAnonymousToken, RevertToSelf};
+
+    use super::*;
+
+    fn context(credentials: &Credentials) -> ConnectorResult<SystemContext> {
+        SystemContext::new(credentials, "NTLM", "ldap/dc.example.com", false, None)
+    }
+
+    /// Runs `f` as the anonymous user, whom any process may impersonate.
+    fn as_anonymous<T>(f: impl FnOnce() -> T) -> T {
+        // SAFETY: no arguments.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the pseudo handle of this thread.
+        assert_ne!(unsafe { ImpersonateAnonymousToken(thread) }, 0);
+        let result = f();
+        // SAFETY: no arguments.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        result
+    }
+
+    #[test]
+    fn credentials_belong_to_one_user() {
+        let current = Credentials::current_user();
+        let first = context(&current).unwrap();
+        assert!(first.credentials.key == context(&current).unwrap().credentials.key);
+        let logon = current_logon().unwrap();
+        assert_eq!(first.credentials.key.logon, Some(logon));
+
+        as_anonymous(|| {
+            assert_ne!(current_logon().unwrap(), logon);
+            // Windows may have no credentials for them: what matters is that they do not get those of the others.
+            if let Ok(other) = context(&current) {
+                assert!(first.credentials.key != other.credentials.key);
+                let handles = [&first, &other].map(|c| (c.credentials.handle.dwLower, c.credentials.handle.dwUpper));
+                assert_ne!(handles[0], handles[1]);
+            }
+        });
+        assert_eq!(current_logon().unwrap(), logon);
+
+        // Given credentials are the same whoever the thread runs as.
+        let given = Credentials::new("alice", "x").with_backend(crate::SspiBackend::System);
+        let first = context(&given).unwrap();
+        assert!(first.credentials.key.logon.is_none());
+        as_anonymous(|| assert!(context(&given).unwrap().credentials.key == first.credentials.key));
+    }
 }
