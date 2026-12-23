@@ -80,8 +80,29 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | `picky-krb` | the messages in `Kerberos/` |
 | `src/kerberos/client`, `src/kerberos/server` | `Kerberos/KerberosClient.cs`, `Kerberos/KdcSession.cs`, `Kerberos/KerberosServer.cs` |
 | `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosProtection.cs` |
+| `src/credssp` | `CredSsp/`, `Devolutions.IronSspi/CredSspStream.cs` |
 | `crates/kdc` | `Devolutions.IronSspi.KdcServer/` |
 | `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
+
+## CredSSP
+
+It is no `ISecurityContext`: it has one, of any library, and ends with it. What follows on the connection is protected by TLS alone.
+
+```text
+CredSspStream              over an SslStream, one message in one record     Devolutions.IronSspi
+   |
+CredSspClient, CredSspServer    the order of the messages                   Devolutions.IronSspi.Core/CredSsp
+   |-- TlsBinding               the versions, and the proofs of the public key, encrypted with the context
+   |-- TsRequest                the messages (MS-CSSP 2.2.1)
+   |-- TsCredentials            the account (2.2.1.2)
+   `-- LogonStatus              why a server refuses
+```
+
+- The client sends the account only once the server has proved, with the keys of the authentication, that the public key in the TLS
+  session is its own. The proofs of the two sides differ, so that none can be sent back.
+- Whatever fails ends the exchange for good. `CredSspServer.Refusal` is then the message for the client.
+- The version must stay the one of the first message, or somebody has changed it.
+- A message has at most 128 KiB, which `CredSspMessage` checks before anything is read for it.
 
 ## Windows' own SSPI
 
@@ -141,5 +162,9 @@ it and against the server of sspi-rs, and `LiveTests` against Windows. `KdcServe
 build each request by hand, to be wrong in one place. `UserToUserTests` runs against that KDC, and against the clients of sspi-rs
 and of Windows through `SspiPeer`, which calls their functions with a flag that the shared options do not have. The server of
 sspi-rs cannot take part, as its C functions have no way to give it an account and a KDC, nor can that of Windows on a computer out
-of the domain. The vectors are those of the RFCs, and a message of Windows
-from the tests of sspi-rs.
+of the domain. The vectors are those of the RFCs, and a message of Windows from the tests of sspi-rs.
+
+`CredSsp/` has both sides of CredSSP over TLS in memory (`TlsPair`), then peers that cheat, with an authentication that protects
+nothing. The clients of sspi-rs and of Windows, which have the TLS session in their own package, log on to our server through
+`SspiPeer`. Our client logs on to the server of sspi-rs in the test server of `ironwmi` (`IRONWMI_TEST_RUST_SERVER` names the
+program), and to Remote Desktop of the Windows machine that `IRONMETA_TEST_RDP` names, with the account of `LiveServer`.

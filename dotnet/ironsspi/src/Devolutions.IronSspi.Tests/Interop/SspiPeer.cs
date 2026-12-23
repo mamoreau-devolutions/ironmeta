@@ -12,11 +12,21 @@ namespace Devolutions.IronSspi.Tests.Interop;
 /// </summary>
 internal sealed unsafe class SspiPeer : IDisposable
 {
+    /// <summary>
+    /// The package that has TLS and the authentication in it, and gives the password: for a client only. Its tokens are
+    /// the records of TLS.
+    /// </summary>
+    internal const string CredSsp = "CREDSSP";
+
+    /// <summary><c>ISC_REQ_DELEGATE</c>, without which it does nothing.</summary>
+    internal const uint Delegate = 0x1;
+
     /// <summary><c>ISC_REQ_USE_SESSION_KEY</c> and <c>ASC_REQ_USE_SESSION_KEY</c>.</summary>
     internal const uint UseSessionKey = 0x20;
 
     // Mutual authentication, replays, sequence, confidentiality and memory that is allocated.
     private const uint ClientRequirements = 0x11E;
+    private const uint MutualAuthentication = 0x2;
     private const uint ClientIntegrity = 0x10000;
     private const uint ServerRequirements = 0x11C;
     private const uint ServerIntegrity = 0x20000;
@@ -28,6 +38,7 @@ internal sealed unsafe class SspiPeer : IDisposable
 
     private readonly nint _library;
     private readonly bool _isServer;
+    private readonly bool _isCredSsp;
     private readonly string _targetName;
     private readonly uint _requirements;
 
@@ -42,9 +53,15 @@ internal sealed unsafe class SspiPeer : IDisposable
             ? NativeLibrary.Load("secur32.dll")
             : NativeLibrary.Load("DevolutionsSspi", typeof(Devolutions.Sspi.Sspi).Assembly, null);
         _isServer = targetName is null;
+        _isCredSsp = package == CredSsp;
         _targetName = targetName ?? string.Empty;
         _requirements = requirements
             | (_isServer ? ServerRequirements | ServerIntegrity : ClientRequirements | ClientIntegrity);
+        if (_isCredSsp)
+        {
+            // Windows refuses NTLM then.
+            _requirements &= ~MutualAuthentication;
+        }
 
         const string packages = "kerberos";
         var acquire = (delegate* unmanaged<char*, char*, uint, void*, AuthIdentity*, void*, void*, SecHandle*, long*, uint>)
@@ -66,7 +83,26 @@ internal sealed unsafe class SspiPeer : IDisposable
                 PackageList = package == "Negotiate" ? list : null,
                 PackageListLength = package == "Negotiate" ? (uint)packages.Length : 0,
             };
-            Check(acquire(null, name, _isServer ? 1u : 2u, null, &identity, null, null, Credentials, null));
+
+            // With credentials for TLS besides: any certificate will do.
+            var tls = new SchannelCredential
+            {
+                Version = SchannelCredential.CurrentVersion,
+                Flags = SchannelCredential.ManualValidation | SchannelCredential.NoDefaultCredentials,
+            };
+            var old = new OldAuthIdentity
+            {
+                User = user,
+                UserLength = identity.UserLength,
+                Domain = domain,
+                DomainLength = identity.DomainLength,
+                Password = password,
+                PasswordLength = identity.PasswordLength,
+                Flags = AuthIdentity.Unicode,
+            };
+            var both = new CredSspCredential { Type = CredSspCredential.OldIdentity, Tls = &tls, Account = &old };
+            var data = _isCredSsp ? (AuthIdentity*)&both : &identity;
+            Check(acquire(null, name, _isServer ? 1u : 2u, null, data, null, null, Credentials, null));
         }
 
         if (kdc is not null)
@@ -96,8 +132,11 @@ internal sealed unsafe class SspiPeer : IDisposable
         fixed (byte* data = token.Span)
         fixed (char* target = _targetName)
         {
-            var input = new SecBuffer { Type = 2, Length = (uint)token.Length, Data = data };
-            var inputs = new SecBufferDescription { Count = 1, Buffers = &input };
+            // TLS needs an empty buffer besides, for what is left.
+            var input = stackalloc SecBuffer[2];
+            input[0] = new SecBuffer { Type = 2, Length = (uint)token.Length, Data = data };
+            input[1] = default;
+            var inputs = new SecBufferDescription { Count = _isCredSsp ? 2u : 1, Buffers = input };
             var given = token.IsEmpty ? null : &inputs;
             var old = isFirst ? null : Context;
             status = _isServer
@@ -206,4 +245,55 @@ internal sealed unsafe class SspiPeer : IDisposable
     private void Free(void* data) => _ = ((delegate* unmanaged<void*, uint>)Function("FreeContextBuffer"))(data);
 
     private void* Function(string name) => (void*)NativeLibrary.GetExport(_library, name);
+
+    /// <summary><c>CREDSSP_CRED</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CredSspCredential
+    {
+        /// <summary>
+        /// <c>CredsspSubmitBufferBothOld</c>, the only one that sspi-rs takes a password in clear with.
+        /// </summary>
+        internal const int OldIdentity = 51;
+
+        internal int Type;
+        internal SchannelCredential* Tls;
+        internal OldAuthIdentity* Account;
+    }
+
+    /// <summary><c>SEC_WINNT_AUTH_IDENTITY_W</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OldAuthIdentity
+    {
+        internal char* User;
+        internal uint UserLength;
+        internal char* Domain;
+        internal uint DomainLength;
+        internal char* Password;
+        internal uint PasswordLength;
+        internal uint Flags;
+    }
+
+    /// <summary><c>SCHANNEL_CRED</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchannelCredential
+    {
+        internal const uint CurrentVersion = 4;
+        internal const uint ManualValidation = 0x8;
+        internal const uint NoDefaultCredentials = 0x10;
+
+        internal uint Version;
+        internal uint CertificateCount;
+        internal void* Certificates;
+        internal void* RootStore;
+        internal uint MapperCount;
+        internal void* Mappers;
+        internal uint AlgorithmCount;
+        internal void* Algorithms;
+        internal uint EnabledProtocols;
+        internal uint MinimumCipherStrength;
+        internal uint MaximumCipherStrength;
+        internal uint SessionLifespan;
+        internal uint Flags;
+        internal uint CredentialFormat;
+    }
 }

@@ -6,6 +6,8 @@ namespace Devolutions.IronSspi;
 /// <summary>The failures that a peer can cause, with the status that SSPI has for them.</summary>
 internal static class SspiError
 {
+    internal const uint UnsupportedStatus = 0x80090302;
+
     private const uint InvalidTokenStatus = 0x80090308;
     private const uint LogonDeniedStatus = 0x8009030C;
     private const uint MessageAlteredStatus = 0x8009030F;
@@ -31,6 +33,9 @@ internal static class SspiError
     internal static SecurityContextException BadBindings(string message) =>
         new(SecurityError.BadChannelBinding, message, BadBindingsStatus);
 
+    internal static SecurityContextException Unsupported(string message) =>
+        new(SecurityError.Other, message, UnsupportedStatus);
+
     internal static SecurityContextException DowngradeDetected() => new(
         SecurityError.InvalidToken,
         "the server changed the mechanism without protecting the negotiation",
@@ -49,6 +54,18 @@ internal static class SspiError
 
     internal static SecurityContextException MutualAuthenticationFailed() =>
         new(SecurityError.Other, "the server failed to authenticate itself", MutualAuthenticationFailedStatus);
+
+    /// <summary>What the status of a peer means.</summary>
+    internal static SecurityError OfStatus(uint status) => status switch
+    {
+        InvalidTokenStatus => SecurityError.InvalidToken,
+        LogonDeniedStatus or UnknownCredentialsStatus => SecurityError.LogonDenied,
+        MessageAlteredStatus => SecurityError.MessageAltered,
+        BadBindingsStatus => SecurityError.BadChannelBinding,
+        NoAuthorityStatus => SecurityError.NoAuthority,
+        TimeSkewStatus => SecurityError.TimeSkew,
+        _ => SecurityError.Other,
+    };
 
     /// <summary>
     /// Whether SPNEGO goes on without Kerberos after this failure of it: there is no KDC, its clock is too far, or it

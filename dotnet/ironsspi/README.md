@@ -38,7 +38,8 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | Negotiate (SPNEGO) with NTLM | done | done |
 | Kerberos, alone and in Negotiate | done, with a password | done, with the key of the service |
 | User-to-user Kerberos | done | done, with the account of the service and its KDC |
-| CredSSP, PKINIT, PKU2U | planned | planned |
+| CredSSP, with a password or no account | done | done |
+| PKINIT (smart cards), PKU2U | planned | planned |
 
 What is not there is a `NotSupportedException` when the context is created, such as delegation with the port.
 
@@ -98,6 +99,31 @@ using var client = IronSspiSecurityContextFactory.Instance.CreateClient(
     options, new KerberosClientOptions { UserToUser = true });
 ```
 
+## CredSSP
+
+CredSSP (MS-CSSP) authenticates inside a TLS session, proves that both sides are in the same one, and then gives the user's
+password to the server: Remote Desktop has it, and WinRM. `CredSspStream` runs either side over an `SslStream`, with any
+`ISecurityContext` of either library for the authentication:
+
+```csharp
+// After the TLS handshake, whose check of the certificate may accept any: the exchange proves the server's key.
+using var security = IronSspiSecurityContextFactory.Instance.CreateClient(options);
+await CredSspStream.AuthenticateAsClientAsync(tls, security, account, cancellationToken);
+// When PROTOCOL_HYBRID_EX was agreed on:
+var authorization = await CredSspStream.ReadAuthorizationAsync(tls, cancellationToken);
+```
+
+- `CredSspClient` and `CredSspServer` are the same without I/O, for a protocol that carries the messages in another way, as WinRM
+  does. `CredSspMessage` tells where a message ends.
+- The versions are 5 and 6, whose proof of the public key is a hash with a random number of the client (CVE-2018-0886). A peer with
+  an older one, a Windows without the updates of 2018, is refused.
+- The server gets the account that the client passes for that, which need not be that of the authentication, or none (Restricted
+  Admin). An NT hash is refused there, as the server would take it for the password.
+- A server that refuses the client says why with an `NTSTATUS`, as Windows does; `SecurityContextException.Status` has it on the
+  client's side. A wrong password and an unknown user look the same.
+- The limit for the time is the caller's, with the `CancellationToken`.
+- Smart cards as the credentials come with PKINIT. Those of Remote Credential Guard are refused.
+
 ## The KDC
 
 `KeyDistributionCenter` answers the requests of the users with their passwords, and gives them tickets for the services that it is
@@ -106,7 +132,9 @@ is no domain controller: it has AES with HMAC-SHA-1 only, one realm, tickets of 
 
 Not decided yet:
 
-- Remote Credential Guard and DPAPI-NG (`crates/dpapi*`).
+- Remote Credential Guard: CredSSP that gives the server tickets instead of the password.
+- DPAPI-NG (`crates/dpapi*`), which `Devolutions.IronMeta.Security` has.
+- Kerberos through the server (IAKERB), for a client that reaches no KDC.
 
 The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard`) are left out.
 
@@ -126,6 +154,8 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
 - The DCE style implies encryption, in NTLM.
 - A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with the
   iterations that the KDC tells, from the usual number up to a million.
+- CredSSP takes its messages apart strictly, except for fields of later versions. Its refusals have the codes of Windows, and it
+  works with servers whose certificate has a key on an elliptic curve too.
 - The messages of its peer must follow one another without a gap, from the number that the peer announced: sspi-rs leaves that to
   its caller.
 
