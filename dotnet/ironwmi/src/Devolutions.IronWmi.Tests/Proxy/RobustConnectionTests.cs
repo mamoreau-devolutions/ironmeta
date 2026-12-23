@@ -113,7 +113,9 @@ public class RobustConnectionTests
             Assert.Equal(number, await CallAsync(transport));
         }
 
-        Assert.Equal((0, 4, 5), (network.Losses, counter.Calls, network.Connections));
+        // The first connection, one for each loss, and one after "2": the client does not use the one again that brought a
+        // repeated answer, or the server would forget the request, and run it again if the lost one still arrives.
+        Assert.Equal((0, 4, 6), (network.Losses, counter.Calls, network.Connections));
     }
 
     /// <summary>It could run twice.</summary>

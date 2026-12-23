@@ -152,6 +152,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
                     throw;
                 }
 
+                // Not used again: with the next request on it, the server would forget this one, and then run the lost
+                // original if that still arrives.
+                await CloseAsync().ConfigureAwait(false);
                 return answer;
             }
         }

@@ -18,17 +18,25 @@ public partial class LateRequestTests
     [GeneratedRegex("OperationID[^>]*mustUnderstand=\"true\"")]
     private static partial Regex Repeated();
 
+    /// <param name="action">What the late request does.</param>
+    /// <param name="forgets">
+    /// Whether the server does no more than the specification asks, as that of Windows: it forgets a request with the next one on
+    /// its connection. Then it is for the client not to send one there.
+    /// </param>
     [Theory]
-    [InlineData("Send")]
-    [InlineData("Receive")]
-    [InlineData("Command")]
-    public async Task Late_request_does_not_run_again(string action)
+    [InlineData("Send", false)]
+    [InlineData("Receive", false)]
+    [InlineData("Command", false)]
+    [InlineData("Send", true)]
+    [InlineData("Receive", true)]
+    public async Task Late_request_does_not_run_again(string action, bool forgets)
     {
         var runs = new ConcurrentDictionary<string, int>();
         var isOpen = false;
         var late = new LateRequest(
             r => Volatile.Read(ref isOpen) && r.Contains($"windows/shell/{action}<", StringComparison.Ordinal),
-            r => !Repeated().IsMatch(r));
+            r => Repeated().IsMatch(r),
+            forgets);
         await using var server = new TestShellServer(() => new SimulatedPowerShell(async (pipeline, cancellationToken) =>
         {
             runs.AddOrUpdate(pipeline.Text, 1, (_, n) => n + 1);
@@ -71,13 +79,22 @@ public partial class LateRequestTests
 
 /// <summary>Loses the connection of the first request it chooses, and gives that request to the server later.</summary>
 /// <param name="isLate">Chooses the request.</param>
-/// <param name="isNext">Whether a later request is another one, not the same again.</param>
-internal sealed class LateRequest(Func<string, bool> isLate, Func<string, bool> isNext)
+/// <param name="isRepeated">Whether a later request is the same again, not another one.</param>
+/// <param name="forgets">
+/// Whether the server no longer knows the late request if another one came over the connection that had its repetition: it then
+/// gets it with another number.
+/// </param>
+internal sealed partial class LateRequest(Func<string, bool> isLate, Func<string, bool> isRepeated, bool forgets)
 {
+    [GeneratedRegex("(?<=OperationID[^>]*>uuid:)[0-9A-Fa-f-]{36}")]
+    private static partial Regex Number();
+
     private readonly object _gate = new();
     private (Stream Stream, byte[] Request)? _held;
     private bool _wasHeld;
     private int _next;
+    private Stream? _last;
+    private bool _isForgotten;
 
     public bool IsDelivered { get; private set; }
 
@@ -101,17 +118,36 @@ internal sealed class LateRequest(Func<string, bool> isLate, Func<string, bool> 
     }
 
     /// <summary>With the second request after the answer, the server knows that the client has it.</summary>
-    private async Task DeliverAsync(string text)
+    private async Task DeliverAsync(Stream stream, string text)
     {
         (Stream Stream, byte[] Request) held;
         lock (_gate)
         {
-            if (_held is not { } waiting || !isNext(text) || ++_next < 2)
+            if (_held is not { } waiting)
+            {
+                return;
+            }
+
+            if (isRepeated(text))
+            {
+                _last = stream;
+                return;
+            }
+
+            _isForgotten |= stream == _last;
+            if (++_next < 2)
             {
                 return;
             }
 
             (held, _held) = (waiting, null);
+        }
+
+        if (forgets && _isForgotten)
+        {
+            var request = Encoding.UTF8.GetString(held.Request);
+            Assert.Matches(Number(), request);
+            held.Request = Encoding.UTF8.GetBytes(Number().Replace(request, Guid.NewGuid().ToString("D")));
         }
 
         await held.Stream.WriteAsync(held.Request);
@@ -187,7 +223,7 @@ internal sealed class LateRequest(Func<string, bool> isLate, Func<string, bool> 
                 return;
             }
 
-            await late.DeliverAsync(text);
+            await late.DeliverAsync(inner, text);
             await inner.WriteAsync(buffer, cancellationToken);
         }
 
