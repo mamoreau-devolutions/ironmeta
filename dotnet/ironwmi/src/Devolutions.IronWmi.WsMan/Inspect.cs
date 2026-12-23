@@ -159,9 +159,9 @@ public static class Inspect
         }
     }
 
-    private static string Local(string name) => name[(name.LastIndexOf(':') + 1)..];
+    internal static string Local(string name) => name[(name.LastIndexOf(':') + 1)..];
 
-    private enum TokenKind
+    internal enum TokenKind
     {
         Start,
         Empty,
@@ -171,7 +171,7 @@ public static class Inspect
         Error,
     }
 
-    private readonly record struct Token(TokenKind Kind, string Name = "");
+    internal readonly record struct Token(TokenKind Kind, string Name = "");
 
     /// <summary>
     /// A forward-only reader of XML markup that tells where each token starts and ends, as <see cref="ReplaceText"/>
@@ -179,7 +179,7 @@ public static class Inspect
     /// processing instructions skipped over. A document type declaration is refused, as <see cref="Xml.Parse"/> refuses
     /// it.
     /// </summary>
-    private sealed class Tokenizer
+    internal sealed class Tokenizer
     {
         private readonly string _document;
         private readonly Stack<string> _open = new();

@@ -15,7 +15,7 @@ public interface IWinRmService
 
 /// <summary>
 /// The requests of one authenticated connection, one at a time. Disposed when the connection ends, or when its client
-/// authenticates again.
+/// authenticates again; with <see cref="WinRmServerOptions.RobustConnections"/>, once the request under way is answered.
 /// </summary>
 public interface IWinRmSession : IAsyncDisposable
 {
@@ -23,8 +23,14 @@ public interface IWinRmSession : IAsyncDisposable
     /// The envelope that answers <paramref name="envelope"/>. A SOAP fault is an answer too: it goes with HTTP status 500.
     /// An exception is answered with a <c>w:InternalError</c> fault, without its message.
     /// </summary>
-    /// <remarks>It may take any time: no timeout of the server applies meanwhile.</remarks>
+    /// <remarks>
+    /// It may take any time: no timeout of the server applies meanwhile. The envelope has no <c>OperationID</c> or
+    /// <c>SequenceId</c>: the server sees to them.
+    /// </remarks>
     /// <param name="envelope">The request, as text whatever its encoding was.</param>
-    /// <param name="cancellationToken">Canceled when the client closes the connection, or when the server stops.</param>
+    /// <param name="cancellationToken">
+    /// Canceled when the client closes the connection, or when the server stops. With
+    /// <see cref="WinRmServerOptions.RobustConnections"/>, once the client did not come back in time.
+    /// </param>
     Task<string> RespondAsync(string envelope, CancellationToken cancellationToken);
 }

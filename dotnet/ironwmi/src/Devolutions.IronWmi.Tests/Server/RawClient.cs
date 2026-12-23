@@ -76,6 +76,30 @@ internal sealed class RawClient(Stream stream) : IAsyncDisposable
         return new(int.Parse(lines[0].Split(' ')[1], CultureInfo.InvariantCulture), headers, body);
     }
 
+    /// <summary>The next chunk of a response, after its head when it is the first one.</summary>
+    public async Task<(string Head, string Chunk)> ReceiveChunkAsync(bool hasHead = true)
+    {
+        using var limit = new CancellationTokenSource(Limit);
+        var head = hasHead ? await LineAsync("\r\n\r\n") : "";
+        var length = int.Parse(await LineAsync("\r\n"), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        var chunk = new byte[length + 2];
+        await stream.ReadExactlyAsync(chunk, limit.Token);
+        return (head, Encoding.UTF8.GetString(chunk, 0, length));
+
+        async Task<string> LineAsync(string end)
+        {
+            var line = new StringBuilder();
+            var octet = new byte[1];
+            while (!line.ToString().EndsWith(end, StringComparison.Ordinal))
+            {
+                await stream.ReadExactlyAsync(octet, limit.Token);
+                line.Append((char)octet[0]);
+            }
+
+            return line.ToString()[..^2];
+        }
+    }
+
     public async Task<RawResponse> ExchangeAsync(byte[] body, params string[] fields)
     {
         await SendAsync(body, fields);

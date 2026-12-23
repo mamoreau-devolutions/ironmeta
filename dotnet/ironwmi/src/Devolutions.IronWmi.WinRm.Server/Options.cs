@@ -80,6 +80,20 @@ public sealed class WinRmServerOptions
     /// <summary>Closes a connection after this many messages; null for no limit.</summary>
     public int? RequestsPerConnection { get; init; }
 
+    /// <summary>
+    /// Has the requests whose client gives them an <c>OperationID</c>, as Windows' does, go on when their connection is lost, and
+    /// keeps the answers for that client for 3 minutes and 15 seconds, as Windows does (robust connections, [MS-WSMV]
+    /// 3.1.4.1.39). Otherwise a request ends with its connection, and clients are not told anything else.
+    /// </summary>
+    /// <remarks>
+    /// The connections of one <see cref="WinRmServer"/> share the answers. A request ends when the token of the connection that
+    /// it came by is canceled.
+    /// </remarks>
+    public bool RobustConnections { get; init; }
+
+    /// <summary>The clock of <see cref="RobustConnections"/>.</summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
     /// <summary>The largest request body, in bytes.</summary>
     public int MaxRequestSize { get; init; } = 16 * 1024 * 1024;
 
@@ -93,6 +107,7 @@ public sealed class WinRmServerOptions
     {
         ArgumentNullException.ThrowIfNull(Accounts);
         ArgumentNullException.ThrowIfNull(SecurityContextFactory);
+        ArgumentNullException.ThrowIfNull(TimeProvider);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxRequestSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxRequestSize, 1024 * 1024 * 1024);
         if (RequestsPerConnection is { } requests)

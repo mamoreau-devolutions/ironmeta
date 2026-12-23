@@ -351,7 +351,7 @@ internal sealed class Connection : IAsyncDisposable
         throw WinRmException.Protocol("the authentication did not complete");
     }
 
-    /// <summary>Sends an envelope and returns that of the response.</summary>
+    /// <summary>Sends an envelope and returns that of the response, or several, one after the other.</summary>
     public async ValueTask<string> SendAsync(string envelope, CancellationToken cancellationToken)
     {
         var plain = Encoding.UTF8.GetBytes(envelope);
@@ -443,10 +443,16 @@ internal sealed class Connection : IAsyncDisposable
             return Text(_credSsp.Decrypt(reply.Body));
         }
 
-        var part = Encryption.Decode(reply.Body);
-        var data = part.Sealed.ToArray();
-        _security!.Unseal(default, data, default, part.Signature.Span);
-        return Text(data.AsSpan(0, (int)Math.Min(data.Length, part.PlainLength)));
+        // Several when the server sends an answer again: a message about the connection comes before it.
+        using var message = new MemoryStream();
+        foreach (var part in Encryption.DecodeAll(reply.Body))
+        {
+            var data = part.Sealed.ToArray();
+            _security!.Unseal(default, data, default, part.Signature.Span);
+            message.Write(data.AsSpan(0, (int)Math.Min(data.Length, part.PlainLength)));
+        }
+
+        return Text(message.GetBuffer().AsSpan(0, (int)message.Length));
     }
 
     private static bool IsSoap(HttpReply reply) => reply.Body.Length > 0

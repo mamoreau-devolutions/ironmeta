@@ -107,11 +107,27 @@ internal static class HttpMessage
         return length ?? 0;
     }
 
-    public static byte[] Response(string status, IEnumerable<(string Name, string Value)> headers, ReadOnlySpan<byte> body)
+    public static byte[] Response(string status, IEnumerable<(string Name, string Value)> headers, ReadOnlySpan<byte> body) =>
+        Message(status, ("Content-Length", body.Length.ToString(CultureInfo.InvariantCulture)), headers, body);
+
+    /// <summary>The start of a response whose body comes in chunks (RFC 9112 7.1), with the first one.</summary>
+    public static byte[] ChunkedResponse(
+        string status, IEnumerable<(string Name, string Value)> headers, ReadOnlySpan<byte> body) =>
+        Message(status, ("Transfer-Encoding", "chunked"), headers, Chunk(body));
+
+    /// <summary>A chunk; the empty one ends the body.</summary>
+    public static byte[] Chunk(ReadOnlySpan<byte> data) =>
+        [.. Encoding.ASCII.GetBytes($"{data.Length:x}\r\n"), .. data, .. "\r\n"u8];
+
+    private static byte[] Message(
+        string status,
+        (string Name, string Value) framing,
+        IEnumerable<(string Name, string Value)> headers,
+        ReadOnlySpan<byte> body)
     {
         var head = new StringBuilder();
-        head.Append("HTTP/1.1 ").Append(status).Append("\r\nServer: ironwmi-server\r\nContent-Length: ")
-            .Append(body.Length.ToString(CultureInfo.InvariantCulture)).Append("\r\n");
+        head.Append("HTTP/1.1 ").Append(status).Append("\r\nServer: ironwmi-server\r\n")
+            .Append(framing.Name).Append(": ").Append(framing.Value).Append("\r\n");
         foreach (var (name, value) in headers)
         {
             head.Append(name).Append(": ").Append(value).Append("\r\n");

@@ -162,7 +162,18 @@ public sealed record WinRmOptions
     /// </summary>
     public TimeSpan? IdleTimeout { get; init; } = TimeSpan.FromSeconds(100);
 
-    /// <summary>The clock of <see cref="IdleTimeout"/>.</summary>
+    /// <summary>
+    /// When the connection is lost after a request was sent, asks for its answer over another one, for up to three minutes
+    /// after the request, instead of failing (robust connections, [MS-WSMV] 3.1.4.1.39).
+    /// </summary>
+    /// <remarks>
+    /// Only when the server said in an answer of the same <see cref="WinRmTransport"/> before that it can do this, as Windows
+    /// Server 2012 and later do; and only for the requests whose answers Windows keeps: those of WMI, and the <c>Command</c>,
+    /// <c>Send</c> and <c>Receive</c> of a shell. No other request is ever sent twice.
+    /// </remarks>
+    public bool RobustConnections { get; init; }
+
+    /// <summary>The clock of <see cref="IdleTimeout"/> and <see cref="RobustConnections"/>.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>The largest response the client reads, in bytes.</summary>

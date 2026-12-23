@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronWmi.Tests.Proxy;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
@@ -60,6 +61,33 @@ public class WinRmLiveTests
         Assert.IsType<CimValue.DateTime>(os.Get("LastBootUpTime"));
         Assert.IsType<CimValue.Uint32>(os.Get("NumberOfUsers"));
         whileConnected?.Invoke();
+    }
+
+    /// <summary>A process is started once, although the connection is lost before the answer: Windows has the answer.</summary>
+    [SkippableFact]
+    public async Task ALostAnswerIsAskedForAgain()
+    {
+        var options = Options();
+        var network = new LossyNetwork(async token =>
+        {
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            await socket.ConnectAsync(options.ServerName, WinRmOptions.HttpPort, token);
+            return new NetworkStream(socket, ownsSocket: true);
+        });
+        await using var client = new WinRmClient(options with { Connector = network, RobustConnections = true });
+        var mark = $"ironwmi-{Guid.NewGuid():N}";
+        var query = $"SELECT ProcessId FROM Win32_Process WHERE Name = 'cmd.exe' AND CommandLine LIKE '%{mark}%'";
+        Assert.Empty(await client.QueryAsync(query).ToListAsync());
+        network.Losses = 1;
+        var output = await client.InvokeAsync(
+            "Win32_Process",
+            [],
+            "Create",
+            [("CommandLine", Value.Text($"cmd.exe /c ping -n 10 127.0.0.1 >nul & rem {mark} {new string('x', 2000)}"))]);
+        Assert.Equal((0, 2), (network.Losses, network.Connections));
+        Assert.Equal("0", output.Text("ReturnValue"));
+        var process = Assert.Single(await client.QueryAsync(query).ToListAsync());
+        Assert.Equal(output.Text("ProcessId"), process.Text("ProcessId"));
     }
 
     [SkippableTheory]

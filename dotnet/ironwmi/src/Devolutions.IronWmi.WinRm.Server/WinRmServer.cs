@@ -27,6 +27,7 @@ public sealed class WinRmServer
         options.Validate();
         Options = options;
         Service = service;
+        Operations = new RobustOperations(options.TimeProvider);
         _certificateBinding = options.Certificate is { TargetCertificate: var certificate }
             ? ChannelBindings.TlsServerEndPoint(certificate)
             : null;
@@ -35,6 +36,9 @@ public sealed class WinRmServer
     public WinRmServerOptions Options { get; }
 
     public IWinRmService Service { get; }
+
+    /// <summary>The requests that outlive their connection.</summary>
+    internal RobustOperations Operations { get; }
 
     /// <summary>
     /// Serves the connections of a listener, already started, until canceled; then ends them all. An error of the

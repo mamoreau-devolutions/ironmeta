@@ -176,6 +176,9 @@ WS-Management:
 
 WinRM:
 
+- `WinRmOptions.RobustConnections` and `WinRmServerOptions.RobustConnections` turn on robust connections (see
+  [ARCHITECTURE.md](../../ironwmi/ARCHITECTURE.md)). The connections of one `WinRmTransport` share what they learn of the server,
+  and those of one `WinRmServer` the answers that it keeps; in Rust, the clones of a connector and of a `RobustConnections`.
 - One transport can have several connections and is safe for concurrent use; the Rust client has one connection and takes
   `&mut self`.
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
@@ -198,7 +201,7 @@ WinRM server:
 
 - A failed authentication gives 401, where Rust gives 500. What is not one HTTP request gives 400, 413, 431 or 501, and closes
   the connection, as in Rust.
-- A client that closes its side of the connection cancels its request.
+- A client that closes its side of the connection cancels its request, unless that one is of a robust connection.
 - A connection that the server closes ends its sending half first, and is read until the client closes it too: a
   slow client gets its last answer. It has five seconds for each sign of life and thirty in all. That
   needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any other stream is disposed of at once, and has to see to it

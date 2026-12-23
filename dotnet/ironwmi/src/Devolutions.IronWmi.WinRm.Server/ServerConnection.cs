@@ -48,6 +48,13 @@ internal sealed class ServerConnection : IDisposable
     /// <summary>The client of a Basic or Digest session, whose requests each authenticate.</summary>
     private ClientIdentity? _basicClient;
     private IWinRmSession? _session;
+
+    /// <summary>Whose session it is.</summary>
+    private ClientIdentity? _client;
+
+    /// <summary>The last request, when it outlives the connection.</summary>
+    private RobustLink? _link;
+    private readonly RobustOperations _operations;
     private int _served;
 
     public ServerConnection(
@@ -59,6 +66,7 @@ internal sealed class ServerConnection : IDisposable
     {
         _options = server.Options;
         _service = server.Service;
+        _operations = server.Operations;
         _stream = stream;
         _isTls = isTls;
         _channelBinding = channelBinding;
@@ -95,6 +103,7 @@ internal sealed class ServerConnection : IDisposable
         {
             await _ended.CancelAsync().ConfigureAwait(false);
             _reader.Abandon();
+            await LoseLinkAsync().ConfigureAwait(false);
             await CloseSessionAsync().ConfigureAwait(false);
         }
     }
@@ -177,7 +186,7 @@ internal sealed class ServerConnection : IDisposable
 
         if (_isTls && request.HasContentType("application/soap+xml"))
         {
-            return await AnswerPlainAsync(_session, request.Body, headers).ConfigureAwait(false);
+            return await AnswerMessageAsync(null, HttpMessage.EnvelopeText(request.Body), headers).ConfigureAwait(false);
         }
 
         if (!request.HasContentType("multipart/encrypted"))
@@ -187,7 +196,7 @@ internal sealed class ServerConnection : IDisposable
             return true;
         }
 
-        return await AnswerEncryptedAsync(_session, _security, request.Body, headers).ConfigureAwait(false);
+        return await AnswerEncryptedAsync(_security, request.Body, headers).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> AnswerBasicAsync(HttpRequest request, string credentials)
@@ -249,7 +258,7 @@ internal sealed class ServerConnection : IDisposable
 
         _security?.Dispose();
         _security = null;
-        return await AnswerPlainAsync(_session!, request.Body, []).ConfigureAwait(false);
+        return await AnswerMessageAsync(null, HttpMessage.EnvelopeText(request.Body), []).ConfigureAwait(false);
     }
 
     /// <summary>Takes the client's next token; false when it was answered, true when the client is authenticated.</summary>
@@ -371,19 +380,7 @@ internal sealed class ServerConnection : IDisposable
         }
     }
 
-    /// <summary>Answers a message in clear.</summary>
-    private async ValueTask<bool> AnswerPlainAsync(
-        IWinRmSession session,
-        byte[] body,
-        List<(string Name, string Value)> headers)
-    {
-        var response = await RespondAsync(session, HttpMessage.EnvelopeText(body)).ConfigureAwait(false);
-        headers.Insert(0, ("Content-Type", SoapType));
-        return await WriteMessageAsync(Status(response), headers, Encoding.UTF8.GetBytes(response)).ConfigureAwait(false);
-    }
-
     private async ValueTask<bool> AnswerEncryptedAsync(
-        IWinRmSession session,
         ISecurityContext security,
         byte[] body,
         List<(string Name, string Value)> headers)
@@ -416,42 +413,200 @@ internal sealed class ServerConnection : IDisposable
         }
 
         var envelope = HttpMessage.EnvelopeText(plain.AsSpan(0, (int)Math.Min(plain.Length, part.PlainLength)));
-        var response = await RespondAsync(session, envelope).ConfigureAwait(false);
-        var data = Encoding.UTF8.GetBytes(response);
+        return await AnswerMessageAsync(security, envelope, headers).ConfigureAwait(false);
+    }
+
+    /// <summary>Answers a message; false when the connection is to be closed.</summary>
+    /// <param name="security">What seals the answer; null to send it as it is.</param>
+    /// <param name="envelope">The message.</param>
+    /// <param name="headers">Those of the answer besides the ones of a message.</param>
+    private async ValueTask<bool> AnswerMessageAsync(
+        ISecurityContext? security, string envelope, List<(string Name, string Value)> headers)
+    {
+        // The client has its last answer, then.
+        if (_link is { } last)
+        {
+            _link = null;
+            _operations.Forget(last);
+        }
+
+        RobustOperation? operation;
+        try
+        {
+            operation = Robust.TakeOperation(envelope, out envelope);
+        }
+        catch (WsManException e)
+        {
+            return await WriteEnvelopeAsync(security, Refusal(envelope, "s:Sender", InvalidHeader, e.Message), headers)
+                .ConfigureAwait(false);
+        }
+
+        if (operation is null || !_options.RobustConnections)
+        {
+            // One that is repeated may have run before the connection was lost: nothing here can tell.
+            var answer = operation is { IsRepeated: true }
+                ? Refusal(envelope, "s:MustUnderstand", null, "This server has no robust connections.")
+                : WithoutOperation(await WatchedAsync(token => RespondAsync(_session!, envelope, token)).ConfigureAwait(false));
+            return await WriteEnvelopeAsync(security, answer, headers).ConfigureAwait(false);
+        }
+
+        if (_operations.Begin(_client!, operation) is not { } link)
+        {
+            return await WriteEnvelopeAsync(
+                security,
+                Refusal(envelope, "s:Sender", InvalidHeader, "Another request has this OperationID."),
+                headers).ConfigureAwait(false);
+        }
+
+        _link = link;
+        if (!link.IsKnown)
+        {
+            var session = _session!;
+            _operations.EndWith(link.Request, _stop);
+            _ = link.Request.RunAsync(session, token => RespondAsync(session, envelope, token));
+            return await AnswerOfAsync(link).ConfigureAwait(false) is { } first
+                && await WriteEnvelopeAsync(security, Named(first, operation), headers).ConfigureAwait(false);
+        }
+
+        _served++;
+        if (IsLast)
+        {
+            headers.Add(("Connection", "close"));
+        }
+
+        // At once, for the client to know that the server has its request.
+        var (contentType, body) = Seal(security, Robust.Acknowledge(operation, $"uuid:{Guid.NewGuid():D}"));
+        headers.Insert(0, ("Content-Type", contentType));
+        await WriteAsync(HttpMessage.ChunkedResponse(Ok, headers, body)).ConfigureAwait(false);
+        if (await AnswerOfAsync(link).ConfigureAwait(false) is not { } saved)
+        {
+            return false;
+        }
+
+        (_, body) = Seal(security, Named(saved, operation));
+        await WriteAsync((byte[])[.. HttpMessage.Chunk(body), .. HttpMessage.Chunk([])]).ConfigureAwait(false);
+        return !IsLast;
+    }
+
+    /// <summary>
+    /// The answer of a request that outlives the connection; null when another connection has it now, or when there is none.
+    /// </summary>
+    private ValueTask<string?> AnswerOfAsync(RobustLink link) => WatchedAsync(async token =>
+    {
+        var answer = link.Request.Answer;
+        await Task.WhenAny(answer, link.Displaced).WaitAsync(token).ConfigureAwait(false);
+        return link.Displaced.IsCompleted ? null : await answer.ConfigureAwait(false);
+    });
+
+    /// <summary>Lets the last request go on without the connection.</summary>
+    private async ValueTask LoseLinkAsync()
+    {
+        if (_link is not { } link)
+        {
+            return;
+        }
+
+        _link = null;
+        if (!link.IsKnown && link.Request.GiveSession())
+        {
+            _session = null;
+        }
+
+        if (_stop.IsCancellationRequested)
+        {
+            _operations.Forget(link);
+            await Task.WhenAny(link.Request.Answer, link.Displaced).ConfigureAwait(false);
+        }
+        else
+        {
+            _operations.Lose(link);
+        }
+    }
+
+    private const string InvalidHeader = "a:InvalidMessageInformationHeader";
+
+    private static string Refusal(string envelope, string code, string? subcode, string reason) =>
+        Inspect.FaultEnvelope(MessageId(envelope), new Fault { Code = code, Subcode = subcode, Reason = reason });
+
+    /// <summary>The operation of an answer that a service got from another server is not the client's.</summary>
+    private static string WithoutOperation(string answer)
+    {
+        if (!answer.Contains("OperationID", StringComparison.Ordinal))
+        {
+            return answer;
+        }
+
+        try
+        {
+            Robust.TakeOperation(answer, out answer);
+        }
+        catch (WsManException)
+        {
+            // Not one that means something: without it too.
+        }
+
+        return answer;
+    }
+
+    private static string Named(string answer, RobustOperation operation)
+    {
+        answer = WithoutOperation(answer);
+        return Robust.PutOperation(answer, operation with { IsRepeated = false }) ?? answer;
+    }
+
+    /// <summary>An envelope as it goes on the connection, with its content type.</summary>
+    private (string ContentType, byte[] Body) Seal(ISecurityContext? security, string envelope)
+    {
+        var data = Encoding.UTF8.GetBytes(envelope);
+        if (security is null)
+        {
+            return (SoapType, data);
+        }
+
         var length = data.Length;
         var signature = security.Seal(default, data, default);
         var protocol = _scheme == Kerberos ? Encryption.Protocol.Kerberos : Encryption.Protocol.Spnego;
-        headers.Insert(0, ("Content-Type", Encryption.ContentType(protocol)));
-        return await WriteMessageAsync(Status(response), headers, Encryption.Encode(protocol, length, signature, data))
-            .ConfigureAwait(false);
+        return (Encryption.ContentType(protocol), Encryption.Encode(protocol, length, signature, data));
+    }
+
+    private async ValueTask<bool> WriteEnvelopeAsync(
+        ISecurityContext? security, string envelope, List<(string Name, string Value)> headers)
+    {
+        var (contentType, body) = Seal(security, envelope);
+        headers.Insert(0, ("Content-Type", contentType));
+        return await WriteMessageAsync(Status(envelope), headers, body).ConfigureAwait(false);
     }
 
     private static string Status(string response) =>
         response.Contains("<s:Fault>", StringComparison.Ordinal) ? "500 Internal Server Error" : Ok;
 
-    /// <summary>The service's answer. Meanwhile, no timeout runs, and the client going away cancels the call.</summary>
-    private async ValueTask<string> RespondAsync(IWinRmSession session, string envelope)
+    /// <summary>What <paramref name="wait"/> gives. Meanwhile, no timeout runs, and the client going away cancels it.</summary>
+    private async ValueTask<T> WatchedAsync<T>(Func<CancellationToken, ValueTask<T>> wait)
     {
         var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var watch = _reader.WatchAsync(_ended, answered.Task);
         try
         {
-            return await session.RespondAsync(envelope, _ended.Token).ConfigureAwait(false);
-        }
-        catch (Exception e) when (!_ended.IsCancellationRequested)
-        {
-            _options.OnFailure?.Invoke(e);
-            return Inspect.FaultEnvelope(MessageId(envelope), new Fault
-            {
-                Code = "s:Receiver",
-                Subcode = "w:InternalError",
-                Reason = "The service failed to process the request.",
-            });
+            return await wait(_ended.Token).ConfigureAwait(false);
         }
         finally
         {
             answered.TrySetResult();
             await watch.ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The service's answer.</summary>
+    private async ValueTask<string> RespondAsync(IWinRmSession session, string envelope, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await session.RespondAsync(envelope, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (!cancellationToken.IsCancellationRequested)
+        {
+            _options.OnFailure?.Invoke(e);
+            return Refusal(envelope, "s:Receiver", "w:InternalError", "The service failed to process the request.");
         }
     }
 
@@ -471,11 +626,13 @@ internal sealed class ServerConnection : IDisposable
     {
         await CloseSessionAsync().ConfigureAwait(false);
         _session = _service.OpenSession(client);
+        _client = client;
     }
 
     private async ValueTask CloseSessionAsync()
     {
         _basicClient = null;
+        _client = null;
         if (_session is { } session)
         {
             _session = null;
@@ -523,10 +680,12 @@ internal sealed class ServerConnection : IDisposable
     private async ValueTask WriteAsync(
         string status,
         IEnumerable<(string Name, string Value)> headers,
-        ReadOnlyMemory<byte> body = default)
+        ReadOnlyMemory<byte> body = default) =>
+        await WriteAsync(HttpMessage.Response(status, headers, body.Span)).ConfigureAwait(false);
+
+    private async ValueTask WriteAsync(ReadOnlyMemory<byte> response)
     {
         // In parts, so that the limit is on a client that stops reading, not on one that is slow.
-        var response = HttpMessage.Response(status, headers, body.Span).AsMemory();
         while (!response.IsEmpty)
         {
             var part = response[..Math.Min(response.Length, WriteSize)];

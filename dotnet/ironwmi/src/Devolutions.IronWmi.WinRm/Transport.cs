@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WsMan;
 
@@ -21,6 +22,10 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
 
     /// <summary>The server's challenge, for all the connections.</summary>
     private readonly DigestState _digest = new();
+
+    /// <summary>Whether the server said that it keeps answers for a client that lost its connection.</summary>
+    private bool _keepsAnswers;
+    private bool _keepsShellAnswers;
 
     /// <summary>
     /// Connects nowhere yet: the first request, or <see cref="ConnectAsync"/>, does. With
@@ -91,7 +96,8 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
     /// A server closes connections that stay idle: those, and the ones that are idle for longer than
     /// <see cref="WinRmOptions.IdleTimeout"/>, are replaced before the request is sent. A request that was sent
     /// whole is never sent again. If the connection is lost before the response, or the request is canceled or times out,
-    /// the server may have processed it.
+    /// the server may have processed it. With <see cref="WinRmOptions.RobustConnections"/>, the server may still give the
+    /// response when the connection is lost.
     /// </remarks>
     /// <param name="envelope">The envelope, whose <c>a:To</c> is <see cref="Endpoint"/>.</param>
     /// <param name="timeout">
@@ -113,35 +119,40 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         ArgumentNullException.ThrowIfNull(envelope);
         using var linked = await EnterAsync(cancellationToken).ConfigureAwait(false);
         Connection? connection = null;
+
+        // Whether the server may have processed the request.
+        var isSent = false;
         try
         {
-            while (await TakeIdleAsync().ConfigureAwait(false) is { } idle)
+            if (!Options.RobustConnections || RobustRequest.Of(envelope) is not { } request)
             {
-                connection = idle;
-                try
-                {
-                    return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
-                }
-                catch (NotSentException)
-                {
-                    // The server closed it at that moment. Others may be closed too: try them all, then a new one.
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                    connection = null;
-                }
+                return await SendOnceAsync(envelope).ConfigureAwait(false);
             }
 
-            for (var i = 1; ; i++)
+            // The server cannot have lost the connection earlier, and it keeps the answer for longer than this from then on.
+            var start = Options.TimeProvider.GetTimestamp();
+            try
             {
-                connection = await OpenAsync(linked.Token).ConfigureAwait(false);
-                try
+                var answer = Robust.Answer(await SendOnceAsync(request.Envelope(isRepeated: false)).ConfigureAwait(false));
+                Volatile.Write(ref KeepsAnswers(request), request.IsNamedBy(answer));
+                return answer;
+            }
+            catch (IOException) when (isSent && request.Repeatable.IsSaved && Volatile.Read(ref KeepsAnswers(request)))
+            {
+                var answer = await AskAgainAsync(request.Envelope(isRepeated: true), start).ConfigureAwait(false);
+                if (answer is null)
                 {
-                    return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
+                    throw;
                 }
-                catch (NotSentException) when (IsDigestRetried(i))
+
+                if (Robust.IsNotUnderstood(answer))
                 {
-                    await connection.DisposeAsync().ConfigureAwait(false);
-                    connection = null;
+                    // Another server than before, or its option was turned off.
+                    Volatile.Write(ref KeepsAnswers(request), false);
+                    throw;
                 }
+
+                return answer;
             }
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
@@ -151,6 +162,145 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         finally
         {
             await LeaveAsync(connection).ConfigureAwait(false);
+        }
+
+        async Task<string> SendOnceAsync(string text)
+        {
+            while (await TakeIdleAsync().ConfigureAwait(false) is { } idle)
+            {
+                connection = idle;
+                try
+                {
+                    return await SendOverAsync(text).ConfigureAwait(false);
+                }
+                catch (NotSentException)
+                {
+                    // The server closed it at that moment. Others may be closed too: try them all, then a new one.
+                    await CloseAsync().ConfigureAwait(false);
+                }
+            }
+
+            for (var i = 1; ; i++)
+            {
+                connection = await OpenAsync(linked.Token).ConfigureAwait(false);
+                try
+                {
+                    return await SendOverAsync(text).ConfigureAwait(false);
+                }
+                catch (NotSentException) when (IsDigestRetried(i))
+                {
+                    await CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+
+        async Task<string> SendOverAsync(string text)
+        {
+            isSent = true;
+            try
+            {
+                return await SendAsync(connection!, text, timeout, linked.Token).ConfigureAwait(false);
+            }
+            catch (NotSentException)
+            {
+                isSent = false;
+                throw;
+            }
+        }
+
+        async ValueTask CloseAsync()
+        {
+            if (connection is { } closed)
+            {
+                connection = null;
+                await closed.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        // Asks for the answer over new connections, for as long as the server has it; null when there is none to be had.
+        async Task<string?> AskAgainAsync(string text, long start)
+        {
+            for (var pause = TimeSpan.FromMilliseconds(250); ; pause = Min(pause * 2, TimeSpan.FromSeconds(10)))
+            {
+                // Closed first: Windows does not give the answer before the end of the connection that had the request.
+                await CloseAsync().ConfigureAwait(false);
+                if (Left(start) <= TimeSpan.Zero)
+                {
+                    return null;
+                }
+
+                using (var deadline = new CancellationTokenSource(Left(start), Options.TimeProvider))
+                using (var opening = CancellationTokenSource.CreateLinkedTokenSource(linked.Token, deadline.Token))
+                {
+                    try
+                    {
+                        connection = await OpenAsync(opening.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception e) when (e is IOException or SocketException or TimeoutException)
+                    {
+                        // The network may come back.
+                    }
+                    catch (Exception) when (!linked.IsCancellationRequested)
+                    {
+                        return null;
+                    }
+                }
+
+                if (connection is not null)
+                {
+                    try
+                    {
+                        return Robust.Answer(await SendOverAsync(text).ConfigureAwait(false));
+                    }
+                    catch (IOException)
+                    {
+                        // Lost again.
+                    }
+                }
+
+                if (Left(start) <= pause)
+                {
+                    return null;
+                }
+
+                await Task.Delay(pause, Options.TimeProvider, linked.Token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+
+    /// <summary>The time left to ask for the answer of a request that was sent at <paramref name="start"/>.</summary>
+    private TimeSpan Left(long start) => Robust.Retry - Options.TimeProvider.GetElapsedTime(start);
+
+    /// <summary>Whether the server said that it keeps the answers of such requests.</summary>
+    private ref bool KeepsAnswers(RobustRequest request) =>
+        ref request.Repeatable.Kind == ResourceKind.Shell ? ref _keepsShellAnswers : ref _keepsAnswers;
+
+    /// <summary>A request that the server may be asked about again.</summary>
+    private sealed record RobustRequest(string Text, string Id, Repeatable Repeatable)
+    {
+        /// <summary>Null when there is nothing to put the number in, or when it has one.</summary>
+        public static RobustRequest? Of(string envelope) =>
+            Robust.RepeatableOf(envelope) is { } repeatable
+            && new RobustRequest(envelope, Guid.NewGuid().ToString("D").ToUpperInvariant(), repeatable) is var request
+            && Robust.PutOperation(envelope, new(request.Id, false)) is not null
+                ? request
+                : null;
+
+        public string Envelope(bool isRepeated) => Robust.PutOperation(Text, new(Id, isRepeated))!;
+
+        /// <summary>Whether a server that knows of operations gave <paramref name="answer"/>.</summary>
+        public bool IsNamedBy(string answer)
+        {
+            try
+            {
+                return Robust.TakeOperation(answer, out _)?.Id == Id;
+            }
+            catch (WsManException)
+            {
+                return false;
+            }
         }
     }
 
