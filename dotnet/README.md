@@ -45,6 +45,21 @@ dotnet format ironsql/Devolutions.IronSql.slnx --verify-no-changes
 There is no solution of everything, because several sessions work here at once: CI builds and tests each
 `*/*.slnx` in turn.
 
+## Portable or Windows SSPI
+
+Clients that use Windows authentication (NTLM, Kerberos, SPNEGO) choose the library at run time, with
+`ClientSecurityOptions.Backend`:
+
+| `SecurityBackend` | Library | For |
+| --- | --- | --- |
+| `Auto` (default) | Windows for `UseCurrentUser`, otherwise portable | |
+| `Portable` | that of the factory: sspi-rs, or IronSspi in C# | an account with its password, on every platform; a KDC URL or a KDC proxy |
+| `System` | `secur32.dll`, on Windows only | the current user, or an account with its password; delegation |
+
+Windows finds the KDC itself, and follows the policies of the machine. What the chosen library cannot do is an error, never
+a silent change to the other. A credential or a KDC URL that a connector gives for a connection, as for Devolutions
+Gateway, always uses the portable one. Servers always do too.
+
 ## Certificates of TLS servers on Windows
 
 The TLS of Windows cannot use a private key that is only in memory, so servers and proxies get their certificate from a

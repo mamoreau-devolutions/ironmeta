@@ -1,15 +1,16 @@
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>Creates security contexts backed by sspi-rs, or by Windows itself for its current user.</summary>
+/// <summary>Creates security contexts backed by sspi-rs, or by Windows itself: see <see cref="SecurityBackend"/>.</summary>
 public static class SecurityContext
 {
     /// <summary>Creates the client side of an exchange. The first <see cref="ISecurityContext.StepAsync"/> takes an empty token.</summary>
     /// <exception cref="PlatformNotSupportedException">
-    /// <see cref="ClientSecurityOptions.UseCurrentUser"/> is set, but this is not Windows.
+    /// <see cref="ClientSecurityOptions.UseCurrentUser"/> or <see cref="SecurityBackend.System"/> is set, but this is not Windows.
     /// </exception>
     /// <exception cref="NotSupportedException">
-    /// <see cref="ClientSecurityOptions.Delegate"/> is set without <see cref="ClientSecurityOptions.UseCurrentUser"/>.
+    /// The security library cannot do what the options ask for: see <see cref="ClientSecurityOptions.ResolveBackend"/>.
     /// </exception>
+    /// <exception cref="ArgumentException">A name or the credential cannot be used.</exception>
     public static ISecurityContext CreateClient(ClientSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -21,24 +22,12 @@ public static class SecurityContext
             throw new ArgumentException("the target name has a null character", nameof(options));
         }
 
-        if (!options.UseCurrentUser)
+        if (options.ResolveBackend() != SecurityBackend.System)
         {
-            if (options.Delegate)
-            {
-                throw new NotSupportedException("only the current user can be delegated");
-            }
-
             return new ClientSspiContext(options);
         }
 
-        if (options.Credential is not null)
-        {
-            throw new ArgumentException("the options have a credential and also ask for the current user", nameof(options));
-        }
-
-        return OperatingSystem.IsWindows()
-            ? new CurrentUserContext(options)
-            : throw new PlatformNotSupportedException("only Windows can authenticate as its current user");
+        return OperatingSystem.IsWindows() ? new WindowsClientContext(options) : throw new PlatformNotSupportedException();
     }
 
     /// <summary>

@@ -55,10 +55,11 @@ internal static unsafe class SspiCalls
     private const uint ClientPrincipalAttribute = 501;
     private const uint InitiatorRequestAttribute = 502;
     private const uint NegotiationPackageAttribute = 0x80000081;
-    private const uint OutboundCredentials = 2;
+    internal const uint OutboundCredentials = 2;
 
     /// <summary>Registers an account. The native library copies it, and our copy is cleared.</summary>
     internal static SafeCredentialsHandle AcquireCredentials(
+        SspiLibrary library,
         string package,
         string user,
         string domain,
@@ -66,11 +67,12 @@ internal static unsafe class SspiCalls
         string? packageList,
         Uri? kdcUrl)
     {
-        var secret = password.ToCharArray();
-        var handle = new SafeCredentialsHandle(SspiLibrary.SspiRs);
+        // With a null at the end, so that the pointer to an empty one is not null, which is no password to Windows.
+        var secret = new char[password.Length + 1];
+        password.CopyTo(secret);
+        var handle = new SafeCredentialsHandle(library);
         try
         {
-            // An empty array pins to a null pointer, which the library takes as an empty string.
             fixed (char* packagePointer = package, userPointer = user, domainPointer = domain, listPointer = packageList)
             fixed (char* passwordPointer = secret)
             {
@@ -83,14 +85,15 @@ internal static unsafe class SspiCalls
                     Domain = domainPointer,
                     DomainLength = (uint)domain.Length,
                     Password = passwordPointer,
-                    PasswordLength = (uint)secret.Length,
+                    PasswordLength = (uint)password.Length,
                     Flags = AuthIdentityUnicode,
                     PackageList = listPointer,
                     PackageListLength = (uint)(packageList?.Length ?? 0),
                 };
                 Check(
                     "AcquireCredentialsHandle",
-                    handle.Library.AcquireCredentials((ushort*)packagePointer, 0, &identity, handle.Pointer));
+                    handle.Library.AcquireCredentials(
+                        (ushort*)packagePointer, library.AccountUse, &identity, handle.Pointer));
             }
 
             if (kdcUrl is not null)

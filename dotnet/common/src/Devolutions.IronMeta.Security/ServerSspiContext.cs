@@ -321,7 +321,7 @@ internal sealed class ServerSspiContext : SspiContext
     private SafeCredentialsHandle Acquire(string user, string domain, string password)
     {
         var credentials = SspiCalls.AcquireCredentials(
-            _isNegotiate ? NegotiatePackage : NtlmPackage,
+            SspiLibrary.SspiRs, _isNegotiate ? NegotiatePackage : NtlmPackage,
             user,
             domain,
             password,
@@ -335,7 +335,7 @@ internal sealed class ServerSspiContext : SspiContext
         var service = _kerberosKey!;
         var keys = KerberosServiceKeys.Of(service);
         var credentials = SspiCalls.AcquireCredentials(
-            _isNegotiate ? NegotiatePackage : KerberosPackage,
+            SspiLibrary.SspiRs, _isNegotiate ? NegotiatePackage : KerberosPackage,
             string.Empty,
             string.Empty,
             string.Empty,

@@ -13,10 +13,37 @@ public enum SecurityPackage
     Ntlm,
 }
 
+/// <summary>The security library of a client: whose code runs the exchange.</summary>
+public enum SecurityBackend
+{
+    /// <summary>
+    /// <see cref="System"/> for <see cref="ClientSecurityOptions.UseCurrentUser"/>, <see cref="Portable"/> for an account.
+    /// </summary>
+    Auto,
+
+    /// <summary>
+    /// The library of the <see cref="ISecurityContextFactory"/>, the same on every platform. It needs an account with its
+    /// password, and can take a KDC or a KDC proxy.
+    /// </summary>
+    Portable,
+
+    /// <summary>
+    /// SSPI of Windows itself (<c>secur32.dll</c>), for the current user or for an account with its password. It finds the KDC
+    /// and follows the policies of the machine. Other systems do not have it.
+    /// </summary>
+    System,
+}
+
 /// <summary>What a client authenticates with, and to whom.</summary>
 public sealed class ClientSecurityOptions
 {
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
+
+    /// <summary>
+    /// The security library. What it cannot do is an error when the context is created, and never makes another one take over:
+    /// <see cref="ResolveBackend"/> tells which.
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
 
     /// <summary>
     /// The account, with its password and domain. The user name may be a UPN, with an empty domain, but is never empty.
@@ -47,7 +74,8 @@ public sealed class ClientSecurityOptions
 
     /// <summary>
     /// Lets the server log in elsewhere as the user (<c>ISC_REQ_DELEGATE</c>), as linked servers of SQL Server do. Only with
-    /// <see cref="UseCurrentUser"/>. The server gets the user's identity for the whole network: ask for it only when it is needed.
+    /// <see cref="UseCurrentUser"/> or <see cref="SecurityBackend.System"/>. The server gets the user's identity for the whole
+    /// network: ask for it only when it is needed.
     /// </summary>
     /// <remarks>
     /// Kerberos does it only when the domain trusts the service's account for delegation, and NTLM never. The authentication
@@ -61,7 +89,7 @@ public sealed class ClientSecurityOptions
     /// <summary>
     /// The KDC (<c>tcp://</c>), or the <c>https://</c> URL of a KDC proxy (MS-KKDCP), whose certificate the system or
     /// <see cref="KdcCertificateAuthorities"/> must trust. Null to find the KDC through DNS. Not for
-    /// <see cref="UseCurrentUser"/>.
+    /// <see cref="UseCurrentUser"/> nor <see cref="SecurityBackend.System"/>: Windows finds the KDC itself.
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
@@ -83,7 +111,7 @@ public sealed class ClientSecurityOptions
 
     /// <summary>
     /// The name of this computer that an NTLM server gets (<c>Workstation</c>, which Windows puts in its logs); null to send
-    /// none. Not for <see cref="UseCurrentUser"/>, for which Windows sends its own.
+    /// none. Without effect with <see cref="UseCurrentUser"/> or <see cref="SecurityBackend.System"/>: Windows sends its own.
     /// </summary>
     public string? Workstation { get; init; }
 
@@ -97,25 +125,91 @@ public sealed class ClientSecurityOptions
     public bool DceStyle { get; init; }
 
     /// <summary>
+    /// The library that <see cref="Backend"/> stands for with these options, never <see cref="SecurityBackend.Auto"/>. An
+    /// <see cref="ISecurityContextFactory"/> asks this first.
+    /// </summary>
+    /// <exception cref="ArgumentException">
+    /// There is a credential besides <see cref="UseCurrentUser"/>, or none for the account of <see cref="SecurityBackend.System"/>.
+    /// </exception>
+    /// <exception cref="PlatformNotSupportedException">This takes Windows, which this is not.</exception>
+    /// <exception cref="NotSupportedException">
+    /// The library cannot do what the options ask for: the current user or <see cref="Delegate"/> for the portable one, a
+    /// <see cref="KdcUrl"/> for that of Windows.
+    /// </exception>
+    public SecurityBackend ResolveBackend()
+    {
+        if (Backend is not (SecurityBackend.Auto or SecurityBackend.Portable or SecurityBackend.System))
+        {
+            throw new InvalidOperationException($"unknown security library {Backend}");
+        }
+
+        if (UseCurrentUser)
+        {
+            if (Credential is not null)
+            {
+                throw new ArgumentException("the options have a credential and also ask for the current user");
+            }
+
+            if (Backend == SecurityBackend.Portable)
+            {
+                throw new NotSupportedException(
+                    "only the SSPI of Windows can authenticate as its current user, not the portable one");
+            }
+        }
+        else if (Backend != SecurityBackend.System)
+        {
+            return Delegate
+                ? throw new NotSupportedException("only the SSPI of Windows can delegate, not the portable one")
+                : SecurityBackend.Portable;
+        }
+        else if (Credential is null)
+        {
+            throw new ArgumentException("there is no credential, and the options do not ask for the current user");
+        }
+        else if (Credential.UserName.Length == 0 || Credential.UserName.EndsWith('\\'))
+        {
+            // Windows would take the current user.
+            throw new ArgumentException("the credential has no user name");
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException(
+                UseCurrentUser ? "only Windows can authenticate as its current user" : "only Windows has its SSPI");
+        }
+
+        return KdcUrl is null
+            ? SecurityBackend.System
+            : throw new NotSupportedException("the SSPI of Windows finds the KDC itself: do not give its URL");
+    }
+
+    /// <summary>
     /// These options for one connection: with the <see cref="ConnectedStream.Credential"/> and the
     /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
-    /// <see cref="UseCurrentUser"/>.
+    /// <see cref="UseCurrentUser"/>. What was given is for <see cref="SecurityBackend.Portable"/>, whatever the
+    /// <see cref="Backend"/>, and without <see cref="Delegate"/>. A URL alone does not change the current user, whom only
+    /// Windows can authenticate: together they are an error when the context is created.
     /// </summary>
-    public ClientSecurityOptions For(ConnectedStream connection) => new()
+    public ClientSecurityOptions For(ConnectedStream connection)
     {
-        Package = Package,
-        Credential = connection.Credential ?? Credential,
-        UseCurrentUser = UseCurrentUser && connection.Credential is null,
-        Delegate = Delegate && connection.Credential is null,
-        TargetName = TargetName,
-        KdcUrl = connection.KdcUrl ?? KdcUrl,
-        KdcCertificateAuthorities = KdcCertificateAuthorities,
-        ChannelBinding = ChannelBinding,
-        Workstation = Workstation,
-        Sign = Sign,
-        Encrypt = Encrypt,
-        DceStyle = DceStyle,
-    };
+        var isGiven = connection.Credential is not null || (connection.KdcUrl is not null && !UseCurrentUser);
+        return new()
+        {
+            Package = Package,
+            Backend = isGiven && Backend == SecurityBackend.System ? SecurityBackend.Portable : Backend,
+            Credential = connection.Credential ?? Credential,
+            UseCurrentUser = UseCurrentUser && connection.Credential is null,
+            Delegate = Delegate && !isGiven,
+            TargetName = TargetName,
+            KdcUrl = connection.KdcUrl ?? KdcUrl,
+            KdcCertificateAuthorities = KdcCertificateAuthorities,
+            ChannelBinding = ChannelBinding,
+            Workstation = Workstation,
+            Sign = Sign,
+            Encrypt = Encrypt,
+            DceStyle = DceStyle,
+        };
+    }
 }
 
 /// <summary>Whom a server accepts. Meant for test servers and for proxies that inject credentials.</summary>

@@ -8,7 +8,7 @@ namespace Devolutions.IronMeta.Security.Native;
 /// <summary>The SSPI functions, which sspi-rs and Windows both have. A handle only goes to the library that made it.</summary>
 internal abstract unsafe class SspiLibrary
 {
-    /// <summary>sspi-rs, for explicit credentials, on every platform.</summary>
+    /// <summary>sspi-rs, for accounts with their passwords, on every platform.</summary>
     internal static SspiLibrary SspiRs { get; } = new SspiRsLibrary();
 
     /// <summary>Windows' own packages, which alone can use the credentials of the current user.</summary>
@@ -20,6 +20,9 @@ internal abstract unsafe class SspiLibrary
     /// context otherwise, and its Kerberos looks for the channel bindings on the first step.
     /// </summary>
     internal abstract bool TakesEmptyContext { get; }
+
+    /// <summary>What credentials of an account are for (<c>SECPKG_CRED_</c>), which sspi-rs does not ask.</summary>
+    internal abstract uint AccountUse { get; }
 
     internal abstract uint AcquireCredentials(ushort* package, uint use, void* identity, SecHandle* credentials);
 
@@ -67,6 +70,8 @@ internal abstract unsafe class SspiLibrary
     private sealed class SspiRsLibrary : SspiLibrary
     {
         internal override bool TakesEmptyContext => true;
+
+        internal override uint AccountUse => 0;
 
         internal override uint AcquireCredentials(ushort* package, uint use, void* identity, SecHandle* credentials) =>
             NativeSspi.AcquireCredentialsHandleW(null, package, use, null, identity, null, null, credentials, null);
@@ -142,6 +147,8 @@ internal abstract unsafe class SspiLibrary
     private sealed class WindowsLibrary : SspiLibrary
     {
         internal override bool TakesEmptyContext => false;
+
+        internal override uint AccountUse => SspiCalls.OutboundCredentials;
 
         internal override uint AcquireCredentials(ushort* package, uint use, void* identity, SecHandle* credentials) =>
             Secur32.AcquireCredentialsHandleW(null, package, use, null, identity, null, null, credentials, null);

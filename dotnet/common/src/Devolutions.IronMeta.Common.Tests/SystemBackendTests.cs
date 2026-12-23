@@ -1,0 +1,361 @@
+using System.Net;
+using System.Runtime.Versioning;
+using System.Security.Principal;
+using System.Text;
+using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
+using Xunit;
+
+namespace Devolutions.IronMeta.Common.Tests;
+
+/// <summary><see cref="SecurityBackend"/>, and the SSPI of Windows with an account and its password.</summary>
+public sealed class SystemBackendTests
+{
+    private const string Target = "host/server.example.com";
+    private static readonly byte[] s_binding = Encoding.ASCII.GetBytes("tls-server-end-point:0123456789abcdef");
+    private static readonly NetworkCredential s_alice = new("alice", "Correct horse 9 battery é", "EXAMPLE");
+    private static readonly NetworkCredential s_bob = new("bob", "Another horse 7 staple", "EXAMPLE");
+    private static readonly Uri s_kdc = new("tcp://kdc.example.com:88");
+
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task AuthenticatesAndProtectsMessagesBothWays(SecurityPackage package, bool bound)
+    {
+        SkipElsewhere();
+        using var server = SecurityContext.CreateServer(new ServerSecurityOptions
+        {
+            Package = package,
+            Accounts = [s_alice],
+            ChannelBinding = bound ? s_binding : null,
+            RequireChannelBinding = bound,
+        });
+        using var client = SecurityContext.CreateClient(Options(s_alice, package, binding: bound ? s_binding : null));
+        await AuthenticateAsync(client, server);
+
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+        Assert.Equal(bound, server.IsChannelBound);
+        Assert.Equal("NTLM", client.PackageName);
+        Assert.Equal(server.GetSessionKey(), client.GetSessionKey());
+        foreach (var (sender, receiver) in new[] { (client, server), (server, client), (client, server) })
+        {
+            var body = "a secret body"u8.ToArray();
+            var token = sender.Seal("header"u8, body, "trailer"u8);
+            Assert.NotEqual("a secret body"u8.ToArray(), body);
+            receiver.Unseal("header"u8, body, "trailer"u8, token);
+            Assert.Equal("a secret body"u8.ToArray(), body);
+            receiver.VerifySignature("signed"u8, sender.Sign("signed"u8));
+            Assert.Equal("wrapped"u8.ToArray(), receiver.Unwrap(sender.Wrap("wrapped"u8), out var encrypted));
+            Assert.True(encrypted);
+        }
+    }
+
+    /// <summary>The domain apart, in the user name, or none for a server that accepts any.</summary>
+    [SkippableTheory]
+    [InlineData("alice", "EXAMPLE", @"EXAMPLE\alice")]
+    [InlineData(@"EXAMPLE\alice", "", @"EXAMPLE\alice")]
+    [InlineData("alice@example.com", "", "alice@example.com")]
+    public async Task TakesTheNameAsThePortableOne(string user, string domain, string expected)
+    {
+        SkipElsewhere();
+        var account = new NetworkCredential(expected.Split('\\')[^1], s_alice.Password);
+        foreach (var backend in new[] { SecurityBackend.Portable, SecurityBackend.System })
+        {
+            using var server = Server(SecurityPackage.Ntlm, account);
+            using var client = SecurityContext.CreateClient(
+                Options(new NetworkCredential(user, s_alice.Password, domain), SecurityPackage.Ntlm, backend));
+            await AuthenticateAsync(client, server);
+            Assert.Equal(expected, server.ClientName);
+        }
+    }
+
+    /// <summary>No password is an empty one, or none at all to some versions of Windows, never that of the current user.</summary>
+    [SkippableFact]
+    public async Task IsRefusedWithAnotherPassword()
+    {
+        SkipElsewhere();
+        foreach (var (given, expected) in new[] { ("other", s_alice.Password), ("", s_alice.Password), ("other", "") })
+        {
+            using var server = Server(SecurityPackage.Ntlm, new NetworkCredential("alice", expected, "EXAMPLE"));
+            using var client = SecurityContext.CreateClient(
+                Options(new NetworkCredential("alice", given, "EXAMPLE"), SecurityPackage.Ntlm));
+            var error = await Assert.ThrowsAsync<SecurityContextException>(() => AuthenticateAsync(client, server));
+            Assert.Equal(SecurityError.LogonDenied, error.Error);
+        }
+    }
+
+    /// <summary>Contexts of one user do not disturb each other: see <c>WindowsAccount</c>.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task AuthenticatesOnManyConnectionsAtOnce(SecurityPackage package)
+    {
+        SkipElsewhere();
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            for (var i = 0; i < 25; i++)
+            {
+                using var server = Server(package, s_alice);
+                using var client = SecurityContext.CreateClient(Options(s_alice, package));
+                await AuthenticateAsync(client, server);
+                Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+            }
+        })));
+    }
+
+    /// <summary>One that is disposed, before or after the end, takes nothing from the others.</summary>
+    [SkippableFact]
+    public async Task SharesNothingThatEnds()
+    {
+        SkipElsewhere();
+        var options = Options(s_alice, SecurityPackage.Ntlm);
+        using var server = Server(SecurityPackage.Ntlm, s_alice);
+        using var client = SecurityContext.CreateClient(options);
+        using (var started = SecurityContext.CreateClient(options))
+        {
+            await started.StepAsync(default);
+        }
+
+        var unused = SecurityContext.CreateClient(options);
+        unused.Dispose();
+        unused.Dispose();
+        await AuthenticateAsync(client, server);
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await unused.StepAsync(default));
+    }
+
+    /// <summary>The account is the one of the options, whomever the thread impersonates.</summary>
+    [SkippableFact]
+    public async Task IsTheAccountWhoeverTheThreadImpersonates()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        using var bob = WindowsUser.LogOn(s_bob);
+        using var server = Server(SecurityPackage.Ntlm, s_alice, s_bob);
+        await RunAsAsync(bob, async () =>
+        {
+            using var user = CapturedUser.Capture();
+            using var client = user.CreateClient(SspiSecurityContextFactory.Instance, Options(s_alice, SecurityPackage.Ntlm));
+            await AuthenticateAsync(client, server);
+        });
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+    }
+
+    /// <summary>Asking for delegation is no obstacle where there is none.</summary>
+    [SkippableFact]
+    public async Task AsksForDelegation()
+    {
+        SkipElsewhere();
+        using var server = Server(SecurityPackage.Negotiate, s_alice);
+        using var client = SecurityContext.CreateClient(Options(s_alice, SecurityPackage.Negotiate, delegates: true));
+        await AuthenticateAsync(client, server);
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+    }
+
+    [Fact]
+    public void TheDefaultIsPortableForAnAccountAndWindowsForTheCurrentUser()
+    {
+        Assert.Equal(SecurityBackend.Auto, new ClientSecurityOptions { Credential = s_alice, TargetName = Target }.Backend);
+        Assert.Equal(SecurityBackend.Portable, Options(s_alice, backend: SecurityBackend.Auto).ResolveBackend());
+        Assert.Equal(SecurityBackend.Portable, Options(s_alice, backend: SecurityBackend.Portable, kdcUrl: s_kdc).ResolveBackend());
+        foreach (var options in new[]
+        {
+            Options(null, backend: SecurityBackend.Auto),
+            Options(null),
+            Options(s_alice),
+        })
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Equal(SecurityBackend.System, options.ResolveBackend());
+                SecurityContext.CreateClient(options).Dispose();
+            }
+            else
+            {
+                Assert.Throws<PlatformNotSupportedException>(() => options.ResolveBackend());
+                Assert.Throws<PlatformNotSupportedException>(() => SecurityContext.CreateClient(options));
+            }
+        }
+    }
+
+    /// <summary>What a library cannot do is an error, and never makes another library or another user take over.</summary>
+    [Fact]
+    public void WhatALibraryCannotDoIsAnError()
+    {
+        Fails<NotSupportedException>(Options(null, backend: SecurityBackend.Portable), "current user");
+        Fails<NotSupportedException>(Options(s_alice, backend: SecurityBackend.Portable, delegates: true), "delegate");
+        Fails<NotSupportedException>(Options(s_alice, backend: SecurityBackend.Auto, delegates: true), "delegate");
+        Fails<InvalidOperationException>(Options(s_alice, backend: (SecurityBackend)9), "unknown");
+        foreach (var blank in new NetworkCredential?[]
+        {
+            null,
+            new(),
+            new("", "secret", "EXAMPLE"),
+            new(@"EXAMPLE\", "secret"),
+            CredentialCache.DefaultNetworkCredentials,
+        })
+        {
+            Fails<ArgumentException>(
+                new ClientSecurityOptions { Backend = SecurityBackend.System, Credential = blank, TargetName = Target }, "credential");
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            Fails<NotSupportedException>(Options(s_alice, kdcUrl: s_kdc), "KDC");
+            Fails<NotSupportedException>(Options(null, kdcUrl: s_kdc), "KDC");
+        }
+
+        static void Fails<T>(ClientSecurityOptions options, string text)
+            where T : Exception
+        {
+            Assert.Contains(text, Assert.Throws<T>(() => options.ResolveBackend()).Message, StringComparison.Ordinal);
+            Assert.Throws<T>(() => SecurityContext.CreateClient(options));
+        }
+    }
+
+    /// <summary>What a connector gives is for the portable library.</summary>
+    [Fact]
+    public void WhatAConnectorGivesIsPortable()
+    {
+        var plain = new ConnectedStream(Stream.Null);
+        var credential = new ConnectedStream(Stream.Null) { Credential = s_bob };
+        var kdc = new ConnectedStream(Stream.Null) { KdcUrl = s_kdc };
+
+        var account = Options(s_alice, delegates: true);
+        Assert.Equal((SecurityBackend.System, true), (account.For(plain).Backend, account.For(plain).Delegate));
+        foreach (var given in new[] { credential, kdc })
+        {
+            var options = account.For(given);
+            Assert.Equal(SecurityBackend.Portable, options.ResolveBackend());
+            Assert.Same(given.Credential ?? s_alice, options.Credential);
+            Assert.Equal(given.KdcUrl, options.KdcUrl);
+        }
+
+        var current = Options(null);
+        Assert.Equal(SecurityBackend.System, current.For(plain).Backend);
+        Assert.Equal(SecurityBackend.Portable, current.For(credential).ResolveBackend());
+
+        // Nobody else can authenticate the current user.
+        Assert.True(current.For(kdc).UseCurrentUser);
+        var error = Record.Exception(() => current.For(kdc).ResolveBackend());
+        Assert.IsType(OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
+    }
+
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Negotiate, "Kerberos")]
+    [InlineData(SecurityPackage.Kerberos, "Kerberos")]
+    [InlineData(SecurityPackage.Ntlm, "NTLM")]
+    public async Task ProtectsLdap(SecurityPackage package, string expected)
+    {
+        SkipElsewhere();
+        var live = LiveServer.Get();
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+        {
+            using var context = SecurityContext.CreateClient(
+                Options(CurrentUserTests.Account(live), package, target: $"ldap/{live.Host}"));
+            using var ldap = await LiveLdap.ConnectAsync(live.Host);
+            if (package == SecurityPackage.Kerberos)
+            {
+                await ldap.BindGssApiAsync(context);
+            }
+            else
+            {
+                Assert.Equal(0, await ldap.BindAsync(context));
+            }
+
+            Assert.Equal(expected, context.PackageName);
+            Assert.EndsWith(
+                $@"\{live.Credential.UserName}", await ldap.WhoAmIAsync(context), StringComparison.OrdinalIgnoreCase);
+        }));
+    }
+
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm)]
+    [InlineData(SecurityPackage.Kerberos)]
+    [InlineData(SecurityPackage.Negotiate)]
+    public async Task ProtectsRpc(SecurityPackage package)
+    {
+        SkipElsewhere();
+        var live = LiveServer.Get();
+        using var context = SecurityContext.CreateClient(
+            Options(CurrentUserTests.Account(live), package, target: $"host/{live.Host}", dceStyle: true));
+        var type = package switch
+        {
+            SecurityPackage.Ntlm => LiveRpc.Ntlm,
+            SecurityPackage.Kerberos => LiveRpc.Kerberos,
+            _ => LiveRpc.Negotiate,
+        };
+        using var rpc = await LiveRpc.ConnectAsync(live.Host, context, type, encrypt: true);
+        await rpc.BindAsync();
+        Assert.Equal(0u, await rpc.LookupAsync());
+        Assert.Equal(0u, await rpc.LookupAsync());
+    }
+
+    [SkippableFact]
+    public async Task TellsAWrongPasswordFromAnUnknownTarget()
+    {
+        SkipElsewhere();
+        var live = LiveServer.Get();
+        var account = CurrentUserTests.Account(live);
+        using var target = SecurityContext.CreateClient(
+            Options(account, SecurityPackage.Kerberos, target: $"nothing/{live.Host}"));
+        var error = await Assert.ThrowsAsync<SecurityContextException>(async () => await target.StepAsync(default));
+        Assert.Equal(SecurityError.UnknownTarget, error.Error);
+
+        using var password = SecurityContext.CreateClient(Options(
+            new NetworkCredential("nobody-" + Guid.NewGuid().ToString("N")[..8], "wrong", account.Domain),
+            SecurityPackage.Kerberos,
+            target: $"ldap/{live.Host}"));
+        error = await Assert.ThrowsAsync<SecurityContextException>(async () => await password.StepAsync(default));
+        Assert.Equal(SecurityError.LogonDenied, error.Error);
+    }
+
+    /// <summary>Of an account, or of the current user when it is null.</summary>
+    private static ClientSecurityOptions Options(
+        NetworkCredential? credential,
+        SecurityPackage package = SecurityPackage.Negotiate,
+        SecurityBackend backend = SecurityBackend.System,
+        string target = Target,
+        byte[]? binding = null,
+        Uri? kdcUrl = null,
+        bool dceStyle = false,
+        bool delegates = false) =>
+        new()
+        {
+            Package = package,
+            Backend = backend,
+            Credential = credential,
+            UseCurrentUser = credential is null,
+            Delegate = delegates,
+            TargetName = target,
+            KdcUrl = kdcUrl,
+            ChannelBinding = binding,
+            DceStyle = dceStyle,
+        };
+
+    private static ISecurityContext Server(SecurityPackage package, params NetworkCredential[] accounts) =>
+        SecurityContext.CreateServer(new ServerSecurityOptions { Package = package, Accounts = accounts });
+
+    private static Task AuthenticateAsync(ISecurityContext client, ISecurityContext server) =>
+        CurrentUserTests.AuthenticateAsync(client, server);
+
+    private static void SkipElsewhere() => Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+
+    private static SkipException WindowsOnly() => new("only Windows has its SSPI");
+
+    [SupportedOSPlatform("windows")]
+    private static Task RunAsAsync(Microsoft.Win32.SafeHandles.SafeAccessTokenHandle token, Func<Task> run) =>
+        WindowsIdentity.RunImpersonatedAsync(token, async () =>
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            Skip.If(
+                identity.ImpersonationLevel < TokenImpersonationLevel.Impersonation,
+                "Windows does not let this process act as another logon session");
+            await run();
+        });
+}

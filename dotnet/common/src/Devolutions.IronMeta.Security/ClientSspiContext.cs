@@ -3,7 +3,7 @@ using Devolutions.IronMeta.Security.Native;
 
 namespace Devolutions.IronMeta.Security;
 
-/// <summary>The client side, for every mechanism.</summary>
+/// <summary>The client side with sspi-rs, for every mechanism.</summary>
 internal sealed class ClientSspiContext : SspiContext
 {
     private readonly SafeCredentialsHandle _credentials;
@@ -63,7 +63,7 @@ internal sealed class ClientSspiContext : SspiContext
 
         SafeCredentialsHandle Acquire(string package, string? packageList, Uri? kdcUrl) =>
             SspiCalls.AcquireCredentials(
-                package, name.User, name.Domain, credential.Password, packageList, kdcUrl);
+                SspiLibrary.SspiRs, package, name.User, name.Domain, credential.Password, packageList, kdcUrl);
     }
 
     protected override bool IsConfidential { get; }

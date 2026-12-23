@@ -5,27 +5,27 @@ using Devolutions.IronMeta.Security.Native;
 namespace Devolutions.IronMeta.Security;
 
 /// <summary>
-/// The client side as the current Windows user, with Windows' own packages: only they have the user's credentials. What
-/// <see cref="SspiContext"/> makes up for in sspi-rs, they do themselves.
+/// The client side with Windows' own packages, as the current user, whose credentials only they have, or with an account.
+/// What <see cref="SspiContext"/> makes up for in sspi-rs, they do themselves.
 /// </summary>
 [SupportedOSPlatform("windows")]
-internal sealed class CurrentUserContext : SspiContext
+internal sealed class WindowsClientContext : SspiContext
 {
     private readonly SafeCredentialsHandle _credentials;
+
+    /// <summary>Whose <see cref="_credentials"/> they are; null for the current user.</summary>
+    private WindowsAccount? _account;
     private readonly SecurityPackage _package;
     private readonly string _targetName;
     private readonly byte[]? _channelBindings;
     private readonly uint _requirements;
+    private readonly bool _isCurrentUser;
     private bool _started;
 
-    internal CurrentUserContext(ClientSecurityOptions options)
+    internal WindowsClientContext(ClientSecurityOptions options)
         : base(SspiLibrary.Windows)
     {
-        if (options.KdcUrl is not null)
-        {
-            throw new NotSupportedException("Windows finds the KDC of the current user itself: do not give its URL");
-        }
-
+        _isCurrentUser = options.UseCurrentUser;
         _package = options.Package;
         _targetName = options.TargetName;
         _channelBindings = NativeChannelBindings.Encode(options.ChannelBinding);
@@ -39,17 +39,28 @@ internal sealed class CurrentUserContext : SspiContext
         // Without the list, SPNEGO would also try PKU2U and others, for the users of Entra ID.
         _credentials = options.Package switch
         {
-            SecurityPackage.Ntlm => SspiCalls.AcquireCurrentUser(NtlmPackage, null),
-            SecurityPackage.Kerberos => SspiCalls.AcquireCurrentUser(KerberosPackage, null),
-            SecurityPackage.Negotiate => SspiCalls.AcquireCurrentUser(NegotiatePackage, "kerberos,ntlm"),
+            SecurityPackage.Ntlm => Acquire(NtlmPackage, null),
+            SecurityPackage.Kerberos => Acquire(KerberosPackage, null),
+            SecurityPackage.Negotiate => Acquire(NegotiatePackage, "kerberos,ntlm"),
             _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
         };
+
+        SafeCredentialsHandle Acquire(string package, string? packageList)
+        {
+            if (_isCurrentUser)
+            {
+                return SspiCalls.AcquireCurrentUser(package, packageList);
+            }
+
+            _account = WindowsAccount.Acquire(package, packageList, options.Credential!);
+            return _account.Handle;
+        }
     }
 
     protected override bool IsConfidential { get; }
 
-    /// <summary>Windows decides what the user may do.</summary>
-    protected override bool RunsAsProcess => false;
+    /// <summary>Windows decides what the current user may do. An account does not need the user of the thread.</summary>
+    protected override bool RunsAsProcess => !_isCurrentUser;
 
     protected override bool MayBlock => _package != SecurityPackage.Ntlm;
 
@@ -95,7 +106,7 @@ internal sealed class CurrentUserContext : SspiContext
             case SspiStatus.NoCredentials:
                 throw new SecurityContextException(
                     SecurityError.LogonDenied,
-                    $"the current user has no credentials for this server (0x{status:X8})",
+                    $"{(_isCurrentUser ? "the current user" : "the account")} has no credentials for this server (0x{status:X8})",
                     status);
             default:
                 throw SspiStatus.StepFailed(status);
@@ -170,5 +181,15 @@ internal sealed class CurrentUserContext : SspiContext
         return Join(storage.AsSpan(0, tokenLength), storage.AsSpan(trailer, data.Length + paddingLength));
     }
 
-    protected override void DisposeCredentials() => _credentials.Dispose();
+    protected override void DisposeCredentials()
+    {
+        if (_isCurrentUser)
+        {
+            _credentials.Dispose();
+        }
+        else
+        {
+            Interlocked.Exchange(ref _account, null)?.Dispose();
+        }
+    }
 }
