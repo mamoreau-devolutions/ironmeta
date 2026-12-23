@@ -43,16 +43,11 @@ internal static class TestServer
         BindConfig.AuthTypeOf(package));
 
     /// <summary>
-    /// A KDC that closes every connection, with which Negotiate goes on with NTLM at once. Without one it looks for the KDC of
-    /// the account's domain, and waits for the machine's DNS servers.
+    /// A KDC to which no connection can be made, with which Negotiate goes on with NTLM at once. Without one it looks for the
+    /// KDC of the account's domain, and waits for the machine's DNS servers. Port 0 fails without the network: connections
+    /// to a server on this machine may take seconds.
     /// </summary>
-    public static Uri AbsentKdc { get; } = new($"tcp://127.0.0.1:{Listen(async listener =>
-    {
-        while (true)
-        {
-            (await listener.AcceptTcpClientAsync()).Dispose();
-        }
-    })}");
+    public static Uri AbsentKdc { get; } = new("tcp://127.0.0.1:0");
 
     /// <summary>
     /// Waits until the proxy has counted that many recycled channels: it counts one after it told the client to go on.
