@@ -30,4 +30,9 @@
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\AccountName.cs" LinkBase="Server" />
   </ItemGroup>
 
+  <!-- The Windows users that tests impersonate. -->
+  <ItemGroup>
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Client" />
+  </ItemGroup>
+
 </Project>

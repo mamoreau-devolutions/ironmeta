@@ -1,10 +1,11 @@
 using System.Net;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
@@ -215,18 +216,31 @@ public class LiveClientTests
             return;
         }
 
-        const int newCredentials = 9;
-        const int winNt50 = 3;
-        var parts = account.Credential!.UserName.Split('@');
-        if (!LogonUserW(parts[0], parts[1], account.Credential.Password, newCredentials, winNt50, out var token))
-        {
-            throw new System.ComponentModel.Win32Exception();
-        }
+        using var token = WindowsUser.LogOn(NetworkAccount(account));
+        await LogInAsAsync(token, account.ServiceHost);
+    }
 
-        using (token)
+    /// <summary>The logon session of that test, before any key is made: see <see cref="WindowsUser.LogOn"/>.</summary>
+    [ModuleInitializer]
+    internal static void OpenSession()
+    {
+        string[] needed =
+        [
+            "IRONSSH_TEST_KDC", "IRONSSH_TEST_KERBEROS_REALM", "IRONSSH_TEST_KERBEROS_HOST", "RDP_USERNAME", "RDP_PASSWORD",
+        ];
+        if (OperatingSystem.IsWindows()
+            && needed.All(name => Environment.GetEnvironmentVariable(name) is { Length: > 0 })
+            && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("IRONSSH_TEST_CURRENT_USER")))
         {
-            await LogInAsAsync(token, account.ServiceHost);
+            WindowsUser.Prepare((NetworkAccount(Kerberos(Live.Require("IRONSSH_TEST_KDC"))), 0));
         }
+    }
+
+    /// <summary>The account as Windows logs it on: with the domain apart.</summary>
+    private static NetworkCredential NetworkAccount(SshKerberosOptions options)
+    {
+        var parts = options.Credential!.UserName.Split('@');
+        return new NetworkCredential(parts[0], options.Credential.Password, parts[1]);
     }
 
     private static async Task LogInAsCurrentUserAsync(string serviceHost)
@@ -256,11 +270,6 @@ public class LiveClientTests
                 "Windows does not let this process act as another logon session");
         }
     }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 
     /// <summary>The account and the KDC come with the connection, over a client that knows neither.</summary>
     [SkippableFact]

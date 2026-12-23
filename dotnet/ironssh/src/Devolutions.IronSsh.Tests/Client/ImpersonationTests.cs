@@ -1,8 +1,12 @@
+using System.ComponentModel;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronSsh.Crypto;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace Devolutions.IronSsh.Tests.Client;
@@ -66,7 +70,7 @@ public class ImpersonationTests
     {
         SkipElsewhere();
         await ForwardAsync(await SshClient.ConnectAsync(Serve(), ClientFixture.Options()));
-        using var token = WindowsUser.GetFlowingToken(kind);
+        using var token = GetFlowingToken(kind);
         await WindowsIdentity.RunImpersonatedAsync(token, async () =>
         {
             var user = WindowsUser.Current;
@@ -126,6 +130,35 @@ public class ImpersonationTests
             Assert.Equal(file.Length, key.ExportOpenSsh().Length);
         }
     }
+
+    /// <summary>A token for <c>RunImpersonated</c>, of the anonymous user too: that of a thread which is it.</summary>
+    private static SafeAccessTokenHandle GetFlowingToken(WindowsUserKind kind)
+    {
+        const uint query = 0x8;
+        const uint impersonate = 0x4;
+        const uint duplicate = 0x2;
+        var token = WindowsUser.GetToken(kind);
+        if (token is null)
+        {
+            WindowsUser.Run(kind, () =>
+            {
+                if (!OpenThreadToken(GetCurrentThread(), query | impersonate | duplicate, true, out token))
+                {
+                    throw new Win32Exception();
+                }
+            });
+        }
+
+        return token!;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool OpenThreadToken(nint thread, uint access, bool openAsSelf, out SafeAccessTokenHandle token);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern nint GetCurrentThread();
 
     private static void SkipElsewhere() => Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has users to impersonate");
 
