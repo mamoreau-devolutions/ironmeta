@@ -3,6 +3,7 @@ using System.Reflection;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces;
+using Devolutions.IronMsrpc.Interfaces.DnsServer;
 using Devolutions.IronMsrpc.Interfaces.EventLog;
 using Devolutions.IronMsrpc.Interfaces.GroupKeys;
 using Devolutions.IronMsrpc.Interfaces.Printing;
@@ -31,6 +32,7 @@ public class InterfaceOperationsTests
         (WindowsEventService.Operations, [typeof(WindowsEventService)]),
         (PrintSystem.Operations, [typeof(PrintSystem)]),
         (GroupKeyDistribution.Operations, [typeof(GroupKeyDistribution)]),
+        (DnsServerManagement.Operations, [typeof(DnsServerManagement)]),
     ];
 
     /// <summary>Each operation that is described here is either one that reads or one that acts.</summary>

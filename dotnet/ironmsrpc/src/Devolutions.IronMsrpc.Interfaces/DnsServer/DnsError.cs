@@ -1,0 +1,164 @@
+namespace Devolutions.IronMsrpc.Interfaces.DnsServer;
+
+/// <summary>
+/// The statuses of the calls: Win32 errors, those of DNS among them (MS-ERREF 2.2). A call that the server refuses
+/// throws an <see cref="Connector.RpcException"/> with one.
+/// </summary>
+public static class DnsError
+{
+    public const uint Success = 0;
+    public const uint AccessDenied = 5;
+    public const uint NotSupported = 50;
+    public const uint InvalidParameter = 87;
+
+    /// <summary>More nodes follow.</summary>
+    public const uint MoreData = 234;
+
+    public const uint InvalidType = 9551;
+    public const uint InvalidIPAddress = 9552;
+    public const uint InvalidProperty = 9553;
+    public const uint TryAgainLater = 9554;
+    public const uint NotUnique = 9555;
+    public const uint NonRfcName = 9556;
+    public const uint InvalidNameChar = 9560;
+    public const uint NumericName = 9561;
+    public const uint NotAllowedOnRootServer = 9562;
+    public const uint NotAllowedUnderDelegation = 9563;
+    public const uint CannotFindRootHints = 9564;
+    public const uint InconsistentRootHints = 9565;
+    public const uint DwordValueTooSmall = 9566;
+    public const uint DwordValueTooLarge = 9567;
+    public const uint BackgroundLoading = 9568;
+    public const uint NotAllowedOnReadOnlyDomainController = 9569;
+    public const uint AddressRequired = 9573;
+    public const uint ZoneDoesNotExist = 9601;
+    public const uint NoZoneInfo = 9602;
+    public const uint InvalidZoneOperation = 9603;
+    public const uint ZoneConfigurationError = 9604;
+    public const uint ZoneHasNoSoaRecord = 9605;
+    public const uint ZoneHasNoNsRecords = 9606;
+    public const uint ZoneLocked = 9607;
+    public const uint ZoneCreationFailed = 9608;
+    public const uint ZoneAlreadyExists = 9609;
+    public const uint AutozoneAlreadyExists = 9610;
+    public const uint InvalidZoneType = 9611;
+    public const uint SecondaryRequiresMasterIP = 9612;
+    public const uint ZoneNotSecondary = 9613;
+    public const uint NeedSecondaryAddresses = 9614;
+    public const uint WinsInitFailed = 9615;
+    public const uint NeedWinsServers = 9616;
+    public const uint NbstatInitFailed = 9617;
+    public const uint SoaDeleteInvalid = 9618;
+    public const uint ForwarderAlreadyExists = 9619;
+    public const uint ZoneRequiresMasterIP = 9620;
+    public const uint ZoneIsShutdown = 9621;
+    public const uint PrimaryRequiresDataFile = 9651;
+    public const uint InvalidDataFileName = 9652;
+    public const uint DataFileOpenFailure = 9653;
+    public const uint FileWritebackFailed = 9654;
+    public const uint DataFileParsing = 9655;
+    public const uint RecordDoesNotExist = 9701;
+    public const uint RecordFormat = 9702;
+    public const uint NodeCreationFailed = 9703;
+    public const uint UnknownRecordType = 9704;
+    public const uint RecordTimedOut = 9705;
+    public const uint NameNotInZone = 9706;
+    public const uint CnameLoop = 9707;
+    public const uint NodeIsCname = 9708;
+    public const uint CnameCollision = 9709;
+    public const uint RecordOnlyAtZoneRoot = 9710;
+    public const uint RecordAlreadyExists = 9711;
+    public const uint SecondaryData = 9712;
+    public const uint NoCreateCacheData = 9713;
+    public const uint NameDoesNotExist = 9714;
+    public const uint PtrCreateFailed = 9715;
+    public const uint DomainUndeleted = 9716;
+    public const uint DsUnavailable = 9717;
+    public const uint DsZoneAlreadyExists = 9718;
+    public const uint NoBootfileIfDsZone = 9719;
+    public const uint PartitionDoesNotExist = 9901;
+    public const uint PartitionAlreadyExists = 9902;
+    public const uint PartitionNotEnlisted = 9903;
+    public const uint PartitionAlreadyEnlisted = 9904;
+    public const uint PartitionNotAvailable = 9905;
+    public const uint PartitionFsmoError = 9906;
+
+    /// <summary>The name of an error in the Windows headers; null for one that is not here.</summary>
+    public static string? Name(uint status) => status switch
+    {
+        Success => "ERROR_SUCCESS",
+        AccessDenied => "ERROR_ACCESS_DENIED",
+        NotSupported => "ERROR_NOT_SUPPORTED",
+        InvalidParameter => "ERROR_INVALID_PARAMETER",
+        MoreData => "ERROR_MORE_DATA",
+        InvalidType => "DNS_ERROR_INVALID_TYPE",
+        InvalidIPAddress => "DNS_ERROR_INVALID_IP_ADDRESS",
+        InvalidProperty => "DNS_ERROR_INVALID_PROPERTY",
+        TryAgainLater => "DNS_ERROR_TRY_AGAIN_LATER",
+        NotUnique => "DNS_ERROR_NOT_UNIQUE",
+        NonRfcName => "DNS_ERROR_NON_RFC_NAME",
+        InvalidNameChar => "DNS_ERROR_INVALID_NAME_CHAR",
+        NumericName => "DNS_ERROR_NUMERIC_NAME",
+        NotAllowedOnRootServer => "DNS_ERROR_NOT_ALLOWED_ON_ROOT_SERVER",
+        NotAllowedUnderDelegation => "DNS_ERROR_NOT_ALLOWED_UNDER_DELEGATION",
+        CannotFindRootHints => "DNS_ERROR_CANNOT_FIND_ROOT_HINTS",
+        InconsistentRootHints => "DNS_ERROR_INCONSISTENT_ROOT_HINTS",
+        DwordValueTooSmall => "DNS_ERROR_DWORD_VALUE_TOO_SMALL",
+        DwordValueTooLarge => "DNS_ERROR_DWORD_VALUE_TOO_LARGE",
+        BackgroundLoading => "DNS_ERROR_BACKGROUND_LOADING",
+        NotAllowedOnReadOnlyDomainController => "DNS_ERROR_NOT_ALLOWED_ON_RODC",
+        AddressRequired => "DNS_ERROR_ADDRESS_REQUIRED",
+        ZoneDoesNotExist => "DNS_ERROR_ZONE_DOES_NOT_EXIST",
+        NoZoneInfo => "DNS_ERROR_NO_ZONE_INFO",
+        InvalidZoneOperation => "DNS_ERROR_INVALID_ZONE_OPERATION",
+        ZoneConfigurationError => "DNS_ERROR_ZONE_CONFIGURATION_ERROR",
+        ZoneHasNoSoaRecord => "DNS_ERROR_ZONE_HAS_NO_SOA_RECORD",
+        ZoneHasNoNsRecords => "DNS_ERROR_ZONE_HAS_NO_NS_RECORDS",
+        ZoneLocked => "DNS_ERROR_ZONE_LOCKED",
+        ZoneCreationFailed => "DNS_ERROR_ZONE_CREATION_FAILED",
+        ZoneAlreadyExists => "DNS_ERROR_ZONE_ALREADY_EXISTS",
+        AutozoneAlreadyExists => "DNS_ERROR_AUTOZONE_ALREADY_EXISTS",
+        InvalidZoneType => "DNS_ERROR_INVALID_ZONE_TYPE",
+        SecondaryRequiresMasterIP => "DNS_ERROR_SECONDARY_REQUIRES_MASTER_IP",
+        ZoneNotSecondary => "DNS_ERROR_ZONE_NOT_SECONDARY",
+        NeedSecondaryAddresses => "DNS_ERROR_NEED_SECONDARY_ADDRESSES",
+        WinsInitFailed => "DNS_ERROR_WINS_INIT_FAILED",
+        NeedWinsServers => "DNS_ERROR_NEED_WINS_SERVERS",
+        NbstatInitFailed => "DNS_ERROR_NBSTAT_INIT_FAILED",
+        SoaDeleteInvalid => "DNS_ERROR_SOA_DELETE_INVALID",
+        ForwarderAlreadyExists => "DNS_ERROR_FORWARDER_ALREADY_EXISTS",
+        ZoneRequiresMasterIP => "DNS_ERROR_ZONE_REQUIRES_MASTER_IP",
+        ZoneIsShutdown => "DNS_ERROR_ZONE_IS_SHUTDOWN",
+        PrimaryRequiresDataFile => "DNS_ERROR_PRIMARY_REQUIRES_DATAFILE",
+        InvalidDataFileName => "DNS_ERROR_INVALID_DATAFILE_NAME",
+        DataFileOpenFailure => "DNS_ERROR_DATAFILE_OPEN_FAILURE",
+        FileWritebackFailed => "DNS_ERROR_FILE_WRITEBACK_FAILED",
+        DataFileParsing => "DNS_ERROR_DATAFILE_PARSING",
+        RecordDoesNotExist => "DNS_ERROR_RECORD_DOES_NOT_EXIST",
+        RecordFormat => "DNS_ERROR_RECORD_FORMAT",
+        NodeCreationFailed => "DNS_ERROR_NODE_CREATION_FAILED",
+        UnknownRecordType => "DNS_ERROR_UNKNOWN_RECORD_TYPE",
+        RecordTimedOut => "DNS_ERROR_RECORD_TIMED_OUT",
+        NameNotInZone => "DNS_ERROR_NAME_NOT_IN_ZONE",
+        CnameLoop => "DNS_ERROR_CNAME_LOOP",
+        NodeIsCname => "DNS_ERROR_NODE_IS_CNAME",
+        CnameCollision => "DNS_ERROR_CNAME_COLLISION",
+        RecordOnlyAtZoneRoot => "DNS_ERROR_RECORD_ONLY_AT_ZONE_ROOT",
+        RecordAlreadyExists => "DNS_ERROR_RECORD_ALREADY_EXISTS",
+        SecondaryData => "DNS_ERROR_SECONDARY_DATA",
+        NoCreateCacheData => "DNS_ERROR_NO_CREATE_CACHE_DATA",
+        NameDoesNotExist => "DNS_ERROR_NAME_DOES_NOT_EXIST",
+        PtrCreateFailed => "DNS_WARNING_PTR_CREATE_FAILED",
+        DomainUndeleted => "DNS_WARNING_DOMAIN_UNDELETED",
+        DsUnavailable => "DNS_ERROR_DS_UNAVAILABLE",
+        DsZoneAlreadyExists => "DNS_ERROR_DS_ZONE_ALREADY_EXISTS",
+        NoBootfileIfDsZone => "DNS_ERROR_NO_BOOTFILE_IF_DS_ZONE",
+        PartitionDoesNotExist => "DNS_ERROR_DP_DOES_NOT_EXIST",
+        PartitionAlreadyExists => "DNS_ERROR_DP_ALREADY_EXISTS",
+        PartitionNotEnlisted => "DNS_ERROR_DP_NOT_ENLISTED",
+        PartitionAlreadyEnlisted => "DNS_ERROR_DP_ALREADY_ENLISTED",
+        PartitionNotAvailable => "DNS_ERROR_DP_NOT_AVAILABLE",
+        PartitionFsmoError => "DNS_ERROR_DP_FSMO_ERROR",
+        _ => null,
+    };
+}
