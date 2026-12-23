@@ -120,6 +120,18 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         await quiet.FinishAsync();
     }
 
+    /// <summary>[MS-SMB2] 3.3.5.3: Windows clients begin in SMB1.</summary>
+    [Fact]
+    public async Task Smb1NegotiatesSmb2()
+    {
+        using var client = await RawClient.ConnectAsync(
+            _fixture.Address, _fixture.Server.Options, ProxyFixture.ProxyCredential, fromSmb1: true);
+        await client.AuthenticateAsync();
+        await client.SendEncryptedAsync((client.NextHeader(), new EchoRequest()));
+        Assert.Equal([NtStatus.Success], Statuses(await FinalsAsync(client, 1)));
+        await FinishAsync(client);
+    }
+
     /// <summary>[MS-SMB2] 3.3.5.2.3: a client that spends credits it was not granted is ended.</summary>
     [Fact]
     public async Task EndsClientsThatOverspendCredits()

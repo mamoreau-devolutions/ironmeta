@@ -379,6 +379,35 @@ public class LiveTests
     }
 
     /// <summary>
+    /// A DFS link to the root of the share: <c>namespace\link</c> of the server, or <c>domain\namespace\link</c>. The
+    /// variables are those of the Rust tests.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("IRONSMB_TEST_DFS_PATH")]
+    [InlineData("IRONSMB_TEST_DFS_DOMAIN_PATH")]
+    public async Task DfsLinks(string variable)
+    {
+        var value = Environment.GetEnvironmentVariable(variable);
+        Skip.If(string.IsNullOrEmpty(value), $"{variable} is not set");
+        var (server, options, share, user, password) = Settings();
+        var link = variable == "IRONSMB_TEST_DFS_PATH" ? $@"\\{server}\{value}" : $@"\\{value}";
+        await using var resolver = new DfsResolver(new SmbCredential(user, password), options);
+        Assert.True((await resolver.ResolveAsync(link[..link.LastIndexOf('\\')])).Tree.IsDfs);
+
+        var name = $"ironsmb-{Guid.NewGuid():N}.txt";
+        var resolved = await resolver.ResolveAsync($@"{link}\{name}");
+        Assert.Equal(name, resolved.Path);
+        Assert.Contains(share, resolved.Unc, StringComparison.OrdinalIgnoreCase);
+        await resolved.Tree.WriteAllBytesAsync(name, "through the link"u8.ToArray());
+
+        await using var client = await SmbClient.ConnectAsync(server, options);
+        await using var session = await client.AuthenticateAsync(new SmbCredential(user, password));
+        await using var tree = await session.ConnectTreeAsync(share);
+        Assert.Equal("through the link"u8.ToArray(), await tree.ReadAllBytesAsync(name));
+        await tree.DeleteFileAsync(name);
+    }
+
+    /// <summary>
     /// Through the proxy: relayed as it is, signed, then terminated, the client with an account of the proxy and the
     /// proxy with that of the server, encrypting and read-only.
     /// </summary>
@@ -422,6 +451,231 @@ public class LiveTests
                 await proxy.Finished;
             }
         });
+
+    /// <summary>
+    /// Outputs that fill their buffer exactly, fall one byte short or are cut (STATUS_BUFFER_OVERFLOW): the client
+    /// refuses any that is longer than was asked for, and real servers must never look like that.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("compressed")]
+    [InlineData("encrypted")]
+    [InlineData("2.0.2")]
+    [InlineData("relayed")]
+    [InlineData("terminated")]
+    public async Task OddSizes(string how)
+    {
+        // At most 64 KiB for an output with 2.0.2.
+        Func<SmbClientOptions, SmbClientOptions> customize = how switch
+        {
+            "compressed" => o => o with { CompressData = true },
+            "encrypted" => o => o with { Encryption = EncryptionMode.Required },
+            "2.0.2" => o => o.WithDialectRange(Dialect.Smb202, Dialect.Smb202),
+            _ => o => o,
+        };
+        var policy = new SmbPolicy { AllowAnyShare = true };
+        await WithDirectoryAsync(customize, async (tree, directory) =>
+        {
+            if (how is not ("relayed" or "terminated"))
+            {
+                await OddSizesAsync(tree, tree, directory);
+                return;
+            }
+
+            var (server, options, share, user, password) = Settings();
+            await using var proxy = new OneConnection(async client =>
+            {
+                if (how == "relayed")
+                {
+                    var connected = await SmbTcpConnector.Instance.ConnectAsync(server, options.Port);
+                    await SmbProxy.RelayAsync(client, connected.Stream, policy);
+                    return;
+                }
+
+                await using var upstream = await SmbClient.ConnectAsync(server, options);
+                await using var session = await upstream.AuthenticateAsync(new SmbCredential(user, password));
+                await SmbProxy.TerminateAsync(
+                    client, session, ProxyFixture.Inbound, policy);
+            });
+            await using var inbound = await SmbClient.ConnectAsync(server, proxy.Redirect(options));
+            var through = await inbound.AuthenticateAsync(
+                how == "relayed" ? new SmbCredential(user, password) : ProxyFixture.ProxyCredential);
+            await OddSizesAsync(await through.ConnectTreeAsync(share), tree, directory);
+            await through.LogoffAsync();
+            inbound.Dispose();
+            await proxy.Finished;
+        });
+    }
+
+    private static async Task OddSizesAsync(SmbTree tree, SmbTree other, string directory)
+    {
+        await ReadsOfOddSizesAsync(tree, $"{directory}/data.bin");
+        await QueriesOfOddSizesAsync(tree, $"{directory}/a name of an odd length.bin");
+        await PipeAnswersOfOddSizesAsync(tree);
+        await FullListingsAndNotificationsAsync(tree, other, directory);
+    }
+
+    private static async Task ReadsOfOddSizesAsync(SmbTree tree, string path)
+    {
+        // What any server reads at once.
+        const int MaxRead = 65536;
+        foreach (var size in new[]
+        {
+            1, 7, 4095, 4096, 4097, 65535, 65536, 65537, (1 << 20) - 1, 1 << 20, (3 << 20) + 13,
+        })
+        {
+            // Half of it compresses.
+            var data = TestData.Pattern(size, 3);
+            data.AsSpan(0, size / 2).Fill((byte)'a');
+            await tree.WriteAllBytesAsync(path, data);
+            Same(data, await tree.ReadAllBytesAsync(path));
+            await using var file = await tree.OpenAsync(path, SmbOpenOptions.Read);
+            foreach (var (offset, length) in new[]
+            {
+                (0, 1), (0, size), (size / 2, 4097), (size - 1, 65536), (size / 3, size),
+            })
+            {
+                var part = await file.ReadBlockAsync((ulong)offset, (uint)Math.Min(length, MaxRead));
+                Same(data[offset..Math.Min(size, offset + Math.Min(length, MaxRead))], part.ToArray());
+            }
+        }
+
+        await tree.DeleteFileAsync(path);
+    }
+
+    private static async Task QueriesOfOddSizesAsync(SmbTree tree, string path)
+    {
+        const ControlCode SetSparse = (ControlCode)0x0009_00C4;
+        const ControlCode QueryAllocatedRanges = (ControlCode)0x0009_40CF;
+
+        // The output, or nothing when the server refuses the size with an error.
+        static async Task<ReadOnlyMemory<byte>?> OutputAsync(Task<ReadOnlyMemory<byte>> query)
+        {
+            try
+            {
+                return await query;
+            }
+            catch (SmbStatusException)
+            {
+                return null;
+            }
+        }
+
+        await using (var file = await tree.OpenAsync(
+            path, SmbOpenOptions.Create(FileMode.Create, FileAccess.ReadWrite)))
+        {
+            foreach (var (type, informationClass) in new[]
+            {
+                (InfoType.File, (byte)FileInformationClass.All),
+                (InfoType.File, (byte)FileInformationClass.NetworkOpen),
+                (InfoType.File, (byte)FileInformationClass.Stream),
+                (InfoType.Filesystem, (byte)1), // FileFsVolumeInformation
+                (InfoType.Filesystem, (byte)5), // FileFsAttributeInformation
+            })
+            {
+                var whole = (await file.QueryInfoAsync(type, informationClass, 65536)).Length;
+                for (var limit = 1; limit < whole + 10; limit++)
+                {
+                    // A cut output may say how long the whole is; one with room is the whole.
+                    var part = await OutputAsync(file.QueryInfoAsync(type, informationClass, (uint)limit));
+                    Assert.True(limit < whole || part?.Length == whole, $"{type} {informationClass}: {limit}");
+                }
+            }
+
+            for (uint limit = 0; limit < 40; limit++)
+            {
+                await OutputAsync(file.ControlAsync(ControlCode.SrvRequestResumeKey, default, limit));
+                await OutputAsync(file.ControlAsync(ControlCode.SrvEnumerateSnapshots, default, limit));
+            }
+
+            // Three ranges of 16 bytes each, where the file system has sparse files.
+            if (await OutputAsync(file.ControlAsync(SetSparse, default, 0)) is not null)
+            {
+                for (var index = 0UL; index < 3; index++)
+                {
+                    await file.WriteAsync(index << 22, TestData.Pattern(65536, 1));
+                }
+
+                var all = new byte[16];
+                BinaryPrimitives.WriteInt64LittleEndian(all.AsSpan(8), 1 << 24);
+                for (uint limit = 0; limit <= 50; limit++)
+                {
+                    var ranges = await OutputAsync(file.ControlAsync(QueryAllocatedRanges, all, limit));
+                    Assert.True(limit < 48 || ranges?.Length == 48, $"{limit}: {ranges?.Length}");
+                }
+            }
+        }
+
+        await tree.DeleteFileAsync(path);
+    }
+
+    /// <summary>
+    /// A pipe gives the answer in as many parts as it takes, all but the last with STATUS_BUFFER_OVERFLOW.
+    /// </summary>
+    private static async Task PipeAnswersOfOddSizesAsync(SmbTree tree)
+    {
+        // A bind to srvsvc with NDR ([C706] 12.6.4.3).
+        var bind = Convert.FromHexString(
+            "05000B03100000004800000001000000B810B810000000000100000000000100"
+            + "C84F324B7016D30112785A47BF6EE18803000000045D888AEB1CC9119FE808002B10486002000000");
+        await using var ipc = await tree.Session.ConnectTreeAsync("IPC$");
+        foreach (var limit in new uint[] { 1, 7, 16, 17, 31, 32, 33, 66, 67, 68, 69, 70, 4096 })
+        {
+            await using var pipe = await ipc.OpenAsync("srvsvc", SmbOpenOptions.Pipe);
+            var answer = new List<byte>((await pipe.TransceiveAsync(bind, limit)).ToArray());
+            Assert.NotEmpty(answer);
+            while (answer.Count < 10 || answer.Count < answer[8] + (answer[9] << 8))
+            {
+                answer.AddRange((await pipe.ReadBlockAsync(0, limit)).ToArray());
+            }
+
+            Assert.Equal(answer[8] + (answer[9] << 8), answer.Count);
+            Assert.Equal(12, answer[2]); // bind_ack
+        }
+    }
+
+    /// <summary>
+    /// Listings of several buffers, and notifications that fill theirs to the last bytes or overflow it.
+    /// </summary>
+    private static async Task FullListingsAndNotificationsAsync(SmbTree tree, SmbTree other, string directory)
+    {
+        // 412 bytes for each notification: 159 of them fit in 64 KiB.
+        foreach (var (count, first) in new[] { (158, 180), (159, 180), (160, 180), (159, 199), (420, 3) })
+        {
+            await using var watcher = await tree.WatchAsync(directory, CompletionFilter.FileName, recursive: false);
+            using (var limit = new CancellationTokenSource(200))
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => watcher.ReadAsync(limit.Token));
+            }
+
+            var names = Enumerable.Range(0, count)
+                .Select(i => $"{i:D3}{new string('n', i == 0 ? first : 197)}").ToList();
+            foreach (var name in names)
+            {
+                await using var file = await other.OpenAsync(
+                    $"{directory}/{name}", SmbOpenOptions.Create(FileMode.Create, FileAccess.Write));
+            }
+
+            var seen = new List<string>();
+            while (seen.Count < count)
+            {
+                var changes = await watcher.ReadAsync().WaitAsync(TestServer.Patience);
+                if (changes.Overflow)
+                {
+                    break;
+                }
+
+                seen.AddRange(changes.Changes.Select(c => c.FileName));
+            }
+
+            Assert.Equal(names.Take(seen.Count), seen);
+            var listed = await ToListAsync(tree.ListAsync(directory));
+            Assert.Equal(names, listed.Select(e => e.FileName).Order(StringComparer.Ordinal));
+            foreach (var name in names)
+            {
+                await tree.DeleteFileAsync($"{directory}/{name}");
+            }
+        }
+    }
 
     /// <summary>Serves the first connection to a port.</summary>
     private sealed class OneConnection : IAsyncDisposable

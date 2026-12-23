@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Pdu.Compression;
@@ -372,6 +373,22 @@ public class MessageTests
         Assert.True(Dialect.Smb30.IsSmb3());
         Assert.False(Dialect.Smb21.IsSmb3());
         Assert.False(Dialect.Wildcard.IsSmb3());
+    }
+
+    [Fact]
+    public void Smb1NegotiateOffersSmb2()
+    {
+        static byte[] Frame(byte command, string dialects) =>
+            [0xFF, .. "SMB"u8, command, .. new byte[28], (byte)dialects.Length, 0, .. Encoding.ASCII.GetBytes(dialects)];
+        var windows = Frame(0x72, "\u0002NT LM 0.12\0\u0002SMB 2.002\0\u0002SMB 2.???\0");
+        Assert.Equal([Dialect.Smb202, Dialect.Wildcard], NegotiateRequest.FromSmb1(windows)!.Dialects);
+        for (var length = 0; length < windows.Length; length++)
+        {
+            Assert.Null(NegotiateRequest.FromSmb1(windows.AsSpan(0, length)));
+        }
+
+        Assert.Null(NegotiateRequest.FromSmb1(Frame(0x72, "\u0002NT LM 0.12\0")));
+        Assert.Null(NegotiateRequest.FromSmb1(Frame(0x73, "\u0002SMB 2.???\0")));
     }
 
     [Fact]

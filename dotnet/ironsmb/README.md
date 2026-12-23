@@ -167,6 +167,7 @@ Some tests need more, and are skipped without it:
   the Rust tests.
 - Guests and anonymous users: `IRONSMB_TEST_GUEST_SERVER` and `IRONSMB_TEST_GUEST_SHARE`, for which
   `ironsmb/testsuite/docker-compose.yml` has `samba-guest` (`localhost:4447`, share `public`).
+- DFS: `IRONSMB_TEST_DFS_PATH` and `IRONSMB_TEST_DFS_DOMAIN_PATH`, as for the Rust tests.
 - Kerberos: the `IRONSMB_TEST_KERBEROS_...` variables and `IRONSMB_TEST_KDC_URLS`, as for the Rust tests, except that the
   system must trust the KDC proxy.
 

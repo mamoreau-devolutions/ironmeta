@@ -124,6 +124,26 @@ public sealed class QuicTests : IDisposable
         Assert.True(file.Tree.Session.Client.ConnectionInfo.AcceptTransportSecurity);
     }
 
+    /// <summary>
+    /// The time to log in counts from the QUIC connection: the server does not know of a stream on which nothing was
+    /// sent.
+    /// </summary>
+    [SkippableFact]
+    public async Task ConnectionsWithoutAStreamEnd()
+    {
+        var failures = new TaskCompletionSource<Exception>();
+        await using var server = await StartAsync(options => options with
+        {
+            LoginTimeout = TimeSpan.FromSeconds(1),
+            OnConnectionFailed = failure => failures.TrySetResult(failure),
+        });
+        var silent = await Trusting().ConnectAsync("127.0.0.1", server.Port, "localhost", default);
+        await using var stream = silent.Stream;
+        Assert.IsType<TimeoutException>(await failures.Task.WaitAsync(TestServer.Patience));
+        await Assert.ThrowsAnyAsync<IOException>(
+            () => stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TestServer.Patience));
+    }
+
     /// <summary>With the Rust server, whose TLS and QUIC are others.</summary>
     [SkippableTheory]
     [InlineData(false)]
@@ -227,6 +247,8 @@ public sealed class QuicTests : IDisposable
         }
 
         public LocalServer Tcp { get; }
+
+        public int Port => _listener.LocalEndPoint.Port;
 
         public async Task<SmbClient> ConnectAsync(
             SmbQuicConnector connector,

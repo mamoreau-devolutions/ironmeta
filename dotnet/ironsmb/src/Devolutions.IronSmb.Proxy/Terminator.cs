@@ -86,6 +86,11 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         ulong? encryptedSession;
         lock (_gate)
         {
+            if (FrameKinds.Detect(frame) == FrameKind.Smb1)
+            {
+                return [NegotiateSmb1(frame)];
+            }
+
             (var plain, encryptedSession) = Unwrap(frame);
             messages = Framing.SplitCompound(plain);
 
@@ -275,10 +280,8 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
                 var key = _sessions.GetValueOrDefault(sessionId)?.Keys?.ClientToServer
                     ?? throw new SmbProtocolException("encrypted message for an unknown session");
                 return (key.Decrypt(frame), sessionId);
-            case FrameKind.Compressed:
-                throw new SmbProtocolException("compressed message without negotiated compression");
             default:
-                throw new SmbProtocolException("SMB1 is not supported");
+                throw new SmbProtocolException("compressed message without negotiated compression");
         }
     }
 
@@ -395,6 +398,49 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         }
     }
 
+    /// <summary>
+    /// The answer to an SMB1 NEGOTIATE that offers SMB2 ([MS-SMB2] 3.3.5.3): the client negotiates again, in SMB2,
+    /// unless SMB 2.0.2 is all there is.
+    /// </summary>
+    private ClientEvent.Send NegotiateSmb1(byte[] frame)
+    {
+        if (NegotiateRequest.FromSmb1(frame) is not { } negotiate)
+        {
+            throw new SmbProtocolException("SMB1 is not supported");
+        }
+
+        var request = new Incoming(frame, new Header(Command.Negotiate), false);
+        if (_negotiated is not null || !_window.Take(0, 1))
+        {
+            throw new SmbProtocolException("an SMB1 NEGOTIATE on a connection that has begun");
+        }
+
+        if (negotiate.Dialects.Contains(Dialect.Wildcard) && options.Dialects.Any(ours => ours >= Dialect.Smb21))
+        {
+            return new ClientEvent.Send(Encode(
+                request.Header,
+                NtStatus.Success,
+                Response(Dialect.Wildcard, Capabilities.Dfs | Capabilities.LargeMtu, (uint)options.MaxIOSize, [])));
+        }
+
+        var answer = Negotiate(request, negotiate);
+        return _negotiated is null ? throw new SmbProtocolException("SMB1 is not supported") : answer;
+    }
+
+    private NegotiateResponse Response(
+        Dialect dialect, Capabilities capabilities, uint maxIO, IReadOnlyList<NegotiateContext> contexts) => new()
+        {
+            SecurityMode = SecurityMode.SigningEnabled | (options.RequireSigning ? SecurityMode.SigningRequired : 0),
+            Dialect = dialect,
+            ServerGuid = options.ServerGuid,
+            Capabilities = capabilities,
+            MaxTransactSize = maxIO,
+            MaxReadSize = maxIO,
+            MaxWriteSize = maxIO,
+            SystemTime = FileTime.Now,
+            Contexts = contexts,
+        };
+
     private ClientEvent.Send Negotiate(in Incoming request, NegotiateRequest negotiate)
     {
         if (_negotiated is not null)
@@ -453,18 +499,7 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         }
 
         var maxIO = (uint)(largeMtu ? options.MaxIOSize : Math.Min(options.MaxIOSize, 65536));
-        var response = new NegotiateResponse
-        {
-            SecurityMode = SecurityMode.SigningEnabled | (options.RequireSigning ? SecurityMode.SigningRequired : 0),
-            Dialect = dialect,
-            ServerGuid = options.ServerGuid,
-            Capabilities = capabilities,
-            MaxTransactSize = maxIO,
-            MaxReadSize = maxIO,
-            MaxWriteSize = maxIO,
-            SystemTime = FileTime.Now,
-            Contexts = contexts,
-        };
+        var response = Response(dialect, capabilities, maxIO, contexts);
         _negotiated = new Negotiated(negotiate, response, cipher, signing);
         var message = Encode(request.Header, NtStatus.Success, response);
         if (dialect == Dialect.Smb311)

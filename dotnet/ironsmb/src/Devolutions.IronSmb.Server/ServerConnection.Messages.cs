@@ -28,6 +28,11 @@ internal sealed partial class ServerConnection
         var outgoing = new List<Outgoing>();
         lock (_state.Gate)
         {
+            if (frame.AsSpan().StartsWith(Header.Smb1ProtocolId))
+            {
+                return NegotiateSmb1(frame);
+            }
+
             (var plain, encryptedSession) = Unwrap(frame);
             messages = Split(plain, encryptedSession);
             if (messages is [var only] && Header.Decode(only.Span) is { Command: Command.Cancel } cancel)
@@ -123,7 +128,7 @@ internal sealed partial class ServerConnection
                 return (frame, null);
             case FrameKind.Compressed:
                 return (Decompress(frame), null);
-            case FrameKind.Transform:
+            default:
                 var sessionId = EncryptionKey.TransformSessionId(frame)
                     ?? throw new SmbDisconnectException("short transform header");
                 var key = FindSession(sessionId)?.Keys?.ClientToServer
@@ -133,9 +138,36 @@ internal sealed partial class ServerConnection
                 // A compressed message inside an encrypted one ([MS-SMB2] 3.3.5.2.1.1).
                 return (plain.AsSpan().StartsWith(TransformHeader.CompressionProtocolId) ? Decompress(plain) : plain,
                     sessionId);
-            default:
-                throw new SmbDisconnectException("SMB1 is not supported");
         }
+    }
+
+    /// <summary>
+    /// The answer to an SMB1 NEGOTIATE that offers SMB2 ([MS-SMB2] 3.3.5.3): the client negotiates again, in SMB2,
+    /// unless SMB 2.0.2 is all there is.
+    /// </summary>
+    private byte[] NegotiateSmb1(byte[] frame)
+    {
+        if (NegotiateRequest.FromSmb1(frame) is not { } request)
+        {
+            throw new SmbDisconnectException("SMB1 is not supported");
+        }
+
+        if (_negotiated is not null || !_window.Take(0, 1))
+        {
+            throw new SmbDisconnectException("an SMB1 NEGOTIATE on a connection that has begun");
+        }
+
+        var reply = request.Dialects.Contains(Dialect.Wildcard) && _options.Dialects.Any(ours => ours >= Dialect.Smb21)
+            ? new Reply(WildcardResponse())
+            : Negotiate(request);
+        if (reply.Status != NtStatus.Success)
+        {
+            throw new SmbDisconnectException("SMB1 is not supported");
+        }
+
+        var header = new Header(Command.Negotiate) { Flags = HeaderFlags.ServerToRedir };
+        header.Credits = GrantCredits(header);
+        return new ResponseMessage(header, reply.Body).Encode();
     }
 
     private byte[] Decompress(byte[] frame)

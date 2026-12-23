@@ -118,7 +118,8 @@ public sealed record SmbServerOptions
     public CompressionContext? Compression { get; init; } = CompressionContext.Supported;
 
     /// <summary>
-    /// The accounts the server accepts. One with a domain also logs in without it.
+    /// The accounts the server accepts. One with a domain also logs in without it. Windows' own client always sends a
+    /// domain, so its account needs one.
     /// </summary>
     public IReadOnlyList<NetworkCredential> Accounts { get; init; } = [];
 

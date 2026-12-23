@@ -34,6 +34,31 @@ public abstract class HostileTests
             Assert.Equal(NtStatus.Success, await loggedIn.RequestAsync(loggedIn.NextHeader(), new EchoRequest()));
         }
 
+        // [MS-SMB2] 3.3.5.3: Windows clients begin in SMB1. They do so once, and get SMB 2.0.2 when there is nothing
+        // newer.
+        [Fact]
+        public async Task Smb1NegotiatesSmb2()
+        {
+            await using var server = LocalServer.Start();
+            using var client = await RawClient.ConnectAsync(
+                server.Address, server.Options, TestServer.Credential, fromSmb1: true);
+            await client.AuthenticateAsync();
+            Assert.Equal(NtStatus.Success, await client.RequestAsync(client.NextHeader(), new EchoRequest()));
+
+            using var twice = await RawClient.OpenAsync(server);
+            await twice.SendAsync(RawClient.Smb1Negotiate);
+            await twice.ReceiveAsync();
+            await twice.SendAsync(RawClient.Smb1Negotiate);
+            await twice.ExpectEndAsync();
+
+            await using var old = LocalServer.Start(
+                customize: options => options with { Dialects = [Dialect.Smb202] });
+            using var first = await RawClient.OpenAsync(old);
+            await first.SendAsync(RawClient.Smb1Negotiate);
+            var response = Assert.Single(await first.ReceiveAsync());
+            Assert.Equal(Dialect.Smb202, Assert.IsType<NegotiateResponse>(response.Body).Dialect);
+        }
+
         // A client that does not read the NEGOTIATE response.
         [Fact]
         public async Task ConnectionsThatAreNotReadEndToo()

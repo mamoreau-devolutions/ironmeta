@@ -15,7 +15,7 @@ public sealed record InboundOptions
 
     /// <summary>
     /// The accounts of the proxy, which clients authenticate with; not those of the server. One with a domain also logs
-    /// in without it.
+    /// in without it. Windows' own client always sends a domain, so its account needs one.
     /// </summary>
     public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
 

@@ -26,6 +26,25 @@ internal sealed partial class ServerConnection
 
     private bool Offers(Capabilities capability) => (Settled.Capabilities & capability) != 0;
 
+    /// <summary>SMB 2.1 or later: the client says which in an SMB2 NEGOTIATE ([MS-SMB2] 3.3.5.3.1).</summary>
+    private NegotiateResponse WildcardResponse()
+    {
+        var maxIO = _options.LargeMtu ? (uint)_options.MaxIOSize : 65536;
+        return new NegotiateResponse
+        {
+            SecurityMode = SecurityMode.SigningEnabled | (_options.RequireSigning ? SecurityMode.SigningRequired : 0),
+            Dialect = Dialect.Wildcard,
+            ServerGuid = _options.ServerGuid,
+            Capabilities = (_options.LargeMtu ? Capabilities.LargeMtu : 0)
+                | (_options.Leasing ? Capabilities.Leasing : 0)
+                | (_options.Shares.Any(share => share.IsDfs) ? Capabilities.Dfs : 0),
+            MaxTransactSize = maxIO,
+            MaxReadSize = maxIO,
+            MaxWriteSize = maxIO,
+            SystemTime = FileTime.Now,
+        };
+    }
+
     private Reply Negotiate(NegotiateRequest request)
     {
         if (_negotiated is not null)

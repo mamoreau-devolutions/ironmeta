@@ -71,6 +71,22 @@ public class TerminateTests
     }
 
     /// <summary>
+    /// The refusal of a reauthentication is protected like any other response of the session: the client learns why.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefusedReauthenticationsSayWhy(bool encrypts)
+    {
+        await using var fixture = ProxyFixture.Terminate(
+            s_any, ProxyFixture.Inbound with { EncryptSessions = encrypts });
+        var session = await fixture.AuthenticateAsync(ProxyFixture.ProxyCredential);
+        var refused = await Assert.ThrowsAnyAsync<SmbStatusException>(() => session.ReauthenticateAsync());
+        Assert.Equal(NtStatus.RequestNotAccepted, refused.Status);
+        await fixture.FinishAsync();
+    }
+
+    /// <summary>
     /// A rename may not name a path outside the prefixes: the proxy refuses it itself.
     /// </summary>
     [Fact]

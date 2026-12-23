@@ -339,6 +339,52 @@ public sealed record NegotiateRequest : RequestBody
     /// <summary>Sent only when 3.1.1 is offered.</summary>
     public IReadOnlyList<NegotiateContext> Contexts { get; init; } = [];
 
+    /// <summary>
+    /// The SMB2 dialects that an SMB1 NEGOTIATE ([MS-CIFS] 2.2.4.52.1) offers, as Windows clients open their
+    /// connections ([MS-SMB2] 3.3.5.3): <see cref="Dialect.Wildcard"/> for <c>SMB 2.???</c>,
+    /// <see cref="Dialect.Smb202"/> for <c>SMB 2.002</c>. Null for any other SMB1 message, and when there is none of
+    /// them.
+    /// </summary>
+    public static NegotiateRequest? FromSmb1(ReadOnlySpan<byte> frame)
+    {
+        const byte CommandNegotiate = 0x72;
+        const int HeaderSize = 32;
+
+        // No parameter words, then the byte count.
+        if (!frame.StartsWith(Header.Smb1ProtocolId) || frame.Length < HeaderSize + 3 || frame[4] != CommandNegotiate
+            || frame[HeaderSize] != 0)
+        {
+            return null;
+        }
+
+        var strings = frame[(HeaderSize + 3)..];
+        var length = BinaryPrimitives.ReadUInt16LittleEndian(frame[(HeaderSize + 1)..]);
+        if (length > strings.Length)
+        {
+            return null;
+        }
+
+        var dialects = new List<Dialect>();
+        strings = strings[..length];
+        while (!strings.IsEmpty)
+        {
+            var end = strings.IndexOf((byte)0);
+            var text = end < 0 ? strings : strings[..end];
+            if (text.SequenceEqual("\u0002SMB 2.???"u8))
+            {
+                dialects.Add(Dialect.Wildcard);
+            }
+            else if (text.SequenceEqual("\u0002SMB 2.002"u8))
+            {
+                dialects.Add(Dialect.Smb202);
+            }
+
+            strings = end < 0 ? default : strings[(end + 1)..];
+        }
+
+        return dialects.Count == 0 ? null : new NegotiateRequest { Dialects = dialects };
+    }
+
     internal override void EncodeBody(WireWriter writer)
     {
         var withContexts = Dialects.Contains(Dialect.Smb311) && Contexts.Count > 0;

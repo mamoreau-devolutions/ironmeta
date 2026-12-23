@@ -16,6 +16,13 @@ internal sealed class RawClient : IDisposable
     private SessionCrypto? _crypto;
     private ulong _nextMessageId = 1;
 
+    /// <summary>The SMB1 NEGOTIATE of Windows clients.</summary>
+    public static byte[] Smb1Negotiate { get; } =
+    [
+        0xFF, .. "SMB"u8, 0x72, .. new byte[28],
+        34, 0, .. "\u0002NT LM 0.12\0\u0002SMB 2.002\0\u0002SMB 2.???\0"u8,
+    ];
+
     private RawClient(Stream stream, SmbCredential credential)
     {
         _stream = stream;
@@ -34,13 +41,25 @@ internal sealed class RawClient : IDisposable
     public static Task<RawClient> ConnectAsync(TestServer server) =>
         ConnectAsync(server.Address, server.Options, TestServer.Credential);
 
-    /// <summary>A connection past NEGOTIATE, to something else than a test server.</summary>
+    /// <summary>
+    /// A connection past NEGOTIATE, to something else than a test server; <paramref name="fromSmb1"/> begins it as
+    /// Windows clients do: in SMB1, offering SMB2 ([MS-SMB2] 3.3.5.3.1).
+    /// </summary>
     public static async Task<RawClient> ConnectAsync(
-        IPEndPoint address, SmbClientOptions options, SmbCredential credential)
+        IPEndPoint address, SmbClientOptions options, SmbCredential credential, bool fromSmb1 = false)
     {
         var client = await OpenAsync(address, credential);
+        if (fromSmb1)
+        {
+            await client.SendAsync(Smb1Negotiate);
+            var response = Assert.Single(await client.ReceiveAsync());
+            Assert.Equal((0UL, 1), (response.Header.MessageId, response.Header.Credits));
+            Assert.Equal(Dialect.Wildcard, Assert.IsType<NegotiateResponse>(response.Body).Dialect);
+        }
+
         var negotiator = new Negotiator(options, "localhost");
-        var message = negotiator.Request.EncodeRequest(new Header { Credits = 1 });
+        var message = negotiator.Request.EncodeRequest(
+            new Header { Credits = 1, MessageId = fromSmb1 ? client._nextMessageId++ : 0 });
         await client.SendAsync(message);
         negotiator.RequestSent(message);
         client.Info = negotiator.ResponseReceived(await client.ReceiveFrameAsync());
