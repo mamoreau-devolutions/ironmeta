@@ -49,7 +49,8 @@ internal sealed class Connection : IAsyncDisposable
     /// <summary>Notices from now on that the server closes the connection, until the next request.</summary>
     public void Watch() => _input.Start();
 
-    public static async ValueTask<Connection> OpenAsync(WinRmOptions options, CancellationToken cancellationToken)
+    public static async ValueTask<Connection> OpenAsync(
+        WinRmOptions options, CapturedUser? user, CancellationToken cancellationToken)
     {
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         Stream? stream = null;
@@ -75,7 +76,7 @@ internal sealed class Connection : IAsyncDisposable
             }
 
             connection = new Connection(options, stream);
-            await connection.AuthenticateAsync(connected, isTls, binding, timeout.Token).ConfigureAwait(false);
+            await connection.AuthenticateAsync(connected, user, isTls, binding, timeout.Token).ConfigureAwait(false);
             return connection;
         }
         catch (Exception e)
@@ -114,6 +115,7 @@ internal sealed class Connection : IAsyncDisposable
 
     private async ValueTask AuthenticateAsync(
         ConnectedStream connected,
+        CapturedUser? user,
         bool isTls,
         byte[]? binding,
         CancellationToken cancellationToken)
@@ -164,7 +166,9 @@ internal sealed class Connection : IAsyncDisposable
             KdcCertificateAuthorities = _options.KdcCertificateAuthorities,
             ChannelBinding = binding,
         };
-        _security = _options.SecurityContextFactory!.CreateClient(security.For(connected));
+        var factory = _options.SecurityContextFactory!;
+        security = security.For(connected);
+        _security = user?.CreateClient(factory, security) ?? factory.CreateClient(security);
         if (_options.Authentication == WinRmAuthentication.CredSsp)
         {
             await AuthenticateCredSspAsync(_security, credential!, cancellationToken).ConfigureAwait(false);

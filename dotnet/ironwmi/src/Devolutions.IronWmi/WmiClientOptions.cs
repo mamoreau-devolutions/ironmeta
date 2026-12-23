@@ -86,6 +86,15 @@ public sealed record WmiClientOptions
     /// </summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>The DCOM options that keep the current user, once <see cref="WithCapturedUser"/> found out who that is.</summary>
+    private RpcConnectionOptions? User { get; init; }
+
+    /// <summary>
+    /// The same options, for clients that are made later: with <see cref="UseCurrentUser"/>, that is the user of this thread.
+    /// </summary>
+    internal WmiClientOptions WithCapturedUser() =>
+        this with { User = new RpcConnectionOptions { UseCurrentUser = UseCurrentUser }.WithCapturedUser() };
+
     /// <summary>The options of the DCOM connections.</summary>
     /// <exception cref="ArgumentException">An option is missing or invalid.</exception>
     internal RpcConnectionOptions ToRpcOptions()
@@ -112,7 +121,7 @@ public sealed record WmiClientOptions
             throw new ArgumentException("the credential is missing or has no user name", nameof(Credential));
         }
 
-        return new RpcConnectionOptions
+        return (User ?? new RpcConnectionOptions()) with
         {
             Credential = Credential,
             UseCurrentUser = UseCurrentUser,

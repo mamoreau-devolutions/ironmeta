@@ -34,7 +34,9 @@ public sealed class WmiQueryClient : IAsyncDisposable
     public WmiTransport Transport => _winRm is null ? WmiTransport.Dcom : WmiTransport.WinRm;
 
     /// <summary>Connects over WinRM, then over DCOM if <paramref name="isUnavailable"/> says so.</summary>
-    /// <param name="winRm">For WinRM.</param>
+    /// <param name="winRm">
+    /// For WinRM. The current Windows user, if asked for here or for DCOM, is that of this thread, for all the connections.
+    /// </param>
     /// <param name="dcom">For DCOM. Its namespace is that of the queries that name none, over WinRM too.</param>
     /// <param name="isUnavailable">
     /// Whether a failure over WinRM means to try DCOM; <see cref="IsUnavailable"/> by default. When DCOM fails too, only its
@@ -49,6 +51,7 @@ public sealed class WmiQueryClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(winRm);
         ArgumentNullException.ThrowIfNull(dcom);
+        dcom = dcom.WithCapturedUser();
         var transport = new WinRmTransport(winRm with
         {
             SecurityContextFactory = winRm.SecurityContextFactory ?? SspiSecurityContextFactory.Instance,

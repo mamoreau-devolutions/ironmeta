@@ -80,6 +80,8 @@ values as CIM has them.
 `IStreamConnector` of a tunnel or of Devolutions Gateway and timeouts; over WinRM, HTTPS with its certificate callback, and
 the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32))` asks for the 32-bit providers.
 
+With `UseCurrentUser`, a client is of the user of the thread that makes it, also on the connections it opens later.
+
 `WmiError.HResultOf(exception)` gives the Windows error code of any failure of the clients: the server's own, or the one that
 Windows' client gives, such as `0x800706BA` when the server cannot be reached.
 

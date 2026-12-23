@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WsMan;
 
 namespace Devolutions.IronWmi.WinRm;
@@ -13,9 +14,15 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
     private readonly Stack<Connection> _idle = new();
     private readonly SlotQueue _slots;
     private readonly CancellationTokenSource _disposal = new();
+
+    /// <summary>The current user, for the connections that later requests open, on whatever thread.</summary>
+    private readonly CapturedUser? _user;
     private bool _disposed;
 
-    /// <summary>Connects nowhere yet: the first request, or <see cref="ConnectAsync"/>, does.</summary>
+    /// <summary>
+    /// Connects nowhere yet: the first request, or <see cref="ConnectAsync"/>, does. With
+    /// <see cref="WinRmOptions.UseCurrentUser"/>, all the connections are of the user of the thread that calls this.
+    /// </summary>
     /// <exception cref="ArgumentException">The options contradict each other.</exception>
     public WinRmTransport(WinRmOptions options)
     {
@@ -23,6 +30,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         options.Validate();
         Options = options;
         _slots = new SlotQueue(options.MaxConnections);
+
+        // Elsewhere, connecting fails.
+        _user = options.UseCurrentUser && OperatingSystem.IsWindows() ? CapturedUser.Capture() : null;
     }
 
     public WinRmOptions Options { get; }
@@ -58,7 +68,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         try
         {
             connection = await TakeIdleAsync().ConfigureAwait(false)
-                ?? await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
+                ?? await Connection.OpenAsync(Options, _user, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
         {
@@ -116,7 +126,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
                 }
             }
 
-            connection = await Connection.OpenAsync(Options, linked.Token).ConfigureAwait(false);
+            connection = await Connection.OpenAsync(Options, _user, linked.Token).ConfigureAwait(false);
             return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
@@ -257,6 +267,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         }
 
         _disposal.Cancel();
+        _user?.Dispose();
         return idle;
     }
 }
