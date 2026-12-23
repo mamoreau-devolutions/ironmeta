@@ -11,26 +11,26 @@ public sealed class WatchedTestFrameworkTests
     public async Task NamesTheTestsThatDoNotEnd()
     {
         var told = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var watch = new TestWatch(new Sink(), TimeSpan.FromSeconds(1), told.SetResult);
+        using var watch = new TestWatch(new Sink(), TimeSpan.FromSeconds(5), told.SetResult);
         var done = new Test("done");
         Assert.True(watch.OnMessage(Message.Of<ITestStarting>(done)));
         Assert.True(watch.OnMessage(Message.Of<ITestStarting>(new Test("stuck"))));
         Assert.True(watch.OnMessage(Message.Of<ITestFinished>(done)));
 
-        Assert.Equal("not done after 1 s: stuck", await told.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal("not done after 5 s: stuck", await told.Task.WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
     [Fact]
     public async Task TellsWhenNothingHappensAnymore()
     {
         var told = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var watch = new TestWatch(new Sink(), TimeSpan.FromSeconds(1), told.SetResult);
+        using var watch = new TestWatch(new Sink(), TimeSpan.FromSeconds(5), told.SetResult);
         var done = new Test("done");
         Assert.True(watch.OnMessage(Message.Of<ITestStarting>(done)));
         Assert.True(watch.OnMessage(Message.Of<ITestFinished>(done)));
 
         Assert.Equal(
-            "no test runs since 1 s, and the program has not ended", await told.Task.WaitAsync(TimeSpan.FromSeconds(30)));
+            "no test runs since 5 s, and the program has not ended", await told.Task.WaitAsync(TimeSpan.FromSeconds(30)));
     }
 
     [Fact]

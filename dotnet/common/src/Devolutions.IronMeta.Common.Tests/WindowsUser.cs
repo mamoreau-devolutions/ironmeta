@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Net;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -17,7 +19,7 @@ public enum WindowsUserKind
     Anonymous,
 
     /// <summary>
-    /// A new logon session of the process's user, with other credentials for the network. In a process without the privilege to
+    /// Another logon session of the process's user, with other credentials for the network. In a process without the privilege to
     /// impersonate, it may be only identified as well.
     /// </summary>
     LoggedOn,
@@ -28,19 +30,73 @@ public enum WindowsUserKind
 internal static class WindowsUser
 {
     private const uint AllAccess = 0xf01ff;
+    private static readonly NetworkCredential s_alice = new("alice", "password", "EXAMPLE");
+    private static readonly Dictionary<(string User, string Domain, string Password, int Number), SafeAccessTokenHandle>
+        s_sessions = [];
+
+    /// <summary>
+    /// Opens a logon session of the process's user, with an account for the network, or gives the one that is open: another
+    /// <paramref name="number"/> is another session. It stays open until the process ends.
+    /// </summary>
+    /// <remarks>
+    /// Windows protects the user's private keys with what they log on with, and starts again with another account. A key
+    /// that is imported meanwhile, by any thread, may be lost: a server then fails with "The credentials supplied to the
+    /// package were not recognized". So open the sessions in a <see cref="ModuleInitializerAttribute"/>, before any key is
+    /// made (<see cref="Prepare"/>).
+    /// </remarks>
+    public static SafeAccessTokenHandle LogOn(NetworkCredential account, int number = 0)
+    {
+        const int newCredentials = 9;
+        const int winNt50 = 3;
+        const int primaryToken = 1;
+        lock (s_sessions)
+        {
+            var key = (account.UserName, account.Domain, account.Password, number);
+            if (!s_sessions.TryGetValue(key, out var session))
+            {
+                Check(LogonUserW(
+                    account.UserName, account.Domain, account.Password, newCredentials, winNt50, out session));
+                s_sessions.Add(key, session);
+            }
+
+            Check(DuplicateTokenEx(session, AllAccess, 0, 0, primaryToken, out var token));
+            return token;
+        }
+    }
+
+    /// <summary>Opens sessions before the tests start. A test that needs one that cannot be opened tells why.</summary>
+    public static void Prepare(params ReadOnlySpan<(NetworkCredential Account, int Number)> sessions)
+    {
+        foreach (var (account, number) in sessions)
+        {
+            try
+            {
+                LogOn(account, number).Dispose();
+            }
+            catch (Win32Exception)
+            {
+            }
+        }
+    }
+
+    [ModuleInitializer]
+    internal static void Prepare()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Prepare((s_alice, 0));
+        }
+    }
 
     /// <summary>The token of a user; null for the anonymous one, which has none to give.</summary>
     public static SafeAccessTokenHandle? GetToken(WindowsUserKind kind)
     {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
         const int identification = 1;
         const int impersonationToken = 2;
         switch (kind)
         {
             case WindowsUserKind.LoggedOn:
-                Check(LogonUserW("alice", "EXAMPLE", "password", newCredentials, winNt50, out var user));
-                return user;
+                return LogOn(s_alice);
             case WindowsUserKind.Identified:
                 using (var process = WindowsIdentity.GetCurrent(TokenAccessLevels.Duplicate | TokenAccessLevels.Query))
                 {

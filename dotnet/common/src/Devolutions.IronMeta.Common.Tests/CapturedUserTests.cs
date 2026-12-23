@@ -1,6 +1,5 @@
-using System.ComponentModel;
 using System.Net;
-using System.Runtime.InteropServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using Devolutions.IronMeta.Security;
@@ -15,6 +14,8 @@ namespace Devolutions.IronMeta.Common.Tests;
 /// </summary>
 public sealed class CapturedUserTests
 {
+    private static readonly NetworkCredential s_alice = new("alice", "password", "EXAMPLE");
+
     [SkippableFact]
     public void OnlyWindowsHasOne()
     {
@@ -98,12 +99,15 @@ public sealed class CapturedUserTests
         var again = CapturedUser.Capture();
         using var token = LogOn();
         using var other = WindowsIdentity.RunImpersonated(token, CapturedUser.Capture);
-        using var token2 = LogOn();
+        using var token2 = LogOn(1);
         using var third = WindowsIdentity.RunImpersonated(token2, CapturedUser.Capture);
 
         // All are of one account, and the last two even have the same credentials for the network.
         Assert.NotEqual(process, other);
         Assert.NotEqual(other, third);
+        using var otherAgain = LogOn();
+        using var same = WindowsIdentity.RunImpersonated(otherAgain, CapturedUser.Capture);
+        Assert.Equal(other, same);
         Assert.False(process.Equals(null));
         Assert.Equal(process, again);
         Assert.Equal(process.GetHashCode(), again.GetHashCode());
@@ -140,21 +144,19 @@ public sealed class CapturedUserTests
         TargetName = "host/server.example.com",
     };
 
-    /// <summary>A new logon session of the process's user, with other credentials for the network.</summary>
-    [SupportedOSPlatform("windows")]
-    private static SafeAccessTokenHandle LogOn()
+    /// <summary>Before any test makes a key: see <see cref="WindowsUser.LogOn"/>.</summary>
+    [ModuleInitializer]
+    internal static void Prepare()
     {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
-        return LogonUserW("alice", "EXAMPLE", "password", newCredentials, winNt50, out var token)
-            ? token
-            : throw new Win32Exception();
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsUser.Prepare((s_alice, 0), (s_alice, 1));
+        }
     }
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
+    /// <summary>A logon session of the process's user, with other credentials for the network.</summary>
+    [SupportedOSPlatform("windows")]
+    private static SafeAccessTokenHandle LogOn(int number = 0) => WindowsUser.LogOn(s_alice, number);
 
     /// <summary>Keeps who it was called as, and creates nothing.</summary>
     private sealed class RecordingFactory : ISecurityContextFactory

@@ -1,5 +1,5 @@
-using System.ComponentModel;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
@@ -492,15 +492,19 @@ public sealed class CurrentUserTests
 
     private static SkipException WindowsOnly() => new("only Windows has a current user");
 
-    /// <summary>A logon session of the process's user, with this account for the network.</summary>
-    private static SafeAccessTokenHandle LogOn(NetworkCredential account)
+    /// <summary>Before any test makes a key: see <see cref="WindowsUser.LogOn"/>.</summary>
+    [ModuleInitializer]
+    internal static void Prepare()
     {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
-        return LogonUserW(account.UserName, account.Domain, account.Password, newCredentials, winNt50, out var token)
-            ? token
-            : throw new Win32Exception();
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsUser.Prepare((s_alice, 0), (s_bob, 0));
+        }
     }
+
+    /// <summary>A logon session of the process's user, with this account for the network.</summary>
+    [SupportedOSPlatform("windows")]
+    private static SafeAccessTokenHandle LogOn(NetworkCredential account) => WindowsUser.LogOn(account);
 
     [SupportedOSPlatform("windows")]
     private static ISecurityContext CreateAs(SafeAccessTokenHandle token, ClientSecurityOptions options) =>
@@ -516,11 +520,6 @@ public sealed class CurrentUserTests
                 "Windows does not let this process act as another logon session");
             return run();
         });
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 
     [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
