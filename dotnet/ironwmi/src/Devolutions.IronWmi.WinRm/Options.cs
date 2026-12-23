@@ -34,6 +34,12 @@ public enum WinRmAuthentication
     /// that can check the user's password can do that; Kerberos also proves its name.
     /// </remarks>
     CredSsp,
+
+    /// <summary>
+    /// HTTP Digest, for servers that are not Windows, such as Intel AMT. The password does not go over the connection, but without
+    /// TLS the messages do, in clear.
+    /// </summary>
+    Digest,
 }
 
 /// <summary>TLS settings. By default, the system must trust the server's certificate.</summary>
@@ -64,6 +70,12 @@ public sealed record WinRmOptions
     /// <summary>The default port of WinRM over HTTPS.</summary>
     public const int HttpsPort = 5986;
 
+    /// <summary>The port of Intel AMT.</summary>
+    public const int AmtPort = 16992;
+
+    /// <summary>The port of Intel AMT with TLS.</summary>
+    public const int AmtTlsPort = 16993;
+
     /// <summary>
     /// The server's name: the <c>Host</c> header, the service principal name (<c>HTTP/server</c>), and the name its
     /// certificate must have. Kerberos needs the full name.
@@ -78,7 +90,7 @@ public sealed record WinRmOptions
 
     /// <summary>
     /// HTTPS, which then protects the messages. Without it, WinRM message encryption does, except with
-    /// <see cref="WinRmAuthentication.Basic"/>.
+    /// <see cref="WinRmAuthentication.Basic"/> and <see cref="WinRmAuthentication.Digest"/>.
     /// </summary>
     public bool UseTls { get; init; }
 
@@ -92,7 +104,8 @@ public sealed record WinRmOptions
 
     /// <summary>
     /// Creates the security contexts; <c>SspiSecurityContextFactory.Instance</c> of
-    /// <c>Devolutions.IronMeta.Security</c> outside tests. Not needed for <see cref="WinRmAuthentication.Basic"/>.
+    /// <c>Devolutions.IronMeta.Security</c> outside tests. Not needed for <see cref="WinRmAuthentication.Basic"/> and
+    /// <see cref="WinRmAuthentication.Digest"/>.
     /// </summary>
     public ISecurityContextFactory? SecurityContextFactory { get; init; }
 
@@ -174,7 +187,8 @@ public sealed record WinRmOptions
             throw new ArgumentException("the user agent has a line break", nameof(UserAgent));
         }
 
-        if (Authentication != WinRmAuthentication.Basic && SecurityContextFactory is null)
+        if (Authentication is not (WinRmAuthentication.Basic or WinRmAuthentication.Digest)
+            && SecurityContextFactory is null)
         {
             throw new ArgumentException($"{Authentication} needs a security context factory", nameof(SecurityContextFactory));
         }

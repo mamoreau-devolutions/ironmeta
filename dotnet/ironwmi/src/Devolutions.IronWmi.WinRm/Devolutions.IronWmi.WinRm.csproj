@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Devolutions.IronWmi.Server" />
+    <InternalsVisibleTo Include="Devolutions.IronWmi.WinRm.Server" />
     <InternalsVisibleTo Include="Devolutions.IronWmi.Tests" />
   </ItemGroup>
 

@@ -976,7 +976,7 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
 
 /// The DMTF CIM resource URI of a class, as Windows' CIM cmdlets send it, with the namespace in the
 /// `__cimnamespace` selector (`root/cimv2` without it).
-const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+use ironwmi_wsman::request::{AMT_RESOURCE_PREFIX, CIM_RESOURCE_PREFIX, IPS_RESOURCE_PREFIX};
 
 /// The resource of a query, whose text names the class, in the same terms.
 const CIM_ALL_CLASSES: &str = "http://schemas.dmtf.org/wbem/wscim/1/*";
@@ -985,7 +985,10 @@ const CIM_ALL_CLASSES: &str = "http://schemas.dmtf.org/wbem/wscim/1/*";
 fn cim_to_wmi(header: &mut Header) {
     let class = if header.resource_uri == CIM_ALL_CLASSES {
         "*".to_owned()
-    } else if let Some(class) = header.resource_uri.strip_prefix(CIM_RESOURCE_PREFIX) {
+    } else if let Some(class) = [CIM_RESOURCE_PREFIX, AMT_RESOURCE_PREFIX, IPS_RESOURCE_PREFIX]
+        .iter()
+        .find_map(|prefix| header.resource_uri.strip_prefix(prefix))
+    {
         class.to_owned()
     } else {
         if header.resource_uri.starts_with(WMI_RESOURCE_PREFIX) {

@@ -110,6 +110,12 @@ public sealed class Settings
     /// name here): the WMI context of a session, say.
     /// </summary>
     public List<WsOption> Options { get; set; } = [];
+
+    /// <summary>
+    /// Leaves out what only Windows has, for other servers, such as Intel AMT: the languages, and the options whose names begin
+    /// with <c>msftwinrm:</c>. Leaves out <c>w:MaxEnvelopeSize</c> too, whose smallest value differs.
+    /// </summary>
+    public bool IsStandard { get; set; }
 }
 
 /// <summary>
@@ -171,14 +177,22 @@ public sealed class Request
             .Append("<w:ResourceURI s:mustUnderstand=\"true\">").Append(Xml.Escape(ResourceUri)).Append("</w:ResourceURI>")
             .Append("<a:ReplyTo><a:Address s:mustUnderstand=\"true\">").Append(Ns.Anonymous)
             .Append("</a:Address></a:ReplyTo>")
-            .Append("<a:Action s:mustUnderstand=\"true\">").Append(Xml.Escape(Action)).Append("</a:Action>")
-            .Append("<w:MaxEnvelopeSize s:mustUnderstand=\"true\">")
-            .Append(settings.MaxEnvelopeSize.ToString(CultureInfo.InvariantCulture))
-            .Append("</w:MaxEnvelopeSize>")
-            .Append("<a:MessageID>").Append(Xml.Escape(messageId)).Append("</a:MessageID>")
-            .Append("<w:Locale xml:lang=\"").Append(locale).Append("\" s:mustUnderstand=\"false\"/>")
-            .Append("<p:DataLocale xml:lang=\"").Append(locale).Append("\" s:mustUnderstand=\"false\"/>")
-            .Append("<w:OperationTimeout>PT").Append(settings.OperationTimeout.ToString(CultureInfo.InvariantCulture))
+            .Append("<a:Action s:mustUnderstand=\"true\">").Append(Xml.Escape(Action)).Append("</a:Action>");
+        if (!settings.IsStandard)
+        {
+            x.Append("<w:MaxEnvelopeSize s:mustUnderstand=\"true\">")
+                .Append(settings.MaxEnvelopeSize.ToString(CultureInfo.InvariantCulture))
+                .Append("</w:MaxEnvelopeSize>");
+        }
+
+        x.Append("<a:MessageID>").Append(Xml.Escape(messageId)).Append("</a:MessageID>");
+        if (!settings.IsStandard)
+        {
+            x.Append("<w:Locale xml:lang=\"").Append(locale).Append("\" s:mustUnderstand=\"false\"/>")
+                .Append("<p:DataLocale xml:lang=\"").Append(locale).Append("\" s:mustUnderstand=\"false\"/>");
+        }
+
+        x.Append("<w:OperationTimeout>PT").Append(settings.OperationTimeout.ToString(CultureInfo.InvariantCulture))
             .Append(".000S</w:OperationTimeout>");
         if (Selectors.Count > 0)
         {
@@ -195,6 +209,11 @@ public sealed class Request
         var options = Options
             .Concat(settings.Options.Where(o => !Options.Any(own => own.Name == o.Name)))
             .ToList();
+        if (settings.IsStandard)
+        {
+            options.RemoveAll(o => o.Name.StartsWith("msftwinrm:", StringComparison.Ordinal));
+        }
+
         if (options.Count > 0)
         {
             x.Append("<w:OptionSet s:mustUnderstand=\"true\">");

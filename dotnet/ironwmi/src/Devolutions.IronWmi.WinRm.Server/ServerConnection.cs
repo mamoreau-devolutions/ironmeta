@@ -26,15 +26,23 @@ internal sealed class ServerConnection : IDisposable
     private readonly bool _isTls;
     private readonly byte[]? _channelBinding;
     private readonly bool _isBasicAllowed;
+    private readonly bool _isDigestAllowed;
+
+    /// <summary>
+    /// The nonce is of this connection only: a client that comes with the one of another is told that it is stale.
+    /// </summary>
+    private readonly DigestChallenge _digest =
+        new("WSMAN", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
+    private uint _digestCount;
     private readonly CancellationToken _stop;
     private readonly CancellationTokenSource _ended;
     private readonly RequestReader _reader;
 
-    /// <summary>The authentication under way or done; null before, and with Basic.</summary>
+    /// <summary>The authentication under way or done; null before, and with Basic or Digest.</summary>
     private ISecurityContext? _security;
     private string _scheme = Negotiate;
 
-    /// <summary>The client of a Basic session, whose requests each authenticate.</summary>
+    /// <summary>The client of a Basic or Digest session, whose requests each authenticate.</summary>
     private ClientIdentity? _basicClient;
     private IWinRmSession? _session;
     private int _served;
@@ -52,6 +60,7 @@ internal sealed class ServerConnection : IDisposable
         _isTls = isTls;
         _channelBinding = channelBinding;
         _isBasicAllowed = _options.AllowBasic && (isTls || _options.AllowUnencrypted);
+        _isDigestAllowed = _options.AllowDigest && (isTls || _options.AllowUnencrypted);
         _stop = cancellationToken;
         _ended = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _reader = new RequestReader(stream, _options.MaxRequestSize, cancellationToken);
@@ -129,6 +138,11 @@ internal sealed class ServerConnection : IDisposable
                 return await AnswerBasicAsync(request, value).ConfigureAwait(false);
             }
 
+            if (_isDigestAllowed && DigestAnswer.Parse(authorization) is { } answer)
+            {
+                return await AnswerDigestAsync(request, answer).ConfigureAwait(false);
+            }
+
             foreach (var known in new[] { Negotiate, Kerberos })
             {
                 if (scheme.Equals(known, StringComparison.OrdinalIgnoreCase))
@@ -177,6 +191,49 @@ internal sealed class ServerConnection : IDisposable
             return true;
         }
 
+        return await AnswerClientAsync(request, client).ConfigureAwait(false);
+    }
+
+    private async ValueTask<bool> AnswerDigestAsync(HttpRequest request, DigestAnswer answer)
+    {
+        if (answer.Nonce != _digest.Nonce || answer.Count <= _digestCount)
+        {
+            var stale = _digest with { IsStale = true };
+            await WriteAsync(Unauthorized, DigestHeaders(stale)).ConfigureAwait(false);
+            return true;
+        }
+
+        var client = ClientIdentity.Of(answer.User, _options.Accounts, AuthenticationMethod.Digest, out var account);
+        if (account is null
+            || !(IsValid(_digest) || IsValid(_digest with { IsSha256 = true })))
+        {
+            await ChallengeAsync().ConfigureAwait(false);
+            return true;
+        }
+
+        _digestCount = answer.Count;
+        if (request.Body.Length == 0)
+        {
+            // A client that only checks its password.
+            await WriteAsync("400 Bad Request", []).ConfigureAwait(false);
+            return true;
+        }
+
+        return await AnswerClientAsync(request, client).ConfigureAwait(false);
+
+        bool IsValid(DigestChallenge challenge) =>
+            answer.IsValid(challenge, account.Password, request.Method, request.Target);
+    }
+
+    private static IEnumerable<(string Name, string Value)> DigestHeaders(DigestChallenge challenge) =>
+    [
+        ("WWW-Authenticate", (challenge with { IsSha256 = true }).Header()),
+        ("WWW-Authenticate", challenge.Header()),
+    ];
+
+    /// <summary>Answers a request that has the credentials of <paramref name="client"/>.</summary>
+    private async ValueTask<bool> AnswerClientAsync(HttpRequest request, ClientIdentity client)
+    {
         if (_session is null || client != _basicClient)
         {
             await OpenSessionAsync(client).ConfigureAwait(false);
@@ -430,6 +487,11 @@ internal sealed class ServerConnection : IDisposable
         if (_isBasicAllowed)
         {
             headers.Add(("WWW-Authenticate", "Basic realm=\"WSMAN\""));
+        }
+
+        if (_isDigestAllowed)
+        {
+            headers.AddRange(DigestHeaders(_digest));
         }
 
         return WriteAsync(Unauthorized, headers);

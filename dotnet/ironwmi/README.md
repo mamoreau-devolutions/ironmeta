@@ -16,7 +16,7 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
+- Tests of out-of-band management (Intel AMT) on real computers
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
 ## Design
@@ -26,6 +26,9 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 - **HTTP** is driven over a `Stream`, as in Rust, not through `HttpClient`. WinRM's message encryption seals each
   message with the security context of one authenticated connection, and Devolutions Gateway hands the client a stream.
   `HttpClient` controls neither which connection a request goes over nor the multipart body framing.
+- **Servers that are not Windows**, such as Intel AMT: `WinRmAuthentication.Digest` (RFC 7616), with `Port = WinRmOptions.AmtPort`.
+  The requests then leave out what only Windows has, and the classes `CIM_`, `AMT_` and `IPS_` have the addresses of their
+  schemas. The test server and the proxy take Digest too. Tried with the test servers only, not on real computers yet.
 - **The transport knows no WMI.** `Devolutions.IronWmi.WsMan` and `Devolutions.IronWmi.WinRm` carry any WS-Management
   message, so that PowerShell remoting can use them too: `WinRmTransport.SendAsync` takes an envelope and returns one.
   What is about WMI is in `Devolutions.IronWmi.WsCim` and above. `Devolutions.IronWmi.WinRm.Server` is its counterpart:

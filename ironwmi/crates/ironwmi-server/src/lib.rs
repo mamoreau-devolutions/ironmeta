@@ -59,6 +59,8 @@ pub trait Service: Send + Sync + 'static {
 pub enum AuthMethod {
     /// HTTP Basic: a user name and password checked against the accounts of the [`ServerConfig`].
     Basic,
+    /// HTTP Digest, against the accounts of the [`ServerConfig`].
+    Digest,
     /// NTLM, raw or inside SPNEGO (`Negotiate`).
     Ntlm,
     /// Kerberos, inside SPNEGO (`Negotiate`) or raw (the `Kerberos` scheme), with a [`KerberosService`].
@@ -177,6 +179,9 @@ pub struct ServerConfig {
     /// HTTP only with `allow_unencrypted`. Each request carries the credentials, so a connection may change
     /// user (a new session).
     pub allow_basic: bool,
+    /// Accepts HTTP Digest authentication against `users` (off by default; WinRM never does, Intel AMT does), over HTTPS, and
+    /// over HTTP only with `allow_unencrypted`.
+    pub allow_digest: bool,
     /// Accepts unencrypted SOAP messages over HTTP (WinRM's `AllowUnencrypted`): only after Basic, as NTLM and
     /// Kerberos always encrypt over HTTP. Off by default.
     pub allow_unencrypted: bool,
@@ -343,6 +348,7 @@ impl ServerConfig {
             kerberos: None,
             require_channel_binding: false,
             allow_basic: false,
+            allow_digest: false,
             allow_unencrypted: false,
             credssp: None,
         }

@@ -61,7 +61,13 @@ public sealed class WinRmServerOptions
     public bool AllowBasic { get; init; }
 
     /// <summary>
-    /// Accepts messages in clear without TLS, after Basic authentication only: the other clients always encrypt theirs.
+    /// Accepts Digest authentication on TLS, and without TLS if <see cref="AllowUnencrypted"/> is set too. Windows' service never
+    /// does; Intel AMT does.
+    /// </summary>
+    public bool AllowDigest { get; init; }
+
+    /// <summary>
+    /// Accepts messages in clear without TLS, after Basic or Digest authentication only: the other clients always encrypt theirs.
     /// </summary>
     public bool AllowUnencrypted { get; init; }
 

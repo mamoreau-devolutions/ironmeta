@@ -57,7 +57,10 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         ArgumentException.ThrowIfNullOrEmpty(ns);
         _transport = transport;
         _ownsTransport = ownsTransport;
-        _settings = new Settings(transport.Endpoint);
+        _settings = new Settings(transport.Endpoint)
+        {
+            IsStandard = transport.Options.Authentication == WinRmAuthentication.Digest,
+        };
         Namespace = ns;
     }
 
@@ -238,7 +241,7 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken = default)
     {
         options ??= new EnumerateOptions { MaxElements = BatchSize };
-        var uri = WmiRequest.WmiResourceUri(Namespace, options.Wql is null ? className : "*");
+        var uri = Uri(options.Wql is null ? className : "*");
         return PagesAsync(WmiRequest.EnumerateWith(uri, options), options.MaxElements, cancellationToken);
     }
 
@@ -399,6 +402,12 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken = default)
     {
         var uri = Uri(className);
+        if (_settings.IsStandard)
+        {
+            // Servers other than Windows take no `xsi:nil`: a property without a value is left out.
+            properties = [.. properties.Where(p => p.Value is not Value.NullValue)];
+        }
+
         var request = Request.Put(uri, keys, CimXml.InstanceXml(className, uri, properties));
         return WmiResponse.Instance(await SendAsync(request, cancellationToken).ConfigureAwait(false));
     }
@@ -433,7 +442,10 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
         return (uint)Math.Min(time.TotalMilliseconds, uint.MaxValue);
     }
 
-    private string Uri(string className) => WmiRequest.WmiResourceUri(Namespace, className);
+    /// <summary>With Digest, the classes of the schemas of the DMTF and Intel have their own URIs.</summary>
+    private string Uri(string className) =>
+        (_settings.IsStandard ? WmiInspect.StandardResourceUri(className) : null)
+        ?? WmiRequest.WmiResourceUri(Namespace, className);
 
     public ValueTask DisposeAsync() => _ownsTransport ? _transport.DisposeAsync() : ValueTask.CompletedTask;
 

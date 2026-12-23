@@ -116,6 +116,9 @@ pub struct Settings {
     /// Options sent with every request, after the request's own (an option of the request wins over one
     /// of the same name here): the WMI context of a session, say.
     pub options: Vec<WsOption>,
+    /// Leaves out what only Windows has, for other servers, such as Intel AMT: the languages, and the options whose names
+    /// begin with `msftwinrm:`. Leaves out `w:MaxEnvelopeSize` too, whose smallest value differs.
+    pub is_standard: bool,
 }
 
 impl Settings {
@@ -126,8 +129,28 @@ impl Settings {
             operation_timeout: 60,
             locale: "en-US".to_owned(),
             options: Vec::new(),
+            is_standard: false,
         }
     }
+}
+
+/// The prefix of the DMTF CIM resource URIs of classes.
+pub const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+/// The prefix of the resource URIs of the classes of Intel AMT whose names begin with `AMT_`.
+pub const AMT_RESOURCE_PREFIX: &str = "http://intel.com/wbem/wscim/1/amt-schema/1/";
+/// The prefix of the resource URIs of the classes of Intel AMT whose names begin with `IPS_`.
+pub const IPS_RESOURCE_PREFIX: &str = "http://intel.com/wbem/wscim/1/ips-schema/1/";
+
+/// The resource URI of `class` on a server that is not Windows, such as Intel AMT, by the schema that the name begins
+/// with: `CIM_`, `AMT_` or `IPS_`. None for another schema.
+pub fn standard_resource_uri(class: &str) -> Option<String> {
+    let prefix = match class.split_once('_')?.0 {
+        "CIM" => CIM_RESOURCE_PREFIX,
+        "AMT" => AMT_RESOURCE_PREFIX,
+        "IPS" => IPS_RESOURCE_PREFIX,
+        _ => return None,
+    };
+    Some(format!("{prefix}{class}"))
 }
 
 /// One request: header fields and body.
@@ -148,6 +171,20 @@ pub struct Request {
 impl Request {
     /// The SOAP envelope, with message ID `message_id` (a `uuid:...` URI, unique per request).
     pub fn envelope(&self, settings: &Settings, message_id: &str) -> String {
+        let (size, languages) = if settings.is_standard {
+            Default::default()
+        } else {
+            let locale = escape(&settings.locale);
+            (
+                format!(
+                    r#"<w:MaxEnvelopeSize s:mustUnderstand="true">{}</w:MaxEnvelopeSize>"#,
+                    settings.max_envelope_size
+                ),
+                format!(
+                    r#"<w:Locale xml:lang="{locale}" s:mustUnderstand="false"/><p:DataLocale xml:lang="{locale}" s:mustUnderstand="false"/>"#
+                ),
+            )
+        };
         let mut x = String::with_capacity(1024 + self.body.len());
         let _ = write!(
             x,
@@ -158,10 +195,7 @@ impl Request {
                 r#"<w:ResourceURI s:mustUnderstand="true">{resource}</w:ResourceURI>"#,
                 r#"<a:ReplyTo><a:Address s:mustUnderstand="true">{anonymous}</a:Address></a:ReplyTo>"#,
                 r#"<a:Action s:mustUnderstand="true">{action}</a:Action>"#,
-                r#"<w:MaxEnvelopeSize s:mustUnderstand="true">{max}</w:MaxEnvelopeSize>"#,
-                r#"<a:MessageID>{id}</a:MessageID>"#,
-                r#"<w:Locale xml:lang="{locale}" s:mustUnderstand="false"/>"#,
-                r#"<p:DataLocale xml:lang="{locale}" s:mustUnderstand="false"/>"#,
+                r#"{size}<a:MessageID>{id}</a:MessageID>{languages}"#,
                 r#"<w:OperationTimeout>PT{timeout}.000S</w:OperationTimeout>"#,
             ),
             soap = ns::SOAP,
@@ -174,9 +208,9 @@ impl Request {
             resource = escape(&self.resource_uri),
             anonymous = ns::ANONYMOUS,
             action = escape(&self.action),
-            max = settings.max_envelope_size,
+            size = size,
             id = escape(message_id),
-            locale = escape(&settings.locale),
+            languages = languages,
             timeout = settings.operation_timeout,
         );
         if !self.selectors.is_empty() {
@@ -195,7 +229,10 @@ impl Request {
             .options
             .iter()
             .filter(|o| !self.options.iter().any(|own| own.name == o.name));
-        let mut options = self.options.iter().chain(shared).peekable();
+        let options = self.options.iter().chain(shared);
+        let mut options = options
+            .filter(|o| !settings.is_standard || !o.name.starts_with("msftwinrm:"))
+            .peekable();
         if options.peek().is_some() {
             x.push_str(r#"<w:OptionSet s:mustUnderstand="true">"#);
             for option in options {

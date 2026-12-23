@@ -239,6 +239,16 @@ public sealed record Reference
             Selectors = selectors is null ? [] : [.. selectors],
         };
 
+    /// <summary>A reference to the instance at <paramref name="resourceUri"/> (see <see cref="WmiInspect.StandardResourceUri"/>)
+    /// with the key values <paramref name="selectors"/>, on the server that receives it.</summary>
+    public static Reference At(string resourceUri, IReadOnlyList<(string Name, string Value)>? selectors = null) =>
+        new()
+        {
+            Address = Anonymous,
+            ResourceUri = resourceUri,
+            Selectors = selectors is null ? [] : [.. selectors],
+        };
+
     /// <summary>Reads an endpoint reference: the element that holds <c>a:Address</c> and
     /// <c>a:ReferenceParameters</c>.</summary>
     public static Reference? FromElement(Element element) => FromElement(element, 0);

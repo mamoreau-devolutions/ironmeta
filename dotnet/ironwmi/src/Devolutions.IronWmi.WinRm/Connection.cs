@@ -30,6 +30,9 @@ internal sealed class Connection : IAsyncDisposable
     private Encryption.Protocol? _encryption;
     private string? _basic;
 
+    /// <summary>The account and the challenge of Digest, which each request answers.</summary>
+    private (DigestState State, string User, string Password)? _digest;
+
     private Connection(WinRmOptions options, Stream stream)
     {
         _options = options;
@@ -50,7 +53,7 @@ internal sealed class Connection : IAsyncDisposable
     public void Watch() => _input.Start();
 
     public static async ValueTask<Connection> OpenAsync(
-        WinRmOptions options, CapturedUser? user, CancellationToken cancellationToken)
+        WinRmOptions options, CapturedUser? user, DigestState digest, CancellationToken cancellationToken)
     {
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         Stream? stream = null;
@@ -76,7 +79,7 @@ internal sealed class Connection : IAsyncDisposable
             }
 
             connection = new Connection(options, stream);
-            await connection.AuthenticateAsync(connected, user, isTls, binding, timeout.Token).ConfigureAwait(false);
+            await connection.AuthenticateAsync(connected, user, digest, isTls, binding, timeout.Token).ConfigureAwait(false);
             return connection;
         }
         catch (Exception e)
@@ -116,6 +119,7 @@ internal sealed class Connection : IAsyncDisposable
     private async ValueTask AuthenticateAsync(
         ConnectedStream connected,
         CapturedUser? user,
+        DigestState digest,
         bool isTls,
         byte[]? binding,
         CancellationToken cancellationToken)
@@ -130,6 +134,21 @@ internal sealed class Connection : IAsyncDisposable
             }
 
             _basic = "Basic " + BasicCredential(connected.Credential ?? _options.Credential);
+            return;
+        }
+
+        if (_options.Authentication == WinRmAuthentication.Digest)
+        {
+            var account = connected.Credential ?? _options.Credential;
+            if (account is null || string.IsNullOrEmpty(account.UserName))
+            {
+                throw new InvalidOperationException("Digest authentication needs a credential with a user name");
+            }
+
+            _digest = (digest, UserName(account), account.Password);
+
+            // Checks the password. Whatever a server that takes it says to an empty message, it is not 401.
+            await ExchangeDigestAsync(ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -266,7 +285,7 @@ internal sealed class Connection : IAsyncDisposable
             throw new InvalidOperationException("Basic authentication needs a credential with a user name");
         }
 
-        var user = credential.Domain.Length > 0 ? $"{credential.Domain}\\{credential.UserName}" : credential.UserName;
+        var user = UserName(credential);
         if (user.Contains(':', StringComparison.Ordinal))
         {
             throw new InvalidOperationException("Basic authentication cannot carry a user name with a colon");
@@ -283,10 +302,61 @@ internal sealed class Connection : IAsyncDisposable
         }
     }
 
+    private static string UserName(NetworkCredential credential) =>
+        credential.Domain.Length > 0 ? $"{credential.Domain}\\{credential.UserName}" : credential.UserName;
+
+    /// <summary>
+    /// Sends a message with Digest, again when the server gives a challenge: it did not process the first one then.
+    /// </summary>
+    /// <exception cref="NotSentException">The server gave a challenge and closes the connection.</exception>
+    private async ValueTask<HttpReply> ExchangeDigestAsync(ReadOnlyMemory<byte> body, CancellationToken cancellationToken)
+    {
+        var (state, user, password) = _digest!.Value;
+        for (var i = 0; i < 4; i++)
+        {
+            var headers = new List<(string, string)> { ("Content-Type", SoapType) };
+            var authorization = state.Authorization(user, password, "POST", _options.Path);
+            if (authorization is not null)
+            {
+                headers.Insert(0, ("Authorization", authorization));
+            }
+
+            // Nothing of the message before the server gave a challenge.
+            var sent = authorization is null ? ReadOnlyMemory<byte>.Empty : body;
+            var reply = await ExchangeAsync(headers, sent, cancellationToken).ConfigureAwait(false);
+            if (reply.Status != 401 && authorization is not null)
+            {
+                return reply;
+            }
+
+            var challenge = DigestChallenge.Best(reply.Headers);
+            if (reply.Status != 401 || !state.Challenged(challenge, authorization is not null))
+            {
+                IsUsable = false;
+                throw reply.Status != 401 || challenge is null
+                    ? new WinRmException(WinRmError.AuthenticationNotOffered, "the server does not offer Digest", reply.Status)
+                    : new WinRmException(WinRmError.AuthenticationFailed, "the server refused the credentials (401)", 401);
+            }
+
+            if (!IsUsable)
+            {
+                throw new NotSentException(new IOException("the server closed the connection to give a challenge"));
+            }
+        }
+
+        IsUsable = false;
+        throw WinRmException.Protocol("the authentication did not complete");
+    }
+
     /// <summary>Sends an envelope and returns that of the response.</summary>
     public async ValueTask<string> SendAsync(string envelope, CancellationToken cancellationToken)
     {
         var plain = Encoding.UTF8.GetBytes(envelope);
+        if (_digest is not null)
+        {
+            return ReadPlain(await ExchangeDigestAsync(plain, cancellationToken).ConfigureAwait(false));
+        }
+
         if (_encryption is not { } protocol)
         {
             var headers = new List<(string, string)> { ("Content-Type", SoapType) };

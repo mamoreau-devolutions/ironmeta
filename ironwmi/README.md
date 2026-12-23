@@ -43,12 +43,15 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
+- HTTP Digest (RFC 7616, MD5 and SHA-256) for servers of WS-Management that are not Windows, such as Intel AMT, in
+  `ironwmi-tokio`, the test server and the proxy: `WinRmConnector::amt`. Tried with the test server only, not on real
+  computers yet. The browser client does not have it
 - A test server for self-tests, and integration tests against Windows
 
 Next:
 
 - Signing in as the current Windows user
-- HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
+- Tests of out-of-band management (Intel AMT) on real computers
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
 ## Crates

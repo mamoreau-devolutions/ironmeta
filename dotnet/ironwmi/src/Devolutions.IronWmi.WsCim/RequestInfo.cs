@@ -192,13 +192,11 @@ public sealed class RequestInfo
             ns = wmiPath[..slash];
             className = wmiPath[(slash + 1)..];
         }
-        else if (resourceUri.StartsWith(WmiInspect.CimResourcePrefix, StringComparison.Ordinal)
-            && resourceUri.Length > WmiInspect.CimResourcePrefix.Length)
+        else if (WmiInspect.StandardClass(resourceUri) is { Length: > 0 } cimClass)
         {
             // WinRM serves the DMTF CIM URI of a class from the `__cimnamespace` selector, root/cimv2 without. The path is
             // read as the target reads it, `<namespace>/<class>` split at its last `/`: a class such as
             // `cimv2/Win32_Process` with `__cimnamespace=root` names Win32_Process in root/cimv2.
-            var cimClass = resourceUri[WmiInspect.CimResourcePrefix.Length..];
             var cimNamespace = Selector("__cimnamespace") ?? "root/cimv2";
             var path = $"{cimNamespace.Trim('/')}/{cimClass}";
             var last = path.LastIndexOf('/');
@@ -374,6 +372,44 @@ public static class WmiInspect
     /// <summary>The prefix of the DMTF CIM resource URIs of classes (<c>.../cim-schema/2/Win32_Process</c>), which WinRM
     /// maps to WMI classes.</summary>
     public const string CimResourcePrefix = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+
+    /// <summary>The prefix of the resource URIs of the classes of Intel AMT whose names begin with <c>AMT_</c>.</summary>
+    public const string AmtResourcePrefix = "http://intel.com/wbem/wscim/1/amt-schema/1/";
+
+    /// <summary>The prefix of the resource URIs of the classes of Intel AMT whose names begin with <c>IPS_</c>.</summary>
+    public const string IpsResourcePrefix = "http://intel.com/wbem/wscim/1/ips-schema/1/";
+
+    /// <summary>
+    /// The resource URI of a class on a server that is not Windows, such as Intel AMT, by the schema that the name begins with:
+    /// <c>CIM_</c>, <c>AMT_</c> or <c>IPS_</c>. Null for another schema.
+    /// </summary>
+    public static string? StandardResourceUri(string className)
+    {
+        ArgumentNullException.ThrowIfNull(className);
+        var prefix = className.Split('_', 2) switch
+        {
+            ["CIM", _] => CimResourcePrefix,
+            ["AMT", _] => AmtResourcePrefix,
+            ["IPS", _] => IpsResourcePrefix,
+            _ => null,
+        };
+        return prefix is null ? null : prefix + className;
+    }
+
+    /// <summary>What follows the prefix of the DMTF or Intel schemas in a resource URI; null for another URI.</summary>
+    public static string? StandardClass(string resourceUri)
+    {
+        ArgumentNullException.ThrowIfNull(resourceUri);
+        foreach (var prefix in new[] { CimResourcePrefix, AmtResourcePrefix, IpsResourcePrefix })
+        {
+            if (resourceUri.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return resourceUri[prefix.Length..];
+            }
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// The WMI context of a request, as Windows makes it of its options ([MS-WSMV] 3.1.4.1.10): an option named

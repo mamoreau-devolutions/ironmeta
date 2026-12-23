@@ -19,6 +19,9 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
     private readonly CapturedUser? _user;
     private bool _disposed;
 
+    /// <summary>The server's challenge, for all the connections.</summary>
+    private readonly DigestState _digest = new();
+
     /// <summary>
     /// Connects nowhere yet: the first request, or <see cref="ConnectAsync"/>, does. With
     /// <see cref="WinRmOptions.UseCurrentUser"/>, all the connections are of the user of the thread that calls this.
@@ -68,7 +71,7 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
         try
         {
             connection = await TakeIdleAsync().ConfigureAwait(false)
-                ?? await Connection.OpenAsync(Options, _user, linked.Token).ConfigureAwait(false);
+                ?? await OpenAsync(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
         {
@@ -126,8 +129,19 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
                 }
             }
 
-            connection = await Connection.OpenAsync(Options, _user, linked.Token).ConfigureAwait(false);
-            return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
+            for (var i = 1; ; i++)
+            {
+                connection = await OpenAsync(linked.Token).ConfigureAwait(false);
+                try
+                {
+                    return await SendAsync(connection, envelope, timeout, linked.Token).ConfigureAwait(false);
+                }
+                catch (NotSentException) when (IsDigestRetried(i))
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                    connection = null;
+                }
+            }
         }
         catch (OperationCanceledException) when (_disposal.IsCancellationRequested)
         {
@@ -138,6 +152,23 @@ public sealed class WinRmTransport : IAsyncDisposable, IDisposable
             await LeaveAsync(connection).ConfigureAwait(false);
         }
     }
+
+    private async Task<Connection> OpenAsync(CancellationToken cancellationToken)
+    {
+        for (var i = 1; ; i++)
+        {
+            try
+            {
+                return await Connection.OpenAsync(Options, _user, _digest, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NotSentException) when (IsDigestRetried(i))
+            {
+            }
+        }
+    }
+
+    /// <summary>A server may close the connection on which it gives a challenge: the answer goes on the next one.</summary>
+    private bool IsDigestRetried(int attempt) => Options.Authentication == WinRmAuthentication.Digest && attempt < 3;
 
     private async Task<string> SendAsync(
         Connection connection,

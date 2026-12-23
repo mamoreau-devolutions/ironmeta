@@ -14,6 +14,9 @@ public enum AuthenticationMethod
 
     /// <summary>Kerberos, alone or inside SPNEGO.</summary>
     Kerberos,
+
+    /// <summary>HTTP Digest: a proof of the password with each request.</summary>
+    Digest,
 }
 
 /// <summary>The identity that a client proved.</summary>

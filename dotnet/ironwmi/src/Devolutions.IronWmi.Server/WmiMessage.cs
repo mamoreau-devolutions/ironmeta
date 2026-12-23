@@ -52,9 +52,7 @@ internal sealed record WmiMessage
         var method = MethodOf(action, resourceUri);
         var selectors = Named(header.Child("SelectorSet"), "Selector");
         var cimClass = resourceUri == AllCimClasses ? "*"
-            : resourceUri.StartsWith(WmiInspect.CimResourcePrefix, StringComparison.Ordinal)
-                ? resourceUri[WmiInspect.CimResourcePrefix.Length..]
-                : null;
+            : WmiInspect.StandardClass(resourceUri);
         if (cimClass is not null)
         {
             // The DMTF URIs, as the CIM cmdlets of Windows send them: the namespace is a selector.

@@ -1,5 +1,6 @@
 //! The NTLM / SPNEGO / Kerberos acceptor of a connection, through sspi-rs, and the sealing of messages.
 
+use ironwmi_winrm::digest::{Answer, Challenge};
 use sspi::kerberos::ServerProperties;
 use sspi::ntlm::NtlmConfig;
 use sspi::{
@@ -206,17 +207,41 @@ pub(crate) fn identities(domain: &str, users: &[User]) -> sspi::Result<Vec<AuthI
 pub(crate) fn verify_basic(config: &crate::ServerConfig, credentials: &str) -> Option<ClientIdentity> {
     let decoded = String::from_utf8(crate::base64::decode(credentials)?).ok()?;
     let (given, password) = decoded.split_once(':')?;
-    let (domain, user) = match given.split_once('\\') {
-        Some((".", user)) => (None, user),
-        Some((domain, user)) if domain.eq_ignore_ascii_case(&config.domain) => (Some(config.domain.clone()), user),
-        Some(_) => return None,
-        None => (None, given),
-    };
+    let (domain, user) = split_user(config, given)?;
     let known = verify_password(config, user, password)?;
     Some(ClientIdentity {
         user: known.username.clone(),
         domain,
         method: AuthMethod::Basic,
+    })
+}
+
+/// The client that answered `challenge` with `answer`, when it has the password of one of the accounts of `config`.
+pub(crate) fn verify_digest(
+    config: &crate::ServerConfig,
+    challenge: &Challenge,
+    answer: &Answer,
+    method: &str,
+    uri: &str,
+) -> Option<ClientIdentity> {
+    let (domain, user) = split_user(config, answer.user())?;
+    let known = config.users.iter().find(|u| u.username.eq_ignore_ascii_case(user))?;
+    answer
+        .is_valid(challenge, &known.password, method, uri)
+        .then(|| ClientIdentity {
+            user: known.username.clone(),
+            domain,
+            method: AuthMethod::Digest,
+        })
+}
+
+/// The domain, if any, and the name of `given`; None for the domain of another server.
+fn split_user<'a>(config: &crate::ServerConfig, given: &'a str) -> Option<(Option<String>, &'a str)> {
+    Some(match given.split_once('\\') {
+        Some((".", user)) => (None, user),
+        Some((domain, user)) if domain.eq_ignore_ascii_case(&config.domain) => (Some(config.domain.clone()), user),
+        Some(_) => return None,
+        None => (None, given),
     })
 }
 

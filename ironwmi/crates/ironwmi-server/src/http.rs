@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironwmi_winrm::digest::{Answer, Challenge};
 use ironwmi_wsman::encryption::{self, Protocol};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -14,6 +15,8 @@ use crate::credssp::{CredSspAcceptor, CredSspStep};
 use crate::{ClientIdentity, ServerConfig, Session};
 
 struct HttpRequest {
+    method: String,
+    target: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -76,7 +79,13 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         buffer.extend_from_slice(chunk.get(..n).unwrap_or_default());
     }
     let body = buffer.drain(..length).collect();
-    Ok(Some(HttpRequest { headers, body }))
+    let mut line = head.lines().next().unwrap_or_default().split(' ').map(str::to_owned);
+    Ok(Some(HttpRequest {
+        method: line.next().unwrap_or_default(),
+        target: line.next().unwrap_or_default(),
+        headers,
+        body,
+    }))
 }
 
 /// The body length of a request with `headers` (RFC 9112 6.3). The server reads only `Content-Length`
@@ -225,12 +234,16 @@ pub(crate) async fn connection(
     let mut acceptor: Option<Acceptor> = None;
     let mut authenticated = false;
     let mut session: Option<Box<dyn Session>> = None;
-    // The client of a Basic session, which each request authenticates again.
+    // The client of a Basic or Digest session, which each request authenticates again.
     let mut basic_client: Option<ClientIdentity> = None;
     // A CredSSP context, and whether its client is authenticated.
     let mut credssp: Option<CredSspAcceptor> = None;
     let mut credssp_done = false;
     let basic_allowed = config.allow_basic && (bindings.is_some() || config.allow_unencrypted);
+    let digest_allowed = config.allow_digest && (bindings.is_some() || config.allow_unencrypted);
+    // Of this connection only: a client that comes back with the nonce of another one is told that it is stale.
+    let digest = Challenge::md5("WSMAN", ironwmi_winrm::new_message_id());
+    let mut digest_count = 0;
     let challenge = || {
         let mut headers = vec![("WWW-Authenticate", "Negotiate".to_owned())];
         if config.kerberos.is_some() {
@@ -241,6 +254,10 @@ pub(crate) async fn connection(
         }
         if basic_allowed {
             headers.push(("WWW-Authenticate", r#"Basic realm="WSMAN""#.to_owned()));
+        }
+        if digest_allowed {
+            headers.push(("WWW-Authenticate", digest.clone().with_sha256().header()));
+            headers.push(("WWW-Authenticate", digest.header()));
         }
         headers
     };
@@ -277,27 +294,52 @@ pub(crate) async fn connection(
             .await?;
             continue;
         }
+        let answer = request
+            .header("authorization")
+            .filter(|_| digest_allowed)
+            .and_then(Answer::parse);
         let basic = request.header("authorization").and_then(|v| {
             v.split_once(' ')
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
                 .map(|(_, c)| c)
         });
-        if let Some(credentials) = basic {
-            let verified = if basic_allowed {
-                crate::auth::verify_basic(config, credentials.trim())
-            } else {
-                None
+        if basic.is_some() || answer.is_some() {
+            let mut stale = false;
+            let verified = match (basic, &answer) {
+                (Some(credentials), _) if basic_allowed => crate::auth::verify_basic(config, credentials.trim()),
+                (None, Some(answer)) if answer.nonce() != digest.nonce() || answer.count() <= digest_count => {
+                    stale = true;
+                    None
+                }
+                (None, Some(answer)) => [digest.clone(), digest.clone().with_sha256()]
+                    .iter()
+                    .find_map(|c| crate::auth::verify_digest(config, c, answer, &request.method, &request.target))
+                    .inspect(|_| digest_count = answer.count()),
+                _ => None,
             };
             let Some(verified) = verified else {
-                tracing::debug!("Basic authentication refused");
-                write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
+                tracing::debug!(stale, "Basic or Digest authentication refused");
+                let headers = if stale {
+                    vec![
+                        ("WWW-Authenticate", digest.clone().with_sha256().stale().header()),
+                        ("WWW-Authenticate", digest.clone().stale().header()),
+                    ]
+                } else {
+                    challenge()
+                };
+                write_response(stream, config.idle_timeout, "401 Unauthorized", &headers, &[]).await?;
                 continue;
             };
+            if answer.is_some() && request.body.is_empty() {
+                // A client that only checks its password.
+                write_response(stream, config.idle_timeout, "400 Bad Request", &[], &[]).await?;
+                continue;
+            }
             if basic_client.as_ref() != Some(&verified) {
                 session = Some(service.session_for(&verified));
                 basic_client = Some(verified);
             }
-            // A Basic connection has no security context.
+            // A Basic or Digest connection has no security context.
             acceptor = None;
             authenticated = false;
             credssp = None;

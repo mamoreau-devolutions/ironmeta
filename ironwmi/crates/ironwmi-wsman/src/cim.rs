@@ -328,6 +328,19 @@ impl Reference {
         }
     }
 
+    /// A reference to the instance at `resource_uri` (see [`standard_resource_uri`](crate::request::standard_resource_uri))
+    /// with the key values `selectors`, on the server that receives it.
+    pub fn at(resource_uri: impl Into<String>, selectors: &[(&str, &str)]) -> Self {
+        Self {
+            address: Self::ANONYMOUS.to_owned(),
+            resource_uri: resource_uri.into(),
+            selectors: selectors
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
+
     /// The content of an `a:EndpointReference` for the reference: `a:Address` and `a:ReferenceParameters`.
     pub fn epr_xml(&self) -> String {
         let address = if self.address.is_empty() {

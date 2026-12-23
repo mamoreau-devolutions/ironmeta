@@ -14,7 +14,8 @@ internal sealed class BadRequestException(string status, string message) : WireF
 }
 
 /// <summary>An HTTP request.</summary>
-internal sealed record HttpRequest(IReadOnlyList<(string Name, string Value)> Headers, byte[] Body)
+internal sealed record HttpRequest(
+    string Method, string Target, IReadOnlyList<(string Name, string Value)> Headers, byte[] Body)
 {
     public string? Header(string name) => HttpMessage.Header(Headers, name);
 
@@ -195,7 +196,9 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
         }
 
         end += from;
-        var headers = HttpMessage.ParseHead(Encoding.UTF8.GetString(_buffer, _start, end));
+        var head = Encoding.UTF8.GetString(_buffer, _start, end);
+        var headers = HttpMessage.ParseHead(head);
+        var line = head.Split(' ', 3);
         var length = HttpMessage.BodyLength(headers, maxBody);
         _start += end + 4;
 
@@ -210,7 +213,7 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
 
         var body = _buffer.AsSpan(_start, length).ToArray();
         _start += length;
-        return new HttpRequest(headers, body);
+        return new HttpRequest(line[0], line[1], headers, body);
     }
 
     /// <summary>

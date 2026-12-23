@@ -127,6 +127,7 @@ async fn main() -> Result<(), Error> {
     if let (Some(certificate), Some(key)) = (certificate, key) {
         let mut config = config.clone().requiring_channel_binding();
         config.allow_basic = true;
+        config.allow_digest = true;
         let server = WinRmServer::start_tls(config, repository()?, vec![certificate], key).await?;
         output.push_str(&format!("HTTPS {}\n", server.address()));
         https = Some(server);

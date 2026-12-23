@@ -22,10 +22,15 @@ use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use crate::row::{self, Row, RowValue};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironwmi_pdu::hresult;
+use ironwmi_winrm::digest::DigestClient;
 use ironwmi_winrm::{HttpError, HttpSecurity};
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
+/// The port of Intel AMT.
+pub const AMT_HTTP_PORT: u16 = 16992;
+/// The port of Intel AMT with TLS.
+pub const AMT_HTTPS_PORT: u16 = 16993;
 /// The default WinRM HTTPS port.
 pub const HTTPS_PORT: u16 = 5986;
 
@@ -113,6 +118,8 @@ pub struct WinRmClient {
     /// The TLS session of CredSSP, which then seals the messages.
     #[cfg(feature = "winrm-credssp")]
     credssp: Option<Box<crate::credssp::CredSspSession>>,
+    /// HTTP Digest on each request, instead of `security`.
+    digest: Option<DigestClient>,
     /// WinRM message encryption (HTTP); off over TLS.
     encrypt: bool,
     settings: Settings,
@@ -143,6 +150,8 @@ struct Connector {
     dial: Option<std::sync::Arc<dyn Dial>>,
     /// The caller supplies the connections: never open one to `server:port` without `dial`.
     supplied: bool,
+    /// HTTP Digest, for a server that is not Windows.
+    digest: bool,
 }
 
 #[derive(Clone)]
@@ -205,6 +214,28 @@ impl WinRmConnector {
         Self(Connector::new(host, HTTP_PORT, credentials, Transport::CredSsp))
     }
 
+    /// Intel AMT (port 16992): [`WinRmConnector::with_digest`] over HTTP. The password does not go over the connection, but
+    /// everything else does, in clear.
+    pub fn amt(host: &str, credentials: Credentials) -> Self {
+        Self(Connector::new(host, AMT_HTTP_PORT, credentials, Transport::Http)).with_digest()
+    }
+
+    /// Intel AMT over TLS (port 16993).
+    #[cfg(feature = "winrm-tls")]
+    pub fn amt_https(host: &str, credentials: Credentials, tls: std::sync::Arc<rustls::ClientConfig>) -> Self {
+        Self(Connector::new(host, AMT_HTTPS_PORT, credentials, Transport::Https(tls))).with_digest()
+    }
+
+    /// Authenticates with HTTP Digest, and leaves out of the requests what only Windows has: for other servers that speak
+    /// WS-Management, such as Intel AMT. The messages are not encrypted without TLS. Classes whose names begin with `CIM_`,
+    /// `AMT_` and `IPS_` have the resource URIs of their schemas. Such servers have no WQL: give
+    /// [`WinRmClient::enumerate`] options without a query.
+    #[must_use]
+    pub fn with_digest(mut self) -> Self {
+        self.0.digest = true;
+        self
+    }
+
     /// How a KDC proxy is reached when the KDC URL of the credentials is `https://server/KdcProxy` (or
     /// `http://`); also used when the client reconnects.
     #[must_use]
@@ -230,7 +261,7 @@ impl WinRmConnector {
 
     /// Opens the connection, authenticates, and works in `namespace`.
     pub async fn connect(self, namespace: &str) -> Result<WinRmClient> {
-        WinRmClient::open(self.0, namespace).await
+        WinRmClient::open(self.0, namespace).await?.checked().await
     }
 
     /// As [`WinRmConnector::connect`], over a connection the caller opened (see [`UpstreamStream`]). When it is
@@ -238,7 +269,7 @@ impl WinRmConnector {
     /// requests then fail.
     pub async fn connect_over(mut self, stream: UpstreamStream, namespace: &str) -> Result<WinRmClient> {
         self.0.supplied = true;
-        WinRmClient::open_over(self.0, stream, namespace).await
+        WinRmClient::open_over(self.0, stream, namespace).await?.checked().await
     }
 }
 
@@ -376,6 +407,9 @@ impl WinRmClient {
             #[cfg(feature = "winrm-credssp")]
             Transport::CredSsp => {
                 let server = connector.server.clone();
+                if connector.digest {
+                    return Err(http_error("CredSSP and Digest cannot be used together"));
+                }
                 let security = HttpSecurity::new(&connector.credentials, format!("HTTP/{server}"))?;
                 let credssp = crate::credssp::CredSspSession::new(&server)?;
                 let mut client = Self::new(stream, security, "http", connector, namespace);
@@ -394,6 +428,7 @@ impl WinRmClient {
         Self {
             stream,
             security,
+            digest: None,
             #[cfg(feature = "winrm-credssp")]
             credssp: None,
             encrypt: true,
@@ -423,6 +458,17 @@ impl WinRmClient {
         }
         let mut client = Self::new(stream, security, scheme, connector, namespace);
         client.encrypt = !tls;
+        if client.connector.digest {
+            let account = &client.connector.credentials;
+            let user = match &account.domain {
+                Some(domain) if !domain.is_empty() => format!("{domain}\\{}", account.username),
+                _ => account.username.clone(),
+            };
+            client.digest = Some(DigestClient::new(user, account.password.clone()));
+            client.encrypt = false;
+            client.settings.is_standard = true;
+            return Ok(client);
+        }
         client.authenticate().await?;
         Ok(client)
     }
@@ -667,7 +713,58 @@ impl WinRmClient {
         }
     }
 
+    /// The client, once the server took the password, when that is not known yet.
+    async fn checked(mut self) -> Result<Self> {
+        if self.digest.is_some() {
+            Box::pin(self.exchange_digest(&[])).await?;
+        }
+        Ok(self)
+    }
+
+    /// The resource URI of `class`.
+    fn resource_uri(&self, class: &str) -> String {
+        request::standard_resource_uri(class)
+            .filter(|_| self.settings.is_standard)
+            .unwrap_or_else(|| ironwmi_wsman::wmi_resource_uri(&self.namespace, class))
+    }
+
+    /// Sends a request with HTTP Digest, again when the server gives a challenge: it did not process the first one then.
+    async fn exchange_digest(&mut self, plain: &[u8]) -> Result<Reply> {
+        const CONTENT_TYPE: Option<&str> = Some("application/soap+xml;charset=UTF-8");
+        for _ in 0..4 {
+            let digest = self.digest.as_mut().ok_or_else(|| http_error("no Digest"))?;
+            let authorization = digest.authorization("POST", "/wsman");
+            // Nothing of the message before the server gave a challenge.
+            let body = if authorization.is_some() { plain } else { &[] };
+            let reply = self.exchange(authorization.as_deref(), CONTENT_TYPE, body).await?;
+            if reply.status != 401 {
+                if authorization.is_some() {
+                    return Ok(reply);
+                }
+                return Err(http_error("the server asks for no authentication"));
+            }
+            let fields = reply.headers.iter();
+            let fields = fields.filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"));
+            let digest = self.digest.as_mut().ok_or_else(|| http_error("no Digest"))?;
+            if !digest.challenged(fields.map(|(_, value)| value.as_str()), authorization.is_some()) {
+                return Err(denied("Digest authentication failed (401)"));
+            }
+            if self.broken {
+                self.reconnect().await?;
+            }
+        }
+        Err(denied("authentication did not complete"))
+    }
+
     async fn send_once(&mut self, mut plain: Vec<u8>) -> Result<String> {
+        if self.digest.is_some() {
+            // Boxed, as it is rare and large.
+            let reply = Box::pin(self.exchange_digest(&plain)).await?;
+            if reply.body.is_empty() {
+                return Err(unexpected_status(reply.status));
+            }
+            return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
+        }
         if !self.encrypt {
             let reply = self
                 .exchange(None, Some("application/soap+xml;charset=UTF-8"), &plain)
@@ -796,7 +893,7 @@ impl WinRmClient {
     /// query (`class` is then ignored); every page is read, pulling `options.max_elements` at a time.
     pub async fn enumerate(&mut self, class: &str, options: &request::EnumerateOptions) -> Result<Vec<Instance>> {
         let class = if options.wql.is_some() { "*" } else { class };
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let uri = self.resource_uri(class);
         let enumerate = request::enumerate_with(&uri, options);
         self.enumerate_pages(&enumerate, options.max_elements).await
     }
@@ -821,7 +918,7 @@ impl WinRmClient {
 
     /// Gets the instance of `class` with `selectors` (none for a singleton).
     pub async fn get(&mut self, class: &str, selectors: &[(&str, &str)]) -> Result<Instance> {
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let uri = self.resource_uri(class);
         response::instance(&self.send(&request::get(&uri, selectors)).await?).map_err(Error::WsMan)
     }
 
@@ -833,7 +930,7 @@ impl WinRmClient {
         method: &str,
         parameters: &[(&str, Value)],
     ) -> Result<Instance> {
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let uri = self.resource_uri(class);
         let request = request::invoke(&uri, selectors, method, parameters);
         response::method_output(&self.send(&request).await?).map_err(Error::WsMan)
     }
@@ -1014,7 +1111,7 @@ impl WinRmClient {
 
     /// Creates an instance of `class` with `properties` (WS-Transfer `Create`) and returns its reference.
     pub async fn create(&mut self, class: &str, properties: &[(&str, Value)]) -> Result<Reference> {
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let uri = self.resource_uri(class);
         let request = request::create(&uri, ironwmi_wsman::instance_xml(class, &uri, properties));
         response::created(&self.send(&request).await?).map_err(Error::WsMan)
     }
@@ -1027,14 +1124,20 @@ impl WinRmClient {
         selectors: &[(&str, &str)],
         properties: &[(&str, Value)],
     ) -> Result<Instance> {
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
-        let request = request::put(&uri, selectors, ironwmi_wsman::instance_xml(class, &uri, properties));
+        let uri = self.resource_uri(class);
+        // Servers other than Windows take no `xsi:nil`: a property without a value is left out.
+        let is_standard = self.settings.is_standard;
+        let properties = properties
+            .iter()
+            .filter(|(_, value)| !is_standard || *value != Value::Null);
+        let properties: Vec<_> = properties.cloned().collect();
+        let request = request::put(&uri, selectors, ironwmi_wsman::instance_xml(class, &uri, &properties));
         response::instance(&self.send(&request).await?).map_err(Error::WsMan)
     }
 
     /// Deletes the instance of `class` with `selectors` (WS-Transfer `Delete`).
     pub async fn delete(&mut self, class: &str, selectors: &[(&str, &str)]) -> Result<()> {
-        let uri = ironwmi_wsman::wmi_resource_uri(&self.namespace, class);
+        let uri = self.resource_uri(class);
         response::body(&self.send(&request::delete(&uri, selectors)).await?).map_err(Error::WsMan)?;
         Ok(())
     }
@@ -1156,6 +1259,7 @@ impl Connector {
             kdc_proxy: KdcProxyConfig::default(),
             dial: None,
             supplied: false,
+            digest: false,
         }
     }
 

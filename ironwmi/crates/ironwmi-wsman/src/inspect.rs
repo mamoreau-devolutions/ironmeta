@@ -21,7 +21,8 @@ use ironwmi_wmio::ObjectPath;
 
 use crate::cim::Reference;
 use crate::request::{
-    ASSOCIATION_DIALECT, AssociationFilter, AssociationKind, CIM_BINDING, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns,
+    AMT_RESOURCE_PREFIX, ASSOCIATION_DIALECT, AssociationFilter, AssociationKind, CIM_BINDING, IPS_RESOURCE_PREFIX,
+    WMI_RESOURCE_PREFIX, WQL_DIALECT, action, ns,
 };
 use crate::xml::{Element, escape, parse};
 use crate::{Error, Fault, Result};
@@ -124,7 +125,7 @@ pub struct RequestInfo {
 
 /// The prefix of the DMTF CIM resource URIs of classes (`.../cim-schema/2/Win32_Process`), which WinRM maps to
 /// WMI classes.
-pub const CIM_RESOURCE_PREFIX: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/";
+pub use crate::request::CIM_RESOURCE_PREFIX;
 
 /// The header blocks [`RequestInfo`] reads.
 const HEADERS_READ: [&str; 6] = ["Action", "ResourceURI", "SelectorSet", "OptionSet", "MessageID", "To"];
@@ -281,8 +282,9 @@ impl RequestInfo {
             .and_then(|path| path.rsplit_once('/'))
         {
             (Some(namespace.to_owned()), Some(class.to_owned()))
-        } else if let Some(class) = resource_uri
-            .strip_prefix(CIM_RESOURCE_PREFIX)
+        } else if let Some(class) = [CIM_RESOURCE_PREFIX, AMT_RESOURCE_PREFIX, IPS_RESOURCE_PREFIX]
+            .iter()
+            .find_map(|prefix| resource_uri.strip_prefix(prefix))
             .filter(|class| !class.is_empty())
         {
             // WinRM serves the DMTF CIM URI of a class from the `__cimnamespace` selector, root/cimv2 without.
