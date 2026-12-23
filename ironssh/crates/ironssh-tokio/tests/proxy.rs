@@ -242,7 +242,7 @@ async fn through_the_proxy_to_a_real_server() {
 
     // SFTP through the proxy: a file written, read back and removed.
     let sftp = client.sftp().await.expect("sftp");
-    let home = sftp.realpath(".").await.expect("realpath");
+    let home = sftp.realpath(".").await.expect("realpath").to_string();
     let path = format!(
         "{}/ironssh-proxy-{}.bin",
         home.trim_end_matches('/'),

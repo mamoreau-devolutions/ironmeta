@@ -304,6 +304,16 @@ public sealed class LocalFileSystem : SftpFileSystem
         return parts;
     }
 
+    /// <summary>
+    /// The names of a path to open. One that is not UTF-8 does not exist: Windows has no such names, and .NET cannot open those of
+    /// Unix, but would open the file that has U+FFFD instead.
+    /// </summary>
+    private static List<string> SplitExisting(string path)
+    {
+        var names = SplitVirtual(path);
+        return names.TrueForAll(SftpPath.IsUtf8) ? names : throw new SftpException(SftpStatus.NoSuchFile);
+    }
+
     private static IReadOnlyList<string> SplitLocal(string path) =>
         path.Split(Separators, StringSplitOptions.RemoveEmptyEntries);
 
@@ -574,7 +584,7 @@ public sealed class LocalFileSystem : SftpFileSystem
     /// </summary>
     private string Resolve(string path)
     {
-        var existing = Walk(_root, SplitVirtual(path), out var missing);
+        var existing = Walk(_root, SplitExisting(path), out var missing);
         if (!IsUnder(existing, _root))
         {
             throw new SftpException(SftpStatus.PermissionDenied);
@@ -595,7 +605,7 @@ public sealed class LocalFileSystem : SftpFileSystem
     /// </summary>
     private string ResolveLink(string path)
     {
-        var names = SplitVirtual(path);
+        var names = SplitExisting(path);
         return names.Count == 0 ? _root : Append(Resolve(string.Join('/', names[..^1])), names[^1]);
     }
 

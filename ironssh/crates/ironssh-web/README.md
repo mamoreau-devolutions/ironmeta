@@ -31,14 +31,15 @@ shell.write(new TextEncoder().encode("ls\n"));           // while reading: for (
 await shell.resize(100, 30);
 const sftp = await session.sftp();
 await sftp.writeFile("/tmp/a.txt", bytes);
-const entries = await sftp.list("/tmp");                 // [{name, longname, size, permissions, mtime, isDirectory, ...}]
+const entries = await sftp.list("/tmp");                 // [{name, nameBytes, longname, size, permissions, mtime, isDirectory, ...}]
 const db = await session.openTcp("db.internal", 5432);   // a connection from the server: read, write, eof, close
 const docker = await session.openUnixSocket("/var/run/docker.sock");
 await session.close();
 ```
 
 The connection runs in the background of the page (`spawn_local`); `session.keepalive()` from a timer detects a
-dead connection. Every method borrows its object shared, so a shell's `read` and `write` run side by side.
+dead connection. An SFTP path is a string, or a `Uint8Array` with its bytes: a file on Unix may have a name that is
+not UTF-8, which `list` shows as `caf\xE9` in `name` and gives as it is in `nameBytes`. Every method borrows its object shared, so a shell's `read` and `write` run side by side.
 
 Build: `cargo build -p ironssh-web --target wasm32-unknown-unknown`, then `wasm-bindgen` or `wasm-pack`. The
 getrandom WebAssembly backends that sspi and picky need are enabled here, not in the libraries; nothing in the

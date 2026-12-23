@@ -23,7 +23,8 @@ follows it layer by layer. [ARCHITECTURE.md](ARCHITECTURE.md) describes both.
 - Host keys: `known_hosts`, `@cert-authority`, SHA-256 fingerprints, key rotation (`hostkeys-00@openssh.com`).
 - Sessions with commands, shells on pseudo-terminals and subsystems; local, remote and dynamic (SOCKS) forwarding, Unix sockets,
   X11 and agents; jump hosts; `ssh_config` files.
-- SFTP version 3 with OpenSSH's extensions: a client, and a server over any file system.
+- SFTP version 3 with OpenSSH's extensions: a client, and a server over any file system. File names keep their bytes
+  (`SftpPath`), UTF-8 or not, so everything listed can be used.
 - Proxy (`ironssh_tokio::proxy`): it ends both connections, logs in to the server with credentials of its own, and asks a filter
   about logins, channels, requests, data and SFTP operations; a declarative policy (`ProxyPolicy`), and asciicast recordings.
 

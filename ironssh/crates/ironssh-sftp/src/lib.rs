@@ -2,10 +2,12 @@
 
 pub use ironssh_core::{DecodeError, DecodeResult, EncodeError, EncodeResult};
 use ironssh_core::{ReadCursor, WriteBuf};
+pub use path::SftpPath;
 
 pub mod extensions;
 pub mod local;
 pub mod memory;
+mod path;
 pub mod server;
 
 /// The protocol version this crate speaks.
@@ -224,16 +226,15 @@ fn count(n: usize, context: &'static str, field: &'static str) -> EncodeResult<u
     u32::try_from(n).map_err(|_| EncodeError::invalid_field(context, field, "too many entries"))
 }
 
-/// Paths and file names are bytes in version 3; OpenSSH uses UTF-8, and anything else is decoded lossily.
-fn read_path(src: &mut ReadCursor<'_>) -> DecodeResult<String> {
-    Ok(String::from_utf8_lossy(src.read_string()?).into_owned())
+fn read_path(src: &mut ReadCursor<'_>) -> DecodeResult<SftpPath> {
+    Ok(src.read_string()?.into())
 }
 
 /// A request from the client, with the fields after its `uint32 id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Open {
-        path: String,
+        path: SftpPath,
         flags: OpenFlags,
         attrs: FileAttributes,
     },
@@ -251,13 +252,13 @@ pub enum Request {
         data: Vec<u8>,
     },
     Lstat {
-        path: String,
+        path: SftpPath,
     },
     Fstat {
         handle: Vec<u8>,
     },
     Setstat {
-        path: String,
+        path: SftpPath,
         attrs: FileAttributes,
     },
     Fsetstat {
@@ -265,38 +266,38 @@ pub enum Request {
         attrs: FileAttributes,
     },
     Opendir {
-        path: String,
+        path: SftpPath,
     },
     Readdir {
         handle: Vec<u8>,
     },
     Remove {
-        path: String,
+        path: SftpPath,
     },
     Mkdir {
-        path: String,
+        path: SftpPath,
         attrs: FileAttributes,
     },
     Rmdir {
-        path: String,
+        path: SftpPath,
     },
     Realpath {
-        path: String,
+        path: SftpPath,
     },
     Stat {
-        path: String,
+        path: SftpPath,
     },
     Rename {
-        from: String,
-        to: String,
+        from: SftpPath,
+        to: SftpPath,
     },
     Readlink {
-        path: String,
+        path: SftpPath,
     },
     /// Encoded as OpenSSH does: `target` first, then `link`.
     Symlink {
-        link: String,
-        target: String,
+        link: SftpPath,
+        target: SftpPath,
     },
     Extended {
         name: String,
@@ -341,7 +342,7 @@ impl Request {
     fn encode_fields(&self, dst: &mut WriteBuf) -> EncodeResult<()> {
         match self {
             Self::Open { path, flags, attrs } => {
-                dst.write_utf8(path)?;
+                dst.write_string(path.as_bytes())?;
                 dst.write_u32(flags.0);
                 attrs.encode(dst)?;
             }
@@ -362,9 +363,9 @@ impl Request {
             | Self::Rmdir { path }
             | Self::Realpath { path }
             | Self::Stat { path }
-            | Self::Readlink { path } => dst.write_utf8(path)?,
+            | Self::Readlink { path } => dst.write_string(path.as_bytes())?,
             Self::Setstat { path, attrs } | Self::Mkdir { path, attrs } => {
-                dst.write_utf8(path)?;
+                dst.write_string(path.as_bytes())?;
                 attrs.encode(dst)?;
             }
             Self::Fsetstat { handle, attrs } => {
@@ -372,12 +373,12 @@ impl Request {
                 attrs.encode(dst)?;
             }
             Self::Rename { from, to } => {
-                dst.write_utf8(from)?;
-                dst.write_utf8(to)?;
+                dst.write_string(from.as_bytes())?;
+                dst.write_string(to.as_bytes())?;
             }
             Self::Symlink { link, target } => {
-                dst.write_utf8(target)?;
-                dst.write_utf8(link)?;
+                dst.write_string(target.as_bytes())?;
+                dst.write_string(link.as_bytes())?;
             }
             Self::Extended { name, data } => {
                 dst.write_utf8(name)?;
@@ -473,7 +474,7 @@ impl Request {
 /// One entry of `SSH_FXP_NAME`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameEntry {
-    pub filename: String,
+    pub filename: SftpPath,
     /// An `ls -l` style line, for display only.
     pub longname: String,
     pub attrs: FileAttributes,
@@ -522,7 +523,7 @@ impl Response {
                 Self::Name(entries) => {
                     dst.write_u32(count(entries.len(), "Response", "names")?);
                     for entry in entries {
-                        dst.write_utf8(&entry.filename)?;
+                        dst.write_string(entry.filename.as_bytes())?;
                         dst.write_utf8(&entry.longname)?;
                         entry.attrs.encode(dst)?;
                     }
@@ -569,7 +570,7 @@ impl Response {
                 for _ in 0..n {
                     entries.push(NameEntry {
                         filename: read_path(&mut src)?,
-                        longname: read_path(&mut src)?,
+                        longname: String::from_utf8_lossy(src.read_string()?).into_owned(),
                         attrs: FileAttributes::decode(&mut src)?,
                     });
                 }
@@ -733,7 +734,7 @@ mod tests {
     #[test]
     fn open_layout() {
         let request = Request::Open {
-            path: "a".to_owned(),
+            path: "a".into(),
             flags: OpenFlags::READ | OpenFlags::WRITE,
             attrs: FileAttributes::default(),
         };
@@ -755,7 +756,7 @@ mod tests {
         };
         for request in [
             Request::Open {
-                path: "f".to_owned(),
+                path: "f".into(),
                 flags: OpenFlags::CREATE | OpenFlags::TRUNCATE,
                 attrs: attrs.clone(),
             },
@@ -770,34 +771,34 @@ mod tests {
                 offset: 5,
                 data: vec![9; 3],
             },
-            Request::Lstat { path: "l".to_owned() },
+            Request::Lstat { path: "l".into() },
             Request::Fstat { handle: handle.clone() },
             Request::Setstat {
-                path: "s".to_owned(),
+                path: "s".into(),
                 attrs: attrs.clone(),
             },
             Request::Fsetstat {
                 handle: handle.clone(),
                 attrs,
             },
-            Request::Opendir { path: "d".to_owned() },
+            Request::Opendir { path: "d".into() },
             Request::Readdir { handle },
-            Request::Remove { path: "r".to_owned() },
+            Request::Remove { path: "r".into() },
             Request::Mkdir {
-                path: "m".to_owned(),
+                path: "m".into(),
                 attrs: FileAttributes::default(),
             },
-            Request::Rmdir { path: "m".to_owned() },
-            Request::Realpath { path: ".".to_owned() },
-            Request::Stat { path: "s".to_owned() },
+            Request::Rmdir { path: "m".into() },
+            Request::Realpath { path: ".".into() },
+            Request::Stat { path: "s".into() },
             Request::Rename {
-                from: "a".to_owned(),
-                to: "b".to_owned(),
+                from: "a".into(),
+                to: "b".into(),
             },
-            Request::Readlink { path: "l".to_owned() },
+            Request::Readlink { path: "l".into() },
             Request::Symlink {
-                link: "l".to_owned(),
-                target: "t".to_owned(),
+                link: "l".into(),
+                target: "t".into(),
             },
             Request::Extended {
                 name: "statvfs@openssh.com".to_owned(),
@@ -808,8 +809,8 @@ mod tests {
         }
         // OpenSSH order: target first.
         let symlink = Request::Symlink {
-            link: "l".to_owned(),
-            target: "t".to_owned(),
+            link: "l".into(),
+            target: "t".into(),
         };
         assert_eq!(
             symlink.encode_packet(2).unwrap(),
@@ -827,7 +828,7 @@ mod tests {
         roundtrip_response(Response::Handle(vec![1]));
         roundtrip_response(Response::Data(vec![2; 100]));
         roundtrip_response(Response::Name(vec![NameEntry {
-            filename: "a.txt".to_owned(),
+            filename: "a.txt".into(),
             longname: "-rw-r--r-- 1 u g 3 Jan 1 00:00 a.txt".to_owned(),
             attrs: FileAttributes {
                 size: Some(3),

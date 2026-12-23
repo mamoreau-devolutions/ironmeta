@@ -61,7 +61,7 @@ async fn a_listed_name_with_a_slash_is_an_error() {
         Request::Readdir { .. } if !listed => {
             listed = true;
             Response::Name(vec![NameEntry {
-                filename: "../.profile".to_owned(),
+                filename: "../.profile".into(),
                 longname: String::new(),
                 attrs: FileAttributes::default(),
             }])
@@ -80,7 +80,7 @@ async fn an_empty_listed_name_is_an_error() {
     let (stream, _requests) = spawn(|request| match request {
         Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
         Request::Readdir { .. } => Response::Name(vec![NameEntry {
-            filename: String::new(),
+            filename: String::new().into(),
             longname: String::new(),
             attrs: FileAttributes::default(),
         }]),
@@ -165,7 +165,7 @@ async fn an_answer_without_names_ends_a_listing() {
         Request::Readdir { .. } if !listed => {
             listed = true;
             Response::Name(vec![NameEntry {
-                filename: "a".to_owned(),
+                filename: "a".into(),
                 longname: String::new(),
                 attrs: FileAttributes::default(),
             }])

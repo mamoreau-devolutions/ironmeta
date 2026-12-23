@@ -102,6 +102,51 @@ public class SftpProxyTests
     }
 
     /// <summary>
+    /// Names that are not UTF-8 keep their bytes through the proxy, both ways, and the rule on a path sees the same bytes: decoded
+    /// as text, <c>caf\xE8</c> and <c>caf\xE9</c> would be one name.
+    /// </summary>
+    [Fact]
+    public async Task NamesThatAreNotUtf8()
+    {
+        var files = new MemoryFileSystem();
+        foreach (var directory in new[] { "/caf\uDCE8", "/caf\uDCE9" })
+        {
+            files.CreateDirectory(directory, SftpAttributes.None);
+            files.AddFile(directory + "/\uDCFF", [0xFF]);
+            files.AddFile(directory + "/\uDCFE", [0xFE]);
+            files.AddFile(directory + "/\uFFFD", [0xFD]);
+        }
+
+        var proxy = Before(files, OnlySftp(new SftpPolicy { Roots = ["/caf\uDCE9"] }));
+        await using var client = await proxy.ConnectAsync();
+        await using var sftp = await client.OpenSftpAsync();
+        const string Directory = "/caf\uDCE9/";
+        var listed = await sftp.ListDirectoryAsync(Directory);
+        Assert.Equal([@"\xFE", @"\xFF", "\uFFFD"], listed.Select(entry => entry.DisplayName).Order(StringComparer.Ordinal));
+        foreach (var entry in listed)
+        {
+            var path = Directory + entry.FileName;
+            var expected = entry.FileName == "\uFFFD" ? (byte)0xFD : (byte)entry.FileName[0];
+            Assert.Equal([expected], await sftp.ReadFileAsync(path));
+            await sftp.RenameAsync(path, Directory + "new\uDCF0" + entry.FileName);
+            await sftp.RenameAsync(Directory + "new\uDCF0" + entry.FileName, path, overwrite: true);
+            Assert.Equal(path, await sftp.GetRealPathAsync(path));
+            await sftp.CreateSymbolicLinkAsync(Directory + "link", path);
+            Assert.Equal(path, await sftp.ReadLinkAsync(Directory + "link"));
+            await sftp.DeleteFileAsync(Directory + "link");
+            await sftp.DeleteFileAsync(path);
+        }
+
+        Assert.Empty(await sftp.ListDirectoryAsync(Directory));
+        await DeniedAsync(() => sftp.ListDirectoryAsync("/caf\uDCE8"));
+        await DeniedAsync(() => sftp.ReadFileAsync("/caf\uDCE8/\uDCFF"));
+        await DeniedAsync(() => sftp.RenameAsync("/caf\uDCE8/\uDCFF", Directory + "a"));
+        await DeniedAsync(() => sftp.RenameAsync("/caf\uDCE8/\uDCFF", Directory + "a", overwrite: true));
+        await DeniedAsync(() => sftp.ListDirectoryAsync("/caf\uFFFD"));
+        Assert.Contains(@"policy sftp opendir /caf\xE8", proxy.Journal);
+    }
+
+    /// <summary>
     /// Rust, round 2: the first packet went through without a look at it, whatever it was, so a request in the place of the
     /// greeting got past a policy, with a server that does not insist on one.
     /// </summary>

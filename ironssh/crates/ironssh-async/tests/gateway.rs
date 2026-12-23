@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 
 use common::server::{PASSWORD, USER, start_server};
 use common::{GatewayStats, WsClient, gateway_in_memory, start_gateway};
-use ironssh_async::{ChannelEvent, Client, Config, Credentials, Error, HostKeyPolicy, NoNetwork, connect};
+use ironssh_async::{ChannelEvent, Client, Config, Credentials, Error, HostKeyPolicy, NoNetwork, SftpPath, connect};
 
 fn config(password: &str) -> Config {
     Config::new(Credentials::password(USER, password), HostKeyPolicy::AcceptAny)
@@ -130,7 +130,7 @@ async fn sftp_through_the_gateway() {
     assert!(sftp.read_file("/docs/big.bin").await.unwrap() == data);
     assert_eq!(sftp.stat("/docs/big.bin").await.unwrap().size, Some(700_000));
     sftp.rename("/docs/big.bin", "/docs/moved.bin").await.unwrap();
-    let names: Vec<String> = sftp
+    let names: Vec<SftpPath> = sftp
         .read_dir("/docs")
         .await
         .unwrap()
@@ -138,6 +138,17 @@ async fn sftp_through_the_gateway() {
         .map(|entry| entry.filename)
         .collect();
     assert_eq!(names, ["moved.bin"]);
+    // A name that is not UTF-8 is used as it was listed.
+    let docs = SftpPath::from("/docs");
+    sftp.write_file(b"/docs/caf\xE9", b"x").await.unwrap();
+    let listed = sftp.read_dir(&docs).await.unwrap().swap_remove(0).filename;
+    assert_eq!(listed.to_string(), "caf\\xE9");
+    assert_eq!(sftp.read_file(docs.join(&listed)).await.unwrap(), b"x");
+    assert_eq!(
+        sftp.realpath(docs.join(&listed)).await.unwrap().as_bytes(),
+        b"/docs/caf\xE9"
+    );
+    sftp.remove(docs.join(&listed)).await.unwrap();
     let missing = sftp.stat("/docs/big.bin").await.unwrap_err();
     assert!(matches!(missing, Error::Sftp { .. }), "{missing:?}");
 

@@ -17,7 +17,7 @@ pub use ironssh_connector::{
     AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKey, HostKeyPolicy,
     KerberosSettings, LocalBoxFuture, NegotiatedAlgorithms, UserKey,
 };
-pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 pub use sftp::{SftpClient, SftpFile};
 
 use crate::driver::{Command, Events};

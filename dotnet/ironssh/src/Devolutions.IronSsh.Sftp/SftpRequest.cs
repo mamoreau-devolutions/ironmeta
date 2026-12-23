@@ -22,7 +22,7 @@ public abstract record SftpRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Path);
+            writer.WriteSshPath(Path);
             writer.WriteUInt32BigEndian((uint)Flags);
             Attributes.Write(writer);
         }
@@ -64,7 +64,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Lstat;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     public sealed record Fstat(byte[] Handle) : SftpRequest
@@ -80,7 +80,7 @@ public abstract record SftpRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Path);
+            writer.WriteSshPath(Path);
             Attributes.Write(writer);
         }
     }
@@ -100,7 +100,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Opendir;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>The next entries of an open directory.</summary>
@@ -115,7 +115,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Remove;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     public sealed record Mkdir(string Path, SftpAttributes Attributes) : SftpRequest
@@ -124,7 +124,7 @@ public abstract record SftpRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Path);
+            writer.WriteSshPath(Path);
             Attributes.Write(writer);
         }
     }
@@ -133,7 +133,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Rmdir;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>The canonical absolute form of a path.</summary>
@@ -141,7 +141,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Realpath;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>The attributes of a path, following symbolic links.</summary>
@@ -149,7 +149,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Stat;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>
@@ -161,8 +161,8 @@ public abstract record SftpRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(From);
-            writer.WriteSshString(To);
+            writer.WriteSshPath(From);
+            writer.WriteSshPath(To);
         }
     }
 
@@ -170,7 +170,7 @@ public abstract record SftpRequest
     {
         public override byte PacketType => SftpPacketType.Readlink;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>
@@ -183,8 +183,8 @@ public abstract record SftpRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Target);
-            writer.WriteSshString(Link);
+            writer.WriteSshPath(Target);
+            writer.WriteSshPath(Link);
         }
     }
 
@@ -218,7 +218,7 @@ public abstract record SftpRequest
         return (id, type switch
         {
             SftpPacketType.Open => new Open(
-                reader.ReadSshText(),
+                reader.ReadSshPath(),
                 (SftpOpenFlags)reader.ReadUInt32BigEndian(),
                 SftpAttributes.Read(ref reader)),
             SftpPacketType.Close => new Close(ReadHandle(ref reader)),
@@ -230,19 +230,19 @@ public abstract record SftpRequest
                 ReadHandle(ref reader),
                 reader.ReadUInt64BigEndian(),
                 reader.ReadSshBytes().ToArray()),
-            SftpPacketType.Lstat => new Lstat(reader.ReadSshText()),
+            SftpPacketType.Lstat => new Lstat(reader.ReadSshPath()),
             SftpPacketType.Fstat => new Fstat(ReadHandle(ref reader)),
-            SftpPacketType.Setstat => new Setstat(reader.ReadSshText(), SftpAttributes.Read(ref reader)),
+            SftpPacketType.Setstat => new Setstat(reader.ReadSshPath(), SftpAttributes.Read(ref reader)),
             SftpPacketType.Fsetstat => new Fsetstat(ReadHandle(ref reader), SftpAttributes.Read(ref reader)),
-            SftpPacketType.Opendir => new Opendir(reader.ReadSshText()),
+            SftpPacketType.Opendir => new Opendir(reader.ReadSshPath()),
             SftpPacketType.Readdir => new Readdir(ReadHandle(ref reader)),
-            SftpPacketType.Remove => new Remove(reader.ReadSshText()),
-            SftpPacketType.Mkdir => new Mkdir(reader.ReadSshText(), SftpAttributes.Read(ref reader)),
-            SftpPacketType.Rmdir => new Rmdir(reader.ReadSshText()),
-            SftpPacketType.Realpath => new Realpath(reader.ReadSshText()),
-            SftpPacketType.Stat => new Stat(reader.ReadSshText()),
-            SftpPacketType.Rename => new Rename(reader.ReadSshText(), reader.ReadSshText()),
-            SftpPacketType.Readlink => new Readlink(reader.ReadSshText()),
+            SftpPacketType.Remove => new Remove(reader.ReadSshPath()),
+            SftpPacketType.Mkdir => new Mkdir(reader.ReadSshPath(), SftpAttributes.Read(ref reader)),
+            SftpPacketType.Rmdir => new Rmdir(reader.ReadSshPath()),
+            SftpPacketType.Realpath => new Realpath(reader.ReadSshPath()),
+            SftpPacketType.Stat => new Stat(reader.ReadSshPath()),
+            SftpPacketType.Rename => new Rename(reader.ReadSshPath(), reader.ReadSshPath()),
+            SftpPacketType.Readlink => new Readlink(reader.ReadSshPath()),
             SftpPacketType.Symlink => ReadSymlink(ref reader),
             SftpPacketType.Extended => new Extended(reader.ReadSshString(), reader.ReadToEnd().ToArray()),
             _ => throw new WireFormatException($"unknown SFTP request type {type}"),
@@ -255,7 +255,7 @@ public abstract record SftpRequest
 
     private static Symlink ReadSymlink(scoped ref WireReader reader)
     {
-        var target = reader.ReadSshText();
-        return new Symlink(reader.ReadSshText(), target);
+        var target = reader.ReadSshPath();
+        return new Symlink(reader.ReadSshPath(), target);
     }
 }

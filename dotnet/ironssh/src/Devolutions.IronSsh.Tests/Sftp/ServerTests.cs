@@ -267,13 +267,15 @@ public class ServerTests
             StatusOf(server, new SftpRequest.Realpath(new string('x', 200 * 1024))));
     }
 
-    /// <summary>Round 11 bug: a read of no bytes was answered with the end of the file.</summary>
-    [Fact]
-    public void AReadOfNothingIsNotTheEndOfTheFile()
+    /// <summary>A read of no bytes was answered with the end of the file, or an error for one open for writing.</summary>
+    [Theory]
+    [InlineData(Read)]
+    [InlineData(Write)]
+    public void AReadOfNothingReturnsNothing(SftpOpenFlags flags)
     {
         _files.AddFile("/a", "hello"u8);
         using var server = Start(new SftpServer(_files));
-        var handle = OpenFile(server, "/a", Read);
+        var handle = OpenFile(server, "/a", flags);
         Assert.Empty(Assert.IsType<SftpResponse.Data>(Call(server, new SftpRequest.Read(handle, 2, 0))).Bytes);
     }
 

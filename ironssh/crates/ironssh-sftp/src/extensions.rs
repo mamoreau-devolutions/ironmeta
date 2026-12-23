@@ -4,7 +4,7 @@
 
 use ironssh_core::{DecodeResult, EncodeResult, ReadCursor, WriteBuf};
 
-use crate::{FileAttributes, Request};
+use crate::{FileAttributes, Request, SftpPath};
 
 pub const POSIX_RENAME: &str = "posix-rename@openssh.com";
 pub const STATVFS: &str = "statvfs@openssh.com";
@@ -21,21 +21,21 @@ pub const HOME_DIRECTORY: &str = "home-directory";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtendedRequest {
     /// Renames, replacing `to` if it exists (status reply).
-    PosixRename { from: String, to: String },
+    PosixRename { from: SftpPath, to: SftpPath },
     /// File system statistics of the file system holding `path` ([`StatVfs`] reply).
-    Statvfs { path: String },
+    Statvfs { path: SftpPath },
     /// The same for an open file.
     Fstatvfs { handle: Vec<u8> },
     /// Creates the hard link `new` to `existing` (status reply).
-    Hardlink { existing: String, new: String },
+    Hardlink { existing: SftpPath, new: SftpPath },
     /// Flushes an open file to storage (status reply).
     Fsync { handle: Vec<u8> },
     /// `setstat` that does not follow a final symbolic link (status reply).
-    Lsetstat { path: String, attrs: FileAttributes },
+    Lsetstat { path: SftpPath, attrs: FileAttributes },
     /// The server's limits ([`Limits`] reply).
     Limits,
     /// `realpath` that also expands `~` and `~user` (name reply).
-    ExpandPath { path: String },
+    ExpandPath { path: SftpPath },
     /// Copies `length` bytes (0: to the end) from one open file to another, on the server (status reply).
     CopyData {
         from: Vec<u8>,
@@ -69,9 +69,7 @@ impl ExtendedRequest {
     /// does not know.
     pub fn from_request(name: &str, data: &[u8]) -> DecodeResult<Option<Self>> {
         let mut src = ReadCursor::new(data);
-        let path = |src: &mut ReadCursor<'_>| -> DecodeResult<String> {
-            Ok(String::from_utf8_lossy(src.read_string()?).into_owned())
-        };
+        let path = |src: &mut ReadCursor<'_>| -> DecodeResult<SftpPath> { Ok(src.read_string()?.into()) };
         Ok(Some(match name {
             POSIX_RENAME => Self::PosixRename {
                 from: path(&mut src)?,
@@ -101,7 +99,9 @@ impl ExtendedRequest {
                 to: src.read_string()?.to_vec(),
                 to_offset: src.read_u64()?,
             },
-            HOME_DIRECTORY => Self::HomeDirectory { user: path(&mut src)? },
+            HOME_DIRECTORY => Self::HomeDirectory {
+                user: String::from_utf8_lossy(src.read_string()?).into_owned(),
+            },
             _ => return Ok(None),
         }))
     }
@@ -111,17 +111,17 @@ impl ExtendedRequest {
         let mut data = WriteBuf::new();
         match self {
             Self::PosixRename { from, to } => {
-                data.write_utf8(from)?;
-                data.write_utf8(to)?;
+                data.write_string(from.as_bytes())?;
+                data.write_string(to.as_bytes())?;
             }
-            Self::Statvfs { path } | Self::ExpandPath { path } => data.write_utf8(path)?,
+            Self::Statvfs { path } | Self::ExpandPath { path } => data.write_string(path.as_bytes())?,
             Self::Fstatvfs { handle } | Self::Fsync { handle } => data.write_string(handle)?,
             Self::Hardlink { existing, new } => {
-                data.write_utf8(existing)?;
-                data.write_utf8(new)?;
+                data.write_string(existing.as_bytes())?;
+                data.write_string(new.as_bytes())?;
             }
             Self::Lsetstat { path, attrs } => {
-                data.write_utf8(path)?;
+                data.write_string(path.as_bytes())?;
                 attrs.encode(&mut data)?;
             }
             Self::Limits => {}
@@ -255,8 +255,8 @@ mod tests {
     #[test]
     fn requests() {
         let request = ExtendedRequest::PosixRename {
-            from: "a".to_owned(),
-            to: "bc".to_owned(),
+            from: "a".into(),
+            to: "bc".into(),
         }
         .to_request()
         .unwrap();
@@ -288,7 +288,7 @@ mod tests {
             }
         );
         // The packet round-trips through the generic request decoder.
-        let packet = ExtendedRequest::ExpandPath { path: "~".to_owned() }
+        let packet = ExtendedRequest::ExpandPath { path: "~".into() }
             .to_request()
             .unwrap()
             .encode_packet(9)
@@ -306,22 +306,22 @@ mod tests {
         };
         for request in [
             ExtendedRequest::PosixRename {
-                from: "a".to_owned(),
-                to: "b".to_owned(),
+                from: "a".into(),
+                to: "b".into(),
             },
-            ExtendedRequest::Statvfs { path: "/".to_owned() },
+            ExtendedRequest::Statvfs { path: "/".into() },
             ExtendedRequest::Fstatvfs { handle: vec![1, 2] },
             ExtendedRequest::Hardlink {
-                existing: "x".to_owned(),
-                new: "y".to_owned(),
+                existing: "x".into(),
+                new: "y".into(),
             },
             ExtendedRequest::Fsync { handle: vec![3] },
             ExtendedRequest::Lsetstat {
-                path: "l".to_owned(),
+                path: "l".into(),
                 attrs,
             },
             ExtendedRequest::Limits,
-            ExtendedRequest::ExpandPath { path: "~".to_owned() },
+            ExtendedRequest::ExpandPath { path: "~".into() },
             ExtendedRequest::CopyData {
                 from: vec![1],
                 from_offset: 2,

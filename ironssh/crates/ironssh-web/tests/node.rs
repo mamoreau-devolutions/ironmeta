@@ -201,25 +201,33 @@ async fn sftp() {
         return;
     };
     let sftp = session.sftp().await.unwrap();
-    sftp.mkdir("/web".to_owned()).await.unwrap();
+    sftp.mkdir("/web".into()).await.unwrap();
     let data: Vec<u8> = (0..400_000u32).map(|i| (i * 3 % 256) as u8).collect();
-    sftp.write_file("/web/file.bin".to_owned(), data.clone()).await.unwrap();
-    assert!(sftp.read_file("/web/file.bin".to_owned()).await.unwrap() == data);
-    let stat = sftp.stat("/web/file.bin".to_owned()).await.unwrap();
+    sftp.write_file("/web/file.bin".into(), data.clone()).await.unwrap();
+    assert!(sftp.read_file("/web/file.bin".into()).await.unwrap() == data);
+    let stat = sftp.stat("/web/file.bin".into()).await.unwrap();
     assert_eq!(get(&stat, "size").as_f64(), Some(400_000.0));
-    let list = sftp.list("/web".to_owned()).await.unwrap();
+    let list = sftp.list("/web".into()).await.unwrap();
     assert_eq!(list.length(), 1);
     assert_eq!(get(&list.get(0), "name").as_string().as_deref(), Some("file.bin"));
     assert_eq!(
-        get(&sftp.stat("/web".to_owned()).await.unwrap(), "isDirectory").as_bool(),
+        get(&sftp.stat("/web".into()).await.unwrap(), "isDirectory").as_bool(),
         Some(true)
     );
-    sftp.rename("/web/file.bin".to_owned(), "/web/b.bin".to_owned())
-        .await
-        .unwrap();
-    assert!(sftp.read_file("/web/file.bin".to_owned()).await.is_err());
-    sftp.remove("/web/b.bin".to_owned()).await.unwrap();
-    sftp.rmdir("/web".to_owned()).await.unwrap();
+    sftp.rename("/web/file.bin".into(), "/web/b.bin".into()).await.unwrap();
+    assert!(sftp.read_file("/web/file.bin".into()).await.is_err());
+    sftp.remove("/web/b.bin".into()).await.unwrap();
+    // A name that is not UTF-8 is used by its bytes.
+    let bytes = |path: &[u8]| JsValue::from(js_sys::Uint8Array::from(path));
+    sftp.write_file(bytes(b"/web/caf\xE9"), data.clone()).await.unwrap();
+    let entry = sftp.list("/web".into()).await.unwrap().get(0);
+    assert_eq!(get(&entry, "name").as_string().as_deref(), Some("caf\\xE9"));
+    assert_eq!(js_sys::Uint8Array::new(&get(&entry, "nameBytes")).to_vec(), b"caf\xE9");
+    let real = sftp.realpath(bytes(b"/web/caf\xE9")).await.unwrap();
+    assert_eq!(js_sys::Uint8Array::new(&real).to_vec(), b"/web/caf\xE9");
+    sftp.remove(real).await.unwrap();
+    assert!(sftp.remove(JsValue::NULL).await.is_err());
+    sftp.rmdir("/web".into()).await.unwrap();
     session.close().await.unwrap();
 }
 

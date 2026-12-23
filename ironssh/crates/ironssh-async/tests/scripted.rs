@@ -617,7 +617,7 @@ async fn an_empty_listed_name_is_an_error() {
         let response = match request {
             Request::Opendir { .. } => Response::Handle(b"d".to_vec()),
             Request::Readdir { .. } => Response::Name(vec![ironssh_sftp::NameEntry {
-                filename: String::new(),
+                filename: String::new().into(),
                 longname: String::new(),
                 attrs: FileAttributes::default(),
             }]),

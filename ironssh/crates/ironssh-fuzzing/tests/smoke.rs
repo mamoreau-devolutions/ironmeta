@@ -95,7 +95,7 @@ fn seeds() -> Vec<Vec<u8>> {
     ];
     let sftp = [
         Request::Open {
-            path: "/a".to_owned(),
+            path: "/a".into(),
             flags: OpenFlags::READ,
             attrs: FileAttributes::default(),
         },
@@ -105,8 +105,8 @@ fn seeds() -> Vec<Vec<u8>> {
             len: 32 << 10,
         },
         ExtendedRequest::PosixRename {
-            from: "/a".to_owned(),
-            to: "/b".to_owned(),
+            from: "/a".into(),
+            to: "/b".into(),
         }
         .to_request()
         .expect("seed"),
@@ -114,7 +114,7 @@ fn seeds() -> Vec<Vec<u8>> {
     .into_iter()
     .map(|request| request.encode_packet(7).expect("seed")[4..].to_vec())
     .chain([Response::Name(vec![NameEntry {
-        filename: "a".to_owned(),
+        filename: "a".into(),
         longname: "-rw-r--r-- a".to_owned(),
         attrs: FileAttributes::default(),
     }])
@@ -160,7 +160,7 @@ fn seeds() -> Vec<Vec<u8>> {
     let handle = vec![0, 0, 0, 0];
     let requests = [
         Request::Open {
-            path: "/f".to_owned(),
+            path: "/f".into(),
             flags: OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE,
             attrs: FileAttributes::default(),
         },
@@ -176,12 +176,12 @@ fn seeds() -> Vec<Vec<u8>> {
         },
         Request::Close { handle },
         ExtendedRequest::PosixRename {
-            from: "/f".to_owned(),
-            to: "/g".to_owned(),
+            from: "/f".into(),
+            to: "/g".into(),
         }
         .to_request()
         .expect("seed"),
-        Request::Stat { path: "/g".to_owned() },
+        Request::Stat { path: "/g".into() },
     ];
     seeds.push(
         requests

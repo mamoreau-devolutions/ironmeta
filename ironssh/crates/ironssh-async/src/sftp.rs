@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
 use futures_util::lock::Mutex;
 use ironssh_sftp::{
-    DEFAULT_READ_LEN, FileAttributes, Hello, NameEntry, OpenFlags, PacketReader, Request, Response, StatusCode,
-    packet_type,
+    DEFAULT_READ_LEN, FileAttributes, Hello, NameEntry, OpenFlags, PacketReader, Request, Response, SftpPath,
+    StatusCode, packet_type,
 };
 
 use crate::{Channel, ChannelEvent, Error, Result};
@@ -56,7 +56,7 @@ fn data_or_eof(response: Response) -> Result<Option<Vec<u8>>> {
 /// The entries of a `READDIR` answer, without `.` and `..`. One with a slash is not a name: a caller that
 /// joins it to a local directory would write out of it; nor is an empty one, which leads to the directory itself again.
 fn listed(names: Vec<NameEntry>) -> Result<Vec<NameEntry>> {
-    let is_none = |entry: &&NameEntry| entry.filename.is_empty() || entry.filename.contains('/');
+    let is_none = |entry: &&NameEntry| entry.filename.is_empty() || entry.filename.as_bytes().contains(&b'/');
     if let Some(entry) = names.iter().find(is_none) {
         return Err(protocol_error(format!("a directory entry named `{}`", entry.filename)));
     }
@@ -254,7 +254,7 @@ impl SftpClient {
         }
     }
 
-    async fn call_single_name(&self, request: Request) -> Result<String> {
+    async fn call_single_name(&self, request: Request) -> Result<SftpPath> {
         match self.call(request).await? {
             Response::Name(mut names) if names.len() == 1 => Ok(names.remove(0).filename),
             other => Err(unexpected(other)),
@@ -262,34 +262,48 @@ impl SftpClient {
     }
 
     /// The canonical absolute form of `path` (`.` gives the working directory).
-    pub async fn realpath(&self, path: &str) -> Result<String> {
-        self.call_single_name(Request::Realpath { path: path.to_owned() }).await
+    pub async fn realpath(&self, path: impl AsRef<[u8]>) -> Result<SftpPath> {
+        self.call_single_name(Request::Realpath {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// The attributes of `path`, following symbolic links.
-    pub async fn stat(&self, path: &str) -> Result<FileAttributes> {
-        self.call_attrs(Request::Stat { path: path.to_owned() }).await
+    pub async fn stat(&self, path: impl AsRef<[u8]>) -> Result<FileAttributes> {
+        self.call_attrs(Request::Stat {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// The attributes of `path` itself, even if it is a symbolic link.
-    pub async fn lstat(&self, path: &str) -> Result<FileAttributes> {
-        self.call_attrs(Request::Lstat { path: path.to_owned() }).await
+    pub async fn lstat(&self, path: impl AsRef<[u8]>) -> Result<FileAttributes> {
+        self.call_attrs(Request::Lstat {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// Changes the attributes of `path` (only the fields that are set).
-    pub async fn setstat(&self, path: &str, attrs: FileAttributes) -> Result<()> {
+    pub async fn setstat(&self, path: impl AsRef<[u8]>, attrs: FileAttributes) -> Result<()> {
         self.call_status(Request::Setstat {
-            path: path.to_owned(),
+            path: path.as_ref().into(),
             attrs,
         })
         .await
     }
 
     /// The entries of a directory, without `.` and `..`.
-    pub async fn read_dir(&self, path: &str) -> Result<Vec<NameEntry>> {
+    pub async fn read_dir(&self, path: impl AsRef<[u8]>) -> Result<Vec<NameEntry>> {
         let mut session = self.session().await?;
         // As a file, so that the handle is closed if this call is dropped half-way.
-        let mut directory = match session.call(&Request::Opendir { path: path.to_owned() }).await? {
+        let mut directory = match session
+            .call(&Request::Opendir {
+                path: path.as_ref().into(),
+            })
+            .await?
+        {
             Response::Handle(handle) => SftpFile {
                 client: self.clone(),
                 handle,
@@ -326,51 +340,60 @@ impl SftpClient {
         Ok(entries)
     }
 
-    pub async fn mkdir(&self, path: &str) -> Result<()> {
+    pub async fn mkdir(&self, path: impl AsRef<[u8]>) -> Result<()> {
         self.call_status(Request::Mkdir {
-            path: path.to_owned(),
+            path: path.as_ref().into(),
             attrs: FileAttributes::default(),
         })
         .await
     }
 
-    pub async fn rmdir(&self, path: &str) -> Result<()> {
-        self.call_status(Request::Rmdir { path: path.to_owned() }).await
+    pub async fn rmdir(&self, path: impl AsRef<[u8]>) -> Result<()> {
+        self.call_status(Request::Rmdir {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// Removes a file.
-    pub async fn remove(&self, path: &str) -> Result<()> {
-        self.call_status(Request::Remove { path: path.to_owned() }).await
+    pub async fn remove(&self, path: impl AsRef<[u8]>) -> Result<()> {
+        self.call_status(Request::Remove {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// Renames `from` to `to`; version 3 servers refuse if `to` exists.
-    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+    pub async fn rename(&self, from: impl AsRef<[u8]>, to: impl AsRef<[u8]>) -> Result<()> {
         self.call_status(Request::Rename {
-            from: from.to_owned(),
-            to: to.to_owned(),
+            from: from.as_ref().into(),
+            to: to.as_ref().into(),
         })
         .await
     }
 
     /// The target of a symbolic link.
-    pub async fn readlink(&self, path: &str) -> Result<String> {
-        self.call_single_name(Request::Readlink { path: path.to_owned() }).await
+    pub async fn readlink(&self, path: impl AsRef<[u8]>) -> Result<SftpPath> {
+        self.call_single_name(Request::Readlink {
+            path: path.as_ref().into(),
+        })
+        .await
     }
 
     /// Creates the symbolic link `link` pointing to `target`.
-    pub async fn symlink(&self, link: &str, target: &str) -> Result<()> {
+    pub async fn symlink(&self, link: impl AsRef<[u8]>, target: impl AsRef<[u8]>) -> Result<()> {
         self.call_status(Request::Symlink {
-            link: link.to_owned(),
-            target: target.to_owned(),
+            link: link.as_ref().into(),
+            target: target.as_ref().into(),
         })
         .await
     }
 
     /// Opens a file.
-    pub async fn open(&self, path: &str, flags: OpenFlags) -> Result<SftpFile> {
+    pub async fn open(&self, path: impl AsRef<[u8]>, flags: OpenFlags) -> Result<SftpFile> {
         let handle = self
             .call_handle(Request::Open {
-                path: path.to_owned(),
+                path: path.as_ref().into(),
                 flags,
                 attrs: FileAttributes::default(),
             })
@@ -383,7 +406,7 @@ impl SftpClient {
     }
 
     /// Reads a whole file, with several reads in flight.
-    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+    pub async fn read_file(&self, path: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         let file = self.open(path, OpenFlags::READ).await?;
         let result = file.read_to_end().await;
         let closed = file.close().await;
@@ -393,7 +416,7 @@ impl SftpClient {
     }
 
     /// Creates or truncates a file and writes `data` to it, with several writes in flight.
-    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
+    pub async fn write_file(&self, path: impl AsRef<[u8]>, data: &[u8]) -> Result<()> {
         let file = self
             .open(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
             .await?;

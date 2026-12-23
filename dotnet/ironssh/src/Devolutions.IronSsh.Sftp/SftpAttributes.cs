@@ -107,7 +107,13 @@ public sealed record SftpAttributes
 }
 
 /// <summary>A file of a directory, or a path.</summary>
-/// <param name="FileName">The name, or the path in the answers to <c>realpath</c> and <c>readlink</c>.</param>
+/// <param name="FileName">
+/// The name, or the path in the answers to <c>realpath</c> and <c>readlink</c>: see <see cref="SftpPath"/> about what is not UTF-8.
+/// </param>
 /// <param name="LongName">A line in the style of <c>ls -l</c>, for display only.</param>
 /// <param name="Attributes">The attributes of the file.</param>
-public sealed record SftpName(string FileName, string LongName, SftpAttributes Attributes);
+public sealed record SftpName(string FileName, string LongName, SftpAttributes Attributes)
+{
+    /// <summary>The name to show: <see cref="SftpPath.ToDisplay"/> of <see cref="FileName"/>.</summary>
+    public string DisplayName => SftpPath.ToDisplay(FileName);
+}

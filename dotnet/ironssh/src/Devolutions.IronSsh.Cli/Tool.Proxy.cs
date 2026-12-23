@@ -246,14 +246,14 @@ internal sealed partial class Tool
         /// <summary>What concerns files as a whole; null for the many requests in between.</summary>
         private static string? Describe(SftpRequest request) => request switch
         {
-            SftpRequest.Open r => $"sftp open {r.Path}",
-            SftpRequest.Opendir r => $"sftp list {r.Path}",
-            SftpRequest.Remove r => $"sftp remove {r.Path}",
-            SftpRequest.Mkdir r => $"sftp mkdir {r.Path}",
-            SftpRequest.Rmdir r => $"sftp rmdir {r.Path}",
-            SftpRequest.Rename r => $"sftp rename {r.From} {r.To}",
-            SftpRequest.Symlink r => $"sftp symlink {r.Link} -> {r.Target}",
-            SftpRequest.Setstat r => $"sftp setstat {r.Path}",
+            SftpRequest.Open r => $"sftp open {SftpPath.ToDisplay(r.Path)}",
+            SftpRequest.Opendir r => $"sftp list {SftpPath.ToDisplay(r.Path)}",
+            SftpRequest.Remove r => $"sftp remove {SftpPath.ToDisplay(r.Path)}",
+            SftpRequest.Mkdir r => $"sftp mkdir {SftpPath.ToDisplay(r.Path)}",
+            SftpRequest.Rmdir r => $"sftp rmdir {SftpPath.ToDisplay(r.Path)}",
+            SftpRequest.Rename r => $"sftp rename {SftpPath.ToDisplay(r.From)} {SftpPath.ToDisplay(r.To)}",
+            SftpRequest.Symlink r => $"sftp symlink {SftpPath.ToDisplay(r.Link)} -> {SftpPath.ToDisplay(r.Target)}",
+            SftpRequest.Setstat r => $"sftp setstat {SftpPath.ToDisplay(r.Path)}",
             SftpRequest.Extended r when r.Name is SftpExtensions.PosixRename or SftpExtensions.Hardlink => $"sftp {r.Name}",
             _ => null,
         };

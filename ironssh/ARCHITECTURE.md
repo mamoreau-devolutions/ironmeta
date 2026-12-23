@@ -183,7 +183,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   SFTP restriction is set. Under roots, SFTP paths are checked lexically (relative ones only against
   a configured home), and paths and link targets with a `..` are refused: past a symbolic link the client
   made, or once a link is moved, only the server knows where it leads (`REALPATH`, always let through,
-  tells). Links are not followed, so roots confine names, not what a link already under them points to.
+  tells). Links are not followed, so roots confine names, not what a link already under them points to. Paths are
+  compared as bytes, the same the server gets: decoded as text, two names that are not UTF-8 could be one to a rule.
   Socket patterns do not match a path with `..` either. Handle operations (read, write, readdir) are judged at the open.
 - Agent channels from the server have no session in the protocol; they go back through the client
   session that last asked for agent forwarding.
@@ -225,6 +226,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   write waits for window. `read_file` / `write_file` keep 16 requests of 32 KiB in flight; a short read is
   completed with a read of the rest before the next queued one is used. A status other than OK is
   `TokioError::Sftp`.
+- SFTP names and paths are `SftpPath`, the bytes of the wire: version 3 names no encoding, and on Unix a file may have a name
+  that is not UTF-8. Methods take `impl AsRef<[u8]>`, so text works as before, and `join` puts a listed name behind its
+  directory. `Display` escapes what is not UTF-8 (`caf\xE9`) so that no two names are shown alike; it is not for sending.
 - `Channel::request` with `want_reply` waits for the answer and keeps the events that arrive meanwhile for
   `next_event`. Dropping a `Channel` closes it; the connection ends when the last handle is dropped.
 - Errors that end the connection reach the authentication caller directly and later callers as

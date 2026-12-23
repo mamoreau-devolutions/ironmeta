@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::extensions::StatVfs;
 use crate::server::{FileSystem, SftpResult};
-use crate::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+use crate::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 
 const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
@@ -16,14 +16,14 @@ const S_IFLNK: u32 = 0o120_000;
 pub enum Node {
     File(Vec<u8>),
     Dir,
-    Symlink(String),
+    Symlink(SftpPath),
 }
 
 /// An open file of [`MemoryFs`]: it stands for whatever its path holds, so once the file is renamed or removed
 /// requests on it fail (or reach the file now there).
 #[derive(Debug)]
 pub struct MemoryFile {
-    path: String,
+    path: SftpPath,
     flags: OpenFlags,
 }
 
@@ -40,7 +40,7 @@ const MAX_LINKS: usize = 40;
 /// components are resolved, before any symbolic link.
 #[derive(Debug, Clone)]
 pub struct MemoryFs {
-    nodes: BTreeMap<String, Node>,
+    nodes: BTreeMap<SftpPath, Node>,
     /// The most bytes one read returns (to test short reads).
     max_read: usize,
     /// The most entries one `READDIR` returns.
@@ -55,7 +55,7 @@ pub const DEFAULT_CAPACITY: usize = 256 << 20;
 impl Default for MemoryFs {
     fn default() -> Self {
         let mut nodes = BTreeMap::new();
-        nodes.insert("/".to_owned(), Node::Dir);
+        nodes.insert("/".into(), Node::Dir);
         Self {
             nodes,
             max_read: usize::MAX,
@@ -69,7 +69,7 @@ fn attrs_of(node: &Node) -> FileAttributes {
     let (kind, mode, size) = match node {
         Node::File(data) => (S_IFREG, 0o644, data.len() as u64),
         Node::Dir => (S_IFDIR, 0o755, 0),
-        Node::Symlink(target) => (S_IFLNK, 0o777, target.len() as u64),
+        Node::Symlink(target) => (S_IFLNK, 0o777, target.as_bytes().len() as u64),
     };
     FileAttributes {
         size: Some(size),
@@ -79,25 +79,30 @@ fn attrs_of(node: &Node) -> FileAttributes {
 }
 
 /// `path` made absolute and normal: `/a/b`, `/` for the root.
-fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+fn normalize(path: &[u8]) -> SftpPath {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|&b| b == b'/') {
         match part {
-            "" | "." => {}
-            ".." => {
+            b"" | b"." => {}
+            b".." => {
                 parts.pop();
             }
             part => parts.push(part),
         }
     }
-    format!("/{}", parts.join("/"))
+    SftpPath::from("/").join(parts.join(&b'/'))
 }
 
-fn parent(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => path.get(..i).unwrap_or("/"),
+fn parent(path: &SftpPath) -> &[u8] {
+    match path.as_bytes().iter().rposition(|&b| b == b'/') {
+        Some(0) | None => b"/",
+        Some(i) => path.as_bytes().get(..i).unwrap_or(b"/"),
     }
+}
+
+/// What the paths under `directory` start with.
+fn prefix_of(directory: &SftpPath) -> SftpPath {
+    directory.join("")
 }
 
 impl MemoryFs {
@@ -118,10 +123,10 @@ impl MemoryFs {
         self.nodes
             .iter()
             .map(|(path, node)| {
-                path.len()
+                path.as_bytes().len()
                     + match node {
                         Node::File(data) => data.len(),
-                        Node::Symlink(target) => target.len(),
+                        Node::Symlink(target) => target.as_bytes().len(),
                         Node::Dir => 0,
                     }
             })
@@ -155,24 +160,24 @@ impl MemoryFs {
     }
 
     /// What `path` holds (not following a final symbolic link).
-    pub fn get(&self, path: &str) -> Option<&Node> {
-        self.nodes.get(&normalize(path))
+    pub fn get(&self, path: impl AsRef<[u8]>) -> Option<&Node> {
+        self.nodes.get(&normalize(path.as_ref()))
     }
 
     /// Adds or replaces a file; its directory must exist.
-    pub fn insert_file(&mut self, path: &str, data: impl Into<Vec<u8>>) -> SftpResult<()> {
-        let path = normalize(path);
+    pub fn insert_file(&mut self, path: impl AsRef<[u8]>, data: impl Into<Vec<u8>>) -> SftpResult<()> {
+        let path = normalize(path.as_ref());
         self.require_dir(parent(&path))?;
         self.nodes.insert(path, Node::File(data.into()));
         Ok(())
     }
 
     /// Every path and what it holds.
-    pub fn nodes(&self) -> &BTreeMap<String, Node> {
+    pub fn nodes(&self) -> &BTreeMap<SftpPath, Node> {
         &self.nodes
     }
 
-    fn require_dir(&self, path: &str) -> SftpResult<()> {
+    fn require_dir(&self, path: &[u8]) -> SftpResult<()> {
         match self.nodes.get(path) {
             Some(Node::Dir) => Ok(()),
             // Nothing exists below a file, as OpenSSH answers.
@@ -181,63 +186,65 @@ impl MemoryFs {
     }
 
     /// `path` normalized, with every symbolic link in it followed.
-    fn resolve(&self, path: &str) -> SftpResult<String> {
+    fn resolve(&self, path: &[u8]) -> SftpResult<SftpPath> {
         self.follow(path, true)
     }
 
     /// `path` normalized, with the symbolic links before its last name followed, for an operation on that name.
-    fn resolve_link(&self, path: &str) -> SftpResult<String> {
+    fn resolve_link(&self, path: &[u8]) -> SftpResult<SftpPath> {
         self.follow(path, false)
     }
 
-    fn follow(&self, path: &str, last: bool) -> SftpResult<String> {
-        fn names(path: &str) -> impl Iterator<Item = &str> {
-            path.rsplit('/').filter(|name| !matches!(*name, "" | "."))
+    fn follow(&self, path: &[u8], last: bool) -> SftpResult<SftpPath> {
+        fn names(path: &SftpPath) -> impl Iterator<Item = &[u8]> {
+            path.as_bytes()
+                .rsplit(|&b| b == b'/')
+                .filter(|name| !matches!(*name, b"" | b"."))
         }
 
         let path = normalize(path);
         // What is left to follow, the next name last.
-        let mut left: Vec<&str> = names(&path).collect();
+        let mut left: Vec<&[u8]> = names(&path).collect();
         // Without the slash of the root.
-        let mut current = String::new();
+        let mut current = Vec::new();
         let mut exists = true;
         let mut links = 0;
         while let Some(name) = left.pop() {
             // Only targets of links have some left.
-            if name == ".." {
+            if name == b".." {
                 if !exists {
                     return Err(StatusCode::NO_SUCH_FILE);
                 }
-                current.truncate(current.rfind('/').unwrap_or(0));
+                current.truncate(current.iter().rposition(|&b| b == b'/').unwrap_or(0));
                 continue;
             }
             let directory = current.len();
-            current.push('/');
-            current.push_str(name);
+            current.push(b'/');
+            current.extend_from_slice(name);
             // Nothing is below what does not exist.
             if !exists {
                 continue;
             }
-            match self.nodes.get(&current) {
+            match self.nodes.get(current.as_slice()) {
                 Some(Node::Symlink(target)) if last || !left.is_empty() => {
                     links += 1;
                     if links > MAX_LINKS {
                         return Err(StatusCode::FAILURE);
                     }
-                    current.truncate(if target.starts_with('/') { 0 } else { directory });
+                    current.truncate(if target.starts_with("/") { 0 } else { directory });
                     left.extend(names(target));
                 }
                 node => exists = node.is_some(),
             }
         }
         if current.is_empty() {
-            current.push('/');
+            current.push(b'/');
         }
-        Ok(current)
+        Ok(current.into())
     }
 
     /// Changes the size of the file at `path`, itself without links.
-    fn set_size(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+    fn set_size(&mut self, path: &SftpPath, attrs: &FileAttributes) -> SftpResult<()> {
         if let (Some(Node::File(data)), Some(size)) = (self.nodes.get(path), attrs.size) {
             let size = usize::try_from(size).map_err(|_| StatusCode::FAILURE)?;
             self.check_growth(data.len(), size)?;
@@ -257,15 +264,9 @@ impl MemoryFs {
         }
     }
 
-    fn has_children(&self, path: &str) -> bool {
-        let prefix = if path == "/" {
-            "/".to_owned()
-        } else {
-            format!("{path}/")
-        };
-        self.nodes
-            .keys()
-            .any(|key| key.len() > prefix.len() && key.starts_with(&prefix))
+    fn has_children(&self, path: &SftpPath) -> bool {
+        let prefix = prefix_of(path);
+        self.nodes.keys().any(|key| *key != prefix && key.starts_with(&prefix))
     }
 }
 
@@ -273,7 +274,7 @@ impl FileSystem for MemoryFs {
     type File = MemoryFile;
     type Dir = MemoryDir;
 
-    fn open(&mut self, path: &str, flags: OpenFlags, _attrs: &FileAttributes) -> SftpResult<MemoryFile> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags, _attrs: &FileAttributes) -> SftpResult<MemoryFile> {
         // What must not exist yet is not looked for behind a link.
         let exclusive = flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUSIVE);
         let path = self.follow(path, !exclusive)?;
@@ -287,7 +288,7 @@ impl FileSystem for MemoryFs {
             }
             None if flags.contains(OpenFlags::CREATE) => {
                 self.require_dir(parent(&path))?;
-                self.check_new(path.len())?;
+                self.check_new(path.as_bytes().len())?;
                 self.nodes.insert(path.clone(), Node::File(Vec::new()));
             }
             None => return Err(StatusCode::NO_SUCH_FILE),
@@ -348,22 +349,19 @@ impl FileSystem for MemoryFs {
         self.set_size(&path, attrs)
     }
 
-    fn opendir(&mut self, path: &str) -> SftpResult<MemoryDir> {
+    fn opendir(&mut self, path: &[u8]) -> SftpResult<MemoryDir> {
         let path = self.resolve(path)?;
-        self.require_dir(&path)?;
-        let prefix = if path == "/" {
-            "/".to_owned()
-        } else {
-            format!("{path}/")
-        };
+        self.require_dir(path.as_bytes())?;
+        let prefix = prefix_of(&path);
         let entries = self
             .nodes
             .iter()
             .filter_map(|(key, node)| {
-                let rest = key.strip_prefix(&prefix)?;
-                (!rest.is_empty() && !rest.contains('/')).then(|| NameEntry {
-                    longname: format!("{} {rest}", if matches!(node, Node::Dir) { "d" } else { "-" }),
-                    filename: rest.to_owned(),
+                let rest = key.as_bytes().strip_prefix(prefix.as_bytes())?;
+                let filename = SftpPath::from(rest);
+                (!rest.is_empty() && !rest.contains(&b'/')).then(|| NameEntry {
+                    longname: format!("{} {filename}", if matches!(node, Node::Dir) { "d" } else { "-" }),
+                    filename,
                     attrs: attrs_of(node),
                 })
             })
@@ -376,12 +374,12 @@ impl FileSystem for MemoryFs {
         Ok(dir.entries.drain(..count).collect())
     }
 
-    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+    fn stat(&mut self, path: &[u8]) -> SftpResult<FileAttributes> {
         let path = self.resolve(path)?;
         self.nodes.get(&path).map(attrs_of).ok_or(StatusCode::NO_SUCH_FILE)
     }
 
-    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+    fn lstat(&mut self, path: &[u8]) -> SftpResult<FileAttributes> {
         self.nodes
             .get(&self.resolve_link(path)?)
             .map(attrs_of)
@@ -389,12 +387,12 @@ impl FileSystem for MemoryFs {
     }
 
     /// Only the size is applied (a truncation or extension); other attributes are accepted and ignored.
-    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+    fn setstat(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()> {
         let path = self.resolve(path)?;
         self.set_size(&path, attrs)
     }
 
-    fn remove(&mut self, path: &str) -> SftpResult<()> {
+    fn remove(&mut self, path: &[u8]) -> SftpResult<()> {
         let path = self.resolve_link(path)?;
         match self.nodes.get(&path) {
             Some(Node::Dir) => Err(StatusCode::FAILURE),
@@ -406,18 +404,18 @@ impl FileSystem for MemoryFs {
         }
     }
 
-    fn mkdir(&mut self, path: &str, _attrs: &FileAttributes) -> SftpResult<()> {
+    fn mkdir(&mut self, path: &[u8], _attrs: &FileAttributes) -> SftpResult<()> {
         let path = self.resolve_link(path)?;
         if self.nodes.contains_key(&path) {
             return Err(StatusCode::FAILURE);
         }
         self.require_dir(parent(&path))?;
-        self.check_new(path.len())?;
+        self.check_new(path.as_bytes().len())?;
         self.nodes.insert(path, Node::Dir);
         Ok(())
     }
 
-    fn rmdir(&mut self, path: &str) -> SftpResult<()> {
+    fn rmdir(&mut self, path: &[u8]) -> SftpResult<()> {
         let path = self.resolve_link(path)?;
         match self.nodes.get(&path) {
             Some(Node::Dir) if path == "/" || self.has_children(&path) => Err(StatusCode::FAILURE),
@@ -430,11 +428,11 @@ impl FileSystem for MemoryFs {
         }
     }
 
-    fn realpath(&mut self, path: &str) -> SftpResult<String> {
+    fn realpath(&mut self, path: &[u8]) -> SftpResult<SftpPath> {
         Ok(normalize(path))
     }
 
-    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
+    fn rename(&mut self, from: &[u8], to: &[u8], overwrite: bool) -> SftpResult<()> {
         let (from, to) = (self.resolve_link(from)?, self.resolve_link(to)?);
         if !self.nodes.contains_key(&from) {
             return Err(StatusCode::NO_SUCH_FILE);
@@ -457,8 +455,8 @@ impl FileSystem for MemoryFs {
         }
         self.require_dir(parent(&to))?;
         // A directory moves with everything under it.
-        let prefix = format!("{from}/");
-        let moved: Vec<String> = self
+        let prefix = prefix_of(&from);
+        let moved: Vec<SftpPath> = self
             .nodes
             .keys()
             .filter(|key| **key == from || key.starts_with(&prefix))
@@ -469,25 +467,27 @@ impl FileSystem for MemoryFs {
         }
         // Every path moved gets longer or shorter by as much; what is replaced goes.
         let replaced = match self.nodes.get(&to) {
-            Some(Node::File(data)) => to.len() + data.len(),
-            Some(Node::Symlink(target)) => to.len() + target.len(),
-            Some(Node::Dir) => to.len(),
+            Some(Node::File(data)) => to.as_bytes().len() + data.len(),
+            Some(Node::Symlink(target)) => to.as_bytes().len() + target.as_bytes().len(),
+            Some(Node::Dir) => to.as_bytes().len(),
             None => 0,
         };
-        let longer = moved.len().saturating_mul(to.len().saturating_sub(from.len()));
+        let longer = moved
+            .len()
+            .saturating_mul(to.as_bytes().len().saturating_sub(from.as_bytes().len()));
         if longer > replaced {
             self.check_new(longer - replaced)?;
         }
         for key in moved {
             if let Some(node) = self.nodes.remove(&key) {
-                let rest = key.get(from.len()..).unwrap_or_default();
-                self.nodes.insert(format!("{to}{rest}"), node);
+                let rest = key.as_bytes().get(from.as_bytes().len()..).unwrap_or_default();
+                self.nodes.insert([to.as_bytes(), rest].concat().into(), node);
             }
         }
         Ok(())
     }
 
-    fn readlink(&mut self, path: &str) -> SftpResult<String> {
+    fn readlink(&mut self, path: &[u8]) -> SftpResult<SftpPath> {
         match self.nodes.get(&self.resolve_link(path)?) {
             Some(Node::Symlink(target)) => Ok(target.clone()),
             Some(_) => Err(StatusCode::FAILURE),
@@ -495,18 +495,18 @@ impl FileSystem for MemoryFs {
         }
     }
 
-    fn symlink(&mut self, link: &str, target: &str) -> SftpResult<()> {
+    fn symlink(&mut self, link: &[u8], target: &[u8]) -> SftpResult<()> {
         let link = self.resolve_link(link)?;
         if self.nodes.contains_key(&link) {
             return Err(StatusCode::FAILURE);
         }
         self.require_dir(parent(&link))?;
-        self.check_new(link.len().saturating_add(target.len()))?;
-        self.nodes.insert(link, Node::Symlink(target.to_owned()));
+        self.check_new(link.as_bytes().len().saturating_add(target.len()))?;
+        self.nodes.insert(link, Node::Symlink(target.into()));
         Ok(())
     }
 
-    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+    fn hardlink(&mut self, existing: &[u8], new: &[u8]) -> SftpResult<()> {
         // Files are values here: the new name gets a copy.
         let existing = self.resolve(existing)?;
         let new = self.resolve_link(new)?;
@@ -518,13 +518,13 @@ impl FileSystem for MemoryFs {
         }
         self.require_dir(parent(&new))?;
         // The copy counts against the capacity like any other file.
-        self.check_new(new.len().saturating_add(data.len()))?;
+        self.check_new(new.as_bytes().len().saturating_add(data.len()))?;
         self.nodes.insert(new, Node::File(data));
         Ok(())
     }
 
     /// Made-up statistics: 4 KiB blocks, as many used as the files' bytes need, out of a 1 GiB file system.
-    fn statvfs(&mut self, path: &str) -> SftpResult<StatVfs> {
+    fn statvfs(&mut self, path: &[u8]) -> SftpResult<StatVfs> {
         if !self.nodes.contains_key(&self.resolve(path)?) {
             return Err(StatusCode::NO_SUCH_FILE);
         }
@@ -536,11 +536,11 @@ impl FileSystem for MemoryFs {
     }
 
     /// `/home/<user>` (`/home/user` for the session's user), whether it exists or not.
-    fn home_directory(&mut self, user: &str) -> SftpResult<String> {
+    fn home_directory(&mut self, user: &str) -> SftpResult<SftpPath> {
         if user.contains('/') {
             return Err(StatusCode::FAILURE);
         }
-        Ok(format!("/home/{}", if user.is_empty() { "user" } else { user }))
+        Ok(SftpPath::from("/home").join(if user.is_empty() { "user" } else { user }))
     }
 
     fn serves(&self, _extension: &str) -> bool {
@@ -626,7 +626,7 @@ mod tests {
         let Response::Handle(handle) = call(
             &mut server,
             Request::Open {
-                path: "a.txt".to_owned(),
+                path: "a.txt".into(),
                 flags: OpenFlags::WRITE | OpenFlags::CREATE,
                 attrs: FileAttributes::default(),
             },
@@ -654,33 +654,28 @@ mod tests {
 
         for path in ["/d", "/d/e"] {
             let mkdir = Request::Mkdir {
-                path: path.to_owned(),
+                path: path.into(),
                 attrs: FileAttributes::default(),
             };
             assert_eq!(code(&call(&mut server, mkdir)), StatusCode::OK);
         }
         let symlink = Request::Symlink {
-            link: "/d/link".to_owned(),
-            target: "../a.txt".to_owned(),
+            link: "/d/link".into(),
+            target: "../a.txt".into(),
         };
         assert_eq!(code(&call(&mut server, symlink)), StatusCode::OK);
-        let Response::Attrs(attrs) = call(
-            &mut server,
-            Request::Stat {
-                path: "/d/link".to_owned(),
-            },
-        ) else {
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/d/link".into() }) else {
             panic!("no attributes");
         };
         assert_eq!(attrs.size, Some(5));
         assert_eq!(
-            code(&call(&mut server, Request::Rmdir { path: "/d".to_owned() })),
+            code(&call(&mut server, Request::Rmdir { path: "/d".into() })),
             StatusCode::FAILURE
         );
 
         // A directory lists in batches, then EOF.
         server.fs_mut().set_readdir_batch(1);
-        let Response::Handle(dir) = call(&mut server, Request::Opendir { path: "/d/".to_owned() }) else {
+        let Response::Handle(dir) = call(&mut server, Request::Opendir { path: "/d/".into() }) else {
             panic!("no handle");
         };
         let mut names = Vec::new();
@@ -700,20 +695,20 @@ mod tests {
 
         // Renaming a directory moves what it holds; plain rename does not overwrite.
         let rename = Request::Rename {
-            from: "/d".to_owned(),
-            to: "/moved".to_owned(),
+            from: "/d".into(),
+            to: "/moved".into(),
         };
         assert_eq!(code(&call(&mut server, rename)), StatusCode::OK);
         assert!(server.fs().get("/moved/e").is_some() && server.fs().get("/d/e").is_none());
         let rename = Request::Rename {
-            from: "/moved/link".to_owned(),
-            to: "/a.txt".to_owned(),
+            from: "/moved/link".into(),
+            to: "/a.txt".into(),
         };
         assert_eq!(code(&call(&mut server, rename)), StatusCode::FAILURE);
         let Response::Name(names) = call(
             &mut server,
             Request::Realpath {
-                path: "x/../y/.".to_owned(),
+                path: "x/../y/.".into(),
             },
         ) else {
             panic!("no name");
@@ -727,8 +722,8 @@ mod tests {
         server.fs_mut().insert_file("/f", b"data".to_vec()).unwrap();
         server.fs_mut().insert_file("/g", b"other".to_vec()).unwrap();
         let rename = crate::extensions::ExtendedRequest::PosixRename {
-            from: "/f".to_owned(),
-            to: "/g".to_owned(),
+            from: "/f".into(),
+            to: "/g".into(),
         };
         assert_eq!(code(&call(&mut server, rename.to_request().unwrap())), StatusCode::OK);
         assert_eq!(server.fs().get("/g"), Some(&Node::File(b"data".to_vec())));
@@ -763,7 +758,7 @@ mod tests {
         let Response::Handle(handle) = call(
             &mut server,
             Request::Open {
-                path: "/big".to_owned(),
+                path: "/big".into(),
                 flags: OpenFlags::READ,
                 attrs: FileAttributes::default(),
             },
@@ -786,14 +781,14 @@ mod tests {
     #[test]
     fn handle_limit() {
         let mut server = server().with_max_handles(2);
-        let opendir = || Request::Opendir { path: "/".to_owned() };
+        let opendir = || Request::Opendir { path: "/".into() };
         let Response::Handle(first) = call(&mut server, opendir()) else {
             panic!("no handle");
         };
         assert!(matches!(call(&mut server, opendir()), Response::Handle(_)));
         assert_eq!(code(&call(&mut server, opendir())), StatusCode::FAILURE);
         let open = Request::Open {
-            path: "/f".to_owned(),
+            path: "/f".into(),
             flags: OpenFlags::WRITE | OpenFlags::CREATE,
             attrs: FileAttributes::default(),
         };
@@ -814,13 +809,13 @@ mod tests {
         // 1000 bytes of contents, and the names "/", "/f" and "/g".
         fs.set_capacity(1005);
         let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-        let mut file = fs.open("/f", flags, &FileAttributes::default()).unwrap();
+        let mut file = fs.open(b"/f", flags, &FileAttributes::default()).unwrap();
         assert_eq!(
             fs.write(&mut file, 0x0000_3238_0000_0000, b"data"),
             Err(StatusCode::FAILURE)
         );
         fs.write(&mut file, 0, &[1; 600]).unwrap();
-        let mut other = fs.open("/g", flags, &FileAttributes::default()).unwrap();
+        let mut other = fs.open(b"/g", flags, &FileAttributes::default()).unwrap();
         assert_eq!(fs.write(&mut other, 0, &[2; 401]), Err(StatusCode::FAILURE));
         fs.write(&mut other, 0, &[2; 400]).unwrap();
         // Overwriting within a file needs no room.
@@ -829,12 +824,12 @@ mod tests {
             size: Some(601),
             ..FileAttributes::default()
         };
-        assert_eq!(fs.setstat("/f", &grow), Err(StatusCode::FAILURE));
+        assert_eq!(fs.setstat(b"/f", &grow), Err(StatusCode::FAILURE));
         let shrink = FileAttributes {
             size: Some(100),
             ..FileAttributes::default()
         };
-        fs.setstat("/f", &shrink).unwrap();
+        fs.setstat(b"/f", &shrink).unwrap();
         fs.write(&mut other, 400, &[2; 500]).unwrap();
     }
 
@@ -847,14 +842,17 @@ mod tests {
         let mut fs = MemoryFs::new();
         fs.set_capacity(1000);
         let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-        let mut file = fs.open("/f", flags, &FileAttributes::default()).unwrap();
+        let mut file = fs.open(b"/f", flags, &FileAttributes::default()).unwrap();
         fs.write(&mut file, 0, &[1; 600]).unwrap();
-        assert_eq!(fs.hardlink("/f", "/copy"), Err(StatusCode::FAILURE));
+        assert_eq!(fs.hardlink(b"/f", b"/copy"), Err(StatusCode::FAILURE));
         let long = format!("/{}", "n".repeat(500));
-        assert_eq!(fs.mkdir(&long, &FileAttributes::default()), Err(StatusCode::FAILURE));
-        assert!(fs.open(&long, flags, &FileAttributes::default()).is_err());
-        assert_eq!(fs.symlink("/l", &"t".repeat(500)), Err(StatusCode::FAILURE));
-        fs.symlink("/l", "/f").unwrap();
+        assert_eq!(
+            fs.mkdir(long.as_bytes(), &FileAttributes::default()),
+            Err(StatusCode::FAILURE)
+        );
+        assert!(fs.open(long.as_bytes(), flags, &FileAttributes::default()).is_err());
+        assert_eq!(fs.symlink(b"/l", "t".repeat(500).as_bytes()), Err(StatusCode::FAILURE));
+        fs.symlink(b"/l", b"/f").unwrap();
     }
 
     /// Round 1 bugs: renaming `/` removed the root (and the file system with it), and a rename with
@@ -865,21 +863,21 @@ mod tests {
 
         let mut fs = MemoryFs::new();
         let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-        fs.open("/file", flags, &FileAttributes::default()).unwrap();
-        fs.mkdir("/dir", &FileAttributes::default()).unwrap();
-        assert_eq!(fs.rename("/", "/moved", true), Err(StatusCode::FAILURE));
+        fs.open(b"/file", flags, &FileAttributes::default()).unwrap();
+        fs.mkdir(b"/dir", &FileAttributes::default()).unwrap();
+        assert_eq!(fs.rename(b"/", b"/moved", true), Err(StatusCode::FAILURE));
         assert!(matches!(fs.get("/"), Some(Node::Dir)));
-        assert_eq!(fs.rename("/file", "/dir", true), Err(StatusCode::FAILURE));
-        assert_eq!(fs.rename("/dir", "/file", true), Err(StatusCode::FAILURE));
+        assert_eq!(fs.rename(b"/file", b"/dir", true), Err(StatusCode::FAILURE));
+        assert_eq!(fs.rename(b"/dir", b"/file", true), Err(StatusCode::FAILURE));
         assert!(matches!(fs.get("/dir"), Some(Node::Dir)));
         assert!(matches!(fs.get("/file"), Some(Node::File(_))));
-        fs.mkdir("/empty", &FileAttributes::default()).unwrap();
-        fs.rename("/dir", "/empty", true).unwrap();
+        fs.mkdir(b"/empty", &FileAttributes::default()).unwrap();
+        fs.rename(b"/dir", b"/empty", true).unwrap();
     }
 
     fn open_handle(server: &mut SftpServer<MemoryFs>, path: &str, flags: OpenFlags) -> Vec<u8> {
         let open = Request::Open {
-            path: path.to_owned(),
+            path: path.into(),
             flags,
             attrs: FileAttributes::default(),
         };
@@ -944,24 +942,19 @@ mod tests {
         };
         assert_eq!(code(&call(&mut server, write)), StatusCode::OK);
         let symlink = Request::Symlink {
-            link: "/link".to_owned(),
-            target: "/target".to_owned(),
+            link: "/link".into(),
+            target: "/target".into(),
         };
         assert_eq!(code(&call(&mut server, symlink)), StatusCode::OK);
         let lsetstat = ExtendedRequest::Lsetstat {
-            path: "/link".to_owned(),
+            path: "/link".into(),
             attrs: FileAttributes {
                 size: Some(0),
                 ..FileAttributes::default()
             },
         };
         call(&mut server, lsetstat.to_request().unwrap());
-        let Response::Attrs(attrs) = call(
-            &mut server,
-            Request::Stat {
-                path: "/target".to_owned(),
-            },
-        ) else {
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/target".into() }) else {
             panic!("no attributes");
         };
         assert_eq!(attrs.size, Some(8));
@@ -991,7 +984,7 @@ mod tests {
             to_offset: 100_000,
         };
         assert_eq!(code(&call(&mut server, copy.to_request().unwrap())), StatusCode::OK);
-        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".to_owned() }) else {
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".into() }) else {
             panic!("no attributes");
         };
         assert_eq!(attrs.size, Some(200_000));
@@ -1020,7 +1013,7 @@ mod tests {
             to_offset: 100_000,
         };
         assert_eq!(code(&call(&mut server, copy.to_request().unwrap())), StatusCode::EOF);
-        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".to_owned() }) else {
+        let Response::Attrs(attrs) = call(&mut server, Request::Stat { path: "/f".into() }) else {
             panic!("no attributes");
         };
         assert_eq!(attrs.size, Some(200_000));
@@ -1036,7 +1029,7 @@ mod tests {
             size: Some(size),
             ..FileAttributes::default()
         };
-        fs.setstat("/f", &size(10)).unwrap();
+        fs.setstat(b"/f", &size(10)).unwrap();
         let Some(Node::File(data)) = fs.get("/f") else {
             panic!("no file");
         };
@@ -1049,9 +1042,9 @@ mod tests {
     fn statistics_of_very_many_files() {
         let mut fs = MemoryFs::new();
         for i in 0..=(1 << 20) {
-            fs.nodes.insert(format!("/{i}"), Node::Dir);
+            fs.nodes.insert(format!("/{i}").into(), Node::Dir);
         }
-        assert_eq!(fs.statvfs("/").unwrap().files_free, 0);
+        assert_eq!(fs.statvfs(b"/").unwrap().files_free, 0);
     }
 
     /// Round 8 bug: `expand-path@openssh.com` was announced but left `~` as it is.
@@ -1066,7 +1059,7 @@ mod tests {
             ("~alice/c", "/home/alice/c"),
             ("/a/~", "/a/~"),
         ] {
-            let request = ExtendedRequest::ExpandPath { path: path.to_owned() };
+            let request = ExtendedRequest::ExpandPath { path: path.into() };
             let Response::Name(names) = call(&mut server, request.to_request().unwrap()) else {
                 panic!("no name for {path}");
             };
@@ -1086,7 +1079,7 @@ mod tests {
             .unwrap();
         server.poll_reply().unwrap();
         let open = Request::Open {
-            path: "/big".to_owned(),
+            path: "/big".into(),
             flags: OpenFlags::READ,
             attrs: FileAttributes::default(),
         };
@@ -1123,7 +1116,7 @@ mod tests {
     fn a_reply_over_the_packet_limit_is_a_failure() {
         let mut server = server();
         let request = Request::Realpath {
-            path: "x".repeat(200 * 1024),
+            path: "x".repeat(200 * 1024).into(),
         };
         assert_eq!(code(&call(&mut server, request)), StatusCode::FAILURE);
     }
@@ -1134,8 +1127,8 @@ mod tests {
         let mut server = server();
         server.fs_mut().insert_file("/a", b"hello".to_vec()).unwrap();
         let open = Request::Open {
-            path: "/a".to_owned(),
-            flags: OpenFlags::READ,
+            path: "/a".into(),
+            flags: OpenFlags::WRITE,
             attrs: FileAttributes::default(),
         };
         let Response::Handle(handle) = call(&mut server, open) else {
@@ -1154,25 +1147,25 @@ mod tests {
     fn sizes_and_renames_as_openssh() {
         let mut fs = MemoryFs::new();
         fs.insert_file("/a", b"hello".to_vec()).unwrap();
-        fs.mkdir("/d", &FileAttributes::default()).unwrap();
+        fs.mkdir(b"/d", &FileAttributes::default()).unwrap();
         let empty = FileAttributes {
             size: Some(0),
             ..FileAttributes::default()
         };
-        let mut file = fs.open("/a", OpenFlags::READ, &FileAttributes::default()).unwrap();
+        let mut file = fs.open(b"/a", OpenFlags::READ, &FileAttributes::default()).unwrap();
         assert!(fs.fsetstat(&mut file, &empty).is_err());
-        assert_eq!(fs.stat("/a").unwrap().size, Some(5));
-        assert!(fs.setstat("/d", &empty).is_err());
-        assert!(fs.rename("/a", "/a", false).is_err());
-        assert!(fs.rename("/a", "/a", true).is_ok());
+        assert_eq!(fs.stat(b"/a").unwrap().size, Some(5));
+        assert!(fs.setstat(b"/d", &empty).is_err());
+        assert!(fs.rename(b"/a", b"/a", false).is_err());
+        assert!(fs.rename(b"/a", b"/a", true).is_ok());
         assert_eq!(
-            fs.mkdir("/a/b", &FileAttributes::default()),
+            fs.mkdir(b"/a/b", &FileAttributes::default()),
             Err(StatusCode::NO_SUCH_FILE)
         );
     }
 
     fn open(fs: &mut MemoryFs, path: &str, flags: OpenFlags) -> SftpResult<MemoryFile> {
-        fs.open(path, flags, &FileAttributes::default())
+        fs.open(path.as_bytes(), flags, &FileAttributes::default())
     }
 
     /// Round 13 bug: renaming a directory gives every path under it another name, which was not counted: some
@@ -1181,18 +1174,18 @@ mod tests {
     fn capacity_counts_renames() {
         let mut fs = MemoryFs::new();
         fs.set_capacity(2000);
-        fs.mkdir("/d", &FileAttributes::default()).unwrap();
+        fs.mkdir(b"/d", &FileAttributes::default()).unwrap();
         for i in 0..10 {
-            fs.insert_file(&format!("/d/{i}"), Vec::new()).unwrap();
+            fs.insert_file(format!("/d/{i}"), Vec::new()).unwrap();
         }
         let long = format!("/{}", "n".repeat(300));
-        assert_eq!(fs.rename("/d", &long, false), Err(StatusCode::FAILURE));
+        assert_eq!(fs.rename(b"/d", long.as_bytes(), false), Err(StatusCode::FAILURE));
         assert!(fs.get("/d/9").is_some());
         // What it replaces makes room, and so does a shorter name.
         fs.set_capacity(fs.used());
-        fs.rename("/d", "/e", false).unwrap();
+        fs.rename(b"/d", b"/e", false).unwrap();
         fs.insert_file("/some-name", b"x".to_vec()).unwrap();
-        fs.rename("/some-name", "/s", false).unwrap();
+        fs.rename(b"/some-name", b"/s", false).unwrap();
         assert!(fs.get("/e/9").is_some());
     }
 
@@ -1200,7 +1193,7 @@ mod tests {
     #[test]
     fn exclusive_creation_does_not_follow_a_link() {
         let mut fs = MemoryFs::new();
-        fs.symlink("/l", "/target").unwrap();
+        fs.symlink(b"/l", b"/target").unwrap();
         let exclusive = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
         assert_eq!(open(&mut fs, "/l", exclusive).err(), Some(StatusCode::FAILURE));
         assert!(fs.get("/target").is_none());
@@ -1212,8 +1205,8 @@ mod tests {
     #[test]
     fn a_loop_of_links_leads_nowhere() {
         let mut fs = MemoryFs::new();
-        fs.symlink("/a", "b").unwrap();
-        fs.symlink("/b", "a").unwrap();
+        fs.symlink(b"/a", b"b").unwrap();
+        fs.symlink(b"/b", b"a").unwrap();
         for flags in [
             OpenFlags::READ,
             OpenFlags::WRITE | OpenFlags::TRUNCATE,
@@ -1221,10 +1214,10 @@ mod tests {
         ] {
             assert_eq!(open(&mut fs, "/a", flags).err(), Some(StatusCode::FAILURE));
         }
-        assert_eq!(fs.stat("/a"), Err(StatusCode::FAILURE));
-        assert_eq!(fs.stat("/a/x"), Err(StatusCode::FAILURE));
-        assert_eq!(fs.readlink("/a").unwrap(), "b");
-        fs.remove("/a").unwrap();
+        assert_eq!(fs.stat(b"/a"), Err(StatusCode::FAILURE));
+        assert_eq!(fs.stat(b"/a/x"), Err(StatusCode::FAILURE));
+        assert_eq!(fs.readlink(b"/a").unwrap(), "b");
+        fs.remove(b"/a").unwrap();
     }
 
     /// Round 13 bug: only a link at the end of a path was followed, so nothing was found through a link to a
@@ -1233,23 +1226,23 @@ mod tests {
     fn links_to_directories_are_followed() {
         let mut fs = MemoryFs::new();
         let none = FileAttributes::default();
-        fs.mkdir("/real", &none).unwrap();
-        fs.mkdir("/real/sub", &none).unwrap();
+        fs.mkdir(b"/real", &none).unwrap();
+        fs.mkdir(b"/real/sub", &none).unwrap();
         fs.insert_file("/real/f", b"data".to_vec()).unwrap();
-        fs.symlink("/link", "real/sub/..").unwrap();
-        assert_eq!(fs.stat("/link/f").unwrap().size, Some(4));
+        fs.symlink(b"/link", b"real/sub/..").unwrap();
+        assert_eq!(fs.stat(b"/link/f").unwrap().size, Some(4));
         open(&mut fs, "/link/new", OpenFlags::WRITE | OpenFlags::CREATE).unwrap();
-        fs.mkdir("/link/d", &none).unwrap();
-        fs.rename("/link/f", "/link/d/g", false).unwrap();
-        fs.symlink("/link/l", "d/g").unwrap();
-        assert_eq!(fs.readlink("/link/l").unwrap(), "d/g");
-        assert_eq!(fs.stat("/link/l").unwrap().size, Some(4));
-        fs.hardlink("/link/l", "/link/h").unwrap();
-        fs.remove("/link/d/g").unwrap();
-        fs.rmdir("/link/d").unwrap();
-        assert!(fs.lstat("/link").unwrap().is_symlink());
-        assert!(fs.lstat("/link/h").unwrap().is_file());
-        let mut dir = fs.opendir("/link").unwrap();
+        fs.mkdir(b"/link/d", &none).unwrap();
+        fs.rename(b"/link/f", b"/link/d/g", false).unwrap();
+        fs.symlink(b"/link/l", b"d/g").unwrap();
+        assert_eq!(fs.readlink(b"/link/l").unwrap(), "d/g");
+        assert_eq!(fs.stat(b"/link/l").unwrap().size, Some(4));
+        fs.hardlink(b"/link/l", b"/link/h").unwrap();
+        fs.remove(b"/link/d/g").unwrap();
+        fs.rmdir(b"/link/d").unwrap();
+        assert!(fs.lstat(b"/link").unwrap().is_symlink());
+        assert!(fs.lstat(b"/link/h").unwrap().is_file());
+        let mut dir = fs.opendir(b"/link").unwrap();
         let names: Vec<_> = fs
             .readdir(&mut dir)
             .unwrap()
@@ -1258,9 +1251,9 @@ mod tests {
             .collect();
         assert_eq!(names, ["h", "l", "new", "sub"]);
         // A directory does not move below itself through a link either.
-        assert_eq!(fs.rename("/real", "/link/x", false), Err(StatusCode::FAILURE));
+        assert_eq!(fs.rename(b"/real", b"/link/x", false), Err(StatusCode::FAILURE));
         // A link that leads nowhere: what is below it does not exist.
-        fs.symlink("/gone", "/no/../real").unwrap();
-        assert_eq!(fs.stat("/gone/h"), Err(StatusCode::NO_SUCH_FILE));
+        fs.symlink(b"/gone", b"/no/../real").unwrap();
+        assert_eq!(fs.stat(b"/gone/h"), Err(StatusCode::NO_SUCH_FILE));
     }
 }

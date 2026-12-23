@@ -166,11 +166,15 @@ public class ConnectionTests
     public async Task AConnectionAttemptGivenUpEndsTheConnection(bool ignoresCancellation)
     {
         var (client, server) = DuplexStream.Create();
-        using var source = new CancellationTokenSource(50);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SshClient.ConnectAsync(
-            ignoresCancellation ? new StubbornStream(client) : client, ClientFixture.Options(), source.Token)
-            .WaitAsync(ClientFixture.Limit));
-        Assert.StartsWith("SSH-2.0-", await server.ReadToEndAsync());
+        using var source = new CancellationTokenSource();
+        var connecting = SshClient.ConnectAsync(
+            ignoresCancellation ? new StubbornStream(client) : client, ClientFixture.Options(), source.Token);
+        var greeting = new byte[8];
+        await server.ReadExactlyAsync(greeting).AsTask().WaitAsync(ClientFixture.Limit);
+        Assert.Equal("SSH-2.0-"u8.ToArray(), greeting);
+        source.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting.WaitAsync(ClientFixture.Limit));
+        await server.ReadToEndAsync().WaitAsync(ClientFixture.Limit);
     }
 
     /// <summary>Rust, round 5: the answer to a request given up was taken for the answer to the next one.</summary>

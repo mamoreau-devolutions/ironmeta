@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::extensions::{self, ExtendedRequest, Limits, StatVfs};
 use crate::{
     DecodeError, DecodeResult, FileAttributes, Hello, MAX_PACKET_LEN, NameEntry, OpenFlags, PacketReader, Request,
-    Response, SFTP_VERSION, StatusCode, packet_type,
+    Response, SFTP_VERSION, SftpPath, StatusCode, packet_type,
 };
 
 /// The outcome of a file system operation: an error is the status the client gets.
@@ -16,8 +16,8 @@ pub type SftpResult<T> = Result<T, StatusCode>;
 /// Reads are capped at this length (OpenSSH's own limit is 255 KiB), so a reply fits in a packet.
 pub const MAX_READ_LEN: u32 = 255 * 1024;
 
-/// The file system an [`SftpServer`] serves. Paths are as the client sent them; the file system resolves
-/// them (relative ones against its own working directory). Methods with a default answer
+/// The file system an [`SftpServer`] serves. Paths are the bytes the client sent, nearly always
+/// UTF-8; the file system resolves them (relative ones against its own working directory). Methods with a default answer
 /// `SSH_FX_OP_UNSUPPORTED` or do nothing.
 pub trait FileSystem {
     /// An open file.
@@ -25,7 +25,7 @@ pub trait FileSystem {
     /// An open directory, listed by [`readdir`](Self::readdir).
     type Dir;
 
-    fn open(&mut self, path: &str, flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<Self::File>;
+    fn open(&mut self, path: &[u8], flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<Self::File>;
     /// Up to `len` bytes at `offset` (fewer is fine); none at the end of the file (the client gets `EOF`).
     fn read(&mut self, file: &mut Self::File, offset: u64, len: u32) -> SftpResult<Vec<u8>>;
     fn write(&mut self, file: &mut Self::File, offset: u64, data: &[u8]) -> SftpResult<()>;
@@ -44,7 +44,7 @@ pub trait FileSystem {
         Ok(())
     }
 
-    fn opendir(&mut self, path: &str) -> SftpResult<Self::Dir>;
+    fn opendir(&mut self, path: &[u8]) -> SftpResult<Self::Dir>;
     /// The next entries; none at the end (the client gets `EOF`).
     fn readdir(&mut self, dir: &mut Self::Dir) -> SftpResult<Vec<NameEntry>>;
     fn closedir(&mut self, dir: Self::Dir) -> SftpResult<()> {
@@ -53,14 +53,14 @@ pub trait FileSystem {
     }
 
     /// Attributes, following a final symbolic link.
-    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes>;
+    fn stat(&mut self, path: &[u8]) -> SftpResult<FileAttributes>;
     /// Attributes, not following a final symbolic link.
-    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes>;
-    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
+    fn lstat(&mut self, path: &[u8]) -> SftpResult<FileAttributes>;
+    fn setstat(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()>;
     /// `lsetstat@openssh.com`: like [`setstat`](Self::setstat) but not following a final symbolic link. By
     /// default a link is refused with `SSH_FX_OP_UNSUPPORTED` (its own attributes cannot be set portably),
     /// and anything else goes to `setstat`.
-    fn lsetstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+    fn lsetstat(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()> {
         const S_IFMT: u32 = 0o170_000;
         const S_IFLNK: u32 = 0o120_000;
         let current = self.lstat(path)?;
@@ -69,24 +69,24 @@ pub trait FileSystem {
         }
         self.setstat(path, attrs)
     }
-    fn remove(&mut self, path: &str) -> SftpResult<()>;
-    fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()>;
-    fn rmdir(&mut self, path: &str) -> SftpResult<()>;
+    fn remove(&mut self, path: &[u8]) -> SftpResult<()>;
+    fn mkdir(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()>;
+    fn rmdir(&mut self, path: &[u8]) -> SftpResult<()>;
     /// The canonical absolute path (`.` is the working directory).
-    fn realpath(&mut self, path: &str) -> SftpResult<String>;
+    fn realpath(&mut self, path: &[u8]) -> SftpResult<SftpPath>;
     /// Renames; `overwrite` (from `posix-rename@openssh.com`) replaces an existing `to`, which plain
     /// `SSH_FXP_RENAME` must refuse.
-    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()>;
-    fn readlink(&mut self, path: &str) -> SftpResult<String>;
-    fn symlink(&mut self, link: &str, target: &str) -> SftpResult<()>;
+    fn rename(&mut self, from: &[u8], to: &[u8], overwrite: bool) -> SftpResult<()>;
+    fn readlink(&mut self, path: &[u8]) -> SftpResult<SftpPath>;
+    fn symlink(&mut self, link: &[u8], target: &[u8]) -> SftpResult<()>;
     /// `hardlink@openssh.com`.
-    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+    fn hardlink(&mut self, existing: &[u8], new: &[u8]) -> SftpResult<()> {
         let _ = (existing, new);
         Err(StatusCode::OP_UNSUPPORTED)
     }
     /// `statvfs@openssh.com`: statistics of the file system holding `path`. Override
     /// [`serves`](Self::serves) too, so that the server announces it.
-    fn statvfs(&mut self, path: &str) -> SftpResult<StatVfs> {
+    fn statvfs(&mut self, path: &[u8]) -> SftpResult<StatVfs> {
         let _ = path;
         Err(StatusCode::OP_UNSUPPORTED)
     }
@@ -96,7 +96,7 @@ pub trait FileSystem {
         Err(StatusCode::OP_UNSUPPORTED)
     }
     /// `home-directory`: the absolute home directory of `user` (the session's user when empty).
-    fn home_directory(&mut self, user: &str) -> SftpResult<String> {
+    fn home_directory(&mut self, user: &str) -> SftpResult<SftpPath> {
         let _ = user;
         Err(StatusCode::OP_UNSUPPORTED)
     }
@@ -212,10 +212,10 @@ fn done(result: SftpResult<()>) -> Response {
     status(result.err().unwrap_or(StatusCode::OK))
 }
 
-fn one_name(result: SftpResult<String>) -> Response {
+fn one_name(result: SftpResult<SftpPath>) -> Response {
     match result {
         Ok(name) => Response::Name(vec![NameEntry {
-            longname: name.clone(),
+            longname: name.to_string(),
             filename: name,
             attrs: FileAttributes::default(),
         }]),
@@ -370,11 +370,11 @@ impl<F: FileSystem> SftpServer<F> {
             Request::Open { .. } | Request::Opendir { .. } if self.handles.len() >= self.max_handles => {
                 status(StatusCode::FAILURE)
             }
-            Request::Open { path, flags, attrs } => match self.fs.open(&path, flags, &attrs) {
+            Request::Open { path, flags, attrs } => match self.fs.open(path.as_bytes(), flags, &attrs) {
                 Ok(file) => self.new_handle(Open::File(file)),
                 Err(code) => status(code),
             },
-            Request::Opendir { path } => match self.fs.opendir(&path) {
+            Request::Opendir { path } => match self.fs.opendir(path.as_bytes()) {
                 Ok(dir) => self.new_handle(Open::Dir(dir)),
                 Err(code) => status(code),
             },
@@ -384,9 +384,10 @@ impl<F: FileSystem> SftpServer<F> {
                 None => status(StatusCode::FAILURE),
             },
             Request::Read { handle, offset, len } => match file_of(&mut self.handles, &handle) {
+                // Nothing asked for is neither the end of the file nor an error of one open for writing, as in OpenSSH.
+                Some(_) if len == 0 => Response::Data(Vec::new()),
                 Some(file) => match self.fs.read(file, offset, len.min(MAX_READ_LEN)) {
-                    // Nothing asked for is not the end of the file.
-                    Ok(data) if data.is_empty() && len != 0 => status(StatusCode::EOF),
+                    Ok(data) if data.is_empty() => status(StatusCode::EOF),
                     Ok(mut data) => {
                         data.truncate(len.min(MAX_READ_LEN) as usize);
                         Response::Data(data)
@@ -417,16 +418,16 @@ impl<F: FileSystem> SftpServer<F> {
                     Err(code) => status(code),
                 }
             }
-            Request::Stat { path } => attrs(self.fs.stat(&path)),
-            Request::Lstat { path } => attrs(self.fs.lstat(&path)),
-            Request::Setstat { path, attrs } => done(self.fs.setstat(&path, &attrs)),
-            Request::Remove { path } => done(self.fs.remove(&path)),
-            Request::Mkdir { path, attrs } => done(self.fs.mkdir(&path, &attrs)),
-            Request::Rmdir { path } => done(self.fs.rmdir(&path)),
-            Request::Realpath { path } => one_name(self.fs.realpath(&path)),
-            Request::Rename { from, to } => done(self.fs.rename(&from, &to, false)),
-            Request::Readlink { path } => one_name(self.fs.readlink(&path)),
-            Request::Symlink { link, target } => done(self.fs.symlink(&link, &target)),
+            Request::Stat { path } => attrs(self.fs.stat(path.as_bytes())),
+            Request::Lstat { path } => attrs(self.fs.lstat(path.as_bytes())),
+            Request::Setstat { path, attrs } => done(self.fs.setstat(path.as_bytes(), &attrs)),
+            Request::Remove { path } => done(self.fs.remove(path.as_bytes())),
+            Request::Mkdir { path, attrs } => done(self.fs.mkdir(path.as_bytes(), &attrs)),
+            Request::Rmdir { path } => done(self.fs.rmdir(path.as_bytes())),
+            Request::Realpath { path } => one_name(self.fs.realpath(path.as_bytes())),
+            Request::Rename { from, to } => done(self.fs.rename(from.as_bytes(), to.as_bytes(), false)),
+            Request::Readlink { path } => one_name(self.fs.readlink(path.as_bytes())),
+            Request::Symlink { link, target } => done(self.fs.symlink(link.as_bytes(), target.as_bytes())),
             Request::Extended { name, data } => self.extended(&name, &data),
         }
     }
@@ -441,15 +442,15 @@ impl<F: FileSystem> SftpServer<F> {
             Err(_) => return status(StatusCode::BAD_MESSAGE),
         };
         match request {
-            ExtendedRequest::PosixRename { from, to } => done(self.fs.rename(&from, &to, true)),
-            ExtendedRequest::Hardlink { existing, new } => done(self.fs.hardlink(&existing, &new)),
+            ExtendedRequest::PosixRename { from, to } => done(self.fs.rename(from.as_bytes(), to.as_bytes(), true)),
+            ExtendedRequest::Hardlink { existing, new } => done(self.fs.hardlink(existing.as_bytes(), new.as_bytes())),
             ExtendedRequest::Fsync { handle } => match file_of(&mut self.handles, &handle) {
                 Some(file) => done(self.fs.fsync(file)),
                 None => status(StatusCode::FAILURE),
             },
-            ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.lsetstat(&path, &attrs)),
-            ExtendedRequest::ExpandPath { path } => one_name(self.expand_path(&path)),
-            ExtendedRequest::Statvfs { path } => match self.fs.statvfs(&path) {
+            ExtendedRequest::Lsetstat { path, attrs } => done(self.fs.lsetstat(path.as_bytes(), &attrs)),
+            ExtendedRequest::ExpandPath { path } => one_name(self.expand_path(path.as_bytes())),
+            ExtendedRequest::Statvfs { path } => match self.fs.statvfs(path.as_bytes()) {
                 Ok(stats) => Response::ExtendedReply(stats.encode()),
                 Err(code) => status(code),
             },
@@ -483,16 +484,18 @@ impl<F: FileSystem> SftpServer<F> {
     /// `expand-path@openssh.com`: the canonical path, with a leading `~` (or `~user`) standing for the home
     /// directory. For a file system that names none, `~` is the working directory, as OpenSSH's server starts
     /// in the user's home.
-    fn expand_path(&mut self, path: &str) -> SftpResult<String> {
-        let Some(rest) = path.strip_prefix('~') else {
+    fn expand_path(&mut self, path: &[u8]) -> SftpResult<SftpPath> {
+        let Some(rest) = path.strip_prefix(b"~") else {
             return self.fs.realpath(path);
         };
-        let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let (user, tail) = rest.split_at(end);
+        let user = core::str::from_utf8(user).map_err(|_| StatusCode::FAILURE)?;
         let home = match self.fs.home_directory(user) {
-            Err(StatusCode::OP_UNSUPPORTED) if user.is_empty() => ".".to_owned(),
+            Err(StatusCode::OP_UNSUPPORTED) if user.is_empty() => ".".into(),
             home => home?,
         };
-        self.fs.realpath(&format!("{home}/{tail}"))
+        self.fs.realpath(&[home.as_bytes(), b"/", tail].concat())
     }
 
     /// `copy-data`: `length` bytes (0: to the end of the source) through [`FileSystem::read`] and

@@ -21,6 +21,18 @@ public sealed class LocalFileSystemTests : IDisposable
 
     public void Dispose() => _scratch.Delete(recursive: true);
 
+    /// <summary>.NET would open the file named U+FFFD for each of these.</summary>
+    [Fact]
+    public void ANameThatIsNotUtf8()
+    {
+        File.WriteAllText(Path.Combine(_root, "\uFFFD"), "x");
+        Fails(SftpStatus.NoSuchFile, () => _files.GetAttributes("/\uDCE9"));
+        Fails(SftpStatus.NoSuchFile, () => _files.RemoveFile("/\uDCE9"));
+        Fails(SftpStatus.NoSuchFile, () => _files.Rename("/\uFFFD", "/\uDCE9", false));
+        Fails(SftpStatus.NoSuchFile, () => Open("/\uDCE9", Write | Create));
+        Assert.Equal(1UL, _files.GetAttributes("/\uFFFD").Size);
+    }
+
     [Fact]
     public void FilesDirectoriesAndTheRoot()
     {

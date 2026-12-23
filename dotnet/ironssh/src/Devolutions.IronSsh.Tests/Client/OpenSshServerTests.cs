@@ -439,6 +439,26 @@ public class OpenSshServerTests
             Assert.Equal(data, await sftp.ReadFileAsync(At("données 文件")));
         }
 
+        // Names that are not UTF-8, used as they are listed: decoded as text, they would be one.
+        await sftp.CreateDirectoryAsync(At("bytes"));
+        await sftp.WriteFileAsync(At("bytes/caf\uDCE8"), [0xE8]);
+        await sftp.WriteFileAsync(At("bytes/caf\uDCE9"), [0xE9]);
+        var listed = await sftp.ListDirectoryAsync(At("bytes"));
+        Assert.Equal([@"caf\xE8", @"caf\xE9"], listed.Select(entry => entry.DisplayName).Order());
+        foreach (var entry in listed)
+        {
+            var path = At("bytes/" + entry.FileName);
+            Assert.Equal([(byte)entry.FileName[^1]], await sftp.ReadFileAsync(path));
+            Assert.Equal(path, await sftp.GetRealPathAsync(path));
+            await sftp.RenameAsync(path, At("bytes/\uDCFF"));
+            await sftp.CreateSymbolicLinkAsync(At("bytes/link"), At("bytes/\uDCFF"));
+            Assert.Equal(At("bytes/\uDCFF"), await sftp.ReadLinkAsync(At("bytes/link")));
+            await sftp.DeleteFileAsync(At("bytes/link"));
+            await sftp.DeleteFileAsync(At("bytes/\uDCFF"));
+        }
+
+        await sftp.DeleteDirectoryAsync(At("bytes"));
+
         // A listing in many answers.
         await sftp.CreateDirectoryAsync(At("many"));
         var names = Enumerable.Range(0, 3000).Select(i => $"file-{i:D5}").ToArray();

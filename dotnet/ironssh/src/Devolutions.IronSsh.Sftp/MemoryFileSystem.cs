@@ -138,7 +138,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
             .Select(node => (Name: node.Key[prefix.Length..], Node: node.Value))
             .Select(entry => new SftpName(
                 entry.Name,
-                $"{(entry.Node is MemoryNode.Directory ? 'd' : '-')} {entry.Name}",
+                $"{(entry.Node is MemoryNode.Directory ? 'd' : '-')} {SftpPath.ToDisplay(entry.Name)}",
                 AttributesOf(entry.Node)))]);
     }
 
@@ -334,7 +334,7 @@ public sealed class MemoryFileSystem : SftpFileSystem
     private static bool IsBelow(string path, string prefix) =>
         path.Length > prefix.Length && path.StartsWith(prefix, StringComparison.Ordinal);
 
-    private static long LengthOf(string text) => Encoding.UTF8.GetByteCount(text);
+    private static long LengthOf(string path) => SftpPath.GetBytes(path).Length;
 
     private static long SizeOf(MemoryNode node) => node switch
     {

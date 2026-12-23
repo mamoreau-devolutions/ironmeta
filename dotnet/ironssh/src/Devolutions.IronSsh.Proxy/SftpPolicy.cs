@@ -5,7 +5,8 @@ namespace Devolutions.IronSsh.Proxy;
 
 /// <summary>Which SFTP requests go through: all by default.</summary>
 /// <remarks>
-/// Paths are compared as text: a symbolic link of the server that leads out of the roots is not noticed. Under roots, paths and
+/// Paths are compared as the server gets them (<see cref="SftpPath"/>), but a symbolic link of it that leads out of the roots is not
+/// noticed. Under roots, paths and
 /// the targets of links with a <c>..</c> are refused: after a link, or once something is moved, it leads elsewhere than its text
 /// says. (Clients usually have the server resolve them first.) So are the extensions that this library does not know, under
 /// roots or when nothing may change.

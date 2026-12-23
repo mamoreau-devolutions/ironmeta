@@ -725,10 +725,10 @@ async fn sftp_extensions() {
         assert!(limits.max_read_length >= 32 * 1024, "{limits:?}");
         checked.push("limits");
     }
-    let home = sftp.realpath(".").await.expect("realpath");
+    let home = sftp.realpath(".").await.expect("realpath").to_string();
     if sftp.has_extension("expand-path@openssh.com") {
         // Windows paths may come back in another case.
-        let expanded = sftp.expand_path("~").await.expect("expand-path");
+        let expanded = sftp.expand_path("~").await.expect("expand-path").to_string();
         assert!(expanded.eq_ignore_ascii_case(&home), "{expanded} {home}");
         checked.push("expand-path");
     }
@@ -739,7 +739,7 @@ async fn sftp_extensions() {
         let home_directory = sftp.home_directory(user).await.expect("home-directory");
         // Windows OpenSSH answers with a native path (`C:\Users\...`), realpath with `/C:/Users/...`.
         let normalize = |path: &str| path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
-        assert_eq!(normalize(&home_directory), normalize(&home));
+        assert_eq!(normalize(&home_directory.to_string()), normalize(&home));
         checked.push("home-directory");
     }
     sftp.remove(&a).await.expect("remove a");

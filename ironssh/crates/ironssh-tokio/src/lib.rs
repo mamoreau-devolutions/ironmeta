@@ -28,7 +28,7 @@ use std::net::SocketAddr;
 pub use ironssh_connector::{MIT_MAGIC_COOKIE, X11Cookie};
 use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use ironssh_sftp::extensions::{Limits, StatVfs};
-pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 pub use sftp::{SftpClient, SftpFile};
 pub use stream::ChannelStream;
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};

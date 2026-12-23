@@ -9,6 +9,8 @@
 
 mod common;
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -18,7 +20,7 @@ use std::time::Duration;
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{
     Agent, AuthMethodKind, ChannelEvent, Client, Config, ConnectorError, Credentials, FileAttributes, HostKeyPolicy,
-    KnownHosts, OpenFlags, StatusCode, TokioError, TokioResult, UserCertificateOptions, UserKey,
+    KnownHosts, OpenFlags, SftpPath, StatusCode, TokioError, TokioResult, UserCertificateOptions, UserKey,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -710,6 +712,29 @@ async fn files() {
         assert!(read(name) == data, "{len}");
         assert!(sftp.read_file(&at(name)).await.unwrap() == data, "{len}");
     }
+
+    // Names that are not UTF-8, used as they are listed: decoded as text, they would be one.
+    sftp.mkdir(&at("bytes")).await.unwrap();
+    let dir = SftpPath::from(at("bytes"));
+    for name in [b"caf\xE8", b"caf\xE9"] {
+        sftp.write_file(dir.join(name), name).await.unwrap();
+        let local = Path::new(&at("bytes")).join::<&OsStr>(OsStrExt::from_bytes(name));
+        assert_eq!(std::fs::read(local).unwrap(), name);
+    }
+    let listed = sftp.read_dir(&dir).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    for entry in listed {
+        let path = dir.join(&entry.filename);
+        assert_eq!(sftp.read_file(&path).await.unwrap(), entry.filename.as_bytes());
+        assert_eq!(sftp.realpath(&path).await.unwrap(), path);
+        let renamed = dir.join(b"\xFF");
+        sftp.rename(&path, &renamed).await.unwrap();
+        sftp.symlink(dir.join("link"), &renamed).await.unwrap();
+        assert_eq!(sftp.readlink(dir.join("link")).await.unwrap(), renamed);
+        sftp.remove(dir.join("link")).await.unwrap();
+        sftp.remove(&renamed).await.unwrap();
+    }
+    sftp.rmdir(&dir).await.unwrap();
 
     // A listing in many answers.
     sftp.mkdir(&at("many")).await.unwrap();

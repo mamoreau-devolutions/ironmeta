@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::server::{FileSystem, SftpResult};
-use crate::{FileAttributes, NameEntry, OpenFlags, StatusCode};
+use crate::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 
 /// Entries returned per `READDIR`.
 const READDIR_BATCH: usize = 100;
@@ -49,18 +49,20 @@ fn status(error: &io::Error) -> StatusCode {
 }
 
 /// `path` as `/`-separated components without `.` and `..` (which stops at the root).
-fn virtual_components(path: &str) -> SftpResult<Vec<&str>> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+fn virtual_components(path: &[u8]) -> SftpResult<Vec<&[u8]>> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|&b| b == b'/') {
         match part {
-            "" | "." => {}
-            ".." => {
+            b"" | b"." => {}
+            b".." => {
                 parts.pop();
             }
             // A backslash or drive letter would leave the root on Windows, which also drops dots and spaces at
             // the end of a name: `...` would be the directory itself. NUL is never valid.
-            part if part.contains('\0')
-                || (cfg!(windows) && (part.contains(['\\', ':']) || part.ends_with(['.', ' ']))) =>
+            part if part.contains(&0)
+                || (cfg!(windows)
+                    && (part.iter().any(|b| matches!(b, b'\\' | b':'))
+                        || matches!(part.last(), Some(b'.' | b' ')))) =>
             {
                 return Err(StatusCode::PERMISSION_DENIED);
             }
@@ -68,6 +70,32 @@ fn virtual_components(path: &str) -> SftpResult<Vec<&str>> {
         }
     }
     Ok(parts)
+}
+
+/// The local form of a name. Windows has names in Unicode only: no other exists there.
+fn local_name(name: &[u8]) -> SftpResult<&std::ffi::OsStr> {
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::ffi::OsStrExt::from_bytes(name))
+    }
+    #[cfg(not(unix))]
+    {
+        core::str::from_utf8(name)
+            .map(std::ffi::OsStr::new)
+            .map_err(|_| StatusCode::NO_SUCH_FILE)
+    }
+}
+
+/// A local name or path for the client, as its bytes. Windows may have half a character in a name, which becomes U+FFFD.
+fn name_for_client(name: &std::ffi::OsStr) -> SftpPath {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(name).into()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().into_owned().into()
+    }
 }
 
 /// Windows has names for devices, such as `NUL`, in every directory: the system would open the device.
@@ -82,13 +110,18 @@ fn refuse_devices(path: &Path) -> SftpResult<()> {
 }
 
 /// `path` for the client. Only on Windows is a backslash a separator.
-fn with_slashes(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if cfg!(windows) {
-        path.replace('\\', "/")
-    } else {
-        path.into_owned()
+fn with_slashes(path: &Path) -> SftpPath {
+    let path = name_for_client(path.as_os_str());
+    if !cfg!(windows) {
+        return path;
     }
+    let mut path = path.into_bytes();
+    for byte in &mut path {
+        if *byte == b'\\' {
+            *byte = b'/';
+        }
+    }
+    path.into()
 }
 
 fn unix_seconds(time: io::Result<SystemTime>) -> u32 {
@@ -129,7 +162,7 @@ fn attributes(metadata: &Metadata) -> FileAttributes {
 }
 
 /// An `ls -l` style line.
-fn long_name(name: &str, attrs: &FileAttributes) -> String {
+fn long_name(name: &SftpPath, attrs: &FileAttributes) -> String {
     let mode = attrs.permissions.unwrap_or(0);
     let kind = match mode & 0o170_000 {
         0o040_000 => 'd',
@@ -230,22 +263,24 @@ impl LocalFs {
 
     /// The local path of `path` for an operation on a final symbolic link itself (lstat, readlink, remove,
     /// rename): its parent is resolved and checked, the last name is not followed.
-    fn resolve_link(&self, path: &str) -> SftpResult<PathBuf> {
+    fn resolve_link(&self, path: &[u8]) -> SftpResult<PathBuf> {
         let mut components = virtual_components(path)?;
         let Some(name) = components.pop() else {
             return self.resolve(path);
         };
-        let mut local = self.resolve(&components.join("/"))?;
-        local.push(name);
+        let mut local = self.resolve(&components.join(&b'/'))?;
+        local.push(local_name(name)?);
         refuse_devices(&local)?;
         Ok(local)
     }
 
     /// The local path of a client's path, checked to stay under the root: the longest part that exists must
     /// resolve (through any symbolic links) under it.
-    fn resolve(&self, path: &str) -> SftpResult<PathBuf> {
+    fn resolve(&self, path: &[u8]) -> SftpResult<PathBuf> {
         let mut local = self.root.clone();
-        local.extend(virtual_components(path)?);
+        for name in virtual_components(path)? {
+            local.push(local_name(name)?);
+        }
         refuse_devices(&local)?;
         let mut existing = local.as_path();
         loop {
@@ -269,7 +304,7 @@ impl FileSystem for LocalFs {
     type File = LocalFile;
     type Dir = LocalDir;
 
-    fn open(&mut self, path: &str, flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<LocalFile> {
+    fn open(&mut self, path: &[u8], flags: OpenFlags, attrs: &FileAttributes) -> SftpResult<LocalFile> {
         let local = self.resolve(path)?;
         let write = flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::APPEND);
         let create = flags.contains(OpenFlags::CREATE);
@@ -360,14 +395,15 @@ impl FileSystem for LocalFs {
         file.file.sync_all().map_err(|e| status(&e))
     }
 
-    fn opendir(&mut self, path: &str) -> SftpResult<LocalDir> {
+    fn opendir(&mut self, path: &[u8]) -> SftpResult<LocalDir> {
         let local = self.resolve(path)?;
         let mut entries = Vec::new();
         for (name, metadata) in [(".", fs::metadata(&local)), ("..", fs::metadata(&local))] {
             let attrs = attributes(&metadata.map_err(|e| status(&e))?);
+            let filename = SftpPath::from(name);
             entries.push(NameEntry {
-                longname: long_name(name, &attrs),
-                filename: name.to_owned(),
+                longname: long_name(&filename, &attrs),
+                filename,
                 attrs,
             });
         }
@@ -376,7 +412,7 @@ impl FileSystem for LocalFs {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            let filename = entry.file_name().to_string_lossy().into_owned();
+            let filename = name_for_client(&entry.file_name());
             let attrs = attributes(&metadata);
             entries.push(NameEntry {
                 longname: long_name(&filename, &attrs),
@@ -395,27 +431,27 @@ impl FileSystem for LocalFs {
         Ok(batch)
     }
 
-    fn stat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+    fn stat(&mut self, path: &[u8]) -> SftpResult<FileAttributes> {
         fs::metadata(self.resolve(path)?)
             .map(|m| attributes(&m))
             .map_err(|e| status(&e))
     }
 
-    fn lstat(&mut self, path: &str) -> SftpResult<FileAttributes> {
+    fn lstat(&mut self, path: &[u8]) -> SftpResult<FileAttributes> {
         fs::symlink_metadata(self.resolve_link(path)?)
             .map(|m| attributes(&m))
             .map_err(|e| status(&e))
     }
 
-    fn setstat(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+    fn setstat(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()> {
         apply_attributes(&self.resolve(path)?, None, attrs).map_err(|e| status(&e))
     }
 
-    fn remove(&mut self, path: &str) -> SftpResult<()> {
+    fn remove(&mut self, path: &[u8]) -> SftpResult<()> {
         fs::remove_file(self.resolve_link(path)?).map_err(|e| status(&e))
     }
 
-    fn mkdir(&mut self, path: &str, attrs: &FileAttributes) -> SftpResult<()> {
+    fn mkdir(&mut self, path: &[u8], attrs: &FileAttributes) -> SftpResult<()> {
         let local = self.resolve(path)?;
         fs::create_dir(&local).map_err(|e| status(&e))?;
         if attrs.permissions.is_some() {
@@ -428,7 +464,7 @@ impl FileSystem for LocalFs {
         Ok(())
     }
 
-    fn rmdir(&mut self, path: &str) -> SftpResult<()> {
+    fn rmdir(&mut self, path: &[u8]) -> SftpResult<()> {
         // The served root stays, even empty: without it every later request would fail.
         if virtual_components(path)?.is_empty() {
             return Err(StatusCode::FAILURE);
@@ -436,11 +472,11 @@ impl FileSystem for LocalFs {
         fs::remove_dir(self.resolve(path)?).map_err(|e| status(&e))
     }
 
-    fn realpath(&mut self, path: &str) -> SftpResult<String> {
-        Ok(format!("/{}", virtual_components(path)?.join("/")))
+    fn realpath(&mut self, path: &[u8]) -> SftpResult<SftpPath> {
+        Ok(SftpPath::from("/").join(virtual_components(path)?.join(&b'/')))
     }
 
-    fn rename(&mut self, from: &str, to: &str, overwrite: bool) -> SftpResult<()> {
+    fn rename(&mut self, from: &[u8], to: &[u8], overwrite: bool) -> SftpResult<()> {
         // As for `rmdir`, the served root stays where it is.
         if virtual_components(from)?.is_empty() || virtual_components(to)?.is_empty() {
             return Err(StatusCode::FAILURE);
@@ -454,7 +490,7 @@ impl FileSystem for LocalFs {
 
     /// The target as stored when it is relative; an absolute one is given as a path under the root, and
     /// refused if it points out of it.
-    fn readlink(&mut self, path: &str) -> SftpResult<String> {
+    fn readlink(&mut self, path: &[u8]) -> SftpResult<SftpPath> {
         let target = fs::read_link(self.resolve_link(path)?).map_err(|e| status(&e))?;
         if target.is_relative() {
             return Ok(with_slashes(&target));
@@ -463,20 +499,20 @@ impl FileSystem for LocalFs {
             .strip_prefix(&self.canonical_root)
             .or_else(|_| target.strip_prefix(&self.root))
             .map_err(|_| StatusCode::PERMISSION_DENIED)?;
-        Ok(format!("/{}", with_slashes(inside)))
+        Ok(SftpPath::from("/").join(with_slashes(inside)))
     }
 
-    fn symlink(&mut self, _link: &str, _target: &str) -> SftpResult<()> {
+    fn symlink(&mut self, _link: &[u8], _target: &[u8]) -> SftpResult<()> {
         Err(StatusCode::OP_UNSUPPORTED)
     }
 
-    fn hardlink(&mut self, existing: &str, new: &str) -> SftpResult<()> {
+    fn hardlink(&mut self, existing: &[u8], new: &[u8]) -> SftpResult<()> {
         fs::hard_link(self.resolve(existing)?, self.resolve(new)?).map_err(|e| status(&e))
     }
 
     /// The root, `/`, for any user: the one directory this file system serves.
-    fn home_directory(&mut self, _user: &str) -> SftpResult<String> {
-        Ok("/".to_owned())
+    fn home_directory(&mut self, _user: &str) -> SftpResult<SftpPath> {
+        Ok("/".into())
     }
 
     /// Everything but `statvfs` and `fstatvfs`, which the standard library cannot answer.
@@ -503,13 +539,13 @@ mod tests {
         let mut local = LocalFs::new(&dir).expect("root");
         let create = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
         let mut file = local
-            .open("/sub/a.txt", create, &FileAttributes::default())
+            .open(b"/sub/a.txt", create, &FileAttributes::default())
             .expect("create");
         local.write(&mut file, 0, b"hello world").expect("write");
         local.write(&mut file, 6, b"there").expect("write");
         local.close(file).expect("close");
         let mut file = local
-            .open("sub/../sub/a.txt", OpenFlags::READ, &FileAttributes::default())
+            .open(b"sub/../sub/a.txt", OpenFlags::READ, &FileAttributes::default())
             .expect("open");
         assert_eq!(local.read(&mut file, 0, 100).expect("read"), b"hello there");
         assert_eq!(local.read(&mut file, 6, 3).expect("read"), b"the");
@@ -518,10 +554,10 @@ mod tests {
         local.close(file).expect("close");
 
         // `..` stops at the root: this is the root's `a.txt`, which does not exist.
-        assert_eq!(local.stat("/../../a.txt").err(), Some(StatusCode::NO_SUCH_FILE));
-        assert_eq!(local.realpath("../sub/./x").expect("realpath"), "/sub/x");
-        let mut listing = local.opendir("/sub").expect("opendir");
-        let names: Vec<String> = local
+        assert_eq!(local.stat(b"/../../a.txt").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.realpath(b"../sub/./x").expect("realpath"), "/sub/x");
+        let mut listing = local.opendir(b"/sub").expect("opendir");
+        let names: Vec<SftpPath> = local
             .readdir(&mut listing)
             .expect("readdir")
             .into_iter()
@@ -530,27 +566,30 @@ mod tests {
         assert_eq!(names, [".", "..", "a.txt"]);
         assert!(local.readdir(&mut listing).expect("readdir").is_empty());
 
-        local.rename("/sub/a.txt", "/b.txt", false).expect("rename");
+        local.rename(b"/sub/a.txt", b"/b.txt", false).expect("rename");
         let mut other = local
-            .open("/c.txt", create, &FileAttributes::default())
+            .open(b"/c.txt", create, &FileAttributes::default())
             .expect("create");
         local.close(local_file(&mut other)).expect("close");
-        assert_eq!(local.rename("/b.txt", "/c.txt", false).err(), Some(StatusCode::FAILURE));
-        local.rename("/b.txt", "/c.txt", true).expect("posix-rename");
+        assert_eq!(
+            local.rename(b"/b.txt", b"/c.txt", false).err(),
+            Some(StatusCode::FAILURE)
+        );
+        local.rename(b"/b.txt", b"/c.txt", true).expect("posix-rename");
         local
             .setstat(
-                "/c.txt",
+                b"/c.txt",
                 &FileAttributes {
                     size: Some(4),
                     ..FileAttributes::default()
                 },
             )
             .expect("truncate");
-        assert_eq!(local.stat("/c.txt").expect("stat").size, Some(4));
-        local.mkdir("/d", &FileAttributes::default()).expect("mkdir");
-        local.rmdir("/d").expect("rmdir");
-        local.remove("/c.txt").expect("remove");
-        assert_eq!(local.remove("/c.txt").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.stat(b"/c.txt").expect("stat").size, Some(4));
+        local.mkdir(b"/d", &FileAttributes::default()).expect("mkdir");
+        local.rmdir(b"/d").expect("rmdir");
+        local.remove(b"/c.txt").expect("remove");
+        assert_eq!(local.remove(b"/c.txt").err(), Some(StatusCode::NO_SUCH_FILE));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -572,7 +611,11 @@ mod tests {
             "/sub\\..\\..\\x",
             "/\\\\server\\share",
         ] {
-            assert_eq!(local.stat(path).err(), Some(StatusCode::PERMISSION_DENIED), "{path}");
+            assert_eq!(
+                local.stat(path.as_bytes()).err(),
+                Some(StatusCode::PERMISSION_DENIED),
+                "{path}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -585,16 +628,65 @@ mod tests {
         let dir = scratch("dots");
         let mut local = LocalFs::new(&dir).expect("root");
         for path in ["/...", "/ ", "/.. ", "/. ", "/. .", "/a.", "/a ", "/a /b"] {
-            assert_eq!(local.rmdir(path), Err(StatusCode::PERMISSION_DENIED), "{path}");
-            assert!(local.rename(path, "/moved", true).is_err(), "{path}");
-            assert!(local.mkdir(path, &FileAttributes::default()).is_err(), "{path}");
+            assert_eq!(
+                local.rmdir(path.as_bytes()),
+                Err(StatusCode::PERMISSION_DENIED),
+                "{path}"
+            );
+            assert!(local.rename(path.as_bytes(), b"/moved", true).is_err(), "{path}");
+            assert!(
+                local.mkdir(path.as_bytes(), &FileAttributes::default()).is_err(),
+                "{path}"
+            );
             assert!(dir.is_dir(), "{path}");
         }
         for path in ["/.a", "/ a", "/a. b"] {
-            local.mkdir(path, &FileAttributes::default()).expect("mkdir");
-            local.rmdir(path).expect("rmdir");
+            local.mkdir(path.as_bytes(), &FileAttributes::default()).expect("mkdir");
+            local.rmdir(path.as_bytes()).expect("rmdir");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On Unix, a name is any bytes but `/` and NUL (not on macOS, whose file system takes UTF-8 only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_utf8() {
+        let dir = std::env::temp_dir().join(format!("ironssh-sftp-bytes-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let mut local = LocalFs::new(&dir).expect("root");
+        let create = OpenFlags::WRITE | OpenFlags::CREATE;
+        for name in [b"/\xE9".as_slice(), b"/\xE8", "/\u{fffd}".as_bytes()] {
+            local.open(name, create, &FileAttributes::default()).expect("create");
+        }
+        let mut listing = local.opendir(b"/").expect("opendir");
+        let mut names: Vec<_> = local.readdir(&mut listing).expect("readdir");
+        names.retain(|entry| entry.filename != "." && entry.filename != "..");
+        assert_eq!(names.len(), 3);
+        for entry in names {
+            let path = SftpPath::from("/").join(&entry.filename);
+            assert!(entry.longname.ends_with(&format!(" {}", entry.filename)));
+            assert_eq!(local.realpath(path.as_bytes()).as_ref(), Ok(&path));
+            local.rename(path.as_bytes(), b"/\xFF", false).expect("rename");
+            std::os::unix::fs::symlink(Path::new(local_name(b"\xFF").expect("name")), dir.join("l")).expect("symlink");
+            assert_eq!(local.readlink(b"/l").expect("readlink").as_bytes(), b"\xFF");
+            local.remove(b"/l").expect("remove the link");
+            local.remove(b"/\xFF").expect("remove");
+        }
+        fs::remove_dir(&dir).expect("nothing left");
+    }
+
+    /// Windows has no such names.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_not_found() {
+        let dir = std::env::temp_dir().join(format!("ironssh-sftp-bytes-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let mut local = LocalFs::new(&dir).expect("root");
+        fs::write(dir.join("\u{fffd}"), b"x").expect("file");
+        assert_eq!(local.stat(b"/\xE9").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.remove(b"/\xE9"), Err(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.stat("/\u{fffd}".as_bytes()).expect("stat").size, Some(1));
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// Round 16 bug: `rename` moved the served root when a path came to it.
@@ -603,7 +695,10 @@ mod tests {
         let dir = scratch("rename-root");
         let mut local = LocalFs::new(&dir).expect("root");
         for (from, to) in [("/", "/sub"), ("/", "/"), ("/sub", "/")] {
-            assert!(local.rename(from, to, true).is_err(), "{from} {to}");
+            assert!(
+                local.rename(from.as_bytes(), to.as_bytes(), true).is_err(),
+                "{from} {to}"
+            );
             assert!(dir.is_dir());
         }
         let _ = fs::remove_dir_all(&dir);
@@ -617,11 +712,19 @@ mod tests {
         fs::create_dir(dir.join("sub")).expect("mkdir");
         let mut local = LocalFs::new(&dir).expect("root");
         for path in ["/NUL", "/nul", "/sub/NUL"] {
-            let opened = local.open(path, OpenFlags::WRITE | OpenFlags::CREATE, &FileAttributes::default());
+            let opened = local.open(
+                path.as_bytes(),
+                OpenFlags::WRITE | OpenFlags::CREATE,
+                &FileAttributes::default(),
+            );
             assert_eq!(opened.err(), Some(StatusCode::PERMISSION_DENIED), "{path}");
-            assert_eq!(local.remove(path), Err(StatusCode::PERMISSION_DENIED), "{path}");
+            assert_eq!(
+                local.remove(path.as_bytes()),
+                Err(StatusCode::PERMISSION_DENIED),
+                "{path}"
+            );
         }
-        local.mkdir("/NULL", &FileAttributes::default()).expect("mkdir");
+        local.mkdir(b"/NULL", &FileAttributes::default()).expect("mkdir");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -635,8 +738,8 @@ mod tests {
         let inside = fs::canonicalize(&dir).expect("root").join("c\\d");
         std::os::unix::fs::symlink(inside, dir.join("absolute")).expect("symlink");
         let mut local = LocalFs::new(&dir).expect("root");
-        assert_eq!(local.readlink("/relative").as_deref(), Ok("a\\b"));
-        assert_eq!(local.readlink("/absolute").as_deref(), Ok("/c\\d"));
+        assert_eq!(local.readlink(b"/relative"), Ok("a\\b".into()));
+        assert_eq!(local.readlink(b"/absolute"), Ok("/c\\d".into()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -650,10 +753,10 @@ mod tests {
         std::os::unix::fs::symlink("inner", dir.join("relative")).expect("symlink");
         fs::write(dir.join("inner"), b"y").expect("write");
         let mut local = LocalFs::new(&dir).expect("root");
-        assert_eq!(local.stat("/escape/secret").err(), Some(StatusCode::PERMISSION_DENIED));
-        assert_eq!(local.stat("/escape/new").err(), Some(StatusCode::PERMISSION_DENIED));
-        assert_eq!(local.stat("/relative").expect("stat").size, Some(1));
-        assert_eq!(local.readlink("/relative").expect("readlink"), "inner");
+        assert_eq!(local.stat(b"/escape/secret").err(), Some(StatusCode::PERMISSION_DENIED));
+        assert_eq!(local.stat(b"/escape/new").err(), Some(StatusCode::PERMISSION_DENIED));
+        assert_eq!(local.stat(b"/relative").expect("stat").size, Some(1));
+        assert_eq!(local.readlink(b"/relative").expect("readlink"), "inner");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
@@ -666,11 +769,11 @@ mod tests {
         let dir = scratch("rmdir-root");
         let mut local = LocalFs::new(&dir).expect("root");
         for root in ["/", ".", "/sub/.."] {
-            assert_eq!(local.rmdir(root), Err(StatusCode::FAILURE), "{root}");
+            assert_eq!(local.rmdir(root.as_bytes()), Err(StatusCode::FAILURE), "{root}");
         }
         assert!(dir.is_dir());
-        local.mkdir("/sub", &FileAttributes::default()).expect("mkdir");
-        local.rmdir("/sub").expect("rmdir");
+        local.mkdir(b"/sub", &FileAttributes::default()).expect("mkdir");
+        local.rmdir(b"/sub").expect("rmdir");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -683,14 +786,14 @@ mod tests {
 
         let dir = scratch("times");
         let mut local = LocalFs::new(&dir).expect("root");
-        local.mkdir("/d", &FileAttributes::default()).expect("mkdir");
+        local.mkdir(b"/d", &FileAttributes::default()).expect("mkdir");
         let times = FileAttributes {
             atime_mtime: Some((1_000_000, 2_000_000)),
             ..FileAttributes::default()
         };
-        local.setstat("/d", &times).expect("directory times");
+        local.setstat(b"/d", &times).expect("directory times");
         assert_eq!(
-            local.stat("/d").expect("stat").atime_mtime.map(|t| t.1),
+            local.stat(b"/d").expect("stat").atime_mtime.map(|t| t.1),
             Some(2_000_000)
         );
         fs::write(dir.join("f"), b"x").expect("file");
@@ -699,22 +802,24 @@ mod tests {
             atime_mtime: Some((1_000_000, 3_000_000)),
             ..FileAttributes::default()
         };
-        local.setstat("/f", &read_only_with_times).expect("read-only and times");
+        local
+            .setstat(b"/f", &read_only_with_times)
+            .expect("read-only and times");
         assert_eq!(
-            local.stat("/f").expect("stat").atime_mtime.map(|t| t.1),
+            local.stat(b"/f").expect("stat").atime_mtime.map(|t| t.1),
             Some(3_000_000)
         );
         // And again, now that the file is read-only.
-        local.setstat("/f", &times).expect("times on a read-only file");
+        local.setstat(b"/f", &times).expect("times on a read-only file");
         assert_eq!(
-            local.stat("/f").expect("stat").atime_mtime.map(|t| t.1),
+            local.stat(b"/f").expect("stat").atime_mtime.map(|t| t.1),
             Some(2_000_000)
         );
         let writable = FileAttributes {
             permissions: Some(0o644),
             ..FileAttributes::default()
         };
-        local.setstat("/f", &writable).expect("writable again");
+        local.setstat(b"/f", &writable).expect("writable again");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -731,15 +836,15 @@ mod tests {
         std::os::unix::fs::symlink(&target, dir.join("l")).expect("symlink");
         let mut local = LocalFs::new(&dir).expect("root");
         let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-        assert!(local.open("/l", flags, &FileAttributes::default()).is_err());
+        assert!(local.open(b"/l", flags, &FileAttributes::default()).is_err());
         assert!(!target.exists(), "created out of the root");
         // A name that does not exist yet is still fine.
-        local.open("/new", flags, &FileAttributes::default()).expect("create");
+        local.open(b"/new", flags, &FileAttributes::default()).expect("create");
         // The link itself can still be looked at and removed.
-        local.lstat("/l").expect("lstat");
+        local.lstat(b"/l").expect("lstat");
         // Its target, a path of the server, is not told.
-        assert_eq!(local.readlink("/l"), Err(StatusCode::PERMISSION_DENIED));
-        local.remove("/l").expect("remove");
+        assert_eq!(local.readlink(b"/l"), Err(StatusCode::PERMISSION_DENIED));
+        local.remove(b"/l").expect("remove");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
@@ -755,20 +860,20 @@ mod tests {
             ("/a", OpenFlags::READ | OpenFlags::CREATE),
             ("/b", OpenFlags::READ | OpenFlags::CREATE | OpenFlags::EXCLUSIVE),
         ] {
-            let mut file = local.open(path, flags, &none).expect("created");
+            let mut file = local.open(path.as_bytes(), flags, &none).expect("created");
             assert!(local.read(&mut file, 0, 10).expect("read").is_empty());
             assert!(local.write(&mut file, 0, b"x").is_err());
             local.close(file).expect("close");
-            assert_eq!(local.stat(path).expect("stat").size, Some(0));
+            assert_eq!(local.stat(path.as_bytes()).expect("stat").size, Some(0));
         }
         // Existing: opened, unless it must not exist.
-        assert!(local.open("/a", OpenFlags::READ | OpenFlags::CREATE, &none).is_ok());
+        assert!(local.open(b"/a", OpenFlags::READ | OpenFlags::CREATE, &none).is_ok());
         let exclusive = OpenFlags::READ | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
-        assert_eq!(local.open("/a", exclusive, &none).err(), Some(StatusCode::FAILURE));
+        assert_eq!(local.open(b"/a", exclusive, &none).err(), Some(StatusCode::FAILURE));
 
-        assert_eq!(local.stat("/a/below").err(), Some(StatusCode::NO_SUCH_FILE));
+        assert_eq!(local.stat(b"/a/below").err(), Some(StatusCode::NO_SUCH_FILE));
         assert_eq!(
-            local.open("/a/below", OpenFlags::READ, &none).err(),
+            local.open(b"/a/below", OpenFlags::READ, &none).err(),
             Some(StatusCode::NO_SUCH_FILE)
         );
         fs::remove_dir_all(dir).expect("cleanup");
@@ -781,26 +886,26 @@ mod tests {
         fs::write(dir.join("f"), b"x").expect("write");
         let mut local = LocalFs::new(&dir).expect("root");
         let mut file = local
-            .open("/f", OpenFlags::READ | OpenFlags::WRITE, &FileAttributes::default())
+            .open(b"/f", OpenFlags::READ | OpenFlags::WRITE, &FileAttributes::default())
             .expect("open");
-        let (uid, gid) = local.stat("/f").expect("stat").uid_gid.unwrap_or((1000, 1000));
+        let (uid, gid) = local.stat(b"/f").expect("stat").uid_gid.unwrap_or((1000, 1000));
         let other = FileAttributes {
             uid_gid: Some((uid + 1, gid)),
             atime_mtime: Some((5, 6)),
             ..FileAttributes::default()
         };
         // Only a privileged user may give a file away.
-        for result in [local.setstat("/f", &other), local.fsetstat(&mut file, &other)] {
-            let now = local.stat("/f").expect("stat");
+        for result in [local.setstat(b"/f", &other), local.fsetstat(&mut file, &other)] {
+            let now = local.stat(b"/f").expect("stat");
             assert_eq!(result.is_ok(), now.uid_gid == other.uid_gid, "{result:?}");
             assert_eq!(now.atime_mtime.map(|(_, mtime)| mtime), Some(6), "the rest is applied");
         }
-        if let Some(own) = local.stat("/f").expect("stat").uid_gid {
+        if let Some(own) = local.stat(b"/f").expect("stat").uid_gid {
             let own = FileAttributes {
                 uid_gid: Some(own),
                 ..FileAttributes::default()
             };
-            local.setstat("/f", &own).expect("the present owner");
+            local.setstat(b"/f", &own).expect("the present owner");
             local.fsetstat(&mut file, &own).expect("the present owner");
         }
         fs::remove_dir_all(dir).expect("cleanup");

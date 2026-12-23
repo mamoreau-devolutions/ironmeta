@@ -76,6 +76,27 @@ public class PolicyTests
         Assert.False(policy.Allows(new SftpRequest.Symlink("/srv/share/l", @"\srv\share\x") with { Link = @"/srv\share\l" }));
     }
 
+    /// <summary>A path that is not UTF-8 is compared as its bytes, in every request that has one.</summary>
+    [Fact]
+    public void PathsThatAreNotUtf8()
+    {
+        var policy = new SftpPolicy { Roots = ["/caf\uDCE9"], Home = "/caf\uDCE9/h", IgnoresCase = true };
+        Assert.All(
+            new[]
+            {
+                ("/caf\uDCE9/a", true), ("/CAF\uDCE9/a\\\uDCE8", true), ("\uDCE8", true), ("/caf\uDCE8/a", false),
+                ("/caf\uDCE9\uDCE9/a", false), ("/caf\uFFFD/a", false), (@"/caf\xE9/a", false), ("/caf\uDCE9/\uDCE9/../a", false),
+            },
+            item => Assert.All(
+                new SftpRequest[]
+                {
+                    new SftpRequest.Stat(item.Item1), new SftpRequest.Rename(item.Item1, "/caf\uDCE9/b"),
+                    new SftpRequest.Symlink("/caf\uDCE9/b", item.Item1),
+                    new SftpExtendedRequest.Hardlink("/caf\uDCE9/b", item.Item1).ToRequest(),
+                },
+                request => Assert.Equal(item.Item2, policy.Allows(SftpRequest.DecodePacket(request.EncodePacket(1)[4..]).Request))));
+    }
+
     /// <summary>
     /// Rust, round 12: <c>..</c> was resolved as text, but a server follows links first. With <c>/srv/share/x/y/d</c> a link to
     /// <c>/srv/share</c>, or a relative link moved up, a client could leave the roots.

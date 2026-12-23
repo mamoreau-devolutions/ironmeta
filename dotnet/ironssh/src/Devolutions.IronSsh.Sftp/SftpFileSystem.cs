@@ -2,7 +2,7 @@ namespace Devolutions.IronSsh.Sftp;
 
 /// <summary>
 /// The file system an <see cref="SftpServer"/> serves. Paths are as the client sent them: the file system resolves
-/// them, relative ones against its own working directory.
+/// them, relative ones against its own working directory. They may not be UTF-8: see <see cref="SftpPath"/>.
 /// </summary>
 /// <remarks>
 /// A failure is an <see cref="SftpException"/> with the status for the client, or an exception of the .NET file APIs

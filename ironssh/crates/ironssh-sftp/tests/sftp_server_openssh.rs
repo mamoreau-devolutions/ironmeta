@@ -14,7 +14,7 @@ use ironssh_sftp::extensions::ExtendedRequest;
 use ironssh_sftp::local::LocalFs;
 use ironssh_sftp::memory::MemoryFs;
 use ironssh_sftp::server::{FileSystem, SftpServer};
-use ironssh_sftp::{FileAttributes, Hello, OpenFlags, PacketReader, Request, Response, packet_type};
+use ironssh_sftp::{FileAttributes, Hello, OpenFlags, PacketReader, Request, Response, SftpPath, packet_type};
 
 /// xorshift64*
 struct Rng(u64);
@@ -27,16 +27,21 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
     }
 
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[usize::try_from(self.below(items.len() as u64)).unwrap()]
     }
 
-    fn path(&mut self) -> String {
+    fn path(&mut self) -> SftpPath {
+        // Two names that are one name when decoded as text.
+        #[cfg(target_os = "linux")]
+        if self.below(6) == 0 {
+            return self.pick(&[b"\xE8".as_slice(), b"\xE9", b"d/\xE8", b"d/\xE9"]).into();
+        }
         const PATHS: &[&str] = &[
             "a", "a", "b", "b", "c", "d", "d", "d/a", "d/a", "d/b", "d/e", "d/e", "d/e/a", "d/e/b", "e", "e/a", "./a",
             "d//a", "a/b", "a/b/c", "nope/a",
         ];
-        self.pick(PATHS).to_owned()
+        self.pick(PATHS).into()
     }
 }
 
@@ -125,7 +130,7 @@ enum Step {
     Path(Request),
     Handle(usize, HandleStep),
     CopyData(usize, u64, u64, usize, u64),
-    List(String),
+    List(SftpPath),
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +322,19 @@ fn perform(server: &mut dyn Server, handles: &mut Vec<Vec<u8>>, step: &Step) -> 
     outcome(&response)
 }
 
+/// `step` for OpenSSH: a copy to the end of a file into the same file, through another handle, grows it as fast as it is
+/// read, and OpenSSH goes on until the disk is full. It gets the length that is there now.
+fn bounded(step: &Step, openssh: &mut OpenSsh, handles: &[Vec<u8>]) -> Step {
+    if let Step::CopyData(from, from_offset, 0, to, to_offset) = *step
+        && let Some(handle) = handles.get(from).cloned()
+        && let Response::Attrs(attrs) = openssh.ask(Request::Fstat { handle })
+    {
+        let left = attrs.size.unwrap_or(0).saturating_sub(from_offset);
+        return Step::CopyData(from, from_offset, left, to, to_offset);
+    }
+    step.clone()
+}
+
 fn temporary(name: &str, seed: u64) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ironssh-sftp-{}-{seed}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -347,7 +365,8 @@ fn random_requests_are_answered_as_by_openssh() {
         let mut log = Vec::new();
         for _ in 0..80 {
             let step = step(&mut rng, handles.len());
-            let expected = perform(&mut openssh, &mut handles, &step);
+            let theirs_to_do = bounded(&step, &mut openssh, &handles);
+            let expected = perform(&mut openssh, &mut handles, &theirs_to_do);
             log.push(format!("{step:?} -> {expected}").replace(
                 "size: None, uid_gid: None, permissions: None, atime_mtime: None, extended: []",
                 "",

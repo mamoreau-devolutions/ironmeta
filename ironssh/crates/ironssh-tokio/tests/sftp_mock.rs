@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use ironssh_sftp::extensions;
 use ironssh_sftp::memory::{MemoryFs, Node};
 use ironssh_sftp::server::SftpServer;
-use ironssh_sftp::{FileAttributes, Hello, OpenFlags, PacketReader, StatusCode, packet_type};
+use ironssh_sftp::{FileAttributes, Hello, OpenFlags, PacketReader, SftpPath, StatusCode, packet_type};
 use ironssh_tokio::{SftpClient, TokioError};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
@@ -30,7 +30,7 @@ fn mock() -> Server {
 
 /// Runs the server until the client closes its end; returns the files left, for checks. Replies to the
 /// requests that arrive together go out in reverse order.
-async fn serve(mut stream: DuplexStream, mut server: Server) -> BTreeMap<String, Node> {
+async fn serve(mut stream: DuplexStream, mut server: Server) -> BTreeMap<SftpPath, Node> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let mut replies = Vec::new();
@@ -50,7 +50,7 @@ async fn serve(mut stream: DuplexStream, mut server: Server) -> BTreeMap<String,
     }
 }
 
-async fn start(server: Server) -> (SftpClient, tokio::task::JoinHandle<BTreeMap<String, Node>>) {
+async fn start(server: Server) -> (SftpClient, tokio::task::JoinHandle<BTreeMap<SftpPath, Node>>) {
     let (client_end, server_end) = tokio::io::duplex(256 * 1024);
     let task = tokio::spawn(serve(server_end, server));
     let client = SftpClient::start_on(client_end).await.expect("start");
@@ -98,7 +98,7 @@ async fn large_file_round_trip_with_short_reads() {
 
     drop(client);
     let nodes = server.await.unwrap();
-    assert!(matches!(&nodes["/big.bin"], Node::File(d) if *d == data));
+    assert!(matches!(&nodes[b"/big.bin".as_slice()], Node::File(d) if *d == data));
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn directories_links_and_renames() {
         client.write_file(&format!("/d/{name}"), name.as_bytes()).await.unwrap();
     }
     // Five entries come in three READDIR replies.
-    let mut names: Vec<String> = client
+    let mut names: Vec<SftpPath> = client
         .read_dir("/d")
         .await
         .unwrap()
@@ -252,7 +252,11 @@ async fn announced_extensions_only() {
     );
     drop(client);
     let nodes = server.await.unwrap();
-    assert!(nodes.contains_key("/b") && !nodes.contains_key("/a") && !nodes.contains_key("/c"));
+    assert!(
+        nodes.contains_key(b"/b".as_slice())
+            && !nodes.contains_key(b"/a".as_slice())
+            && !nodes.contains_key(b"/c".as_slice())
+    );
 }
 
 /// The same server behind a real SSH connection: `Client::sftp` opens a session channel, asks for the
@@ -338,7 +342,7 @@ async fn a_read_only_policy_through_the_proxy() {
             return false;
         }
         let mut fs = MemoryFs::new();
-        ironssh_sftp::server::FileSystem::mkdir(&mut fs, "/share", &FileAttributes::default()).expect("dir");
+        ironssh_sftp::server::FileSystem::mkdir(&mut fs, b"/share", &FileAttributes::default()).expect("dir");
         fs.insert_file("/share/report.txt", b"quarterly".to_vec())
             .expect("file");
         fs.insert_file("/secret.txt", b"keys".to_vec()).expect("file");
@@ -362,14 +366,14 @@ async fn a_read_only_policy_through_the_proxy() {
     let sftp = client.sftp().await.expect("sftp");
 
     assert_eq!(sftp.read_file("/share/report.txt").await.expect("read"), b"quarterly");
-    let names: Vec<String> = sftp
+    let names: Vec<SftpPath> = sftp
         .read_dir("/share")
         .await
         .expect("list")
         .into_iter()
         .map(|e| e.filename)
         .collect();
-    assert!(names.contains(&"report.txt".to_owned()), "{names:?}");
+    assert!(names.contains(&"report.txt".into()), "{names:?}");
     let denied = StatusCode::PERMISSION_DENIED;
     assert_eq!(code(sftp.read_file("/secret.txt").await), denied);
     assert_eq!(code(sftp.read_file("/share/../secret.txt").await), denied);
@@ -408,6 +412,72 @@ async fn a_read_only_policy_through_the_proxy() {
     }
     // Refused requests never reached the inner filter.
     assert!(!log.sftp.iter().any(|r| r.contains("secret")), "{:?}", log.sftp);
+}
+
+/// Names that are not UTF-8 keep their bytes through the proxy, both ways, so what is listed can be used, and the
+/// rule on a path compares the same bytes: decoded as text, `caf\xE8` and `caf\xE9` would be one name.
+#[tokio::test]
+async fn names_that_are_not_utf8_through_the_proxy() {
+    use ironssh_tokio::proxy::{Allow, ProxyPolicy, SftpPolicy};
+
+    let handler: common::SubsystemHandler = Box::new(|name, stream| {
+        if name != "sftp" {
+            return false;
+        }
+        let mut fs = MemoryFs::new();
+        for dir in [b"/caf\xE8".as_slice(), b"/caf\xE9"] {
+            ironssh_sftp::server::FileSystem::mkdir(&mut fs, dir, &FileAttributes::default()).expect("dir");
+            for name in [b"/\xFF".as_slice(), b"/\xFE", "/\u{fffd}".as_bytes()] {
+                fs.insert_file([dir, name].concat(), name.to_vec()).expect("file");
+            }
+        }
+        tokio::spawn(serve(stream, SftpServer::new(fs)));
+        true
+    });
+    let policy = ProxyPolicy::deny_all()
+        .with_sessions(true)
+        .with_subsystems(Allow::only(["sftp"]))
+        .with_sftp(SftpPolicy::allow_all().with_roots([b"/caf\xE9"]));
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password("alice", "proxy-pass"),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::Password];
+    let (client, log) = common::connect_through_proxy_with_policy(config, Some(handler), policy).await;
+    let client = client.expect("login through the proxy");
+    let sftp = client.sftp().await.expect("sftp");
+
+    let dir = SftpPath::from(b"/caf\xE9".as_slice());
+    let mut listed = sftp.read_dir(&dir).await.expect("list");
+    listed.sort_by(|a, b| a.filename.cmp(&b.filename));
+    let shown: Vec<String> = listed.iter().map(|entry| entry.filename.to_string()).collect();
+    assert_eq!(shown, ["\u{fffd}", "\\xFE", "\\xFF"]);
+    for entry in &listed {
+        let path = dir.join(&entry.filename);
+        let content = sftp.read_file(&path).await.expect("read");
+        assert_eq!(content, [b"/", entry.filename.as_bytes()].concat());
+        assert!(sftp.lstat(&path).await.expect("lstat").is_file());
+        let renamed = dir.join([b"new\xF0", entry.filename.as_bytes()].concat());
+        sftp.rename(&path, &renamed).await.expect("rename");
+        sftp.posix_rename(&renamed, &path).await.expect("posix-rename");
+        assert_eq!(sftp.realpath(&path).await.expect("realpath"), path);
+        sftp.symlink(dir.join("link"), &path).await.expect("symlink");
+        assert_eq!(sftp.readlink(dir.join("link")).await.expect("readlink"), path);
+        sftp.remove(dir.join("link")).await.expect("remove the link");
+        sftp.remove(&path).await.expect("remove");
+    }
+    assert!(sftp.read_dir(&dir).await.expect("list").is_empty());
+
+    let other = SftpPath::from(b"/caf\xE8".as_slice());
+    let denied = StatusCode::PERMISSION_DENIED;
+    assert_eq!(code(sftp.read_dir(&other).await), denied);
+    assert_eq!(code(sftp.read_file(other.join([0xFF])).await), denied);
+    assert_eq!(code(sftp.rename(other.join([0xFF]), dir.join("a")).await), denied);
+    assert_eq!(code(sftp.posix_rename(other.join([0xFF]), dir.join("a")).await), denied);
+    assert_eq!(code(sftp.read_dir("/caf\u{fffd}").await), denied);
+    let log = log.lock().expect("log");
+    let refusal = "policy: sftp opendir /caf\\xE8";
+    assert!(log.refused.iter().any(|r| r == refusal), "{:?}", log.refused);
 }
 
 /// Round 2 bug: the proxy passed the first packet of an SFTP stream on uninspected, whatever its type, so a
@@ -450,7 +520,7 @@ async fn the_proxy_inspects_a_first_packet_that_is_not_init() {
     let mut channel = client.open_session().await.expect("session");
     channel.subsystem("sftp").await.expect("subsystem");
     let remove = ironssh_sftp::Request::Remove {
-        path: "/keep.txt".to_owned(),
+        path: "/keep.txt".into(),
     };
     channel
         .write(&remove.encode_packet(1).expect("remove"))
@@ -532,14 +602,14 @@ async fn a_refusal_does_not_split_a_response() {
         .write_all(&init.encode_packet(packet_type::INIT).expect("init"))
         .await
         .expect("write");
-    let stat = Request::Stat { path: "/x".to_owned() };
+    let stat = Request::Stat { path: "/x".into() };
     stream
         .write_all(&stat.encode_packet(1).expect("stat"))
         .await
         .expect("write");
     // While the answer to the STAT is half-way, a REMOVE the read-only policy refuses.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let remove = Request::Remove { path: "/x".to_owned() };
+    let remove = Request::Remove { path: "/x".into() };
     stream
         .write_all(&remove.encode_packet(2).expect("remove"))
         .await
@@ -602,10 +672,10 @@ async fn every_extension_served() {
     assert_eq!(client.home_directory("alice").await.unwrap(), "/home/alice");
     drop(client);
     let nodes = server.await.unwrap();
-    assert_eq!(nodes.get("/b"), Some(&Node::File(b"data".to_vec())));
+    assert_eq!(nodes.get(b"/b".as_slice()), Some(&Node::File(b"data".to_vec())));
     let mut grown = content.clone();
     grown.extend_from_slice(&content[..10]);
-    assert_eq!(nodes.get("/big"), Some(&Node::File(grown)));
+    assert_eq!(nodes.get(b"/big".as_slice()), Some(&Node::File(grown)));
 }
 
 /// The SFTP client against `SftpServer` over `LocalFs`: a scratch directory of this machine served as `/`.
@@ -641,14 +711,14 @@ async fn a_local_directory() {
     client.write_file("/dir/big", &data).await.expect("write");
     assert!(client.read_file("/dir/big").await.expect("read") == data);
     assert!(std::fs::read(root.join("dir").join("big")).expect("on disk") == data);
-    let names: Vec<String> = client
+    let names: Vec<SftpPath> = client
         .read_dir("/dir")
         .await
         .expect("list")
         .into_iter()
         .map(|e| e.filename)
         .collect();
-    assert!(names.contains(&"big".to_owned()), "{names:?}");
+    assert!(names.contains(&"big".into()), "{names:?}");
     // `..` stops at the root.
     assert_eq!(client.read_file("/../../existing.txt").await.expect("read"), b"on disk");
     assert_eq!(client.home_directory("").await.expect("home"), "/");
@@ -754,7 +824,7 @@ async fn a_request_the_proxy_does_not_know_is_answered() {
     let mut stream = channel.into_stream();
     let mut sent = Hello::init().encode_packet(packet_type::INIT).expect("init");
     sent.extend([0, 0, 0, 5, 21, 0, 0, 0, 8]);
-    let stat = Request::Stat { path: "/".to_owned() };
+    let stat = Request::Stat { path: "/".into() };
     sent.extend(stat.encode_packet(9).expect("stat"));
     tokio::io::AsyncWriteExt::write_all(&mut stream, &sent)
         .await

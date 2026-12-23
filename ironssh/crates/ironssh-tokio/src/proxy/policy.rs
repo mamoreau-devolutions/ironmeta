@@ -4,7 +4,7 @@
 use ironssh_connector::{AuthAttempt, ChannelId};
 use ironssh_pdu::{ChannelRequestKind, ChannelType, GlobalRequestKind};
 use ironssh_sftp::extensions::ExtendedRequest;
-use ironssh_sftp::{OpenFlags, Request, Response};
+use ironssh_sftp::{OpenFlags, Request, Response, SftpPath};
 
 use super::{ChannelExit, DataStream, Direction, ProxyFilter, Upstream};
 
@@ -57,7 +57,7 @@ impl Allow {
     /// Whether the socket path `path` is let through: patterns do not vouch for one with `..`, which leads
     /// `/run/app/../docker.sock` out of `/run/app/*`.
     fn allows_socket(&self, path: &str) -> bool {
-        self.allows(path) && (*self == Self::All || !has_parent(path))
+        self.allows(path) && (*self == Self::All || !has_parent(path.as_bytes()))
     }
 }
 
@@ -326,7 +326,7 @@ impl Default for ProxyPolicy {
 /// Which SFTP operations a client may run: all, or only those that do not change anything
 /// ([`read_only`](Self::read_only)), and only on paths under some directories ([`with_roots`](Self::with_roots)).
 ///
-/// Paths are compared as text; symbolic links on the server are not followed, so a link under a root that points
+/// Paths are compared as the bytes the server gets; symbolic links on the server are not followed, so a link under a root that points
 /// out of it is not caught here. Under roots, paths and link targets with a `..` are refused: after a symbolic
 /// link, or once a link or directory is moved, it leads elsewhere than its text says. (Clients usually have the
 /// server resolve them first, with `REALPATH`.) Requests naming a path relative to the
@@ -335,8 +335,8 @@ impl Default for ProxyPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftpPolicy {
     read_only: bool,
-    roots: Option<Vec<String>>,
-    home: Option<String>,
+    roots: Option<Vec<SftpPath>>,
+    home: Option<SftpPath>,
     case_insensitive: bool,
 }
 
@@ -363,12 +363,12 @@ impl SftpPolicy {
     pub fn with_roots<I, S>(mut self, roots: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        S: AsRef<[u8]>,
     {
         self.roots = Some(
             roots
                 .into_iter()
-                .filter_map(|root| normalize(root.as_ref(), None))
+                .filter_map(|root| normalize(root.as_ref(), None).map(SftpPath::from))
                 .collect(),
         );
         self
@@ -376,8 +376,8 @@ impl SftpPolicy {
 
     /// The directory relative paths start from (the user's home on most servers).
     #[must_use]
-    pub fn with_home(mut self, home: &str) -> Self {
-        self.home = normalize(home, None);
+    pub fn with_home(mut self, home: impl AsRef<[u8]>) -> Self {
+        self.home = normalize(home.as_ref(), None).map(SftpPath::from);
         self
     }
 
@@ -390,7 +390,7 @@ impl SftpPolicy {
 
     /// Whether the request is let through.
     pub fn allows(&self, request: &Request) -> bool {
-        let path = |path: &str| self.allows_path(path);
+        let path = |path: &SftpPath| self.allows_path(path.as_bytes());
         match request {
             // Looking up where things are reveals no content.
             Request::Realpath { .. } => true,
@@ -417,7 +417,9 @@ impl SftpPolicy {
             | Request::Mkdir { path: p, .. }
             | Request::Rmdir { path: p } => !self.read_only && path(p),
             Request::Rename { from, to } => !self.read_only && path(from) && path(to),
-            Request::Symlink { link, target } => !self.read_only && path(link) && self.allows_link_target(link, target),
+            Request::Symlink { link, target } => {
+                !self.read_only && path(link) && self.allows_link_target(link.as_bytes(), target.as_bytes())
+            }
             Request::Extended { name, data } => self.allows_extended(name, data),
         }
     }
@@ -427,7 +429,7 @@ impl SftpPolicy {
         let Ok(Some(request)) = ExtendedRequest::from_request(name, data) else {
             return !restricted;
         };
-        let path = |path: &str| self.allows_path(path);
+        let path = |path: &SftpPath| self.allows_path(path.as_bytes());
         match request {
             ExtendedRequest::Limits | ExtendedRequest::ExpandPath { .. } | ExtendedRequest::HomeDirectory { .. } => {
                 true
@@ -442,51 +444,56 @@ impl SftpPolicy {
     }
 
     /// A symbolic link's target is resolved from the link's directory.
-    fn allows_link_target(&self, link: &str, target: &str) -> bool {
+    fn allows_link_target(&self, link: &[u8], target: &[u8]) -> bool {
         if self.roots.is_none() {
             return true;
         }
-        if has_parent(target) || target.contains('\0') {
+        if has_parent(target) || target.contains(&0) {
             return false;
         }
-        let links = readings(link, self.home.as_deref());
+        let links = readings(link, self.home.as_ref().map(SftpPath::as_bytes));
         !links.is_empty()
             && links.iter().all(|link| {
-                let parent = link
-                    .rsplit_once('/')
-                    .map_or("/", |(parent, _)| if parent.is_empty() { "/" } else { parent });
+                let parent = match link.iter().rposition(|&b| b == b'/') {
+                    Some(0) | None => b"/",
+                    Some(end) => link.get(..end).unwrap_or(b"/"),
+                };
                 self.all_under_roots(&readings(target, Some(parent)))
             })
     }
 
-    fn all_under_roots(&self, paths: &[String]) -> bool {
+    fn all_under_roots(&self, paths: &[Vec<u8>]) -> bool {
         !paths.is_empty() && paths.iter().all(|path| self.under_roots(path))
     }
 
-    fn allows_path(&self, path: &str) -> bool {
+    fn allows_path(&self, path: &[u8]) -> bool {
         if self.roots.is_none() {
             return true;
         }
-        if has_parent(path) || path.contains('\0') {
+        if has_parent(path) || path.contains(&0) {
             return false;
         }
-        self.all_under_roots(&readings(path, self.home.as_deref()))
+        self.all_under_roots(&readings(path, self.home.as_ref().map(SftpPath::as_bytes)))
     }
 
-    fn under_roots(&self, path: &str) -> bool {
+    fn under_roots(&self, path: &[u8]) -> bool {
         let Some(roots) = &self.roots else {
             return true;
         };
-        let fold = |s: &str| {
+        let fold = |s: &[u8]| {
             if self.case_insensitive {
                 s.to_ascii_lowercase()
             } else {
-                s.to_owned()
+                s.to_vec()
             }
         };
         let path = fold(path);
-        roots.iter().map(|root| fold(root)).any(|root| {
-            root == "/" || path == root || path.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/'))
+        roots.iter().map(|root| fold(root.as_bytes())).any(|root| {
+            root == b"/"
+                || path == root
+                || path
+                    .strip_prefix(root.as_slice())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
         })
     }
 }
@@ -498,19 +505,19 @@ impl Default for SftpPolicy {
 }
 
 /// Whether a component of `path` is `..`, on Unix or Windows.
-fn has_parent(path: &str) -> bool {
-    path.split(['/', '\\']).any(|part| part == "..")
+fn has_parent(path: &[u8]) -> bool {
+    path.split(|b| matches!(b, b'/' | b'\\')).any(|part| part == b"..")
 }
 
 /// Every path a server may take `path` for, normalized; none when it is relative without a `base`. A backslash
 /// separates names on Windows and is part of one elsewhere (`/etc/x\..\..\srv\f` is a file of `/etc` on Unix),
 /// so a path with backslashes has both readings unless it leads to a Windows drive.
-fn readings(path: &str, base: Option<&str>) -> Vec<String> {
+fn readings(path: &[u8], base: Option<&[u8]>) -> Vec<Vec<u8>> {
     let Some(windows) = normalize(path, base) else {
         return Vec::new();
     };
-    let on_drive = matches!(windows.as_bytes(), [b'/', letter, b':', ..] if letter.is_ascii_alphabetic());
-    let unix = (path.contains('\\') && !on_drive)
+    let on_drive = matches!(windows.as_slice(), [b'/', letter, b':', ..] if letter.is_ascii_alphabetic());
+    let unix = (path.contains(&b'\\') && !on_drive)
         .then(|| absolute(path, base))
         .flatten()
         .map(|full| collapse(&full));
@@ -520,38 +527,36 @@ fn readings(path: &str, base: Option<&str>) -> Vec<String> {
 /// `path` as an absolute path without `.`, `..`, repeated or trailing separators; a relative path is resolved
 /// from `base` (`None` when there is none). Backslashes count as separators, and a Windows drive (`C:/x`)
 /// gets the leading slash Windows servers write (`/C:/x`).
-fn normalize(path: &str, base: Option<&str>) -> Option<String> {
-    absolute(&path.replace('\\', "/"), base).map(|full| collapse(&full))
+fn normalize(path: &[u8], base: Option<&[u8]>) -> Option<Vec<u8>> {
+    let path: Vec<u8> = path.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
+    absolute(&path, base).map(|full| collapse(&full))
 }
 
 /// `path` from `base` when it is relative.
-fn absolute(path: &str, base: Option<&str>) -> Option<String> {
-    let drive = {
-        let bytes = path.as_bytes();
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-    };
-    Some(if path.starts_with('/') {
-        path.to_owned()
+fn absolute(path: &[u8], base: Option<&[u8]>) -> Option<Vec<u8>> {
+    let drive = matches!(path, [letter, b':', ..] if letter.is_ascii_alphabetic());
+    Some(if path.starts_with(b"/") {
+        path.to_vec()
     } else if drive {
-        format!("/{path}")
+        [b"/", path].concat()
     } else {
-        format!("{}/{path}", base?)
+        [base?, b"/", path].concat()
     })
 }
 
 /// Without `.`, `..`, repeated or trailing slashes.
-fn collapse(full: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in full.split('/') {
+fn collapse(full: &[u8]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in full.split(|&b| b == b'/') {
         match part {
-            "" | "." => {}
-            ".." => {
+            b"" | b"." => {}
+            b".." => {
                 parts.pop();
             }
             part => parts.push(part),
         }
     }
-    format!("/{}", parts.join("/"))
+    [b"/", parts.join(&b'/').as_slice()].concat()
 }
 
 /// A [`ProxyFilter`] that applies a [`ProxyPolicy`] first and asks `inner` only about what the policy lets
@@ -689,16 +694,22 @@ mod tests {
 
     #[test]
     fn normalization() {
-        assert_eq!(normalize("/a/./b/../c//", None).as_deref(), Some("/a/c"));
-        assert_eq!(normalize("/../..", None).as_deref(), Some("/"));
-        assert_eq!(normalize("x/../../etc", Some("/home/u")).as_deref(), Some("/home/etc"));
-        assert_eq!(normalize("x", None), None);
-        assert_eq!(normalize("C:\\Data\\f", None).as_deref(), Some("/C:/Data/f"));
+        assert_eq!(normalize(b"/a/./b/../c//", None).as_deref(), Some(b"/a/c".as_slice()));
+        assert_eq!(normalize(b"/../..", None).as_deref(), Some(b"/".as_slice()));
+        assert_eq!(
+            normalize(b"x/../../etc", Some(b"/home/u")).as_deref(),
+            Some(b"/home/etc".as_slice())
+        );
+        assert_eq!(normalize(b"x", None), None);
+        assert_eq!(
+            normalize(b"C:\\Data\\f", None).as_deref(),
+            Some(b"/C:/Data/f".as_slice())
+        );
     }
 
     fn open(path: &str, flags: OpenFlags) -> Request {
         Request::Open {
-            path: path.to_owned(),
+            path: path.into(),
             flags,
             attrs: Default::default(),
         }
@@ -717,24 +728,22 @@ mod tests {
         assert!(!policy.allows(&open("/srv/share/../x", OpenFlags::READ)));
         assert!(!policy.allows(&open("../../../etc/passwd", OpenFlags::READ)));
         assert!(policy.allows(&Request::Opendir {
-            path: "/srv/share".to_owned()
+            path: "/srv/share".into()
         }));
         assert!(!policy.allows(&Request::Remove {
-            path: "/srv/share/a".to_owned()
+            path: "/srv/share/a".into()
         }));
-        assert!(policy.allows(&Request::Realpath { path: "/".to_owned() }));
+        assert!(policy.allows(&Request::Realpath { path: "/".into() }));
         assert!(!policy.allows(&Request::Extended {
             name: "x@vendor".to_owned(),
             data: Vec::new()
         }));
         let rename = ExtendedRequest::PosixRename {
-            from: "/srv/share/a".to_owned(),
-            to: "/srv/share/b".to_owned(),
+            from: "/srv/share/a".into(),
+            to: "/srv/share/b".into(),
         };
         assert!(!policy.allows(&rename.to_request().expect("encode")));
-        let statvfs = ExtendedRequest::Statvfs {
-            path: "/etc".to_owned(),
-        };
+        let statvfs = ExtendedRequest::Statvfs { path: "/etc".into() };
         assert!(!policy.allows(&statvfs.to_request().expect("encode")));
 
         let writable = SftpPolicy::allow_all()
@@ -743,8 +752,8 @@ mod tests {
         assert!(writable.allows(&open("c:\\data\\new", OpenFlags::WRITE | OpenFlags::CREATE)));
         assert!(!writable.allows(&open("relative", OpenFlags::READ)));
         let symlink = |link: &str, target: &str| Request::Symlink {
-            link: link.to_owned(),
-            target: target.to_owned(),
+            link: link.into(),
+            target: target.into(),
         };
         assert!(writable.allows(&symlink("/C:/Data/l", "sub/f")));
         assert!(!writable.allows(&symlink("/C:/Data/l", "../Windows")));
@@ -766,10 +775,50 @@ mod tests {
         )));
         assert!(policy.allows(&open("/srv/share/a\\b", OpenFlags::READ)));
         assert!(!policy.allows(&Request::Symlink {
-            link: "/srv/share/a\\b".to_owned(),
-            target: "../x".to_owned(),
+            link: "/srv/share/a\\b".into(),
+            target: "../x".into(),
         }));
         assert!(!policy.allows(&open("/srv/share/a\\..\\..\\x", OpenFlags::READ)));
+    }
+
+    /// A path that is not UTF-8 is compared as its bytes, in every request that has one.
+    #[test]
+    fn paths_that_are_not_utf8() {
+        let policy = SftpPolicy::allow_all()
+            .with_roots([b"/caf\xE9"])
+            .with_home(b"/caf\xE9/h");
+        for (path, allowed) in [
+            (b"/caf\xE9/a".as_slice(), true),
+            (b"/caf\xE9/a\\\xE8", true),
+            (b"\xE8", true),
+            (b"/caf\xE8/a", false),
+            (b"/caf\xE9\xE9/a", false),
+            ("/caf\u{fffd}/a".as_bytes(), false),
+            ("/caf\\xE9/a".as_bytes(), false),
+            (b"/caf\xE9/\xE9/../a", false),
+        ] {
+            let path = SftpPath::from(path);
+            let inside = || SftpPath::from(b"/caf\xE9/b".as_slice());
+            for request in [
+                Request::Stat { path: path.clone() },
+                Request::Rename {
+                    from: path.clone(),
+                    to: inside(),
+                },
+                Request::Symlink {
+                    link: inside(),
+                    target: path.clone(),
+                },
+                ExtendedRequest::Hardlink {
+                    existing: inside(),
+                    new: path,
+                }
+                .to_request()
+                .expect("encode"),
+            ] {
+                assert_eq!(policy.allows(&request), allowed, "{request:?}");
+            }
+        }
     }
 
     /// Round 12 bug: `..` was resolved as text, but a server follows links first. With `/srv/share/x/y/d` a link
@@ -789,8 +838,8 @@ mod tests {
         }
         assert!(policy.allows(&open("/srv/share/..x/y..", OpenFlags::READ)));
         let symlink = |link: &str, target: &str| Request::Symlink {
-            link: link.to_owned(),
-            target: target.to_owned(),
+            link: link.into(),
+            target: target.into(),
         };
         assert!(!policy.allows(&symlink("/srv/share/x/y/l", "../../passwd")));
         assert!(policy.allows(&symlink("/srv/share/x/y/l", "/srv/share/f")));

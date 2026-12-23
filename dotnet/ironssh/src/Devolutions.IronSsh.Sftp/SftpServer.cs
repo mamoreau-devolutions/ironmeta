@@ -154,7 +154,7 @@ public sealed class SftpServer : IDisposable
 
     private static SftpResponse.Status StatusReply(SftpStatus status) => new(status, status.GetDescription());
 
-    private static SftpResponse.Name NameReply(string path) => new([new SftpName(path, path, SftpAttributes.None)]);
+    private static SftpResponse.Name NameReply(string path) => new([new SftpName(path, SftpPath.ToDisplay(path), SftpAttributes.None)]);
 
     private static void Close(object handle)
     {
@@ -248,9 +248,15 @@ public sealed class SftpServer : IDisposable
                 break;
             case SftpRequest.Read r:
                 var length = (int)Math.Min(r.Length, MaxReadLength);
-                var data = Get<SftpFile>(r.Handle).Read(r.Offset, length);
-                // Nothing asked for is not the end of the file.
-                return data.Length == 0 && length != 0
+                var file = Get<SftpFile>(r.Handle);
+                // Nothing asked for is neither the end of the file nor an error of one open for writing, as in OpenSSH.
+                if (length == 0)
+                {
+                    return new SftpResponse.Data([]);
+                }
+
+                var data = file.Read(r.Offset, length);
+                return data.Length == 0
                     ? StatusReply(SftpStatus.Eof)
                     : new SftpResponse.Data(data.Length <= length ? data : data[..length]);
             case SftpRequest.Write r:

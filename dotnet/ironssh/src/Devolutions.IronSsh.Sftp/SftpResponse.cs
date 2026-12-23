@@ -51,7 +51,7 @@ public abstract record SftpResponse
             writer.WriteUInt32BigEndian((uint)Entries.Count);
             foreach (var entry in Entries)
             {
-                writer.WriteSshString(entry.FileName);
+                writer.WriteSshPath(entry.FileName);
                 writer.WriteSshString(entry.LongName);
                 entry.Attributes.Write(writer);
             }
@@ -110,7 +110,7 @@ public abstract record SftpResponse
         var entries = new List<SftpName>();
         for (var count = reader.ReadUInt32BigEndian(); count > 0; count--)
         {
-            entries.Add(new SftpName(reader.ReadSshText(), reader.ReadSshText(), SftpAttributes.Read(ref reader)));
+            entries.Add(new SftpName(reader.ReadSshPath(), reader.ReadSshText(), SftpAttributes.Read(ref reader)));
         }
 
         return entries;

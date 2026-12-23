@@ -9,7 +9,8 @@ namespace Devolutions.IronSsh;
 /// their own answers. Disposing of it ends the session and the files open in it.
 /// </summary>
 /// <remarks>
-/// Paths are those of the server, with <c>/</c>, relative to the directory of the user. A failure is an
+/// Paths are those of the server, with <c>/</c>, relative to the directory of the user. Names that are not UTF-8 can be used as they
+/// were listed; <see cref="SftpPath"/> tells how to show them. A failure is an
 /// <see cref="SshException"/> of <see cref="SshError.Sftp"/>, with the <see cref="SshException.SftpStatus"/>.
 /// </remarks>
 public sealed class SftpClient : IDisposable, IAsyncDisposable
@@ -198,7 +199,7 @@ public sealed class SftpClient : IDisposable, IAsyncDisposable
                         {
                             // A caller that joins it to a directory of its own would leave that directory, or be in it
                             // again.
-                            throw Broken($"a directory entry named `{entry.FileName}`");
+                            throw Broken($"a directory entry named `{entry.DisplayName}`");
                         }
 
                         if (entry.FileName is not ("." or ".."))

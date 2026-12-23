@@ -29,6 +29,10 @@ using var channel = await client.StartAsync("tar x"); // StandardInput, Standard
 await using var sftp = await client.OpenSftpAsync();
 ```
 
+Names of files are strings, also those that are not UTF-8, as Unix allows: such a byte is kept as a lone surrogate, so a name
+from a listing opens, renames or deletes that very file. `SftpName.DisplayName` and `SftpPath.ToDisplay` give the text to show
+(`caf\xE9`), in which no two names are alike.
+
 PowerShell remoting runs over the subsystem's channel, as one stream; [ironposh](../ironposh/README.md) takes it as is:
 
 ```csharp
@@ -196,7 +200,8 @@ ironssh proxy user@host --listen 0.0.0.0:2222 --record sessions --read-only
   configuration, or of a set given to it.
 - The errors of the client derive from `SshException`, an `IOException`; `Error` says which kind it is.
 - The file systems of an SFTP server fail with exceptions, and their open files are objects. `LocalFileSystem` has no hard
-  links, and cannot change the owner of a file.
+  links, cannot change the owner of a file, and does not serve files with names that are not UTF-8, which .NET cannot open.
+- SFTP paths are strings with lone surrogates for the bytes that are not UTF-8 (`SftpPath`), where Rust has a type of its own.
 - The time to log in is a property of `SshProxy` and `SshServer`, not of `ServerConfig`; when it runs out, the proxy fails with a
   `TimeoutException`. The Rust test server is only code of the tests, and has none.
 - `AsciicastRecorder` writes to a `Stream`, where Rust returns the writer.

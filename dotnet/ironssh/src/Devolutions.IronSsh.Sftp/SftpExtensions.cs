@@ -41,8 +41,8 @@ public abstract record SftpExtendedRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(From);
-            writer.WriteSshString(To);
+            writer.WriteSshPath(From);
+            writer.WriteSshPath(To);
         }
     }
 
@@ -52,7 +52,7 @@ public abstract record SftpExtendedRequest
     {
         public override string ExtensionName => SftpExtensions.Statvfs;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>The same for an open file.</summary>
@@ -72,8 +72,8 @@ public abstract record SftpExtendedRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Existing);
-            writer.WriteSshString(New);
+            writer.WriteSshPath(Existing);
+            writer.WriteSshPath(New);
         }
     }
 
@@ -94,7 +94,7 @@ public abstract record SftpExtendedRequest
 
         private protected override void WriteFields(WireWriter writer)
         {
-            writer.WriteSshString(Path);
+            writer.WriteSshPath(Path);
             Attributes.Write(writer);
         }
     }
@@ -116,7 +116,7 @@ public abstract record SftpExtendedRequest
     {
         public override string ExtensionName => SftpExtensions.ExpandPath;
 
-        private protected override void WriteFields(WireWriter writer) => writer.WriteSshString(Path);
+        private protected override void WriteFields(WireWriter writer) => writer.WriteSshPath(Path);
     }
 
     /// <summary>
@@ -160,14 +160,14 @@ public abstract record SftpExtendedRequest
         var reader = new WireReader(request.Data);
         return request.Name switch
         {
-            SftpExtensions.PosixRename => new PosixRename(reader.ReadSshText(), reader.ReadSshText()),
-            SftpExtensions.Statvfs => new Statvfs(reader.ReadSshText()),
+            SftpExtensions.PosixRename => new PosixRename(reader.ReadSshPath(), reader.ReadSshPath()),
+            SftpExtensions.Statvfs => new Statvfs(reader.ReadSshPath()),
             SftpExtensions.Fstatvfs => new Fstatvfs(reader.ReadSshBytes().ToArray()),
-            SftpExtensions.Hardlink => new Hardlink(reader.ReadSshText(), reader.ReadSshText()),
+            SftpExtensions.Hardlink => new Hardlink(reader.ReadSshPath(), reader.ReadSshPath()),
             SftpExtensions.Fsync => new Fsync(reader.ReadSshBytes().ToArray()),
-            SftpExtensions.Lsetstat => new Lsetstat(reader.ReadSshText(), SftpAttributes.Read(ref reader)),
+            SftpExtensions.Lsetstat => new Lsetstat(reader.ReadSshPath(), SftpAttributes.Read(ref reader)),
             SftpExtensions.Limits => new Limits(),
-            SftpExtensions.ExpandPath => new ExpandPath(reader.ReadSshText()),
+            SftpExtensions.ExpandPath => new ExpandPath(reader.ReadSshPath()),
             SftpExtensions.CopyData => new CopyData(
                 reader.ReadSshBytes().ToArray(),
                 reader.ReadUInt64BigEndian(),

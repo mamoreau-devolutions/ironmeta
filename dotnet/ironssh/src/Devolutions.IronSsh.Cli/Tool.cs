@@ -311,7 +311,7 @@ internal sealed partial class Tool
             var time = entry.Attributes.Times is { } times
                 ? DateTimeOffset.FromUnixTimeSeconds(times.Modified).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
                 : "";
-            await PrintAsync($"{kind} {entry.Attributes.Size,12} {time,16} {entry.FileName}");
+            await PrintAsync($"{kind} {entry.Attributes.Size,12} {time,16} {entry.DisplayName}");
         }
     }
 

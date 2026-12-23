@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use futures_util::lock::Mutex;
 use ironssh_async::{
     AuthMethodKind, Channel, ChannelEvent, ChannelWriter, Client, Config, Credentials, FileAttributes, HostKeyPolicy,
-    KerberosSettings, SftpClient, UserKey,
+    KerberosSettings, SftpClient, SftpPath, UserKey,
 };
 use wasm_bindgen::prelude::*;
 
@@ -516,7 +516,18 @@ fn attributes_object(attrs: &FileAttributes) -> js_sys::Object {
     object
 }
 
+/// A path of the page, as text or as bytes.
+fn path_of(path: &JsValue) -> Result<SftpPath, JsValue> {
+    if let Some(text) = path.as_string() {
+        return Ok(text.into());
+    }
+    path.dyn_ref::<js_sys::Uint8Array>()
+        .map(|bytes| bytes.to_vec().into())
+        .ok_or_else(|| js_sys::TypeError::new("a path is a string or a Uint8Array").into())
+}
+
 /// An SFTP session. Paths are the server's (`/home/user/file`, or relative to the login directory).
+/// They are strings, or for a name that is not UTF-8 a `Uint8Array` with its bytes.
 #[wasm_bindgen]
 pub struct SftpSession {
     sftp: SftpClient,
@@ -526,23 +537,40 @@ pub struct SftpSession {
 impl SftpSession {
     /// A whole file.
     #[wasm_bindgen(js_name = readFile)]
-    pub async fn read_file(&self, path: String) -> Result<Vec<u8>, JsValue> {
-        self.sftp.read_file(&path).await.map_err(js_error)
+    pub async fn read_file(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<Vec<u8>, JsValue> {
+        self.sftp.read_file(path_of(&path)?).await.map_err(js_error)
     }
 
     /// Creates or replaces a file.
     #[wasm_bindgen(js_name = writeFile)]
-    pub async fn write_file(&self, path: String, data: Vec<u8>) -> Result<(), JsValue> {
-        self.sftp.write_file(&path, &data).await.map_err(js_error)
+    pub async fn write_file(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+        data: Vec<u8>,
+    ) -> Result<(), JsValue> {
+        self.sftp.write_file(path_of(&path)?, &data).await.map_err(js_error)
     }
 
     /// The entries of a directory: objects with `name`, `longname` and the attributes of [`stat`](Self::stat).
-    pub async fn list(&self, path: String) -> Result<js_sys::Array, JsValue> {
-        let entries = self.sftp.read_dir(&path).await.map_err(js_error)?;
+    /// `nameBytes` has the bytes of the name: those of a name that is not UTF-8 are escaped in `name`.
+    pub async fn list(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<js_sys::Array, JsValue> {
+        let entries = self.sftp.read_dir(path_of(&path)?).await.map_err(js_error)?;
         let list = js_sys::Array::new();
         for entry in entries {
             let object = attributes_object(&entry.attrs);
-            let _ = js_sys::Reflect::set(&object, &JsValue::from_str("name"), &JsValue::from_str(&entry.filename));
+            let _ = js_sys::Reflect::set(
+                &object,
+                &JsValue::from_str("name"),
+                &JsValue::from_str(&entry.filename.to_string()),
+            );
+            let bytes = js_sys::Uint8Array::from(entry.filename.as_bytes());
+            let _ = js_sys::Reflect::set(&object, &JsValue::from_str("nameBytes"), &bytes);
             let _ = js_sys::Reflect::set(
                 &object,
                 &JsValue::from_str("longname"),
@@ -554,30 +582,54 @@ impl SftpSession {
     }
 
     /// The attributes of `path`, following links: `size`, `permissions`, `mtime`, `isDirectory`, ...
-    pub async fn stat(&self, path: String) -> Result<js_sys::Object, JsValue> {
-        let attrs = self.sftp.stat(&path).await.map_err(js_error)?;
+    pub async fn stat(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<js_sys::Object, JsValue> {
+        let attrs = self.sftp.stat(path_of(&path)?).await.map_err(js_error)?;
         Ok(attributes_object(&attrs))
     }
 
-    /// The canonical absolute form of `path` (`.` gives the login directory).
-    pub async fn realpath(&self, path: String) -> Result<String, JsValue> {
-        self.sftp.realpath(&path).await.map_err(js_error)
+    /// The canonical absolute form of `path` (`.` gives the login directory): its bytes when it is not UTF-8.
+    #[wasm_bindgen(unchecked_return_type = "string | Uint8Array")]
+    pub async fn realpath(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let path = self.sftp.realpath(path_of(&path)?).await.map_err(js_error)?;
+        Ok(match path.to_str() {
+            Some(text) => JsValue::from_str(text),
+            None => js_sys::Uint8Array::from(path.as_bytes()).into(),
+        })
     }
 
-    pub async fn mkdir(&self, path: String) -> Result<(), JsValue> {
-        self.sftp.mkdir(&path).await.map_err(js_error)
+    pub async fn mkdir(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<(), JsValue> {
+        self.sftp.mkdir(path_of(&path)?).await.map_err(js_error)
     }
 
-    pub async fn rmdir(&self, path: String) -> Result<(), JsValue> {
-        self.sftp.rmdir(&path).await.map_err(js_error)
+    pub async fn rmdir(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<(), JsValue> {
+        self.sftp.rmdir(path_of(&path)?).await.map_err(js_error)
     }
 
     /// Removes a file.
-    pub async fn remove(&self, path: String) -> Result<(), JsValue> {
-        self.sftp.remove(&path).await.map_err(js_error)
+    pub async fn remove(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] path: JsValue,
+    ) -> Result<(), JsValue> {
+        self.sftp.remove(path_of(&path)?).await.map_err(js_error)
     }
 
-    pub async fn rename(&self, from: String, to: String) -> Result<(), JsValue> {
-        self.sftp.rename(&from, &to).await.map_err(js_error)
+    pub async fn rename(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] from: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] to: JsValue,
+    ) -> Result<(), JsValue> {
+        self.sftp.rename(path_of(&from)?, path_of(&to)?).await.map_err(js_error)
     }
 }

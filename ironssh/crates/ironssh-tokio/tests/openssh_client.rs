@@ -585,7 +585,11 @@ async fn sftp_with_openssh() {
     openssh.sftp("rm /dir/renamed.bin\nrmdir /dir\n").await;
     let fs = openssh.fs.lock().unwrap();
     let nodes = fs.as_ref().unwrap().nodes();
-    assert!(!nodes.contains_key("/dir"), "{:?}", nodes.keys().collect::<Vec<_>>());
+    assert!(
+        !nodes.contains_key(b"/dir".as_slice()),
+        "{:?}",
+        nodes.keys().collect::<Vec<_>>()
+    );
 }
 
 /// Each file and directory under `path`, by relative name: its mode, modification time and contents.
@@ -921,7 +925,7 @@ async fn through_the_proxy_with_openssh() {
     drop(log);
     let fs = openssh.fs.lock().unwrap();
     let nodes = fs.as_ref().unwrap().nodes();
-    assert!(nodes.contains_key("/protected/x.txt") && !nodes.contains_key("/free.txt"));
+    assert!(nodes.contains_key(b"/protected/x.txt".as_slice()) && !nodes.contains_key(b"/free.txt".as_slice()));
 }
 
 /// A host certificate signed by `ssh-keygen -h`, served by the test server and trusted by OpenSSH's client
