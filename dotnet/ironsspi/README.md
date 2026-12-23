@@ -40,7 +40,7 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | User-to-user Kerberos | done | done, with the account of the service and its KDC |
 | CredSSP, with a password or no account | done | done |
 | CredSSP, with a smart card | done | refused |
-| PKU2U | planned | planned |
+| PKU2U | not decided | not decided |
 
 What is not there is a `NotSupportedException` when the context is created, such as delegation with the port.
 
@@ -170,6 +170,8 @@ network. It is no domain controller: it has AES with HMAC-SHA-1 only, one realm,
 
 Not decided yet:
 
+- PKU2U. That of Windows has no elliptic curves, unlike its Kerberos, but only finite-field Diffie-Hellman with groups of 1024
+  and 2048 bits, for which .NET has no class.
 - Remote Credential Guard: CredSSP that gives the server tickets instead of the password.
 - DPAPI-NG (`crates/dpapi*`), which `Devolutions.IronMeta.Security` has.
 - Kerberos through the server (IAKERB), for a client that reaches no KDC.
