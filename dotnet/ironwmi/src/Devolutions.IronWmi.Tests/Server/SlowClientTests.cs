@@ -46,6 +46,7 @@ public sealed class SlowClientTests : IDisposable
     public async Task GetsTheLastAnswer(bool useTls, Ending ending)
     {
         var service = new ScriptedService((_, _) => Task.FromResult(new string('x', AnswerSize)));
+        var clock = new ManualClock();
         await using var server = new TestServer(service, new WinRmServerOptions
         {
             Accounts = TestServer.Options().Accounts,
@@ -54,7 +55,8 @@ public sealed class SlowClientTests : IDisposable
             AllowUnencrypted = true,
             Certificate = useTls ? _certificates.IssueServer() : null,
             RequestsPerConnection = ending == Ending.LastRequest ? 1 : null,
-            IdleTimeout = ending == Ending.TimeLimit ? TimeSpan.FromSeconds(3) : TimeSpan.FromMinutes(1),
+            IdleTimeout = WinRmServerOptions.DefaultIdleTimeout,
+            TimeProvider = clock,
         });
         using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = 4096 };
         await socket.ConnectAsync(IPAddress.Loopback, server.Port);
@@ -88,7 +90,18 @@ public sealed class SlowClientTests : IDisposable
                 if (answer.Length > pause)
                 {
                     pause = int.MaxValue;
-                    await Task.Delay(TimeSpan.FromSeconds(4));
+
+                    // One for the handshake, the request, each part of the answer with its head, and the next request.
+                    var timers = (useTls ? 1 : 0) + 1 + (AnswerSize / ServerConnection.WriteSize) + 1 + 1;
+                    for (var i = 0; i < timers; i++)
+                    {
+                        await clock.TimerAsync();
+                    }
+
+                    clock.Advance(WinRmServerOptions.DefaultIdleTimeout);
+
+                    // For the server to go as far as it does before the client has read the rest.
+                    await Task.Delay(200);
                 }
             }
         }

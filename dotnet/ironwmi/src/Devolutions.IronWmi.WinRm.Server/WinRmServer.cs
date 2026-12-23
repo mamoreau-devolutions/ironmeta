@@ -150,9 +150,9 @@ public sealed class WinRmServer
 
     private async Task<TlsStream> AcceptTlsAsync(Stream inner, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var idle = Options.StartIdleTimeout();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, idle.Token);
         await using var closing = timeout.Token.Register(inner.Dispose).ConfigureAwait(false);
-        timeout.CancelAfter(Options.IdleTimeout ?? Timeout.InfiniteTimeSpan);
         var tls = new TlsStream(inner);
         try
         {

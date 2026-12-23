@@ -91,7 +91,7 @@ public sealed class WinRmServerOptions
     /// </remarks>
     public bool RobustConnections { get; init; }
 
-    /// <summary>The clock of <see cref="RobustConnections"/>.</summary>
+    /// <summary>The clock of <see cref="IdleTimeout"/> and <see cref="RobustConnections"/>.</summary>
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
 
     /// <summary>The largest request body, in bytes.</summary>
@@ -102,6 +102,9 @@ public sealed class WinRmServerOptions
     /// broke. Called concurrently.
     /// </summary>
     public Action<Exception>? OnFailure { get; init; }
+
+    /// <summary>Canceled when the client had its <see cref="IdleTimeout"/>, from now on.</summary>
+    internal CancellationTokenSource StartIdleTimeout() => IdleTimeout is { } idle ? new(idle, TimeProvider) : new();
 
     internal void Validate()
     {

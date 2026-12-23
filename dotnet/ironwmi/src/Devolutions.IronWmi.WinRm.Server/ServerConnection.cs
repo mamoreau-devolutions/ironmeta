@@ -16,7 +16,7 @@ internal sealed class ServerConnection : IDisposable
     private const string Kerberos = "Kerberos";
 
     /// <summary>The octets of an answer that the client must take within the idle timeout.</summary>
-    private const int WriteSize = 64 * 1024;
+    internal const int WriteSize = 64 * 1024;
 
     /// <summary>The largest <c>Identify</c> read of a client that is not authenticated.</summary>
     private const int MaxIdentify = 16 * 1024;
@@ -119,8 +119,8 @@ internal sealed class ServerConnection : IDisposable
 
     private async ValueTask<HttpRequest?> ReadAsync()
     {
-        using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop);
-        idle.CancelAfter(_options.IdleTimeout ?? Timeout.InfiniteTimeSpan);
+        using var timeout = _options.StartIdleTimeout();
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop, timeout.Token);
         try
         {
             return await _reader.ReadAsync(idle.Token).ConfigureAwait(false);
@@ -705,11 +705,11 @@ internal sealed class ServerConnection : IDisposable
     /// <summary>A write that the client must take in time: the connection, and what the session holds, would stay for ever.</summary>
     private async ValueTask WithinIdleTimeoutAsync(Func<CancellationToken, Task> write)
     {
-        using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop);
+        using var timeout = _options.StartIdleTimeout();
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop, timeout.Token);
 
         // Some streams do not cancel their writes.
         await using var closing = idle.Token.Register(_stream.Dispose).ConfigureAwait(false);
-        idle.CancelAfter(_options.IdleTimeout ?? Timeout.InfiniteTimeSpan);
         try
         {
             await write(idle.Token).ConfigureAwait(false);

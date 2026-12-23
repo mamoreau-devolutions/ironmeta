@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Threading.Channels;
@@ -49,6 +48,9 @@ public class RobustConnectionTests
             Certificate = way == Way.Https ? Context : null,
             RobustConnections = isRobust,
             TimeProvider = clock ?? TimeProvider.System,
+
+            // Not among the timers that the tests wait for.
+            IdleTimeout = clock is null ? WinRmServerOptions.DefaultIdleTimeout : null,
         };
 
     private static WinRmOptions ClientOptions(Way way, TestServer server, LossyNetwork network) => server.Client() with
@@ -378,52 +380,6 @@ public class RobustConnectionTests
 
             Interlocked.Add(ref _now, dueTime.Ticks);
             return System.CreateTimer(callback, state, TimeSpan.Zero, period);
-        }
-    }
-
-    /// <summary>Its timers end when the test says.</summary>
-    private sealed class ManualClock : TimeProvider
-    {
-        private readonly ConcurrentDictionary<ManualTimer, bool> _timers = new();
-        private readonly SemaphoreSlim _created = new(0);
-        private TimeSpan _now;
-
-        /// <summary>Waits for one more timer.</summary>
-        public async Task TimerAsync() => Assert.True(await _created.WaitAsync(Limit));
-
-        public void Advance(TimeSpan time)
-        {
-            _now += time;
-            foreach (var timer in _timers.Keys.Where(t => t.Due <= _now))
-            {
-                _timers.TryRemove(timer, out _);
-                timer.Run();
-            }
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var timer = new ManualTimer(this, () => callback(state), _now + dueTime);
-            _timers.TryAdd(timer, true);
-            _created.Release();
-            return timer;
-        }
-
-        private sealed class ManualTimer(ManualClock clock, Action run, TimeSpan due) : ITimer
-        {
-            public TimeSpan Due => due;
-
-            public void Run() => run();
-
-            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
-
-            public void Dispose() => clock._timers.TryRemove(this, out _);
-
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
         }
     }
 }
