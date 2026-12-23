@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using Devolutions.IronPosh.Proxy;
 using Devolutions.IronPosh.Psrp;
@@ -162,8 +163,7 @@ public class ProxyTests
             await using (filter)
             {
                 await Assert.ThrowsAsync<PsrpException>(() => send(filter));
-                await Task.Delay(50);
-                Assert.Equal(expected, seen);
+                await AssertSeenAsync(expected, seen);
             }
         }
     }
@@ -182,8 +182,30 @@ public class ProxyTests
             var message = new PsrpMessage(
                 PsrpDestination.Server, PsrpMessageType.CreatePipeline, s_pool, s_pipeline, System.Text.Encoding.UTF8.GetBytes(twice));
             await CreateAsync(filter, s_pipeline, [.. s_fragmenter.Fragment(message)]);
-            await Task.Delay(50);
-            Assert.Equal(["good"], seen);
+            await AssertSeenAsync(["good"], seen);
+        }
+    }
+
+    /// <summary>Waits for what is expected, which starts on another thread, and a little more for what is not.</summary>
+    private static async Task AssertSeenAsync(string[] expected, List<string> seen)
+    {
+        for (var watch = Stopwatch.StartNew(); Count() < expected.Length && watch.Elapsed < TimeSpan.FromSeconds(20);)
+        {
+            await Task.Delay(10);
+        }
+
+        await Task.Delay(50);
+        lock (seen)
+        {
+            Assert.Equal(expected, seen);
+        }
+
+        int Count()
+        {
+            lock (seen)
+            {
+                return seen.Count;
+            }
         }
     }
 

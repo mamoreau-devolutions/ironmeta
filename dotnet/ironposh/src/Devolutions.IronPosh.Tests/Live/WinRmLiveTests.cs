@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.WinRm;
@@ -16,6 +17,8 @@ namespace Devolutions.IronPosh.Tests.Live;
 /// trusted by; <c>IRONPOSH_TEST_CONFIGURATION</c>, a configuration besides that of Windows PowerShell, such as
 /// <c>PowerShell.7</c>; and <c>IRONPOSH_TEST_SILENCE</c>, for how many seconds a command says nothing.
 /// </summary>
+// The KDC may be a proxy, which needs the HTTP client that some tests replace.
+[Collection(NativeHttpTests.Name)]
 public class WinRmLiveTests
 {
     internal static string Variable(string name)

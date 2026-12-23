@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Authentication;
 using System.Security.Cryptography;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.Tests.Samples;
 using Devolutions.IronPosh.WinRm;
@@ -13,6 +14,8 @@ namespace Devolutions.IronPosh.Tests.Live;
 
 /// <summary>What applications do with a Windows server, with the samples; the variables are those of
 /// <see cref="WinRmLiveTests"/>.</summary>
+// The KDC may be a proxy, which needs the HTTP client that some tests replace.
+[Collection(NativeHttpTests.Name)]
 public class ApplicationLiveTests
 {
     private static WinRmOptions Connection(WinRmAuthentication authentication, int connections = 1)

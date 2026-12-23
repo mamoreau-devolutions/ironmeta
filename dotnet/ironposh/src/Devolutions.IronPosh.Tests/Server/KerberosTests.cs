@@ -13,6 +13,7 @@ using Xunit;
 namespace Devolutions.IronPosh.Tests.Server;
 
 /// <summary>Kerberos clients of the server and the proxy, with the tickets of a KDC on this computer.</summary>
+[Collection(NativeHttpTests.Name)]
 public class KerberosTests
 {
     private const string OtherRealm = "OTHER.COM";
@@ -36,7 +37,7 @@ public class KerberosTests
             Connection = options.Connection with
             {
                 Credential = TestKdc.Client,
-                KdcUrl = kdc.Url,
+                KdcUrl = kdc.MemoryUrl,
                 TlsOptions = new() { TrustServerCertificate = true },
             },
         });
