@@ -102,11 +102,7 @@ fn test_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> Server {
 /// Starts the test server in memory, with TLS when `tls` is given; returns its plain and LDAPS ports.
 async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
     let server = test_server(tls);
-    let plain = Listener::bind();
-    let ldaps = Listener::bind();
-    let ports = (plain.port(), ldaps.port());
-    serve(server, plain, ldaps);
-    ports
+    memory::serve(server)
 }
 
 /// The names of the operations the filter saw, in order.
@@ -158,19 +154,6 @@ async fn start_proxy(config: ProxyConfig, ldaps: bool) -> (u16, Seen) {
         }
     });
     (port, seen)
-}
-
-/// Serves the connections to two listeners, the second with LDAPS.
-fn serve(server: Server, mut plain: Listener, mut ldaps: Listener) {
-    tokio::spawn(async move {
-        loop {
-            let server = server.clone();
-            tokio::select! {
-                stream = plain.accept() => tokio::spawn(async move { server.serve(stream).await }),
-                stream = ldaps.accept() => tokio::spawn(async move { server.serve_ldaps(stream).await }),
-            };
-        }
-    });
 }
 
 fn simple() -> Auth {
@@ -1460,11 +1443,7 @@ async fn server_checks_channel_binding() {
                 ..ServerConfig::default()
             };
             let server = Server::new(directory, config).with_tls(chain, key, None).unwrap();
-            let plain = Listener::bind();
-            let ldaps = Listener::bind();
-            let ports = (plain.port(), ldaps.port());
-            serve(server, plain, ldaps);
-            ports
+            memory::serve(server)
         }
     };
     let credentials = Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm);

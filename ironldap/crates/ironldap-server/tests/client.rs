@@ -3,7 +3,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-mod common;
+#[path = "common/memory.rs"]
+mod memory;
 
 use ironldap_connector::{Credentials, SspiPackage};
 use ironldap_pdu::{
@@ -11,7 +12,7 @@ use ironldap_pdu::{
     PartialAttribute, ResultCode, SearchRequest, SearchScope,
 };
 use ironldap_server::{Directory, Server, ServerConfig};
-use ironldap_tokio::{Auth, Client, ClientConfig};
+use ironldap_tokio::{Auth, Client};
 
 const BASE: &str = "DC=example,DC=com";
 const ADMIN: &str = "CN=Admin,CN=Users,DC=example,DC=com";
@@ -55,17 +56,14 @@ fn directory() -> Directory {
 
 async fn start(config: ServerConfig) -> (Server, u16) {
     let server = Server::new(directory(), config);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let listening = server.clone();
-    tokio::spawn(async move { listening.listen(listener).await });
+    let (port, _) = memory::serve(server.clone());
     (server, port)
 }
 
 async fn connect(port: u16, auth: Auth) -> ironldap_tokio::Result<Client> {
-    let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(auth);
+    let mut config = memory::client_config(port).with_auth(auth);
     config.allow_cleartext_password = true;
-    common::connect(&config).await
+    Client::connect(&config).await
 }
 
 fn admin() -> Auth {
@@ -1576,8 +1574,8 @@ async fn clear_bytes_after_a_sealed_bind() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let (_server, port) = start(ServerConfig::default()).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let through = listener.local_addr().unwrap().port();
+    let mut listener = memory::Listener::bind();
+    let through = listener.port();
     let who_am_i = |id: u32, identity: Vec<u8>| {
         let response = ExtendedResponse {
             result: LdapResult::success(),
@@ -1587,10 +1585,10 @@ async fn clear_bytes_after_a_sealed_bind() {
         encode_vec(&LdapMessage::new(id, ProtocolOp::ExtendedResponse(response))).unwrap()
     };
     tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
-        let server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let (mut from_client, mut to_client) = client.into_split();
-        let (mut from_server, mut to_server) = server.into_split();
+        let client = listener.accept().await;
+        let server = memory::connect(port).unwrap();
+        let (mut from_client, mut to_client) = tokio::io::split(client);
+        let (mut from_server, mut to_server) = tokio::io::split(server);
         tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
         let mut buffer = Vec::new();
         loop {
@@ -1745,6 +1743,7 @@ async fn passwords_with_other_changes() {
 #[tokio::test]
 async fn dynamic_objects() {
     use ironldap_pdu::AddRequest;
+    use ironldap_pdu::ad::DirSyncFlags;
 
     let (_server, port) = start(ServerConfig::default()).await;
     let client = connect(port, admin()).await.unwrap();
@@ -1774,6 +1773,18 @@ async fn dynamic_objects() {
     // Constructed: not among all the attributes, and the expiry stays hidden.
     let all = read(&[]).await;
     assert!(all.attribute("entryTTL").is_none() && all.attribute("msDS-Entry-Time-To-Die").is_none());
+    let changes = SearchRequest::new(
+        BASE,
+        SearchScope::WholeSubtree,
+        Filter::eq("objectClass", "dynamicObject"),
+    );
+    let (changes, _) = client
+        .dirsync(changes, DirSyncFlags::empty(), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].attribute("objectClass").is_some());
+    assert!(changes[0].attribute("msDS-Entry-Time-To-Die").is_none());
 
     assert_eq!(client.ttl_refresh(&dn, 2000).await.unwrap(), 2000);
     assert!((1990..=2000).contains(&ttl(&read(&["entryTTL"]).await)));
@@ -1804,10 +1815,7 @@ async fn dynamic_objects_expire() {
     use ironldap_pdu::AddRequest;
 
     let server = Server::new(directory().with_dynamic_object_min_ttl(1), ServerConfig::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let listening = server.clone();
-    tokio::spawn(async move { listening.listen(listener).await });
+    let (port, _) = memory::serve(server.clone());
     let client = connect(port, admin()).await.unwrap();
     let dynamic = format!("CN=Dynamic,{BASE}");
     let add = |dn: String, classes: &'static [&'static str], ttl: Option<&'static str>| {
@@ -2494,7 +2502,7 @@ async fn receive_buffer_limits() {
     );
     assert!(bound.request(compare(11 * 1024 * 1024), Vec::new()).await.is_err());
 
-    let mut garbage = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut garbage = memory::connect(port).unwrap();
     garbage.write_all(&[0; 64]).await.unwrap();
     let mut read = [0; 16];
     let n = tokio::time::timeout(std::time::Duration::from_secs(10), garbage.read(&mut read))

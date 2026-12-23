@@ -3,12 +3,13 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-mod common;
+#[path = "common/memory.rs"]
+mod memory;
 
 use ironldap_connector::{Credentials, SspiPackage};
 use ironldap_pdu::{BindRequest, ProtocolOp, ResultCode};
 use ironldap_server::{Directory, Server, ServerConfig};
-use ironldap_tokio::{Auth, ClientCertificate, ClientConfig, TlsMode};
+use ironldap_tokio::{Auth, Client, ClientCertificate, ClientConfig, TlsMode};
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
 use picky::signature::SignatureAlgorithm;
@@ -84,20 +85,12 @@ async fn start() -> (Pki, u16, u16) {
     let server = Server::new(directory, ServerConfig::default())
         .with_tls(pki.server_chain.clone(), pki.server_key.clone(), Some(pki.ca.clone()))
         .unwrap();
-    let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ldaps = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ports = (plain.local_addr().unwrap().port(), ldaps.local_addr().unwrap().port());
-    let other = server.clone();
-    tokio::spawn(async move { server.listen(plain).await });
-    tokio::spawn(async move { other.listen_ldaps(ldaps).await });
-    (pki, ports.0, ports.1)
+    let (plain, ldaps) = memory::serve(server);
+    (pki, plain, ldaps)
 }
 
 fn config(ca: &[u8], port: u16, tls: TlsMode, auth: Auth) -> ClientConfig {
-    let mut config = ClientConfig::new("127.0.0.1")
-        .with_port(port)
-        .with_tls(tls)
-        .with_auth(auth);
+    let mut config = memory::client_config(port).with_tls(tls).with_auth(auth);
     config.tls_options.server_name = Some(String::from("localhost"));
     config.tls_options.ca_certificate = Some(ca.to_vec());
     config
@@ -126,7 +119,7 @@ async fn tls() {
     for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
         let sicily = Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
         for auth in [simple(), ntlm(), sicily] {
-            let client = common::connect(&config(&pki.ca, port, mode, auth)).await.unwrap();
+            let client = Client::connect(&config(&pki.ca, port, mode, auth)).await.unwrap();
             assert!(client.is_tls());
             assert!(!client.has_sasl_layer(), "TLS protects the connection");
             assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{mode:?}");
@@ -136,8 +129,42 @@ async fn tls() {
 
     // The server's certificate must chain to a trusted CA.
     let other = certificates();
-    let error = common::connect(&config(&other.ca, ldaps, TlsMode::Ldaps, simple())).await;
+    let error = Client::connect(&config(&other.ca, ldaps, TlsMode::Ldaps, simple())).await;
     assert!(error.is_err());
+}
+
+/// The application decides on the certificate: it can trust one that is not valid, or refuse one that is.
+#[tokio::test]
+async fn certificate_check() {
+    use std::sync::{Arc, Mutex};
+
+    use ironldap_tokio::{CertificateCheck, PresentedCertificate};
+
+    let (pki, plain, ldaps) = start().await;
+    let other = certificates();
+    for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
+        for (ca, is_valid) in [(Some(&pki.ca), true), (Some(&other.ca), false), (None, false)] {
+            for accepts in [true, false] {
+                let mut config = config(&pki.ca, port, mode, simple());
+                config.tls_options.ca_certificate = ca.cloned();
+                config.tls_options.exclude_system_roots = true;
+                // The check goes first.
+                config.tls_options.trust_server_certificate = true;
+                let seen = Arc::new(Mutex::new(Vec::<PresentedCertificate>::new()));
+                let shared = Arc::clone(&seen);
+                config.tls_options.certificate_check = Some(CertificateCheck::new(move |presented| {
+                    shared.lock().unwrap().push(presented.clone());
+                    accepts
+                }));
+                let result = Client::connect(&config).await;
+                assert_eq!(result.is_ok(), accepts, "{mode:?}, {is_valid}");
+                let seen = seen.lock().unwrap();
+                let presented = seen.last().unwrap();
+                assert_eq!(presented.chain, pki.server_chain);
+                assert_eq!(presented.error.is_none(), is_valid, "{:?}", presented.error);
+            }
+        }
+    }
 }
 
 /// SASL `EXTERNAL` with a client certificate, over StartTLS and LDAPS.
@@ -153,7 +180,7 @@ async fn external_bind() {
         config
     };
     for (port, mode) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
-        let client = common::connect(&with_certificate(port, mode, external(None)))
+        let client = Client::connect(&with_certificate(port, mode, external(None)))
             .await
             .unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{mode:?}");
@@ -161,11 +188,11 @@ async fn external_bind() {
     }
 
     let authorized = format!("dn:{ADMIN}");
-    let client = common::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some(&authorized))))
+    let client = Client::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some(&authorized))))
         .await
         .unwrap();
     client.unbind().unwrap();
-    let error = common::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some("dn:CN=Other"))))
+    let error = Client::connect(&with_certificate(ldaps, TlsMode::Ldaps, external(Some("dn:CN=Other"))))
         .await
         .unwrap_err();
     assert_eq!(
@@ -175,7 +202,7 @@ async fn external_bind() {
     );
 
     // Without a certificate (the client refuses this itself, so the bind goes out as a plain request).
-    let client = common::connect(&config(&pki.ca, ldaps, TlsMode::Ldaps, Auth::Anonymous))
+    let client = Client::connect(&config(&pki.ca, ldaps, TlsMode::Ldaps, Auth::Anonymous))
         .await
         .unwrap();
     let bind = ProtocolOp::BindRequest(BindRequest::sasl("EXTERNAL", None));

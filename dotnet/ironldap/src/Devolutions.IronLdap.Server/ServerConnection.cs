@@ -327,6 +327,14 @@ internal sealed partial class ServerConnection : IAsyncDisposable
             throw new LdapResultException("operation", referral);
         }
 
+        // RFC 3296 section 5.6.2: nor can this server move an entry to another one.
+        if (!message.Controls.Any(c => c.Is<ManageDsaIt>())
+            && message.ProtocolOp is ModifyDnRequest { NewSuperior: { } superior }
+            && _server.Access(directory => Referrals.Find(directory, superior)) is not null)
+        {
+            throw Failure(ResultCode.AffectsMultipleDsas, "the new superior is held by another server");
+        }
+
         if (message.ProtocolOp is AddRequest or ModifyRequest
             && message.Controls.Find<VerifyName>() is { } verify
             && !Options.GlobalCatalogs.Contains(verify.ServerName, StringComparer.OrdinalIgnoreCase))

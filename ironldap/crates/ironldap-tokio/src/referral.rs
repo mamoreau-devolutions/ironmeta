@@ -7,6 +7,8 @@
 //!
 //! [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 
+use core::future::Future;
+use core::pin::Pin;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -18,6 +20,9 @@ use crate::{Client, ClientConfig, DomainControllerLocator, Error, Response, Resu
 /// Maps the host and port of a referral URL to the address to connect to (split DNS, test labs).
 pub type AddressMap = Arc<dyn Fn(&str, u16) -> (String, u16) + Send + Sync>;
 
+type Configuring = Pin<Box<dyn Future<Output = Result<ClientConfig>> + Send>>;
+type Configure = Box<dyn Fn(LdapUrl, ClientConfig) -> Configuring + Send + Sync>;
+
 /// What a connection is reused for: the address, port and TLS mode, and the name the server's certificate was checked
 /// for. Two hosts of referrals can map to one address, and a certificate for the first says nothing of the second.
 type ConnectionKey = (String, u16, TlsMode, Option<String>);
@@ -27,12 +32,14 @@ type ConnectionKey = (String, u16, TlsMode, Option<String>);
 /// Followed connections use the template's authentication and TLS options. A URL's `ldaps` scheme gives LDAPS;
 /// `ldap` keeps the template's mode, StartTLS when the template uses LDAPS, so following never drops TLS. For
 /// Kerberos, the SPN comes from each server's rootDSE unless the template's credentials set one, which then
-/// applies to every server.
+/// applies to every server. The URLs come from a server: [`ReferralFollower::with_configure`] chooses which get the
+/// credentials.
 pub struct ReferralFollower {
     template: ClientConfig,
     hop_limit: usize,
     address_map: Option<AddressMap>,
     locator: Option<DomainControllerLocator>,
+    configure: Option<Configure>,
     clients: Mutex<HashMap<ConnectionKey, Client>>,
 }
 
@@ -69,6 +76,7 @@ impl ReferralFollower {
             hop_limit: 5,
             address_map: None,
             locator: None,
+            configure: None,
             clients: Mutex::new(HashMap::new()),
         }
     }
@@ -96,7 +104,19 @@ impl ReferralFollower {
         self
     }
 
-    /// The configuration of a connection to `url`.
+    /// Completes the configuration of each new connection: credentials for this server, a connector with a token for
+    /// it. The URL comes from a server: `configure` can also refuse it, with an error, so that no credentials go there.
+    #[must_use]
+    pub fn with_configure<F, C>(mut self, configure: F) -> Self
+    where
+        F: Fn(LdapUrl, ClientConfig) -> C + Send + Sync + 'static,
+        C: Future<Output = Result<ClientConfig>> + Send + 'static,
+    {
+        self.configure = Some(Box::new(move |url, config| Box::pin(configure(url, config))));
+        self
+    }
+
+    /// The configuration of a connection to `url`, before [`ReferralFollower::with_configure`].
     pub fn config_for(&self, url: &LdapUrl) -> ClientConfig {
         let mut config = self.template.clone();
         config.tls = match (url.secure, self.template.tls) {
@@ -129,7 +149,7 @@ impl ReferralFollower {
                 extension.name
             )));
         }
-        let config = self.config_for(url);
+        let mut config = self.config_for(url);
         let server_name = config.tls_options.server_name.as_deref().map(str::to_ascii_lowercase);
         let key = (config.host.to_ascii_lowercase(), config.port(), config.tls, server_name);
         let mut clients = self.clients.lock().await;
@@ -137,6 +157,9 @@ impl ReferralFollower {
             && !client.is_closed()
         {
             return Ok(client.clone());
+        }
+        if let Some(configure) = &self.configure {
+            config = configure(url.clone(), config).await?;
         }
         let client = self.connect_new(url, &config).await?;
         clients.insert(key, client.clone());

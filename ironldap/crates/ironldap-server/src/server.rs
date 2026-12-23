@@ -740,6 +740,21 @@ impl Connection<'_> {
                 None => Vec::new(),
             };
         }
+        // RFC 3296 5.6.2: nor can this server move an entry to another one.
+        if !manage
+            && let ProtocolOp::ModifyDnRequest(request) = &message.protocol_op
+            && let Some(superior) = &request.new_superior
+            && self.server.read(|d| referral(d, superior)).is_some()
+        {
+            let result = LdapResult::new(
+                ResultCode::AFFECTS_MULTIPLE_DSAS,
+                "the new superior is held by another server",
+            );
+            return match response_op(&message.protocol_op, result) {
+                Some(op) => reply(id, op),
+                None => Vec::new(),
+            };
+        }
         if matches!(
             message.protocol_op,
             ProtocolOp::AddRequest(_) | ProtocolOp::ModifyRequest(_)
@@ -1913,6 +1928,7 @@ impl Connection<'_> {
         };
         let wanted = |name: &str| {
             !name.eq_ignore_ascii_case(PASSWORD_ATTRIBUTE)
+                && !name.eq_ignore_ascii_case(TIME_TO_DIE_ATTRIBUTE)
                 && (names.is_empty() || names.iter().any(|a| a == "*" || a.eq_ignore_ascii_case(name)))
         };
         let selected = self.server.read(|directory| {

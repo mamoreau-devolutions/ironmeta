@@ -6,7 +6,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
-mod common;
+#[path = "common/memory.rs"]
+mod memory;
 
 use std::sync::Arc;
 
@@ -63,14 +64,12 @@ fn remote() -> Directory {
 
 async fn start(directory: Directory) -> u16 {
     let server = Server::new(directory, ServerConfig::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { server.listen(listener).await });
+    let (port, _) = memory::serve(server);
     port
 }
 
 fn config(port: u16) -> ClientConfig {
-    let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+    let mut config = memory::client_config(port).with_auth(Auth::Simple {
         name: ADMIN.to_owned(),
         password: PASSWORD.to_owned(),
     });
@@ -101,7 +100,7 @@ async fn search(
 #[tokio::test]
 async fn referral_objects() {
     let port = start(local()).await;
-    let client = common::connect(&config(port)).await.unwrap();
+    let client = Client::connect(&config(port)).await.unwrap();
 
     // The referral object is a reference, with the search's scope; what lies below it is not searched.
     let (entries, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())
@@ -140,6 +139,20 @@ async fn referral_objects() {
     let error = client.modify(modify, Vec::new()).await.unwrap_err();
     assert_eq!(error.referrals().unwrap(), expected);
 
+    // Nor can an entry move there.
+    let rename = |new_superior: &str| ironldap_pdu::ModifyDnRequest {
+        entry: format!("CN=Near,CN=Users,{BASE}"),
+        new_rdn: String::from("CN=Near"),
+        delete_old_rdn: false,
+        new_superior: Some(new_superior.to_owned()),
+    };
+    let below = format!("CN=Stale,{REMOTE}");
+    for superior in [REMOTE, below.as_str()] {
+        let error = client.modify_dn(rename(superior), Vec::new()).await.unwrap_err();
+        let expected = ironldap_pdu::ResultCode::AFFECTS_MULTIPLE_DSAS;
+        assert_eq!(error.result_code(), Some(expected), "{superior}: {error}");
+    }
+
     // With ManageDsaIT, the referral object and what lies below it are plain entries.
     let manage = || vec![Control::from_value(&ManageDsaIt, true).unwrap()];
     let (entries, references) = search(&client, REMOTE, SearchScope::WholeSubtree, manage())
@@ -147,14 +160,55 @@ async fn referral_objects() {
         .unwrap();
     assert_eq!(entries, [format!("CN=Stale,{REMOTE}"), REMOTE.to_owned()]);
     assert!(references.is_empty());
+    client.modify_dn(rename(REMOTE), manage()).await.unwrap();
     client.unbind().unwrap();
+}
+
+/// The application gives each server its credentials, or refuses it before anything is sent.
+#[tokio::test]
+async fn follower_configures_each_server() {
+    use std::sync::Mutex;
+
+    let remote_port = start(remote()).await;
+    let local_port = start(local()).await;
+    let client = Client::connect(&config(local_port)).await.unwrap();
+    for is_trusted in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::clone(&seen);
+        // The credentials of the template are of no use on the second server.
+        let template = config(local_port).with_auth(Auth::Simple {
+            name: ADMIN.to_owned(),
+            password: String::from("wrong"),
+        });
+        let follower = ReferralFollower::new(template).with_configure(move |url, mut given| {
+            shared.lock().unwrap().push(url.host.unwrap_or_default());
+            async move {
+                if !is_trusted {
+                    return Err(ironldap_tokio::Error::Config(String::from("not this server")));
+                }
+                given.host = String::from("127.0.0.1");
+                given.port = Some(remote_port);
+                Ok(given.with_auth(config(remote_port).auth))
+            }
+        });
+        // Twice: a connection is reused as it is.
+        for _ in 0..2 {
+            let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+            let found = follower.search(&client, request, Vec::new()).await.unwrap();
+            let far = format!("CN=Far,{REMOTE}");
+            assert_eq!(found.entries.iter().any(|e| e.object_name == far), is_trusted);
+            assert_eq!(found.failed.len(), usize::from(!is_trusted), "{:?}", found.failed);
+        }
+        let expected = vec![String::from("remote.example.com"); if is_trusted { 1 } else { 2 }];
+        assert_eq!(*seen.lock().unwrap(), expected);
+    }
 }
 
 #[tokio::test]
 async fn follower_across_servers() {
     let local_port = start(local()).await;
     let remote_port = start(remote()).await;
-    let client = common::connect(&config(local_port)).await.unwrap();
+    let client = Client::connect(&config(local_port)).await.unwrap();
     let follower = ReferralFollower::new(config(local_port)).with_address_map(Arc::new(move |host: &str, port| {
         if host == "remote.example.com" {
             (String::from("127.0.0.1"), remote_port)
@@ -205,7 +259,7 @@ async fn search_scoping() {
     use ironldap_pdu::ad::{DomainScope, SearchOptions, SearchOptionsFlags};
 
     let port = start(local()).await;
-    let client = common::connect(&config(port)).await.unwrap();
+    let client = Client::connect(&config(port)).await.unwrap();
     let options = |flags| vec![Control::from_value(&SearchOptions { flags }, true).unwrap()];
 
     let (all, references) = search(&client, BASE, SearchScope::WholeSubtree, Vec::new())
@@ -253,9 +307,7 @@ async fn referral_alternatives() {
             ..ServerConfig::default()
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bad = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { halfway.listen(listener).await });
+    let (bad, _) = memory::serve(halfway);
 
     let mut directory = admin_entry(Directory::new().with_naming_context(BASE, [("objectClass", vec!["domain"])]));
     for name in ["one", "two"] {
@@ -266,7 +318,7 @@ async fn referral_alternatives() {
         );
     }
     let local = start(directory).await;
-    let client = common::connect(&config(local)).await.unwrap();
+    let client = Client::connect(&config(local)).await.unwrap();
     let follower = ReferralFollower::new(config(local)).with_address_map(Arc::new(move |host, _| {
         let port = if host.starts_with("bad") { bad } else { good };
         (String::from("127.0.0.1"), port)
@@ -297,9 +349,7 @@ async fn part_of_a_followed_search() {
             ..ServerConfig::default()
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bad = listener.local_addr().unwrap().port();
-    tokio::spawn(async move { halfway.listen(listener).await });
+    let (bad, _) = memory::serve(halfway);
 
     for hosts in [["bad", "none"], ["none", "bad"]] {
         let urls = hosts.map(|host| format!("ldap://{host}.example.com/{REMOTE}"));
@@ -310,7 +360,7 @@ async fn part_of_a_followed_search() {
                 [("objectClass", vec![String::from("referral")]), ("ref", urls.to_vec())],
             );
         let local = start(admin_entry(directory)).await;
-        let client = common::connect(&config(local)).await.unwrap();
+        let client = Client::connect(&config(local)).await.unwrap();
         let follower = ReferralFollower::new(config(local)).with_address_map(Arc::new(move |host, _| {
             (String::from("127.0.0.1"), if host.starts_with("bad") { bad } else { 1 })
         }));

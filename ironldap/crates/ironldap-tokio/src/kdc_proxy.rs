@@ -57,6 +57,8 @@ impl NetworkClient for KdcNetworkClient {
         };
         let post = Post {
             tls: (request.protocol == NetworkProtocol::Https).then(|| TlsOptions {
+                // It is for the certificate of the LDAP server.
+                certificate_check: None,
                 server_name: Some(host.clone()),
                 trust_server_certificate: self.options.trust_server_certificate,
                 ca_certificate: self.options.ca_certificate.clone(),

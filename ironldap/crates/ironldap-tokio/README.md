@@ -6,7 +6,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   roots plus an optional private CA (or no verification, for test labs)
 - Binds: anonymous, simple (refused without TLS unless allowed), SASL `GSS-SPNEGO` with NTLM, Kerberos or Negotiate,
   or `GSSAPI` (Kerberos); Sicily NTLM (`Auth::Sicily`); SASL `EXTERNAL` with a TLS client certificate
-  (`Auth::External`, `TlsOptions::client_certificate`). Without TLS the bind negotiates a sealing SASL security
+  (`Auth::External`, `TlsOptions::client_certificate`). `TlsOptions::certificate_check` lets the application decide
+  on the server's certificate, such as one it trusts by thumbprint. Without TLS the bind negotiates a sealing SASL security
   layer; with TLS it sends the `tls-server-end-point` channel binding, hashed as RFC 5929 says. The SPN defaults to
   `ldap/<dnsHostName>` from the rootDSE; without a verified TLS certificate, anyone could forge that name, so it only
   completes a short host name or replaces an address.
@@ -45,7 +46,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
 - Referrals are never followed on their own: searches yield `SearchItem::Reference`s and `Error::referrals`
   gives the URLs of a `referral` result. `ReferralFollower` is the opt-in: it runs a search and the searches
   its references and referrals point to, with a hop limit, on connections opened from a template
-  configuration (an `ldap` URL never drops a TLS template's protection), an optional address map, and an
+  configuration (an `ldap` URL never drops a TLS template's protection), an optional address map, `with_configure`
+  to give each server its own credentials or refuse it, as the URLs come from a server, and an
   optional locator for URLs that name a domain, as those of Active Directory do.
 - `proxy`: an LDAP proxy for one client connection at a time (`proxy::relay`, `proxy::relay_ldaps`). It
   connects to the server (`ProxyConfig::upstream`: plain, StartTLS or LDAPS) and runs the connector's `Relay`

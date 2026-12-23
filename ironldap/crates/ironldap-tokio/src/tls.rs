@@ -12,7 +12,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::config::{ClientCertificate, TlsOptions};
+use crate::config::{CertificateCheck, ClientCertificate, PresentedCertificate, TlsOptions};
 
 pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     tcp: S,
@@ -94,7 +94,7 @@ fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?;
-    if options.trust_server_certificate {
+    if options.trust_server_certificate && options.certificate_check.is_none() {
         let builder = builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier(provider)));
@@ -114,6 +114,25 @@ fn client_config(options: &TlsOptions) -> io::Result<ClientConfig> {
                 .add(cert)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
+    }
+    if let Some(check) = &options.certificate_check {
+        // Without any root, nothing is valid.
+        let validation = if roots.is_empty() {
+            None
+        } else {
+            let validation =
+                rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                    .build()
+                    .map_err(io::Error::other)?;
+            Some(validation)
+        };
+        let verifier = CheckingVerifier {
+            validation,
+            check: check.clone(),
+            signatures: NoVerifier(provider),
+        };
+        let builder = builder.dangerous().with_custom_certificate_verifier(Arc::new(verifier));
+        return with_client_auth(builder, options.client_certificate.as_ref());
     }
     with_client_auth(
         builder.with_root_certificates(roots),
@@ -198,6 +217,65 @@ impl ServerCertVerifier for NoVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Validates the certificate, then lets the application decide ([`TlsOptions::certificate_check`]).
+#[derive(Debug)]
+struct CheckingVerifier {
+    validation: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    check: CertificateCheck,
+    signatures: NoVerifier,
+}
+
+impl ServerCertVerifier for CheckingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let error = match &self.validation {
+            Some(validation) => validation
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+                .err(),
+            None => Some(rustls::CertificateError::UnknownIssuer.into()),
+        };
+        let presented = PresentedCertificate {
+            chain: core::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|certificate| certificate.as_ref().to_vec())
+                .collect(),
+            error: error.as_ref().map(ToString::to_string),
+        };
+        if self.check.accepts(&presented) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(error.unwrap_or_else(|| rustls::CertificateError::ApplicationVerificationFailure.into()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.supported_verify_schemes()
     }
 }
 

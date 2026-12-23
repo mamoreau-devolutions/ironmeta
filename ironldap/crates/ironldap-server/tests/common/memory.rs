@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{LazyLock, Mutex};
 
+use ironldap_server::Server;
 use ironldap_tokio::{ClientConfig, Connector};
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
@@ -25,7 +26,8 @@ impl Listener {
     pub(crate) fn bind() -> Self {
         let (sender, backlog) = mpsc::unbounded_channel();
         let mut ports = PORTS.lock().unwrap();
-        let port = (1..).find(|port| !ports.contains_key(port)).unwrap();
+        // Nothing listens on a port below.
+        let port = (1024..).find(|port| !ports.contains_key(port)).unwrap();
         ports.insert(port, sender);
         Self { port, backlog }
     }
@@ -47,6 +49,22 @@ impl Drop for Listener {
         // The port is not used again, so that a late connection does not reach another test.
         self.backlog.close();
     }
+}
+
+/// Serves a server; returns its plain and LDAPS ports.
+pub(crate) fn serve(server: Server) -> (u16, u16) {
+    let (mut plain, mut ldaps) = (Listener::bind(), Listener::bind());
+    let ports = (plain.port(), ldaps.port());
+    tokio::spawn(async move {
+        loop {
+            let server = server.clone();
+            tokio::select! {
+                stream = plain.accept() => tokio::spawn(async move { server.serve(stream).await }),
+                stream = ldaps.accept() => tokio::spawn(async move { server.serve_ldaps(stream).await }),
+            };
+        }
+    });
+    ports
 }
 
 /// Connects to the listener of a port; refused without one.

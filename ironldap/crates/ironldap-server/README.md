@@ -94,7 +94,8 @@ access control beyond "bind to write" and no persistence.
   object's name, and a restored object as a live entry.
   Referral objects ([RFC 3296]): an entry of class `referral` with `ref` URLs. A search that meets one in its
   scope returns a continuation reference (with the scope `base` or `sub`) and does not look below it; an
-  operation on the object or below it gets a `referral` result whose URLs carry the DN asked for. The
+  operation on the object or below it gets a `referral` result whose URLs carry the DN asked for, and an entry
+  cannot move there (`affectsMultipleDSAs`). The
   ManageDsaIT control makes referral objects plain entries.
   Modify of `unicodePwd` changes or resets an entry's `userPassword` as a domain controller does (only with TLS
   or the sealing layer). A rootDSE lists the naming contexts,

@@ -869,6 +869,8 @@ impl Search {
     }
 
     /// Reads the rest of the search: its entries (references are dropped) and its final result.
+    ///
+    /// An error, such as `sizeLimitExceeded`, loses the entries before it: to keep them, call [`Search::next`].
     pub async fn collect(mut self) -> Result<(Vec<SearchResultEntry>, Response)> {
         let mut entries = Vec::new();
         while let Some(item) = self.next().await? {

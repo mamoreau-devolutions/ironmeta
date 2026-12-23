@@ -49,6 +49,15 @@ public class ReferralTests
             () => client.ModifyAsync(Far, Change.Replace("description", "here")));
         Assert.Equal([Expected], error.Referrals);
 
+        // Nor can an entry move there.
+        var rename = new ModifyDnRequest($"CN=Near,{Users}", "CN=Near", false, Remote);
+        foreach (var superior in new[] { Remote, $"CN=Stale,{Remote}" })
+        {
+            error = await Assert.ThrowsAnyAsync<LdapResultException>(
+                () => client.ModifyDnAsync(rename with { NewSuperior = superior }));
+            Assert.Equal(ResultCode.AffectsMultipleDsas, error.ResultCode);
+        }
+
         // With ManageDsaIT, the referral object and what lies below it are plain entries.
         found = await client.FindAsync(
             Remote,
@@ -58,6 +67,7 @@ public class ReferralTests
             Control.Create(new ManageDsaIt(), true));
         Assert.Equal([$"CN=Stale,{Remote}", Remote], found.Names());
         Assert.Empty(found.References);
+        await client.ModifyDnAsync(rename, [Control.Create(new ManageDsaIt(), true)]);
     }
 
     [Fact]

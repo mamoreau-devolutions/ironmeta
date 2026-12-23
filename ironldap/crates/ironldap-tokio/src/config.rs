@@ -1,5 +1,7 @@
 //! Connection settings.
 
+use std::sync::Arc;
+
 use std::time::Duration;
 
 use ironldap_connector::{Credentials, SaslMechanism, SecurityLayer};
@@ -35,6 +37,9 @@ impl TlsMode {
 /// TLS settings.
 #[derive(Debug, Clone, Default)]
 pub struct TlsOptions {
+    /// Decides on the server's certificate instead of the result of its validation, whatever
+    /// `trust_server_certificate` says.
+    pub certificate_check: Option<CertificateCheck>,
     /// Name to validate the server certificate against; the server host name by default.
     pub server_name: Option<String>,
     /// Skip certificate validation. Insecure: for development and test labs only.
@@ -45,6 +50,41 @@ pub struct TlsOptions {
     pub exclude_system_roots: bool,
     /// Certificate to authenticate the client with, for [`Auth::External`].
     pub client_certificate: Option<ClientCertificate>,
+}
+
+/// What the server presented, for a [`CertificateCheck`].
+#[derive(Debug, Clone)]
+pub struct PresentedCertificate {
+    /// The server's certificate, then those it sent to prove it, all DER. [`certificate_hash`](crate::certificate_hash)
+    /// is not a thumbprint: hash the first one for that.
+    pub chain: Vec<Vec<u8>>,
+    /// Why the validation refuses the certificate; `None` when it is valid.
+    pub error: Option<String>,
+}
+
+/// An application's own decision on the certificate of a server, such as one it trusts by thumbprint. The server has
+/// still proved that it holds the key.
+///
+/// It runs inside the connection, and must not wait: to ask a user, refuse the certificate, and connect again when the
+/// user trusts it.
+#[derive(Clone)]
+pub struct CertificateCheck(Arc<dyn Fn(&PresentedCertificate) -> bool + Send + Sync>);
+
+impl CertificateCheck {
+    /// `accept` returns whether to go on with the connection.
+    pub fn new(accept: impl Fn(&PresentedCertificate) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(accept))
+    }
+
+    pub(crate) fn accepts(&self, presented: &PresentedCertificate) -> bool {
+        (self.0)(presented)
+    }
+}
+
+impl core::fmt::Debug for CertificateCheck {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CertificateCheck")
+    }
 }
 
 /// A TLS client certificate and its private key.
