@@ -151,7 +151,9 @@ impl<'a> PipeRpc<'a> {
 
 impl Session {
     /// Lists the shares of the server, hidden ones (`C$`, `IPC$`...) included, through srvsvc
-    /// `NetrShareEnum` on the `\PIPE\srvsvc` named pipe.
+    /// `NetrShareEnum` on the `\PIPE\srvsvc` named pipe. An ordinary user may do it;
+    /// [`Error::is_access_denied`] tells when the server does not let this one. [`ShareInfo1::is_disk`] and
+    /// [`ShareInfo1::is_special`] tell the shares apart.
     pub async fn list_shares(&self) -> Result<Vec<ShareInfo1>> {
         let ipc = self.tree_connect("IPC$").await?;
         let result = async {

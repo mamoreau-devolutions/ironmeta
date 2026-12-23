@@ -189,7 +189,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let mut shares = session.list_shares().await?;
         shares.sort_by_key(|s| s.name.to_lowercase());
         for share in shares {
-            let kind = match share.share_type & 0x0FFF_FFFF {
+            let kind = match share.share_type & 0xFFFF {
                 0 => "disk",
                 1 => "printer",
                 2 => "device",

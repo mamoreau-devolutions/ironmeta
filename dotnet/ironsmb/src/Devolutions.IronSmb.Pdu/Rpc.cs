@@ -422,7 +422,16 @@ public enum ShareTypes : uint
 }
 
 /// <summary>A share, as <c>SHARE_INFO_1</c> describes it.</summary>
-public sealed record ShareInfo1(string Name, ShareTypes ShareType, string Remark);
+public sealed record ShareInfo1(string Name, ShareTypes ShareType, string Remark)
+{
+    /// <summary>Whether the share holds files, as opposed to a printer, a device or <c>IPC$</c>.</summary>
+    public bool IsDisk => (ShareType & ShareTypes.Mask) == ShareTypes.DiskTree;
+
+    /// <summary>
+    /// Whether the share is administrative, such as <c>C$</c> and <c>ADMIN$</c>, which only administrators may use.
+    /// </summary>
+    public bool IsSpecial => (ShareType & ShareTypes.Special) != 0;
+}
 
 /// <summary>NetrShareEnum request, at information level 1.</summary>
 public sealed record NetShareEnumRequest

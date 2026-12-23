@@ -9,6 +9,28 @@ namespace Devolutions.IronSmb.Tests.Pdu;
 
 public class StructureTests
 {
+    // [MS-SRVS] 2.2.2.4: the low half is the type, the rest are flags (0x02000000: a share of a cluster).
+    [Theory]
+    [InlineData(0x0000_0000, true, false)]
+    [InlineData(0x8000_0000, true, true)]
+    [InlineData(0x4200_0000, true, false)]
+    [InlineData(0x0000_0001, false, false)]
+    [InlineData(0x8000_0003, false, true)]
+    public void ShareTypesTellSharesApart(uint type, bool isDisk, bool isSpecial)
+    {
+        var share = new ShareInfo1("share", (ShareTypes)type, "");
+        Assert.Equal((isDisk, isSpecial), (share.IsDisk, share.IsSpecial));
+    }
+
+    [Fact]
+    public void AccessDeniedIsToldApart()
+    {
+        var denied = new SmbRpcException("NetrShareEnum", 5);
+        Assert.True(denied.IsAccessDenied);
+        Assert.Equal("NetrShareEnum failed: access denied", denied.Message);
+        Assert.False(new SmbRpcException("NetrShareEnum", 124).IsAccessDenied);
+    }
+
     [Fact]
     public void LeaseContextsRoundTrip()
     {

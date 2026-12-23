@@ -56,6 +56,7 @@ public abstract class SessionTests
             Assert.Contains(shares, s => s.Name == "share-with-a-long-name-299");
             var ipc = Assert.Single(shares, s => s.Name == "IPC$");
             Assert.Equal("Remote IPC", ipc.Remark);
+            Assert.All(shares, s => Assert.Equal((s != ipc, s == ipc), (s.IsDisk, s.IsSpecial)));
             await session.DisposeAsync();
         }
     }

@@ -36,6 +36,9 @@ async fn lists_shares_on_every_dialect() {
             ],
             "{dialect:?}"
         );
+        let disks: Vec<&str> = shares.iter().filter(|s| s.is_disk()).map(|s| s.name.as_str()).collect();
+        assert_eq!(disks, [SHARE, "public"]);
+        assert!(shares.iter().all(|s| s.is_special() == (s.name == "IPC$")));
     }
 }
 

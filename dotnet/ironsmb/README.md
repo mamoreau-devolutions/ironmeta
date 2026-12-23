@@ -39,6 +39,18 @@ A request that the server does not answer fails with a `TimeoutException` after 
 on a slow link, the time starts again as the server answers the requests ahead of it. Locks that wait, change notifications and
 what is done with a named pipe have no timeout: cancel them.
 
+### Shares of a server
+
+```csharp
+var options = new SmbClientOptions { Port = 4445 }; // 445 when not said.
+await using var client = await SmbClient.ConnectAsync("server", options);
+await using var session = await client.AuthenticateAsync(new SmbCredential("user", password));
+var disks = (await session.ListSharesAsync()).Where(share => share.IsDisk && !share.IsSpecial);
+```
+
+An ordinary user may do this. A refusal is an `SmbStatusException` or an `SmbRpcException` whose `IsAccessDenied` is true; a wrong
+password is an `SmbStatusException` whose `IsLogonFailure` is true.
+
 ### Access control lists
 
 `SmbFile.GetSecurityAsync` and `SetSecurityAsync` read and replace the owner, the group and the lists of a file or directory.

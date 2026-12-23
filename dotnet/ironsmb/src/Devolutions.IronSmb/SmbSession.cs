@@ -182,8 +182,15 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
     /// <summary>
     /// Lists the shares of the server, hidden ones (<c>C$</c>, <c>IPC$</c>...) included, through srvsvc
-    /// <c>NetrShareEnum</c> on the <c>\PIPE\srvsvc</c> named pipe ([MS-SRVS] 3.1.4.8).
+    /// <c>NetrShareEnum</c> on the <c>\PIPE\srvsvc</c> named pipe ([MS-SRVS] 3.1.4.8). An ordinary user may do it.
+    /// <see cref="ShareInfo1.IsDisk"/> and <see cref="ShareInfo1.IsSpecial"/> tell the shares apart.
     /// </summary>
+    /// <exception cref="SmbStatusException">
+    /// The server refused; <see cref="SmbStatusException.IsAccessDenied"/> when the user may not reach the pipe.
+    /// </exception>
+    /// <exception cref="SmbRpcException">
+    /// The call failed; <see cref="SmbRpcException.IsAccessDenied"/> when the user may not list the shares.
+    /// </exception>
     public async Task<IReadOnlyList<ShareInfo1>> ListSharesAsync(CancellationToken cancellationToken = default)
     {
         var ipc = await ConnectTreeAsync("IPC$", cancellationToken).ConfigureAwait(false);

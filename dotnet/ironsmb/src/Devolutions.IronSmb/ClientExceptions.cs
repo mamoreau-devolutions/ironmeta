@@ -12,8 +12,10 @@ public sealed class SmbConnectionClosedException : IOException
 /// <summary>A remote procedure call over a named pipe failed: an RPC fault or a non-zero Win32 result.</summary>
 public sealed class SmbRpcException : IOException
 {
+    private const uint AccessDenied = 5; // ERROR_ACCESS_DENIED, also the status of a fault.
+
     public SmbRpcException(string operation, uint code)
-        : base($"{operation} failed: 0x{code:X8}")
+        : base(code == AccessDenied ? $"{operation} failed: access denied" : $"{operation} failed: 0x{code:X8}")
     {
         Operation = operation;
         Code = code;
@@ -22,4 +24,7 @@ public sealed class SmbRpcException : IOException
     public string Operation { get; }
 
     public uint Code { get; }
+
+    /// <summary>Whether the user may not do this.</summary>
+    public bool IsAccessDenied => Code == AccessDenied;
 }

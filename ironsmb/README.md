@@ -67,7 +67,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   them), and when a target does not answer the next one is tried, the one that worked first next time. The
   test server answers domain, DC and root referrals as a DC
   (`ServerConfig::with_dfs_domain`)
-- **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
+- **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe (`Session::list_shares`), which an ordinary
+  user may do; `ShareInfo1::is_disk` and `is_special` tell the shares apart, `Error::is_access_denied` a refusal
 - **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories); a
   `Watcher::next` dropped while waiting (in a `select!`, under a timeout) leaves its request on the server, and
   the next call takes its answer, so no change is lost between calls

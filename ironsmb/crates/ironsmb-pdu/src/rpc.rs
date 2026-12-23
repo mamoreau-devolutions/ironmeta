@@ -492,10 +492,17 @@ impl<'a> NdrReader<'a> {
 
 /// `STYPE_DISKTREE`.
 pub const STYPE_DISKTREE: u32 = 0x0000_0000;
+/// `STYPE_PRINTQ`.
+pub const STYPE_PRINTQ: u32 = 0x0000_0001;
+/// `STYPE_DEVICE`.
+pub const STYPE_DEVICE: u32 = 0x0000_0002;
 /// `STYPE_IPC`.
 pub const STYPE_IPC: u32 = 0x0000_0003;
 /// `STYPE_SPECIAL`: administrative shares such as `IPC$` and `C$`.
 pub const STYPE_SPECIAL: u32 = 0x8000_0000;
+
+/// The bits of a `STYPE_*` value that hold the type itself; the others are flags.
+pub const STYPE_MASK: u32 = 0x0000_FFFF;
 
 /// `NetrShareEnum` operation number.
 pub const OPNUM_NETR_SHARE_ENUM: u16 = 15;
@@ -507,6 +514,18 @@ pub struct ShareInfo1 {
     /// `STYPE_*` value.
     pub share_type: u32,
     pub remark: String,
+}
+
+impl ShareInfo1 {
+    /// `true` when the share holds files, as opposed to a printer, a device or `IPC$`.
+    pub fn is_disk(&self) -> bool {
+        self.share_type & STYPE_MASK == STYPE_DISKTREE
+    }
+
+    /// `true` when the share is administrative, such as `C$` and `ADMIN$`, which only administrators may use.
+    pub fn is_special(&self) -> bool {
+        self.share_type & STYPE_SPECIAL != 0
+    }
 }
 
 /// NetrShareEnum request, at information level 1.
@@ -669,6 +688,29 @@ impl NetShareEnumResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn share_types_tell_shares_apart() {
+        // The low half is the type, the rest are flags (0x0200_0000: a share of a cluster).
+        for (share_type, is_disk, is_special) in [
+            (STYPE_DISKTREE, true, false),
+            (STYPE_DISKTREE | STYPE_SPECIAL, true, true),
+            (STYPE_DISKTREE | 0x4200_0000, true, false),
+            (STYPE_PRINTQ, false, false),
+            (STYPE_IPC | STYPE_SPECIAL, false, true),
+        ] {
+            let share = ShareInfo1 {
+                name: "share".to_owned(),
+                share_type,
+                remark: String::new(),
+            };
+            assert_eq!(
+                (share.is_disk(), share.is_special()),
+                (is_disk, is_special),
+                "{share_type:#x}"
+            );
+        }
+    }
+
     #[test]
     fn share_enum_counts_beyond_the_reply_are_errors() {
         // Level 1, a container whose array claims u32::MAX entries, then nothing.
