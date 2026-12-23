@@ -7,7 +7,11 @@ namespace Devolutions.IronMeta.Security;
 /// credentials of a user during the first step of another context of that user, the second step of that context may fail with
 /// <c>SEC_E_INVALID_TOKEN</c>, also when the package or the password is another one.
 /// </summary>
-/// <remarks>First steps go together, an acquisition goes alone, and they take turns in the order in which they came.</remarks>
+/// <remarks>
+/// First steps go together, an acquisition goes alone, and they take turns in the order in which they came. The current user
+/// needs no turn: in a process with an account for the network (<c>runas /netonly</c>), its logins and those with the name and
+/// password of that account were tried together, and neither made the other fail.
+/// </remarks>
 [SupportedOSPlatform("windows")]
 internal sealed class AccountGate
 {
