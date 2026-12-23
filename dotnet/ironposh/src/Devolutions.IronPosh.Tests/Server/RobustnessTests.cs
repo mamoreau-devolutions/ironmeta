@@ -476,7 +476,7 @@ public partial class RobustnessTests
         var third = Guid.NewGuid();
         await shell.CreateCommandAsync(third, Creation(poolId, third, "c"), default);
         Assert.Contains("rsp:Stream", await shell.ReceiveAsync(third, Limit, default), StringComparison.Ordinal);
-        await shell.CloseAsync(default).WaitAsync(Limit);
+        await shell.CloseAsync(Limit, default).WaitAsync(Limit);
     }
 
     /// <summary>
@@ -520,6 +520,11 @@ public partial class RobustnessTests
         await Task.Delay(300);
         needed = 100_000;
         await shell.CreateCommandAsync(second, Creation(poolId, second, "b"), default).WaitAsync(Limit);
+        for (var i = 0; i < 5; i++)
+        {
+            await shell.ReceiveAsync(first, Limit, default).WaitAsync(Limit);
+        }
+
         await Task.Delay(300);
         await shell.SendAsync(second, PsrpStream.Default, Fragments(
             poolId, second, (PsrpMessageType.PipelineInput, 1)), default).WaitAsync(Limit);
@@ -527,7 +532,7 @@ public partial class RobustnessTests
         var received = Interlocked.Read(ref transport.Received);
         await Task.Delay(300);
         Assert.Equal(received, Interlocked.Read(ref transport.Received));
-        await shell.CloseAsync(default).WaitAsync(Limit);
+        await shell.CloseAsync(Limit, default).WaitAsync(Limit);
     }
 
     [Fact]

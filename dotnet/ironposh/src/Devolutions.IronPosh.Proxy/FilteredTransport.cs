@@ -13,17 +13,13 @@ namespace Devolutions.IronPosh.Proxy;
 /// not the bytes of the client: two readers could take those for two different things. Messages that a client has no
 /// reason to send end the request that brought them.
 /// </remarks>
-/// <param name="server">The session at the server, not opened yet. It is disposed of with this.</param>
-/// <param name="policy">The rules.</param>
-public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy policy) : IPsrpTransport
+public sealed class FilteredTransport : IPsrpTransport
 {
-    /// <summary>The largest message of a client. What is sent as input may be large, but a piece of it is not.</summary>
-    private const int MaxMessageSize = 64 << 20;
-
-    private readonly IPsrpTransport _server = server ?? throw new ArgumentNullException(nameof(server));
-    private readonly IPipelinePolicy _policy = policy ?? throw new ArgumentNullException(nameof(policy));
-    private readonly Fragmenter _fragmenter = new(server.MaxFragmentSize);
-    private readonly Defragmenter _session = new(MaxMessageSize);
+    private readonly IPsrpTransport _server;
+    private readonly IPipelinePolicy _policy;
+    private readonly Fragmenter _fragmenter;
+    private readonly IncomingMessages _incoming;
+    private readonly IncomingMessages.Stream _session;
     private readonly ConcurrentDictionary<Guid, Pipeline> _pipelines = new();
     private readonly CancellationTokenSource _disposing = new();
 
@@ -38,6 +34,19 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
     private Task _forwarding = Task.CompletedTask;
     private Guid _poolId;
     private int _isDisposed;
+
+    /// <param name="server">The session at the server, not opened yet. It is disposed of with this.</param>
+    /// <param name="policy">The rules.</param>
+    public FilteredTransport(IPsrpTransport server, IPipelinePolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(policy);
+        _server = server;
+        _policy = policy;
+        _fragmenter = new Fragmenter(server.MaxFragmentSize);
+        _incoming = new IncomingMessages();
+        _session = _incoming.AddStream();
+    }
 
     /// <summary>
     /// Told of the pipelines refused, with the reason. The command is null for a request to describe commands. Called
@@ -65,11 +74,11 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         Refused,
     }
 
-    private sealed class Pipeline
+    private sealed class Pipeline(IncomingMessages incoming)
     {
-        public Defragmenter Default { get; } = new(MaxMessageSize);
+        public IncomingMessages.Stream Default { get; } = incoming.AddStream();
 
-        public Defragmenter PromptResponse { get; } = new(MaxMessageSize);
+        public IncomingMessages.Stream PromptResponse { get; } = incoming.AddStream();
 
         public SemaphoreSlim DefaultLock { get; } = new(1, 1);
 
@@ -79,6 +88,8 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         public volatile PipelineState State;
 
         public bool IsClosed { get; set; }
+
+        public bool IsSignaled { get; set; }
     }
 
     public async Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
@@ -105,7 +116,7 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
     }
 
     public Task CreatePipelineAsync(Guid pipelineId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken) =>
-        pipelineId != Guid.Empty && _pipelines.TryAdd(pipelineId, new Pipeline())
+        pipelineId != Guid.Empty && _pipelines.TryAdd(pipelineId, new Pipeline(_incoming))
             ? SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken)
             : throw new PsrpException($"the client created the pipeline {pipelineId} again");
 
@@ -136,11 +147,13 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
 
     private async Task SendToSessionAsync(PsrpStream stream, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        foreach (var message in _session.Add(block))
+        var messages = _session.Add(block);
+        foreach (var message in messages)
         {
             CheckSessionMessage(message);
-            await SendAsync(message, stream, cancellationToken).ConfigureAwait(false);
         }
+
+        await SendAsync(messages, Guid.Empty, stream, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SendToPipelineAsync(
@@ -153,6 +166,7 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
 
         // The state is read once for each message: a signal may change it at any time.
         var isPrompt = stream == PsrpStream.PromptResponse;
+        var forwarded = new List<PsrpMessage>();
         foreach (var message in (isPrompt ? pipeline.PromptResponse : pipeline.Default).Add(block))
         {
             Check(message, pipelineId);
@@ -175,13 +189,15 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
             else if (message.Type is PsrpMessageType.PipelineInput or PsrpMessageType.EndOfPipelineInput
                 or PsrpMessageType.PipelineHostResponse)
             {
-                await SendAsync(message, stream, cancellationToken).ConfigureAwait(false);
+                forwarded.Add(message);
             }
             else
             {
                 throw Unexpected(message);
             }
         }
+
+        await SendAsync(forwarded, pipelineId, stream, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
@@ -194,6 +210,7 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         PipelineState state;
         lock (pipeline)
         {
+            pipeline.IsSignaled = true;
             state = pipeline.State;
             if (state == PipelineState.New)
             {
@@ -226,6 +243,8 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
             pipeline.IsClosed = true;
         }
 
+        pipeline.Default.Close();
+        pipeline.PromptResponse.Close();
         return pipeline.State == PipelineState.Created
             ? _server.ClosePipelineAsync(pipelineId, cancellationToken)
             : Task.CompletedTask;
@@ -306,7 +325,7 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
     /// <summary>What the server gets instead of the message that creates a pipeline; null when it is refused.</summary>
     private async Task<PsrpMessage?> JudgeAsync(PsrpMessage message, CancellationToken cancellationToken)
     {
-        var value = message.ReadValue();
+        var value = message.ReadValue(maxElements: IncomingMessages.MaxElements);
         CreatePipeline? pipeline = null;
         string? refusal;
         try
@@ -349,7 +368,8 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
         }
 
         return PsrpMessage.Create(
-            message.Destination, message.Type, message.PoolId, message.PipelineId, value, maxSize: MaxMessageSize - PsrpMessage.HeaderSize);
+            message.Destination, message.Type, message.PoolId, message.PipelineId, value,
+            maxSize: IncomingMessages.MaxMessageSize - PsrpMessage.HeaderSize);
     }
 
     private async Task CreateAsync(Pipeline pipeline, PsrpMessage? message, Guid pipelineId, CancellationToken cancellationToken)
@@ -369,17 +389,39 @@ public sealed class FilteredTransport(IPsrpTransport server, IPipelinePolicy pol
 
         var blocks = _fragmenter.Fragment(message);
         await _server.CreatePipelineAsync(pipelineId, blocks[0], cancellationToken).ConfigureAwait(false);
+        bool isClosed, isSignaled;
+        lock (pipeline)
+        {
+            (isClosed, isSignaled) = (pipeline.IsClosed, pipeline.IsSignaled);
+        }
+
+        // The server may have been told before it knew the pipeline, which would run on. Telling it twice does no harm.
+        if (isClosed)
+        {
+            await _server.ClosePipelineAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (isSignaled)
+        {
+            await _server.SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+        }
+
         foreach (var block in blocks.Skip(1))
         {
             await _server.SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private async Task SendAsync(PsrpMessage message, PsrpStream stream, CancellationToken cancellationToken)
+    /// <summary>
+    /// Small messages go together, as they came: one request for each could take longer than the client waits for its own.
+    /// </summary>
+    private async Task SendAsync(
+        IReadOnlyList<PsrpMessage> messages, Guid pipelineId, PsrpStream stream, CancellationToken cancellationToken)
     {
-        foreach (var block in _fragmenter.Fragment(message))
+        foreach (var block in _fragmenter.Fragment([.. messages]))
         {
-            await _server.SendAsync(message.PipelineId, stream, block, cancellationToken).ConfigureAwait(false);
+            await _server.SendAsync(pipelineId, stream, block, cancellationToken).ConfigureAwait(false);
         }
     }
 }

@@ -86,8 +86,10 @@ public sealed record PsrpMessage(
 
     /// <summary>Reads the data.</summary>
     /// <param name="key">The session key, for the secure strings in it.</param>
+    /// <param name="maxElements">The most elements and attributes to read.</param>
     /// <exception cref="PsrpException">The data is not CLIXML.</exception>
-    public PsValue ReadValue(SessionKey? key = null) => Data.IsEmpty ? PsValue.Null : ClixmlReader.Read(Data, key);
+    public PsValue ReadValue(SessionKey? key = null, int maxElements = ClixmlReader.DefaultMaxElements) =>
+        Data.IsEmpty ? PsValue.Null : ClixmlReader.Read(Data, key, maxElements);
 
     public byte[] Encode()
     {

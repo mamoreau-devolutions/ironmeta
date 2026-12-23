@@ -28,7 +28,8 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
     /// <summary>Not for a single reader: such a channel does not count what is in it.</summary>
     private readonly Channel<PsrpBlock> _toClient = Channel.CreateUnbounded<PsrpBlock>();
     private readonly ConcurrentDictionary<Guid, ServerPipeline> _pipelines = new();
-    private readonly ConcurrentDictionary<(Guid, PsrpStream), Defragmenter> _defragmenters = new();
+    private readonly IncomingMessages _incoming = new();
+    private readonly ConcurrentDictionary<(Guid, PsrpStream), IncomingMessages.Stream> _streams = new();
     private readonly TaskCompletionSource<SessionKey> _key = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _closing = new();
     private readonly Fragmenter _fragmenter = new(OutOfProcessPacket.MaxFragmentSize);
@@ -36,7 +37,19 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
     private Guid _poolId;
     private int _maxRunspaces = 1;
     private int _running;
-    private readonly Queue<ServerPipeline> _waiting = new();
+    private readonly LinkedList<ServerPipeline> _waiting = new();
+
+    /// <summary>How many pipelines wait for a runspace.</summary>
+    internal int WaitingCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _waiting.Count;
+            }
+        }
+    }
 
     public int MaxFragmentSize => OutOfProcessPacket.MaxFragmentSize;
 
@@ -65,21 +78,45 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         return SendAsync(pipelineId, PsrpStream.Default, block, cancellationToken);
     }
 
-    public Task SendAsync(
+    /// <remarks>
+    /// Completes when there is room for more: a client may send input that the handler does not read, or requests whose
+    /// answers it does not take.
+    /// </remarks>
+    public async Task SendAsync(
         Guid pipelineId, PsrpStream stream, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_closing.IsCancellationRequested, this);
-        var defragmenter = _defragmenters.GetOrAdd((pipelineId, stream), _ => new Defragmenter());
-        foreach (var message in defragmenter.Add(block))
+        ServerPipeline? pipeline = null;
+        if (pipelineId != Guid.Empty && !_pipelines.TryGetValue(pipelineId, out pipeline))
+        {
+            // It was closed in the meantime.
+            return;
+        }
+
+        foreach (var message in _streams.GetOrAdd((pipelineId, stream), _ => _incoming.AddStream()).Add(block))
         {
             Handle(message);
         }
 
-        return Task.CompletedTask;
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
+        await (pipeline?.WaitForReaderAsync(waiting.Token) ?? WaitForClientAsync(waiting.Token)).ConfigureAwait(false);
     }
 
-    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
-        _pipelines.TryGetValue(pipelineId, out var pipeline) ? pipeline.StopAsync().WaitAsync(cancellationToken) : Task.CompletedTask;
+    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
+    {
+        if (!_pipelines.TryGetValue(pipelineId, out var pipeline))
+        {
+            return Task.CompletedTask;
+        }
+
+        lock (_gate)
+        {
+            // One that never ran is not kept until there is a runspace for it.
+            _waiting.Remove(pipeline);
+        }
+
+        return pipeline.StopAsync().WaitAsync(cancellationToken);
+    }
 
     public async Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
     {
@@ -90,8 +127,13 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         finally
         {
             _pipelines.TryRemove(pipelineId, out _);
-            _defragmenters.TryRemove((pipelineId, PsrpStream.Default), out _);
-            _defragmenters.TryRemove((pipelineId, PsrpStream.PromptResponse), out _);
+            foreach (var stream in Enum.GetValues<PsrpStream>())
+            {
+                if (_streams.TryRemove((pipelineId, stream), out var incoming))
+                {
+                    incoming.Close();
+                }
+            }
         }
     }
 
@@ -133,6 +175,9 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         }
     }
 
+    private static PsValue Read(PsrpMessage message, SessionKey? key = null) =>
+        message.ReadValue(key, IncomingMessages.MaxElements);
+
     private void Handle(PsrpMessage message)
     {
         if (message.Destination != PsrpDestination.Server)
@@ -153,10 +198,10 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         switch (message.Type)
         {
             case PsrpMessageType.SessionCapability:
-                _ = SessionCapability.Read(message.ReadValue());
+                _ = SessionCapability.Read(Read(message));
                 break;
             case PsrpMessageType.InitRunspacePool:
-                Client = InitRunspacePool.Read(message.ReadValue());
+                Client = InitRunspacePool.Read(Read(message));
                 _maxRunspaces = Client.MaxRunspaces;
                 Post(PsrpMessageType.SessionCapability, Guid.Empty, SessionCapability.Default.ToValue());
                 Post(
@@ -167,10 +212,10 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
                     new RunspacePoolStateMessage(PsRunspacePoolState.Opened).ToValue());
                 break;
             case PsrpMessageType.PublicKey:
-                AnswerKey(PublicKeyMessage.Read(message.ReadValue()));
+                AnswerKey(PublicKeyMessage.Read(Read(message)));
                 break;
             case PsrpMessageType.SetMaxRunspaces:
-                var setMax = SetMaxRunspaces.Read(message.ReadValue());
+                var setMax = SetMaxRunspaces.Read(Read(message));
                 lock (_gate)
                 {
                     _maxRunspaces = Math.Max(1, setMax.MaxRunspaces);
@@ -180,15 +225,15 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
                 StartWaiting();
                 break;
             case PsrpMessageType.SetMinRunspaces:
-                var setMin = SetMinRunspaces.Read(message.ReadValue());
+                var setMin = SetMinRunspaces.Read(Read(message));
                 Answer(setMin.MinRunspaces >= 1 && setMin.MinRunspaces <= _maxRunspaces, setMin.CallId);
                 break;
             case PsrpMessageType.GetAvailableRunspaces:
                 // 32 bits, or PowerShell as a client does not take it.
-                Answer(_maxRunspaces - Volatile.Read(ref _running), RunspacePoolRequest.Read(message.ReadValue()).CallId);
+                Answer(_maxRunspaces - Volatile.Read(ref _running), RunspacePoolRequest.Read(Read(message)).CallId);
                 break;
             case PsrpMessageType.ResetRunspaceState:
-                Answer(_maxRunspaces == 1, RunspacePoolRequest.Read(message.ReadValue()).CallId);
+                Answer(_maxRunspaces == 1, RunspacePoolRequest.Read(Read(message)).CallId);
                 break;
         }
     }
@@ -198,10 +243,10 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         switch (message.Type)
         {
             case PsrpMessageType.CreatePipeline:
-                pipeline.Command = CreatePipeline.Read(message.ReadValue(Key));
+                pipeline.Create(CreatePipeline.Read(Read(message, Key)));
                 lock (_gate)
                 {
-                    _waiting.Enqueue(pipeline);
+                    _waiting.AddLast(pipeline);
                 }
 
                 StartWaiting();
@@ -210,13 +255,13 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
                 pipeline.Refuse("this server does not describe commands");
                 break;
             case PsrpMessageType.PipelineInput:
-                pipeline.AddInput(message.ReadValue(Key));
+                pipeline.AddInput(Read(message, Key), message.Data.Length);
                 break;
             case PsrpMessageType.EndOfPipelineInput:
                 pipeline.EndInput();
                 break;
             case PsrpMessageType.PipelineHostResponse:
-                pipeline.Answer(PsHostResponse.Read(message.ReadValue(Key)));
+                pipeline.Answer(PsHostResponse.Read(Read(message, Key)));
                 break;
         }
     }
@@ -243,8 +288,9 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
     {
         lock (_gate)
         {
-            while (_running < _maxRunspaces && _waiting.TryDequeue(out var pipeline))
+            while (_running < _maxRunspaces && _waiting.First?.Value is { } pipeline)
             {
+                _waiting.RemoveFirst();
                 _running++;
                 _ = Task.Run(async () =>
                 {

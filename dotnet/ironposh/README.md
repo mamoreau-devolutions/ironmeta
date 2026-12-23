@@ -142,8 +142,9 @@ service's own realm only.
 
 A session belongs to the user who opened it, on any connection, until it is deleted or idle for too long.
 `WinRmShellServiceOptions` limits the sessions, the pipelines of each, and the output that waits for a client: a pipeline
-whose client reads nothing is held up, not lost. A
-`SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network.
+whose client reads nothing is held up, not lost, and a client that goes on sending without reading is refused. A
+`SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network. A client waits
+while its handler leaves much input unread.
 
 `OutOfProcessServer` offers a session over a stream instead, as `pwsh -s` does: for the `powershell` subsystem of an SSH
 server, or a named pipe.
@@ -165,6 +166,7 @@ await using var service = new WinRmShellService(async (request, cancellationToke
 
 - A pipeline that the policy refuses never reaches the server: the client gets it back as failed, with the reason.
 - The server gets the pipeline that the policy saw, and not the bytes of the client.
+- A message of a client has at most 64 MB and a million elements, and all that are incomplete have 128 MB together.
 - Secure strings stay encrypted from the client to the server, so a policy cannot read them.
 - Either side may be WinRM or a stream, such as an SSH channel.
 - Choose the target by `request.Client.Name`, or by the user together with the domain: the user name alone may be that of

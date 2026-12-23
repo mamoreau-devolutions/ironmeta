@@ -89,6 +89,9 @@ public sealed class Defragmenter
     /// <summary>How many messages miss their last fragment.</summary>
     public int PendingCount => _pending.Count;
 
+    /// <summary>The bytes that are held of those messages.</summary>
+    public long PendingSize => _pendingSize;
+
     /// <summary>Takes a block of whole fragments, and returns the messages it completes.</summary>
     /// <exception cref="PsrpException">
     /// A fragment is cut, out of order or repeated, or a message too large or not valid.

@@ -11,6 +11,15 @@ internal sealed class ServerShell : IAsyncDisposable
     /// <summary>What a response has at most, in fragments: with base64 it stays below the 500 KB of WinRM.</summary>
     private const int MaxOutput = 256 * 1024;
 
+    /// <summary>
+    /// How often the limit for output that waits goes in what makes requests fail that would add to it, and in what waits at
+    /// most, also while requests need the shell to go on.
+    /// </summary>
+    private const int RefusalFactor = 2, UrgentFactor = 4;
+
+    /// <summary>How long ending a session may take, whatever the client asks for: it does not count as one any more.</summary>
+    private static readonly TimeSpan s_closeLimit = TimeSpan.FromMinutes(1);
+
     private readonly IPsrpTransport _transport;
     private readonly WinRmShellService _service;
     private readonly SessionAnswers _answers;
@@ -61,6 +70,9 @@ internal sealed class ServerShell : IAsyncDisposable
 
         /// <summary>Whether a message said how it ended. Only used by the loop that receives.</summary>
         public bool HasEnded { get; set; }
+
+        /// <summary>Whether the client asked to stop it.</summary>
+        public volatile bool IsSignaled;
 
         /// <summary>Whether a request has told the client that the command is over.</summary>
         public bool IsDoneTold { get; private set; }
@@ -195,14 +207,27 @@ internal sealed class ServerShell : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// A client that only sends, and takes no output, could fill the memory: each request lets the shell go on for a while.
+    /// </summary>
+    private void RefuseIfFull()
+    {
+        if (Interlocked.Read(ref _waiting) > (long)_service.Options.MaxWaitingOutput * RefusalFactor)
+        {
+            throw WinRmShellService.Refuse("w:QuotaLimit", "too much output waits for the client");
+        }
+    }
+
     public async Task CreateCommandAsync(Guid id, byte[] creation, CancellationToken cancellationToken)
     {
+        RefuseIfFull();
         if (_outputs.Count > _service.Options.MaxPipelines)
         {
             throw WinRmShellService.Refuse("w:QuotaLimit", $"there are {_service.Options.MaxPipelines} pipelines already");
         }
 
-        if (id == Guid.Empty || !_outputs.TryAdd(id, new Output { ClientId = MessageIds.Read(creation)?.Pipeline ?? id }))
+        var output = new Output { ClientId = MessageIds.Read(creation)?.Pipeline ?? id };
+        if (id == Guid.Empty || !_outputs.TryAdd(id, output))
         {
             throw WinRmShellService.Refuse("w:AlreadyExists", $"there is a command {id} already");
         }
@@ -214,7 +239,7 @@ internal sealed class ServerShell : IAsyncDisposable
         }
         catch
         {
-            if (_outputs.TryRemove(id, out var output))
+            if (_outputs.TryRemove(id, out _))
             {
                 Taken(output.Abandon());
             }
@@ -222,6 +247,16 @@ internal sealed class ServerShell : IAsyncDisposable
             // The connection of the client may be gone, but not the request, and nobody else ends what it started.
             _ = EndAbandonedAsync(id);
             throw;
+        }
+
+        // On another connection the client may have ended or stopped it before the shell knew it, and it would run on.
+        if (!_outputs.ContainsKey(id))
+        {
+            _ = EndAbandonedAsync(id);
+        }
+        else if (output.IsSignaled)
+        {
+            _ = SignalAgainAsync(id);
         }
     }
 
@@ -237,9 +272,22 @@ internal sealed class ServerShell : IAsyncDisposable
         }
     }
 
+    private async Task SignalAgainAsync(Guid id)
+    {
+        try
+        {
+            await UrgentAsync(_transport.SignalAsync(id, _closing.Token)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // It ends with the session.
+        }
+    }
+
     public Task SendAsync(Guid id, PsrpStream stream, byte[] data, CancellationToken cancellationToken)
     {
         _ = OutputOf(id);
+        RefuseIfFull();
         MessageIds.Write(data, _poolId, id);
         if (id == Guid.Empty)
         {
@@ -256,6 +304,7 @@ internal sealed class ServerShell : IAsyncDisposable
     public async Task SignalAsync(Guid id, bool isEnd, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var output = OutputOf(id);
+        output.IsSignaled = true;
         try
         {
             await UrgentAsync(isEnd ? EndAsync() : _transport.SignalAsync(id, _closing.Token))
@@ -310,11 +359,18 @@ internal sealed class ServerShell : IAsyncDisposable
         return result.Append("</rsp:ReceiveResponse>").ToString();
     }
 
-    public async Task CloseAsync(CancellationToken cancellationToken)
+    /// <summary>Ends the session, in an orderly way if that is done in time.</summary>
+    public async Task CloseAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(timeout < s_closeLimit ? timeout : s_closeLimit);
         try
         {
-            await UrgentAsync(_transport.CloseAsync(cancellationToken)).ConfigureAwait(false);
+            await UrgentAsync(_transport.CloseAsync(limit.Token)).WaitAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // What runs in it does not stop. It is not among the shells any more, so it must not stay.
         }
         finally
         {
@@ -362,7 +418,8 @@ internal sealed class ServerShell : IAsyncDisposable
         }
 
         var waiting = Interlocked.Add(ref _waiting, output.Add(data, output.HasEnded));
-        while (waiting > _service.Options.MaxWaitingOutput && Volatile.Read(ref _urgent) == 0)
+        while (waiting > _service.Options.MaxWaitingOutput
+            && (Volatile.Read(ref _urgent) == 0 || waiting > (long)_service.Options.MaxWaitingOutput * UrgentFactor))
         {
             await _changed.WaitAsync(_closing.Token).ConfigureAwait(false);
             waiting = Interlocked.Read(ref _waiting);

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using Devolutions.IronPosh.Psrp;
 using Xunit;
 
@@ -100,6 +101,26 @@ public class ClixmlTests
     {
         Assert.Throws<PsrpException>(() => ClixmlReader.Read(new byte[] { 0x3C, 0x53, 0x3E, 0xFF, 0x3C, 0x2F, 0x53, 0x3E }));
         Assert.Equal((PsValue)"a", ClixmlReader.Read((byte[])[0xEF, 0xBB, 0xBF, .. "<S>a</S>"u8]));
+    }
+
+    [Fact]
+    public void Elements_are_limited()
+    {
+        var text = "<Obj><LST>" + string.Concat(Enumerable.Repeat("<S/>", 20)) + "</LST><MS><S N=\"a\"/></MS></Obj>";
+        Assert.Equal(20, ((PsCollection)ClixmlReader.Read(text, maxElements: 25)).Count);
+        Assert.Throws<PsrpException>(() => ClixmlReader.Read(text, maxElements: 24));
+        Assert.Throws<PsrpException>(() => ClixmlReader.Read(Encoding.UTF8.GetBytes(text), maxElements: 24));
+    }
+
+    /// <summary>With the same hash for all, a message of two megabytes took a minute to read.</summary>
+    [Fact]
+    public void Keys_that_are_bytes_have_different_hashes()
+    {
+        var hashes = Enumerable.Range(0, 1000).Select(i => ((PsValue)BitConverter.GetBytes(i)).GetHashCode()).ToHashSet();
+        Assert.InRange(hashes.Count, 990, 1000);
+        Assert.Equal(((PsValue)new byte[] { 1, 2 }).GetHashCode(), ((PsValue)new byte[] { 1, 2 }).GetHashCode());
+        var dictionary = new PsDictionary { { new byte[] { 1, 2 }, "a" } };
+        Assert.Equal("a", dictionary[(PsValue)new byte[] { 1, 2 }]?.AsString());
     }
 
     [Fact]

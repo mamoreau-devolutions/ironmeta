@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Devolutions.IronPosh.Psrp;
 
@@ -7,13 +8,18 @@ namespace Devolutions.IronPosh.Server;
 /// <summary>A pipeline that a client started in a <see cref="SimulatedPowerShell"/>.</summary>
 public sealed class ServerPipeline
 {
+    /// <summary>The bytes of input that may wait for the handler before the client does.</summary>
+    private const long MaxWaitingInput = 16 << 20;
+
     private readonly SimulatedPowerShell _session;
-    private readonly Channel<PsValue> _input = Channel.CreateUnbounded<PsValue>();
+    private readonly Channel<(PsValue Value, int Size)> _input = Channel.CreateUnbounded<(PsValue, int)>();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<PsHostResponse>> _calls = new();
     private readonly CancellationTokenSource _stopping = new();
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _lastCall;
+    private long _waitingInput;
     private int _state;
+    private int _isCreated;
 
     internal ServerPipeline(SimulatedPowerShell session, Guid id)
     {
@@ -24,14 +30,20 @@ public sealed class ServerPipeline
     public Guid Id { get; }
 
     /// <summary>What to run.</summary>
-    public CreatePipeline Command { get; internal set; } = new([[]]);
+    public CreatePipeline Command { get; private set; } = new([[]]);
 
     /// <summary>The text of the first command: a script, or the name of a command.</summary>
     public string Text => Command.Statements[0].Count > 0 ? Command.Statements[0][0].Text : "";
 
     /// <summary>The input, until the client ends it.</summary>
-    public IAsyncEnumerable<PsValue> ReadInputAsync(CancellationToken cancellationToken = default) =>
-        _input.Reader.ReadAllAsync(cancellationToken);
+    public async IAsyncEnumerable<PsValue> ReadInputAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        await foreach (var (value, size) in _input.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        {
+            Interlocked.Add(ref _waitingInput, -size);
+            yield return value;
+        }
+    }
 
     /// <summary>Writes an object of the output.</summary>
     public Task WriteAsync(PsValue value) => WriteAsync(new OutputRecord(value));
@@ -81,7 +93,33 @@ public sealed class ServerPipeline
         return response.Error is null ? response.Result : throw new PipelineFailedException(response.Error);
     }
 
-    internal void AddInput(PsValue value) => _input.Writer.TryWrite(value);
+    /// <exception cref="PsrpException">It has its command already.</exception>
+    internal void Create(CreatePipeline command)
+    {
+        if (Interlocked.Exchange(ref _isCreated, 1) != 0)
+        {
+            throw new PsrpException($"the client created the pipeline {Id} again");
+        }
+
+        Command = command;
+    }
+
+    internal void AddInput(PsValue value, int size)
+    {
+        if (!_ended.Task.IsCompleted && _input.Writer.TryWrite((value, size)))
+        {
+            Interlocked.Add(ref _waitingInput, size);
+        }
+    }
+
+    /// <summary>Waits while there is much input that the handler did not read: a client could send it without end.</summary>
+    internal async Task WaitForReaderAsync(CancellationToken cancellationToken)
+    {
+        while (Interlocked.Read(ref _waitingInput) > MaxWaitingInput && !_ended.Task.IsCompleted)
+        {
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
+    }
 
     internal void EndInput() => _input.Writer.TryComplete();
 

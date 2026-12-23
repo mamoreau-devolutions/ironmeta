@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Devolutions.IronPosh.Psrp;
 
 namespace Devolutions.IronPosh;
@@ -9,7 +10,7 @@ namespace Devolutions.IronPosh;
 internal sealed class SessionAnswers(IPsrpTransport shell)
 {
     private readonly object _gate = new();
-    private readonly Defragmenter _sent = new(), _received = new();
+    private readonly MessageTypes _sent = new(), _received = new();
     private int _expected;
 
     /// <summary>Whether something was not understood: an answer may come at any time then.</summary>
@@ -32,7 +33,7 @@ internal sealed class SessionAnswers(IPsrpTransport shell)
         _ => 0,
     });
 
-    private void Count(Defragmenter messages, ReadOnlyMemory<byte> block, Func<PsrpMessageType, int> change)
+    private void Count(MessageTypes messages, ReadOnlyMemory<byte> block, Func<PsrpMessageType, int> change)
     {
         lock (_gate)
         {
@@ -41,20 +42,78 @@ internal sealed class SessionAnswers(IPsrpTransport shell)
                 return;
             }
 
-            try
+            if (messages.Add(block.Span) is { } types)
             {
-                foreach (var message in messages.Add(block))
+                foreach (var type in types)
                 {
-                    _expected = Math.Max(0, _expected + change(message.Type));
+                    _expected = Math.Max(0, _expected + change(type));
                 }
             }
-            catch (PsrpException)
+            else
             {
                 // Whom it is for refuses it, or knows better.
                 _isLost = true;
             }
 
             shell.ExpectsSessionData = _isLost || _expected > 0;
+        }
+    }
+
+    /// <summary>
+    /// Finds the types of messages that are complete. It keeps nothing else of them: whom they are for has them as well.
+    /// </summary>
+    private sealed class MessageTypes
+    {
+        /// <summary>As many messages as may be incomplete at once, as for a <see cref="Defragmenter"/>.</summary>
+        private const int MaxPending = 64;
+
+        /// <summary>Where the type is in a message.</summary>
+        private const int TypeOffset = 4;
+
+        private readonly Dictionary<long, PsrpMessageType> _pending = [];
+
+        /// <returns>Null when it is not known what is in the block.</returns>
+        public List<PsrpMessageType>? Add(ReadOnlySpan<byte> block)
+        {
+            var result = new List<PsrpMessageType>();
+            while (!block.IsEmpty)
+            {
+                if (block.Length < Fragmenter.HeaderSize)
+                {
+                    return null;
+                }
+
+                var id = BinaryPrimitives.ReadInt64BigEndian(block);
+                var (isStart, isEnd) = ((block[16] & 1) != 0, (block[16] & 2) != 0);
+                var length = BinaryPrimitives.ReadUInt32BigEndian(block[17..]);
+                block = block[Fragmenter.HeaderSize..];
+                if (length > block.Length)
+                {
+                    return null;
+                }
+
+                if (isStart)
+                {
+                    if (length < TypeOffset + 4 || _pending.Count == MaxPending
+                        || !_pending.TryAdd(id, (PsrpMessageType)BinaryPrimitives.ReadUInt32LittleEndian(block[TypeOffset..])))
+                    {
+                        return null;
+                    }
+                }
+
+                block = block[(int)length..];
+                if (isEnd)
+                {
+                    if (!_pending.Remove(id, out var type))
+                    {
+                        return null;
+                    }
+
+                    result.Add(type);
+                }
+            }
+
+            return result;
         }
     }
 }

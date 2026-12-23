@@ -32,7 +32,8 @@ public sealed record WinRmShellServiceOptions
 
     /// <summary>
     /// How many bytes of output of a session wait for its client, about. Its PowerShell is not read further until the client
-    /// takes some.
+    /// takes some. While a request needs it to go on it may be four times as much, and from twice as much on, requests that
+    /// send are refused.
     /// </summary>
     public int MaxWaitingOutput { get; init; } = 16 << 20;
 
@@ -273,7 +274,7 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
                 return "<rsp:SignalResponse/>";
             case Actions.Delete:
                 _shells.TryRemove(shell.Id, out _);
-                await shell.CloseAsync(cancellationToken).ConfigureAwait(false);
+                await shell.CloseAsync(Timeout(), cancellationToken).ConfigureAwait(false);
                 return "";
             default:
                 throw Refuse("a:ActionNotSupported", $"{action} is not supported");

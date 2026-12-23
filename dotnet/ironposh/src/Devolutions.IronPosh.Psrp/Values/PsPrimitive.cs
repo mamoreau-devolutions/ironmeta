@@ -158,7 +158,22 @@ public sealed class PsPrimitive : PsValue, IEquatable<PsPrimitive>
 
     public override bool Equals(object? obj) => Equals(obj as PsPrimitive);
 
-    public override int GetHashCode() => HashCode.Combine(Kind, _value is byte[] bytes ? bytes.Length : _value);
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Kind);
+        if (_value is byte[] bytes)
+        {
+            // Of the content: a peer could make a dictionary of keys that only differ by it, and each would be compared to all.
+            hash.AddBytes(bytes);
+        }
+        else
+        {
+            hash.Add(_value);
+        }
+
+        return hash.ToHashCode();
+    }
 
     /// <summary>The text PowerShell shows for the value, in the invariant culture: nothing for <c>$null</c>.</summary>
     public override string ToString() => _value switch

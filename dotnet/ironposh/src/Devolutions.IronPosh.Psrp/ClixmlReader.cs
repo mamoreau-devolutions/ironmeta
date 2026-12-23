@@ -12,6 +12,12 @@ public static class ClixmlReader
     public const int MaxDepth = 100;
 
     /// <summary>
+    /// How many elements and attributes a document has at most, unless told otherwise. Each takes a hundred bytes of memory
+    /// or more, and four in a message.
+    /// </summary>
+    public const int DefaultMaxElements = 10_000_000;
+
+    /// <summary>
     /// As deep as elements get with <see cref="MaxDepth"/> objects: each may have a property list or a dictionary entry
     /// around it.
     /// </summary>
@@ -27,8 +33,9 @@ public static class ClixmlReader
     /// <param name="key">
     /// The session key; without it, secure strings stay encrypted (<see cref="PsSecureString.IsEncrypted"/>).
     /// </param>
+    /// <param name="maxElements">The most elements and attributes, together.</param>
     /// <exception cref="PsrpException">The data is not CLIXML, or a secure string has another key.</exception>
-    public static PsValue Read(ReadOnlyMemory<byte> utf8, SessionKey? key = null)
+    public static PsValue Read(ReadOnlyMemory<byte> utf8, SessionKey? key = null, int maxElements = DefaultMaxElements)
     {
         string text;
         try
@@ -43,11 +50,12 @@ public static class ClixmlReader
             throw new PsrpException("the CLIXML is not in UTF-8", e);
         }
 
-        return Read(text, key);
+        return Read(text, key, maxElements);
     }
 
-    /// <inheritdoc cref="Read(ReadOnlyMemory{byte}, SessionKey)"/>
-    public static PsValue Read(string text, SessionKey? key = null) => new Reader(key).ReadValue(Parse(text), 0);
+    /// <inheritdoc cref="Read(ReadOnlyMemory{byte}, SessionKey, int)"/>
+    public static PsValue Read(string text, SessionKey? key = null, int maxElements = DefaultMaxElements) =>
+        new Reader(key).ReadValue(Parse(text, maxElements), 0);
 
     /// <summary>
     /// Reads a whole document, as <c>Export-Clixml</c> and the redirected streams of <c>powershell.exe</c> have them: an
@@ -57,7 +65,7 @@ public static class ClixmlReader
     public static IReadOnlyList<PsValue> ReadDocument(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
-        var root = Parse(text.StartsWith("#< CLIXML", StringComparison.Ordinal) ? text["#< CLIXML".Length..].TrimStart() : text);
+        var root = Parse(text.StartsWith("#< CLIXML", StringComparison.Ordinal) ? text["#< CLIXML".Length..].TrimStart() : text, DefaultMaxElements);
         if (root.Name.LocalName != "Objs")
         {
             throw new PsrpException("the CLIXML document has no Objs element");
@@ -67,7 +75,7 @@ public static class ClixmlReader
         return [.. root.Elements().Select(e => reader.ReadValue(e, 0))];
     }
 
-    private static XElement Parse(string text)
+    private static XElement Parse(string text, int maxElements)
     {
         ArgumentNullException.ThrowIfNull(text);
         try
@@ -80,7 +88,7 @@ public static class ClixmlReader
                 // PowerShell writes some characters that XML 1.0 does not allow, as references.
                 CheckCharacters = false,
             });
-            using var bounded = new BoundedReader(reader, MaxElementDepth);
+            using var bounded = new BoundedReader(reader, MaxElementDepth, maxElements);
             return XElement.Load(bounded, LoadOptions.PreserveWhitespace);
         }
         catch (XmlException e)
@@ -400,15 +408,29 @@ public static class ClixmlReader
         }
     }
 
-    /// <summary>Stops at elements too deep, before a tree is made of them.</summary>
-    private sealed class BoundedReader(XmlReader inner, int maxDepth) : XmlReader
+    /// <summary>Stops at elements too deep, and at too many, before a tree is made of them.</summary>
+    private sealed class BoundedReader(XmlReader inner, int maxDepth, int maxElements) : XmlReader
     {
+        private long _count;
+
         public override bool Read()
         {
-            var isRead = inner.Read();
-            return !isRead || inner.Depth <= maxDepth
-                ? isRead
-                : throw new PsrpException("the elements of the CLIXML are too deep inside one another");
+            if (!inner.Read())
+            {
+                return false;
+            }
+
+            if (inner.Depth > maxDepth)
+            {
+                throw new PsrpException("the elements of the CLIXML are too deep inside one another");
+            }
+
+            if (inner.NodeType == XmlNodeType.Element && (_count += 1 + inner.AttributeCount) > maxElements)
+            {
+                throw new PsrpException($"the CLIXML has more than {maxElements} elements and attributes");
+            }
+
+            return true;
         }
 
         public override int AttributeCount => inner.AttributeCount;
