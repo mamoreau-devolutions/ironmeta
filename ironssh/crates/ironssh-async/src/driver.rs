@@ -104,6 +104,9 @@ const MAX_REST: usize = 16 << 20;
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
+/// Output waiting for the connection above which writers wait: the server may open a window as far as it likes.
+const MAX_UNWRITTEN: usize = 1 << 20;
+
 /// The connection after authentication: run it ([`run`](Self::run)) for the [`Client`] and its channels to
 /// work. It spawns nothing and keeps no timer: drive it with the runtime's `spawn` (`tokio::spawn`,
 /// `wasm_bindgen_futures::spawn_local`) or next to the application's own future, and send keepalives with
@@ -268,13 +271,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn release_writes(&mut self) {
         let connector = &self.connector;
         let channels = &self.channels;
+        let has_room = self.out.len() + connector.output_len() <= MAX_UNWRITTEN;
         self.writes.retain(|id, replies| {
             if !channels.contains_key(id) {
                 for reply in replies.drain(..) {
                     let _ = reply.send(Err(Error::closed()));
                 }
                 false
-            } else if connector.pending_data(*id) <= WRITE_HIGH_WATER {
+            } else if has_room && connector.pending_data(*id) <= WRITE_HIGH_WATER {
                 for reply in replies.drain(..) {
                     let _ = reply.send(Ok(()));
                 }

@@ -1173,3 +1173,120 @@ async fn a_failed_write_downstream_leaves_what_the_client_sent() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
+
+/// A server that opens a large window and then reads slowly, or not at all: what the application wrote went to the memory, as
+/// only what waits for a window held it back.
+#[tokio::test]
+async fn a_large_window_does_not_take_all_that_is_written() {
+    let client = connect(|server, event| match event {
+        ServerEvent::Exec { .. } => {
+            let adjust = ironssh_pdu::ChannelWindowAdjust {
+                recipient_channel: 0,
+                bytes_to_add: 0x7000_0000,
+            };
+            let adjust = ironssh_pdu::Message::ChannelWindowAdjust(adjust);
+            server.send_payload(&ironssh_pdu::encode_vec(&adjust).unwrap()).unwrap();
+            Duration::ZERO
+        }
+        ServerEvent::Data { .. } => Duration::from_secs(3600),
+        _ => Duration::ZERO,
+    })
+    .await;
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("sink").await.unwrap();
+    let data = vec![0; 64 * 1024];
+    let mut written = 0;
+    // 32 MB.
+    while written < 512 {
+        match tokio::time::timeout(Duration::from_secs(3), channel.write(&data)).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        written += 1;
+    }
+    assert!((10..100).contains(&written), "{written} writes");
+}
+
+/// The largest window, as PuTTY's: no data waits for it, only for the connection. A client that opened it and then read nothing
+/// filled the memory of the proxy.
+#[tokio::test]
+async fn a_stalled_client_with_a_large_window_holds_the_server_back() {
+    const LEN: usize = 48 << 20;
+
+    let (stream, log) = proxied(|server, event| {
+        if let ServerEvent::Exec { channel, .. } = event {
+            server.send_data(channel, &vec![0; LEN]).unwrap();
+        }
+        Duration::ZERO
+    });
+    let mut client = SlowClient::login(stream, alice()).await;
+    let channel = client.open_session().await;
+    let adjust = ironssh_pdu::Message::ChannelWindowAdjust(ironssh_pdu::ChannelWindowAdjust {
+        recipient_channel: 0,
+        bytes_to_add: 0x7000_0000,
+    });
+    client
+        .connector
+        .send_raw_payload(&ironssh_pdu::encode_vec(&adjust).unwrap())
+        .unwrap();
+    client.connector.exec(channel, "flood").unwrap();
+    client.send().await;
+    let mut taken = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = log.lock().unwrap().to_client;
+        if now != 0 && now == taken {
+            break;
+        }
+        taken = now;
+    }
+    assert!(taken < 8 << 20, "the proxy took {taken} bytes");
+}
+
+/// The proxy answers the SFTP requests that the filter refuses. They never wait for the server: a client that takes no
+/// answers could have any number of them wait for its window.
+#[tokio::test]
+async fn refusals_nobody_reads_are_bounded() {
+    const LEN: usize = 16 << 20;
+
+    let (stream, _) = proxied(|server, event| {
+        if let ServerEvent::Data { channel, .. } = event {
+            let version = Hello::init().encode_packet(packet_type::VERSION).unwrap();
+            server.send_data(channel, &version).unwrap();
+        }
+        Duration::ZERO
+    });
+    let mut config = alice();
+    config.auto_window_adjust = false;
+    config.rekey_after_bytes = None;
+    let mut client = SlowClient::login(stream, config).await;
+    let channel = client.open_session().await;
+    let subsystem = ChannelRequestKind::Subsystem {
+        name: "sftp".to_owned(),
+    };
+    client.connector.channel_request(channel, subsystem, true).unwrap();
+    client
+        .wait(|event| matches!(event, Event::ChannelRequestResult { success: true, .. }))
+        .await;
+    let init = Hello::init().encode_packet(packet_type::INIT).unwrap();
+    client.connector.send_data(channel, &init).unwrap();
+    client.wait(|event| matches!(event, Event::ChannelData { .. })).await;
+    let request = Request::Remove {
+        path: "/protected".into(),
+    };
+    let request = request.encode_packet(7).unwrap();
+    client
+        .connector
+        .send_data(channel, &request.repeat(LEN / request.len()))
+        .unwrap();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        client.send().await;
+        match tokio::time::timeout(Duration::from_secs(3), client.stream.read(&mut buf)).await {
+            Ok(n) => client.connector.receive(&buf[..n.unwrap()]).unwrap(),
+            Err(_) => break,
+        }
+    }
+    let left = client.connector.pending_data(channel);
+    assert!(left > LEN / 2, "the proxy took all but {left} bytes");
+}

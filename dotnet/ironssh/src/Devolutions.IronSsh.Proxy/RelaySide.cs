@@ -38,7 +38,7 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// </summary>
     private (ExceptionDispatchInfo Error, Task Deadline)? _failure;
 
-    private bool IsFull => _queued + _inFlight >= MaxUnread;
+    private bool IsFull => Waiting >= MaxUnread;
 
     /// <summary>
     /// The side that gets what this one asks for: nothing more is read from here while too much waits there. Channel data waits
@@ -46,7 +46,11 @@ internal sealed class RelaySide(Stream stream) : IDisposable
     /// </summary>
     public RelaySide? Target { get; set; }
 
-    private bool IsHeld => IsFull || Target is { IsFull: true };
+    /// <summary>The bytes that wait for this side to read them.</summary>
+    public long Waiting => _queued + _inFlight;
+
+    /// <summary>Whether nothing is read from this side for now.</summary>
+    public bool IsHeld => IsFull || Target is { IsFull: true };
 
     /// <summary>Whether output is on its way to this side, and some of it went out since the last call.</summary>
     public bool IsTakingOutput() =>

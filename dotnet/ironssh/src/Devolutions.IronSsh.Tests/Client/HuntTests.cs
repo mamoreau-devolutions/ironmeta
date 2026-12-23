@@ -244,4 +244,84 @@ public class HuntTests
         Assert.Equal(data, copy.ToArray());
         Assert.Equal(0u, (await channel.WaitForExitAsync().WaitAsync(ClientFixture.Limit)).Status);
     }
+
+    /// <summary>
+    /// A server that opens a large window and then reads slowly, or not at all: what the application wrote went to the memory,
+    /// as only what waits for a window held it back.
+    /// </summary>
+    [Fact]
+    public async Task ALargeWindowDoesNotTakeAllThatIsWritten()
+    {
+        var stalled = new TaskCompletionSource();
+        var stream = ScriptedServer.Start(async (server, received) =>
+        {
+            if (received is ServerEvent.ChannelRequest)
+            {
+                server.SendRaw(new ChannelWindowAdjust(0, 0x7000_0000).ToArray());
+            }
+            else if (received is ServerEvent.ChannelData)
+            {
+                await stalled.Task;
+            }
+
+            return true;
+        }).Client;
+        await using var client = await SshClient.ConnectAsync(stream, ClientFixture.Options());
+        using var channel = await client.StartAsync("sink");
+        var data = new byte[64 * 1024];
+        var written = 0;
+        await Assert.ThrowsAsync<TimeoutException>(async () =>
+        {
+            // 32 MB.
+            for (; written < 512; written++)
+            {
+                await channel.StandardInput.WriteAsync(data).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            }
+        });
+        stalled.SetResult();
+        Assert.InRange(written, 10, 100);
+    }
+
+    /// <summary>
+    /// A server that sends one byte at a time took many times the memory of its data. Whatever the sizes, the data stays the same.
+    /// </summary>
+    [Fact]
+    public void SmallPacketsTakeLittleMemory()
+    {
+        const int Count = 1_000_000;
+        var buffer = new ReceiveBuffer(_ => { }, int.MaxValue);
+        var bytes = Enumerable.Range(0, Count).Select(i => (byte)i).ToArray();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < Count; i++)
+        {
+            buffer.Add(bytes.AsMemory(i, 1));
+        }
+
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, Count, 2 * Count);
+        var random = new Random(1);
+        var expected = new MemoryStream();
+        expected.Write(bytes);
+        using var actual = new MemoryStream();
+        var part = new byte[20_000];
+        for (var i = 0; i < 2000; i++)
+        {
+            var data = new byte[random.Next(3) switch { 0 => random.Next(1, 10), 1 => random.Next(1, 5000), _ => 4096 }];
+            random.NextBytes(data);
+            buffer.Add(data);
+            expected.Write(data);
+            if (random.Next(2) == 0)
+            {
+                Assert.True(buffer.TryRead(part.AsSpan(0, random.Next(1, part.Length)), out var count, out _));
+                actual.Write(part, 0, count);
+            }
+        }
+
+        buffer.End(() => null);
+        while (buffer.TryRead(part, out var count, out _) && count != 0)
+        {
+            actual.Write(part, 0, count);
+        }
+
+        Assert.Equal(expected.ToArray(), actual.ToArray());
+    }
 }

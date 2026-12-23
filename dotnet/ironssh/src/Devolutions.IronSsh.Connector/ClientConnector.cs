@@ -66,6 +66,9 @@ public sealed class ClientConnector : IDisposable
 
     private int _preambleLength;
 
+    /// <summary>What the banners of the server may still take; the others are dropped.</summary>
+    private int _bannerRoom = 1 << 20;
+
     /// <summary>The key exchange under way.</summary>
     private Kex? _kex;
     private bool _isInitialKexDone;
@@ -135,6 +138,12 @@ public sealed class ClientConnector : IDisposable
     public ClientConfig Config { get; }
 
     public bool HasOutput => _output.Length != 0;
+
+    /// <summary>
+    /// The bytes that <see cref="TakeOutput"/> would return. A server may open its windows as far as it likes: hold the writers
+    /// back while much waits here or for the connection.
+    /// </summary>
+    public int OutputLength => _output.Length;
 
     public bool IsAuthenticated => _auth == AuthState.Done;
 
@@ -602,7 +611,14 @@ public sealed class ClientConnector : IDisposable
                 HandleServiceAccept();
                 break;
             case UserauthBanner banner:
-                _events.Enqueue(new ClientEvent.Banner(banner.Text));
+                // They come before the end of the login (RFC 4252 section 5.4), as many as the server likes. An empty one counts
+                // too, for what it takes to keep it.
+                if (!IsAuthenticated && _bannerRoom >= banner.Text.Length + 64)
+                {
+                    _bannerRoom -= banner.Text.Length + 64;
+                    _events.Enqueue(new ClientEvent.Banner(banner.Text));
+                }
+
                 break;
             case UserauthFailure failure:
                 HandleAuthFailure(failure);
@@ -1376,16 +1392,31 @@ public sealed class ClientConnector : IDisposable
                 break;
             case ChannelData m:
                 TakeWindow(m.RecipientChannel, m.Data.Length);
-                _events.Enqueue(new ClientEvent.ChannelData(new ChannelId(m.RecipientChannel), m.Data));
+
+                // Without data it takes no window: nothing would limit what waits for the application.
+                if (!m.Data.IsEmpty)
+                {
+                    _events.Enqueue(new ClientEvent.ChannelData(new ChannelId(m.RecipientChannel), m.Data));
+                }
+
                 break;
             case ChannelExtendedData m:
                 TakeWindow(m.RecipientChannel, m.Data.Length);
-                _events.Enqueue(
-                    new ClientEvent.ChannelExtendedData(new ChannelId(m.RecipientChannel), m.DataTypeCode, m.Data));
+                if (!m.Data.IsEmpty)
+                {
+                    _events.Enqueue(
+                        new ClientEvent.ChannelExtendedData(new ChannelId(m.RecipientChannel), m.DataTypeCode, m.Data));
+                }
+
                 break;
             case ChannelEof m:
-                GetOpenChannel(m.RecipientChannel);
-                _events.Enqueue(new ClientEvent.ChannelEof(new ChannelId(m.RecipientChannel)));
+                var ended = GetOpenChannel(m.RecipientChannel);
+                if (!ended.IsEofReceived)
+                {
+                    ended.IsEofReceived = true;
+                    _events.Enqueue(new ClientEvent.ChannelEof(new ChannelId(m.RecipientChannel)));
+                }
+
                 break;
             case ChannelClose m:
                 var closed = GetOpenChannel(m.RecipientChannel);
@@ -1455,10 +1486,15 @@ public sealed class ClientConnector : IDisposable
         var id = new ChannelId(request.RecipientChannel);
         switch (request.Request)
         {
+            // Only the first: they take no window, so nothing would limit what waits for the application.
+            case ChannelRequestKind.ExitStatus or ChannelRequestKind.ExitSignal when channel.IsExitReported:
+                break;
             case ChannelRequestKind.ExitStatus exit:
+                channel.IsExitReported = true;
                 _events.Enqueue(new ClientEvent.ExitStatus(id, exit.Status));
                 break;
             case ChannelRequestKind.ExitSignal exit:
+                channel.IsExitReported = true;
                 _events.Enqueue(new ClientEvent.ExitSignal(id, exit.SignalId, exit.CoreDumped, exit.ErrorMessage));
                 break;
         }
@@ -1631,6 +1667,11 @@ public sealed class ClientConnector : IDisposable
         public bool IsEofRequested { get; set; }
 
         public bool IsEofSent { get; set; }
+
+        public bool IsEofReceived { get; set; }
+
+        /// <summary>An exit status or signal was reported: a command ends once.</summary>
+        public bool IsExitReported { get; set; }
 
         public bool IsCloseRequested { get; set; }
 

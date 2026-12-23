@@ -25,7 +25,9 @@ public abstract record ClientEvent
     /// <summary>A key exchange finished. The first one comes before the authentication.</summary>
     public sealed record KeyExchangeDone : ClientEvent;
 
-    /// <summary>A message to show the user before the authentication.</summary>
+    /// <summary>
+    /// A message to show the user before the authentication. Those past a million characters in all are dropped.
+    /// </summary>
     public sealed record Banner(string Text) : ClientEvent;
 
     /// <summary>

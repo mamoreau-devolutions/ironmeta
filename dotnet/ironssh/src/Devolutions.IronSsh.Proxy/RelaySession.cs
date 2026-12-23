@@ -266,9 +266,10 @@ internal sealed class RelaySession(
             return;
         }
 
-        if (up.Side.IsTakingOutput())
+        if (up.Side.IsTakingOutput() || up.Side.IsHeld)
         {
-            // The keepalives wait behind what still goes out, which shows as well that the server is there.
+            // The keepalives wait behind what still goes out, which shows as well that the server is there. Nor are its answers
+            // read while the client does not read.
             _lastActivity = clock.GetTimestamp();
             return;
         }
@@ -325,15 +326,21 @@ internal sealed class RelaySession(
             return;
         }
 
+        // A client may open its windows as far as it likes, and then read nothing: what they let through counts too.
+        var isClientReading = down.Waiting + server.OutputLength < MaxQueued;
         foreach (var link in _links)
         {
-            if (link.OwedToServer != 0 && !link.IsUpClosed && server.GetPendingLength(link.Down) < MaxQueued)
+            var queued = server.GetPendingLength(link.Down);
+            if (link.OwedToServer != 0 && !link.IsUpClosed && isClientReading && queued < MaxQueued)
             {
                 up.Connector.Consume(link.Up, link.OwedToServer);
                 link.OwedToServer = 0;
             }
 
-            if (link.OwedToClient != 0 && !link.IsDownClosed && up.Connector.GetPendingLength(link.Up) < MaxQueued)
+            // The refusals of the filter answer requests that never wait for the server.
+            var isRefusedMuch = link.Sftp is { } sftp && sftp.Held + queued >= MaxQueued;
+            if (link.OwedToClient != 0 && !link.IsDownClosed && !isRefusedMuch
+                && up.Connector.GetPendingLength(link.Up) < MaxQueued)
             {
                 server.Consume(link.Down, link.OwedToClient);
                 link.OwedToClient = 0;
@@ -381,6 +388,7 @@ internal sealed class RelaySession(
 
             _up = new Upside(side, new ClientConnector(config), upstream);
             down.Target = side;
+            side.Target = down;
         }
         catch (Exception e)
         {

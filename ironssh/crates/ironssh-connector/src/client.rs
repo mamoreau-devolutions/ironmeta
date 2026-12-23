@@ -41,7 +41,7 @@ pub struct ChannelId(pub u32);
 pub enum Event {
     /// A key exchange finished; the first one comes before authentication starts.
     KeyExchangeDone,
-    /// A message the server wants shown to the user before authentication.
+    /// A message the server wants shown to the user before authentication. Those past 1 MiB in all are dropped.
     Banner(String),
     /// The user is authenticated: channels can be opened.
     Authenticated,
@@ -231,9 +231,14 @@ struct Channel {
     close_requested: bool,
     close_sent: bool,
     eof_received: bool,
+    /// An exit status or signal was reported: a command ends once.
+    exit_reported: bool,
     /// Channel requests sent with `want_reply`, awaiting an answer, in order.
     outstanding_requests: usize,
 }
+
+/// What the banners of one login may take in all; the others are dropped.
+const MAX_BANNERS: usize = 1 << 20;
 
 /// A sans-I/O SSH client connection.
 ///
@@ -296,6 +301,8 @@ pub struct ClientConnector {
     channels: BTreeMap<u32, Channel>,
     next_channel: u32,
     events: VecDeque<Event>,
+    /// What the banners of the server may still take.
+    banner_room: usize,
 }
 
 impl core::fmt::Debug for ClientConnector {
@@ -365,6 +372,7 @@ impl ClientConnector {
             channels: BTreeMap::new(),
             next_channel: 0,
             events: VecDeque::new(),
+            banner_room: MAX_BANNERS,
         };
         let line = encode_vec(&connector.identification)?;
         connector.output.extend_from_slice(&line);
@@ -393,6 +401,12 @@ impl ClientConnector {
 
     pub fn has_output(&self) -> bool {
         !self.output.is_empty()
+    }
+
+    /// The bytes that [`take_output`](Self::take_output) would return. A server may open its windows as far as it likes:
+    /// hold the writers back while much waits here or for the connection.
+    pub fn output_len(&self) -> usize {
+        self.output.len()
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -703,7 +717,13 @@ impl ClientConnector {
             }
             Message::ServiceAccept(_) => self.handle_service_accept(),
             Message::UserauthBanner(banner) => {
-                self.events.push_back(Event::Banner(banner.message));
+                // They come before the end of the login (RFC 4252 section 5.4), as many as the server likes. An empty one
+                // counts too, for what it takes to keep it.
+                let left = self.banner_room.checked_sub(banner.message.len().saturating_add(64));
+                if let (false, Some(left)) = (self.is_authenticated(), left) {
+                    self.banner_room = left;
+                    self.events.push_back(Event::Banner(banner.message));
+                }
                 Ok(())
             }
             Message::UserauthFailure(failure) => self.handle_auth_failure(&failure),
@@ -752,24 +772,31 @@ impl ClientConnector {
             }
             Message::ChannelData(m) => {
                 self.consume_window(m.recipient_channel, m.data.len())?;
-                self.events.push_back(Event::ChannelData {
-                    channel: ChannelId(m.recipient_channel),
-                    data: m.data,
-                });
+                // Without data it takes no window: nothing would limit what waits for the application.
+                if !m.data.is_empty() {
+                    self.events.push_back(Event::ChannelData {
+                        channel: ChannelId(m.recipient_channel),
+                        data: m.data,
+                    });
+                }
                 Ok(())
             }
             Message::ChannelExtendedData(m) => {
                 self.consume_window(m.recipient_channel, m.data.len())?;
-                self.events.push_back(Event::ChannelExtendedData {
-                    channel: ChannelId(m.recipient_channel),
-                    data_type: m.data_type_code,
-                    data: m.data,
-                });
+                if !m.data.is_empty() {
+                    self.events.push_back(Event::ChannelExtendedData {
+                        channel: ChannelId(m.recipient_channel),
+                        data_type: m.data_type_code,
+                        data: m.data,
+                    });
+                }
                 Ok(())
             }
             Message::ChannelEof(m) => {
-                self.open_channel_mut(m.recipient_channel)?.eof_received = true;
-                self.events.push_back(Event::ChannelEof(ChannelId(m.recipient_channel)));
+                let channel = self.open_channel_mut(m.recipient_channel)?;
+                if !core::mem::replace(&mut channel.eof_received, true) {
+                    self.events.push_back(Event::ChannelEof(ChannelId(m.recipient_channel)));
+                }
                 Ok(())
             }
             Message::ChannelClose(m) => {
@@ -1476,8 +1503,15 @@ impl ClientConnector {
         let id = request.recipient_channel;
         let open = self.open_channel_mut(id)?;
         let (remote_id, close_sent) = (open.remote_id, open.close_sent);
+        let is_exit = matches!(
+            request.request,
+            ChannelRequestKind::ExitStatus { .. } | ChannelRequestKind::ExitSignal { .. }
+        );
+        // Only the first: they take no window, so nothing would limit what waits for the application.
+        let is_repeated = is_exit && core::mem::replace(&mut open.exit_reported, true);
         let channel = ChannelId(id);
         match request.request {
+            _ if is_repeated => {}
             ChannelRequestKind::ExitStatus { exit_status } => {
                 self.events.push_back(Event::ExitStatus {
                     channel,
@@ -1825,6 +1859,7 @@ impl ClientConnector {
                 close_requested: false,
                 close_sent: false,
                 eof_received: false,
+                exit_reported: false,
                 outstanding_requests: 0,
             },
         );
@@ -1864,6 +1899,7 @@ impl ClientConnector {
                 close_requested: false,
                 close_sent: false,
                 eof_received: false,
+                exit_reported: false,
                 outstanding_requests: 0,
             },
         );

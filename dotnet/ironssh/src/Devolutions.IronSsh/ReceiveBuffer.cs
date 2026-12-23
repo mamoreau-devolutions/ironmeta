@@ -10,7 +10,18 @@ namespace Devolutions.IronSsh;
 /// </param>
 internal sealed class ReceiveBuffer(Action<int> credit, int free)
 {
-    private readonly Queue<ReadOnlyMemory<byte>> _chunks = [];
+    /// <summary>
+    /// Data shorter than this is copied next to other data: a server that sends a byte at a time would otherwise take many times
+    /// the memory of its data.
+    /// </summary>
+    private const int MinChunk = 4096;
+
+    private const int BlockLength = 2 * MinChunk;
+
+    private readonly Queue<Chunk> _chunks = [];
+
+    /// <summary>The last chunk, if it is a block with room for more.</summary>
+    private Chunk? _block;
 
     /// <summary>What was read of the first chunk.</summary>
     private int _consumed;
@@ -30,7 +41,7 @@ internal sealed class ReceiveBuffer(Action<int> credit, int free)
 
         if (!data.IsEmpty)
         {
-            _chunks.Enqueue(data);
+            Append(data);
             _length += data.Length;
             _uncredited += data.Length;
             Credit();
@@ -43,6 +54,7 @@ internal sealed class ReceiveBuffer(Action<int> credit, int free)
     {
         _isDiscarding = true;
         _chunks.Clear();
+        _block = null;
         _consumed = 0;
         _length = 0;
         Credit();
@@ -75,7 +87,7 @@ internal sealed class ReceiveBuffer(Action<int> credit, int free)
 
         while (count < destination.Length && _chunks.TryPeek(out var chunk))
         {
-            var rest = chunk.Span[_consumed..];
+            var rest = chunk.Data.Span[_consumed..chunk.Length];
             var taken = Math.Min(rest.Length, destination.Length - count);
             rest[..taken].CopyTo(destination[count..]);
             count += taken;
@@ -84,12 +96,34 @@ internal sealed class ReceiveBuffer(Action<int> credit, int free)
             {
                 _chunks.Dequeue();
                 _consumed = 0;
+                _block = _chunks.Count == 0 ? null : _block;
             }
         }
 
         _length -= count;
         Credit();
         return true;
+    }
+
+    private void Append(ReadOnlyMemory<byte> data)
+    {
+        if (data.Length >= MinChunk)
+        {
+            _chunks.Enqueue(new Chunk(data, data.Length));
+            _block = null;
+            return;
+        }
+
+        if (_block is null || _block.Room.Length - _block.Length < data.Length)
+        {
+            // Little at first, for the applications that read as it comes.
+            var room = new byte[_chunks.Count == 0 ? Math.Max(data.Length, 256) : BlockLength];
+            _block = new Chunk(room, 0) { Room = room };
+            _chunks.Enqueue(_block);
+        }
+
+        data.CopyTo(_block.Room.AsMemory(_block.Length));
+        _block.Length += data.Length;
     }
 
     private void Wake()
@@ -106,5 +140,15 @@ internal sealed class ReceiveBuffer(Action<int> credit, int free)
             credit(_uncredited - kept);
             _uncredited = kept;
         }
+    }
+
+    private sealed class Chunk(ReadOnlyMemory<byte> data, int length)
+    {
+        public ReadOnlyMemory<byte> Data { get; } = data;
+
+        public int Length { get; set; } = length;
+
+        /// <summary>The array of a block, to add to.</summary>
+        public byte[] Room { get; init; } = [];
     }
 }

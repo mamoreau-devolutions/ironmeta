@@ -332,6 +332,8 @@ struct Relay<F> {
     agent_session: Option<ChannelId>,
     /// The same for X11 forwarding: `x11` channels from the server go through the session that last asked.
     x11_session: Option<ChannelId>,
+    /// The output that waits for the client to read it, besides that of the connector.
+    down_waiting: usize,
 }
 
 /// Runs a proxy session on `downstream` (a client's connection) until either side ends. `config.delegate` is
@@ -354,6 +356,7 @@ where
         keepalives_unanswered: 0,
         agent_session: None,
         x11_session: None,
+        down_waiting: 0,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_out = Vec::new();
@@ -440,6 +443,7 @@ impl<F: ProxyFilter> Relay<F> {
         let mut down_buf = vec![0u8; 64 * 1024];
         let mut up_buf = vec![0u8; 64 * 1024];
         loop {
+            self.down_waiting = down_out.len();
             // The grace time also bounds the filter's decision and the upstream agent.
             match login_deadline.filter(|_| !self.server.is_authenticated()) {
                 Some(deadline) => match tokio::time::timeout_at(deadline, self.step()).await {
@@ -475,12 +479,13 @@ impl<F: ProxyFilter> Relay<F> {
                 down_flush_due = false;
             }
             let down_until = down_failure.as_ref().map(|(_, until)| *until);
-            let mut down_readable = down_out.len() < MAX_UNREAD;
+            let is_client_stalled = down_out.len() >= MAX_UNREAD;
+            let mut down_readable = !is_client_stalled;
             let (up_reader, up_writer) = match &mut self.up {
                 Some(up) => {
                     up.out.extend(up.connector.take_output());
                     down_readable &= up.out.len() < MAX_UNREAD;
-                    let reader = (up.out.len() < MAX_UNREAD).then_some(&mut up.reader);
+                    let reader = (up.out.len() < MAX_UNREAD && !is_client_stalled).then_some(&mut up.reader);
                     (reader, Some((&mut up.writer, &mut up.out, &mut up.flush_due)))
                 }
                 None => (None, None),
@@ -491,6 +496,10 @@ impl<F: ProxyFilter> Relay<F> {
                         continue;
                     };
                     keepalive_at = Some(tokio::time::Instant::now() + interval);
+                    if is_client_stalled {
+                        // The answers of the server are not read meanwhile.
+                        continue;
+                    }
                     // The keepalives wait behind what still goes out, which shows as well that the server is there.
                     if self
                         .up
@@ -1163,11 +1172,23 @@ impl<F: ProxyFilter> Relay<F> {
         let Some(up) = self.up.as_mut() else {
             return Ok(());
         };
+        // A client may open its windows as far as it likes, and then read nothing: what they let through counts too.
+        let is_client_reading = self.down_waiting + self.server.output_len() < MAX_QUEUED;
         for link in &mut self.links {
-            if link.owed > 0 && !link.up_closed && self.server.queued_len(link.down) < MAX_QUEUED {
+            let queued = self.server.queued_len(link.down);
+            if link.owed > 0 && !link.up_closed && is_client_reading && queued < MAX_QUEUED {
                 lenient(up.connector.consume(link.up, core::mem::take(&mut link.owed)))?;
             }
-            if link.owed_down > 0 && !link.down_closed && up.connector.pending_data(link.up) < MAX_QUEUED {
+            // The refusals of the filter answer requests that never wait for the server.
+            let is_refused_much = link
+                .sftp
+                .as_ref()
+                .is_some_and(|sftp| sftp.held.len() + queued >= MAX_QUEUED);
+            if link.owed_down > 0
+                && !link.down_closed
+                && !is_refused_much
+                && up.connector.pending_data(link.up) < MAX_QUEUED
+            {
                 self.server.consume(link.down, core::mem::take(&mut link.owed_down))?;
             }
         }

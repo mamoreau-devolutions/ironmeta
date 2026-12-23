@@ -1170,7 +1170,8 @@ fn text_that_is_not_utf8_does_not_end_the_connection() {
         })
     };
     let mut server = MockServer::new();
-    let mut client = ClientConnector::new(config(vec![AuthMethodKind::Password], PASSWORD)).unwrap();
+    // The login waits for the application: a banner after it is not shown.
+    let mut client = ClientConnector::new(config(vec![AuthMethodKind::GssapiWithMic], PASSWORD)).unwrap();
     pump(&mut client, &mut server).unwrap();
     server.send(&raw(4, &[&[1], b"\0\0\0\x04caf\xe9", b"\0\0\0\0"]));
     server.send(&raw(53, &[b"\0\0\0\x04caf\xe9", b"\0\0\0\0"]));

@@ -14,6 +14,9 @@ internal sealed class SftpInspector(ChannelId channel, ProxyFilter filter)
     private bool _isInitSeen;
     private bool _isVersionSeen;
 
+    /// <summary>The bytes of the refusals that <see cref="TakeRefusals"/> did not give yet.</summary>
+    public int Held => _refusals.Length;
+
     /// <summary>After an answer that does not parse, they go on without inspection.</summary>
     private bool _isResponseBroken;
 

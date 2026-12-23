@@ -210,3 +210,19 @@ async fn a_write_past_the_last_offset_fails() {
         );
     }
 }
+
+/// Only `read_to_end` checked the answers to its reads. More data than asked for overran the buffer of a caller of `read`, and
+/// an answer without data had it ask for the same part forever.
+#[tokio::test]
+async fn a_read_answered_with_another_size_fails() {
+    for size in [0, 11] {
+        let (stream, _requests) = spawn(move |request| match request {
+            Request::Open { .. } => Response::Handle(b"f".to_vec()),
+            Request::Read { .. } => Response::Data(vec![0; size]),
+            _ => status(StatusCode::OK),
+        });
+        let client = SftpClient::start_on(stream).await.expect("start");
+        let file = client.open("/f", OpenFlags::READ).await.expect("open");
+        file.read(0, 10).await.expect_err("another size");
+    }
+}

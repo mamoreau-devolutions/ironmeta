@@ -135,6 +135,12 @@ public sealed class ServerConnector : IDisposable
 
     public bool HasOutput => _output.Length != 0;
 
+    /// <summary>
+    /// The bytes that <see cref="TakeOutput"/> would return. A client may open its windows as far as it likes: hold back what
+    /// fills them while much waits here or for the connection.
+    /// </summary>
+    public int OutputLength => _output.Length;
+
     public bool IsAuthenticated { get; private set; }
 
     /// <summary>The exchange hash of the first key exchange.</summary>

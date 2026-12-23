@@ -163,6 +163,9 @@ const MAX_REST: usize = 16 << 20;
 /// Queued outgoing bytes per channel above which writers wait.
 const WRITE_HIGH_WATER: usize = 256 * 1024;
 
+/// Output waiting for the connection above which writers wait: the server may open a window as far as it likes.
+const MAX_UNWRITTEN: usize = 1 << 20;
+
 /// Answers and the like waiting for the server to read them above which nothing more is read from it: it asks without
 /// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
 const MAX_UNREAD_ANSWERS: usize = 4 << 20;
@@ -255,6 +258,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn release_writes(&mut self) {
         let connector = &self.connector;
         let channels = &self.channels;
+        let has_room = self.out.len() + connector.output_len() <= MAX_UNWRITTEN;
         self.closing.retain(|id, _| channels.contains_key(id));
         self.writes.retain(|id, replies| {
             if !channels.contains_key(id) {
@@ -262,7 +266,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     let _ = reply.send(Err(TokioError::closed()));
                 }
                 false
-            } else if connector.pending_data(*id) <= WRITE_HIGH_WATER {
+            } else if has_room && connector.pending_data(*id) <= WRITE_HIGH_WATER {
                 for reply in replies.drain(..) {
                     let _ = reply.send(Ok(()));
                 }

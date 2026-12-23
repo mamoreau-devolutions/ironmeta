@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Pdu;
 using Devolutions.IronSsh.Server;
+using Devolutions.IronSsh.Sftp;
 using Devolutions.IronSsh.Tests.Client;
 using Xunit;
 
@@ -89,6 +90,22 @@ public class ScriptedProxyTests
                 var count = await stream.ReadAsync(_buffer).AsTask().WaitAsync(ClientFixture.Limit);
                 Assert.True(count != 0, "the proxy ended the connection");
                 Connector.Receive(_buffer.AsSpan(0, count));
+            }
+        }
+
+        /// <summary>Exchanges bytes until the proxy is quiet for a while.</summary>
+        public async Task PumpAsync(TimeSpan quiet)
+        {
+            while (true)
+            {
+                await SendAsync();
+                var reading = stream.ReadAsync(_buffer).AsTask();
+                if (await Task.WhenAny(reading, Task.Delay(quiet)) != reading)
+                {
+                    return;
+                }
+
+                Connector.Receive(_buffer.AsSpan(0, await reading));
             }
         }
 
@@ -434,12 +451,15 @@ public class ScriptedProxyTests
     }
 
     /// <summary>A client that does not read holds the server back, instead of filling the memory of the proxy.</summary>
-    [Fact]
-    public async Task AStalledClientHoldsTheServerBack()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(0x7000_0000)] // As large as PuTTY's: no data waits for it, but for the connection.
+    public async Task AStalledClientHoldsTheServerBack(uint window)
     {
         var proxy = new ProxyFixture();
         using var client = await SlowClient.LogInAsync(proxy);
         var channel = await client.OpenSessionAsync();
+        client.Connector.SendRaw(new ChannelWindowAdjust(0, window).ToArray());
         client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("flood 50000000"), true);
         await client.SendAsync();
         for (var before = -1L; before < 1 << 20 || before != Volatile.Read(ref proxy.ToClient);)
@@ -533,6 +553,41 @@ public class ScriptedProxyTests
             }
         });
         Assert.InRange(sent, 50, 1400);
+    }
+
+    /// <summary>
+    /// The proxy answers the SFTP requests that the filter refuses. They never wait for the server: a client that takes no
+    /// answers could have any number of them wait for its window.
+    /// </summary>
+    [Fact]
+    public async Task RefusalsThatNobodyReadsAreBounded()
+    {
+        const int Length = 16 << 20;
+        var proxy = new ProxyFixture
+        {
+            Upstream = () => ProxyFixture.Inject(ClientFixture.Serve(subsystems: (name, stream) =>
+            {
+                _ = SftpClientTests.ServeAsync(stream, new SftpServer(new MemoryFileSystem()));
+                return name == "sftp";
+            })),
+        };
+        using var client = await SlowClient.LogInAsync(
+            proxy, ProxyFixture.Alice().Config with { AutoWindowAdjust = false, RekeyAfterBytes = null });
+        var channel = await client.OpenSessionAsync();
+        client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Subsystem("sftp"), true);
+        await client.WaitAsync<ClientEvent.ChannelRequestResult>(result => result.Success);
+        client.Connector.SendData(channel, new byte[] { 0, 0, 0, 5, 1, 0, 0, 0, 3 });
+        await client.WaitAsync<ClientEvent.ChannelData>();
+        var request = new SftpRequest.Remove("/protected").EncodePacket(7);
+        var requests = new byte[Length / request.Length * request.Length];
+        for (var i = 0; i < requests.Length; i += request.Length)
+        {
+            request.CopyTo(requests, i);
+        }
+
+        client.Connector.SendData(channel, requests);
+        await client.PumpAsync(TimeSpan.FromSeconds(3));
+        Assert.InRange(client.Connector.GetPendingLength(channel), Length / 2, Length);
     }
 
     /// <summary>

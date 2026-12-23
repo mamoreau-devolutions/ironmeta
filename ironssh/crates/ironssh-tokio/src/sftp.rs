@@ -432,7 +432,7 @@ pub struct SftpFile {
 impl SftpFile {
     /// Reads up to `len` bytes at `offset`; `None` at the end of the file. Servers may return less than asked.
     pub async fn read(&self, offset: u64, len: u32) -> TokioResult<Option<Vec<u8>>> {
-        data_or_eof(
+        let data = data_or_eof(
             self.client
                 .call(Request::Read {
                     handle: self.handle.clone(),
@@ -440,7 +440,15 @@ impl SftpFile {
                     len,
                 })
                 .await?,
-        )
+        )?;
+        // The caller asked for a part of a certain size: it may copy it to a buffer, or read on until the end.
+        match &data {
+            Some(data) if !u32::try_from(data.len()).is_ok_and(|got| got <= len) => {
+                Err(protocol_error("a read returned more than asked"))
+            }
+            Some(data) if data.is_empty() && len != 0 => Err(protocol_error("a read returned no data and no EOF")),
+            _ => Ok(data),
+        }
     }
 
     /// Reads from the start to the end of the file, keeping several reads in flight. A short read is

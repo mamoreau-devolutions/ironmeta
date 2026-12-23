@@ -331,7 +331,8 @@ public sealed class SshChannel : IDisposable, IAsyncDisposable
 
     internal void OnConnectionEnded(SshException error) => Finish(error.Copy, isEnd: false);
 
-    private bool IsFull => _connection.Connector.GetPendingLength(Id) > Connection.WriteHighWater;
+    private bool IsFull => _connection.Connector.GetPendingLength(Id) > Connection.WriteHighWater
+        || _connection.Connector.OutputLength > Connection.MaxUnwritten;
 
     /// <summary>Fails what waits, and what comes, except the reads with <paramref name="isEnd"/>: those end.</summary>
     private bool Finish(Func<Exception> error, bool isEnd)

@@ -23,6 +23,11 @@ internal sealed class Connection
     internal const int WriteHighWater = 256 * 1024;
 
     /// <summary>
+    /// The output that waits for the write under way above which writers wait: the server may open a window as far as it likes.
+    /// </summary>
+    internal const int MaxUnwritten = 1 << 20;
+
+    /// <summary>
     /// The answers and the like that may wait for the server to read them before nothing more is read from it: it asks without
     /// reading. Channel data does not count, as a server may write before it reads what it opened its windows for.
     /// </summary>
@@ -405,6 +410,7 @@ internal sealed class Connection
 
                     ready = _outputReady.Task;
                     _isWriting = output.Length != 0;
+                    ReleaseWriters();
                 }
 
                 if (output.Length != 0)

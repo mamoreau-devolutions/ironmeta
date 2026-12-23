@@ -141,6 +141,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   forwarding, X11, an agent), and so are its global requests, except the list of its host keys.
 - `control_output_len` counts the output besides channel data. Data waits for the peer's window, but nothing holds the
   answers to a server that asks without reading them: the drivers read no more while 4 MiB of them wait.
+- What takes no window could pile up in the client's events: data without a byte gives none, the end of the data and the exit
+  status are told once per channel, and banners are dropped after 1 MiB of them, and after the login.
 - The host key check is a policy in the configuration (`AcceptAny` for tests, SHA-256 fingerprints, or
   `KnownHosts`). The connector parses `known_hosts` text it is given and never reads files: loading the
   file, and asking the user about an unknown or changed key, belong to a higher layer.
@@ -165,7 +167,9 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
   the upstream answer, so the client sees the real server's decisions unless the filter refuses first.
   `auto_window_adjust` is off on both sides: server data is credited upstream once the client side's queue
   for that channel (`ServerConnector::queued_len`) is under 1 MiB, and client data is credited to the client
-  once the upstream queue (`ClientConnector::pending_data`) is under 1 MiB.
+  once the upstream queue (`ClientConnector::pending_data`) is under 1 MiB. A side with a large window has nothing queued
+  for it: what waits for the connection itself (`output_len`, and what the relay has not written) counts too. Neither do the
+  SFTP requests that the filter refuses reach the upstream queue: their answers hold the client back instead.
 - Requests need no window. The relay reads nothing more from a side that leaves 16 MiB of output unread, nor from the client
   while as much waits for the server, where its requests go. It remembers the requests that wait for an answer, and
   disconnects a client with more than 1024 of them.
@@ -202,7 +206,8 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - Each channel has its own event queue, so a slow reader of one channel does not hold up the others. The
   driver turns the connector's `auto_window_adjust` off and credits the window (`ClientConnector::consume`)
   as `Channel::next_event` or `ChannelStream` hands data to the application, so a queue never holds more than
-  the 2 MiB window. Write acknowledgements are held while more than 256 KiB waits for the server's window.
+  the 2 MiB window. Write acknowledgements are held while more than 256 KiB waits for the server's window,
+  or more than 1 MiB for the connection, where a server with a large window leaves it.
 - During authentication the driver answers `Event::GssapiStep` itself: it builds a `KerberosContext` from
   `Config::kerberos` and runs each step on `spawn_blocking`, since the steps talk to the KDC. A context error
   abandons the method, and is reported instead of the bare authentication failure if nothing else succeeds.

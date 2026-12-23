@@ -432,7 +432,13 @@ public class MockServerTests
     {
         byte[] text = [0, 0, 0, 4, .. "caf"u8, 0xe9, 0, 0, 0, 0];
         using var server = new MockServer();
-        using var client = Connect(server, [AuthMethodKind.Password], out _);
+        // The login waits for the password: a banner after it is not shown.
+        using var client = Create(server, [AuthMethodKind.Password], c => c with
+        {
+            Credentials = new ClientCredentials(UserName),
+            AskUser = true,
+        });
+        Pump(client, server);
         server.SendPayload([4, 1, .. text]);
         server.SendPayload([53, .. text]);
         Assert.Equal([new ClientEvent.Banner("caf\ufffd")], Pump(client, server));

@@ -73,6 +73,63 @@ public class ServerPairTests
             SshConnectionError.NoCommonAlgorithm, Assert.Throws<SshConnectionException>(() => modern.Pump()).Error);
     }
 
+    /// <summary>
+    /// Data without a byte, and the end of the data or of the command said again and again, take no window: a server could make
+    /// any number of them wait for an application that does not read.
+    /// </summary>
+    [Fact]
+    public void MessagesThatTakeNoWindow()
+    {
+        using var pair = Pair.LoggedIn();
+        var channel = pair.Client.OpenChannel(new ChannelType.Session());
+        pair.Pump();
+        for (var i = 0; i < 3; i++)
+        {
+            pair.Server.SendRaw(new ChannelData(channel.Number, Array.Empty<byte>()).ToArray());
+            pair.Server.SendRaw(new ChannelExtendedData(channel.Number, ChannelExtendedData.Stderr, Array.Empty<byte>()).ToArray());
+            pair.Server.SendRaw(new ChannelEof(channel.Number).ToArray());
+            pair.Server.SendRaw(
+                new ChannelRequest(channel.Number, false, new ChannelRequestKind.ExitStatus((uint)i)).ToArray());
+            pair.Server.SendRaw(new ChannelRequest(
+                channel.Number, false, new ChannelRequestKind.ExitSignal("TERM", false, new string('x', 1000), "")).ToArray());
+        }
+
+        Assert.Equal([new ClientEvent.ChannelEof(channel), new ClientEvent.ExitStatus(channel, 0)], pair.Pump());
+    }
+
+    /// <summary>A server that sends banners without end filled the memory of the client.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10_000)]
+    public void BannersAreBounded(int length)
+    {
+        // The login waits for the password.
+        using var pair = new Pair(client: c => c with
+        {
+            Credentials = new ClientCredentials("user"),
+            AuthMethods = [AuthMethodKind.Password],
+            AskUser = true,
+        });
+        pair.Pump();
+        Assert.False(pair.Client.IsAuthenticated);
+        var banner = new UserauthBanner(new string('b', length)).ToArray();
+        for (var i = 0; i < 20_000; i++)
+        {
+            pair.Server.SendRaw(banner);
+        }
+
+        var received = pair.Pump().OfType<ClientEvent.Banner>().ToList();
+        Assert.InRange(received.Count, 100, 17_000);
+        Assert.InRange(received.Sum(b => b.Text.Length), 0, 1 << 20);
+        pair.Client.ProvidePassword("secret");
+        pair.Pump();
+        Assert.True(pair.Client.IsAuthenticated);
+
+        // There are none after the login.
+        pair.Server.SendRaw(new UserauthBanner("late").ToArray());
+        Assert.Empty(pair.Pump());
+    }
+
     [Fact]
     public void WrongPasswordIsRefused()
     {

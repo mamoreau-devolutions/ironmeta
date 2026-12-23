@@ -591,6 +591,12 @@ impl ServerConnector {
         core::mem::take(&mut self.output)
     }
 
+    /// The bytes that [`take_output`](Self::take_output) would return. A client may open its windows as far as it likes:
+    /// hold back what fills them while much waits here or for the connection.
+    pub fn output_len(&self) -> usize {
+        self.output.len()
+    }
+
     pub fn poll_event(&mut self) -> Option<ServerEvent> {
         self.events.pop_front()
     }

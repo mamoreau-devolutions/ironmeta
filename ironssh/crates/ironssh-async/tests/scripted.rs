@@ -630,3 +630,55 @@ async fn an_empty_listed_name_is_an_error() {
     let listed = tokio::time::timeout(Duration::from_secs(20), sftp.read_dir("/")).await;
     assert!(listed.expect("listed forever").is_err());
 }
+
+/// A server that opens a large window and then reads slowly, or not at all: what the application wrote went to the memory, as
+/// only what waits for a window held it back.
+#[tokio::test]
+async fn a_large_window_does_not_take_all_that_is_written() {
+    let client = connect(|server, event| match event {
+        ServerEvent::Exec { .. } => {
+            let adjust = ironssh_pdu::ChannelWindowAdjust {
+                recipient_channel: 0,
+                bytes_to_add: 0x7000_0000,
+            };
+            let adjust = ironssh_pdu::Message::ChannelWindowAdjust(adjust);
+            server.send_payload(&ironssh_pdu::encode_vec(&adjust).unwrap()).unwrap();
+            Duration::ZERO
+        }
+        ServerEvent::Data { .. } => Duration::from_secs(3600),
+        _ => Duration::ZERO,
+    })
+    .await;
+    let mut channel = client.open_session().await.unwrap();
+    channel.exec("sink").await.unwrap();
+    let data = vec![0; 64 * 1024];
+    let mut written = 0;
+    // 32 MB.
+    while written < 512 {
+        match tokio::time::timeout(Duration::from_secs(3), channel.write(&data)).await {
+            Ok(result) => result.unwrap(),
+            Err(_) => break,
+        }
+        written += 1;
+    }
+    assert!((10..100).contains(&written), "{written} writes");
+}
+
+/// Only `read_to_end` checked the answers to its reads. More data than asked for overran the buffer of a caller of `read`, and
+/// an answer without data had it ask for the same part forever.
+#[tokio::test]
+async fn a_read_answered_with_another_size_fails() {
+    for size in [0, 11] {
+        let (sftp, _requests) = sftp(move |request| {
+            let answer = match request {
+                Request::Open { .. } => Response::Handle(b"f".to_vec()),
+                Request::Read { .. } => Response::Data(vec![0; size]),
+                _ => status(StatusCode::OK),
+            };
+            (answer, 0, Duration::ZERO)
+        })
+        .await;
+        let file = sftp.open("/f", OpenFlags::READ).await.unwrap();
+        file.read(0, 10).await.expect_err("another size");
+    }
+}

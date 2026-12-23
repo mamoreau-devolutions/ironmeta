@@ -126,6 +126,94 @@ fn password_login_and_exec() {
     assert_eq!(exec(&mut client, &mut server, "nope", b"").1, Some(127));
 }
 
+fn send_to_client(server: &mut ServerConnector, message: &ironssh_pdu::Message) {
+    server
+        .send_payload(&ironssh_pdu::encode_vec(message).expect("test harness"))
+        .expect("test harness");
+}
+
+/// Data without a byte, and the end of the data or of the command said again and again, take no window: a server could make
+/// any number of them wait for an application that does not read.
+#[test]
+fn messages_that_take_no_window() {
+    use ironssh_pdu::{ChannelData, ChannelEof, ChannelExtendedData, ChannelRequest, ChannelRequestKind, Message};
+
+    let (mut client, mut server, _) = pair(vec![AuthMethodKind::Password], Credentials::password("user", "secret"));
+    let channel = client.open_session().unwrap();
+    pump(&mut client, &mut server);
+    let request = |request| {
+        Message::ChannelRequest(ChannelRequest {
+            recipient_channel: channel.0,
+            want_reply: false,
+            request,
+        })
+    };
+    for exit_status in 0..3 {
+        for message in [
+            Message::ChannelData(ChannelData {
+                recipient_channel: channel.0,
+                data: Vec::new(),
+            }),
+            Message::ChannelExtendedData(ChannelExtendedData {
+                recipient_channel: channel.0,
+                data_type_code: 1,
+                data: Vec::new(),
+            }),
+            Message::ChannelEof(ChannelEof {
+                recipient_channel: channel.0,
+            }),
+            request(ChannelRequestKind::ExitStatus { exit_status }),
+            request(ChannelRequestKind::ExitSignal {
+                signal_name: "TERM".to_owned(),
+                core_dumped: false,
+                error_message: "x".repeat(1000),
+                language_tag: String::new(),
+            }),
+        ] {
+            send_to_client(&mut server, &message);
+        }
+    }
+    assert_eq!(
+        pump(&mut client, &mut server),
+        [Event::ChannelEof(channel), Event::ExitStatus { channel, status: 0 }]
+    );
+}
+
+/// A server that sends banners without end filled the memory of the client.
+#[test]
+fn banners_are_bounded() {
+    for len in [0, 10_000] {
+        let mut server_config = ServerConfig::new(ed25519());
+        // The login waits for the application.
+        server_config.delegate = true;
+        let mut server = ServerConnector::new(server_config).unwrap();
+        let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
+        config.auth_methods = vec![AuthMethodKind::Password];
+        let mut client = ClientConnector::new(config).unwrap();
+        pump(&mut client, &mut server);
+        assert!(!client.is_authenticated());
+        let banner = |message: String| {
+            ironssh_pdu::Message::UserauthBanner(ironssh_pdu::UserauthBanner {
+                message,
+                language_tag: String::new(),
+            })
+        };
+        let long = banner("b".repeat(len));
+        for _ in 0..20_000 {
+            send_to_client(&mut server, &long);
+        }
+        let events = pump(&mut client, &mut server);
+        assert!((100..17_000).contains(&events.len()), "{} banners", events.len());
+        assert!(events.len() * len <= 1 << 20);
+        server.accept_auth().unwrap();
+        pump(&mut client, &mut server);
+        assert!(client.is_authenticated());
+        // There are none after the login.
+        send_to_client(&mut server, &banner("late".to_owned()));
+        assert_eq!(pump(&mut client, &mut server), []);
+    }
+}
+
 #[test]
 fn wrong_password_is_refused() {
     let mut server_config = ServerConfig::new(ed25519());
