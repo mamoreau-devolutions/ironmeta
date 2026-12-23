@@ -172,6 +172,9 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
 
     private int Length => _end - _start;
 
+    /// <summary>The read under way, or null.</summary>
+    public Task? Reading => _read;
+
     /// <summary>Whether the client closed the connection.</summary>
     public bool HasEnded { get; private set; }
 
@@ -248,15 +251,6 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
                 await request.CancelAsync().ConfigureAwait(false);
                 return;
             }
-        }
-    }
-
-    /// <summary>Reads until the client closes the connection, and drops what comes.</summary>
-    public async Task DrainAsync(CancellationToken cancellationToken)
-    {
-        while (await FillAsync(cancellationToken).ConfigureAwait(false))
-        {
-            _start = _end;
         }
     }
 

@@ -199,9 +199,13 @@ WinRM server:
 - A failed authentication gives 401, where Rust gives 500. What is not one HTTP request gives 400, 413, 431 or 501, and closes
   the connection, as in Rust.
 - A client that closes its side of the connection cancels its request.
-- A connection that the server closes ends its sending half first, and is read until the client closes it too, for five seconds
-  at most, as in Rust: a slow client gets its last answer. That needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any
-  other stream is disposed of at once, and has to see to it itself, as `WebSocketTunnelStream` does.
+- A connection that the server closes ends its sending half first, and is read until the client closes it too: a
+  slow client gets its last answer. It has five seconds for each sign of life and thirty in all; in Rust, five in all. That
+  needs a `NetworkStream` or HTTPS (`WinRmServerTls.Accept`); any other stream is disposed of at once, and has to see to it
+  itself, as `WebSocketTunnelStream` does.
+- A caller that does TLS itself (`WinRmServerTls.Terminated`) passes a `TlsStream` of `Devolutions.IronMeta.Core`. Any other
+  `SslStream` cannot end its writing while it reads: its client is not told that nothing more comes, but has the same time to
+  close the connection.
 - Waiting pulls are told of events, instead of looking for them every 50 ms, and pages of events respect `MaxEnvelopeSize`.
 - Method handlers are asynchronous and do not hold the repository.
 

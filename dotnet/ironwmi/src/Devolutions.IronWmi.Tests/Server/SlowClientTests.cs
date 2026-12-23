@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WinRm.Server;
 using Xunit;
@@ -117,6 +118,77 @@ public sealed class SlowClientTests : IDisposable
                 {
                     await stream.WriteAsync(some, stop.Token);
                     await Task.Delay(5, stop.Token);
+                }
+            }
+            catch (Exception e) when (e is IOException or OperationCanceledException)
+            {
+            }
+        }
+    }
+
+    /// <summary>
+    /// The server ends its side over TLS while it reads, as the client is still talking. The client gets the whole answer and is told
+    /// that nothing more comes, when the stream can do that while it reads: any other is only closed after a time.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheEndOfTlsWhileTheClientTalks(bool isShared)
+    {
+        var certificate = _certificates.IssueServer();
+        var server = new WinRmServer(
+            new WinRmServerOptions
+            {
+                Accounts = TestServer.Options().Accounts,
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                AllowBasic = true,
+                RequestsPerConnection = 1,
+            },
+            new ScriptedService((_, _) => Task.FromResult(new string('x', 1000))));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        for (var i = 0; i < (isShared ? 20 : 1); i++)
+        {
+            using var socket = new TcpClient();
+            await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+            var accepted = (await listener.AcceptTcpClientAsync()).GetStream();
+            SslStream near = isShared ? new TlsStream(accepted) : new SslStream(accepted);
+            await using var client = new SslStream(socket.GetStream(), false, (_, _, _, _) => true);
+            await Task.WhenAll(
+                client.AuthenticateAsClientAsync("localhost"),
+                near.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificateContext = certificate }));
+            var serving = server.ServeAsync(near, WinRmServerTls.Terminated);
+            await client.WriteAsync(Encoding.ASCII.GetBytes(
+                $"POST /wsman HTTP/1.1\r\n{RawClient.Basic("alice", TestServer.Password)}\r\nContent-Length: 1\r\n\r\nx"));
+            using var stop = new CancellationTokenSource();
+            var talking = TalkAsync(client, stop.Token);
+            var answer = new MemoryStream();
+            var reading = client.CopyToAsync(answer);
+            var isTold = await Task.WhenAny(reading, Task.Delay(LastWrites.Patience / 2)) == reading;
+            Assert.Equal(isShared, isTold);
+            Assert.EndsWith("\r\n\r\n" + new string('x', 1000), Encoding.ASCII.GetString(answer.ToArray()), StringComparison.Ordinal);
+            await stop.CancelAsync();
+            await talking;
+
+            // Then the client closes the connection, or the server does after a time.
+            if (isTold)
+            {
+                await reading;
+                await client.DisposeAsync();
+            }
+
+            await serving.WaitAsync(Limit);
+            await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        }
+
+        static async Task TalkAsync(SslStream client, CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (true)
+                {
+                    await client.WriteAsync("more"u8.ToArray(), cancellationToken);
+                    await Task.Delay(1, cancellationToken);
                 }
             }
             catch (Exception e) when (e is IOException or OperationCanceledException)

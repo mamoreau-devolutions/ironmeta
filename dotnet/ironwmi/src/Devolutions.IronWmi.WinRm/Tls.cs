@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronWmi.WinRm;
@@ -14,13 +15,13 @@ internal static class Tls
     /// <summary>
     /// Runs the handshake over <paramref name="inner"/>, which the result owns; on failure, the caller still owns it.
     /// </summary>
-    public static async ValueTask<SslStream> ConnectAsync(
+    public static async ValueTask<TlsStream> ConnectAsync(
         Stream inner,
         string serverName,
         WinRmTlsOptions options,
         ConnectTimeout timeout)
     {
-        var stream = new SslStream(inner, leaveInnerStreamOpen: false);
+        var stream = new TlsStream(inner);
         var settings = new SslClientAuthenticationOptions
         {
             TargetHost = serverName,

@@ -116,6 +116,9 @@ public enum WinRmServerTls
     /// <summary>The server, with <see cref="WinRmServerOptions.Certificate"/>.</summary>
     Accept,
 
-    /// <summary>The caller already did, and the stream gives what is inside.</summary>
+    /// <summary>
+    /// The caller already did, and the stream gives what is inside. When that stream does TLS itself, it is best a
+    /// <see cref="Devolutions.IronMeta.Core.TlsStream"/>: see <see cref="WinRmServer.ServeAsync"/>.
+    /// </summary>
     Terminated,
 }

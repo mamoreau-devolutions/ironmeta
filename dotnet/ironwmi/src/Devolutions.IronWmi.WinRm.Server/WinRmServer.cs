@@ -1,6 +1,7 @@
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronWmi.WinRm.Server;
@@ -58,7 +59,11 @@ public sealed class WinRmServer
     /// Serves one connection, then closes it: any stream, such as the WebSocket of Devolutions Gateway. Returns when the
     /// client closes it or stays idle too long, and throws when it ends otherwise.
     /// </summary>
-    /// <param name="stream">The connection, which the server closes. It reads and writes at the same time.</param>
+    /// <param name="stream">
+    /// The connection, which the server closes. It reads and writes at the same time. For TLS that the caller did, pass a
+    /// <see cref="TlsStream"/>: any other <see cref="SslStream"/> cannot end its writing while it reads, so the client is not
+    /// told that nothing more comes, and only gets some time to close the connection.
+    /// </param>
     /// <param name="tls">Who does TLS with the client.</param>
     /// <param name="channelBinding">
     /// With <see cref="WinRmServerTls.Terminated"/>, the channel binding of the certificate the client sees
@@ -66,7 +71,7 @@ public sealed class WinRmServer
     /// null when it is not known, and then not checked.
     /// </param>
     /// <param name="cancellationToken">Ends the connection.</param>
-    /// <exception cref="Devolutions.IronMeta.Core.WireFormatException">The client does not speak HTTP.</exception>
+    /// <exception cref="WireFormatException">The client does not speak HTTP.</exception>
     public async Task ServeAsync(
         Stream stream,
         WinRmServerTls tls = WinRmServerTls.None,
@@ -75,7 +80,6 @@ public sealed class WinRmServer
     {
         ArgumentNullException.ThrowIfNull(stream);
         CheckTls(tls, channelBinding);
-        var transport = stream;
 
         // Some streams do not cancel their reads.
         await using var closing = cancellationToken.Register(stream.Dispose).ConfigureAwait(false);
@@ -94,11 +98,11 @@ public sealed class WinRmServer
             }
             catch (BadRequestException)
             {
-                await connection.EndAsync(transport).ConfigureAwait(false);
+                await EndAsync(stream, connection.Reading, cancellationToken).ConfigureAwait(false);
                 throw;
             }
 
-            await connection.EndAsync(transport).ConfigureAwait(false);
+            await EndAsync(stream, connection.Reading, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (cancellationToken.IsCancellationRequested && e is not OperationCanceledException)
         {
@@ -109,6 +113,18 @@ public sealed class WinRmServer
             await stream.DisposeAsync().ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// Lets the client have its last answer before the connection is closed. Does not fail. Other streams than those of TCP and TLS
+    /// cannot end their writing alone: they are left as they are.
+    /// </summary>
+    /// <param name="stream">The connection, which nothing writes to anymore.</param>
+    /// <param name="reading">A read under way, or null.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    private static Task EndAsync(Stream stream, Task? reading, CancellationToken cancellationToken) =>
+        stream is NetworkStream or SslStream
+            ? ProcessUser.RunAsync(() => LastWrites.CloseAsync(stream, reading, null, cancellationToken))
+            : Task.CompletedTask;
 
     private void CheckTls(WinRmServerTls tls, byte[]? channelBinding)
     {
@@ -128,12 +144,12 @@ public sealed class WinRmServer
         }
     }
 
-    private async Task<SslStream> AcceptTlsAsync(Stream inner, CancellationToken cancellationToken)
+    private async Task<TlsStream> AcceptTlsAsync(Stream inner, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         await using var closing = timeout.Token.Register(inner.Dispose).ConfigureAwait(false);
         timeout.CancelAfter(Options.IdleTimeout ?? Timeout.InfiniteTimeSpan);
-        var tls = new SslStream(inner, leaveInnerStreamOpen: false);
+        var tls = new TlsStream(inner);
         try
         {
             var settings = new SslServerAuthenticationOptions
@@ -151,8 +167,7 @@ public sealed class WinRmServer
             if (e is AuthenticationException && !timeout.IsCancellationRequested)
             {
                 // The client learns why from the alert.
-                await Ending.EndAsync(inner, inner, token => Ending.DrainAsync(inner, token), timeout.Token)
-                    .ConfigureAwait(false);
+                await EndAsync(inner, null, timeout.Token).ConfigureAwait(false);
             }
 
             await tls.DisposeAsync().ConfigureAwait(false);
