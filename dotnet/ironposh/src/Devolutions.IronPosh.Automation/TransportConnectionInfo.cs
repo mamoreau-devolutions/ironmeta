@@ -52,7 +52,13 @@ public class TransportConnectionInfo : RunspaceConnectionInfo
 
     protected sealed override bool CanCreateClientRemotingTransport => true;
 
-    /// <summary>Creates the transport of a session.</summary>
+    /// <summary>Whether the transport depends on the Windows user of the thread that opens the session.</summary>
+    internal virtual bool IsOfWhoOpens => false;
+
+    /// <summary>
+    /// Creates the transport of a session. PowerShell asks for it when the runspace or the pool is created, before it is
+    /// opened.
+    /// </summary>
     protected internal virtual IPsrpTransport CreateTransport() => _factory!();
 
     public override RunspaceConnectionInfo Clone()

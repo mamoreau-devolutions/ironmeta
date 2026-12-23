@@ -11,8 +11,10 @@ namespace Devolutions.IronPosh;
 /// named pipe or a Hyper-V socket.
 /// </summary>
 /// <remarks>
-/// The channel must carry the bytes and nothing else. When a shell or a profile prints a text first, opening the pool
-/// fails with that text in the message.
+/// <para>The channel must carry the bytes and nothing else. When a shell or a profile prints a text first, opening the pool
+/// fails with that text in the message.</para>
+/// <para>The streams are used as the user of the caller. Windows does not let one whom the thread may only identify write to
+/// a pipe of another process: an application that impersonates gives a stream that does it with <c>ProcessUser</c>.</para>
 /// </remarks>
 public class OutOfProcessTransport : IPsrpTransport
 {

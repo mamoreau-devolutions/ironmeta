@@ -12,6 +12,9 @@ internal sealed class HostCallQueue
     private readonly RunspacePool _pool;
     private readonly Guid _pipelineId;
     private readonly CancellationToken _over;
+
+    /// <summary>Of who opened the session or started the pipeline: the host is called as they are.</summary>
+    private readonly CallerContext _caller = new();
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly Channel<PsHostCall> _calls = Channel.CreateUnbounded<PsHostCall>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
@@ -40,7 +43,7 @@ internal sealed class HostCallQueue
     public void Add(PsHostCall call)
     {
         _calls.Writer.TryWrite(call);
-        _running ??= Task.Run(RunAsync, CancellationToken.None);
+        _running ??= _caller.Start(RunAsync);
     }
 
     private async Task RunAsync()

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronPosh;
 
@@ -32,8 +33,8 @@ public sealed record LocalPowerShellOptions
 
 /// <summary>The transport to a PowerShell process of its own on this computer, in server mode (<c>pwsh -s</c>).</summary>
 /// <remarks>
-/// The process has the rights of this one. It runs without the profile and without a window, and ends when this is disposed
-/// of. It is not possible on iOS and Android.
+/// The process has the rights of this one, also when the caller impersonates another Windows user. It runs without the
+/// profile and without a window, and ends when this is disposed of. It is not possible on iOS and Android.
 /// </remarks>
 public sealed class LocalPowerShell : OutOfProcessTransport
 {
@@ -43,7 +44,7 @@ public sealed class LocalPowerShell : OutOfProcessTransport
     private readonly StringBuilder _errors = new();
 
     private LocalPowerShell(Process process)
-        : base(process.StandardOutput.BaseStream, process.StandardInput.BaseStream)
+        : base(process.StandardOutput.BaseStream, new ProcessUserStream(process.StandardInput.BaseStream))
     {
         _process = process;
         process.ErrorDataReceived += (_, e) =>
@@ -71,7 +72,13 @@ public sealed class LocalPowerShell : OutOfProcessTransport
             var process = new Process { StartInfo = StartInfo(options.Executables[i], options) };
             try
             {
-                process.Start();
+                // A process is always of the user of this one. A user whom the caller impersonates may not be allowed to
+                // start any.
+                using (ProcessUser.Enter())
+                {
+                    process.Start();
+                }
+
                 return new LocalPowerShell(process);
             }
             catch (Win32Exception) when (i + 1 < options.Executables.Count)

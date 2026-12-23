@@ -45,9 +45,22 @@ internal sealed class TestInterface : PSHostUserInterface
 {
     public List<string> Written { get; } = [];
 
+    /// <summary>Raised when something is asked or written, on that thread.</summary>
+    public event EventHandler? Asked;
+
+    private void Add(string text)
+    {
+        Asked?.Invoke(this, EventArgs.Empty);
+        Written.Add(text);
+    }
+
     public override PSHostRawUserInterface? RawUI => null;
 
-    public override string ReadLine() => "an answer";
+    public override string ReadLine()
+    {
+        Asked?.Invoke(this, EventArgs.Empty);
+        return "an answer";
+    }
 
     public override SecureString ReadLineAsSecureString() => new NetworkCredential("", "a secret").SecurePassword;
 
@@ -63,11 +76,11 @@ internal sealed class TestInterface : PSHostUserInterface
         string caption, string message, string userName, string targetName, PSCredentialTypes allowedCredentialTypes, PSCredentialUIOptions options) =>
         PromptForCredential(caption, message, userName, targetName);
 
-    public override void Write(string value) => Written.Add(value);
+    public override void Write(string value) => Add(value);
 
     public override void Write(ConsoleColor foregroundColor, ConsoleColor backgroundColor, string value) => Written.Add(value);
 
-    public override void WriteLine(string value) => Written.Add(value);
+    public override void WriteLine(string value) => Add(value);
 
     public override void WriteErrorLine(string value) => Written.Add(value);
 

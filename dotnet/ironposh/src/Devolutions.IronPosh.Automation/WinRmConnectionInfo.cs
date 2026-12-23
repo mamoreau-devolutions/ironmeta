@@ -43,7 +43,11 @@ public sealed class WinRmConnectionInfo : TransportConnectionInfo
         Locale = UICulture.Name.Length > 0 ? UICulture.Name : _options.Locale,
     };
 
-    /// <summary>Null for the current Windows user.</summary>
+    internal override bool IsOfWhoOpens => _options.Connection.UseCurrentUser;
+
+    /// <summary>
+    /// Null for the current Windows user: the one of the thread that opens the runspace or the pool, for the whole session.
+    /// </summary>
     public override PSCredential? Credential
     {
         get => _options.Connection.Credential is { UserName.Length: > 0 } credential

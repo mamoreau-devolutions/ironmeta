@@ -12,6 +12,9 @@ public sealed class ServerPipeline
     private const long MaxWaitingInput = 16 << 20;
 
     private readonly SimulatedPowerShell _session;
+
+    /// <summary>Of who created it, which may have to wait for the pipeline of somebody else.</summary>
+    private readonly CallerContext _caller = new();
     private readonly Channel<(PsValue Value, int Size)> _input = Channel.CreateUnbounded<(PsValue, int)>();
     private readonly ConcurrentDictionary<long, TaskCompletionSource<PsHostResponse>> _calls = new();
     private readonly CancellationTokenSource _stopping = new();
@@ -131,7 +134,10 @@ public sealed class ServerPipeline
         }
     }
 
-    internal async Task RunAsync(PipelineHandler handler)
+    /// <summary>Runs it on another thread.</summary>
+    internal Task StartAsync(PipelineHandler handler) => _caller.Start(() => RunAsync(handler));
+
+    private async Task RunAsync(PipelineHandler handler)
     {
         if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
         {

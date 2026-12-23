@@ -93,6 +93,10 @@ public sealed class WinRmShellTransport : IPsrpTransport
         public bool HasEnded { get; set; }
     }
 
+    /// <summary>
+    /// Connects nowhere yet. With <see cref="WinRmOptions.UseCurrentUser"/>, the session is that of the user of the thread
+    /// that calls this, whoever opens and uses it.
+    /// </summary>
     /// <exception cref="ArgumentException">The options contradict each other.</exception>
     public WinRmShellTransport(WinRmShellOptions options)
     {

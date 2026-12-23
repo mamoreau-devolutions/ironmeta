@@ -10,8 +10,8 @@ namespace Devolutions.IronPosh.Automation;
 internal sealed class SessionTransportManager : BaseClientSessionTransportManager
 {
     private readonly TransportConnectionInfo _info;
-    private readonly IPsrpTransport _transport;
-    private readonly SessionAnswers _answers;
+    private IPsrpTransport _transport;
+    private SessionAnswers _answers;
     private readonly ConcurrentDictionary<Guid, CommandTransportManager> _commands = new();
     private readonly CancellationTokenSource _ending = new();
     private readonly TaskCompletionSource _opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -41,7 +41,18 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
     /// <summary>How long to wait for the server when something ends.</summary>
     public TimeSpan CloseLimit => TimeSpan.FromMilliseconds(_info.CancelTimeout > 0 ? Math.Max(_info.CancelTimeout, 5000) : 60_000);
 
-    public override void CreateAsync() => _opening = Task.Run(OpenAsync);
+    public override void CreateAsync()
+    {
+        if (_info.IsOfWhoOpens)
+        {
+            // PowerShell made this when the runspace or the pool was created, maybe by another user.
+            _ = _transport.DisposeAsync().AsTask();
+            _transport = _info.CreateTransport();
+            _answers = new SessionAnswers(_transport);
+        }
+
+        _opening = Task.Run(OpenAsync);
+    }
 
     private async Task OpenAsync()
     {

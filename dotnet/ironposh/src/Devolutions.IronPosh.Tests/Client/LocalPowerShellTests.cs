@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Net;
 using System.Security;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronPosh.Psrp;
+using Devolutions.IronPosh.Tests.Server;
 using Xunit;
 
 namespace Devolutions.IronPosh.Tests.Client;
@@ -423,4 +425,42 @@ public class LocalPowerShellTests
     [Fact]
     public void Program_that_does_not_exist_is_an_error() =>
         Assert.Throws<Win32Exception>(() => LocalPowerShell.Start(new() { Executables = ["no-such-program"] }));
+
+    /// <summary>
+    /// The process has the rights of this one. Windows gives a user whom the thread may only identify no process, and does not
+    /// let them use its pipes either.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified, false)]
+    [InlineData(WindowsUserKind.Anonymous, false)]
+    [InlineData(WindowsUserKind.LoggedOn, false)]
+    [InlineData(WindowsUserKind.Identified, true)]
+    [InlineData(WindowsUserKind.LoggedOn, true)]
+    public async Task Works_while_the_caller_impersonates(WindowsUserKind kind, bool flows)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        var user = await RunAsync().WaitAsync(RealPowerShell.Limit);
+        Assert.Equal(WindowsUser.Current.User, user);
+        Assert.Equal(user, await ImpersonationTests.As(kind, flows)(RunAsync).WaitAsync(RealPowerShell.Limit));
+
+        // A program that only writes an error, which has to arrive as well.
+        var error = Assert.IsType<string>(await FailAsync().WaitAsync(RealPowerShell.Limit));
+        Assert.DoesNotContain("the process ended", error, StringComparison.Ordinal);
+        Assert.Equal(error, await ImpersonationTests.As(kind, flows)(FailAsync).WaitAsync(RealPowerShell.Limit));
+
+        static async Task<object?> RunAsync()
+        {
+            var transport = LocalPowerShell.Start(new() { Executables = [LocalPowerShellOptions.WindowsPowerShell] });
+            await using var pool = await RunspacePool.OpenAsync(transport);
+            var result = await pool.InvokeAsync(PsPipeline.Script("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"));
+            return result.EnsureNoErrors().Output[0].AsString();
+        }
+
+        static async Task<object?> FailAsync() => (await Assert.ThrowsAsync<RunspacePoolException>(
+            () => RunspacePool.OpenAsync(LocalPowerShell.Start(new() { Executables = ["where.exe"] })))).Message;
+    }
 }

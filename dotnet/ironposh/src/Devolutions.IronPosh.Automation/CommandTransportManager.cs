@@ -8,6 +8,9 @@ internal sealed class CommandTransportManager : BaseClientCommandTransportManage
 {
     private readonly SessionTransportManager _session;
     private readonly Outbox _outbox;
+
+    /// <summary>PowerShell calls the host and the handlers of events on the thread that gives it what the server sent.</summary>
+    private readonly CallerContext _caller = new();
     private readonly CancellationTokenSource _ending = new();
     private volatile bool _isEnding;
     private int _isClosed;
@@ -56,7 +59,7 @@ internal sealed class CommandTransportManager : BaseClientCommandTransportManage
         }
         else
         {
-            ProcessReceivedData(block.Data.ToArray(), ClientRemotingDataPriority.Default);
+            _caller.Run(() => ProcessReceivedData(block.Data.ToArray(), ClientRemotingDataPriority.Default));
         }
     }
 
@@ -64,7 +67,7 @@ internal sealed class CommandTransportManager : BaseClientCommandTransportManage
     {
         if (!_isEnding)
         {
-            ReportTransportError(e, method);
+            _caller.Run(() => ReportTransportError(e, method));
         }
     }
 

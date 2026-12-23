@@ -292,17 +292,19 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
             {
                 _waiting.RemoveFirst();
                 _running++;
-                _ = Task.Run(async () =>
-                {
-                    await pipeline.RunAsync(_handler).ConfigureAwait(false);
-                    lock (_gate)
-                    {
-                        _running--;
-                    }
-
-                    StartWaiting();
-                });
+                _ = RunAsync(pipeline);
             }
+        }
+
+        async Task RunAsync(ServerPipeline pipeline)
+        {
+            await pipeline.StartAsync(_handler).ConfigureAwait(false);
+            lock (_gate)
+            {
+                _running--;
+            }
+
+            StartWaiting();
         }
     }
 
