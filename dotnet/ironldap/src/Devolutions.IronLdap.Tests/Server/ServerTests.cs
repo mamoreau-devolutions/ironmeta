@@ -1,5 +1,3 @@
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
@@ -36,9 +34,8 @@ public class ServerTests
     public async Task UnauthenticatedBinds()
     {
         await using var server = Start();
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, server.Port);
-        var peer = new ScriptedServer(tcp.GetStream());
+        await using var tcp = await TestListener.OpenAsync(server.Port);
+        var peer = new ScriptedServer(tcp);
         foreach (var (password, code, identity) in new[]
         {
             (Password, ResultCode.Success, $"dn:{Admin}"),
@@ -119,11 +116,9 @@ public class ServerTests
     public async Task ClearBytesAfterASealedBind()
     {
         await using var server = Start();
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
+        var (end, near) = Duplex.Create();
         var forwarding = ForwardAsync();
-        var options = server.Options(Ntlm()) with { Port = ((IPEndPoint)listener.LocalEndpoint).Port };
-        await using (var client = await LdapClient.ConnectAsync(options))
+        await using (var client = await LdapClient.ConnectAsync(new ConnectedStream(end), server.Options(Ntlm())))
         {
             Assert.True(client.HasSaslLayer);
             await Assert.ThrowsAnyAsync<Exception>(() => client.WhoAmIAsync().WaitAsync(ScriptedServer.Patience));
@@ -136,10 +131,8 @@ public class ServerTests
 
         async Task ForwardAsync()
         {
-            using var client = await listener.AcceptTcpClientAsync();
-            using var upstream = new TcpClient();
-            await upstream.ConnectAsync(IPAddress.Loopback, server.Port);
-            var (near, far) = (client.GetStream(), upstream.GetStream());
+            await using var closing = near;
+            await using var far = await TestListener.OpenAsync(server.Port);
             var up = near.CopyToAsync(far);
             var buffer = new ReceiveBuffer();
             while (true)
@@ -172,22 +165,21 @@ public class ServerTests
     [Fact]
     public async Task ClearRequestsAfterASealedBind()
     {
-        // Called once the connection is closed: the client can see that first.
-        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var server = Start(new LdapServerOptions { OnConnectionFailed = failure.SetResult });
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, server.Port);
-        var peer = new ScriptedServer(tcp.GetStream());
+        await using var server = Start();
+        var (client, end) = Duplex.Create();
+        await using var closing = client;
+        var serving = server.Server.ServeAsync(end);
+        var peer = new ScriptedServer(client);
         using var bind = Bind.Sasl(Credentials(), "127.0.0.1", new SaslOptions());
         await peer.SendAsync(1, await bind.StartAsync());
         var challenge = (BindResponse)(await peer.ReceiveAsync()).ProtocolOp;
         var step = Assert.IsType<BindStep.Send>(await bind.HandleResponseAsync(challenge));
         var delete = new LdapMessage(9, new DelRequest(User(1))).Encode();
-        await tcp.GetStream().WriteAsync((byte[])[.. new LdapMessage(2, step.Request).Encode(), .. delete]);
+        await client.WriteAsync((byte[])[.. new LdapMessage(2, step.Request).Encode(), .. delete]);
         Assert.True(((BindResponse)(await peer.ReceiveAsync()).ProtocolOp).Result.IsSuccess);
-        Assert.Equal(0, await tcp.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(ScriptedServer.Patience));
+        Assert.Equal(0, await client.ReadAsync(new byte[16]).AsTask().WaitAsync(ScriptedServer.Patience));
         Assert.NotNull(server.Entry(User(1)));
-        Assert.IsType<LdapProtocolException>(await failure.Task.WaitAsync(ScriptedServer.Patience));
+        await Assert.ThrowsAsync<LdapProtocolException>(() => serving.WaitAsync(ScriptedServer.Patience));
     }
 
     /// <summary>
@@ -221,12 +213,11 @@ public class ServerTests
             Assert.Equal($"dn:{Admin}", await sealedClient.WhoAmIAsync());
         }
 
-        using var garbage = new TcpClient();
-        await garbage.ConnectAsync(IPAddress.Loopback, server.Port);
-        await garbage.GetStream().WriteAsync(new byte[64]);
+        await using var garbage = await TestListener.OpenAsync(server.Port);
+        await garbage.WriteAsync(new byte[64]);
         try
         {
-            var count = await garbage.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(ScriptedServer.Patience);
+            var count = await garbage.ReadAsync(new byte[16]).AsTask().WaitAsync(ScriptedServer.Patience);
             Assert.Equal(0, count);
         }
         catch (IOException)
@@ -235,15 +226,26 @@ public class ServerTests
         }
     }
 
+    /// <summary>A listener goes on after a connection that failed, and tells why it did.</summary>
+    [Fact]
+    public async Task ReportsFailedConnections()
+    {
+        var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = Start(new LdapServerOptions { OnConnectionFailed = e => failure.TrySetResult(e) });
+        var stream = (await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", server.Port)).Stream;
+        await using var closing = stream;
+        await stream.WriteAsync(new byte[64]);
+        Assert.IsType<LdapFormatException>(await failure.Task.WaitAsync(ScriptedServer.Patience));
+    }
+
     /// <summary>A message of a readable length that is not LDAP gets a notice of disconnection.</summary>
     [Fact]
     public async Task NoticeOfDisconnection()
     {
         await using var server = Start();
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, server.Port);
-        await tcp.GetStream().WriteAsync((byte[])[0x30, 0x03, 0x02, 0x01, 0x01]);
-        var notice = await new ScriptedServer(tcp.GetStream()).ReceiveAsync();
+        await using var tcp = await TestListener.OpenAsync(server.Port);
+        await tcp.WriteAsync((byte[])[0x30, 0x03, 0x02, 0x01, 0x01]);
+        var notice = await new ScriptedServer(tcp).ReceiveAsync();
         Assert.Equal(0, notice.MessageId);
         var response = Assert.IsType<ExtendedResponse>(notice.ProtocolOp);
         Assert.Equal(ExtendedOids.NoticeOfDisconnection, response.ResponseName);

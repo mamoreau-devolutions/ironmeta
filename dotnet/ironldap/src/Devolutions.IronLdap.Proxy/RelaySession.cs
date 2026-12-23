@@ -1,4 +1,5 @@
 using System.Net.Security;
+using System.Runtime.ExceptionServices;
 using Devolutions.IronLdap.Connector;
 
 namespace Devolutions.IronLdap.Proxy;
@@ -74,12 +75,22 @@ internal sealed class RelaySession : IAsyncDisposable
                     continue;
                 }
 
-                var bytes = await from.Peer.TakeAsync().ConfigureAwait(false);
+                ReadOnlyMemory<byte> bytes = default;
+                ExceptionDispatchInfo? failure = null;
+                try
+                {
+                    bytes = await from.Peer.TakeAsync().ConfigureAwait(false);
+                }
+                catch (IOException e)
+                {
+                    failure = ExceptionDispatchInfo.Capture(e);
+                }
+
                 if (bytes.IsEmpty)
                 {
                     // What this side sent last still goes to the other.
-                    await (from == _client ? _server : _client).DrainAsync(CloseTimeout, _cancellationToken)
-                        .ConfigureAwait(false);
+                    await CloseAsync(from == _client ? _server : _client).ConfigureAwait(false);
+                    failure?.Throw();
                     return;
                 }
 
@@ -135,11 +146,18 @@ internal sealed class RelaySession : IAsyncDisposable
                 _relay.TlsStarted();
                 return true;
             case RelayOutput.Close:
-                await _client.DrainAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
+                await Task.WhenAll(CloseAsync(_client), CloseAsync(_server)).ConfigureAwait(false);
                 return false;
             default:
                 return true;
         }
+    }
+
+    /// <summary>Sends a side all that waits for it, then the end.</summary>
+    private async Task CloseAsync(Side side)
+    {
+        await side.DrainAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
+        await side.Peer.ShutdownAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>One of the two connections, with what waits to be written to it.</summary>

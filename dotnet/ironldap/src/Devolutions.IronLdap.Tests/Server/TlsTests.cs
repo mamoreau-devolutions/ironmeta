@@ -1,5 +1,4 @@
 using System.Net.Security;
-using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronLdap.Connector;
@@ -129,13 +128,11 @@ public sealed class TlsTests : IDisposable
     {
         await using var server = StartTls(ChannelBindingCheck.WhenSupported);
         await using var plain = Start();
-        using var overTls = new TcpClient();
-        await overTls.ConnectAsync("127.0.0.1", server.Listen(isLdaps: true));
-        await using var tls = new SslStream(overTls.GetStream(), false, (_, _, _, _) => true);
+        await using var overTls = await TestListener.OpenAsync(server.Listen(isLdaps: true));
+        await using var tls = new SslStream(overTls, false, (_, _, _, _) => true);
         await tls.AuthenticateAsClientAsync("localhost");
-        using var overLayer = new TcpClient();
-        await overLayer.ConnectAsync("127.0.0.1", server.Port);
-        var sealedPeer = new ScriptedServer(overLayer.GetStream());
+        await using var overLayer = await TestListener.OpenAsync(server.Port);
+        var sealedPeer = new ScriptedServer(overLayer);
         using var bind = Bind.Sasl(Credentials(), "localhost", new SaslOptions());
         await sealedPeer.SendAsync(1, await bind.StartAsync());
         while (sealedPeer.Layer is null)
@@ -151,9 +148,8 @@ public sealed class TlsTests : IDisposable
             }
         }
 
-        using var clear = new TcpClient();
-        await clear.ConnectAsync("127.0.0.1", plain.Port);
-        foreach (var peer in new[] { new ScriptedServer(tls), sealedPeer, new ScriptedServer(clear.GetStream()) })
+        await using var clear = await TestListener.OpenAsync(plain.Port);
+        foreach (var peer in new[] { new ScriptedServer(tls), sealedPeer, new ScriptedServer(clear) })
         {
             // The connection goes on after a refusal.
             for (var i = 3; i < 5; i++)
@@ -250,9 +246,8 @@ public sealed class TlsTests : IDisposable
     /// <summary>Runs a bind that the client would not make, over LDAPS.</summary>
     private static async Task<ResultCode> BindOverTlsAsync(TestServer server, Bind bind)
     {
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync("127.0.0.1", server.Listen(isLdaps: true));
-        await using var tls = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+        await using var tcp = await TestListener.OpenAsync(server.Listen(isLdaps: true));
+        await using var tls = new SslStream(tcp, false, (_, _, _, _) => true);
         await tls.AuthenticateAsClientAsync("localhost");
         var peer = new ScriptedServer(tls);
         var request = await bind.StartAsync();

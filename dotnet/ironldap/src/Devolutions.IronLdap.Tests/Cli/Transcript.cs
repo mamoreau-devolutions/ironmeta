@@ -13,13 +13,37 @@ namespace Devolutions.IronLdap.Tests.Cli;
 internal sealed class ServerProgram : IAsyncDisposable
 {
     private readonly Process _process;
+    private readonly StringBuilder _log = new();
 
-    private ServerProgram(Process process) => _process = process;
+    private ServerProgram(Process process)
+    {
+        _process = process;
+        _process.ErrorDataReceived += (_, line) =>
+        {
+            lock (_log)
+            {
+                _log.Append(CultureInfo.InvariantCulture, $"{DateTime.UtcNow:mm:ss.fff} {line.Data}\n");
+            }
+        };
+        _process.BeginErrorReadLine();
+    }
 
     public int Port { get; private set; }
 
     /// <summary>The port for LDAPS, if any.</summary>
     public int TlsPort { get; private set; }
+
+    /// <summary>What it wrote to its standard error, and when.</summary>
+    public string Log
+    {
+        get
+        {
+            lock (_log)
+            {
+                return _log.ToString();
+            }
+        }
+    }
 
     public static async Task<ServerProgram> StartAsync(string program, bool hasTlsPort, params string[] args)
     {
@@ -28,6 +52,7 @@ internal sealed class ServerProgram : IAsyncDisposable
             Environment = { ["IRONLDAP_PASSWORD"] = Password, ["IRONLDAP_PROXY_TOKEN"] = "token" },
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
+            RedirectStandardError = true,
         })!);
         try
         {
@@ -57,6 +82,21 @@ internal sealed class ServerProgram : IAsyncDisposable
     }
 }
 
+/// <summary>What commands printed, and what the failed ones said, which is not the same for all programs.</summary>
+internal sealed record Recording(string Text, string Errors)
+{
+    public void AssertSame(Recording other) => Assert.True(
+        Text == other.Text,
+        $"the output differs.\n{Difference(other)}\nErrors of the first:\n{Errors}\nErrors of the second:\n{other.Errors}");
+
+    private string Difference(Recording other)
+    {
+        var (first, second) = (Text.Split('\n'), other.Text.Split('\n'));
+        var line = first.Zip(second).TakeWhile(lines => lines.First == lines.Second).Count();
+        return string.Join('\n', first.Skip(line - 2).Take(4).Append("instead of:").Concat(second.Skip(line - 2).Take(4)));
+    }
+}
+
 /// <summary>What a sequence of commands prints, whoever runs them.</summary>
 /// <param name="program">The command-line tool to run; null for the C# one, in this process.</param>
 /// <param name="url">The scheme and address of the server.</param>
@@ -71,9 +111,10 @@ internal sealed partial class Transcript(
     string directory)
 {
     private readonly StringBuilder _text = new();
+    private readonly StringBuilder _errors = new();
 
     /// <summary>Reads and changes the directory in every way there is.</summary>
-    public async Task<string> RecordAsync()
+    public async Task<Recording> RecordAsync()
     {
         const string Unit = $"OU=Unit,{Base}";
         var cookie = Path.Combine(directory, Path.GetRandomFileName());
@@ -127,7 +168,7 @@ internal sealed partial class Transcript(
         await ModifyAsync($"dn: {Unit}\nchangetype: delete\n", "--tree-delete");
         await RunAsync("", "search", $"{Base}?cn?sub?(cn=First)");
         await RunAsync("", "search", $"{Base}?isDeleted?sub?(cn=First)", "--show-deleted");
-        return _text.ToString();
+        return new Recording(_text.ToString(), _errors.ToString());
     }
 
     /// <summary>Only reads, from Active Directory.</summary>
@@ -161,9 +202,22 @@ internal sealed partial class Transcript(
             .Replace("%3F", "?", StringComparison.Ordinal)
             .Replace("%2C", ",", StringComparison.Ordinal);
         string[] args = [command, $"{url}/{escaped}", .. options, .. more];
-        var outcome = program is null
-            ? await Commands.RunAsync(args, input, password, "N3w-pass!")
-            : await RunProgramAsync(args, input);
+        var started = DateTime.UtcNow;
+        Outcome outcome;
+        try
+        {
+            outcome = program is null
+                ? await Commands.RunAsync(args, input, password, "N3w-pass!")
+                : await RunProgramAsync(args, input);
+        }
+        catch (TimeoutException e)
+        {
+            var client = program is null ? "C#" : "Rust";
+            throw new TimeoutException(
+                $"{command} {path}, by the {client} client, still ran {DateTime.UtcNow - started} after "
+                + $"{started:mm:ss.fff}. {e.Message}",
+                e);
+        }
 
         // The texts of errors differ, and the names of files.
         var shown = string.Join(' ', more.Select(option => Path.IsPathRooted(option) ? "<file>" : option));
@@ -173,6 +227,9 @@ internal sealed partial class Transcript(
         if (outcome.Code != 0)
         {
             _text.Append(CultureInfo.InvariantCulture, $"{ResultCode().Match(outcome.Error)}\n");
+            _errors.Append(
+                CultureInfo.InvariantCulture,
+                $"{command} {path} {shown}, {started:mm:ss.fff} to {DateTime.UtcNow:mm:ss.fff}: {outcome.Error}\n");
         }
     }
 
@@ -193,8 +250,20 @@ internal sealed partial class Transcript(
         var (output, error) = (process.StandardOutput.ReadToEndAsync(), process.StandardError.ReadToEndAsync());
         await process.StandardInput.WriteAsync(input);
         process.StandardInput.Close();
-        await Task.WhenAll(output, error).WaitAsync(ScriptedServer.Patience);
-        await process.WaitForExitAsync().WaitAsync(ScriptedServer.Patience);
+        try
+        {
+            // Longer than TCP takes to give up a connection: the program then says so.
+            var patience = TimeSpan.FromSeconds(60);
+            await Task.WhenAll(output, error).WaitAsync(patience);
+            await process.WaitForExitAsync().WaitAsync(patience);
+        }
+        catch (TimeoutException)
+        {
+            process.Kill();
+            await process.WaitForExitAsync();
+            throw new TimeoutException($"Its output: {await output}{await error}");
+        }
+
         return new Outcome(process.ExitCode, await output, await error);
     }
 }

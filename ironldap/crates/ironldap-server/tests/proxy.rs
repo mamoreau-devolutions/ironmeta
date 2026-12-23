@@ -4,6 +4,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+#[path = "common/certificates.rs"]
+mod certificates;
 mod common;
 #[path = "common/memory.rs"]
 mod memory;
@@ -20,15 +22,10 @@ use ironldap_pdu::{Filter, LdapMessage, LdapResult, ProtocolOp, ResultCode, Sear
 use ironldap_server::{Directory, Server, ServerConfig};
 use ironldap_tokio::proxy::{self, ProxyConfig};
 use ironldap_tokio::{Auth, Client, ClientConfig, TlsMode, server_tls_config};
-use picky::hash::HashAlgorithm;
-use picky::key::{EcCurve, PrivateKey};
-use picky::signature::SignatureAlgorithm;
-use picky::x509::certificate::CertificateBuilder;
-use picky::x509::date::UtcDate;
-use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpListener;
 
+use self::certificates::certificates;
 use self::memory::Listener;
 
 const BASE: &str = "DC=example,DC=com";
@@ -36,36 +33,6 @@ const ADMIN: &str = "CN=Admin,DC=example,DC=com";
 const PASSWORD: &str = "P@ssw0rd";
 const READER: &str = "CN=Reader,DC=example,DC=com";
 const READER_PASSWORD: &str = "Re@der-pw";
-
-/// A test CA (DER), and a certificate chain for `localhost` with its PKCS#8 key.
-fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
-    let validity = || (UtcDate::ymd(2020, 1, 1).unwrap(), UtcDate::ymd(2090, 1, 1).unwrap());
-    let ecdsa = SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256);
-    let ca_key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
-    let (from, to) = validity();
-    let ca = CertificateBuilder::new()
-        .validity(from, to)
-        .self_signed(DirectoryName::new_common_name("IronLDAP proxy test CA"), &ca_key)
-        .signature_hash_type(ecdsa)
-        .ca(true)
-        .build()
-        .unwrap();
-    let key = PrivateKey::generate_ec(EcCurve::NistP256).unwrap();
-    let (from, to) = validity();
-    let leaf = CertificateBuilder::new()
-        .validity(from, to)
-        .subject(
-            DirectoryName::new_common_name("localhost"),
-            key.to_public_key().unwrap(),
-        )
-        .issuer_cert(&ca, &ca_key)
-        .subject_alt_name(GeneralNames::new(GeneralName::new_dns_name("localhost").unwrap()))
-        .signature_hash_type(ecdsa)
-        .build()
-        .unwrap();
-    let ca = ca.to_der().unwrap();
-    (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
-}
 
 fn test_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> Server {
     let directory = Directory::new()

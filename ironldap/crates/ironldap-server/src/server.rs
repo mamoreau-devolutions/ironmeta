@@ -2330,7 +2330,11 @@ pub(crate) async fn accept(listener: &TcpListener) -> io::Result<(tokio::net::Tc
     const SHORTAGES: [i32; 4] = [24, 23, 10024, 10055];
     loop {
         match listener.accept().await {
-            Ok(accepted) => return Ok(accepted),
+            Ok((stream, peer)) => {
+                // The last segment of a response does not wait for the client to acknowledge those before it.
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, peer));
+            }
             Err(error)
                 if matches!(
                     error.kind(),

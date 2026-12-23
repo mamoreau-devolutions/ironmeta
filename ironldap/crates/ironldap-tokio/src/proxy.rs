@@ -312,20 +312,24 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                     && from.own < MAX_UNSENT
                     && let Poll::Ready(read) = from.poll_read(cx)
                 {
-                    return Poll::Ready(read.map(|len| (from_server, len)));
+                    return Poll::Ready(io::Result::Ok((from_server, read)));
                 }
             }
             Poll::Pending
         });
-        let (from_server, len) = read.await?;
+        let (from_server, read) = read.await?;
         // The other side goes first next, so that neither keeps it waiting.
         server_first = !from_server;
-        if len == 0 {
-            let to = if from_server { &mut client } else { &mut server };
-            to.send_all(CLOSE_TIMEOUT).await?;
-            shut_down(&mut to.stream).await;
-            return Ok(());
-        }
+        let len = match read {
+            Ok(len) if len > 0 => len,
+            ended => {
+                // What this side sent last still goes to the other, however its connection ended.
+                let to = if from_server { &mut client } else { &mut server };
+                to.send_all(CLOSE_TIMEOUT).await?;
+                shut_down(&mut to.stream).await;
+                return Ok(ended.map(|_| ())?);
+            }
+        };
         let outputs = if from_server {
             relay.from_server(&server.incoming[..len])?
         } else {

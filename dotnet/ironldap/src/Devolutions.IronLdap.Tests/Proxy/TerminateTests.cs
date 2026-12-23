@@ -92,7 +92,7 @@ public sealed class TerminateTests : IDisposable
         async Task<(ConnectedStream Client, Task Serving)> StartAsync(int port, LdapTlsMode tls, IMessageFilter? filter)
         {
             var proxy = new LdapProxy(new LdapProxyOptions { Upstream = Options(port, tls, Ntlm()) });
-            var upstream = await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", port);
+            var upstream = await TestListener.Connector.ConnectAsync("127.0.0.1", port);
             var (client, end) = Duplex.Create(16 * 1024);
             return (new ConnectedStream(client), proxy.TerminateAsync(end, upstream, new Authenticator(), filter));
         }
@@ -128,9 +128,8 @@ public sealed class TerminateTests : IDisposable
     {
         await using var server = Start();
         await using var proxy = Terminate(Options(server, Simple), null, new Everyone());
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
-        var peer = new ScriptedServer(tcp.GetStream());
+        await using var tcp = await TestListener.OpenAsync(proxy.Port);
+        var peer = new ScriptedServer(tcp);
         foreach (var (name, password, code, identity) in new[]
         {
             ("", "", ResultCode.Success, null),
@@ -164,9 +163,8 @@ public sealed class TerminateTests : IDisposable
             MaxIdleTime = idle,
         });
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        using var silent = new TcpClient();
-        await silent.ConnectAsync(IPAddress.Loopback, proxy.Port);
-        Assert.Equal(0, await silent.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(ScriptedServer.Patience));
+        await using var silent = await TestListener.OpenAsync(proxy.Port);
+        Assert.Equal(0, await silent.ReadAsync(new byte[1]).AsTask().WaitAsync(ScriptedServer.Patience));
         Assert.True(clock.Elapsed >= first - TimeSpan.FromMilliseconds(100), $"closed after {clock.Elapsed}");
 
         await using var client = await ConnectAsync(proxy.Port, LdapTlsMode.None, Token());
@@ -497,24 +495,20 @@ public sealed class TerminateTests : IDisposable
                 ClientTransportIsTls = true,
                 ClientTlsCertificate = isKnown ? certificate.TargetCertificate : null,
             });
-            using var stop = new CancellationTokenSource();
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            var serving = proxy.ListenAsync(listener, ServeAsync, stop.Token);
-            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            await using var listener = new TestListener(
+                (tcp, token) => proxy.ListenAsync(tcp, ServeAsync, token),
+                ServeAsync);
+            var port = listener.Port;
             await CheckBindingAsync(port, LdapTlsMode.Ldaps, true, withBinding);
             await CheckBindingAsync(port, LdapTlsMode.Ldaps, false, withoutBinding);
 
-            using var tcp = new TcpClient();
-            await tcp.ConnectAsync(IPAddress.Loopback, port);
-            await using var tls = new SslStream(tcp.GetStream(), false, (_, _, _, _) => true);
+            await using var tcp = await TestListener.OpenAsync(port);
+            await using var tls = new SslStream(tcp, false, (_, _, _, _) => true);
             await tls.AuthenticateAsClientAsync("localhost");
             var peer = new ScriptedServer(tls);
             await peer.SendAsync(1, ExtendedRequest.StartTls());
             var response = (ExtendedResponse)(await peer.ReceiveAsync()).ProtocolOp;
             Assert.Equal(ResultCode.OperationsError, response.Result.ResultCode);
-            await stop.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => serving);
 
             async Task ServeAsync(Stream stream, CancellationToken token)
             {
@@ -565,9 +559,8 @@ public sealed class TerminateTests : IDisposable
         await Assert.ThrowsAnyAsync<Exception>(() => BindAsync(null, untrusted));
 
         // Without one, which the client would refuse itself.
-        using var tcp = new TcpClient();
-        await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
-        var peer = new ScriptedServer(tcp.GetStream());
+        await using var tcp = await TestListener.OpenAsync(proxy.Port);
+        var peer = new ScriptedServer(tcp);
         await peer.SendAsync(1, BindRequest.Sasl(MechanismNames.External, null));
         Assert.Equal(
             ResultCode.InappropriateAuthentication,
@@ -592,9 +585,8 @@ public sealed class TerminateTests : IDisposable
         await using var proxy = Terminate(WithAccounts(Options(server, Simple)));
         foreach (var mechanism in new[] { MechanismNames.GssSpnego, MechanismNames.Gssapi })
         {
-            using var tcp = new TcpClient();
-            await tcp.ConnectAsync(IPAddress.Loopback, proxy.Port);
-            var peer = new ScriptedServer(tcp.GetStream());
+            await using var tcp = await TestListener.OpenAsync(proxy.Port);
+            var peer = new ScriptedServer(tcp);
             using var bind = Bind.Sicily(
                 Account("operator", "wrong"),
                 "localhost",

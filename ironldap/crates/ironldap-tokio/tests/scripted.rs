@@ -3,6 +3,9 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
 
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,7 +20,7 @@ use ironldap_pdu::{
 };
 use ironldap_tokio::proxy::{ProxyConfig, relay_streams, terminate_streams};
 use ironldap_tokio::{Auth, Client, ClientConfig, Error, SearchItem};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 use tokio::task::JoinHandle;
 
 /// The server side of the in-memory connection.
@@ -781,6 +784,65 @@ async fn relay_does_not_hold_refusals() {
     let reading = tokio::spawn(async move { tokio::io::copy(&mut reader, &mut tokio::io::sink()).await });
     tokio::time::timeout(PATIENCE, sending).await.unwrap().unwrap();
     reading.abort();
+}
+
+/// A connection that was reset, once what came before is read.
+struct Reset(DuplexStream);
+
+impl AsyncRead for Reset {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        Poll::Ready(if buf.filled().len() == before {
+            Err(io::ErrorKind::ConnectionReset.into())
+        } else {
+            Ok(())
+        })
+    }
+}
+
+impl AsyncWrite for Reset {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// What a side sent before its connection was reset still reaches the other, however slowly it reads.
+#[tokio::test]
+async fn relay_sends_what_came_before_a_reset() {
+    for from_server in [false, true] {
+        let (client, proxy_client) = tokio::io::duplex(1024);
+        let (proxy_server, server) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(async move {
+            let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+            relay_streams(Reset(proxy_client), Reset(proxy_server), &proxy_config(), forward).await
+        });
+        let (mut from, stream) = if from_server {
+            (server, client)
+        } else {
+            (client, server)
+        };
+        let bytes = encode_vec(&LdapMessage::new(1, entry(&"x".repeat(20_000)))).unwrap();
+        from.write_all(&bytes).await.unwrap();
+        drop(from);
+        // The relay has seen the reset by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut to = Server {
+            stream,
+            buf: Vec::new(),
+        };
+        assert_eq!(to.recv().await.message_id, 1);
+        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
+        assert!(matches!(ended.unwrap(), Err(Error::Io(_))));
+    }
 }
 
 /// One side closes its connection, and the other does not take what is left for it: the relay ends.

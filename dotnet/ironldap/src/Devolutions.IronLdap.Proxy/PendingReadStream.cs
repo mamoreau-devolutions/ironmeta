@@ -1,3 +1,5 @@
+using System.Net.Security;
+
 namespace Devolutions.IronLdap.Proxy;
 
 /// <summary>
@@ -128,6 +130,27 @@ internal sealed class Peer(Stream stream) : IAsyncDisposable
         var tls = await secure(Stream).ConfigureAwait(false);
         Stream = tls;
         return tls;
+    }
+
+    /// <summary>
+    /// Tells the peer that nothing more follows, which TLS sets apart from a connection cut by someone else.
+    /// </summary>
+    public async ValueTask ShutdownAsync(TimeSpan limit, CancellationToken cancellationToken)
+    {
+        if (Stream is not SslStream tls)
+        {
+            return;
+        }
+
+        try
+        {
+            await tls.ShutdownAsync().WaitAsync(limit, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException
+            or TimeoutException)
+        {
+            // It is gone, or does not read.
+        }
     }
 
     public async ValueTask DisposeAsync()

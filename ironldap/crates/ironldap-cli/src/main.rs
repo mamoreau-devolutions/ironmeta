@@ -569,6 +569,8 @@ async fn proxy(args: &Args) -> Result<(), Failure> {
             }
             Err(error) => return Err(Failure::from(error.to_string())),
         };
+        // The last segment of a message does not wait for the peer to acknowledge those before it.
+        let _ = stream.set_nodelay(true);
         let config = Arc::clone(&config);
         let token = token.clone();
         let policy = policy.clone();

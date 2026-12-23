@@ -21,6 +21,9 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
     /// </summary>
     private const int MaxUnreadBytes = 4 * 1024 * 1024;
 
+    /// <summary>How long the client has to take the end of its connection.</summary>
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
     private readonly LdapProxy _proxy;
     private readonly LdapProxyAuthenticator _authenticator;
     private readonly IMessageFilter _filter;
@@ -83,6 +86,24 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
 
     public async Task RunAsync()
     {
+        await ServeAsync().ConfigureAwait(false);
+        await _client.ShutdownAsync(CloseTimeout, _stop.Token).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync().ConfigureAwait(false);
+        AbandonAll();
+        await _client.DisposeAsync().ConfigureAwait(false);
+        await DisposeUpstreamAsync().ConfigureAwait(false);
+        _negotiation?.Acceptor.Dispose();
+        _layer?.Dispose();
+        _stop.Dispose();
+    }
+
+    /// <summary>Serves the client until it leaves, or must.</summary>
+    private async Task ServeAsync()
+    {
         Task<bool>? answering = null;
         while (true)
         {
@@ -134,17 +155,6 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
                 }
             }
         }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        await _stop.CancelAsync().ConfigureAwait(false);
-        AbandonAll();
-        await _client.DisposeAsync().ConfigureAwait(false);
-        await DisposeUpstreamAsync().ConfigureAwait(false);
-        _negotiation?.Acceptor.Dispose();
-        _layer?.Dispose();
-        _stop.Dispose();
     }
 
     /// <summary>Waits for one of the events; false when the client was idle for too long.</summary>

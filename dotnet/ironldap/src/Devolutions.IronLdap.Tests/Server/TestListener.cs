@@ -40,6 +40,13 @@ internal sealed class TestListener : IAsyncDisposable
 
     public int Port { get; }
 
+    /// <summary>A connection in memory to a port of this class, for a test that speaks for itself.</summary>
+    public static async Task<Stream> OpenAsync(int port)
+    {
+        Assert.True(Listeners.ContainsKey(port), "nothing listens in memory");
+        return (await Connector.ConnectAsync("127.0.0.1", port)).Stream;
+    }
+
     public async ValueTask DisposeAsync()
     {
         Listeners.TryRemove(Port, out _);

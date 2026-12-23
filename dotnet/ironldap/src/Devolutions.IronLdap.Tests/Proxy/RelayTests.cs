@@ -75,6 +75,39 @@ public class RelayTests
         }
     }
 
+    /// <summary>The one test of the client, the proxy and the server on real sockets.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OverTcp(bool terminates)
+    {
+        using var certificates = new Certificates();
+        await using var server = Start(
+            new LdapServerOptions { Certificate = certificates.IssueServer() },
+            TestProxy.Directory());
+        var to = server.Options() with
+        {
+            ServerName = "localhost",
+            Host = "127.0.0.1",
+            Tls = LdapTlsMode.StartTls,
+            TlsOptions = new LdapTlsOptions { CertificateAuthorities = [certificates.Authority] },
+            Connector = TcpStreamConnector.Instance,
+        };
+        var options = new LdapProxyOptions
+        {
+            Upstream = to with { Authentication = terminates ? Simple : null },
+            Certificate = certificates.IssueServer(),
+        };
+        var filter = new RecordingFilter();
+        await using var proxy = terminates ? TestProxy.Terminate(options, filter) : TestProxy.Relay(options, filter);
+        await using var client = await LdapClient.ConnectAsync(to with
+        {
+            Port = proxy.Port,
+            Authentication = terminates ? TestProxy.Token() : Simple,
+        });
+        await filter.CheckAsync(client);
+    }
+
     [Fact]
     public async Task SaslLayerHidesTheMessages()
     {
@@ -217,6 +250,27 @@ public class RelayTests
 
         await Assert.ThrowsAsync<TimeoutException>(() => proxy.WaitAsync(ScriptedServer.Patience));
         Assert.True(proxy.IsCompleted, "the relay goes on");
+    }
+
+    /// <summary>What a side sent before its connection was reset still reaches the other, however slowly it reads.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendsWhatCameBeforeAReset(bool isServer)
+    {
+        var (client, clientEnd) = Duplex.Create(4096, endsWithAReset: true);
+        var (serverEnd, server) = Duplex.Create(4096, endsWithAReset: true);
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(clientEnd, new ConnectedStream(serverEnd));
+        var value = new PartialAttribute("jpegPhoto", [new byte[64 * 1024]]);
+        var (from, to) = isServer ? (server, client) : (client, server);
+        await new ScriptedServer(from).SendAsync(1, new AddRequest(Base, [value]));
+        await from.DisposeAsync();
+
+        // The relay has seen the reset by then.
+        await Task.Delay(200);
+        Assert.Equal(1, await new ScriptedServer(to).ReceiveAsync<AddRequest>());
+        await Assert.ThrowsAsync<IOException>(() => proxy.WaitAsync(ScriptedServer.Patience));
     }
 
     /// <summary>The TLS handshake must end in time.</summary>

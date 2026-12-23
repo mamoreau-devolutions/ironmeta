@@ -31,14 +31,19 @@ internal sealed class Duplex : Stream
         set => throw new NotSupportedException();
     }
 
+    /// <summary>Reading fails where the peer closed the connection, as when it was reset.</summary>
+    public bool EndsWithAReset { get; init; }
+
     /// <summary>Done once this end is disposed.</summary>
     public Task Disposed => _disposed.Task;
 
-    public static (Duplex Client, Duplex Server) Create(int capacity = 64 * 1024)
+    public static (Duplex Client, Duplex Server) Create(int capacity = 64 * 1024, bool endsWithAReset = false)
     {
         var options = new PipeOptions(pauseWriterThreshold: capacity, resumeWriterThreshold: capacity / 2);
         var (up, down) = (new Pipe(options), new Pipe(options));
-        return (new Duplex(down.Reader, up.Writer), new Duplex(up.Reader, down.Writer));
+        return (
+            new Duplex(down.Reader, up.Writer) { EndsWithAReset = endsWithAReset },
+            new Duplex(up.Reader, down.Writer) { EndsWithAReset = endsWithAReset });
     }
 
     /// <summary>The peer is gone, but this end learns it only as it writes, and what it writes is lost.</summary>
@@ -52,11 +57,16 @@ internal sealed class Duplex : Stream
         return held.Task;
     }
 
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        _input.ReadAsync(buffer, cancellationToken);
+    public override async ValueTask<int> ReadAsync(
+        Memory<byte> buffer,
+        CancellationToken cancellationToken = default)
+    {
+        var count = await _input.ReadAsync(buffer, cancellationToken);
+        return count > 0 || buffer.IsEmpty || !EndsWithAReset ? count : throw new IOException("reset");
+    }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-        _input.ReadAsync(buffer, offset, count, cancellationToken);
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {

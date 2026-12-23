@@ -1,6 +1,8 @@
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronLdap.Pdu;
+using Devolutions.IronLdap.Proxy;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronLdap.Tests.Proxy;
 using Devolutions.IronLdap.Tests.Server;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Cli.Commands;
@@ -74,12 +76,12 @@ public sealed class InteropTests : IDisposable
             RecordAsync(rustTool, rustServer));
 
         // Not only failures.
-        Assert.StartsWith($"$ whoami  \ndn:{Admin}\nexit code 0\n", transcripts[0], StringComparison.Ordinal);
-        Assert.Equal(transcripts[0], transcripts[1]);
-        Assert.Equal(transcripts[0], transcripts[2]);
-        Assert.Equal(transcripts[0], transcripts[3]);
+        Assert.StartsWith($"$ whoami  \ndn:{Admin}\nexit code 0\n", transcripts[0].Text, StringComparison.Ordinal);
+        transcripts[0].AssertSame(transcripts[1]);
+        transcripts[0].AssertSame(transcripts[2]);
+        transcripts[0].AssertSame(transcripts[3]);
 
-        async Task<string> RecordAsync(string? tool, string? server)
+        async Task<Recording> RecordAsync(string? tool, string? server)
         {
             await using var running = await StartAsync(server);
             var url = tls == LdapTlsMode.Ldaps
@@ -110,17 +112,25 @@ public sealed class InteropTests : IDisposable
             RecordAsync(null, null, null),
             RecordAsync(null, rustTool, null),
             RecordAsync(rustTool, null, rustServer));
-        Assert.StartsWith($"$ whoami  \ndn:{Admin}\nexit code 0\n", transcripts[0], StringComparison.Ordinal);
-        Assert.Equal(transcripts[0], transcripts[1]);
-        Assert.Equal(transcripts[0], transcripts[2]);
+        Assert.StartsWith($"$ whoami  \ndn:{Admin}\nexit code 0\n", transcripts[0].Text, StringComparison.Ordinal);
+        transcripts[0].AssertSame(transcripts[1]);
+        transcripts[0].AssertSame(transcripts[2]);
 
-        async Task<string> RecordAsync(string? tool, string? proxyTool, string? server)
+        async Task<Recording> RecordAsync(string? tool, string? proxyTool, string? server)
         {
             await using var upstream = await StartAsync(server);
+            var password = injects ? "token" : Password;
+            if (proxyTool is null && server is null)
+            {
+                // All in memory: TCP is for the Rust programs.
+                await using var here = StartProxy(upstream.Port, injects);
+                return await RecordThroughAsync(here.Port);
+            }
+
             string[] args =
             [
                 "proxy", $"ldap://127.0.0.1:{upstream.Port}", "--listen", "127.0.0.1:0",
-                "--proxy-cert", PathOf("cert"), "--proxy-key", PathOf("key"), "--ca", PathOf("ca"),
+                "--proxy-cert", PathOf("cert"), "--proxy-key", PathOf("key"), "--ca", PathOf("ca"), "-v",
                 .. injects ? ["--inject", .. Ntlm] : Array.Empty<string>(),
             ];
             await using var proxy = proxyTool is null
@@ -129,9 +139,24 @@ public sealed class InteropTests : IDisposable
                     false,
                     [Path.Combine(AppContext.BaseDirectory, "ironldap.dll"), .. args])
                 : await ServerProgram.StartAsync(proxyTool, false, args);
-            var password = injects ? "token" : Password;
-            return await new Transcript(tool, $"ldap://127.0.0.1:{proxy.Port}", options, password, _files.FullName)
-                .RecordAsync();
+            try
+            {
+                var recording = await RecordThroughAsync(proxy.Port);
+                return recording with { Errors = $"{recording.Errors}\nThe end of the proxy's log:\n{EndOf(proxy.Log)}" };
+            }
+            catch (TimeoutException e)
+            {
+                throw new TimeoutException($"{e.Message}\nThe end of the proxy's log:\n{EndOf(proxy.Log)}", e);
+            }
+
+            static string EndOf(string log) => log[^Math.Min(4000, log.Length)..];
+
+            Task<Recording> RecordThroughAsync(int port) => new Transcript(
+                tool,
+                $"ldap://127.0.0.1:{port}",
+                options,
+                password,
+                _files.FullName).RecordAsync();
         }
     }
 
@@ -171,6 +196,23 @@ public sealed class InteropTests : IDisposable
         Skip.If(string.IsNullOrEmpty(tool), $"{ToolVariable} is not set");
         Skip.If(string.IsNullOrEmpty(server), $"{ServerVariable} is not set");
         return (tool!, server!);
+    }
+
+    private TestProxy StartProxy(int server, bool injects)
+    {
+        var options = new LdapProxyOptions
+        {
+            Upstream = new LdapClientOptions
+            {
+                ServerName = "127.0.0.1",
+                Port = server,
+                Authentication = injects ? TestServer.Ntlm() : null,
+                Connector = TestListener.Connector,
+                TlsOptions = new LdapTlsOptions { CertificateAuthorities = [_certificates.Authority] },
+            },
+            Certificate = System.Net.Security.SslStreamCertificateContext.Create(_certificate, null, true),
+        };
+        return injects ? TestProxy.Terminate(options) : TestProxy.Relay(options);
     }
 
     private string PathOf(string name) => Path.Combine(_files.FullName, name);
