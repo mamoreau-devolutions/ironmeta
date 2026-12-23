@@ -97,6 +97,9 @@ rename and delete their checkpoints. It is written from the classes of Windows a
 `InstanceType.ToCimXml` gives an instance as text, which some methods take.
 
 With `UseCurrentUser`, a client is of the user of the thread that makes it, also on the connections it opens later.
+An application that impersonates a user who may not read its folder loads its assemblies, these ones and those they
+reference, before: .NET loads each when code first needs it, as the user of the thread, and keeps a failure for the rest of
+the process.
 
 `WmiError.HResultOf(exception)` gives the Windows error code of any failure of the clients: the server's own, or the one that
 Windows' client gives, such as `0x800706BA` when the server cannot be reached.
