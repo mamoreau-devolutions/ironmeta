@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -210,9 +211,28 @@ public sealed class SlowClientTests : IDisposable
         }
     }
 
-    /// <summary>A body that is too large, of a client that reads only once it has sent all of it.</summary>
+    /// <summary>
+    /// A body that is too large, of a client that reads only once it has sent all of it. The server waits for one that goes on
+    /// sending, and this computer may stop that for longer (<see cref="LastWrites.Patience"/>): then the test starts again.
+    /// </summary>
     [Fact]
     public async Task ALargeBodyThatIsRefused()
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            var pauses = new Pauses();
+            try
+            {
+                await SendALargeBodyAsync(pauses);
+                return;
+            }
+            catch (IOException) when (attempt < 5 && pauses.AreTooLong)
+            {
+            }
+        }
+    }
+
+    private static async Task SendALargeBodyAsync(Pauses pauses)
     {
         await using var server = new TestServer(new ScriptedService((envelope, _) => Task.FromResult(envelope)));
         await using var stream = await server.ConnectAsync();
@@ -222,9 +242,39 @@ public sealed class SlowClientTests : IDisposable
         for (var part = new byte[256 * 1024]; length > 0; length -= part.Length)
         {
             await stream.WriteAsync(part.AsMemory(0, Math.Min(length, part.Length))).AsTask().WaitAsync(Limit);
+            pauses.GoOn();
         }
 
         using var reader = new StreamReader(stream);
         Assert.StartsWith("HTTP/1.1 413 ", await reader.ReadToEndAsync().WaitAsync(Limit));
+    }
+
+    /// <summary>How long a client took from one step to the next.</summary>
+    private sealed class Pauses
+    {
+        /// <summary>Less than what the server allows, which has its own view of when something came.</summary>
+        private static readonly TimeSpan s_margin = TimeSpan.FromSeconds(1);
+
+        private readonly long _start = Stopwatch.GetTimestamp();
+        private long _last = Stopwatch.GetTimestamp();
+        private TimeSpan _longest;
+
+        /// <summary>Whether the server may have given up, now that the last step failed.</summary>
+        public bool AreTooLong
+        {
+            get
+            {
+                GoOn();
+                return _longest > LastWrites.Patience - s_margin
+                    || Stopwatch.GetElapsedTime(_start) > LastWrites.Longest - s_margin;
+            }
+        }
+
+        public void GoOn()
+        {
+            var pause = Stopwatch.GetElapsedTime(_last);
+            _last = Stopwatch.GetTimestamp();
+            _longest = pause > _longest ? pause : _longest;
+        }
     }
 }
