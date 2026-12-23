@@ -161,11 +161,13 @@ impl DfsReferralResponse {
         let header_flags = ReferralHeaderFlags::from_bits_retain(src.read_u32()?);
         // Each entry takes 8 bytes at least: the count, from the server, cannot reserve more than the reply holds.
         let mut referrals = Vec::with_capacity(count.min(bytes.len() / 8));
-        // Expanded names may be shared by entries; all of them together are bounded by the size of the reply.
-        let mut names_budget = bytes.len() / 4;
+        let mut budget = Budget {
+            names: bytes.len() / 4,
+            text: MAX_TEXT,
+        };
         let mut entry = 8;
         for _ in 0..count {
-            let referral = decode_entry(bytes, entry, &mut names_budget)?;
+            let referral = decode_entry(bytes, entry, &mut budget)?;
             entry += referral.1;
             referrals.push(referral.0);
         }
@@ -190,7 +192,16 @@ impl DfsReferralResponse {
 }
 
 /// Decodes the entry at `entry`; returns it and its size.
-fn decode_entry(message: &[u8], entry: usize, names_budget: &mut usize) -> DecodeResult<(DfsReferral, usize)> {
+/// The most text of a reply, in bytes of UTF-16: a thousand targets of a long path take less.
+const MAX_TEXT: usize = 4 << 20;
+
+/// What the strings of a reply may take. Its entries may share them, so that its size alone is no bound.
+struct Budget {
+    names: usize,
+    text: usize,
+}
+
+fn decode_entry(message: &[u8], entry: usize, budget: &mut Budget) -> DecodeResult<(DfsReferral, usize)> {
     const CTX: &str = "DfsReferral";
     let mut src = ReadCursor::new(
         message
@@ -204,12 +215,17 @@ fn decode_entry(message: &[u8], entry: usize, names_budget: &mut usize) -> Decod
     if size < 8 {
         return Err(DecodeError::invalid_field(CTX, "Size", "smaller than the entry header"));
     }
-    let string = |offset: u16| -> DecodeResult<String> {
+    let mut string = |offset: u16| -> DecodeResult<String> {
         let start = entry + usize::from(offset);
         let tail = message
             .get(start..)
             .ok_or_else(|| DecodeError::invalid_field(CTX, "offset", "past the end of the response"))?;
-        null_terminated(CTX, tail)
+        let text = until_null(tail);
+        budget.text = budget
+            .text
+            .checked_sub(text.len())
+            .ok_or_else(|| DecodeError::invalid_field(CTX, "strings", "too much text"))?;
+        from_utf16le(CTX, text)
     };
     let mut referral = DfsReferral {
         version,
@@ -238,7 +254,7 @@ fn decode_entry(message: &[u8], entry: usize, names_budget: &mut usize) -> Decod
                 let names = src.read_u16()?;
                 let mut offset = usize::from(src.read_u16()?);
                 for _ in 0..names {
-                    *names_budget = names_budget.checked_sub(1).ok_or_else(|| {
+                    budget.names = budget.names.checked_sub(1).ok_or_else(|| {
                         DecodeError::invalid_field(CTX, "NumberOfExpandedNames", "more than the reply holds")
                     })?;
                     let name = string(
@@ -267,14 +283,18 @@ fn decode_entry(message: &[u8], entry: usize, names_budget: &mut usize) -> Decod
 }
 
 /// Decodes a UTF-16LE string up to its terminator (or the end of `bytes`).
-fn null_terminated(context: &'static str, bytes: &[u8]) -> DecodeResult<String> {
+fn until_null(bytes: &[u8]) -> &[u8] {
     let end = bytes
         .as_chunks::<2>()
         .0
         .iter()
         .position(|c| *c == [0, 0])
         .map_or(bytes.len() & !1, |i| i * 2);
-    from_utf16le(context, bytes.get(..end).unwrap_or_default())
+    bytes.get(..end).unwrap_or_default()
+}
+
+fn null_terminated(context: &'static str, bytes: &[u8]) -> DecodeResult<String> {
+    from_utf16le(context, until_null(bytes))
 }
 
 #[cfg(test)]
@@ -301,6 +321,31 @@ mod tests {
         names[22..24].copy_from_slice(&u16::MAX.to_le_bytes());
         names[24..26].copy_from_slice(&40u16.to_le_bytes());
         assert!(DfsReferralResponse::decode(&names).is_err());
+    }
+
+    /// Entries may share a string: a reply of 64 KiB must not take hundreds of megabytes.
+    #[test]
+    fn shared_strings_are_bounded() {
+        let reply = |entries: u16, length: usize| {
+            let strings_at = 8 + usize::from(entries) * 18;
+            let mut bytes = vec![0, 0];
+            bytes.extend(entries.to_le_bytes());
+            bytes.extend([0; 4]);
+            for index in 0..usize::from(entries) {
+                let offset = u16::try_from(strings_at - 8 - index * 18)
+                    .expect("offset")
+                    .to_le_bytes();
+                bytes.extend([3, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                bytes.extend([offset, offset, offset].concat());
+            }
+            bytes.extend(utf16le(&"x".repeat(length)));
+            bytes.extend([0, 0]);
+            bytes
+        };
+        let shared = DfsReferralResponse::decode(&reply(1000, 260)).expect("a long path for a thousand targets");
+        assert_eq!(shared.referrals.len(), 1000);
+        assert_eq!(shared.referrals[999].dfs_path.len(), 260);
+        DfsReferralResponse::decode(&reply(1700, 16_000)).expect_err("163 MB");
     }
 
     #[test]

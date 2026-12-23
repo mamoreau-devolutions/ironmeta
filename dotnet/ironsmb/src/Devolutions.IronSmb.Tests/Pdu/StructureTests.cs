@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Pdu.Rpc;
@@ -92,6 +93,38 @@ public class StructureTests
         names[22] = names[23] = 0xFF;
         names[24] = 40;
         Assert.Throws<WireFormatException>(() => DfsReferralResponse.Decode(names));
+    }
+
+    /// <summary>Entries may share a string: a reply of 64 KiB must not take hundreds of megabytes.</summary>
+    [Fact]
+    public void SharedDfsStringsAreBounded()
+    {
+        static byte[] Reply(ushort entries, int length)
+        {
+            var writer = new WireWriter();
+            writer.WriteUInt16LittleEndian(0);
+            writer.WriteUInt16LittleEndian(entries);
+            writer.WriteUInt32LittleEndian(0);
+            for (var i = 0; i < entries; i++)
+            {
+                writer.WriteUInt16LittleEndian(3);
+                writer.WriteUInt16LittleEndian(18);
+                writer.WriteZeros(8);
+                for (var path = 0; path < 3; path++)
+                {
+                    writer.WriteUInt16LittleEndian((ushort)((entries - i) * 18));
+                }
+            }
+
+            writer.WriteBytes(Encoding.Unicode.GetBytes(new string('x', length)));
+            writer.WriteUInt16LittleEndian(0);
+            return writer.ToArray();
+        }
+
+        var shared = DfsReferralResponse.Decode(Reply(1000, 260));
+        Assert.Equal(1000, shared.Referrals.Count);
+        Assert.Equal(260, shared.Referrals[^1].DfsPath.Length);
+        Assert.Throws<WireFormatException>(() => DfsReferralResponse.Decode(Reply(1700, 16_000)));
     }
 
     [Fact]

@@ -97,6 +97,12 @@ public sealed record DfsReferralResponse
     /// <summary>Size of a V3 or V4 entry.</summary>
     private const int V3EntrySize = 34;
 
+    /// <summary>
+    /// The most text of a reply, in characters: a thousand targets of a long path take less. Entries may share strings,
+    /// so that the size of the reply alone is no bound.
+    /// </summary>
+    private const int MaxText = 2 << 20;
+
     /// <summary>Bytes (UTF-16) of the request path matched by the referrals.</summary>
     public ushort PathConsumed { get; init; }
 
@@ -172,11 +178,17 @@ public sealed record DfsReferralResponse
 
         // Expanded names may be shared by entries; all of them together are bounded by the size of the reply.
         var namesBudget = bytes.Length / 4;
+        var text = 0L;
         var entry = 8;
         for (var i = 0; i < count; i++)
         {
             referrals.Add(DecodeEntry(bytes, entry, ref namesBudget, out var size));
             entry += size;
+            text += TextOf(referrals[i]);
+            if (text > MaxText)
+            {
+                throw Body.Invalid(nameof(DfsReferralResponse), "strings", "too much text");
+            }
         }
 
         return new DfsReferralResponse { PathConsumed = consumed, HeaderFlags = flags, Referrals = referrals };
@@ -273,6 +285,10 @@ public sealed record DfsReferralResponse
 
         return referral with { DfsPath = domain, ExpandedNames = names };
     }
+
+    private static long TextOf(DfsReferral referral) =>
+        referral.DfsPath.Length + referral.DfsAlternatePath.Length + referral.NetworkAddress.Length
+        + referral.ExpandedNames.Sum(name => (long)name.Length);
 
     private static string StringAt(ReadOnlySpan<byte> message, int offset) =>
         offset <= message.Length
