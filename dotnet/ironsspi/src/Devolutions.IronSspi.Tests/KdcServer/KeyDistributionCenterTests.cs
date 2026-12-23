@@ -161,6 +161,52 @@ public sealed class KeyDistributionCenterTests
         Peers.ExchangeMessages(initiator, acceptor);
     }
 
+    /// <summary>
+    /// The names of the client, of the service and of its account, for the port and sspi-rs. Those of an account in
+    /// other capitals than the KDC's still have its salt.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ServesNamesOutsideAscii(bool isClientOurs, bool isServerOurs)
+    {
+        // sspi-rs' server, as the shared library has it, takes no such name for the service.
+        var service = new KerberosServiceKey
+        {
+            ServicePrincipalName = isServerOurs ? "host/sérver.example.com" : TestKdc.ServiceName,
+            Realm = Realm,
+            Account = new NetworkCredential("svc-sérver", "Another 7 staple ü"),
+        };
+        var salt = Realm + service.Account.UserName;
+        using var kdc = new KeyDistributionCenter(new KdcOptions
+        {
+            Realm = Realm,
+            Users = [new KdcUser { UserPrincipalName = "élise@example.com", Password = Peers.Password, Salt = Realm + "élise" }],
+            Services = [service.ServicePrincipalName],
+            TicketGrantingKey = RandomNumberGenerator.GetBytes(KeyDistributionCenter.KeyLength),
+            ServiceKey = KeyDistributionCenter.DeriveKey(service.Account.Password, salt),
+        });
+        await using var listener = new KdcListener(message => new(kdc.Answer(message)));
+        using var initiator = Factory(isClientOurs).CreateClient(new ClientSecurityOptions
+        {
+            Package = SecurityPackage.Kerberos,
+            Credential = new NetworkCredential("Élise", Peers.Password, Realm),
+            TargetName = service.ServicePrincipalName,
+            KdcUrl = listener.Url,
+        });
+        using var acceptor = Factory(isServerOurs).CreateServer(
+            new ServerSecurityOptions { Package = SecurityPackage.Kerberos, Accounts = [], KerberosKey = service });
+
+        await Peers.AuthenticateAsync(initiator, acceptor);
+
+        Assert.Equal("Élise@EXAMPLE.COM", acceptor.ClientName);
+        Peers.ExchangeMessages(initiator, acceptor);
+
+        static ISecurityContextFactory Factory(bool isOurs) =>
+            isOurs ? IronSspiSecurityContextFactory.Instance : SspiSecurityContextFactory.Instance;
+    }
+
     internal static KeyDistributionCenter CreateForServer(out KerberosServiceKey service, out NetworkCredential client)
     {
         service = TestKdc.Service;

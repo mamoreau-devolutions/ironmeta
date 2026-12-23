@@ -1,6 +1,7 @@
 using System.Formats.Asn1;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Kerberos;
 
@@ -55,7 +56,7 @@ internal sealed record PrincipalName(int Type, IReadOnlyList<string> Components)
     }
 
     /// <summary>Whether both are the same name, whose type says nothing (RFC 4120 6.2).</summary>
-    internal bool Names(PrincipalName other) => Components.SequenceEqual(other.Components, StringComparer.OrdinalIgnoreCase);
+    internal bool Names(PrincipalName other) => Components.SequenceEqual(other.Components, WindowsCapitals.NameComparer);
 
     public override string ToString() => string.Join('/', Components);
 }

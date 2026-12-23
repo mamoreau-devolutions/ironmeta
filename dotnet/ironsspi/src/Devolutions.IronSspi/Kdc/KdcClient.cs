@@ -1,5 +1,6 @@
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.Kerberos;
+using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Kdc;
 
@@ -14,7 +15,7 @@ namespace Devolutions.IronSspi.Kdc;
 internal sealed class KdcClient(Uri? url, IKdcLocator locator, IKdcTransport transport) : IKdcClient
 {
     private readonly Route _home = new();
-    private readonly Dictionary<string, Route> _others = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Route> _others = new(WindowsCapitals.NameComparer);
 
     public string GetRealm(string domain) => locator.GetRealm(domain);
 

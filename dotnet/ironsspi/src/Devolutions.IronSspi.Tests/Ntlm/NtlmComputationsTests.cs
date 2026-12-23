@@ -160,6 +160,20 @@ public sealed class NtlmComputationsTests
         Assert.Equal("7FF498A44E45E77374CC7C962B1B92F2", Convert.ToHexString(MD5.HashData(Utf16.GetBytes(capitals))));
     }
 
+    [Theory]
+    [InlineData("Élise", "éLISE", true)]
+    [InlineData("élise", "elise", false)]
+    [InlineData("e\u0301lise", "élise", false)]
+    [InlineData("straße", "strasse", false)]
+    [InlineData("\u0264", "\uA7CB", false)]
+    [InlineData("alice", "alic", false)]
+    public void NamesHaveNoCase(string name, string other, bool same)
+    {
+        Assert.Equal(same, WindowsCapitals.AreSame(name, other));
+        Assert.Equal(
+            same, WindowsCapitals.NameComparer.GetHashCode(name) == WindowsCapitals.NameComparer.GetHashCode(other));
+    }
+
     [Fact]
     public void KeepsUnpairedSurrogates()
     {

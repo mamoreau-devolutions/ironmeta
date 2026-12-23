@@ -1,4 +1,6 @@
+using System.Formats.Asn1;
 using System.Net;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.Kerberos;
 using Xunit;
@@ -367,6 +369,25 @@ public sealed class KerberosClientTests
             server.VerifySignature("one"u8, client.Sign("one"u8));
             Assert.Equal("two"u8.ToArray(), client.Unwrap(server.Wrap("two"u8), out _));
         }
+    }
+
+    /// <summary>
+    /// A name in another encoding than UTF-8 is refused, but a text that nobody reads hides no error.
+    /// </summary>
+    [Fact]
+    public void ReadsOnlyUtf8ButTheErrorInAnyCase()
+    {
+        var error = new KerberosError(KerberosErrorCode.TimeSkew, DateTimeOffset.UtcNow, [1])
+            .Encode(TestKdc.Realm, PrincipalName.OfTicketGranting(TestKdc.Realm), "Cl? inconnue");
+        error[error.AsSpan().IndexOf((byte)'?')] = 0xE9;
+        var decoded = KerberosError.Decode(error);
+        Assert.Equal((KerberosErrorCode.TimeSkew, 1), (decoded.Code, decoded.Data!.Length));
+
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        writer.WriteText("?lise");
+        var name = writer.Encode();
+        name[2] = 0xE9;
+        Assert.Throws<WireFormatException>(() => new AsnReader(name, AsnEncodingRules.DER).ReadText());
     }
 
     [Fact]

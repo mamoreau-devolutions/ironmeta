@@ -1,4 +1,5 @@
 using System.Formats.Asn1;
+using Devolutions.IronSspi.KdcServer;
 using Devolutions.IronSspi.Kerberos;
 using Xunit;
 using static Devolutions.IronSspi.Tests.KdcServer.KdcExchange;
@@ -74,6 +75,33 @@ public sealed class KdcLogOnTests
         request.Service = PrincipalName.OfTicketGranting(realm);
 
         _ = LogOn(request);
+    }
+
+    /// <summary>Names are in UTF-8, and have no case (MS-KILE 3.1.5.7).</summary>
+    [Theory]
+    [InlineData("élise")]
+    [InlineData("ÉLISE")]
+    public void KnowsAUserOutsideAscii(string name)
+    {
+        const string salt = "EXAMPLE.COMélise";
+        using var kdc = new KeyDistributionCenter(new KdcOptions
+        {
+            Realm = Realm,
+            Users = [new KdcUser { UserPrincipalName = "élise@example.com", Password = Password, Salt = salt }],
+            Services = [],
+            TicketGrantingKey = TicketGrantingKey,
+            ServiceKey = ServiceKey,
+        });
+        var client = new PrincipalName(PrincipalName.Principal, [name]);
+
+        var error = ReadError(kdc.Answer(new RequestBuilder { Client = client }.Encode()));
+        Assert.Equal(KerberosErrorCode.PreAuthenticationRequired, error.Code);
+        Assert.Equal(salt, Assert.Single(ReadKeyInfo(PreAuthenticationData.Decode(error.Data))).Salt);
+
+        using var key = EncryptionType.Aes256Sha1.DeriveKey(Password, salt, default);
+        var answer = kdc.Answer(new RequestBuilder { Client = client, Data = [Timestamp(key)] }.Encode());
+        var (reply, _) = ReadReply(answer, KdcReply.Authentication, key, KeyUsage.AuthenticationReply);
+        Assert.Equal([name], reply.Client.Components);
     }
 
     [Fact]

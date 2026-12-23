@@ -59,6 +59,9 @@ internal static class WindowsCapitals
         (0xA78C, 0xA78C, 1, 0xA78B), (0xFF41, 0xFF5A, 1, 0xFF21),
     ];
 
+    /// <summary>For names whose case makes no difference.</summary>
+    internal static IEqualityComparer<string> NameComparer { get; } = new Comparer();
+
     internal static string ToUpper(string name) => string.Create(name.Length, name, static (result, name) =>
     {
         for (var i = 0; i < result.Length; i++)
@@ -90,5 +93,31 @@ internal static class WindowsCapitals
         }
 
         return value;
+    }
+
+    /// <summary>Whether two names are the same to Windows, which gives them no case (MS-KILE 3.1.5.7).</summary>
+    internal static bool AreSame(string name, string other) => NameComparer.Equals(name, other);
+
+    private sealed class Comparer : IEqualityComparer<string>
+    {
+        public bool Equals(string? x, string? y)
+        {
+            if (x is null || y is null || x.Length != y.Length)
+            {
+                return ReferenceEquals(x, y);
+            }
+
+            for (var i = 0; i < x.Length; i++)
+            {
+                if (x[i] != y[i] && ToUpper(x[i]) != ToUpper(y[i]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public int GetHashCode(string name) => string.GetHashCode(ToUpper(name), StringComparison.Ordinal);
     }
 }

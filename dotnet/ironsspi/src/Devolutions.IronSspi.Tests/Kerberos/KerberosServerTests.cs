@@ -518,7 +518,7 @@ public sealed class KerberosServerTests
             Assert.Throws<ArgumentException>(() => CreateWith("host/server.example.com", TestKdc.Realm, account));
         }
 
-        foreach (var name in new[] { "", "host/", "host/server@EXAMPLE.COM", "host/sérver", "host/server\0" })
+        foreach (var name in new[] { "", "host/", "host/server@EXAMPLE.COM", "host/server\0" })
         {
             Assert.Throws<ArgumentException>(() => CreateWith(name, TestKdc.Realm, TestKdc.Service.Account));
         }
@@ -534,11 +534,12 @@ public sealed class KerberosServerTests
     [Theory]
     [InlineData("Service", "EXAMPLE.COMService")]
     [InlineData("SERVER$", "EXAMPLE.COMhostserver.example.com")]
-    public void SaltsAsActiveDirectoryDoes(string user, string expected) =>
+    [InlineData("Élise", "ÉXAMPLE.\u0264COMÉlise", "éxample.\u0264com")]
+    public void SaltsAsActiveDirectoryDoes(string user, string expected, string realm = "example.com") =>
         Assert.Equal(expected, ServiceKeys.GetDefaultSalt(new KerberosServiceKey
         {
             ServicePrincipalName = "host/server.example.com",
-            Realm = "example.com",
+            Realm = realm,
             Account = new NetworkCredential(user, "x"),
         }));
 

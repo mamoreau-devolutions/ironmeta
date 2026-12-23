@@ -5,6 +5,7 @@ using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.Kerberos;
+using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.KdcServer;
 
@@ -31,7 +32,7 @@ public sealed class KeyDistributionCenter : IDisposable
 
     private readonly string _realm;
     private readonly PrincipalName _ticketGranting;
-    private readonly Dictionary<string, UserKeys> _users = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, UserKeys> _users = new(WindowsCapitals.NameComparer);
     private readonly List<PrincipalName> _services;
     private readonly string? _serviceUser;
     private readonly TimeSpan _maxClockSkew;
@@ -438,7 +439,7 @@ public sealed class KeyDistributionCenter : IDisposable
             throw new KdcRefusal(KerberosErrorCode.BadOption, "the services do not run as a user");
         }
 
-        if (!_serviceUser.Equals(GetUserName(ticket.Client, ticket.ClientRealm), StringComparison.OrdinalIgnoreCase))
+        if (!WindowsCapitals.NameComparer.Equals(_serviceUser, GetUserName(ticket.Client, ticket.ClientRealm)))
         {
             throw new KdcRefusal(KerberosErrorCode.ServerNoMatch, "the second ticket is not that of the service's user");
         }
@@ -513,7 +514,7 @@ public sealed class KeyDistributionCenter : IDisposable
 
     private void CheckRealm(string realm)
     {
-        if (!realm.Equals(_realm, StringComparison.OrdinalIgnoreCase))
+        if (!WindowsCapitals.AreSame(realm, _realm))
         {
             throw new KdcRefusal(KerberosErrorCode.WrongRealm, "this is the KDC of another realm");
         }

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Kerberos;
 
@@ -206,7 +207,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
 
                 // A ticket for the KDC of another realm, which is closer to the service.
                 Release(next);
-                if (nextRealm.Equals(realm, StringComparison.OrdinalIgnoreCase))
+                if (WindowsCapitals.AreSame(nextRealm, realm))
                 {
                     throw SspiError.NoAuthority("the KDC refers the client to its own realm");
                 }
@@ -254,7 +255,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                 KdcRequest.TicketGranting,
                 [new(PreAuthenticationData.TicketGrantingRequest, proof), KdcRequest.PacOptions],
                 body);
-            var isHome = realm.Equals(home, StringComparison.OrdinalIgnoreCase);
+            var isHome = WindowsCapitals.AreSame(realm, home);
             var message = await kdc.SendAsync(realm, isHome, request, cancellationToken).ConfigureAwait(false);
             if (KerberosAsn.GetMessageType(message.Span) == KerberosError.MessageType)
             {
@@ -291,7 +292,7 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                 throw SspiError.MessageAltered("the KDC's reply is for another request");
             }
 
-            if (!part.Realm.Equals(reply.Ticket.Realm, StringComparison.OrdinalIgnoreCase)
+            if (!WindowsCapitals.AreSame(part.Realm, reply.Ticket.Realm)
                 || !part.Service.Names(reply.Ticket.Service))
             {
                 part.SessionKey.Dispose();

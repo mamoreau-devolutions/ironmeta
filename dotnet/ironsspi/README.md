@@ -70,6 +70,8 @@ is all that calls native code directly.
   next one is asked.
 - **The realm** is the domain of the account, or what follows the `@` of its name, unless `[domain_realm]` of `krb5.conf` has
   another for it.
+- **Names** are in UTF-8 and have no case, as in Windows (MS-KILE 3.1.5.7). Their capitals, which the realm of an account gets, are
+  those of Windows on every machine.
 - **Encryption**: AES-128 and AES-256, with HMAC-SHA-1 (RFC 3962), and with HMAC-SHA-2 (RFC 8009), which sspi-rs does not have.
   There is no RC4 and no DES: an account or a service that has nothing else is refused.
 - **Negotiate** offers Kerberos, then NTLM. It leaves Kerberos out for a target that is an address, for a password that is an NT

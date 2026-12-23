@@ -1,6 +1,7 @@
 using System.Runtime.Versioning;
 using System.Security;
 using System.Security.Cryptography;
+using Devolutions.IronSspi.Ntlm;
 using Microsoft.Win32;
 
 namespace Devolutions.IronSspi.Kdc;
@@ -21,7 +22,7 @@ internal sealed class KdcLocator : IKdcLocator
 
     internal static KdcLocator Instance { get; } = new();
 
-    public string GetRealm(string domain) => Krb5Config.FindRealm(domain) ?? domain.ToUpperInvariant();
+    public string GetRealm(string domain) => Krb5Config.FindRealm(domain) ?? WindowsCapitals.ToUpper(domain);
 
     public async ValueTask<IReadOnlyList<Uri>> FindAsync(string realm, CancellationToken cancellationToken)
     {

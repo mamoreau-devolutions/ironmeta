@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Text;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.Ntlm;
 
@@ -19,14 +18,13 @@ internal sealed class ServiceKeys
     {
         ArgumentException.ThrowIfNullOrEmpty(service.Realm, nameof(service));
         if (service.ServicePrincipalName is not { } name
-            || !Ascii.IsValid(name)
             || name.Contains('\0', StringComparison.Ordinal)
             || name.Contains('@', StringComparison.Ordinal)
             || name.Split('/') is not { } parts
             || parts.Contains(string.Empty))
         {
             throw new ArgumentException(
-                "the service principal name must be in ASCII, without a realm or an empty part", nameof(service));
+                "the service principal name must be one without a realm or an empty part", nameof(service));
         }
 
         ArgumentNullException.ThrowIfNull(service.Account, nameof(service));
@@ -64,7 +62,7 @@ internal sealed class ServiceKeys
     internal static string GetDefaultSalt(KerberosServiceKey service)
     {
         var user = AccountName.Of(service.Account).User;
-        var realm = service.Realm.ToUpperInvariant();
+        var realm = WindowsCapitals.ToUpper(service.Realm);
         return user.EndsWith('$')
             ? string.Create(CultureInfo.InvariantCulture, $"{realm}host{user[..^1].ToLowerInvariant()}.{realm.ToLowerInvariant()}")
             : realm + user;
