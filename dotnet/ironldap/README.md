@@ -60,7 +60,8 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - The account and the KDC that a connector returns with a connection (Devolutions Gateway's temporary ones) replace those of
   every bind on it but anonymous and `EXTERNAL` ones.
 - `LdapCredentials.KdcCertificateAuthorities` are for the certificate of a KDC proxy that the system does not trust.
-- `LdapCredentials.UseCurrentUser` binds as the current Windows user.
+- `LdapCredentials.UseCurrentUser` binds as the current Windows user: that of the thread that makes the call, also when the
+  bind comes later on another thread, as in a followed referral or a proxy that connects again.
 - `ReferralFollower` reuses a connection within one Windows logon session only, as an application can impersonate several
   users.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it; with a `Locator`, a URL

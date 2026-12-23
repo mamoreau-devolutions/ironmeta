@@ -12,7 +12,7 @@ use core::pin::Pin;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use ironldap_connector::current_logon;
+use ironldap_connector::CurrentLogon;
 use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry};
 use tokio::sync::Mutex;
 
@@ -27,7 +27,7 @@ type Configure = Box<dyn Fn(LdapUrl, ClientConfig) -> Configuring + Send + Sync>
 /// What a connection is reused for: the address, port and TLS mode, and the name the server's certificate was checked
 /// for. Two hosts of referrals can map to one address, and a certificate for the first says nothing of the second. Then
 /// the logon session: one of the current Windows user is not for another that a thread impersonates.
-type ConnectionKey = (String, u16, TlsMode, Option<String>, Option<u64>);
+type ConnectionKey = (String, u16, TlsMode, Option<String>, Option<CurrentLogon>);
 
 /// Follows referrals and continuation references, with a hop limit and a connection per server.
 ///
@@ -147,6 +147,10 @@ impl ReferralFollower {
     /// A connection to the server of `url`, opened once and reused. On Windows, each logon session has its own: threads
     /// can impersonate several users.
     pub async fn connect(&self, url: &LdapUrl) -> Result<Client> {
+        self.connect_as(url, CurrentLogon::current()?).await
+    }
+
+    async fn connect_as(&self, url: &LdapUrl, logon: Option<CurrentLogon>) -> Result<Client> {
         if let Some(extension) = url.critical_extension() {
             return Err(Error::Config(format!(
                 "the URL has the critical extension {:?}, which is not supported",
@@ -154,13 +158,15 @@ impl ReferralFollower {
             )));
         }
         let mut config = self.config_for(url);
+        let logon = config.auth.logon().cloned().or(logon);
+        config.auth = config.auth.with_logon(logon.as_ref());
         let server_name = config.tls_options.server_name.as_deref().map(str::to_ascii_lowercase);
         let key = (
             config.host.to_ascii_lowercase(),
             config.port(),
             config.tls,
             server_name,
-            current_logon()?,
+            logon.clone(),
         );
         let slot = Arc::clone(self.clients.lock().await.entry(key).or_default());
         let mut slot = slot.lock().await;
@@ -171,6 +177,7 @@ impl ReferralFollower {
         }
         if let Some(configure) = &self.configure {
             config = configure(url.clone(), config).await?;
+            config.auth = config.auth.with_logon(logon.as_ref());
         }
         let client = self.connect_new(url, &config).await?;
         *slot = Some(client.clone());
@@ -199,6 +206,8 @@ impl ReferralFollower {
         request: SearchRequest,
         controls: Vec<Control>,
     ) -> Result<FollowedSearch> {
+        // Before anything that waits, after which this may run on another thread.
+        let logon = CurrentLogon::current()?;
         let mut out = FollowedSearch {
             entries: Vec::new(),
             done: None,
@@ -239,7 +248,7 @@ impl ReferralFollower {
                     break;
                 }
                 let mut found = Found::default();
-                match self.follow(uri, &request, &controls, &mut found).await {
+                match self.follow(uri, &request, &controls, logon.clone(), &mut found).await {
                     Ok(()) => {
                         out.followed.push(uri.clone());
                         kept = found;
@@ -273,12 +282,19 @@ impl ReferralFollower {
         Ok(out)
     }
 
-    async fn follow(&self, uri: &str, original: &SearchRequest, controls: &[Control], found: &mut Found) -> Result<()> {
+    async fn follow(
+        &self,
+        uri: &str,
+        original: &SearchRequest,
+        controls: &[Control],
+        logon: Option<CurrentLogon>,
+        found: &mut Found,
+    ) -> Result<()> {
         let url = LdapUrl::parse(uri).map_err(|e| Error::Config(e.to_string()))?;
         let request = url
             .continue_search(original)
             .map_err(|e| Error::Config(e.to_string()))?;
-        let client = self.connect(&url).await?;
+        let client = self.connect_as(&url, logon).await?;
         found.run(&client, &request, controls).await?;
         Ok(())
     }

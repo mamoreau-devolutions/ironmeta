@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Proxy;
 
@@ -25,6 +26,9 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
     private readonly IMessageFilter _filter;
     private readonly Peer _client;
     private readonly CancellationTokenSource _stop;
+
+    /// <summary>Whom the credentials of the current user are for, whichever thread connects to the server.</summary>
+    private readonly CapturedUser? _user;
 
     /// <summary>Bytes as received.</summary>
     private readonly ReceiveBuffer _raw = new();
@@ -55,6 +59,7 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
         IMessageFilter filter,
         Stream client,
         ConnectedStream? given,
+        CapturedUser? user,
         CancellationToken cancellationToken)
     {
         _proxy = proxy;
@@ -65,6 +70,7 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
         _clientCertificate = (client as SslStream)?.RemoteCertificate;
         _given = given;
         _dials = given is null;
+        _user = user;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 

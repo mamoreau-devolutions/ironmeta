@@ -1,4 +1,5 @@
 using Devolutions.IronLdap.Connector;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -54,6 +55,12 @@ public abstract class LdapAuthentication
     /// <param name="authorizationId">Another identity to act as, or null.</param>
     public static LdapAuthentication External(string? authorizationId = null) => new ExternalBind(authorizationId);
 
+    /// <summary>Whether this is for the current Windows user, whoever that is when the bind starts.</summary>
+    internal virtual bool IsForCurrentUser => false;
+
+    /// <summary>The same, for this user when it is for the current one. Must not outlive them.</summary>
+    internal virtual LdapAuthentication As(CapturedUser? user) => this;
+
     internal sealed class AnonymousBind : LdapAuthentication;
 
     internal sealed class SimpleBind(string name, string password) : LdapAuthentication
@@ -66,11 +73,21 @@ public abstract class LdapAuthentication
     internal sealed class SaslBind(LdapCredentials credentials) : LdapAuthentication
     {
         public LdapCredentials Credentials { get; } = credentials;
+
+        internal override bool IsForCurrentUser => CurrentUser.IsAskedBy(Credentials);
+
+        internal override LdapAuthentication As(CapturedUser? user) =>
+            user is not null && IsForCurrentUser ? new SaslBind(CurrentUser.For(user, Credentials)) : this;
     }
 
     internal sealed class SicilyBind(LdapCredentials credentials) : LdapAuthentication
     {
         public LdapCredentials Credentials { get; } = credentials;
+
+        internal override bool IsForCurrentUser => CurrentUser.IsAskedBy(Credentials);
+
+        internal override LdapAuthentication As(CapturedUser? user) =>
+            user is not null && IsForCurrentUser ? new SicilyBind(CurrentUser.For(user, Credentials)) : this;
     }
 
     internal sealed class ExternalBind(string? authorizationId) : LdapAuthentication

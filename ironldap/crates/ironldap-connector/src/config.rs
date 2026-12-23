@@ -3,7 +3,7 @@
 use core::fmt;
 use core::str::FromStr;
 
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, CurrentLogon};
 
 /// SSPI security package used by a `GSS-SPNEGO` bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +88,8 @@ pub struct Credentials {
     pub kdc_url: Option<String>,
     /// Service principal name. Defaults to `ldap/<server name>`.
     pub spn: Option<String>,
+    /// Whom [`Credentials::current_user`] stands for. When missing, the user of the thread that creates the bind.
+    pub logon: Option<CurrentLogon>,
 }
 
 impl Credentials {
@@ -107,6 +109,21 @@ impl Credentials {
             backend: SspiBackend::System,
             ..Self::default()
         }
+    }
+
+    /// `true` for [`Credentials::current_user`].
+    pub fn is_current_user(&self) -> bool {
+        self.username.is_empty() && self.backend.resolve(self) == SspiBackend::System
+    }
+
+    /// Makes [`Credentials::current_user`] stand for `logon`, unless they stand for someone already. Does nothing to
+    /// other credentials.
+    #[must_use]
+    pub fn with_logon(mut self, logon: Option<&CurrentLogon>) -> Self {
+        if self.logon.is_none() && self.is_current_user() {
+            self.logon = logon.cloned();
+        }
+        self
     }
 
     pub fn with_backend(mut self, backend: SspiBackend) -> Self {
@@ -147,6 +164,7 @@ impl fmt::Debug for Credentials {
             .field("domain", &self.domain)
             .field("kdc_url", &self.kdc_url.as_deref().map(origin))
             .field("spn", &self.spn)
+            .field("logon", &self.logon)
             .finish()
     }
 }

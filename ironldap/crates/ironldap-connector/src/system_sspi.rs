@@ -16,10 +16,11 @@
 use core::ptr;
 use std::collections::HashMap;
 use std::hash::RandomState;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_TOKEN, GetLastError, HANDLE, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED,
+    ERROR_NO_TOKEN, GetLastError, HANDLE, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED,
     SEC_I_CONTINUE_NEEDED,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
@@ -31,12 +32,16 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_Sizes,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics,
+};
 use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT_AUTH_IDENTITY_W};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
+};
 
 use crate::config::Credentials;
-use crate::{ConnectorError, ConnectorResult};
+use crate::{ConnectorError, ConnectorResult, CurrentLogon};
 
 /// A client security context of the Windows SSPI library.
 pub(crate) struct SystemContext {
@@ -282,48 +287,69 @@ impl Drop for SystemContext {
     }
 }
 
-/// The logon session of the calling thread's user, or of the process when the thread does not impersonate anyone. Two
-/// sessions of one user can have different credentials for the network.
-///
-/// Windows does not use the number of a session again before it restarts, and a token keeps its session: what is kept
-/// under the number of a session that ended is out of reach of every other.
-pub(crate) fn current_logon() -> ConnectorResult<u64> {
-    struct Token(HANDLE);
-    impl Drop for Token {
-        fn drop(&mut self) {
-            // SAFETY: the handle is open, and closed once.
-            let _ = unsafe { CloseHandle(self.0) };
+/// The token that a thread impersonates a user with; none when it runs as the process does.
+#[derive(Clone)]
+pub(crate) struct ThreadToken(Option<Arc<OwnedHandle>>);
+
+impl ThreadToken {
+    /// That of the calling thread.
+    fn current() -> ConnectorResult<Self> {
+        let mut handle: HANDLE = ptr::null_mut();
+        // SAFETY: no arguments; a pseudo handle, which needs no closing.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: `handle` is valid for the call. The process opens the token (1), as the impersonated user may not be
+        // allowed to.
+        if unsafe { OpenThreadToken(thread, TOKEN_QUERY | TOKEN_IMPERSONATE, 1, &mut handle) } != 0 {
+            // SAFETY: the call succeeded: the handle is open, and nobody else has it.
+            return Ok(Self(Some(Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) }))));
         }
-    }
-    fn last_error(function: &'static str) -> ConnectorError {
-        ConnectorError::config(format!("{function}: {}", std::io::Error::last_os_error()))
+        // SAFETY: no pointers.
+        if unsafe { GetLastError() } == ERROR_NO_TOKEN {
+            Ok(Self(None))
+        } else {
+            Err(last_error("OpenThreadToken"))
+        }
     }
 
-    let mut handle: HANDLE = ptr::null_mut();
-    // SAFETY: no arguments; a pseudo handle, which needs no closing.
-    let thread = unsafe { GetCurrentThread() };
-    // SAFETY: `handle` is valid for the call. The process opens the token (1), as the impersonated user may not be
-    // allowed to.
-    if unsafe { OpenThreadToken(thread, TOKEN_QUERY, 1, &mut handle) } == 0 {
-        // SAFETY: no pointers.
-        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
-            return Err(last_error("OpenThreadToken"));
+    /// Makes the calling thread run as this user.
+    fn set(&self) -> ConnectorResult<()> {
+        let handle = self.0.as_ref().map_or(ptr::null_mut(), |token| token.as_raw_handle());
+        // SAFETY: a null thread is the calling one, and a null token ends its impersonation; the handle is open.
+        if unsafe { SetThreadToken(ptr::null(), handle) } == 0 {
+            return Err(last_error("SetThreadToken"));
         }
-        // SAFETY: no arguments; a pseudo handle, which needs no closing.
-        let process = unsafe { GetCurrentProcess() };
-        // SAFETY: `handle` is valid for the call.
-        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
-            return Err(last_error("OpenProcessToken"));
-        }
+        Ok(())
     }
-    let token = Token(handle);
+}
+
+fn last_error(function: &'static str) -> ConnectorError {
+    ConnectorError::config(format!("{function}: {}", std::io::Error::last_os_error()))
+}
+
+/// The logon session of the calling thread's user, or of the process when the thread does not impersonate anyone.
+pub(crate) fn current_logon() -> ConnectorResult<CurrentLogon> {
+    let thread_token = ThreadToken::current()?;
+    let token = match &thread_token.0 {
+        Some(token) => Arc::clone(token),
+        None => {
+            let mut handle: HANDLE = ptr::null_mut();
+            // SAFETY: no arguments; a pseudo handle, which needs no closing.
+            let process = unsafe { GetCurrentProcess() };
+            // SAFETY: `handle` is valid for the call.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } == 0 {
+                return Err(last_error("OpenProcessToken"));
+            }
+            // SAFETY: the call succeeded: the handle is open, and nobody else has it.
+            Arc::new(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    };
 
     let mut statistics = TOKEN_STATISTICS::default();
     let mut len = 0u32;
     // SAFETY: the buffer is a TOKEN_STATISTICS, as large as the size says.
     let read = unsafe {
         GetTokenInformation(
-            token.0,
+            token.as_raw_handle(),
             TokenStatistics,
             ptr::from_mut(&mut statistics).cast(),
             len_u32(size_of::<TOKEN_STATISTICS>())?,
@@ -334,7 +360,31 @@ pub(crate) fn current_logon() -> ConnectorResult<u64> {
         return Err(last_error("GetTokenInformation"));
     }
     let id = statistics.AuthenticationId;
-    Ok(u64::from(id.HighPart.cast_unsigned()) << 32 | u64::from(id.LowPart))
+    Ok(CurrentLogon {
+        id: u64::from(id.HighPart.cast_unsigned()) << 32 | u64::from(id.LowPart),
+        token: thread_token,
+    })
+}
+
+/// Runs `f` as the user of `logon`, on the calling thread.
+fn run_as<T>(logon: &CurrentLogon, f: impl FnOnce() -> T) -> ConnectorResult<T> {
+    struct Restore(ThreadToken);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0.set().is_err() {
+                // The thread would go on as somebody else.
+                std::process::abort();
+            }
+        }
+    }
+
+    let current = current_logon()?;
+    if current == *logon {
+        return Ok(f());
+    }
+    logon.token.set()?;
+    let _restore = Restore(current.token);
+    Ok(f())
 }
 
 /// Package and identity a credentials handle was acquired for. A keyed hash of the password is part of it, so
@@ -374,6 +424,11 @@ impl SharedCredentials {
                 credentials.username.as_str(),
             ),
         };
+        let logon = match &credentials.logon {
+            _ if explicit => None,
+            Some(logon) => Some(logon.clone()),
+            None => Some(current_logon()?),
+        };
         let key = CredentialsKey {
             package,
             user: wide_no_nul(user),
@@ -383,7 +438,7 @@ impl SharedCredentials {
             } else {
                 0
             },
-            logon: if explicit { None } else { Some(current_logon()?) },
+            logon: logon.as_ref().map(|logon| logon.id),
         };
 
         let mut table = CREDENTIALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -396,7 +451,11 @@ impl SharedCredentials {
             });
         }
 
-        let handle = acquire_credentials_handle(&key, &credentials.password)?;
+        let acquire = || acquire_credentials_handle(&key, &credentials.password);
+        let handle = match &logon {
+            Some(logon) => run_as(logon, acquire)??,
+            None => acquire()?,
+        };
         table.insert(key.clone(), CredentialsEntry { handle, users: 1 });
         Ok(Self { key, handle })
     }
@@ -527,7 +586,7 @@ mod tests {
         let first = context(&current).unwrap();
         assert!(first.credentials.key == context(&current).unwrap().credentials.key);
         let logon = current_logon().unwrap();
-        assert_eq!(first.credentials.key.logon, Some(logon));
+        assert_eq!(first.credentials.key.logon, Some(logon.id));
 
         as_anonymous(|| {
             assert_ne!(current_logon().unwrap(), logon);
@@ -540,10 +599,23 @@ mod tests {
         });
         assert_eq!(current_logon().unwrap(), logon);
 
+        // Kept, they stay those of the same user whoever the thread runs as, which it does as before afterwards.
+        let kept = current.with_logon(Some(&logon));
+        drop(first);
+        as_anonymous(|| {
+            let anonymous = current_logon().unwrap();
+            let mut again = context(&kept.clone().with_logon(Some(&anonymous))).unwrap();
+            assert_eq!(again.credentials.key.logon, Some(logon.id));
+            assert!(!again.step(None).unwrap().0.is_empty());
+            assert_eq!(current_logon().unwrap(), anonymous);
+        });
+        assert_eq!(current_logon().unwrap(), logon);
+
         // Given credentials are the same whoever the thread runs as.
         let given = Credentials::new("alice", "x").with_backend(crate::SspiBackend::System);
         let first = context(&given).unwrap();
         assert!(first.credentials.key.logon.is_none());
+        assert_eq!(given.clone().with_logon(Some(&logon)).logon, None);
         as_anonymous(|| assert!(context(&given).unwrap().credentials.key == first.credentials.key));
     }
 }

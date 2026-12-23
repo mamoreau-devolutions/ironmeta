@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use ironldap_connector::{Credentials, SaslMechanism, SecurityLayer};
+use ironldap_connector::{Credentials, CurrentLogon, SaslMechanism, SecurityLayer};
 
+use crate::Result;
 use crate::transport::Connector;
 
 /// How the connection is protected by TLS.
@@ -133,6 +134,44 @@ pub enum Auth {
     External { authorization_id: Option<String> },
 }
 
+impl Auth {
+    fn credentials_mut(&mut self) -> Option<&mut Credentials> {
+        match self {
+            Self::Sasl(credentials) | Self::Sicily(credentials) => Some(credentials),
+            _ => None,
+        }
+    }
+
+    /// The user that [`Credentials::current_user`] was made to stand for.
+    pub(crate) fn logon(&self) -> Option<&CurrentLogon> {
+        match self {
+            Self::Sasl(credentials) | Self::Sicily(credentials) if credentials.is_current_user() => {
+                credentials.logon.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    /// See [`Credentials::with_logon`].
+    pub(crate) fn with_logon(mut self, logon: Option<&CurrentLogon>) -> Self {
+        if let Some(credentials) = self.credentials_mut() {
+            *credentials = core::mem::take(credentials).with_logon(logon);
+        }
+        self
+    }
+
+    /// Makes [`Credentials::current_user`] stand for the user of the calling thread, unless it was done.
+    pub(crate) fn keep_current_user(&mut self) -> Result<()> {
+        if let Some(credentials) = self.credentials_mut()
+            && credentials.logon.is_none()
+            && credentials.is_current_user()
+        {
+            credentials.logon = CurrentLogon::current()?;
+        }
+        Ok(())
+    }
+}
+
 impl core::fmt::Debug for Auth {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -243,6 +282,19 @@ impl ClientConfig {
     pub fn with_port(mut self, port: u16) -> Self {
         self.port = Some(port);
         self
+    }
+
+    /// When the bind is for the current Windows user ([`Credentials::current_user`]), makes it for the user of the
+    /// calling thread from now on, whoever that is later. Connecting does this first of all: call it before, on the
+    /// thread that impersonates the user, when a task that may run on another one connects.
+    pub fn keep_current_user(&mut self) -> Result<()> {
+        self.auth.keep_current_user()
+    }
+
+    pub(crate) fn for_current_user(&self) -> Result<Self> {
+        let mut config = self.clone();
+        config.keep_current_user()?;
+        Ok(config)
     }
 
     pub fn with_auth(mut self, auth: Auth) -> Self {

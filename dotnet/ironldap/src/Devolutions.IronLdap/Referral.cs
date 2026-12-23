@@ -1,6 +1,7 @@
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -93,6 +94,12 @@ public sealed class ReferralFollower : IAsyncDisposable
     /// </summary>
     public async Task<LdapClient> ConnectAsync(LdapUrl url, CancellationToken cancellationToken = default)
     {
+        using var user = CurrentUser.Capture();
+        return await ConnectAsync(url, user, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<LdapClient> ConnectAsync(LdapUrl url, CapturedUser? user, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(url);
         if (url.CriticalExtension is { } extension)
         {
@@ -108,7 +115,7 @@ public sealed class ReferralFollower : IAsyncDisposable
             (options.Host ?? options.ServerName).ToUpperInvariant(),
             options.PortOrDefault,
             options.Tls,
-            CurrentLogon.Id());
+            user);
         Slot? slot;
         lock (_slots)
         {
@@ -139,6 +146,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                 options = await configure(url, options, cancellationToken).ConfigureAwait(false);
             }
 
+            options = options with { Authentication = options.Authentication?.As(user) };
             client = await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
             slot.Client = client;
             return client;
@@ -162,6 +170,9 @@ public sealed class ReferralFollower : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(request);
+
+        // Before anything that waits, after which this may run on another thread.
+        using var user = CurrentUser.Capture();
         var queue = new Queue<(IReadOnlyList<string> Uris, int Depth)>();
         var entries = new List<SearchResultEntry>();
         LdapResponse? response = null;
@@ -211,7 +222,8 @@ public sealed class ReferralFollower : IAsyncDisposable
 
                 try
                 {
-                    var results = await FollowAsync(uri, request, controls, cancellationToken).ConfigureAwait(false);
+                    var results = await FollowAsync(uri, request, controls, user, cancellationToken)
+                        .ConfigureAwait(false);
                     entries.AddRange(results.Entries);
                     followed.Add(uri);
                     Enqueue(results.References, depth + 1);
@@ -313,10 +325,11 @@ public sealed class ReferralFollower : IAsyncDisposable
         string uri,
         SearchRequest original,
         IReadOnlyList<Control>? controls,
+        CapturedUser? user,
         CancellationToken cancellationToken)
     {
         var url = LdapUrl.Parse(uri);
-        var client = await ConnectAsync(url, cancellationToken).ConfigureAwait(false);
+        var client = await ConnectAsync(url, user, cancellationToken).ConfigureAwait(false);
         return await client.SearchAsync(url.ContinueSearch(original), controls, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -332,5 +345,5 @@ public sealed class ReferralFollower : IAsyncDisposable
         public LdapClient? Client { get; set; }
     }
 
-    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, long Logon);
+    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, CapturedUser? User);
 }

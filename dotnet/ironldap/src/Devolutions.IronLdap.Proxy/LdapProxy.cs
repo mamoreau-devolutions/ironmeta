@@ -194,6 +194,9 @@ public sealed class LdapProxy
     {
         ArgumentNullException.ThrowIfNull(authenticator);
         CheckArguments(client, given, isLdaps);
+
+        // Before anything that waits, after which this may run on another thread.
+        using var user = CurrentUser.Capture();
         await RunAsync(client, given, cancellationToken, async () =>
         {
             var stream = isLdaps
@@ -205,6 +208,7 @@ public sealed class LdapProxy
                 filter ?? NoFilter,
                 stream,
                 given,
+                user,
                 cancellationToken);
             await session.RunAsync().ConfigureAwait(false);
         }).ConfigureAwait(false);

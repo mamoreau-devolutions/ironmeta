@@ -124,6 +124,10 @@ public sealed class DomainControllerLocator
     public async Task<LdapClient> ConnectAsync(LdapClientOptions options, CancellationToken cancellationToken = default)
     {
         Check(options);
+
+        // Before anything that waits, after which this may run on another thread.
+        using var user = CurrentUser.CaptureFor(options.Authentication);
+        options = options with { Authentication = options.Authentication?.As(user) };
         var domain = options.ServerName.TrimEnd('.');
         var controllers = await FindAsync(domain, SiteName, cancellationToken).ConfigureAwait(false);
         return await ConnectAsync(options, controllers, domain, cancellationToken).ConfigureAwait(false);
@@ -218,13 +222,14 @@ public sealed class DomainControllerLocator
         string? domain,
         CancellationToken cancellationToken)
     {
+        using var user = CurrentUser.CaptureFor(options.Authentication);
         var (client, _, _) = await FindUsableAsync(options, servers, domain, cancellationToken).ConfigureAwait(false);
         try
         {
             if (options.Authentication is { } authentication)
             {
                 using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
-                await client.BindAsync(authentication, timeout).ConfigureAwait(false);
+                await client.BindAsync(authentication.As(user), timeout).ConfigureAwait(false);
             }
 
             return client;

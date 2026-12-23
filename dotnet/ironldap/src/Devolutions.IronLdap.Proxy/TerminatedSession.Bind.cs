@@ -49,7 +49,7 @@ internal sealed partial class TerminatedSession
     /// </summary>
     private async ValueTask<LdapClient> UpstreamAsync(bool bind)
     {
-        var authentication = _upstreamAuthentication ?? Options.Upstream.Authentication;
+        var authentication = (_upstreamAuthentication ?? Options.Upstream.Authentication)?.As(_user);
 
         // Servers close idle connections.
         if (_upstream is { IsClosed: true })

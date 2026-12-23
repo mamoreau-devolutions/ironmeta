@@ -58,6 +58,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   to give each server its own credentials or refuse it, as the URLs come from a server, and an
   optional locator for URLs that name a domain, as those of Active Directory do. On Windows, a connection is reused
   within one logon session only, as threads can impersonate several users.
+- The bind of `Credentials::current_user` is for the Windows user of the thread that starts the call, although the task may
+  go on with another one. `ClientConfig::keep_current_user` notes the user earlier, before a task is spawned.
 - `proxy`: an LDAP proxy for one client connection at a time (`proxy::relay`, `proxy::relay_ldaps`). It
   connects to the server (`ProxyConfig::upstream`: plain, StartTLS or LDAPS) and runs the connector's `Relay`
   between the two, so a `MessageFilter` sees each message and forwards, rewrites, denies or drops it. TLS ends

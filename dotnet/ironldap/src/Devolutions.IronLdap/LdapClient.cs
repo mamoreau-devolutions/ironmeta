@@ -51,6 +51,10 @@ public sealed class LdapClient : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         Check(options);
+
+        // Before anything that waits, after which this may run on another thread.
+        using var user = CurrentUser.CaptureFor(options.Authentication);
+        options = options with { Authentication = options.Authentication?.As(user) };
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         return await SetUpAsync(
             async () => await options.Connector
@@ -72,6 +76,8 @@ public sealed class LdapClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(stream.Stream);
         Check(options);
+        using var user = CurrentUser.CaptureFor(options.Authentication);
+        options = options with { Authentication = options.Authentication?.As(user) };
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         return await SetUpAsync(() => Task.FromResult(stream), options, timeout).ConfigureAwait(false);
     }
@@ -90,6 +96,8 @@ public sealed class LdapClient : IAsyncDisposable
     public async Task BindAsync(LdapAuthentication authentication, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(authentication);
+        using var user = CurrentUser.CaptureFor(authentication);
+        authentication = authentication.As(user);
         await _binding.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

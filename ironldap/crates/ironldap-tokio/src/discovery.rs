@@ -120,6 +120,8 @@ impl DomainControllerLocator {
     /// connection has the controller's own name as its host. [`Error::NoServer`] when DNS names no controller, or
     /// none works.
     pub async fn connect(&self, config: &ClientConfig) -> Result<Client> {
+        // Before anything that waits, after which this may run on another thread.
+        let config = &config.for_current_user()?;
         let domain = config.host.trim_end_matches('.');
         let controllers = self.find(domain, self.site_name.as_deref()).await?;
         self.connect_among(config, controllers, Some(domain)).await
@@ -140,7 +142,8 @@ impl DomainControllerLocator {
     /// server's name in place of its host. They need not be domain controllers unless [`Self::required`] asks
     /// something of them.
     pub async fn connect_to(&self, config: &ClientConfig, servers: &[String]) -> Result<Client> {
-        self.connect_among(config, servers.to_vec(), None).await
+        self.connect_among(&config.for_current_user()?, servers.to_vec(), None)
+            .await
     }
 
     async fn connect_among(&self, config: &ClientConfig, servers: Vec<String>, domain: Option<&str>) -> Result<Client> {

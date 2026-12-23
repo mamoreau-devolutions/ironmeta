@@ -41,8 +41,8 @@ use ironldap_connector::acceptor::{
     Acceptor, AuthPackage, AuthStep, ChannelBindingCheck, KerberosService, NtlmUser, authenticate_user,
 };
 use ironldap_connector::{
-    Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, ReceiveBuffer, Relay, RelayOptions, StartTlsMode, Verdict,
-    response_to, result_mut,
+    CurrentLogon, Direction, GSS_SPNEGO, GSSAPI, MessageFilter, Output, ReceiveBuffer, Relay, RelayOptions,
+    StartTlsMode, Verdict, response_to, result_mut,
 };
 use ironldap_pdu::extended::START_TLS_OID;
 use ironldap_pdu::{
@@ -574,7 +574,14 @@ async fn terminate_with<A: Authenticator, F: MessageFilter>(
     authenticator: A,
     filter: F,
 ) -> Result<()> {
-    let mut terminated = Terminated::new(client, config, authenticator, filter, upstream);
+    let mut terminated = Terminated::new(
+        client,
+        config,
+        authenticator,
+        filter,
+        upstream,
+        CurrentLogon::current()?,
+    );
     terminated.client_tls = client_tls || config.client_transport_is_tls;
     finish(terminated).await
 }
@@ -598,6 +605,8 @@ where
     let Some(tls) = &config.tls else {
         return Err(Error::Config(String::from("LDAPS needs ProxyConfig::tls")));
     };
+    // Before anything that waits, after which this may run on another thread.
+    let logon = CurrentLogon::current()?;
     let client = accept_tls(tls, client, config).await?;
     let certificate = client_certificate(&client);
     let mut terminated = Terminated::new(
@@ -606,6 +615,7 @@ where
         authenticator,
         filter,
         Upstream::Unconnected(None),
+        logon,
     );
     terminated.client_tls = true;
     terminated.client_certificate = certificate;
@@ -643,6 +653,8 @@ struct Terminated<'a, A, F> {
     dials: bool,
     /// The credentials [`Authenticator::upstream_auth`] picked for the client, if not `config.upstream.auth`.
     upstream_auth: Option<Auth>,
+    /// Whom the credentials of the current user are for, whichever thread opens the connection to the server.
+    logon: Option<CurrentLogon>,
     /// Whether a bound server connection must bind again, with other credentials, before the client's next use.
     rebind_upstream: bool,
     /// Whether the client's connection is on TLS (LDAPS, or after StartTLS), which its binds may bind to.
@@ -674,7 +686,14 @@ struct Terminated<'a, A, F> {
 }
 
 impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
-    fn new(client: Boxed, config: &'a ProxyConfig, authenticator: A, filter: F, upstream: Upstream) -> Self {
+    fn new(
+        client: Boxed,
+        config: &'a ProxyConfig,
+        authenticator: A,
+        filter: F,
+        upstream: Upstream,
+        logon: Option<CurrentLogon>,
+    ) -> Self {
         Self {
             client,
             config,
@@ -683,6 +702,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             dials: matches!(upstream, Upstream::Unconnected(None)),
             upstream,
             upstream_auth: None,
+            logon,
             rebind_upstream: false,
             client_tls: false,
             client_certificate: None,
@@ -732,7 +752,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         let auth = self
             .upstream_auth
             .clone()
-            .unwrap_or_else(|| self.config.upstream.auth.clone());
+            .unwrap_or_else(|| self.config.upstream.auth.clone())
+            .with_logon(self.logon.as_ref());
         let anonymous_server = matches!(auth, Auth::None);
         // Servers close idle connections. Kept, the closed one would fail every request from now on.
         if self.upstream.client().is_some_and(Client::is_closed) {

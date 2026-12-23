@@ -32,5 +32,9 @@ ironldap-connector = { workspace = true, features = ["kdc-proxy"] }
 ironldap-tokio = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
 
+# Impersonation, for the tests of the current user.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

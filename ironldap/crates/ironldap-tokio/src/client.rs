@@ -69,7 +69,9 @@ impl core::fmt::Debug for Client {
 impl Client {
     /// Connects, runs StartTLS or the LDAPS handshake as configured, and binds.
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
-        tokio::time::timeout(config.connect_timeout, Self::connect_inner(config))
+        // Before anything that waits, after which this may run on another thread.
+        let config = config.for_current_user()?;
+        tokio::time::timeout(config.connect_timeout, Self::connect_inner(&config))
             .await
             .map_err(|_| Error::Timeout)?
     }
@@ -84,7 +86,8 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        tokio::time::timeout(config.connect_timeout, Self::over(stream, config))
+        let config = config.for_current_user()?;
+        tokio::time::timeout(config.connect_timeout, Self::over(stream, &config))
             .await
             .map_err(|_| Error::Timeout)?
     }
@@ -119,7 +122,8 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        tokio::time::timeout(config.connect_timeout, Self::setup(Setup::new(stream), config, None))
+        let config = config.for_current_user()?;
+        tokio::time::timeout(config.connect_timeout, Self::setup(Setup::new(stream), &config, None))
             .await
             .map_err(|_| Error::Timeout)?
     }
@@ -174,7 +178,8 @@ impl Client {
     /// lists `LDAP_CAP_ACTIVE_DIRECTORY_LDAP_INTEG_OID`.
     ///
     /// [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
-    pub async fn rebind(&self, auth: Auth) -> Result<()> {
+    pub async fn rebind(&self, mut auth: Auth) -> Result<()> {
+        auth.keep_current_user()?;
         let context = self.inner.rebind.lock().await;
         let mut config = context.config.clone();
         config.auth = auth;
