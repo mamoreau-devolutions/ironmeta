@@ -125,4 +125,7 @@ public sealed record PsHostResponse(
         (PsHostMethod)value.RequiredInt32("mi"),
         value["mr"],
         value.Optional("me") is { } error ? PsErrorRecord.Read(error) : null);
+
+    /// <summary>Not the result: the user may have typed a secret.</summary>
+    public override string ToString() => $"{nameof(PsHostResponse)} {{ {Method} {CallId} }}";
 }

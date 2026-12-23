@@ -34,6 +34,9 @@ public sealed record PsCommandParameter(string? Name, PsValue Value)
 
     internal static PsCommandParameter Read(PsValue value) =>
         new(value.Optional("N")?.AsString(), value["V"] ?? PsValue.Null);
+
+    /// <summary>Not the value, which may be a secret.</summary>
+    public override string ToString() => $"{nameof(PsCommandParameter)} {{ {Name} }}";
 }
 
 /// <summary>A command of a pipeline (MS-PSRP 2.2.3.12): the name of one, or a script.</summary>

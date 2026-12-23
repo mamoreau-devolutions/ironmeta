@@ -160,6 +160,17 @@ public class MessageTests
     }
 
     [Fact]
+    public void Texts_for_logs_have_no_secrets()
+    {
+        var parameter = new PsCommandParameter("Password", "hunter2");
+        Assert.Contains("Password", parameter.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", parameter.ToString(), StringComparison.Ordinal);
+        var answer = new PsHostResponse(7, PsHostMethod.ReadLine, "hunter2");
+        Assert.Contains("ReadLine", answer.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("hunter2", answer.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Host_messages_survive()
     {
         var call = Roundtrip(new PsHostCall(5, PsHostMethod.ReadLine, []), PsHostCall.Read);
