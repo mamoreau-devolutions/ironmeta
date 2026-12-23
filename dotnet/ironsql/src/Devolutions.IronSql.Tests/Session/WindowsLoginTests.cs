@@ -21,6 +21,26 @@ public sealed class WindowsLoginTests
 {
     private static readonly SspiCredentials CurrentUser = new() { UseCurrentUser = true };
 
+    /// <summary>
+    /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
+    /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
+    /// </summary>
+    static WindowsLoginTests()
+    {
+        var names = new HashSet<string>();
+        var assemblies = new Stack<Assembly>([typeof(WindowsLoginTests).Assembly]);
+        while (assemblies.TryPop(out var assembly))
+        {
+            foreach (var name in assembly.GetReferencedAssemblies())
+            {
+                if (names.Add(name.FullName))
+                {
+                    assemblies.Push(Assembly.Load(name));
+                }
+            }
+        }
+    }
+
     /// <summary>What goes wrong with the security package is an error of the login, with its status.</summary>
     [Theory]
     [InlineData(SecurityError.LogonDenied, 0x8009030Cu)]
@@ -245,7 +265,7 @@ public sealed class WindowsLoginTests
         };
         using var command = new SqlCommand("ID", connection);
 
-        // First as whoever runs the tests: the anonymous user may not read the assemblies that .NET loads on the way.
+        // First as whoever runs the tests.
         await Open();
         var own = command.ExecuteScalar();
         await connection.CloseAsync();
