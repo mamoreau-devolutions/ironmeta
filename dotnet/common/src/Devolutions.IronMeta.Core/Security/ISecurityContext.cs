@@ -58,6 +58,12 @@ public interface ISecurityContext : IDisposable
     /// <summary>The same as <see cref="IsSigningRequested"/>, for encryption.</summary>
     bool? IsEncryptionRequested => null;
 
+    /// <summary>
+    /// On the client side, whether the server got what it needs to log in elsewhere as the user, which
+    /// <see cref="ClientSecurityOptions.Delegate"/> asks for and the domain decides. False where that cannot be asked for.
+    /// </summary>
+    bool IsDelegated => false;
+
     /// <summary>The session key, from which SMB derives its own keys.</summary>
     byte[] GetSessionKey();
 

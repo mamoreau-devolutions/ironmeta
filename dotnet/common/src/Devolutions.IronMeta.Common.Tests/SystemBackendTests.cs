@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Net;
+using System.Net.Security;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
@@ -282,6 +284,128 @@ public sealed class SystemBackendTests
         using var client = SecurityContext.CreateClient(Options(s_alice, SecurityPackage.Negotiate, delegates: true));
         await AuthenticateAsync(client, server);
         Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+    }
+
+    /// <summary>
+    /// The server gets the user's identity only when it was asked for. NTLM can give it on the same machine, to a server that
+    /// is Windows' own.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData("NTLM", SecurityPackage.Ntlm, false)]
+    [InlineData("NTLM", SecurityPackage.Ntlm, true)]
+    [InlineData("Negotiate", SecurityPackage.Negotiate, false)]
+    [InlineData("Negotiate", SecurityPackage.Negotiate, true)]
+    public async Task TellsWhetherTheServerCanActAsTheUser(string serverPackage, SecurityPackage package, bool delegates)
+    {
+        SkipElsewhere();
+        using var server = new NegotiateAuthentication(new NegotiateAuthenticationServerOptions { Package = serverPackage });
+        using var client = SecurityContext.CreateClient(Options(null, package, target: "host/localhost", delegates: delegates));
+        Assert.Throws<InvalidOperationException>(() => client.IsDelegated);
+        var step = await client.StepAsync(default);
+        while (!step.Token.IsEmpty && server.GetOutgoingBlob(step.Token.Span, out _) is { Length: > 0 } reply)
+        {
+            step = await client.StepAsync(reply);
+        }
+
+        Assert.True(client.IsComplete);
+        Assert.Equal(delegates, client.IsDelegated);
+    }
+
+    [SkippableTheory]
+    [InlineData(SecurityBackend.Portable)]
+    [InlineData(SecurityBackend.System)]
+    public async Task DelegatesNothingUnasked(SecurityBackend backend)
+    {
+        Skip.If(backend == SecurityBackend.System && !OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        using var server = Server(SecurityPackage.Ntlm, s_alice);
+        using var client = SecurityContext.CreateClient(Options(s_alice, SecurityPackage.Ntlm, backend));
+        await AuthenticateAsync(client, server);
+        Assert.False(client.IsDelegated);
+        Assert.False(server.IsDelegated);
+    }
+
+    /// <summary>
+    /// A client that asked for encryption encrypts, or fails, whatever the challenge says of the server. The server's own flags
+    /// were altered on the way here, which it notices.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, SecurityBackend.Portable)]
+    [InlineData(SecurityPackage.Ntlm, SecurityBackend.System)]
+    [InlineData(SecurityPackage.Negotiate, SecurityBackend.Portable)]
+    [InlineData(SecurityPackage.Negotiate, SecurityBackend.System)]
+    public async Task NoChallengeTurnsProtectionOff(SecurityPackage package, SecurityBackend backend)
+    {
+        Skip.If(backend == SecurityBackend.System && !OperatingSystem.IsWindows(), "only Windows has its SSPI");
+
+        // SIGN, SEAL, both, ALWAYS_SIGN, EXTENDED_SESSIONSECURITY, 128, KEY_EXCH and all of them (MS-NLMP 2.2.2.5).
+        foreach (var cleared in new uint[] { 0x10, 0x20, 0x30, 0x8000, 0x80000, 0x20000000, 0x40000000, 0x60088030 })
+        {
+            using var server = Server(package, s_alice);
+            using var client = SecurityContext.CreateClient(Options(s_alice, package, backend));
+            var challenge = (await server.StepAsync((await client.StepAsync(default)).Token)).Token.ToArray();
+            var flags = challenge.AsSpan(challenge.AsSpan().IndexOf("NTLMSSP\0"u8) + 20, 4);
+            var value = BinaryPrimitives.ReadUInt32LittleEndian(flags);
+            Assert.Equal(cleared, value & cleared);
+            BinaryPrimitives.WriteUInt32LittleEndian(flags, value & ~cleared);
+
+            SecurityStep answer;
+            try
+            {
+                answer = await client.StepAsync(challenge);
+            }
+            catch (SecurityContextException)
+            {
+                Assert.False(client.IsComplete);
+                continue;
+            }
+
+            if (client.IsComplete)
+            {
+                var body = "a secret body"u8.ToArray();
+                _ = client.Seal(default, body, default);
+                Assert.NotEqual("a secret body"u8.ToArray(), body);
+                Assert.True(client.Wrap("a secret body"u8).AsSpan().IndexOf("secret"u8) < 0);
+            }
+
+            await Assert.ThrowsAsync<SecurityContextException>(async () => await server.StepAsync(answer.Token));
+        }
+    }
+
+    /// <summary>What Windows grants is less than what was asked for only when something is wrong.</summary>
+    [Theory]
+    [InlineData(true, true, 0x1001E, false, null)]
+    [InlineData(true, true, 0x1001E, true, null)]
+    [InlineData(true, true, 0x1000E, false, "protect")]
+    [InlineData(true, true, 0x0001E, false, "protect")]
+    [InlineData(true, true, 0x1001A, false, "protect")]
+    [InlineData(true, true, 0x10016, true, "protect")]
+    [InlineData(true, true, 0x1001C, false, "identity")]
+    [InlineData(true, true, 0x1001C, true, null)]
+    [InlineData(true, false, 0x1000E, false, null)]
+    [InlineData(true, false, 0x00002, false, "protect")]
+    [InlineData(false, false, 0x00002, false, null)]
+    [InlineData(false, false, 0x00000, false, "identity")]
+    [InlineData(false, false, 0x00000, true, null)]
+    public void ALoginWithoutWhatWasAskedForFails(bool sign, bool encrypt, int granted, bool isNtlm, string? expected)
+    {
+        var asked = ContextFlags.Of(new ClientSecurityOptions
+        {
+            UseCurrentUser = true,
+            Credential = null,
+            TargetName = Target,
+            Sign = sign,
+            Encrypt = encrypt,
+            Delegate = true,
+        });
+        var error = Record.Exception(() => ContextFlags.CheckGranted(asked, (uint)granted, isNtlm));
+        if (expected is null)
+        {
+            Assert.Null(error);
+        }
+        else
+        {
+            Assert.Contains(expected, Assert.IsType<SecurityContextException>(error).Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

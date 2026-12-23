@@ -11,7 +11,7 @@ internal static class ContextFlags
     /// </summary>
     internal const uint NoIntegrity = 0x800000;
 
-    private const uint Delegate = 0x1;
+    internal const uint Delegate = 0x1;
     private const uint MutualAuth = 0x2;
     private const uint ReplayDetect = 0x4;
     private const uint SequenceDetect = 0x8;
@@ -42,5 +42,23 @@ internal static class ContextFlags
         }
 
         return flags;
+    }
+
+    /// <summary>
+    /// Fails a login that Windows completed without what was asked for. Delegation is not part of it: it is the domain's to give.
+    /// </summary>
+    /// <param name="isNtlm">NTLM cannot prove the server's identity, whatever it reports.</param>
+    internal static void CheckGranted(uint asked, uint granted, bool isNtlm)
+    {
+        var missing = asked & ~granted;
+        if ((missing & (Integrity | Confidentiality | ReplayDetect | SequenceDetect)) != 0)
+        {
+            throw new SecurityContextException(SecurityError.Other, "the server does not protect messages as asked");
+        }
+
+        if (!isNtlm && (missing & MutualAuth) != 0)
+        {
+            throw new SecurityContextException(SecurityError.Other, "the server did not prove its identity");
+        }
     }
 }

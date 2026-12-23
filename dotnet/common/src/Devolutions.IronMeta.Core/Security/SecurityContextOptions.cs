@@ -78,8 +78,9 @@ public sealed class ClientSecurityOptions
     /// network: ask for it only when it is needed.
     /// </summary>
     /// <remarks>
-    /// Kerberos does it only when the domain trusts the service's account for delegation, and NTLM never. The authentication
-    /// succeeds all the same without it.
+    /// Kerberos does it only when the domain trusts the service's account for delegation, and NTLM only on the same machine. The
+    /// authentication succeeds all the same without it: <see cref="ISecurityContext.IsDelegated"/> tells. On a client's
+    /// machine with Credential Guard, Windows does not let Kerberos do it.
     /// </remarks>
     public bool Delegate { get; init; }
 

@@ -26,6 +26,9 @@ internal sealed class WindowsClientContext : SspiContext
     private readonly bool _isCurrentUser;
     private bool _started;
 
+    /// <summary>What Windows granted, which is final with the last step.</summary>
+    private uint _granted;
+
     internal WindowsClientContext(ClientSecurityOptions options)
         : base(SspiLibrary.Windows)
     {
@@ -64,6 +67,8 @@ internal sealed class WindowsClientContext : SspiContext
     /// <summary>Windows decides what the current user may do. An account does not need the user of the thread.</summary>
     protected override bool RunsAsProcess => !_isCurrentUser;
 
+    protected override bool HasDelegated => (_granted & ContextFlags.Delegate) != 0;
+
     protected override bool MayBlock => _package != SecurityPackage.Ntlm;
 
     protected override async ValueTask PrepareStepAsync(CancellationToken cancellationToken)
@@ -101,7 +106,7 @@ internal sealed class WindowsClientContext : SspiContext
             token.Span,
             _channelBindings,
             out var output,
-            out var granted);
+            out _granted);
         if (status is SspiStatus.CompleteNeeded or SspiStatus.CompleteAndContinue)
         {
             var completion = SspiCalls.CompleteAuthToken(Context);
@@ -114,13 +119,7 @@ internal sealed class WindowsClientContext : SspiContext
             case SspiStatus.ContinueNeeded:
                 return new SecurityStep(output, false);
             case SspiStatus.Ok:
-                const uint protection = ContextFlags.Integrity | ContextFlags.Confidentiality;
-                if ((_requirements & protection & ~granted) != 0)
-                {
-                    throw new SecurityContextException(
-                        SecurityError.Other, "the server does not protect messages as asked");
-                }
-
+                ContextFlags.CheckGranted(_requirements, _granted, GetMechanism() == NtlmPackage);
                 return new SecurityStep(output, true);
             case SspiStatus.NoCredentials:
                 throw new SecurityContextException(

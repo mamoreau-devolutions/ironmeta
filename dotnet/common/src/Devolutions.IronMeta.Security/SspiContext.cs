@@ -78,6 +78,15 @@ internal abstract class SspiContext : ISecurityContext
         }
     }
 
+    public bool IsDelegated
+    {
+        get
+        {
+            ThrowIfUnusable();
+            return HasDelegated;
+        }
+    }
+
     public SecuritySizes Sizes
     {
         get
@@ -94,6 +103,8 @@ internal abstract class SspiContext : ISecurityContext
     protected virtual bool? SigningRequested => null;
 
     protected virtual bool? EncryptionRequested => null;
+
+    protected virtual bool HasDelegated => false;
 
     /// <summary>Whether <see cref="Seal"/> and <see cref="Wrap"/> are allowed, and what the peer's NTLM messages are.</summary>
     protected abstract bool IsConfidential { get; }
