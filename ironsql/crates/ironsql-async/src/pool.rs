@@ -245,7 +245,8 @@ impl Drop for Slot {
 ///
 /// A connection goes back to the pool when its [`PooledClient`] is dropped, and its session state is reset
 /// (`RESETCONNECTION`) before its next request: temporary tables, `SET` options, open transactions and prepared
-/// statements of the previous user are gone, and so is a notification subscription no request took. Broken connections are dropped instead of being returned. A
+/// statements of the previous user are gone, and so is a notification subscription no request took. Broken connections are dropped instead of being returned,
+/// and so are those in the middle of a transaction or of a bulk insert, whose locks would last until the next request. A
 /// response the previous user did not read to its end is cancelled before the connection is handed out again.
 ///
 /// A connection that logged in as the current Windows user is only handed out to that user, so an application may
@@ -470,7 +471,8 @@ impl Drop for PooledClient {
             return;
         };
         let inner = &self.slot.inner;
-        if client.is_broken() || inner.expired(self.created, None) {
+        // The reset only comes with the next request, and the locks would last until then.
+        if client.is_broken() || client.holds_locks() || inner.expired(self.created, None) {
             inner.closed_one();
             return;
         }

@@ -590,6 +590,12 @@ impl Client {
         self.transaction.set(0);
     }
 
+    /// Whether the connection holds locks until it is reset or closed: in a transaction, or in a bulk insert that was
+    /// given up.
+    pub(crate) fn holds_locks(&self) -> bool {
+        self.transaction_descriptor() != 0 || self.writing.is_some()
+    }
+
     /// Clears what a pooled connection's user set on it, so that the next one does not get it: the session is reset,
     /// and nothing is left for "the next request".
     pub(crate) fn recycle(&mut self) {

@@ -1268,6 +1268,32 @@ async fn connections_of_the_current_user_stay_theirs() {
     assert_ne!(scalar(&mut client, "SPID").await, spid);
 }
 
+/// A connection at rest has no locks: a transaction left open would keep them until the next user.
+#[tokio::test]
+async fn pool_keeps_no_open_transaction() {
+    use ironsql_async::{Pool, PoolOptions};
+
+    let handle = server(ServerEncryption::NotSupported, None).await;
+    let (address, config) = (handle.local_addr(), config_for(&handle));
+    let pool = Pool::new(PoolOptions::default(), move || {
+        let config = config.clone();
+        async move {
+            let stream = TcpStream::connect(address).await.map_err(Error::Io)?.compat();
+            Client::connect(stream, config, ConnectOptions::default()).await
+        }
+    });
+    let mut client = pool.get().await.unwrap();
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    drop(client);
+    assert_eq!(pool.status().open, 0);
+
+    let mut client = pool.get().await.unwrap();
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.rollback().await.unwrap();
+    drop(client);
+    assert_eq!(pool.status().idle, 1);
+}
+
 /// A caller that gives up while an idle connection is tested gives the connection's count back.
 #[tokio::test]
 async fn pool_get_cancelled_while_testing() {
@@ -1328,7 +1354,7 @@ async fn pool() {
     let status = |open, idle, waiting| (open, idle, waiting);
     let counts = |status: PoolStatus| (status.open, status.idle, status.waiting);
 
-    let mut first = pool.get().await.unwrap();
+    let first = pool.get().await.unwrap();
     let second = pool.get().await.unwrap();
     assert_eq!(counts(pool.status()), status(2, 0, 0));
 
@@ -1342,12 +1368,9 @@ async fn pool() {
     }
     assert_eq!(counts(pool.status()), status(2, 0, 1));
 
-    // The first connection comes back reset: its transaction is gone, and the server saw the reset.
-    first.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
-    assert_ne!(first.transaction_descriptor(), 0);
+    // The first connection comes back reset, as the server saw.
     drop(first);
     let mut third = third.await.unwrap();
-    assert_eq!(third.transaction_descriptor(), 0);
     let row = third.simple_query("RESETS").await.unwrap().into_row().unwrap();
     assert_eq!(row.get::<i64>(0).unwrap(), 1);
     assert_eq!(connects.get(), 2);

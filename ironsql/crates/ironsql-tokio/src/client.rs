@@ -364,8 +364,14 @@ impl Client {
         self.mux.is_some()
     }
 
+    /// Whether the connection holds locks until it is reset or closed: in a transaction, or in a bulk insert that was
+    /// given up.
+    pub(crate) fn holds_locks(&self) -> bool {
+        self.transaction_descriptor() != 0 || self.unfinished.is_some()
+    }
+
     /// Opens another session on this MARS connection: a `Client` that runs its own requests while other sessions
-    /// have theirs in flight. Sessions share the server process (`@@SPID`), temporary tables and the
+    /// have theirs in flight. Sessions share the server process (`    pub(crate) fn recycle(&mut self, timeoutsSPID`), temporary tables and the
     /// transaction; each has its own database context and SET options for the duration of its batches.
     ///
     /// The session is closed when the returned client is closed or dropped; the connection stays open while

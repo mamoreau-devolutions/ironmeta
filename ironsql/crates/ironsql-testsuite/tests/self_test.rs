@@ -1092,6 +1092,39 @@ async fn pool_resets_and_drops_broken_connections() {
     assert_ne!(scalar_i32(&mut client, "SPID").await, spid);
 }
 
+/// A connection at rest has no locks: a transaction or a bulk insert left open would keep them until the next user.
+#[tokio::test]
+async fn pool_keeps_no_open_transaction() {
+    let server = start(Mock::new(|_, query| {
+        if query.sql.contains("TOP 0") {
+            vec![Reply::typed_rows(
+                vec![("id", param_type_info(&SqlValue::Int(0)))],
+                Vec::new(),
+            )]
+        } else {
+            vec![Reply::Done]
+        }
+    }))
+    .await;
+    let pool = Pool::new(config(&server, EncryptionMode::On), PoolOptions::default());
+
+    let mut client = pool.get().await.unwrap();
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    drop(client);
+    assert_eq!(pool.status().open, 0);
+
+    let mut client = pool.get().await.unwrap();
+    drop(client.bulk_insert("t").await.unwrap());
+    drop(client);
+    assert_eq!(pool.status().open, 0);
+
+    let mut client = pool.get().await.unwrap();
+    client.begin_transaction(IsolationLevel::ReadCommitted).await.unwrap();
+    client.commit().await.unwrap();
+    drop(client);
+    assert_eq!(pool.status().idle, 1);
+}
+
 /// The timeouts and the notification subscription one user of a pooled connection set are not the next one's; the
 /// timeouts the pool's own connect function set are.
 #[tokio::test]
