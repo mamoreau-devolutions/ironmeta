@@ -28,7 +28,7 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_
 rustls-native-certs = "0.8"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "process", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 # Test keys for the mock SSH agent; the KDC proxy test's TLS certificates.
 picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh", "x509"] }
 # The KDC proxy test's MS-KKDCP forwarder.

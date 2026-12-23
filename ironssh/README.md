@@ -150,6 +150,16 @@ from its directory; Git for Windows ships them all). It checks the server side w
 IRONSSH_TEST_OPENSSH=/usr/bin/ssh cargo test -p ironssh-tokio --test openssh_client
 ```
 
+`tests/openssh_server.rs` is the other way round: the client and the proxy with OpenSSH's `sshd`, which each test starts
+as the current user on a port of 127.0.0.1, with its configuration and keys in a temporary folder. It covers each
+algorithm, user and host certificates, the agent, key exchanges in the middle of transfers, forwardings, SFTP, sessions, and
+transfers given up half-way. Unix only, with the paths of both programs (`ssh`, `sftp`, `ssh-add` and `ssh-agent` are taken
+from the folder of `ssh-keygen`):
+
+```sh
+IRONSSH_TEST_SSHD=/usr/sbin/sshd IRONSSH_TEST_SSH_KEYGEN=/usr/bin/ssh-keygen cargo test -p ironssh-tokio --test openssh_server
+```
+
 `ironssh-connector`'s `tests/ssh_config_openssh.rs` reads random `ssh_config` files (sections, `Match`, `Include`,
 quoting, algorithm lists) and compares every option with what `ssh -G` prints, with the same variable;
 `IRONSSH_SSH_CONFIGS` sets how many files. `ironssh-sftp`'s

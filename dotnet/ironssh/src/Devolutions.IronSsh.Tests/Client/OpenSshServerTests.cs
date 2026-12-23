@@ -499,6 +499,23 @@ public class OpenSshServerTests
             Assert.Equal(home, await sftp.GetHomeDirectoryAsync(OpenSshServer.User));
         }
 
+        // A file without a size, a full disk, and a file that grows while it is read.
+        Assert.Equal(await File.ReadAllBytesAsync("/proc/filesystems"), await sftp.ReadFileAsync("/proc/filesystems"));
+        await FailsAsync(SftpStatus.Failure, () => sftp.WriteFileAsync("/dev/full", new byte[3_000_000]));
+        await File.WriteAllBytesAsync(At("log"), RandomNumberGenerator.GetBytes(1_000_000));
+        var growing = Task.Run(() =>
+        {
+            using var log = new FileStream(At("log"), FileMode.Append, FileAccess.Write, FileShare.ReadWrite, 0);
+            for (var i = 0; i < 2000; i++)
+            {
+                log.Write(new byte[777]);
+            }
+        });
+        var seen = await sftp.ReadFileAsync(At("log"));
+        await growing;
+        Assert.True(seen.Length >= 1_000_000);
+        Assert.Equal((await File.ReadAllBytesAsync(At("log")))[..seen.Length], seen);
+
         // Errors, after which the session goes on.
         await FailsAsync(SftpStatus.NoSuchFile, () => sftp.ReadFileAsync(At("missing")));
         await FailsAsync(SftpStatus.NoSuchFile, () => sftp.ListDirectoryAsync(At("missing")));
@@ -696,6 +713,20 @@ public class OpenSshServerTests
             ["-b", "-", "-P", $"{proxy.Port}", "anyone@127.0.0.1"],
             $"put {server.GetPath("from")} {server.GetPath("up")}\nget {server.GetPath("up")} {server.GetPath("down")}\nls -l {server.GetPath("up")}\n");
         Assert.Equal(data, await File.ReadAllBytesAsync(server.GetPath("down")));
+
+        // Resumed, with large and small requests.
+        foreach (var size in (string[])["261120", "1000"])
+        {
+            var (up, down) = (server.GetPath($"up{size}"), server.GetPath($"down{size}"));
+            await File.WriteAllBytesAsync(up, data[..19_000_000]);
+            await File.WriteAllBytesAsync(down, data[..19_000_000]);
+            await RunAsync(
+                "sftp",
+                ["-B", size, "-R", "128", "-b", "-", "-P", $"{proxy.Port}", "anyone@127.0.0.1"],
+                $"reput {server.GetPath("from")} {up}\nreget {up} {down}\n");
+            Assert.Equal(data, await File.ReadAllBytesAsync(up));
+            Assert.Equal(data, await File.ReadAllBytesAsync(down));
+        }
 
         var text = string.Concat(Enumerable.Range(0, 300_000).Select(i => $"line {i}\n"));
         Assert.Equal(text, await RunAsync("ssh", ["-p", $"{proxy.Port}", "anyone@127.0.0.1", "cat"], text));

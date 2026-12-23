@@ -273,6 +273,11 @@ impl OpenSsh {
 
     /// `sftp` running the commands of `batch`; checks that it succeeded and returns its standard output.
     async fn sftp(&self, batch: &str) -> String {
+        self.sftp_with(&[], batch).await
+    }
+
+    /// With `args` before the destination.
+    async fn sftp_with(&self, args: &[&str], batch: &str) -> String {
         let batch_path = self.dir.join("batch");
         std::fs::write(&batch_path, batch).unwrap();
         let mut sftp = Command::new(self.tool("sftp"));
@@ -283,6 +288,7 @@ impl OpenSsh {
             .arg(self.port.to_string())
             .arg("-b")
             .arg(&batch_path)
+            .args(args)
             .arg(&self.destination)
             .current_dir(&self.dir);
         let output = Self::run(sftp, Vec::new()).await;
@@ -580,6 +586,131 @@ async fn sftp_with_openssh() {
     let fs = openssh.fs.lock().unwrap();
     let nodes = fs.as_ref().unwrap().nodes();
     assert!(!nodes.contains_key("/dir"), "{:?}", nodes.keys().collect::<Vec<_>>());
+}
+
+/// Each file and directory under `path`, by relative name: its mode, modification time and contents.
+#[cfg(unix)]
+fn tree(path: &std::path::Path) -> std::collections::BTreeMap<PathBuf, (u32, i64, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![path.to_owned()];
+    while let Some(next) = pending.pop() {
+        let metadata = std::fs::metadata(&next).unwrap();
+        let contents = if metadata.is_dir() {
+            pending.extend(std::fs::read_dir(&next).unwrap().map(|entry| entry.unwrap().path()));
+            Vec::new()
+        } else {
+            std::fs::read(&next).unwrap()
+        };
+        found.insert(
+            next.strip_prefix(path).unwrap().to_owned(),
+            (metadata.mode(), metadata.mtime(), contents),
+        );
+    }
+    found
+}
+
+/// Trees with their modes and times, resumed transfers and small and large requests, with files on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn trees_and_resumed_transfers_with_openssh() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut config = None;
+    let Some(mut openssh) = OpenSsh::start(|server| config = Some(server.clone())).await else {
+        return;
+    };
+    let root = openssh.file("root");
+    std::fs::create_dir(&root).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    openssh.port = listener.local_addr().unwrap().port();
+    let served = root.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let served = served.clone();
+            let handler: common::SubsystemHandler = Box::new(move |_, mut stream| {
+                let mut server = SftpServer::new(ironssh_sftp::local::LocalFs::new(&served).unwrap());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                        server.receive(&buf[..n]).unwrap();
+                        while let Some(reply) = server.poll_reply() {
+                            if stream.write_all(&reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                true
+            });
+            let mut ours = common::spawn_server_with(config.clone().unwrap(), Some(handler));
+            tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut ours).await;
+            });
+        }
+    });
+
+    let data: Vec<u8> = (0..5_000_001u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let source = openssh.file("tree");
+    std::fs::create_dir_all(source.join("sub/empty")).unwrap();
+    for (name, contents, mode) in [
+        ("big", &data[..], 0o640),
+        ("nothing", &[][..], 0o600),
+        ("sub/read only", &data[..100_000], 0o400),
+        ("sub/données 文件", &data[..1], 0o755),
+    ] {
+        std::fs::write(source.join(name), contents).unwrap();
+        std::fs::set_permissions(source.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    std::fs::set_permissions(source.join("sub"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    for (i, name) in ["big", "sub/read only", "sub/empty", "sub", ""].iter().enumerate() {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000 + i as u64);
+        let file = std::fs::File::open(source.join(name)).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(time).set_accessed(time))
+            .unwrap();
+    }
+    let expected = tree(&source);
+    for (i, args) in [&[][..], &["-B", "261120", "-R", "128"], &["-B", "1000", "-R", "3"]]
+        .into_iter()
+        .enumerate()
+    {
+        let half = &data[..data.len() / 2];
+        std::fs::write(root.join(format!("up{i}")), half).unwrap();
+        std::fs::write(openssh.file(&format!("down{i}")), half).unwrap();
+        let output = openssh
+            .sftp_with(
+                args,
+                &format!(
+                    "put -rp tree /tree{i}\nget -rp /tree{i} back{i}\nreput tree/big /up{i}\nreget /tree{i}/big down{i}\n\
+                     ls -la /tree{i}/sub\nls -1 /tree{i}/*g\nchmod 604 /up{i}\nln /up{i} /hard{i}\n"
+                ),
+            )
+            .await;
+        assert!(output.contains("données 文件"), "{output}");
+        for copy in [root.join(format!("tree{i}")), openssh.file(&format!("back{i}"))] {
+            let actual = tree(&copy);
+            assert_eq!(actual.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+            for (name, (mode, time, contents)) in &expected {
+                let actual = &actual[name];
+                assert_eq!(
+                    (actual.0, actual.1),
+                    (*mode, *time),
+                    "{args:?} {} {name:?}",
+                    copy.display()
+                );
+                assert!(actual.2 == *contents, "{args:?} {} {name:?}", copy.display());
+            }
+        }
+        assert!(std::fs::read(root.join(format!("hard{i}"))).unwrap() == data);
+        assert!(std::fs::read(openssh.file(&format!("down{i}"))).unwrap() == data);
+        let mode = std::fs::metadata(root.join(format!("up{i}")))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o604);
+    }
 }
 
 /// `scp` (over SFTP, OpenSSH 9's default) both ways, a file and a directory tree.

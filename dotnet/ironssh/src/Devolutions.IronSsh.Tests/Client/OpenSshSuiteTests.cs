@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Security.Cryptography;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Native;
@@ -61,6 +63,74 @@ public class OpenSshSuiteTests
 
         await setup.RunAsync("scp", [.. options, "up", "user@127.0.0.1:copy"]);
         Assert.True(contents.AsSpan().SequenceEqual(((MemoryNode.File)setup.Files.Find("/copy")!).Contents), "changed");
+    }
+
+    /// <summary>
+    /// Trees with their modes and times, resumed transfers, and small and large requests, with files on the disk.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [UnsupportedOSPlatform("windows")]
+    public async Task TreesAndResumedTransfers(bool isProxy)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "modes");
+        using var setup = new Setup(isProxy);
+        var root = setup.PathOf("root");
+        Directory.CreateDirectory(root);
+        setup.CreateFileSystem = () => new LocalFileSystem(root);
+
+        var data = new byte[5_000_001];
+        new Random(1).NextBytes(data);
+        var source = setup.PathOf("tree");
+        Directory.CreateDirectory(Path.Combine(source, "sub", "empty"));
+        foreach (var (name, contents, mode) in ((string, byte[], int)[])
+        [
+            ("big", data, 0x1A0), ("nothing", [], 0x180), ("sub/read only", data[..100_000], 0x100),
+            ("sub/données 文件", data[..1], 0x1ED),
+        ])
+        {
+            await File.WriteAllBytesAsync(Path.Combine(source, name), contents);
+            File.SetUnixFileMode(Path.Combine(source, name), (UnixFileMode)mode);
+        }
+
+        File.SetUnixFileMode(Path.Combine(source, "sub"), (UnixFileMode)0x1E8);
+        var time = DateTime.UnixEpoch.AddSeconds(1_000_000_000);
+        foreach (var name in (string[])["big", "sub/read only", "sub/empty", "sub", ""])
+        {
+            time = time.AddSeconds(1);
+            Directory.SetLastWriteTimeUtc(Path.Combine(source, name), time);
+        }
+
+        var expected = ReadTree(source);
+        var i = 0;
+        foreach (var options in (string[][])[[], ["-B", "261120", "-R", "128"], ["-B", "1000", "-R", "3"]])
+        {
+            i++;
+            await File.WriteAllBytesAsync(Path.Combine(root, $"up{i}"), data[..2_500_000]);
+            await File.WriteAllBytesAsync(setup.PathOf($"down{i}"), data[..2_500_000]);
+            var output = await setup.RunAsync(
+                "sftp",
+                [.. options, "-b", "-", "user@127.0.0.1"],
+                $"put -rp tree /tree{i}\nget -rp /tree{i} back{i}\nreput tree/big /up{i}\nreget /tree{i}/big down{i}\n"
+                + $"ls -la /tree{i}/sub\nls -1 /tree{i}/*g\nchmod 604 /up{i}\n");
+            Assert.Contains("données 文件", output, StringComparison.Ordinal);
+            Assert.Equal(expected, ReadTree(Path.Combine(root, $"tree{i}")));
+            Assert.Equal(expected, ReadTree(setup.PathOf($"back{i}")));
+            Assert.Equal(data, await File.ReadAllBytesAsync(Path.Combine(root, $"up{i}")));
+            Assert.Equal(data, await File.ReadAllBytesAsync(setup.PathOf($"down{i}")));
+            Assert.Equal((UnixFileMode)0x184, File.GetUnixFileMode(Path.Combine(root, $"up{i}")));
+        }
+
+        // Each name with its mode, time and contents.
+        static string[] ReadTree(string path) =>
+        [
+            .. Directory.EnumerateFileSystemEntries(path, "*", SearchOption.AllDirectories).Append(path)
+                .Select(entry => $"{Path.GetRelativePath(path, entry)} {File.GetUnixFileMode(entry)} "
+                    + $"{File.GetLastWriteTimeUtc(entry).Ticks / TimeSpan.TicksPerSecond} "
+                    + (Directory.Exists(entry) ? "" : Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(entry)))))
+                .Order(StringComparer.Ordinal),
+        ];
     }
 
     [SkippableTheory]
@@ -228,6 +298,9 @@ public class OpenSshSuiteTests
 
         public MemoryFileSystem Files { get; } = new();
 
+        /// <summary>What a session serves, instead of <see cref="Files"/>.</summary>
+        public Func<SftpFileSystem>? CreateFileSystem { get; set; }
+
         public string PathOf(string name) => Path.Combine(_directory.FullName, name);
 
         public void WriteUserCertificate()
@@ -301,7 +374,7 @@ public class OpenSshSuiteTests
         {
             if (name == "sftp")
             {
-                _ = Task.Run(() => SftpClientTests.ServeAsync(stream, new SftpServer(Files), reverses: false));
+                _ = Task.Run(() => SftpClientTests.ServeAsync(stream, new SftpServer(CreateFileSystem?.Invoke() ?? Files), reverses: false));
                 return true;
             }
 
