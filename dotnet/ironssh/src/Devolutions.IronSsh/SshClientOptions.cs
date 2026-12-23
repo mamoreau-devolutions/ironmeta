@@ -159,6 +159,22 @@ public sealed record SshKerberosOptions(NetworkCredential? Credential, string Se
         Encrypt = false,
     });
 
+    /// <summary>
+    /// The user of this thread, for <see cref="As"/>: the login runs on others, which a thread's own impersonation does not
+    /// reach. Null when it is not needed.
+    /// </summary>
+    internal CapturedUser? CaptureUser() => UseCurrentUser && OperatingSystem.IsWindows() ? CapturedUser.Capture() : null;
+
+    /// <summary>The same, with the contexts of <see cref="UseCurrentUser"/> created as that user.</summary>
+    internal SshKerberosOptions As(CapturedUser user) => this with { ContextFactory = new UserFactory(user, ContextFactory) };
+
+    private sealed class UserFactory(CapturedUser user, ISecurityContextFactory factory) : ISecurityContextFactory
+    {
+        public ISecurityContext CreateClient(ClientSecurityOptions options) => user.CreateClient(factory, options);
+
+        public ISecurityContext CreateServer(ServerSecurityOptions options) => factory.CreateServer(options);
+    }
+
     internal SshKerberosOptions For(ConnectedStream connection) => this with
     {
         Credential = connection.Credential ?? Credential,

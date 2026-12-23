@@ -18,7 +18,8 @@ public sealed record ProxyUpstream(Stream Stream, ClientConfig Config)
 
     /// <summary>
     /// Creates the client side of a Kerberos exchange with the server, for <c>gssapi-with-mic</c>, such as
-    /// <c>SshKerberosOptions.CreateContext</c> of the client.
+    /// <c>SshKerberosOptions.CreateContext</c> of the client. It is called during the login to the server, which may be on a
+    /// thread without the impersonation of the caller: for the current Windows user, capture it first (<c>CapturedUser</c>).
     /// </summary>
     public Func<ISecurityContext>? Kerberos { get; init; }
 }

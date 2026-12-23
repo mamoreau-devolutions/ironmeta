@@ -124,7 +124,7 @@ The account may come with the connection instead (`ConnectedStream.Credential`),
 replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
 
 `gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
-(`--current-user` with the tool). A KDC proxy whose certificate comes from a private authority needs that one in
+(`--current-user` with the tool): the one of the thread that calls `ConnectAsync`, impersonated or not. A KDC proxy whose certificate comes from a private authority needs that one in
 `KdcCertificateAuthorities` (`--kdc-ca`).
 
 ## Limits against hostile clients

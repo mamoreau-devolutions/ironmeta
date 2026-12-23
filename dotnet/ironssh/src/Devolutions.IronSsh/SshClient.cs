@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Connector;
 using Devolutions.IronSsh.Crypto;
 using Devolutions.IronSsh.Pdu;
@@ -63,6 +64,9 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(host);
         Check(options);
+
+        // Before anything is awaited: the rest may run on another thread.
+        using var user = options.Kerberos?.CaptureUser();
         using var timer = new LoginTimer(options.ConnectTimeout, cancellationToken);
         ConnectedStream connection;
         try
@@ -76,7 +80,7 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
             throw new SshException(SshError.Unreachable, $"cannot connect to {host}:{port}: {e.Message}", e.InnerException);
         }
 
-        return await LogInAsync(connection, options, timer).ConfigureAwait(false);
+        return await LogInAsync(connection, options, user, timer).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -98,8 +102,11 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(connection.Stream, nameof(connection));
         Check(options);
+
+        // Before anything is awaited: the rest may run on another thread.
+        using var user = options.Kerberos?.CaptureUser();
         using var timer = new LoginTimer(options.ConnectTimeout, cancellationToken);
-        return await LogInAsync(connection, options, timer).ConfigureAwait(false);
+        return await LogInAsync(connection, options, user, timer).ConfigureAwait(false);
     }
 
     private static void Check(SshClientOptions options)
@@ -111,11 +118,17 @@ public sealed class SshClient : IDisposable, IAsyncDisposable
         }
     }
 
-    private static async Task<SshClient> LogInAsync(ConnectedStream connection, SshClientOptions options, LoginTimer timer)
+    private static async Task<SshClient> LogInAsync(
+        ConnectedStream connection, SshClientOptions options, CapturedUser? user, LoginTimer timer)
     {
         var stream = connection.Stream;
         try
         {
+            if (user is not null)
+            {
+                options = options with { Kerberos = options.Kerberos?.As(user) };
+            }
+
             options = options.For(connection);
             if (options.Agent is { } agent)
             {
