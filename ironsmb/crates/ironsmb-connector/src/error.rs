@@ -103,6 +103,17 @@ impl From<sspi::Error> for ConnectorError {
     }
 }
 
+#[cfg(windows)]
+impl From<system_sspi::Error> for ConnectorError {
+    fn from(e: system_sspi::Error) -> Self {
+        match e {
+            system_sspi::Error::Windows { function, status } => Self::SystemSspi { function, status },
+            system_sspi::Error::NotEstablished => Self::InvalidState("the security context is not established"),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
+
 impl From<CryptoError> for ConnectorError {
     fn from(e: CryptoError) -> Self {
         Self::Crypto(e)

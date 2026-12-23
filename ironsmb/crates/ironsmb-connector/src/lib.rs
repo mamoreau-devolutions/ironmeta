@@ -9,8 +9,6 @@ mod network;
 pub mod open;
 mod session;
 pub mod sspi_auth;
-#[cfg(windows)]
-mod system_sspi;
 mod unc;
 
 pub use config::{ClientConfig, Credentials, CurrentLogon, EncryptionMode, SspiBackend, SspiPackage};

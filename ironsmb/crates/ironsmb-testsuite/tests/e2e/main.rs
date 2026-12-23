@@ -22,3 +22,5 @@ mod reauth;
 mod remote;
 mod security;
 mod shares;
+#[cfg(windows)]
+mod system_sspi;

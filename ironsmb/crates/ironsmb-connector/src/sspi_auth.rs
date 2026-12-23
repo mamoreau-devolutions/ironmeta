@@ -46,7 +46,7 @@ enum Provider {
     Anonymous(u8),
     Portable(Box<PortableContext>),
     #[cfg(windows)]
-    System(Box<crate::system_sspi::SystemContext>),
+    System(Box<system_sspi::Context>),
 }
 
 /// Client side of an SSPI security context exchange.
@@ -158,7 +158,30 @@ impl SspiSession {
         network: Arc<dyn NetworkClient + Send + Sync>,
         kerberos_possible: bool,
     ) -> ConnectorResult<Self> {
-        let context = crate::system_sspi::SystemContext::new(credentials, &target)?;
+        use system_sspi::{Context, Identity, Options, Package, Protection};
+
+        if credentials.kdc_url.is_some() {
+            return Err(ConnectorError::config(
+                "the system security library finds the KDC by itself: use sspi-rs, or remove the KDC URL",
+            ));
+        }
+        let identity = if !credentials.username.is_empty() {
+            Identity::account(
+                &credentials.username,
+                credentials.domain.as_deref(),
+                &credentials.password,
+            )
+        } else if let Some(logon) = &credentials.logon {
+            Identity::User(&logon.0)
+        } else {
+            Identity::CurrentUser
+        };
+        let package = match credentials.package {
+            SspiPackage::Negotiate => Package::Negotiate,
+            SspiPackage::Kerberos => Package::Kerberos,
+            SspiPackage::Ntlm => Package::Ntlm,
+        };
+        let context = Context::new(identity, package, &target, Options::new(Protection::Integrity))?;
         Ok(Self {
             provider: Provider::System(Box::new(context)),
             target,
@@ -184,9 +207,9 @@ impl SspiSession {
         self.complete
     }
 
-    /// `true` when a step may talk to the KDC (and block).
+    /// `true` when a step may talk to the KDC (and block). It may run on any thread, also for the current user.
     pub fn may_block(&self) -> bool {
-        self.kerberos_possible && matches!(self.provider, Provider::Portable(_))
+        self.kerberos_possible
     }
 
     /// Runs one `InitializeSecurityContext` round with the server token (none for the first round).
@@ -228,13 +251,13 @@ impl SspiSession {
             }
             #[cfg(windows)]
             Provider::System(ctx) => {
-                let (token, complete) = ctx.step(server_token)?;
-                let status = if complete {
+                let step = ctx.step(server_token)?;
+                let status = if step.complete {
                     SecurityStatus::Ok
                 } else {
                     SecurityStatus::ContinueNeeded
                 };
-                (status, token)
+                (status, step.token)
             }
         };
 
@@ -265,7 +288,7 @@ impl SspiSession {
                 Ok(keys.session_key.expose_secret().to_vec())
             }
             #[cfg(windows)]
-            Provider::System(ctx) => ctx.session_key(),
+            Provider::System(ctx) => Ok(ctx.session_key()?),
         }
     }
 }

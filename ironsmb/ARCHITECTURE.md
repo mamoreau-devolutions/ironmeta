@@ -68,11 +68,12 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 | `AsyncNetworkClient` | sspi-rs's network requests sent asynchronously; `start_async` / `response_received_async` drive the SSPI generator with awaits (the sync methods run the same code polled once) |
 
 The SSPI layer wraps sspi-rs (`Negotiate`, with NTLM and Kerberos, and a blocking KDC client) and, on Windows,
-the system SSPI (`AcquireCredentialsHandleW` / `InitializeSecurityContextW`, including the current user's
-credentials). An anonymous login needs neither: `anonymous` holds the two constant tokens of its NTLM exchange.
-Kerberos steps may block on the KDC, so the Tokio driver runs the sync steps on a blocking thread;
-the futures driver uses the async steps instead. `KdcClient` reaches the KDC over TCP or UDP; KDC proxy URLs need
-an HTTP client: ironsmb-tokio's `KdcNetworkClient` (rustls with aws-lc-rs), or `fetch` in the browser.
+the system SSPI, through the shared crate [`system-sspi`](../common/system-sspi) (also for the current user,
+whom `Credentials::with_current_logon` captures). An anonymous login needs neither: `anonymous` holds the two
+constant tokens of its NTLM exchange. Steps of Kerberos and Negotiate may block on the KDC with either library,
+so the Tokio driver runs the sync steps on a blocking thread; the futures driver uses the async steps instead.
+`KdcClient` reaches the KDC over TCP or UDP; KDC proxy URLs need an HTTP client: ironsmb-tokio's
+`KdcNetworkClient` (rustls with aws-lc-rs), or `fetch` in the browser.
 
 ## ironsmb-tokio
 

@@ -175,7 +175,8 @@ pub enum SspiBackend {
     Auto,
     /// `sspi-rs`: portable, needs a user name and password.
     Portable,
-    /// The operating system's security library: SSPI on Windows. Not available elsewhere yet (GSSAPI).
+    /// The operating system's security library: SSPI on Windows, an error elsewhere (no GSSAPI yet). It uses the Kerberos
+    /// tickets, the KDC discovery and the policies of the machine, so it takes no [`Credentials::kdc_url`].
     System,
 }
 
@@ -222,7 +223,7 @@ pub struct Credentials {
     pub domain: Option<String>,
     /// KDC address, such as `tcp://dc.example.com:88`, or a KDC proxy URL such as
     /// `https://gateway.example.com/KdcProxy` (served by ironsmb-tokio with its `kdc-proxy` feature, or by the browser). When missing, the KDC is
-    /// discovered.
+    /// discovered. `sspi-rs` only.
     pub kdc_url: Option<String>,
     /// Service principal name. Defaults to `cifs/<host>`.
     pub spn: Option<String>,
@@ -233,10 +234,10 @@ pub struct Credentials {
     pub logon: Option<CurrentLogon>,
 }
 
-/// The logon session of a Windows user, with its credentials: an application may impersonate one user after another.
+/// The logon session of a Windows user: an application may impersonate one user after another.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CurrentLogon(
-    #[cfg(windows)] pub(crate) std::sync::Arc<crate::system_sspi::SharedCredentials>,
+    #[cfg(windows)] pub(crate) system_sspi::CurrentUser,
     #[cfg(not(windows))] core::convert::Infallible,
 );
 
@@ -281,10 +282,10 @@ impl Credentials {
 
     /// When these stand for the current user, makes them stand for the user of the calling thread from now on, on any
     /// thread. The clients do this for a session, which may authenticate again long after. Does nothing for other
-    /// credentials, or when it was done already. The package cannot change afterwards.
+    /// credentials, or when it was done already.
     ///
     /// A caller that impersonates its users calls this while it does, and may then connect from another thread. The
-    /// credentials and their clones share the logon, which is freed with the last of them: there is nothing to close.
+    /// credentials and their clones keep the logon session alive: there is nothing to close.
     pub fn with_current_logon(self) -> ConnectorResult<Self> {
         #[cfg(windows)]
         if !self.anonymous
@@ -292,9 +293,8 @@ impl Credentials {
             && self.backend.resolve(&self) == SspiBackend::System
             && self.logon.is_none()
         {
-            let logon = crate::system_sspi::SharedCredentials::acquire(&self)?;
             return Ok(Self {
-                logon: Some(CurrentLogon(std::sync::Arc::new(logon))),
+                logon: Some(CurrentLogon(system_sspi::CurrentUser::new()?)),
                 ..self
             });
         }

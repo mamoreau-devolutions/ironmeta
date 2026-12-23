@@ -19,8 +19,8 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   (`--compress` in the CLI), before encryption when both apply. The test server decompresses requests and
   compresses the READ responses asked for, and the relay proxy reads compressed frames
 - **Authentication**: NTLM, Kerberos and Negotiate (SPNEGO). The security library is chosen for each session:
-  [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can also log in as the
-  current user). `Credentials::anonymous` (`--anonymous` in the CLI) logs in as nobody, on every platform, and
+  [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, for an account or for the current
+  user, by default only for the latter; it finds the KDC by itself, and refuses a KDC URL). `Credentials::anonymous` (`--anonymous` in the CLI) logs in as nobody, on every platform, and
   a user the server does not know may get a guest's session (`SessionInfo::is_guest`): nothing signs or encrypts
   either, so a client that requires that refuses them. `Error::is_logon_failure` tells a refused user from other
   failures
@@ -198,6 +198,9 @@ IRONSMB_TEST_GUEST_SHARE=public`.
 
 The tests of the current Windows user (`current_user`) need one whom the test server knows: they run in a process that
 `runas /netonly /user:EXAMPLE\alice` started, with the password above and `IRONSMB_TEST_CURRENT_USER=1`.
+That of two users at the same time runs in such a process too, or in an elevated one, and passes without doing anything
+in another. `IRONSMB_TEST_SYSTEM_SSPI=1` and `IRONSMB_TEST_SYSTEM_CURRENT_USER=1` check Windows' own SSPI against the
+server of `IRONSMB_TEST_SERVER`, by Kerberos too: see `remote.rs`.
 
 With the same variables, `cargo test -p ironsmb-proxy --test proxy live_` goes to that server through the relay
 and the terminating proxy.

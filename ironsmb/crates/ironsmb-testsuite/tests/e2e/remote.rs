@@ -22,6 +22,10 @@
 //! comma-separated (`tcp://dc:88`, or a KDC proxy such as `https://proxy/KdcProxy`, whose certificate must
 //! be trusted by the system).
 //!
+//! `IRONSMB_TEST_SYSTEM_SSPI=1` also logs in through Windows' own SSPI, by NTLM and by Kerberos: the server has to be one
+//! of a domain, by its full name, and the user `DNS.DOMAIN\user` when this machine is not in that domain.
+//! `IRONSMB_TEST_SYSTEM_CURRENT_USER=1` does so as the user of the process, such as one of `runas /netonly`.
+//!
 //! With `IRONSMB_TEST_KDC_PROXY` (a KDC proxy URL) and `IRONSMB_TEST_KDC_PROXY_CA` (its root CA: PEM or DER, or a
 //! path to one), the KDC proxy test also authenticates through the proxy trusting only that CA
 //! (`exclude_system_roots`), and checks that without it nothing reaches the KDC.
@@ -1317,6 +1321,61 @@ async fn remote_kerberos() {
             assert!(tree.read_file(&path).await.expect("read") == data, "{kdc_url}");
             tree.remove_file(&path).await.expect("remove");
             session.logoff().await.expect("logoff");
+        }
+    }
+}
+
+/// Windows' own SSPI by NTLM, by Kerberos, and by what it chooses: with the account, and with
+/// `IRONSMB_TEST_SYSTEM_CURRENT_USER=1` as the user of this process.
+#[cfg(windows)]
+#[tokio::test]
+async fn remote_system_sspi() {
+    let Some(target) = target() else { return };
+    // Kerberos needs a server of a domain, by its full name, and an account with the DNS name of the domain when this
+    // machine is not in it.
+    let is_set = |name| std::env::var(name).is_ok_and(|value| value == "1");
+    let mut accounts = Vec::new();
+    if is_set("IRONSMB_TEST_SYSTEM_SSPI") {
+        accounts.push(Credentials {
+            backend: SspiBackend::System,
+            ..Credentials::new(&target.user, &target.password)
+        });
+    }
+    if is_set("IRONSMB_TEST_SYSTEM_CURRENT_USER") {
+        accounts.push(Credentials::current_user());
+    }
+    for account in accounts {
+        for package in [SspiPackage::Ntlm, SspiPackage::Kerberos, SspiPackage::Negotiate] {
+            for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+                let name = format!("{package:?}, {encryption:?}, {account:?}");
+                let config = ClientConfig {
+                    encryption,
+                    ..ClientConfig::default()
+                };
+                let client = Client::connect(target.address.as_str(), &target.host, config)
+                    .await
+                    .expect("connect");
+                let session = client
+                    .authenticate(&account.clone().with_package(package))
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let tree = session.tree_connect(&target.share).await.expect("tree connect");
+                let second = tokio::net::lookup_host(target.address.as_str())
+                    .await
+                    .expect("resolve")
+                    .next()
+                    .expect("address");
+                session.add_channel(second).await.expect("add a channel");
+                let path = unique_dir("system-sspi");
+                let data = pattern(100_000, 3);
+                tree.write_file(&path, &data).await.expect("write");
+                session.reauthenticate().await.expect("reauthenticate");
+                for _ in 0..2 {
+                    assert!(tree.read_file(&path).await.expect("read") == data, "{name}");
+                }
+                tree.remove_file(&path).await.expect("remove");
+                session.logoff().await.expect("logoff");
+            }
         }
     }
 }
