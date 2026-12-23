@@ -18,6 +18,78 @@ async fn connect() -> Option<WinRmClient> {
     )
 }
 
+/// A process is started once, although the connection is lost before the answer: Windows has the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_is_asked_for_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let Ok(server) = std::env::var("IRONWMI_WINRM_SERVER") else {
+        return;
+    };
+    let Ok(user) = std::env::var("IRONWMI_TEST_USER") else {
+        return;
+    };
+    let Ok(password) = std::env::var("IRONWMI_TEST_PASSWORD") else {
+        return;
+    };
+    let host = server.split(':').next().unwrap().to_owned();
+    let address = if server.contains(':') {
+        server
+    } else {
+        format!("{server}:5985")
+    };
+    let (loses, connections) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (is_lost, count) = (Arc::clone(&loses), Arc::clone(&connections));
+    let dial = move || {
+        let (address, is_lost, count) = (address.clone(), Arc::clone(&is_lost), Arc::clone(&count));
+        async move {
+            let mut server = tokio::net::TcpStream::connect(address).await?;
+            count.fetch_add(1, Ordering::SeqCst);
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            tokio::spawn(async move {
+                let (mut up, mut down) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+                loop {
+                    tokio::select! {
+                        count = far.read(&mut up) => match count {
+                            Ok(count @ 1..) if server.write_all(&up[..count]).await.is_ok() => {}
+                            _ => return,
+                        },
+                        count = server.read(&mut down) => match count {
+                            Ok(_) if is_lost.swap(false, Ordering::SeqCst) => return,
+                            Ok(count @ 1..) if far.write_all(&down[..count]).await.is_ok() => {}
+                            _ => return,
+                        },
+                    }
+                }
+            });
+            Ok(ironwmi_tokio::UpstreamStream::plain(near))
+        }
+    };
+    let mut client = ironwmi_tokio::WinRmConnector::http(&host, Credentials::new(user, password))
+        .with_robust_connections()
+        .with_dialer(dial)
+        .connect("root\\cimv2")
+        .await
+        .expect("connect");
+    let mark = format!("ironwmi-{}", std::process::id());
+    let query = format!("SELECT ProcessId FROM Win32_Process WHERE Name = 'cmd.exe' AND CommandLine LIKE '%{mark}%'");
+    assert!(client.query(&query).await.expect("query").is_empty());
+    loses.store(true, Ordering::SeqCst);
+    let command = format!("cmd.exe /c ping -n 10 127.0.0.1 >nul & rem {mark}");
+    let output = client
+        .invoke("Win32_Process", &[], "Create", &[("CommandLine", Value::Text(command))])
+        .await
+        .expect("the answer that was kept");
+    assert_eq!(output.text("ReturnValue"), Some("0"));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    let processes = client.query(&query).await.expect("query");
+    assert_eq!(processes.len(), 1);
+    assert_eq!(processes[0].text("ProcessId"), output.text("ProcessId"));
+}
+
 /// The codes that Windows' own client gives.
 #[tokio::test(flavor = "multi_thread")]
 async fn error_codes() {

@@ -3,6 +3,7 @@
 
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption;
+use ironwmi_wsman::robust::{self, Repeatable, ResourceKind, RobustOperation};
 use ironwmi_wsman::{
     AssociationFilter, AssociationKind, EnumerationPage, Instance, Reference, Request, Settings, Value, WsOption,
     request, response,
@@ -11,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ironwmi_wmio::CimValue;
@@ -139,6 +141,8 @@ pub struct WinRmClient {
     broken: bool,
     /// The last request could not be written whole: the server never processed it.
     unsent: bool,
+    /// The connection was lost once the last request was sent: the server may have processed it.
+    lost: bool,
     /// When the server answered last, or else when the connection opened.
     last_used: tokio::time::Instant,
 }
@@ -159,6 +163,11 @@ struct Connector {
     digest: bool,
     /// How long a connection may be idle and still get a request.
     idle_timeout: Option<Duration>,
+    /// Asks for an answer again when the connection is lost.
+    robust: bool,
+    /// Whether the server said that it keeps answers for a client that lost its connection: for WMI, and for shells. The
+    /// clients of a connector, and of its clones, share what they learned.
+    keeps_answers: std::sync::Arc<[AtomicBool; 2]>,
 }
 
 #[derive(Clone)]
@@ -257,6 +266,18 @@ impl WinRmConnector {
     #[must_use]
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.0.idle_timeout = timeout;
+        self
+    }
+
+    /// When the connection is lost after a request was sent, asks for its answer over another one, for up to three minutes
+    /// after the request, instead of failing (robust connections, [MS-WSMV] 3.1.4.1.39). Off by default.
+    ///
+    /// Only when the server said in an answer before, to a client of this connector or of a clone, that it can do this, as Windows Server 2012 and later do; and only for
+    /// the requests whose answers Windows keeps: those of WMI, and the `Command`, `Send` and `Receive` of a shell. No other
+    /// request is ever sent twice.
+    #[must_use]
+    pub fn with_robust_connections(mut self) -> Self {
+        self.0.robust = true;
         self
     }
 
@@ -456,6 +477,7 @@ impl WinRmClient {
             timeout,
             broken: false,
             unsent: false,
+            lost: false,
             last_used: tokio::time::Instant::now(),
             request_timeout: timeout,
         }
@@ -619,6 +641,7 @@ impl WinRmClient {
         self.last_used = fresh.last_used;
         self.broken = false;
         self.unsent = false;
+        self.lost = false;
         Ok(())
     }
 
@@ -671,7 +694,7 @@ impl WinRmClient {
     /// the server closed the connection since, as it does with idle ones, or is about to
     /// ([`WinRmConnector::with_idle_timeout`]). A request that was sent whole is never
     /// sent again: when the connection closes before the response, the server may have processed it, and this
-    /// fails.
+    /// fails, unless [`WinRmConnector::with_robust_connections`] gets the response.
     pub async fn send(&mut self, request: &Request) -> Result<String> {
         let message_id = format!("uuid:{}", ironmsrpc_tokio::dcom::new_cid());
         self.send_envelope(request.envelope(&self.settings, &message_id).into_bytes())
@@ -712,9 +735,9 @@ impl WinRmClient {
     /// Whether the server closed the connection since the last response, is about to, or sent something unasked: no
     /// request goes over it then.
     async fn is_stale(&mut self) -> bool {
-        // There is no other one when the caller gave the only one.
-        let is_replaceable = !self.connector.supplied || self.connector.dial.is_some();
-        if is_replaceable && (self.connector.idle_timeout).is_some_and(|limit| self.last_used.elapsed() >= limit) {
+        if self.connector.is_reusable()
+            && (self.connector.idle_timeout).is_some_and(|limit| self.last_used.elapsed() >= limit)
+        {
             return true;
         }
         // Lets a single-threaded runtime see what happened to the socket while its thread was busy.
@@ -738,6 +761,16 @@ impl WinRmClient {
         if self.broken || self.is_stale().await {
             self.reconnect().await?;
         }
+        if self.connector.robust
+            && let Some(request) = RobustRequest::new(&plain)
+        {
+            return self.send_robust(request).await;
+        }
+        self.send_twice(plain).await
+    }
+
+    /// Sends an envelope, once more when the server cannot have processed it.
+    async fn send_twice(&mut self, plain: Vec<u8>) -> Result<String> {
         match self.send_once(plain.clone()).await {
             Err(error) if self.unsent => {
                 tracing::debug!(%error, "WinRM: connection closed before the request was sent, retrying");
@@ -746,6 +779,78 @@ impl WinRmClient {
             }
             result => result,
         }
+    }
+
+    /// Sends a request, and asks for its answer again when the connection is lost.
+    async fn send_robust(&mut self, request: RobustRequest) -> Result<String> {
+        // The server cannot have lost the connection earlier, and it keeps the answer for longer than this from then on.
+        let deadline = tokio::time::Instant::now() + robust::RETRY;
+        let known = std::sync::Arc::clone(&self.connector.keeps_answers);
+        let [management, shell] = &*known;
+        let keeps_answers = match request.repeatable.kind {
+            ResourceKind::Management => management,
+            ResourceKind::Shell => shell,
+        };
+        let first = request.envelope(false)?;
+        match self.send_twice(first).await {
+            Ok(messages) => {
+                let answer = robust::answer(messages).map_err(Error::WsMan)?;
+                let named = robust::take_operation(&answer).ok().flatten();
+                let keeps = named.is_some_and(|(operation, _)| operation.id == request.id);
+                keeps_answers.store(keeps, Ordering::Relaxed);
+                Ok(answer)
+            }
+            Err(error) if self.lost && request.repeatable.is_saved && keeps_answers.load(Ordering::Relaxed) => {
+                tracing::debug!(%error, "WinRM: connection lost, asking for the answer again");
+                let again = request.envelope(true)?;
+                match self.ask_again(again, deadline).await {
+                    Some(answer) => {
+                        let answer = answer.and_then(|messages| robust::answer(messages).map_err(Error::WsMan))?;
+                        if is_not_understood(&answer) {
+                            // Another server than before, or its option was turned off.
+                            keeps_answers.store(false, Ordering::Relaxed);
+                            return Err(error);
+                        }
+                        Ok(answer)
+                    }
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Asks for an answer over new connections until `deadline`; `None` when there is none to be had.
+    async fn ask_again(&mut self, envelope: Vec<u8>, deadline: tokio::time::Instant) -> Option<Result<String>> {
+        const MAX_PAUSE: Duration = Duration::from_secs(10);
+
+        let mut pause = Duration::from_millis(250);
+        while self.connector.is_reusable() {
+            // Closed first: Windows does not give the answer before the end of the connection that had the request.
+            self.broken = true;
+            self.stream = Box::new(tokio::io::empty());
+            match tokio::time::timeout_at(deadline, self.reconnect()).await {
+                Ok(Ok(())) => match self.send_once(envelope.clone()).await {
+                    Err(error) if self.lost || self.unsent => {
+                        tracing::debug!(%error, "WinRM: connection lost again");
+                    }
+                    result => return Some(result),
+                },
+                // The network may come back.
+                Ok(Err(Error::Io(error))) => tracing::debug!(%error, "WinRM: no new connection yet"),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "WinRM: no new connection");
+                    return None;
+                }
+                Err(_) => return None,
+            }
+            if tokio::time::Instant::now() + pause >= deadline {
+                return None;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(MAX_PAUSE);
+        }
+        None
     }
 
     /// The client, once the server took the password, when that is not known yet.
@@ -825,12 +930,16 @@ impl WinRmClient {
         {
             return Err(unexpected_status(reply.status));
         }
-        let encrypted = encryption::decode(&reply.body).map_err(Error::WsMan)?;
-        let mut signature = encrypted.signature.to_vec();
-        let mut sealed = encrypted.sealed.to_vec();
-        self.security.unseal(&mut signature, &mut sealed)?;
-        sealed.truncate(encrypted.plain_length);
-        String::from_utf8(sealed).map_err(|_| http_error("response envelope is not UTF-8"))
+        let mut envelope = Vec::new();
+        // Several when the server sends an answer again: a message about the connection comes before it.
+        for encrypted in encryption::decode_all(&reply.body).map_err(Error::WsMan)? {
+            let mut signature = encrypted.signature.to_vec();
+            let mut sealed = encrypted.sealed.to_vec();
+            self.security.unseal(&mut signature, &mut sealed)?;
+            sealed.truncate(encrypted.plain_length);
+            envelope.append(&mut sealed);
+        }
+        String::from_utf8(envelope).map_err(|_| http_error("response envelope is not UTF-8"))
     }
 
     /// Sends an envelope sealed with the CredSSP TLS session, in parts of at most 16 KiB.
@@ -1205,6 +1314,7 @@ impl WinRmClient {
         let mut message = head.into_bytes();
         message.extend_from_slice(body);
         let mut unsent = true;
+        let mut ended = false;
         // Broken until the reply has been read: if this future is dropped half way (a caller's own timeout),
         // the reply of this request would otherwise be read as that of the next one.
         self.broken = true;
@@ -1214,12 +1324,14 @@ impl WinRmClient {
             unsent = false;
             // A stream that buffers writes (a gateway's tunnel, TLS) sends nothing until flushed.
             stream.flush().await.map_err(Error::Io)?;
-            read_reply(stream).await
+            read_reply_until(stream, &mut ended).await
         })
         .await
         .unwrap_or_else(|_| Err(no_answer()));
         // A connection that failed, or that the server closed, is not used again.
-        self.unsent = unsent && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
+        let failed = matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
+        self.unsent = unsent && failed;
+        self.lost = !unsent && (failed || (ended && result.is_err()));
         self.broken = result.as_ref().map_or(true, Reply::closes);
         self.last_used = tokio::time::Instant::now();
         result
@@ -1292,7 +1404,14 @@ impl Connector {
             supplied: false,
             digest: false,
             idle_timeout: Some(IDLE_TIMEOUT),
+            robust: false,
+            keeps_answers: std::sync::Arc::default(),
         }
+    }
+
+    /// Whether it can open another connection: not when the caller gave the only one.
+    fn is_reusable(&self) -> bool {
+        !self.supplied || self.dial.is_some()
     }
 
     /// What reaches the KDC: a KDC proxy for `http(s)://` KDC URLs, over HTTPS trusted as the WinRM server
@@ -1336,13 +1455,56 @@ impl WinRmSubscription {
     }
 }
 
+/// Whether a server without robust connections refused to tell the answer of a request.
+fn is_not_understood(answer: &str) -> bool {
+    ironwmi_wsman::xml::parse(answer).is_ok_and(|envelope| {
+        let code = envelope.path(&["Body", "Fault", "Code", "Value"]);
+        code.is_some_and(|code| code.text.trim().rsplit(':').next() == Some("MustUnderstand"))
+    })
+}
+
+/// A request that the server may be asked about again.
+struct RobustRequest {
+    envelope: String,
+    id: String,
+    repeatable: Repeatable,
+}
+
+impl RobustRequest {
+    /// `None` when there is nothing to put the number in, or when it has one.
+    fn new(plain: &[u8]) -> Option<Self> {
+        let request = Self {
+            envelope: core::str::from_utf8(plain).ok()?.to_owned(),
+            id: ironmsrpc_tokio::dcom::new_cid().to_string().to_ascii_uppercase(),
+            repeatable: Repeatable::of(core::str::from_utf8(plain).ok()?)?,
+        };
+        request.envelope(false).is_ok().then_some(request)
+    }
+
+    fn envelope(&self, is_repeated: bool) -> Result<Vec<u8>> {
+        let operation = RobustOperation {
+            id: self.id.clone(),
+            is_repeated,
+        };
+        robust::put_operation(&self.envelope, &operation)
+            .map(String::into_bytes)
+            .ok_or_else(|| http_error("no header for the OperationID"))
+    }
+}
+
 /// Reads one HTTP response.
 async fn read_reply(stream: &mut Stream) -> Result<Reply> {
+    read_reply_until(stream, &mut false).await
+}
+
+/// Reads one HTTP response, and tells whether the connection ended there.
+async fn read_reply_until(stream: &mut Stream, ended: &mut bool) -> Result<Reply> {
     let mut reader = ReplyReader::default();
     let mut chunk = vec![0; 8192];
     loop {
         let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
         if n == 0 {
+            *ended = true;
             return Ok(reader.end()?);
         }
         if let Some(reply) = reader.push(chunk.get(..n).unwrap_or_default())? {
@@ -1471,6 +1633,92 @@ mod tests {
                 tokio::time::advance(Duration::from_secs(seconds)).await;
                 assert_eq!(client.forward("<e/>").await.unwrap(), "<a/>");
                 assert_eq!(opened.load(Ordering::SeqCst), expected, "{idle:?}, {seconds} s");
+            }
+        }
+    }
+
+    // For as long as the server keeps the answer, and no longer: then it would run the request again.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_asked_for_while_the_server_has_it() {
+        const ID: &str = r#"<p:OperationID>uuid:"#;
+
+        for (failures, is_answered) in [(0, true), (5, true), (usize::MAX, false)] {
+            let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (dialed, seen) = (std::sync::Arc::clone(&dials), std::sync::Arc::clone(&requests));
+            let open = move || {
+                let (client, mut server) = tokio::io::duplex(1 << 16);
+                let seen = std::sync::Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 65536];
+                    let mut asked = String::new();
+                    while let Ok(n @ 1..) = server.read(&mut buffer).await {
+                        asked += &String::from_utf8_lossy(buffer.get(..n).unwrap_or_default());
+                        let is_whole = asked.contains("Content-Length: 0\r\n") || asked.ends_with("</s:Envelope>");
+                        if !is_whole {
+                            continue;
+                        }
+                        let answer = if let Some((_, id)) = asked.split_once("uuid:") {
+                            let id = id.get(..36).unwrap_or_default().to_owned();
+                            let count = {
+                                let mut seen = seen.lock().unwrap();
+                                seen.push((id.clone(), asked.contains(r#"mustUnderstand="true">uuid:"#)));
+                                seen.len()
+                            };
+                            // The answer to the second one is lost.
+                            if count == 2 {
+                                break;
+                            }
+                            let body = format!("<e><Header>{ID}{id}</p:OperationID></Header></e>");
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        } else if asked.contains("Authorization: Digest") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        };
+                        asked.clear();
+                        if server.write_all(answer.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                UpstreamStream::plain(client)
+            };
+            let first = open();
+            let dial = move || {
+                let count = dialed.fetch_add(1, Ordering::SeqCst);
+                let answer = if count < failures {
+                    Err(std::io::ErrorKind::NetworkUnreachable.into())
+                } else {
+                    Ok(open())
+                };
+                core::future::ready(answer)
+            };
+            let connector = WinRmConnector::http("server", Credentials::new("a".to_owned(), "b".to_owned()))
+                .with_digest()
+                .with_robust_connections()
+                .with_dialer(dial);
+            let mut client = connector.connect_over(first, "root\\cimv2").await.unwrap();
+            let request = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\" xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\"><s:Header><w:ResourceURI>http://schemas.microsoft.com/wbem/wsman/1/wmi/root/cimv2/Win32_Process</w:ResourceURI><a:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/Get</a:Action></s:Header><s:Body/></s:Envelope>";
+            client.forward(request).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let answer = client.forward(request).await;
+            assert_eq!(answer.is_ok(), is_answered, "{failures}: {answer:?}");
+            let requests = requests.lock().unwrap().clone();
+            if is_answered {
+                assert_eq!(dials.load(Ordering::SeqCst), failures + 1);
+                let [(first, false), (second, false), (third, true)] = &*requests else {
+                    panic!("{requests:?}");
+                };
+                assert_eq!(second, third);
+                assert_ne!(first, second);
+            } else {
+                assert!(start.elapsed() <= robust::RETRY && start.elapsed() > robust::RETRY / 2);
+                assert_eq!(requests.len(), 2);
+                assert!(
+                    !answer.unwrap_err().to_string().contains("unreachable"),
+                    "how the request failed"
+                );
             }
         }
     }

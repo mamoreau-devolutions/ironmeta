@@ -134,6 +134,16 @@ sent again: a connection that closes before the response may have carried one th
 method must not run twice. Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
 connections and TLS handshakes 30 s.
 
+`WinRmConnector::with_robust_connections` gets the answer of a request whose connection was lost ([MS-WSMV] 3.1.4.1.39,
+`ironwmi_wsman::robust`). Each request then has an `OperationID`; a server that can do this puts it in its answers, which
+the clients of a connector learn, for WMI and for shells apart. When the connection is lost after a request was sent, the
+client closes it (Windows holds the answer back while the old connection is open), and sends the same request with the same
+`OperationID`, now with `mustUnderstand="true"`, over another connection, until 185 s after the first time. Windows keeps an
+answer for 195 s after the connection is lost, and runs a request that it does not know, so asking later could run it twice.
+Without an answer, the request fails with the first error. As seen on Windows Server, the answers of WMI requests and of a
+shell's `Command`, `Send` and `Receive` are kept; creating a shell, `Signal`, `Delete` and `Release` run again. The client
+asks again only for the former (`Repeatable`), and never while it does not know that the server can do it.
+
 Texts cross WinRM as Windows writes them, not as XML has it: CR, LF and tab as they are, both ways. Windows reads no
 character reference: `&#13;` would be five characters of the value (checked on Windows). A proxy
 refuses requests with one, as its policy would judge another text than the one that Windows gets.
@@ -206,6 +216,15 @@ against the same bindings and refuses a wrong one, or a missing one when the cli
 
 The HTTP and authentication layer answers through a `Service` / `Session` pair: the repository's `Responder` is
 one session per connection, and `WinRmServer::bind_service` puts anything else behind the same layer.
+
+With `ServerConfig::robust`, that layer keeps the requests that have an `OperationID` (see WinRM above) in a
+`RobustConnections` table, by the authenticated client and the id. The request runs in a task of its own, which goes on when
+its connection is lost, and its answer is kept for 195 s from then on, for at most 64 lost requests of a client. A client
+that comes back gets, in chunks, an `Acknowledge` at once and then the answer. As in Windows, the last connection that asks
+gets it, and the next request over a connection tells that the client has the answer of the one before. The server sends no
+`Keepalive` in between. Without the option, a request with `mustUnderstand="true"` is refused: it may have run. The service never sees an `OperationID`, and one in its answer is removed, with or without the
+option: a proxy does this with its client and with its server apart, each side when it is turned on
+(`ServerConfig::with_robust_connections`, `WinRmConnector::with_robust_connections`).
 
 With the `dcom` feature the same repository is served over DCOM ([MS-WMI]), so that the DCOM clients
 (`ironwmi-tokio/tests/dcom_server.rs`, `ironwmi-async/tests/dcom_server.rs`) and the WMI filter of

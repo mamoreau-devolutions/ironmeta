@@ -13,6 +13,7 @@ pub mod jmux;
 pub mod kdc_proxy;
 pub mod repository;
 pub mod responder;
+mod robust;
 mod wql;
 
 use std::future::Future;
@@ -30,6 +31,7 @@ pub use jmux::{JmuxForwarder, JmuxInMemory};
 pub use kdc_proxy::KdcProxyServer;
 pub use repository::{MethodHandler, Repository};
 pub use responder::Responder;
+pub use robust::RobustConnections;
 /// The sspi-rs this crate authenticates with: build a [`KerberosService::from_config`] configuration with
 /// these types.
 pub use sspi;
@@ -54,7 +56,7 @@ pub trait Service: Send + Sync + 'static {
 }
 
 /// How a client proved its identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthMethod {
     /// HTTP Basic: a user name and password checked against the accounts of the [`ServerConfig`].
@@ -75,7 +77,7 @@ pub enum AuthMethod {
 
 /// The identity an authenticated client proved, as a proxy needs it to choose the credentials it then
 /// authenticates to the server with (credential injection).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ClientIdentity {
     /// The account: a [`User::username`] of the [`ServerConfig`] for NTLM, Basic and CredSSP, the client
     /// principal's name (its components joined by `/`) for Kerberos and CredSSP with Kerberos.
@@ -106,6 +108,9 @@ impl core::fmt::Display for ClientIdentity {
 /// The requests of one authenticated connection.
 pub trait Session: Send {
     /// The SOAP envelope answering `envelope` (a fault is answered with HTTP status 500).
+    ///
+    /// Dropped when the client leaves, except for a request of [`ServerConfig::robust`]: that one goes on, and the session is
+    /// dropped once it is answered. The envelope has no `OperationID` or `SequenceId`: the server sees to them.
     fn respond<'a>(&'a mut self, envelope: &'a str) -> BoxFuture<'a, String>;
 }
 
@@ -188,6 +193,10 @@ pub struct ServerConfig {
     /// Accepts CredSSP (the `CredSSP` scheme) in a TLS session with this certificate; off when `None`, as in
     /// WinRM. The client's delegated credentials must be those of one of `users`.
     pub credssp: Option<CredSspService>,
+    /// Has the requests whose client gives them an `OperationID`, as Windows' does, go on when their connection is lost, and
+    /// keeps the answers for that client. When `None`, the default, a request ends with its connection, and clients are not
+    /// told otherwise.
+    pub robust: Option<RobustConnections>,
 }
 
 /// The default [`ServerConfig::idle_timeout`]: two minutes, as HTTP.sys (`TimerConnectionIdle`).
@@ -351,6 +360,7 @@ impl ServerConfig {
             allow_digest: false,
             allow_unencrypted: false,
             credssp: None,
+            robust: None,
         }
     }
 
@@ -365,6 +375,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_kerberos(mut self, service: KerberosService) -> Self {
         self.kerberos = Some(service);
+        self
+    }
+
+    /// Has the requests of clients that ask for it outlive their connection: see [`ServerConfig::robust`].
+    #[must_use]
+    pub fn with_robust_connections(mut self, robust: RobustConnections) -> Self {
+        self.robust = Some(robust);
         self
     }
 

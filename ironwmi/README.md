@@ -46,6 +46,8 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 - HTTP Digest (RFC 7616, MD5 and SHA-256) for servers of WS-Management that are not Windows, such as Intel AMT, in
   `ironwmi-tokio`, the test server and the proxy: `WinRmConnector::amt`. Tried with the test server only, not on real
   computers yet. The browser client does not have it
+- Robust connections of WinRM ([MS-WSMV] 3.1.4.1.39), an option of `ironwmi-tokio`, the test server and the proxy: the answer
+  of a request whose connection was lost comes over another one, and the request runs once. Not in the browser client
 - A test server for self-tests, and integration tests against Windows
 
 Next:

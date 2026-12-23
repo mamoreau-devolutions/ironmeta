@@ -8,12 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironwmi_winrm::digest::{Answer, Challenge};
+use ironwmi_wsman::Fault;
 use ironwmi_wsman::encryption::{self, Protocol};
+use ironwmi_wsman::inspect::fault_envelope;
+use ironwmi_wsman::robust::{self, RobustOperation};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::auth::{Acceptor, AuthStep};
 use crate::credssp::{CredSspAcceptor, CredSspStep};
+use crate::robust::{Begun, Link};
 use crate::{ClientIdentity, ServerConfig, Session};
 
 struct HttpRequest {
@@ -173,6 +177,16 @@ async fn within(idle: Option<Duration>, write: impl Future<Output = std::io::Res
     }
 }
 
+/// The head of an answer, whose body has the framing of `length`.
+fn head(status: &str, length: &str, headers: &[(&str, String)]) -> String {
+    let mut head = format!("HTTP/1.1 {status}\r\nServer: ironwmi-server\r\n{length}\r\n");
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
 async fn write_response(
     stream: &mut impl Stream,
     idle: Option<Duration>,
@@ -180,16 +194,12 @@ async fn write_response(
     headers: &[(&str, String)],
     body: &[u8],
 ) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\nServer: ironwmi-server\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    head.push_str("\r\n");
-    let mut message = head.into_bytes();
+    let mut message = head(status, &format!("Content-Length: {}", body.len()), headers).into_bytes();
     message.extend_from_slice(body);
+    write(stream, idle, &message).await
+}
+
+async fn write(stream: &mut impl Stream, idle: Option<Duration>, message: &[u8]) -> std::io::Result<()> {
     // In parts, so that the limit is on a client that stops reading, not on one that is slow.
     for part in message.chunks(WRITE_SIZE) {
         within(idle, stream.write_all(part)).await?;
@@ -286,64 +296,249 @@ pub(crate) async fn serve(
     }
 }
 
-/// The answer of `session` to `envelope`. The client that goes away meanwhile ends the call, which would go on without it.
-/// What it sends is kept in `buffer`, up to the size of one request.
-async fn respond(
+/// Reads what the client sends before it has its answer into `buffer`, up to the size of one request, until it goes away.
+async fn left(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io::Error {
+    loop {
+        // One that sends more does not wait for its answers, and could hide that it left.
+        if buffer.len() > MAX_HEAD + MAX_BODY {
+            return std::io::Error::new(std::io::ErrorKind::InvalidData, "too many requests before an answer");
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk).await {
+            Ok(0) => return std::io::ErrorKind::ConnectionAborted.into(),
+            Ok(n) => buffer.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            Err(error) => return error,
+        }
+    }
+}
+
+/// The result of `answer`, unless the client goes away before.
+async fn unless_left<T>(
     stream: &mut impl Stream,
     buffer: &mut Vec<u8>,
-    session: &mut dyn Session,
-    envelope: &str,
-) -> std::io::Result<String> {
-    let mut left = core::pin::pin!(async {
-        loop {
-            // One that sends more does not wait for its answers, and could hide that it left.
-            if buffer.len() > MAX_HEAD + MAX_BODY {
-                return std::io::Error::new(std::io::ErrorKind::InvalidData, "too many requests before an answer");
-            }
-            let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk).await {
-                Ok(0) => return std::io::ErrorKind::ConnectionAborted.into(),
-                Ok(n) => buffer.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-                Err(error) => return error,
-            }
-        }
-    });
-    let mut response = session.respond(envelope);
+    answer: impl Future<Output = T>,
+) -> std::io::Result<T> {
+    let mut left = core::pin::pin!(left(stream, buffer));
+    let mut answer = core::pin::pin!(answer);
     core::future::poll_fn(|cx| {
-        if let Poll::Ready(response) = response.as_mut().poll(cx) {
-            return Poll::Ready(Ok(response));
+        if let Poll::Ready(answer) = answer.as_mut().poll(cx) {
+            return Poll::Ready(Ok(answer));
         }
         left.as_mut().poll(cx).map(Err)
     })
     .await
 }
 
-/// Answers the plain SOAP message `body` (HTTPS, or Basic over HTTP with `allow_unencrypted`); whether the
-/// connection is then closed (`requests_per_connection` reached).
-async fn respond_plain(
+/// How the answers of a connection are protected.
+enum Protection<'a> {
+    /// By TLS, or not at all.
+    Outside,
+    Context(&'a mut Acceptor),
+    CredSsp(&'a mut CredSspAcceptor),
+}
+
+impl Protection<'_> {
+    /// The body of `envelope`, and its content type.
+    fn seal(&mut self, envelope: &str) -> std::io::Result<(Vec<u8>, String)> {
+        match self {
+            Self::Outside => Ok((
+                envelope.as_bytes().to_vec(),
+                "application/soap+xml;charset=UTF-8".to_owned(),
+            )),
+            Self::Context(context) => {
+                let (signature, sealed) = context.seal(envelope.as_bytes()).map_err(std::io::Error::other)?;
+                let protocol = if context.is_raw_kerberos() {
+                    Protocol::Kerberos
+                } else {
+                    Protocol::Spnego
+                };
+                let body = encryption::encode(protocol, envelope.len(), &signature, &sealed);
+                Ok((body, protocol.content_type()))
+            }
+            Self::CredSsp(context) => context.seal(envelope.as_bytes()).map_err(std::io::Error::other),
+        }
+    }
+}
+
+/// What the messages of a connection are answered with.
+struct Talk<'a> {
+    config: &'a ServerConfig,
+    session: Option<Box<dyn Session>>,
+    /// Whose session it is.
+    client: Option<ClientIdentity>,
+    /// The last request, when it outlives the connection.
+    link: Option<Link>,
+    served: usize,
+}
+
+impl Talk<'_> {
+    fn open(&mut self, service: &dyn crate::Service, client: &ClientIdentity) {
+        self.session = Some(service.session_for(client));
+        self.client = Some(client.clone());
+    }
+
+    fn close(&mut self) {
+        self.session = None;
+        self.client = None;
+    }
+
+    /// Answers a message, with `headers` besides those of the message; whether the connection is then closed
+    /// ([`ServerConfig::requests_per_connection`] reached). An answer that cannot be protected ends the connection.
+    async fn answer(
+        &mut self,
+        stream: &mut impl Stream,
+        buffer: &mut Vec<u8>,
+        message: &[u8],
+        mut protection: Protection<'_>,
+        mut headers: Vec<(&'static str, String)>,
+    ) -> std::io::Result<bool> {
+        self.served += 1;
+        let last = self
+            .config
+            .requests_per_connection
+            .is_some_and(|max| self.served >= max);
+        if last {
+            headers.push(("Connection", "close".to_owned()));
+        }
+        // The client has its last answer, then.
+        if let Some(link) = self.link.take() {
+            link.forget();
+        }
+        let idle = self.config.idle_timeout;
+        let mut envelope = envelope_text(message);
+        let taken = robust::take_operation(&envelope);
+        let operation = match taken {
+            // It may have run before the connection was lost: nothing here can tell.
+            Ok(Some((operation, _))) if operation.is_repeated && self.config.robust.is_none() => {
+                let refusal = refusing(
+                    &envelope,
+                    "s:MustUnderstand",
+                    None,
+                    "this server has no robust connections",
+                );
+                return write_message(stream, idle, &mut protection, headers, &refusal)
+                    .await
+                    .map(|()| last);
+            }
+            Ok(Some((operation, rest))) => {
+                envelope = rest;
+                self.config.robust.as_ref().map(|robust| (robust, operation))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                let refusal = refuse_operation(&envelope, &error.to_string());
+                return write_message(stream, idle, &mut protection, headers, &refusal)
+                    .await
+                    .map(|()| last);
+            }
+        };
+        let (Some(session), Some(client)) = (self.session.as_mut(), self.client.as_ref()) else {
+            return Err(std::io::Error::other("no session"));
+        };
+        let Some((robust, operation)) = operation else {
+            let mut answer = unless_left(stream, buffer, session.respond(&envelope)).await?;
+            without_operation(&mut answer);
+            write_message(stream, idle, &mut protection, headers, &answer).await?;
+            return Ok(last);
+        };
+        let named = |answer: &str| {
+            let mut answer = answer.to_owned();
+            without_operation(&mut answer);
+            let operation = RobustOperation {
+                is_repeated: false,
+                ..operation.clone()
+            };
+            robust::put_operation(&answer, &operation).unwrap_or(answer)
+        };
+        match robust.begin(client, &operation) {
+            Begun::Refused => {
+                let refusal = refuse_operation(&envelope, "another request has this OperationID");
+                write_message(stream, idle, &mut protection, headers, &refusal).await?;
+            }
+            Begun::New(link) => {
+                let Some(session) = self.session.take() else {
+                    return Err(std::io::Error::other("no session"));
+                };
+                let link = self.link.insert(link);
+                let session = link.run(session, envelope);
+                let answer = unless_left(stream, buffer, link.answer()).await??;
+                self.session = Some(session.await.map_err(std::io::Error::other)?);
+                write_message(stream, idle, &mut protection, headers, &named(&answer)).await?;
+            }
+            Begun::Known(link) => {
+                tracing::debug!("a client came back for its answer");
+                let link = self.link.insert(link);
+                let acknowledge = robust::acknowledge(&operation, &ironwmi_winrm::new_message_id());
+                let (chunk, mut content_type) = protection.seal(&acknowledge)?;
+                if matches!(protection, Protection::CredSsp(_)) {
+                    content_type = content_type.replace("multipart/encrypted", "multipart/x-multi-encrypted");
+                }
+                headers.push(("Content-Type", content_type));
+                let mut start = head("200 OK", "Transfer-Encoding: chunked", &headers).into_bytes();
+                start.extend(chunked(&chunk));
+                write(stream, idle, &start).await?;
+                let answer = unless_left(stream, buffer, link.answer()).await??;
+                let mut end = chunked(&protection.seal(&named(&answer))?.0);
+                end.extend_from_slice(b"0\r\n\r\n");
+                write(stream, idle, &end).await?;
+            }
+        }
+        Ok(last)
+    }
+}
+
+/// A chunk of a body (RFC 9112 7.1).
+fn chunked(data: &[u8]) -> Vec<u8> {
+    let mut chunk = format!("{:x}\r\n", data.len()).into_bytes();
+    chunk.extend_from_slice(data);
+    chunk.extend_from_slice(b"\r\n");
+    chunk
+}
+
+/// The operation of an answer that a service got from another server is not the client's.
+fn without_operation(answer: &mut String) {
+    if answer.contains("OperationID")
+        && let Ok(Some((_, rest))) = robust::take_operation(answer)
+    {
+        *answer = rest;
+    }
+}
+
+fn refuse_operation(envelope: &str, reason: &str) -> String {
+    refusing(envelope, "s:Sender", Some("a:InvalidMessageInformationHeader"), reason)
+}
+
+/// The fault that answers `envelope`.
+fn refusing(envelope: &str, code: &str, subcode: Option<&str>, reason: &str) -> String {
+    let message_id = ironwmi_wsman::xml::parse(envelope)
+        .ok()
+        .and_then(|e| Some(e.path(&["Header", "MessageID"])?.text.trim().to_owned()));
+    let fault = Fault {
+        code: code.to_owned(),
+        subcode: subcode.map(str::to_owned),
+        reason: reason.to_owned(),
+        wsman_code: None,
+        message: None,
+    };
+    fault_envelope(&message_id.unwrap_or_default(), &fault)
+}
+
+/// Writes one envelope as the answer.
+async fn write_message(
     stream: &mut impl Stream,
-    buffer: &mut Vec<u8>,
-    session: &mut dyn Session,
-    body: &[u8],
-    config: &ServerConfig,
-    served: &mut usize,
-    extra_headers: Vec<(&'static str, String)>,
-) -> std::io::Result<bool> {
-    let response = respond(stream, buffer, session, &envelope_text(body)).await?;
-    let status = if response.contains("<s:Fault>") {
+    idle: Option<Duration>,
+    protection: &mut Protection<'_>,
+    mut headers: Vec<(&'static str, String)>,
+    envelope: &str,
+) -> std::io::Result<()> {
+    let status = if envelope.contains("<s:Fault>") {
         "500 Internal Server Error"
     } else {
         "200 OK"
     };
-    let mut headers = vec![("Content-Type", "application/soap+xml;charset=UTF-8".to_owned())];
-    headers.extend(extra_headers);
-    *served += 1;
-    let last = config.requests_per_connection.is_some_and(|max| *served >= max);
-    if last {
-        headers.push(("Connection", "close".to_owned()));
-    }
-    write_response(stream, config.idle_timeout, status, &headers, response.as_bytes()).await?;
-    Ok(last)
+    let (body, content_type) = protection.seal(envelope)?;
+    headers.insert(0, ("Content-Type", content_type));
+    write_response(stream, idle, status, &headers, &body).await
 }
 
 /// `bindings`: over HTTPS, the channel bindings of the certificate; messages are then not encrypted.
@@ -378,7 +573,13 @@ async fn requests(
     let mut buffer = Vec::new();
     let mut acceptor: Option<Acceptor> = None;
     let mut authenticated = false;
-    let mut session: Option<Box<dyn Session>> = None;
+    let mut talk = Talk {
+        config,
+        session: None,
+        client: None,
+        link: None,
+        served: 0,
+    };
     // The client of a Basic or Digest session, which each request authenticates again.
     let mut basic_client: Option<ClientIdentity> = None;
     // A CredSSP context, and whether its client is authenticated.
@@ -407,7 +608,6 @@ async fn requests(
         headers
     };
     let mut scheme = "Negotiate";
-    let mut served = 0usize;
     loop {
         let request = match config.idle_timeout {
             Some(idle) => match tokio::time::timeout(idle, read_request(stream, &mut buffer)).await {
@@ -482,7 +682,7 @@ async fn requests(
                 continue;
             }
             if basic_client.as_ref() != Some(&verified) {
-                session = Some(service.session_for(&verified));
+                talk.open(service, &verified);
                 basic_client = Some(verified);
             }
             // A Basic or Digest connection has no security context.
@@ -490,17 +690,9 @@ async fn requests(
             authenticated = false;
             credssp = None;
             credssp_done = false;
-            let Some(session) = session.as_mut() else { continue };
-            if respond_plain(
-                stream,
-                &mut buffer,
-                session.as_mut(),
-                &request.body,
-                config,
-                &mut served,
-                Vec::new(),
-            )
-            .await?
+            if talk
+                .answer(stream, &mut buffer, &request.body, Protection::Outside, Vec::new())
+                .await?
             {
                 return Ok(());
             }
@@ -538,8 +730,8 @@ async fn requests(
                     acceptor = None;
                     authenticated = false;
                     basic_client = None;
-                    let mut new_session = service.session_for(&identity);
-                    let mut headers = if records.is_empty() {
+                    talk.open(service, &identity);
+                    let headers = if records.is_empty() {
                         Vec::new()
                     } else {
                         vec![(
@@ -550,26 +742,18 @@ async fn requests(
                     // A Windows client sends its first message, encrypted, with its credentials.
                     let content_type = request.header("content-type").unwrap_or_default();
                     if content_type.starts_with("multipart/") && !request.body.is_empty() {
-                        let reply =
-                            credssp_message(stream, &mut buffer, context, new_session.as_mut(), &request.body).await?;
-                        session = Some(new_session);
-                        let Some((status, mut message_headers, body)) = reply else {
+                        let Some(message) = open_credssp(context, &request.body) else {
                             write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                             continue;
                         };
-                        headers.append(&mut message_headers);
-                        served += 1;
-                        let last = config.requests_per_connection.is_some_and(|max| served >= max);
-                        if last {
-                            headers.push(("Connection", "close".to_owned()));
-                        }
-                        write_response(stream, config.idle_timeout, status, &headers, &body).await?;
-                        if last {
+                        if talk
+                            .answer(stream, &mut buffer, &message, Protection::CredSsp(context), headers)
+                            .await?
+                        {
                             return Ok(());
                         }
                         continue;
                     }
-                    session = Some(new_session);
                     write_response(stream, config.idle_timeout, "200 OK", &headers, &[]).await?;
                 }
                 Err(error) => {
@@ -580,19 +764,12 @@ async fn requests(
             }
             continue;
         }
-        if credssp_done && let (Some(context), Some(session)) = (credssp.as_mut(), session.as_mut()) {
+        if credssp_done && let Some(context) = credssp.as_mut() {
             let content_type = request.header("content-type").unwrap_or_default();
             if bindings.is_some() && content_type.starts_with("application/soap+xml") {
-                if respond_plain(
-                    stream,
-                    &mut buffer,
-                    session.as_mut(),
-                    &request.body,
-                    config,
-                    &mut served,
-                    Vec::new(),
-                )
-                .await?
+                if talk
+                    .answer(stream, &mut buffer, &request.body, Protection::Outside, Vec::new())
+                    .await?
                 {
                     return Ok(());
                 }
@@ -603,19 +780,14 @@ async fn requests(
                 write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             }
-            let Some((status, mut headers, body)) =
-                credssp_message(stream, &mut buffer, context, session.as_mut(), &request.body).await?
-            else {
+            let Some(message) = open_credssp(context, &request.body) else {
                 write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             };
-            served += 1;
-            let last = config.requests_per_connection.is_some_and(|max| served >= max);
-            if last {
-                headers.push(("Connection", "close".to_owned()));
-            }
-            write_response(stream, config.idle_timeout, status, &headers, &body).await?;
-            if last {
+            if talk
+                .answer(stream, &mut buffer, &message, Protection::CredSsp(context), Vec::new())
+                .await?
+            {
                 return Ok(());
             }
             continue;
@@ -633,7 +805,7 @@ async fn requests(
             if authenticated {
                 acceptor = None;
                 authenticated = false;
-                session = None;
+                talk.close();
             }
             if acceptor.is_none() {
                 scheme = given_scheme;
@@ -683,7 +855,7 @@ async fn requests(
                     basic_client = None;
                     credssp = None;
                     credssp_done = false;
-                    session = Some(service.session_for(&identity));
+                    talk.open(service, &identity);
                     let headers = if token.is_empty() {
                         Vec::new()
                     } else {
@@ -711,7 +883,7 @@ async fn requests(
                 continue;
             }
         }
-        let (Some(context), Some(session), true) = (acceptor.as_mut(), session.as_mut(), authenticated) else {
+        let (Some(context), true) = (acceptor.as_mut(), authenticated) else {
             write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
             continue;
         };
@@ -721,16 +893,9 @@ async fn requests(
                 .is_some_and(|t| t.starts_with("application/soap+xml"))
         {
             // HTTPS: TLS protects the messages.
-            if respond_plain(
-                stream,
-                &mut buffer,
-                session.as_mut(),
-                &request.body,
-                config,
-                &mut served,
-                auth_headers,
-            )
-            .await?
+            if talk
+                .answer(stream, &mut buffer, &request.body, Protection::Outside, auth_headers)
+                .await?
             {
                 return Ok(());
             }
@@ -753,67 +918,23 @@ async fn requests(
             continue;
         };
         plain.truncate(part.plain_length);
-        let response = respond(stream, &mut buffer, session.as_mut(), &envelope_text(&plain)).await?;
-        let status = if response.contains("<s:Fault>") {
-            "500 Internal Server Error"
-        } else {
-            "200 OK"
-        };
-        let Ok((signature, sealed)) = context.seal(response.as_bytes()) else {
-            write_response(stream, config.idle_timeout, "500 Internal Server Error", &[], &[]).await?;
-            continue;
-        };
-        let protocol = if context.is_raw_kerberos() {
-            Protocol::Kerberos
-        } else {
-            Protocol::Spnego
-        };
-        let body = encryption::encode(protocol, response.len(), &signature, &sealed);
-        let mut headers = vec![("Content-Type", protocol.content_type())];
-        headers.append(&mut auth_headers);
-        served += 1;
-        let last = config.requests_per_connection.is_some_and(|max| served >= max);
-        if last {
-            headers.push(("Connection", "close".to_owned()));
-        }
-        write_response(stream, config.idle_timeout, status, &headers, &body).await?;
-        if last {
+        if talk
+            .answer(stream, &mut buffer, &plain, Protection::Context(context), auth_headers)
+            .await?
+        {
             return Ok(());
         }
     }
     Ok(())
 }
 
-/// A status, headers and a body.
-type SealedAnswer = (&'static str, Vec<(&'static str, String)>, Vec<u8>);
-
-/// The status, headers and encrypted body of the response to the CredSSP-encrypted message `body`; none when
-/// it cannot be read (the client is then asked to authenticate again).
-async fn credssp_message(
-    stream: &mut impl Stream,
-    buffer: &mut Vec<u8>,
-    context: &mut CredSspAcceptor,
-    session: &mut dyn Session,
-    body: &[u8],
-) -> std::io::Result<Option<SealedAnswer>> {
-    let plain = match context.unseal(body) {
-        Ok(plain) => plain,
-        Err(error) => {
-            tracing::debug!(%error, length = body.len(), "CredSSP: cannot unseal");
-            return Ok(None);
-        }
-    };
-    let response = respond(stream, buffer, session, &envelope_text(&plain)).await?;
-    let status = if response.contains("<s:Fault>") {
-        "500 Internal Server Error"
-    } else {
-        "200 OK"
-    };
-    let sealed = context
-        .seal(response.as_bytes())
-        .inspect_err(|error| tracing::debug!(%error, "CredSSP: cannot seal"))
-        .ok();
-    Ok(sealed.map(|(body, content_type)| (status, vec![("Content-Type", content_type)], body)))
+/// What the CredSSP-encrypted message `body` holds; none when it cannot be read (the client is then asked to authenticate
+/// again).
+fn open_credssp(context: &mut CredSspAcceptor, body: &[u8]) -> Option<Vec<u8>> {
+    context
+        .unseal(body)
+        .inspect_err(|error| tracing::debug!(%error, length = body.len(), "CredSSP: cannot unseal"))
+        .ok()
 }
 
 /// The text of a request envelope: UTF-8, or UTF-16 after its byte order mark, as Windows clients send
@@ -1062,6 +1183,162 @@ mod tests {
             assert_eq!(start.elapsed().as_secs(), expected, "{writes} writes");
             writing.abort();
         }
+    }
+
+    /// Tells the envelopes it gets, and answers what the test says.
+    struct Counting {
+        calls: tokio::sync::mpsc::UnboundedSender<String>,
+        go: std::sync::Arc<tokio::sync::Semaphore>,
+    }
+
+    impl crate::Service for std::sync::Arc<Counting> {
+        fn session(&self, _user: &str) -> Box<dyn crate::Session> {
+            Box::new(std::sync::Arc::clone(self))
+        }
+    }
+
+    impl crate::Session for std::sync::Arc<Counting> {
+        fn respond<'a>(&'a mut self, envelope: &'a str) -> crate::BoxFuture<'a, String> {
+            Box::pin(async move {
+                self.calls.send(envelope.to_owned()).unwrap();
+                self.go.acquire().await.unwrap().forget();
+                // As from another server, which has its own number for it.
+                "<s:E><s:Header><p:OperationID>uuid:OTHER</p:OperationID></s:Header><s:Body>answer</s:Body></s:E>"
+                    .to_owned()
+            })
+        }
+    }
+
+    /// Sends a message over a new connection.
+    async fn send(
+        service: &std::sync::Arc<Counting>,
+        config: &crate::ServerConfig,
+        user: &str,
+        envelope: &str,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let (service, config) = (std::sync::Arc::clone(service), config.clone());
+        let serving = tokio::spawn(async move { super::connection(&mut server, &config, &service, None).await });
+        write(&mut client, user, envelope).await;
+        (client, serving)
+    }
+
+    async fn write(client: &mut tokio::io::DuplexStream, user: &str, envelope: &str) {
+        let credentials = crate::base64::encode(format!("{user}:secret").as_bytes());
+        let length = envelope.len();
+        let head =
+            format!("POST /wsman HTTP/1.1\r\nAuthorization: Basic {credentials}\r\nContent-Length: {length}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(envelope.as_bytes()).await.unwrap();
+    }
+
+    async fn read_until(client: &mut tokio::io::DuplexStream, end: &str) -> String {
+        let mut text = String::new();
+        read_more(client, &mut text, end).await;
+        text
+    }
+
+    async fn read_more(client: &mut tokio::io::DuplexStream, text: &mut String, end: &str) {
+        let mut buffer = [0; 4096];
+        while !text.contains(end) {
+            let count = tokio::time::timeout(std::time::Duration::from_secs(10), client.read(&mut buffer));
+            let count = count.await.expect("no answer").unwrap();
+            assert_ne!(count, 0, "closed after {text}");
+            text.push_str(core::str::from_utf8(&buffer[..count]).unwrap());
+        }
+    }
+
+    // A PowerShell session was lost with one answer of it.
+    #[tokio::test]
+    async fn a_client_that_comes_back_gets_the_answer_of_its_request() {
+        let (calls, mut called) = tokio::sync::mpsc::unbounded_channel();
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let service = std::sync::Arc::new(Counting {
+            calls,
+            go: std::sync::Arc::clone(&go),
+        });
+        let mut config =
+            crate::ServerConfig::with_user("alice", "secret").with_robust_connections(crate::RobustConnections::new());
+        config.users.push(crate::User {
+            username: "bob".to_owned(),
+            password: "secret".to_owned(),
+        });
+        config.allow_basic = true;
+        config.allow_unencrypted = true;
+        let bare = "<s:E><s:Header></s:Header><s:Body/></s:E>";
+        let request = |is_repeated: bool| {
+            bare.replace(
+                "</s:Header>",
+                &format!(r#"<p:OperationID s:mustUnderstand="{is_repeated}">uuid:1</p:OperationID></s:Header>"#),
+            )
+        };
+        let end = "</s:E>";
+
+        // The client leaves before the answer, then after it.
+        let (client, serving) = send(&service, &config, "alice", &request(false)).await;
+        assert_eq!(called.recv().await.unwrap(), bare, "the service sees no OperationID");
+        drop(client);
+        assert!(serving.await.unwrap().is_err());
+        for is_late in [true, false] {
+            let (mut client, serving) = send(&service, &config, "alice", &request(true)).await;
+            let mut answer = read_until(&mut client, "wsman/Acknowledge").await;
+            if is_late {
+                go.add_permits(1);
+            }
+            read_more(&mut client, &mut answer, "\r\n0\r\n\r\n").await;
+            assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+            assert!(answer.contains("\r\nTransfer-Encoding: chunked\r\n"), "{answer}");
+            assert!(
+                answer.contains("<s:Body>answer</s:Body>") && !answer.contains("OTHER"),
+                "{answer}"
+            );
+            assert_eq!(answer.matches(">uuid:1<").count(), 2, "{answer}");
+            client.shutdown().await.unwrap();
+            serving.await.unwrap().unwrap();
+        }
+        assert!(called.try_recv().is_err(), "run once");
+
+        // Someone else's is not known, and a new request does not take a number that is used.
+        go.add_permits(10);
+        let (mut client, _serving) = send(&service, &config, "bob", &request(true)).await;
+        read_until(&mut client, end).await;
+        called.try_recv().unwrap();
+        let (mut client, _serving) = send(&service, &config, "alice", &request(false)).await;
+        assert!(
+            read_until(&mut client, "</s:Envelope>")
+                .await
+                .contains("a:InvalidMessageInformationHeader")
+        );
+        assert!(called.try_recv().is_err());
+
+        // The next request over the same connection says that the client has the answer.
+        let (mut client, _serving) =
+            send(&service, &config, "alice", &request(false).replace("uuid:1", "uuid:2")).await;
+        let answer = read_until(&mut client, end).await;
+        assert!(
+            answer.contains("Content-Length:") && answer.contains(">uuid:2<"),
+            "{answer}"
+        );
+        write(&mut client, "alice", bare).await;
+        assert!(!read_until(&mut client, end).await.contains("OperationID"));
+        assert_eq!((called.try_recv().is_ok(), called.try_recv().is_ok()), (true, true));
+        let (mut client, _serving) = send(&service, &config, "alice", &request(true).replace("uuid:1", "uuid:2")).await;
+        read_until(&mut client, end).await;
+        assert!(called.try_recv().is_ok(), "run again");
+
+        // Without the option, a client is not told that the server can do it.
+        config.robust = None;
+        let (mut client, _serving) = send(&service, &config, "alice", &request(false)).await;
+        assert!(!read_until(&mut client, end).await.contains("OperationID"));
+        called.try_recv().unwrap();
+        // It may have run already.
+        let (mut client, _serving) = send(&service, &config, "alice", &request(true)).await;
+        assert!(
+            read_until(&mut client, "</s:Envelope>")
+                .await
+                .contains("s:MustUnderstand")
+        );
+        assert!(called.try_recv().is_err());
     }
 
     // 16 MiB of XML, read into a tree many times larger, of a client that is nobody.

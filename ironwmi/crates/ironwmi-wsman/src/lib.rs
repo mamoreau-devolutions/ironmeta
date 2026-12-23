@@ -6,6 +6,7 @@ mod error;
 pub mod inspect;
 pub mod request;
 pub mod response;
+pub mod robust;
 pub mod schema;
 pub mod xml;
 
