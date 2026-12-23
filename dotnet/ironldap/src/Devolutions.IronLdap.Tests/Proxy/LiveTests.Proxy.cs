@@ -100,6 +100,23 @@ public partial class LiveTests
         }
     }
 
+    /// <summary>Large searches of the schema, by this client and that of Windows.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(ProxyEndsTests.Cases), MemberType = typeof(ProxyEndsTests))]
+    public async Task ProxyEnds(bool terminates, Way way, bool isWindows)
+    {
+        Skip.If(isWindows && !OperatingSystem.IsWindows(), "only Windows has this client");
+        string schema;
+        await using (var client = await LdapClient.ConnectAsync(Options with { Authentication = Ntlm() }))
+        {
+            schema = $"CN=Schema,CN=Configuration,{await BaseAsync(client)}";
+        }
+
+        var ends = new ProxyEnds(
+            Options, Ldaps.PortOrDefault, Credentials(User, Password).Credential!, User, schema, sealsTogether: true);
+        await ends.CheckAsync(terminates, way, isWindows);
+    }
+
     /// <summary>
     /// The rules hold inside batches, and the hidden attribute cannot be reached by its OID, through ambiguous name
     /// resolution or as a sort key.

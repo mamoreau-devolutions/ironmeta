@@ -22,11 +22,13 @@ public sealed class ImpersonationTests : IDisposable
 {
     private readonly Certificates _certificates = new();
 
+    static ImpersonationTests() => LoadAssemblies();
+
     /// <summary>
     /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
     /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
     /// </summary>
-    static ImpersonationTests()
+    internal static void LoadAssemblies()
     {
         var names = new HashSet<string>();
         var assemblies = new Stack<Assembly>([typeof(ImpersonationTests).Assembly]);
@@ -297,28 +299,11 @@ public sealed class ImpersonationTests : IDisposable
     }
 
     /// <summary>Tells whose TLS runs over a stream: who writes the first message of the handshake.</summary>
-    private sealed class Watched(Stream inner, LdapTlsMode tls) : Stream
+    private sealed class Watched(Stream inner, LdapTlsMode tls) : DelegatingStream(inner)
     {
         private const byte Handshake = 22;
 
         public (string?, TokenImpersonationLevel)? FirstWriterOfTls { get; private set; }
-
-        public override bool CanRead => true;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => true;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            inner.ReadAsync(buffer, cancellationToken);
 
         public override ValueTask WriteAsync(
             ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
@@ -329,35 +314,7 @@ public sealed class ImpersonationTests : IDisposable
                 FirstWriterOfTls = Current();
             }
 
-            return inner.WriteAsync(buffer, cancellationToken);
-        }
-
-        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
-
-        public override void Flush() => inner.Flush();
-
-        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
-
-        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override async ValueTask DisposeAsync()
-        {
-            await inner.DisposeAsync();
-            await base.DisposeAsync();
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                inner.Dispose();
-            }
-
-            base.Dispose(disposing);
+            return base.WriteAsync(buffer, cancellationToken);
         }
     }
 }
