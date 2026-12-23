@@ -37,6 +37,10 @@
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\AccountName.cs" LinkBase="Server" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Server" />
+  </ItemGroup>
+
   <!-- The Rust test vectors, linked, not copied. -->
   <ItemGroup>
     <None Include="..\..\..\..\ironwmi\crates\ironwmi-wmio\tests\vectors\*.bin" LinkBase="vectors\wmio" CopyToOutputDirectory="PreserveNewest" />

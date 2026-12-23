@@ -100,6 +100,8 @@ With `UseCurrentUser`, a client is of the user of the thread that makes it, also
 An application that impersonates a user who may not read its folder loads its assemblies, these ones and those they
 reference, before: .NET loads each when code first needs it, as the user of the thread, and keeps a failure for the rest of
 the process.
+TLS, also that of CredSSP and of the server, runs as the process, since Windows may refuse it to such a user; the callback for
+certificates runs as the caller.
 
 `WmiError.HResultOf(exception)` gives the Windows error code of any failure of the clients: the server's own, or the one that
 Windows' client gives, such as `0x800706BA` when the server cannot be reached.

@@ -236,7 +236,9 @@ internal sealed class CredSspSession : IDisposable
             AllowRenegotiation = false,
             AllowTlsResume = false,
         };
-        var handshake = _tls.AuthenticateAsClientAsync(settings, cancellationToken);
+
+        // Not as a user whom the application impersonates, to whom Windows may refuse TLS.
+        var handshake = ProcessUser.RunAsync(() => _tls.AuthenticateAsClientAsync(settings, cancellationToken));
         try
         {
             for (var i = 0; i < MaxRounds; i++)

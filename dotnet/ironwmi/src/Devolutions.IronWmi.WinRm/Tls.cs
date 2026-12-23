@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronWmi.WinRm;
 
@@ -27,7 +28,9 @@ internal static class Tls
             RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
                 Validate(sender, certificate, chain, errors, options, timeout),
         };
-        await stream.AuthenticateAsClientAsync(settings, timeout.Token).ConfigureAwait(false);
+
+        // Not as a user whom the application impersonates, to whom Windows may refuse TLS.
+        await ProcessUser.RunAsync(() => stream.AuthenticateAsClientAsync(settings, timeout.Token)).ConfigureAwait(false);
         return stream;
     }
 
@@ -58,7 +61,7 @@ internal static class Tls
 
         using (timeout.Pause())
         {
-            return callback(sender, certificate, chain, errors);
+            return ProcessUser.RunAsCaller(() => callback(sender, certificate, chain, errors));
         }
     }
 

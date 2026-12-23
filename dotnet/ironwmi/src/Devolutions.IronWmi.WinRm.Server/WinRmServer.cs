@@ -130,7 +130,9 @@ public sealed class WinRmServer
                 ServerCertificateContext = Options.Certificate,
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             };
-            await tls.AuthenticateAsServerAsync(settings, timeout.Token).ConfigureAwait(false);
+
+            // Not as a user whom the application impersonates, to whom Windows may refuse TLS.
+            await ProcessUser.RunAsync(() => tls.AuthenticateAsServerAsync(settings, timeout.Token)).ConfigureAwait(false);
             return tls;
         }
         catch (Exception e)
