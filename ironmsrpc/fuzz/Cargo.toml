@@ -22,10 +22,12 @@ ironmsrpc-connector = { path = "../crates/ironmsrpc-connector" }
 ironmsrpc-proxy = { path = "../crates/ironmsrpc-proxy", default-features = false }
 ironmsrpc-server = { path = "../crates/ironmsrpc-server", default-features = false }
 ironmsrpc-dcom = { path = "../crates/ironmsrpc-dcom" }
+ironmsrpc-dnsp = { path = "../crates/ironmsrpc-dnsp" }
 ironmsrpc-drsr = { path = "../crates/ironmsrpc-drsr" }
 ironmsrpc-dssp = { path = "../crates/ironmsrpc-dssp" }
 ironmsrpc-even = { path = "../crates/ironmsrpc-even" }
 ironmsrpc-even6 = { path = "../crates/ironmsrpc-even6" }
+ironmsrpc-gkdi = { path = "../crates/ironmsrpc-gkdi" }
 ironmsrpc-lsa = { path = "../crates/ironmsrpc-lsa" }
 ironmsrpc-nrpc = { path = "../crates/ironmsrpc-nrpc" }
 ironmsrpc-rprn = { path = "../crates/ironmsrpc-rprn" }

@@ -6,24 +6,25 @@ use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::password::{EncryptedPassword, UserPassword};
 use crate::stubs::{
-    AliasGeneralInformation, AliasInfoBuffer, AliasInfoUpdate, DomainInfoBuffer, Entry, EnumerationResponse,
-    GroupGeneralInformation, GroupInfoBuffer, GroupMembership, LookedUp, MAX_LOOKUP, OPNUM_ADD_MEMBER_TO_ALIAS,
-    OPNUM_ADD_MEMBER_TO_GROUP, OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_CREATE_ALIAS_IN_DOMAIN,
-    OPNUM_CREATE_GROUP_IN_DOMAIN, OPNUM_CREATE_USER2_IN_DOMAIN, OPNUM_DELETE_ALIAS, OPNUM_DELETE_GROUP,
-    OPNUM_DELETE_USER, OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER,
-    OPNUM_ENUMERATE_GROUPS_IN_DOMAIN, OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP,
-    OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS, OPNUM_GET_MEMBERS_IN_GROUP,
-    OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN, OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS,
-    OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER, OPNUM_QUERY_INFORMATION_ALIAS,
-    OPNUM_QUERY_INFORMATION_DOMAIN2, OPNUM_QUERY_INFORMATION_GROUP, OPNUM_QUERY_INFORMATION_USER2,
-    OPNUM_REMOVE_MEMBER_FROM_ALIAS, OPNUM_REMOVE_MEMBER_FROM_GROUP, OPNUM_SET_INFORMATION_ALIAS,
-    OPNUM_SET_INFORMATION_USER2, SAMR, UserAllInformation, UserInfoUpdate, add_member_to_group_stub, alias_member_stub,
-    connect_stub, create_alias_response, create_alias_stub, create_user2_response, create_user2_stub,
-    enumerate_domains_stub, enumerate_stub, enumerate_users_stub, get_alias_membership_response,
-    get_alias_membership_stub, get_groups_for_user_response, get_members_in_alias_response,
-    get_members_in_group_response, handle_response, handle_stub, lookup_domain_response, lookup_domain_stub,
-    lookup_ids_response, lookup_ids_stub, lookup_names_response, lookup_names_stub, open_account_stub,
-    open_domain_stub, open_user_stub, query_general_information_stub, query_information_alias_response,
+    AliasGeneralInformation, AliasInfoBuffer, AliasInfoUpdate, DisplayGroup, DisplayInfoBuffer,
+    DisplayInformationResponse, DisplayUser, DomainInfoBuffer, Entry, EnumerationResponse, GroupGeneralInformation,
+    GroupInfoBuffer, GroupMembership, LookedUp, MAX_LOOKUP, OPNUM_ADD_MEMBER_TO_ALIAS, OPNUM_ADD_MEMBER_TO_GROUP,
+    OPNUM_CLOSE_HANDLE, OPNUM_CONNECT, OPNUM_CREATE_ALIAS_IN_DOMAIN, OPNUM_CREATE_GROUP_IN_DOMAIN,
+    OPNUM_CREATE_USER2_IN_DOMAIN, OPNUM_DELETE_ALIAS, OPNUM_DELETE_GROUP, OPNUM_DELETE_USER,
+    OPNUM_ENUMERATE_ALIASES_IN_DOMAIN, OPNUM_ENUMERATE_DOMAINS_IN_SAM_SERVER, OPNUM_ENUMERATE_GROUPS_IN_DOMAIN,
+    OPNUM_ENUMERATE_USERS_IN_DOMAIN, OPNUM_GET_ALIAS_MEMBERSHIP, OPNUM_GET_GROUPS_FOR_USER, OPNUM_GET_MEMBERS_IN_ALIAS,
+    OPNUM_GET_MEMBERS_IN_GROUP, OPNUM_LOOKUP_DOMAIN_IN_SAM_SERVER, OPNUM_LOOKUP_IDS_IN_DOMAIN,
+    OPNUM_LOOKUP_NAMES_IN_DOMAIN, OPNUM_OPEN_ALIAS, OPNUM_OPEN_DOMAIN, OPNUM_OPEN_GROUP, OPNUM_OPEN_USER,
+    OPNUM_QUERY_DISPLAY_INFORMATION3, OPNUM_QUERY_INFORMATION_ALIAS, OPNUM_QUERY_INFORMATION_DOMAIN2,
+    OPNUM_QUERY_INFORMATION_GROUP, OPNUM_QUERY_INFORMATION_USER2, OPNUM_REMOVE_MEMBER_FROM_ALIAS,
+    OPNUM_REMOVE_MEMBER_FROM_GROUP, OPNUM_SET_INFORMATION_ALIAS, OPNUM_SET_INFORMATION_USER2, SAMR, UserAllInformation,
+    UserInfoUpdate, add_member_to_group_stub, alias_member_stub, connect_stub, create_alias_response,
+    create_alias_stub, create_user2_response, create_user2_stub, display_information_class, enumerate_domains_stub,
+    enumerate_stub, enumerate_users_stub, get_alias_membership_response, get_alias_membership_stub,
+    get_groups_for_user_response, get_members_in_alias_response, get_members_in_group_response, handle_response,
+    handle_stub, lookup_domain_response, lookup_domain_stub, lookup_ids_response, lookup_ids_stub,
+    lookup_names_response, lookup_names_stub, open_account_stub, open_domain_stub, open_user_stub,
+    query_display_information3_stub, query_general_information_stub, query_information_alias_response,
     query_information_domain2_response, query_information_domain2_stub, query_information_group_response,
     query_information_user2_response, query_information_user2_stub, remove_member_from_group_stub,
     set_information_alias_stub, set_information_user2_stub, status, status_response,
@@ -31,6 +32,12 @@ use crate::stubs::{
 
 /// How much an enumeration call asks for at once.
 const PREFERRED_LENGTH: u32 = 0x1_0000;
+
+/// How many accounts a page of display information may have.
+const DISPLAY_PAGE: u32 = 1000;
+
+/// Far more pages than a server has: one that sends more would never stop.
+const MAX_DISPLAY_PAGES: u32 = 1 << 20;
 
 /// A SAM client on a connection bound to [`SAMR`].
 #[derive(Debug)]
@@ -181,6 +188,43 @@ impl<T: Transport> SamClient<T> {
             |s, c| enumerate_stub(s, domain, c, PREFERRED_LENGTH),
         )
         .await
+    }
+
+    /// `SamrQueryDisplayInformation3` for the users of a domain, without the accounts of computers: their full names,
+    /// descriptions and account control, by name, with
+    /// [`DOMAIN_LIST_ACCOUNTS`](crate::access::DOMAIN_LIST_ACCOUNTS) access. Nothing is read until
+    /// [`DisplayPages::next_page`].
+    pub fn display_users(&self, domain: &ContextHandle) -> DisplayPages<'_, T, DisplayUser> {
+        DisplayPages {
+            client: self,
+            domain: *domain,
+            class: display_information_class::USER,
+            entries: |buffer| match buffer {
+                DisplayInfoBuffer::Users(users) => Some(users.buffer.unwrap_or_default()),
+                DisplayInfoBuffer::Groups(_) => None,
+            },
+            index_of: |user| user.index,
+            pages: 0,
+            next: Next::Page(0),
+        }
+    }
+
+    /// `SamrQueryDisplayInformation3` for the (global) groups of a domain with their descriptions, by name, with
+    /// [`DOMAIN_LIST_ACCOUNTS`](crate::access::DOMAIN_LIST_ACCOUNTS) access. Nothing is read until
+    /// [`DisplayPages::next_page`].
+    pub fn display_groups(&self, domain: &ContextHandle) -> DisplayPages<'_, T, DisplayGroup> {
+        DisplayPages {
+            client: self,
+            domain: *domain,
+            class: display_information_class::GROUP,
+            entries: |buffer| match buffer {
+                DisplayInfoBuffer::Groups(groups) => Some(groups.buffer.unwrap_or_default()),
+                DisplayInfoBuffer::Users(_) => None,
+            },
+            index_of: |group| group.index,
+            pages: 0,
+            next: Next::Page(0),
+        }
     }
 
     /// `SamrLookupNamesInDomain`: a RID and type for each name, in order; names that are not
@@ -508,5 +552,78 @@ impl<T: Transport> SamClient<T> {
             })
             .await?;
         check("SamrRemoveMemberFromGroup", status_response(syntax, &stub)?)
+    }
+}
+
+/// What the next call to [`DisplayPages::next_page`] does.
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    /// Reads the accounts after the one with this index.
+    Page(u32),
+    /// Fails: the server says that more follows, but would send the same page for ever.
+    Stuck,
+    End,
+}
+
+/// The accounts of a domain, page by page: see [`SamClient::display_users`] and [`SamClient::display_groups`].
+#[derive(Debug)]
+pub struct DisplayPages<'a, T: Transport, E> {
+    client: &'a SamClient<T>,
+    domain: ContextHandle,
+    class: u16,
+    entries: fn(DisplayInfoBuffer) -> Option<Vec<E>>,
+    index_of: fn(&E) -> u32,
+    pages: u32,
+    next: Next,
+}
+
+impl<T: Transport, E> DisplayPages<'_, T, E> {
+    /// The next page; `None` after the last one, or after an error.
+    pub async fn next_page(&mut self) -> Result<Option<Vec<E>>> {
+        const OPERATION: &str = "SamrQueryDisplayInformation3";
+        let index = match std::mem::replace(&mut self.next, Next::End) {
+            Next::Page(index) => index,
+            Next::Stuck => {
+                return Err(Error::Status {
+                    operation: OPERATION,
+                    status: status::MORE_ENTRIES,
+                });
+            }
+            Next::End => return Ok(None),
+        };
+        let (syntax, stub) = self
+            .client
+            .call(OPNUM_QUERY_DISPLAY_INFORMATION3, |s| {
+                query_display_information3_stub(s, &self.domain, self.class, index, DISPLAY_PAGE, PREFERRED_LENGTH)
+            })
+            .await?;
+        let response = DisplayInformationResponse::from_stub(syntax, &stub)?;
+        let has_more = match response.status {
+            status::NO_MORE_ENTRIES => return Ok(None),
+            status::MORE_ENTRIES => true,
+            status => {
+                check(OPERATION, status)?;
+                false
+            }
+        };
+        let entries = (self.entries)(response.buffer)
+            .ok_or_else(|| Error::Protocol(format!("{OPERATION} returned another kind of account")))?;
+        self.pages += 1;
+        if has_more {
+            self.next = match entries.last().map(self.index_of) {
+                Some(next) if next != index && self.pages < MAX_DISPLAY_PAGES => Next::Page(next),
+                _ => Next::Stuck,
+            };
+        }
+        Ok(Some(entries))
+    }
+
+    /// All the pages that are left, in one list.
+    pub async fn read_all(mut self) -> Result<Vec<E>> {
+        let mut all = Vec::new();
+        while let Some(page) = self.next_page().await? {
+            all.extend(page);
+        }
+        Ok(all)
     }
 }

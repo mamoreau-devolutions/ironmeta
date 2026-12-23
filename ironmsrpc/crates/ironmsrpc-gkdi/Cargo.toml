@@ -1,0 +1,29 @@
+[package]
+name = "ironmsrpc-gkdi"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-GKDI (group key distribution protocol): the messages, for servers and proxies on top of IronMSRPC"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "gkdi", "dpapi", "active-directory", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+
+[dev-dependencies]
+ironmsrpc-connector = { workspace = true }
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironmsrpc-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

@@ -2,9 +2,11 @@
 
 Part of the Print System Remote Protocol ([MS-RPRN], interface `winspool` v1.0, the `\PIPE\spoolss` named pipe)
 on top of IronMSRPC: `RpcEnumPrinters` (levels 1 and 2 parsed, any level raw), `RpcOpenPrinter`, `RpcGetPrinter`
-(level 2 parsed, any level raw), `RpcClosePrinter`, `RpcEnumPrinterDrivers` (level 2), `RpcEnumPorts` (level 1),
-and for jobs `RpcEnumJobs` (level 1), `RpcStartDocPrinter` and `RpcAbortPrinter`. The custom-marshaled
-`PRINTER_INFO` buffers are parsed by offset; device modes and security descriptors are left out.
+(level 2 parsed, any level raw), `RpcClosePrinter`, `RpcEnumPrinterDrivers` (levels 2 and 6: version, date and
+publisher), `RpcEnumPorts` (levels 1 and 2: monitor and description), and for jobs `RpcEnumJobs` (levels 1 and 4),
+`RpcGetJob` (level 4), `RpcStartDocPrinter` and `RpcAbortPrinter`. `RpcSetJob` and `RpcSetPrinter` only give commands:
+`control_job` pauses, resumes, restarts or deletes a job, and `control` pauses, resumes or purges a printer. The
+custom-marshaled `PRINTER_INFO` buffers are parsed by offset; device modes and security descriptors are left out.
 
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `PrintClient` makes the calls on an `ironmsrpc-tokio` connection. Use TCP (the endpoint mapper gives
@@ -22,5 +24,8 @@ for printer in print.enum_printers_detailed(enum_flags::LOCAL, None).await? {
     println!("{:?} on {:?} ({} jobs)", printer.printer_name, printer.port_name, printer.jobs);
 }
 ```
+
+`SPOOLSS_READS` and `SPOOLSS_ACTIONS` have the operations that read and those that act, for the policy of a proxy. The
+change notifications are among those that act: they have the server connect to a computer that the client names.
 
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/

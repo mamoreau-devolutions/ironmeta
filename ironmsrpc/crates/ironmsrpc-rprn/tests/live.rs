@@ -1,16 +1,35 @@
-//! Live, read-only tests against a Windows server. They do nothing unless `IRONMSRPC_TEST_SERVER`,
+//! Live tests against a Windows server. They only change the document that they start: they pause it, resume it and
+//! abort it. They do nothing unless `IRONMSRPC_TEST_SERVER`,
 //! `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set, and skip a server whose
 //! spooler does not listen. They use TCP: Windows only opens `\PIPE\spoolss` to remote clients when the
 //! "Allow Print Spooler to accept client connections" policy is on.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ironmsrpc_rprn::{DocInfo1, PrintClient, SPOOLSS, WideString, access, enum_flags, job_status};
+use ironmsrpc_ndr::ContextHandle;
+use ironmsrpc_rprn::{
+    DocInfo1, JobInfo4, PrintClient, SPOOLSS, WideString, access, enum_flags, job_control, job_status,
+};
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
-use ironmsrpc_tokio::{Error, epm, sspi_binder};
+use ironmsrpc_tokio::{Error, Transport, epm, sspi_binder};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+/// A job alone, the jobs of its printer, and the job paused, then resumed.
+async fn control_job<T: Transport>(
+    print: &PrintClient<T>,
+    printer: &ContextHandle,
+    job_id: u32,
+) -> Result<(JobInfo4, Vec<JobInfo4>, JobInfo4, JobInfo4), Error> {
+    let job = print.get_job(printer, job_id).await?;
+    let jobs = print.enum_job_details(printer, 0, 100).await?;
+    print.control_job(printer, job_id, job_control::PAUSE).await?;
+    let paused = print.get_job(printer, job_id).await?;
+    print.control_job(printer, job_id, job_control::RESUME).await?;
+    let resumed = print.get_job(printer, job_id).await?;
+    Ok((job, jobs, paused, resumed))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -71,7 +90,10 @@ async fn printers_over_tcp() {
         };
         let started = print.start_doc(&handle, &doc).await;
         let jobs = print.enum_jobs(&handle, 0, 100).await;
-        if started.is_ok() {
+        // What fails is only told once the document is aborted.
+        let mut controlled = None;
+        if let Ok(job_id) = started {
+            controlled = Some(control_job(&print, &handle, job_id).await);
             print.abort(&handle).await.expect("RpcAbortPrinter");
         }
         let after = print.enum_jobs(&handle, 0, 100).await;
@@ -88,6 +110,16 @@ async fn printers_over_tcp() {
                 assert_eq!(job.document.as_deref(), Some(document.as_str()));
                 assert_eq!(job.printer_name.as_deref(), Some(name));
                 assert!(job.submitted.year >= 2024, "{job:?}");
+
+                // The same job at level 4, alone and in the list.
+                let (details, all, paused, resumed) = controlled.expect("a started job").expect("control the job");
+                assert_eq!(
+                    (details.job_id, details.document.as_deref(), details.submitted),
+                    (job_id, Some(document.as_str()), job.submitted)
+                );
+                assert!(all.iter().any(|j| j.job_id == job_id && j.document == details.document));
+                assert_ne!(paused.status & job_status::PAUSED, 0, "{paused:?}");
+                assert_eq!(resumed.status & job_status::PAUSED, 0, "{resumed:?}");
                 let after = after.expect("RpcEnumJobs after abort");
                 assert!(
                     after
@@ -115,6 +147,31 @@ async fn printers_over_tcp() {
             .iter()
             .all(|d| d.environment.is_some() && d.driver_path.is_some()),
         "{drivers:?}"
+    );
+
+    // The same ones with their details.
+    let details = print.enum_printer_driver_details(None).await.expect("driver details");
+    assert!(
+        drivers
+            .iter()
+            .map(|d| (&d.name, d.version))
+            .eq(details.iter().map(|d| (&d.name, d.version))),
+        "{details:?}"
+    );
+    assert!(
+        details
+            .iter()
+            .any(|d| d.date != 0 && d.driver_version[0] > 0 && d.provider.is_some()),
+        "{details:?}"
+    );
+    let port_details = print.enum_port_details().await.expect("port details");
+    assert!(
+        ports.iter().eq(port_details.iter().filter_map(|p| p.name.as_ref())),
+        "{port_details:?}"
+    );
+    assert!(
+        port_details.iter().any(|p| p.monitor_name.is_some()),
+        "{port_details:?}"
     );
 
     // The print server itself.

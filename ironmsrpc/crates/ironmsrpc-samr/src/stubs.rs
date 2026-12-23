@@ -56,6 +56,7 @@ pub const OPNUM_CREATE_GROUP_IN_DOMAIN: u16 = 10;
 pub const OPNUM_ADD_MEMBER_TO_GROUP: u16 = 22;
 pub const OPNUM_DELETE_GROUP: u16 = 23;
 pub const OPNUM_REMOVE_MEMBER_FROM_GROUP: u16 = 24;
+pub const OPNUM_QUERY_DISPLAY_INFORMATION3: u16 = 51;
 
 /// The `samr` methods that only read ([MS-SAMR] 3.1.5): the connects, opens and `SamrCloseHandle`, the
 /// enumerations, lookups, queries (`SamrQuerySecurityObject` included) and membership reads, the display
@@ -167,6 +168,8 @@ pub mod status {
     pub const SUCCESS: u32 = 0;
     /// More entries follow from the enumeration context.
     pub const MORE_ENTRIES: u32 = 0x0000_0105;
+    /// Nothing follows the last account that was read.
+    pub const NO_MORE_ENTRIES: u32 = 0x8000_001A;
     pub const ACCESS_DENIED: u32 = 0xC000_0022;
     pub const NO_SUCH_DOMAIN: u32 = 0xC000_00DF;
     /// Some names or RIDs were not found.
@@ -1065,4 +1068,125 @@ pub fn set_information_alias_stub(
     e.write_value(&NdrEnum(class))?;
     e.write_value(update)?;
     Ok(e.into_inner())
+}
+
+/// `DOMAIN_DISPLAY_INFORMATION` values this crate decodes.
+pub mod display_information_class {
+    pub const USER: u16 = 1;
+    pub const GROUP: u16 = 3;
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_DISPLAY_USER`: what a list of user accounts shows of one.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DisplayUser {
+        /// Where the enumeration goes on after this account.
+        pub index: u32,
+        pub rid: u32,
+        /// [`user_account_control`] bits.
+        pub account_control: u32,
+        pub name: RpcUnicodeString,
+        /// The description.
+        pub admin_comment: RpcUnicodeString,
+        pub full_name: RpcUnicodeString,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_DISPLAY_GROUP`: what a list of (global) groups shows of one.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DisplayGroup {
+        /// Where the enumeration goes on after this group.
+        pub index: u32,
+        pub rid: u32,
+        /// [`se_group`] attributes.
+        pub attributes: u32,
+        pub name: RpcUnicodeString,
+        /// The description.
+        pub admin_comment: RpcUnicodeString,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_DISPLAY_USER_BUFFER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DisplayUserBuffer {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<DisplayUser>>,
+    }
+}
+
+ndr_struct! {
+    /// `SAMPR_DOMAIN_DISPLAY_GROUP_BUFFER`.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct DisplayGroupBuffer {
+        pub entries_read: u32,
+        pub buffer: Option<Vec<DisplayGroup>>,
+    }
+}
+
+ndr_union! {
+    /// The arms of `SAMPR_DISPLAY_INFO_BUFFER` this crate decodes.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum DisplayInfoBuffer: NdrEnum {
+        1 => Users(DisplayUserBuffer),
+        3 => Groups(DisplayGroupBuffer),
+    }
+}
+
+impl Default for DisplayInfoBuffer {
+    fn default() -> Self {
+        Self::Users(DisplayUserBuffer::default())
+    }
+}
+
+/// `SamrQueryDisplayInformation3` request for a [`display_information_class`]: up to `entry_count` accounts in the
+/// order of their names, after the one with that `index` (0 for the first ones).
+pub fn query_display_information3_stub(
+    syntax: NdrSyntax,
+    domain: &ContextHandle,
+    class: u16,
+    index: u32,
+    entry_count: u32,
+    max_length: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(domain)?;
+    e.write_value(&NdrEnum(class))?;
+    e.write_value(&index)?;
+    e.write_value(&entry_count)?;
+    e.write_value(&max_length)?;
+    Ok(e.into_inner())
+}
+
+/// The response of `SamrQueryDisplayInformation3`. The server estimates both totals, which are in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisplayInformationResponse {
+    pub total_available: u32,
+    pub total_returned: u32,
+    pub buffer: DisplayInfoBuffer,
+    /// The NTSTATUS: [`status::MORE_ENTRIES`] when others follow.
+    pub status: u32,
+}
+
+impl DisplayInformationResponse {
+    pub fn from_stub(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<Self> {
+        let mut d = NdrDecoder::new(syntax, stub);
+        Ok(Self {
+            total_available: d.read_value()?,
+            total_returned: d.read_value()?,
+            buffer: d.read_value()?,
+            status: d.read_value()?,
+        })
+    }
+
+    /// The stub data, for a server.
+    pub fn to_stub(&self, syntax: NdrSyntax) -> EncodeResult<Vec<u8>> {
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&self.total_available)?;
+        e.write_value(&self.total_returned)?;
+        e.write_value(&self.buffer)?;
+        e.write_value(&self.status)?;
+        Ok(e.into_inner())
+    }
 }

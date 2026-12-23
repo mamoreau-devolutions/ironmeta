@@ -1,0 +1,35 @@
+[package]
+name = "ironmsrpc-dnsp"
+version = "0.1.0"
+readme = "README.md"
+description = "MS-DNSP (DNS server management protocol): zones, records and trust anchors on top of IronMSRPC"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["msrpc", "dnsp", "dns", "zones", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+# `DnsClient`: the calls on an `ironmsrpc-tokio` connection.
+tokio = ["dep:ironmsrpc-tokio"]
+
+[dependencies]
+ironmsrpc-core = { workspace = true } # public
+ironmsrpc-ndr = { workspace = true } # public
+ironmsrpc-pdu = { workspace = true } # public
+ironmsrpc-tokio = { workspace = true, optional = true } # public
+
+[dev-dependencies]
+ironmsrpc-connector = { workspace = true }
+ironmsrpc-server = { workspace = true, features = ["tokio"] }
+ironmsrpc-tokio = { workspace = true, features = ["smb"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

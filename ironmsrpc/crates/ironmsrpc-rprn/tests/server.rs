@@ -14,8 +14,10 @@ use ironmsrpc_ndr::{ContextHandle, NdrDecoder, NdrEncoder, NdrSyntax, WideString
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_rprn::{
     DevModeContainer, DocInfo1, ENVIRONMENT_X64, OPNUM_ABORT_PRINTER, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_JOBS,
-    OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER,
-    OPNUM_START_DOC_PRINTER, PrintClient, SPOOLSS, SystemTime, access, attributes, enum_flags, error, job_status,
+    OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_JOB, OPNUM_GET_PRINTER,
+    OPNUM_OPEN_PRINTER, OPNUM_SET_JOB, OPNUM_SET_PRINTER, OPNUM_START_DOC_PRINTER, PortInfo2, PrintClient, SPOOLSS,
+    SystemTime, access, attributes, enum_flags, error, job_control, job_status, port_type, printer_control,
+    printer_status,
 };
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, sspi_binder};
@@ -83,6 +85,8 @@ struct Printer {
     location: &'static str,
     comment: &'static str,
     attributes: u32,
+    /// [`printer_status`] bits.
+    status: u32,
     jobs: Vec<Job>,
 }
 
@@ -194,6 +198,26 @@ fn enumeration(e: &mut NdrEncoder, flat: Flat, count: usize, offered: u32) {
     .unwrap();
 }
 
+/// The response of a query for one structure: buffer, needed and the Win32 error.
+fn structure(e: &mut NdrEncoder, flat: Result<Flat, u32>, offered: u32) {
+    let status = match flat {
+        Ok(flat) => {
+            if sized(e, flat.buffer, offered) {
+                error::SUCCESS
+            } else {
+                error::INSUFFICIENT_BUFFER
+            }
+        }
+        Err(status) => {
+            e.write_value(&(offered > 0).then(|| vec![0u8; offered as usize]))
+                .unwrap();
+            e.write_value(&0u32).unwrap();
+            status
+        }
+    };
+    e.write_value(&status).unwrap();
+}
+
 /// An enumeration that fails before building anything.
 fn enumeration_error(e: &mut NdrEncoder, offered: u32, status: u32) {
     e.write_value(&(offered > 0).then(|| vec![0u8; offered as usize]))
@@ -212,6 +236,7 @@ fn printer(name: &'static str, share: Option<&'static str>, port: &'static str, 
         location: "Floor 2",
         comment: "",
         attributes: attributes::QUEUED | attributes::LOCAL,
+        status: 0,
         jobs: Vec::new(),
     }
 }
@@ -221,6 +246,7 @@ impl Spooler {
         let mut office = printer("Office", Some("office"), "10.0.0.50", "HP Universal Printing PCL 6");
         office.attributes |= attributes::SHARED | attributes::DEFAULT;
         office.comment = "Color laser, second floor";
+        office.status = printer_status::TONER_LOW;
         office.jobs = vec![
             job(2, "alice", "Quarterly report.docx", job_status::PRINTING, 12),
             job(3, "bob", "Boarding pass.pdf", job_status::PAUSED, 1),
@@ -273,12 +299,97 @@ impl Spooler {
                     flat.string(i, 40, Some("RAW"));
                     flat.u32(i, 52, p.attributes);
                     flat.u32(i, 56, 1);
+                    flat.u32(i, 72, p.status);
                     flat.u32(i, 76, u32::try_from(p.jobs.len()).unwrap());
                 }
                 Some(flat)
             }
             _ => None,
         }
+    }
+
+    /// Jobs, with their positions in the queue from 0.
+    fn job_info(printer: &Printer, level: u32, jobs: &[(usize, &Job)]) -> Flat {
+        let is_detailed = level == 4;
+        let mut flat = Flat::new(jobs.len(), if is_detailed { 108 } else { 64 });
+        for (i, &(position, job)) in jobs.iter().enumerate() {
+            let position = u32::try_from(position + 1).unwrap();
+            flat.u32(i, 0, job.id);
+            flat.string(i, 4, Some(printer.name));
+            flat.string(i, 8, Some("\\\\LAPTOP-7"));
+            flat.string(i, 12, Some(&job.user));
+            flat.string(i, 16, Some(&job.document));
+            let submitted = if is_detailed {
+                flat.string(i, 24, Some(&job.datatype));
+                flat.string(i, 36, Some(printer.driver));
+                flat.u32(i, 52, job.status);
+                flat.u32(i, 60, position);
+                flat.u32(i, 76, job.id);
+                flat.u32(i, 104, 1);
+                80
+            } else {
+                flat.string(i, 20, Some(&job.datatype));
+                flat.u32(i, 28, job.status);
+                flat.u32(i, 32, 1);
+                flat.u32(i, 36, position);
+                flat.u32(i, 40, job.pages);
+                48
+            };
+            let time = [
+                SUBMITTED.year,
+                SUBMITTED.month,
+                SUBMITTED.day_of_week,
+                SUBMITTED.day,
+                SUBMITTED.hour,
+                SUBMITTED.minute,
+                SUBMITTED.second,
+                SUBMITTED.milliseconds,
+            ];
+            for (n, word) in time.into_iter().enumerate() {
+                flat.u16(i, submitted + 2 * n, word);
+            }
+        }
+        flat
+    }
+
+    /// `RpcSetJob`: the Win32 error.
+    fn set_job(state: &mut State, handle: &ContextHandle, id: u32, command: u32) -> u32 {
+        let Some(printer) = state.handles.get(&handle.uuid).and_then(|open| open.printer) else {
+            return INVALID_HANDLE;
+        };
+        let jobs = &mut state.printers[printer].jobs;
+        let Some(index) = jobs.iter().position(|j| j.id == id) else {
+            return error::INVALID_PARAMETER;
+        };
+        match command {
+            job_control::CANCEL | job_control::DELETE => {
+                jobs.remove(index);
+            }
+            job_control::PAUSE => jobs[index].status = job_status::PAUSED,
+            _ => jobs[index].status = 0,
+        }
+        error::SUCCESS
+    }
+
+    /// `RpcSetPrinter`: the Win32 error.
+    fn set_printer(state: &mut State, handle: &ContextHandle, command: u32) -> u32 {
+        let Some(open) = state.handles.get(&handle.uuid) else {
+            return INVALID_HANDLE;
+        };
+        let Some(printer) = open.printer else {
+            return INVALID_HANDLE;
+        };
+        if open.access & access::PRINTER_ACCESS_ADMINISTER == 0 {
+            return error::ACCESS_DENIED;
+        }
+        let printer = &mut state.printers[printer];
+        match command {
+            printer_control::PAUSE => printer.status |= printer_status::PAUSED,
+            printer_control::RESUME => printer.status &= !printer_status::PAUSED,
+            printer_control::PURGE => printer.jobs.clear(),
+            _ => return error::INVALID_PARAMETER,
+        }
+        error::SUCCESS
     }
 
     fn open(&self, state: &mut State, printer: Option<usize>, access: u32) -> ContextHandle {
@@ -328,12 +439,12 @@ impl Spooler {
                     .iter()
                     .filter(|d| d.environment.eq_ignore_ascii_case(&environment))
                     .collect();
-                if level != 2 {
+                if level != 2 && level != 6 {
                     enumeration_error(&mut e, offered, INVALID_LEVEL);
                 } else if drivers.is_empty() {
                     enumeration_error(&mut e, offered, INVALID_ENVIRONMENT);
                 } else {
-                    let mut flat = Flat::new(drivers.len(), 24);
+                    let mut flat = Flat::new(drivers.len(), if level == 6 { 80 } else { 24 });
                     for (i, driver) in drivers.iter().enumerate() {
                         let directory = format!("C:\\Windows\\System32\\spool\\DRIVERS\\{}\\3\\", driver.environment);
                         flat.u32(i, 0, driver.version);
@@ -342,6 +453,11 @@ impl Spooler {
                         flat.string(i, 12, Some(&format!("{directory}unidrv.dll")));
                         flat.string(i, 16, Some(&format!("{directory}{}.gpd", driver.name.len())));
                         flat.string(i, 20, Some(&format!("{directory}unidrvui.dll")));
+                        if level == 6 {
+                            flat.u32(i, 56, 0x0003_0004);
+                            flat.u32(i, 60, 0x0001_0002);
+                            flat.string(i, 76, Some("Contoso"));
+                        }
                     }
                     enumeration(&mut e, flat, drivers.len(), offered);
                 }
@@ -357,10 +473,15 @@ impl Spooler {
                     e.write_value(&u32::MAX).unwrap();
                     e.write_value(&0u32).unwrap();
                     e.write_value(&error::INSUFFICIENT_BUFFER).unwrap();
-                } else if level == 1 {
-                    let mut flat = Flat::new(PORTS.len(), 4);
+                } else if level == 1 || level == 2 {
+                    let mut flat = Flat::new(PORTS.len(), if level == 2 { 20 } else { 4 });
                     for (i, port) in PORTS.iter().enumerate() {
                         flat.string(i, 0, Some(port));
+                    }
+                    if level == 2 {
+                        flat.string(3, 4, Some("Standard TCP/IP Port"));
+                        flat.string(3, 8, Some("Office floor 2"));
+                        flat.u32(3, 12, port_type::WRITE | port_type::NET_ATTACHED);
                     }
                     enumeration(&mut e, flat, PORTS.len(), offered);
                 } else {
@@ -409,23 +530,38 @@ impl Spooler {
                     Some(Some(p)) => Self::printer_info(&state, level, &[p]).ok_or(INVALID_LEVEL),
                     _ => Err(INVALID_HANDLE),
                 };
-                match flat {
-                    Ok(flat) => {
-                        let fits = sized(&mut e, flat.buffer, offered);
-                        e.write_value(&if fits {
-                            error::SUCCESS
-                        } else {
-                            error::INSUFFICIENT_BUFFER
-                        })
-                        .unwrap();
-                    }
-                    Err(status) => {
-                        e.write_value(&(offered > 0).then(|| vec![0u8; offered as usize]))
-                            .unwrap();
-                        e.write_value(&0u32).unwrap();
-                        e.write_value(&status).unwrap();
-                    }
-                }
+                structure(&mut e, flat, offered);
+            }
+            OPNUM_GET_JOB => {
+                let handle: ContextHandle = d.read_value()?;
+                let id: u32 = d.read_value()?;
+                let level: u32 = d.read_value()?;
+                let _buffer: Option<Vec<u8>> = d.read_value()?;
+                let offered: u32 = d.read_value()?;
+                let printer = state.handles.get(&handle.uuid).and_then(|open| open.printer);
+                let flat = printer.ok_or(INVALID_HANDLE).and_then(|p| {
+                    let printer = &state.printers[p];
+                    let job = printer.jobs.iter().enumerate().find(|(_, j)| j.id == id);
+                    let job = job.ok_or(error::INVALID_PARAMETER)?;
+                    Ok(Self::job_info(printer, level, &[job]))
+                });
+                structure(&mut e, flat, offered);
+            }
+            // A command is what a request ends with, after settings that are all null here.
+            OPNUM_SET_JOB => {
+                let handle: ContextHandle = d.read_value()?;
+                let id: u32 = d.read_value()?;
+                let settings: Option<u32> = d.read_value()?;
+                assert_eq!(settings, None);
+                let status = Self::set_job(&mut state, &handle, id, d.read_value()?);
+                e.write_value(&status).unwrap();
+            }
+            OPNUM_SET_PRINTER => {
+                let handle: ContextHandle = d.read_value()?;
+                let (settings, command) = stub[20..].split_last_chunk::<4>().unwrap();
+                assert!(settings.iter().all(|b| *b == 0));
+                let status = Self::set_printer(&mut state, &handle, u32::from_le_bytes(*command));
+                e.write_value(&status).unwrap();
             }
             OPNUM_CLOSE_PRINTER => {
                 let handle: ContextHandle = d.read_value()?;
@@ -445,7 +581,7 @@ impl Spooler {
                 let printer = state.handles.get(&handle.uuid).and_then(|open| open.printer);
                 match (printer, level) {
                     (None, _) => enumeration_error(&mut e, offered, INVALID_HANDLE),
-                    (Some(_), level) if level != 1 => enumeration_error(&mut e, offered, INVALID_LEVEL),
+                    (Some(_), level) if level != 1 && level != 4 => enumeration_error(&mut e, offered, INVALID_LEVEL),
                     (Some(p), _) => {
                         let printer = &state.printers[p];
                         let jobs: Vec<(usize, &Job)> = printer
@@ -455,32 +591,7 @@ impl Spooler {
                             .skip(first as usize)
                             .take(count as usize)
                             .collect();
-                        let mut flat = Flat::new(jobs.len(), 64);
-                        for (i, &(position, job)) in jobs.iter().enumerate() {
-                            flat.u32(i, 0, job.id);
-                            flat.string(i, 4, Some(printer.name));
-                            flat.string(i, 8, Some("\\\\LAPTOP-7"));
-                            flat.string(i, 12, Some(&job.user));
-                            flat.string(i, 16, Some(&job.document));
-                            flat.string(i, 20, Some(&job.datatype));
-                            flat.u32(i, 28, job.status);
-                            flat.u32(i, 32, 1);
-                            flat.u32(i, 36, u32::try_from(position + 1).unwrap());
-                            flat.u32(i, 40, job.pages);
-                            let time = [
-                                SUBMITTED.year,
-                                SUBMITTED.month,
-                                SUBMITTED.day_of_week,
-                                SUBMITTED.day,
-                                SUBMITTED.hour,
-                                SUBMITTED.minute,
-                                SUBMITTED.second,
-                                SUBMITTED.milliseconds,
-                            ];
-                            for (n, word) in time.into_iter().enumerate() {
-                                flat.u16(i, 48 + 2 * n, word);
-                            }
-                        }
+                        let flat = Self::job_info(printer, level, &jobs);
                         let returned = jobs.len();
                         enumeration(&mut e, flat, returned, offered);
                     }
@@ -560,6 +671,9 @@ const KNOWN: &[u16] = &[
     OPNUM_GET_PRINTER,
     OPNUM_CLOSE_PRINTER,
     OPNUM_ENUM_JOBS,
+    OPNUM_GET_JOB,
+    OPNUM_SET_JOB,
+    OPNUM_SET_PRINTER,
     OPNUM_START_DOC_PRINTER,
     OPNUM_ABORT_PRINTER,
 ];
@@ -635,7 +749,33 @@ async fn exercise<T: Transport>(client: &PrintClient<T>, spooler: &Spooler) {
     let arm = client.enum_printer_drivers(Some("Windows ARM64")).await;
     assert_eq!(status_of(arm.unwrap_err()), INVALID_ENVIRONMENT);
 
+    // With more about each.
+    let details = client.enum_printer_driver_details(None).await.unwrap();
+    let names: Vec<_> = details
+        .iter()
+        .map(|d| (d.name.as_deref().unwrap(), d.version))
+        .collect();
+    assert_eq!(names, drivers);
+    for driver in &details {
+        assert_eq!(
+            (driver.provider.as_deref(), driver.driver_version),
+            (Some("Contoso"), [1, 2, 3, 4])
+        );
+    }
+    let arm = client.enum_printer_driver_details(Some("Windows ARM64")).await;
+    assert_eq!(status_of(arm.unwrap_err()), INVALID_ENVIRONMENT);
+
     assert_eq!(client.enum_ports().await.unwrap(), PORTS);
+    let ports = client.enum_port_details().await.unwrap();
+    let names: Vec<_> = ports.iter().map(|p| p.name.as_deref().unwrap()).collect();
+    assert_eq!(names, PORTS);
+    let office_port = PortInfo2 {
+        name: Some("10.0.0.50".into()),
+        monitor_name: Some("Standard TCP/IP Port".into()),
+        description: Some("Office floor 2".into()),
+        types: port_type::WRITE | port_type::NET_ATTACHED,
+    };
+    assert_eq!(ports.last(), Some(&office_port));
     // The client would send a buffer of the size a server asks for: 4 GiB here.
     spooler.greedy.store(true, Ordering::Relaxed);
     assert!(matches!(client.enum_ports().await, Err(Error::Protocol(_))));
@@ -721,23 +861,96 @@ async fn exercise<T: Transport>(client: &PrintClient<T>, spooler: &Spooler) {
     }
 }
 
+/// The jobs of the printer, by ID.
+async fn job_ids<T: Transport>(client: &PrintClient<T>, printer: &ContextHandle) -> Vec<u32> {
+    let jobs = client.enum_jobs(printer, 0, u32::MAX).await.unwrap();
+    jobs.iter().map(|j| j.job_id).collect()
+}
+
+async fn exercise_control<T: Transport>(client: &PrintClient<T>, spooler: &Spooler) {
+    let office = client
+        .open_printer(Some("\\\\TESTSERVER\\Office"), access::PRINTER_ACCESS_ADMINISTER)
+        .await
+        .unwrap();
+    let jobs = client.enum_job_details(&office, 0, u32::MAX).await.unwrap();
+    assert_eq!(jobs.iter().map(|j| j.job_id).collect::<Vec<_>>(), [2, 3, 5]);
+    let bob = &jobs[1];
+    assert_eq!(client.enum_job_details(&office, 1, 1).await.unwrap(), jobs[1..2]);
+    assert_eq!(client.get_job(&office, 3).await.unwrap(), *bob);
+    assert_eq!(
+        (bob.user_name.as_deref(), bob.driver_name.as_deref()),
+        (Some("bob"), Some("HP Universal Printing PCL 6"))
+    );
+    assert_eq!((bob.size, bob.submitted), (0x1_0000_0003, SUBMITTED));
+    let missing = client.get_job(&office, 99).await.unwrap_err();
+    assert_eq!(status_of(missing), error::INVALID_PARAMETER);
+
+    // A job.
+    for (command, status) in [(job_control::RESUME, 0), (job_control::PAUSE, job_status::PAUSED)] {
+        client.control_job(&office, 3, command).await.unwrap();
+        assert_eq!(client.get_job(&office, 3).await.unwrap().status, status);
+    }
+    client.control_job(&office, 3, job_control::DELETE).await.unwrap();
+    let gone = client.control_job(&office, 3, job_control::RESTART).await;
+    assert_eq!(status_of(gone.unwrap_err()), error::INVALID_PARAMETER);
+    assert_eq!(job_ids(client, &office).await, [2, 5]);
+
+    // The printer.
+    client.control(&office, printer_control::PAUSE).await.unwrap();
+    assert_eq!(
+        client.get_printer(&office).await.unwrap().status,
+        printer_status::PAUSED | printer_status::TONER_LOW
+    );
+    client.control(&office, printer_control::RESUME).await.unwrap();
+    assert_eq!(
+        client.get_printer(&office).await.unwrap().status,
+        printer_status::TONER_LOW
+    );
+    client.control(&office, printer_control::PURGE).await.unwrap();
+    assert!(job_ids(client, &office).await.is_empty());
+    client.close(&office).await.unwrap();
+
+    let user = client
+        .open_printer(Some("\\\\TESTSERVER\\Office"), access::PRINTER_ACCESS_USE)
+        .await
+        .unwrap();
+    let denied = client.control(&user, printer_control::PAUSE).await;
+    assert_eq!(status_of(denied.unwrap_err()), error::ACCESS_DENIED);
+    client.close(&user).await.unwrap();
+    assert_eq!(spooler.open_handles(), 0);
+}
+
+/// With NTLM and packet privacy, as Windows wants.
+async fn connect(spooler: &Arc<Spooler>, ndr64: bool) -> PrintClient<StreamTransport<DuplexStream>> {
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    let services = Services::new(vec![Arc::clone(spooler) as Arc<dyn Service>]);
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    let bind = BindConfig::new(vec![SPOOLSS])
+        .with_ndr64(ndr64)
+        .with_auth_level(AuthLevel::PKT_PRIVACY);
+    let binder = sspi_binder(bind, &credentials, "host/testserver").unwrap();
+    let transport = Server::new(services, config).connect_in_memory();
+    PrintClient::new(RpcClient::bind(transport, binder).await.unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn printers_drivers_ports_and_jobs() {
     let spooler = Arc::new(Spooler::new());
-    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
-    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let services = Services::new(vec![Arc::clone(&spooler) as Arc<dyn Service>]);
-    let server = Server::new(services, config);
     for ndr64 in [false, true] {
-        let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
-        credentials.package = AuthPackage::Ntlm;
-        let config = BindConfig::new(vec![SPOOLSS])
-            .with_ndr64(ndr64)
-            .with_auth_level(AuthLevel::PKT_PRIVACY);
-        let binder = sspi_binder(config, &credentials, "host/testserver").unwrap();
-        let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.unwrap();
-        let client = PrintClient::new(rpc);
+        let client = connect(&spooler, ndr64).await;
         exercise(&client, &spooler).await;
+        client.into_rpc().close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn controls_printers_and_jobs() {
+    for ndr64 in [false, true] {
+        let spooler = Arc::new(Spooler::new());
+        let client = connect(&spooler, ndr64).await;
+        exercise_control(&client, &spooler).await;
         client.into_rpc().close().await.unwrap();
     }
 }
@@ -795,4 +1008,17 @@ async fn a_server_that_always_wants_more() {
         .expect("the client gives up");
     assert_eq!(status_of(error.unwrap_err()), error::INSUFFICIENT_BUFFER);
     assert!(service.calls.load(Ordering::Relaxed) < 30);
+}
+
+/// A server that succeeds without a structure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_without_its_structure() {
+    let (client, _) = scripted(|_, e| {
+        e.write_value(&None::<Vec<u8>>).unwrap();
+        e.write_value(&0u32).unwrap();
+        e.write_value(&error::SUCCESS).unwrap();
+    })
+    .await;
+    let job = client.get_job(&ContextHandle::default(), 1).await;
+    assert!(matches!(job, Err(Error::Decode(_))), "{job:?}");
 }

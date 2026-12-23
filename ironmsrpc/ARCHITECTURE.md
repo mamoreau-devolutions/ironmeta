@@ -279,15 +279,19 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
 
 ## Interface crates
 
-The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-even6`, `-tsch`,
-`-drsr`, `-dssp`, `-tsts`, `-rprn`, `-rsp`) follow one pattern. A `stubs` module holds the interface's `SyntaxId`, pipe
-name, opnums and constants, the `ndr_struct!`/`ndr_union!` types of the IDL, and for each method a request
-function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes each `[in]` parameter with
-`NdrEncoder::write_value`, and a response function that reads each `[out]` parameter and the return value with
-`NdrDecoder::read_value`. Top-level `[ref]` pointers are written as their referent, `[unique]` ones as `Option`.
-A client type behind the `tokio` feature wraps an `RpcClient`, picks the syntax of the bound context, turns
-non-zero statuses into `Error::Status` and follows enumeration contexts. Types shared by interfaces, such as
-`ContextHandle` and `RpcSid`, live in `ironmsrpc-ndr`.
+The interface crates (`ironmsrpc-scmr`, `-samr`, `-lsa`, `-srvs`, `-wkst`, `-rrp`, `-nrpc`, `-even`, `-even6`,
+`-tsch`, `-drsr`, `-dssp`, `-tsts`, `-rprn`, `-rsp`, `-dnsp`, and `-gkdi` without a client) follow one pattern. A
+`stubs` module holds the interface's `SyntaxId`, pipe name, opnums and constants, the `ndr_struct!`/`ndr_union!`
+types of the IDL, and for each method a request function `fn(NdrSyntax, ...) -> EncodeResult<Vec<u8>>` that writes
+each `[in]` parameter with `NdrEncoder::write_value`, and a response function that reads each `[out]` parameter and
+the return value with `NdrDecoder::read_value`. Top-level `[ref]` pointers are written as their referent,
+`[unique]` ones as `Option`. A client type behind the `tokio` feature wraps an `RpcClient`, picks the syntax of the
+bound context, turns non-zero statuses into `Error::Status` and follows enumeration contexts. Types shared by
+interfaces, such as `ContextHandle` and `RpcSid`, live in `ironmsrpc-ndr`.
+
+`ironmsrpc-dnsp` has a type for each request and response instead, as `ironmsrpc-tsts` does, and a second format under
+NDR: `R_DnssrvEnumRecords2` answers with a byte buffer of packed nodes and records (`records`). A record whose data does
+not have the layout of its type is kept as bytes, because deleting it takes the bytes that were read.
 
 Windows quirks the interface crates handle: `winreg` takes `RRP_UNICODE_STRING`s whose length counts the
 terminator, and its pipe is unavailable until RemoteRegistry starts on demand; `eventlog` refuses calls on an

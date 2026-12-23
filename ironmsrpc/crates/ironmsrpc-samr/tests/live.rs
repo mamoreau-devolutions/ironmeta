@@ -1,13 +1,15 @@
 //! Live tests against a Windows server over the `samr` named pipe. They do nothing unless
 //! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` (`DOMAIN\user`) and `IRONMSRPC_TEST_PASSWORD` are set. One
 //! creates a disabled account `irt<pid>` in the server's account domain (the domain, on a domain controller) and
-//! deletes it.
+//! deletes it. The others only read.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ironmsrpc_lsa::{LSARPC, LsaClient};
 use ironmsrpc_samr::{
-    AliasInfoUpdate, DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR, SamClient,
-    UserInfoUpdate, access, account, domain_information_class, rid, se_group, sid_type, status, user_account_control,
+    AccountKinds, AliasInfoUpdate, DomainInfoBuffer, PIPE, RID_ADMINISTRATOR, RID_DOMAIN_USERS, RpcUnicodeString, SAMR,
+    SamClient, UserInfoUpdate, access, account, domain_information_class, rid, se_group, sid_type, status,
+    user_account_control,
 };
 use ironmsrpc_tokio::connector::{BindConfig, Binder};
 use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, smb};
@@ -16,8 +18,8 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-/// A samr client over the `samr` pipe of the configured server, and the configured user name.
-async fn connect() -> Option<(SamClient<PipeTransport>, String)> {
+/// The `IPC$` share of the configured server, and the configured user name.
+async fn connect_ipc() -> Option<(smb::Tree, String)> {
     let (Some(server), Some(user), Some(password)) = (
         env("IRONMSRPC_TEST_SERVER"),
         env("IRONMSRPC_TEST_USER"),
@@ -32,10 +34,19 @@ async fn connect() -> Option<(SamClient<PipeTransport>, String)> {
         .authenticate(&smb::Credentials::new(user.clone(), password))
         .await
         .expect("SMB session");
-    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    Some((session.tree_connect("IPC$").await.expect("IPC$"), user))
+}
+
+/// A samr client over the `samr` pipe.
+async fn connect_samr(ipc: &smb::Tree) -> SamClient<PipeTransport> {
     let binder = Binder::new(BindConfig::new(vec![SAMR])).unwrap();
-    let rpc = RpcClient::connect_pipe(&ipc, PIPE, binder).await.expect("bind samr");
-    Some((SamClient::new(rpc), user))
+    SamClient::new(RpcClient::connect_pipe(ipc, PIPE, binder).await.expect("bind samr"))
+}
+
+/// A samr client over the `samr` pipe of the configured server, and the configured user name.
+async fn connect() -> Option<(SamClient<PipeTransport>, String)> {
+    let (ipc, user) = connect_ipc().await?;
+    Some((connect_samr(&ipc).await, user))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -420,5 +431,117 @@ async fn create_and_delete_a_user() {
 
     sam.close(&domain).await.expect("close the domain");
     sam.close(&server).await.expect("close the server");
+    sam.into_rpc().close().await.unwrap();
+}
+
+/// Over the named pipe: a firewall may block the TCP port of samr.
+#[tokio::test(flavor = "multi_thread")]
+async fn finds_accounts() {
+    fn sorted(rids: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let mut rids: Vec<u32> = rids.into_iter().collect();
+        rids.sort_unstable();
+        rids
+    }
+
+    let Some((ipc, _)) = connect_ipc().await else {
+        return;
+    };
+    let sam = connect_samr(&ipc).await;
+    let server = sam
+        .connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERATE_DOMAINS | access::SAM_SERVER_LOOKUP_DOMAIN)
+        .await
+        .expect("SamrConnect");
+    let domains = sam.enumerate_domains(&server).await.expect("domains");
+    let name = domains.iter().find(|d| *d != "Builtin").expect("the account domain");
+    let sid = sam.lookup_domain(&server, name).await.expect("lookup");
+    let domain = sam
+        .open_domain(&server, &sid, access::DOMAIN_LIST_ACCOUNTS)
+        .await
+        .expect("SamrOpenDomain");
+
+    // The display information has the same users and groups as the enumerations, whatever the pages.
+    let users = sam.display_users(&domain).read_all().await.expect("display users");
+    assert!(
+        users
+            .iter()
+            .all(|u| u.account_control & user_account_control::NORMAL_ACCOUNT != 0)
+    );
+    let normal = sam
+        .enumerate_users(&domain, account::NORMAL_ACCOUNT)
+        .await
+        .expect("SamrEnumerateUsersInDomain");
+    assert_eq!(
+        sorted(users.iter().map(|u| u.rid)),
+        sorted(normal.iter().map(|u| u.rid))
+    );
+    let shown = sam.display_groups(&domain).read_all().await.expect("display groups");
+    let groups = sam
+        .enumerate_groups(&domain)
+        .await
+        .expect("SamrEnumerateGroupsInDomain");
+    assert_eq!(
+        sorted(shown.iter().map(|g| g.rid)),
+        sorted(groups.iter().map(|g| g.rid))
+    );
+    sam.close(&domain).await.expect("close the domain");
+    sam.close(&server).await.expect("close the server");
+
+    // By SID, by a part of the name, and in Builtin.
+    let administrator_sid = sid.with_rid(RID_ADMINISTRATOR);
+    let by_sid = sam
+        .find_accounts(&administrator_sid.to_string(), AccountKinds::ALL, 100, None)
+        .await
+        .expect("by SID");
+    assert!(by_sid.failures.is_empty(), "{by_sid:?}");
+    let [administrator] = &by_sid.accounts[..] else {
+        panic!("{by_sid:?}");
+    };
+    assert_eq!(
+        (&administrator.sid, administrator.kind),
+        (&administrator_sid, sid_type::USER)
+    );
+    assert!(administrator.is_disabled.is_some(), "{administrator:?}");
+    let part: String = administrator.name.to_uppercase().chars().skip(1).collect();
+    let by_name = sam
+        .find_accounts(&format!(r"{name}\{part}"), AccountKinds::USERS, 100, None)
+        .await
+        .expect("by name");
+    assert!(by_name.failures.is_empty(), "{by_name:?}");
+    assert!(by_name.accounts.contains(administrator), "{by_name:?}");
+    let aliases = sam
+        .find_accounts(r"BUILTIN\", AccountKinds::ALIASES, 100, None)
+        .await
+        .expect("aliases");
+    assert!(aliases.failures.is_empty(), "{aliases:?}");
+    assert!(
+        aliases
+            .accounts
+            .iter()
+            .any(|a| a.sid.to_string() == "S-1-5-32-544" && a.description.is_some()),
+        "{aliases:?}"
+    );
+    let first = sam.find_accounts("", AccountKinds::ALL, 1, None).await.expect("one");
+    assert!(first.has_more, "{first:?}");
+
+    // Everyone is of no domain of the server: with MS-LSAT only.
+    let everyone = sam
+        .find_accounts("S-1-1-0", AccountKinds::ALL, 100, None)
+        .await
+        .expect("without MS-LSAT");
+    assert_eq!(everyone.failures.len(), 1, "{everyone:?}");
+    let binder = Binder::new(BindConfig::new(vec![LSARPC])).unwrap();
+    let lsa = LsaClient::new(
+        RpcClient::connect_pipe(&ipc, ironmsrpc_lsa::PIPE, binder)
+            .await
+            .expect("bind lsarpc"),
+    );
+    let everyone = sam
+        .find_accounts("S-1-1-0", AccountKinds::ALL, 100, Some(&lsa))
+        .await
+        .expect("with MS-LSAT");
+    assert!(everyone.failures.is_empty(), "{everyone:?}");
+    let kinds: Vec<u32> = everyone.accounts.iter().map(|a| a.kind).collect();
+    assert_eq!(kinds, [sid_type::WELL_KNOWN_GROUP]);
+    lsa.into_rpc().close().await.unwrap();
     sam.into_rpc().close().await.unwrap();
 }

@@ -1374,6 +1374,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-dnsp"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "ironmsrpc-drsr"
 version = "0.1.0"
 dependencies = [
@@ -1418,6 +1431,19 @@ dependencies = [
 
 [[package]]
 name = "ironmsrpc-even6"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio",
+]
+
+[[package]]
+name = "ironmsrpc-gkdi"
 version = "0.1.0"
 dependencies = [
  "ironmsrpc-connector",
@@ -1542,6 +1568,7 @@ dependencies = [
  "hmac",
  "ironmsrpc-connector",
  "ironmsrpc-core",
+ "ironmsrpc-lsa",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironmsrpc-server",

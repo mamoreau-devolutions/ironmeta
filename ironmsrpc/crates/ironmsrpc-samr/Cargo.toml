@@ -17,10 +17,11 @@ doctest = false
 [features]
 default = ["tokio"]
 # `SamClient`: the calls on an `ironmsrpc-tokio` connection.
-tokio = ["dep:ironmsrpc-tokio"]
+tokio = ["dep:ironmsrpc-lsa", "dep:ironmsrpc-tokio"]
 
 [dependencies]
 ironmsrpc-core = { workspace = true } # public
+ironmsrpc-lsa = { workspace = true, features = ["tokio"], optional = true } # public
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public

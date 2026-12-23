@@ -21,6 +21,9 @@ pub const PIPE: &str = "spoolss";
 
 pub const OPNUM_ENUM_PRINTERS: u16 = 0;
 pub const OPNUM_OPEN_PRINTER: u16 = 1;
+pub const OPNUM_SET_JOB: u16 = 2;
+pub const OPNUM_GET_JOB: u16 = 3;
+pub const OPNUM_SET_PRINTER: u16 = 7;
 pub const OPNUM_GET_PRINTER: u16 = 8;
 pub const OPNUM_CLOSE_PRINTER: u16 = 29;
 pub const OPNUM_ENUM_PRINTER_DRIVERS: u16 = 10;
@@ -46,6 +49,8 @@ pub mod enum_flags {
 /// Access rights ([MS-RPRN] 2.2.3.1).
 pub mod access {
     pub const SERVER_ACCESS_ENUMERATE: u32 = 0x0000_0002;
+    /// Pause, resume and purge a printer, and change it.
+    pub const PRINTER_ACCESS_ADMINISTER: u32 = 0x0000_0004;
     pub const PRINTER_ACCESS_USE: u32 = 0x0000_0008;
 }
 
@@ -60,10 +65,76 @@ pub mod attributes {
     pub const LOCAL: u32 = 0x0000_0040;
 }
 
+/// `PRINTER_STATUS` bits ([MS-RPRN] 2.2.3.12): none for a printer that is ready.
+pub mod printer_status {
+    pub const PAUSED: u32 = 0x0000_0001;
+    pub const ERROR: u32 = 0x0000_0002;
+    pub const PENDING_DELETION: u32 = 0x0000_0004;
+    pub const PAPER_JAM: u32 = 0x0000_0008;
+    pub const PAPER_OUT: u32 = 0x0000_0010;
+    pub const MANUAL_FEED: u32 = 0x0000_0020;
+    pub const PAPER_PROBLEM: u32 = 0x0000_0040;
+    pub const OFFLINE: u32 = 0x0000_0080;
+    pub const IO_ACTIVE: u32 = 0x0000_0100;
+    pub const BUSY: u32 = 0x0000_0200;
+    pub const PRINTING: u32 = 0x0000_0400;
+    pub const OUTPUT_BIN_FULL: u32 = 0x0000_0800;
+    pub const NOT_AVAILABLE: u32 = 0x0000_1000;
+    pub const WAITING: u32 = 0x0000_2000;
+    pub const PROCESSING: u32 = 0x0000_4000;
+    pub const INITIALIZING: u32 = 0x0000_8000;
+    pub const WARMING_UP: u32 = 0x0001_0000;
+    pub const TONER_LOW: u32 = 0x0002_0000;
+    pub const NO_TONER: u32 = 0x0004_0000;
+    pub const PAGE_PUNT: u32 = 0x0008_0000;
+    pub const USER_INTERVENTION: u32 = 0x0010_0000;
+    pub const OUT_OF_MEMORY: u32 = 0x0020_0000;
+    pub const DOOR_OPEN: u32 = 0x0040_0000;
+    pub const SERVER_UNKNOWN: u32 = 0x0080_0000;
+    pub const POWER_SAVE: u32 = 0x0100_0000;
+    pub const SERVER_OFFLINE: u32 = 0x0200_0000;
+}
+
+/// What to do with a job: the `JOB_CONTROL` commands ([MS-RPRN] 2.2.4.6).
+pub mod job_control {
+    pub const PAUSE: u32 = 1;
+    pub const RESUME: u32 = 2;
+    /// The older name of [`DELETE`], which does the same.
+    pub const CANCEL: u32 = 3;
+    /// Print it again from the start.
+    pub const RESTART: u32 = 4;
+    pub const DELETE: u32 = 5;
+    /// Keep it in the queue once printed.
+    pub const RETAIN: u32 = 8;
+    /// End what [`RETAIN`] did.
+    pub const RELEASE: u32 = 9;
+}
+
+/// What to do with a printer: the `PRINTER_CONTROL` commands ([MS-RPRN] 3.1.4.2.5).
+pub mod printer_control {
+    /// Print no more. The queue still takes jobs.
+    pub const PAUSE: u32 = 1;
+    pub const RESUME: u32 = 2;
+    /// Delete all the jobs.
+    pub const PURGE: u32 = 3;
+}
+
+/// `PORT_TYPE` bits ([MS-RPRN] 2.2.1.9.2).
+pub mod port_type {
+    pub const WRITE: u32 = 0x0000_0001;
+    pub const READ: u32 = 0x0000_0002;
+    /// Redirected by a remote desktop session.
+    pub const REDIRECTED: u32 = 0x0000_0004;
+    /// A TCP/IP port.
+    pub const NET_ATTACHED: u32 = 0x0000_0008;
+}
+
 /// Win32 errors the methods return.
 pub mod error {
     pub const SUCCESS: u32 = 0;
     pub const ACCESS_DENIED: u32 = 5;
+    /// Also for a job that is not in the queue.
+    pub const INVALID_PARAMETER: u32 = 87;
     pub const INSUFFICIENT_BUFFER: u32 = 122;
     pub const INVALID_PRINTER_NAME: u32 = 1801;
 }
@@ -71,14 +142,21 @@ pub mod error {
 /// The size of a `_JOB_INFO_1` fixed portion: 13 `DWORD`s and offsets, then a `SYSTEMTIME`.
 const JOB_INFO_1_SIZE: usize = 64;
 
+/// The size of a `_JOB_INFO_4` fixed portion.
+const JOB_INFO_4_SIZE: usize = 108;
+
 /// The size of a `_PRINTER_INFO_1` fixed portion.
 const PRINTER_INFO_1_SIZE: usize = 16;
 /// The size of a `_PRINTER_INFO_2` fixed portion.
 const PRINTER_INFO_2_SIZE: usize = 84;
 /// The size of a `_DRIVER_INFO_2` fixed portion.
 const DRIVER_INFO_2_SIZE: usize = 24;
+/// The size of a `_DRIVER_INFO_6` fixed portion.
+const DRIVER_INFO_6_SIZE: usize = 80;
 /// The size of a `_PORT_INFO_1` fixed portion.
 const PORT_INFO_1_SIZE: usize = 4;
+/// The size of a `_PORT_INFO_2` fixed portion.
+const PORT_INFO_2_SIZE: usize = 20;
 
 /// A `_PRINTER_INFO_1` ([MS-RPRN] 2.2.2.9.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -110,6 +188,7 @@ pub struct PrinterInfo2 {
     pub default_priority: u32,
     pub start_time: u32,
     pub until_time: u32,
+    /// [`printer_status`] bits.
     pub status: u32,
     /// The number of queued jobs.
     pub jobs: u32,
@@ -249,6 +328,97 @@ pub fn parse_port_info_1(buffer: &[u8], count: u32) -> DecodeResult<Vec<String>>
         .collect()
 }
 
+/// A `_DRIVER_INFO_6` ([MS-RPRN] 2.2.2.4.6): a driver with its version and its publisher, without its other files and
+/// the names of those it replaces.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DriverInfo6 {
+    /// 3 for user-mode drivers, 4 for class drivers.
+    pub version: u32,
+    pub name: Option<String>,
+    pub environment: Option<String>,
+    pub driver_path: Option<String>,
+    pub data_file: Option<String>,
+    pub config_file: Option<String>,
+    pub help_file: Option<String>,
+    /// The language monitor.
+    pub monitor_name: Option<String>,
+    /// The default type of data of its jobs, such as `RAW`.
+    pub datatype: Option<String>,
+    /// When it was published, as a `FILETIME`; 0 without a date.
+    pub date: u64,
+    /// The version of the driver itself, as in `DriverVer` of its INF file, from the major one.
+    pub driver_version: [u16; 4],
+    pub manufacturer: Option<String>,
+    pub manufacturer_url: Option<String>,
+    pub hardware_id: Option<String>,
+    /// The publisher.
+    pub provider: Option<String>,
+}
+
+fn u64_at(buffer: &[u8], at: usize, what: &'static str) -> DecodeResult<u64> {
+    let (low, high) = (u32_at(buffer, at, what)?, u32_at(buffer, at + 4, what)?);
+    Ok(u64::from(high) << 32 | u64::from(low))
+}
+
+/// Parses `count` `_DRIVER_INFO_6` structures.
+pub fn parse_driver_info_6(buffer: &[u8], count: u32) -> DecodeResult<Vec<DriverInfo6>> {
+    let mut strings = Strings::new(buffer);
+    (0..count as usize)
+        .map(|i| {
+            let s = i * DRIVER_INFO_6_SIZE;
+            let mut string = |field| strings.at(s, field, "DRIVER_INFO_6");
+            let version = u64_at(buffer, s + 56, "DRIVER_INFO_6 DriverVersion")?;
+            let part = |shift: u32| (version >> shift) as u16;
+            Ok(DriverInfo6 {
+                version: u32_at(buffer, s, "DRIVER_INFO_6")?,
+                name: string(4)?,
+                environment: string(8)?,
+                driver_path: string(12)?,
+                data_file: string(16)?,
+                config_file: string(20)?,
+                help_file: string(24)?,
+                monitor_name: string(32)?,
+                datatype: string(36)?,
+                date: u64_at(buffer, s + 44, "DRIVER_INFO_6 DriverDate")?,
+                driver_version: [part(48), part(32), part(16), part(0)],
+                manufacturer: string(64)?,
+                manufacturer_url: string(68)?,
+                hardware_id: string(72)?,
+                provider: string(76)?,
+            })
+        })
+        .collect()
+}
+
+/// A `_PORT_INFO_2` ([MS-RPRN] 2.2.2.8.2): a port with the monitor that serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortInfo2 {
+    pub name: Option<String>,
+    /// The port monitor, such as `Standard TCP/IP Port`.
+    pub monitor_name: Option<String>,
+    pub description: Option<String>,
+    /// [`port_type`] bits.
+    pub types: u32,
+}
+
+/// Parses `count` `_PORT_INFO_2` structures.
+pub fn parse_port_info_2(buffer: &[u8], count: u32) -> DecodeResult<Vec<PortInfo2>> {
+    let mut strings = Strings::new(buffer);
+    (0..count as usize)
+        .map(|i| {
+            let s = i * PORT_INFO_2_SIZE;
+            // The last field is reserved.
+            u32_at(buffer, s + 16, "PORT_INFO_2")?;
+            Ok(PortInfo2 {
+                name: strings.at(s, 0, "PORT_INFO_2 name")?,
+                monitor_name: strings.at(s, 4, "PORT_INFO_2 monitor")?,
+                description: strings.at(s, 8, "PORT_INFO_2 description")?,
+                types: u32_at(buffer, s + 12, "PORT_INFO_2 fPortType")?,
+            })
+        })
+        .collect()
+}
+
 /// `RpcEnumPrinters` request; `buffer_size` 0 asks for the size needed.
 pub fn enum_printers_stub(
     syntax: NdrSyntax,
@@ -373,6 +543,23 @@ pub struct SystemTime {
     pub milliseconds: u16,
 }
 
+impl SystemTime {
+    fn at(buffer: &[u8], at: usize, what: &'static str) -> DecodeResult<Self> {
+        let (low, high) = (u64_at(buffer, at, what)?, u64_at(buffer, at + 8, what)?);
+        let word = |of: u64, n: u32| (of >> (16 * n)) as u16;
+        Ok(Self {
+            year: word(low, 0),
+            month: word(low, 1),
+            day_of_week: word(low, 2),
+            day: word(low, 3),
+            hour: word(high, 0),
+            minute: word(high, 1),
+            second: word(high, 2),
+            milliseconds: word(high, 3),
+        })
+    }
+}
+
 /// A `_JOB_INFO_1` ([MS-RPRN] 2.2.2.6.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JobInfo1 {
@@ -404,6 +591,11 @@ pub mod job_status {
     pub const PAPEROUT: u32 = 0x0000_0040;
     pub const PRINTED: u32 = 0x0000_0080;
     pub const DELETED: u32 = 0x0000_0100;
+    pub const BLOCKED_DEVQ: u32 = 0x0000_0200;
+    pub const USER_INTERVENTION: u32 = 0x0000_0400;
+    pub const RESTART: u32 = 0x0000_0800;
+    /// Delivered to the printer.
+    pub const COMPLETE: u32 = 0x0000_1000;
 }
 
 /// Parses `count` `_JOB_INFO_1` structures.
@@ -412,10 +604,6 @@ pub fn parse_job_info_1(buffer: &[u8], count: u32) -> DecodeResult<Vec<JobInfo1>
     (0..count as usize)
         .map(|i| {
             let s = i * JOB_INFO_1_SIZE;
-            let time = buffer
-                .get(s + 48..s + 64)
-                .ok_or_else(|| DecodeError::not_enough_bytes("JOB_INFO_1 Submitted", buffer.len(), s + 64))?;
-            let w = |n: usize| u16::from_le_bytes([time[2 * n], time[2 * n + 1]]);
             Ok(JobInfo1 {
                 job_id: u32_at(buffer, s, "JOB_INFO_1")?,
                 printer_name: strings.at(s, 4, "JOB_INFO_1 printer")?,
@@ -429,19 +617,148 @@ pub fn parse_job_info_1(buffer: &[u8], count: u32) -> DecodeResult<Vec<JobInfo1>
                 position: u32_at(buffer, s + 36, "JOB_INFO_1 Position")?,
                 total_pages: u32_at(buffer, s + 40, "JOB_INFO_1 TotalPages")?,
                 pages_printed: u32_at(buffer, s + 44, "JOB_INFO_1 PagesPrinted")?,
-                submitted: SystemTime {
-                    year: w(0),
-                    month: w(1),
-                    day_of_week: w(2),
-                    day: w(3),
-                    hour: w(4),
-                    minute: w(5),
-                    second: w(6),
-                    milliseconds: w(7),
-                },
+                submitted: SystemTime::at(buffer, s + 48, "JOB_INFO_1 Submitted")?,
             })
         })
         .collect()
+}
+
+/// A `_JOB_INFO_4` ([MS-RPRN] 2.2.2.6.4): a job with its size and how it is printed, without its device mode and its
+/// security descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobInfo4 {
+    pub job_id: u32,
+    pub printer_name: Option<String>,
+    /// The computer that the job comes from.
+    pub machine_name: Option<String>,
+    pub user_name: Option<String>,
+    pub document: Option<String>,
+    /// The user to tell when the job is printed, or fails.
+    pub notify_name: Option<String>,
+    pub datatype: Option<String>,
+    pub print_processor: Option<String>,
+    /// The parameters of the print processor.
+    pub parameters: Option<String>,
+    pub driver_name: Option<String>,
+    /// A status the print processor reports in text, if any.
+    pub status_text: Option<String>,
+    /// [`job_status`] bits.
+    pub status: u32,
+    pub priority: u32,
+    /// The position in the queue, from 1.
+    pub position: u32,
+    /// When the job may start to print, in minutes after midnight UTC.
+    pub start_time: u32,
+    /// Until when the job may print, in minutes after midnight UTC.
+    pub until_time: u32,
+    pub total_pages: u32,
+    /// In bytes.
+    pub size: u64,
+    pub submitted: SystemTime,
+    /// For how many milliseconds it has been printing.
+    pub printing_time_ms: u32,
+    pub pages_printed: u32,
+}
+
+/// Parses `count` `_JOB_INFO_4` structures.
+pub fn parse_job_info_4(buffer: &[u8], count: u32) -> DecodeResult<Vec<JobInfo4>> {
+    let mut strings = Strings::new(buffer);
+    (0..count as usize)
+        .map(|i| {
+            let s = i * JOB_INFO_4_SIZE;
+            let mut string = |field| strings.at(s, field, "JOB_INFO_4");
+            let value = |field| u32_at(buffer, s + field, "JOB_INFO_4");
+            Ok(JobInfo4 {
+                job_id: value(0)?,
+                printer_name: string(4)?,
+                machine_name: string(8)?,
+                user_name: string(12)?,
+                document: string(16)?,
+                notify_name: string(20)?,
+                datatype: string(24)?,
+                print_processor: string(28)?,
+                parameters: string(32)?,
+                driver_name: string(36)?,
+                status_text: string(44)?,
+                status: value(52)?,
+                priority: value(56)?,
+                position: value(60)?,
+                start_time: value(64)?,
+                until_time: value(68)?,
+                total_pages: value(72)?,
+                size: u64::from(value(104)?) << 32 | u64::from(value(76)?),
+                submitted: SystemTime::at(buffer, s + 80, "JOB_INFO_4 Submitted")?,
+                printing_time_ms: value(96)?,
+                pages_printed: value(100)?,
+            })
+        })
+        .collect()
+}
+
+/// `RpcGetJob` request; `buffer_size` 0 asks for the size needed. [`get_printer_response`] reads its response.
+pub fn get_job_stub(
+    syntax: NdrSyntax,
+    handle: &ContextHandle,
+    job_id: u32,
+    level: u32,
+    buffer_size: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&job_id)?;
+    e.write_value(&level)?;
+    e.write_value(&(buffer_size > 0).then(|| vec![0u8; buffer_size as usize]))?;
+    e.write_value(&buffer_size)?;
+    Ok(e.into_inner())
+}
+
+/// `RpcSetJob` request that gives a [`job_control`] command and changes no settings of the job. [`error_response`] reads
+/// its response.
+pub fn set_job_stub(syntax: NdrSyntax, handle: &ContextHandle, job_id: u32, command: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&job_id)?;
+    // A null `JOB_CONTAINER`.
+    e.write_value(&None::<u32>)?;
+    e.write_value(&command)?;
+    Ok(e.into_inner())
+}
+
+ndr_union! {
+    /// The `PrinterInfo` union of `PRINTER_CONTAINER`, with the only level that a command goes with. Its pointer, to a
+    /// `PRINTER_INFO_STRESS`, is always null.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PrinterSettings: u32 {
+        0 => None(Option<u32>),
+    }
+}
+
+impl Default for PrinterSettings {
+    fn default() -> Self {
+        Self::None(None)
+    }
+}
+
+ndr_struct! {
+    /// `PRINTER_CONTAINER`: the level, then the union that it selects.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    struct PrinterContainer {
+        level: u32,
+        settings: PrinterSettings,
+    }
+}
+
+/// `RpcSetPrinter` request that gives a [`printer_control`] command and changes no settings of the printer.
+/// [`error_response`] reads its response.
+pub fn set_printer_stub(syntax: NdrSyntax, handle: &ContextHandle, command: u32) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(handle)?;
+    e.write_value(&PrinterContainer::default())?;
+    e.write_value(&DevModeContainer::default())?;
+    // `SECURITY_CONTAINER` has the layout of `DEVMODE_CONTAINER`.
+    e.write_value(&DevModeContainer::default())?;
+    e.write_value(&command)?;
+    Ok(e.into_inner())
 }
 
 /// `RpcEnumJobs` request: `count` jobs from the `first` (0-based) at `level`; `buffer_size` 0 asks for the size.
@@ -513,7 +830,8 @@ pub fn start_doc_printer_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResul
     Ok((d.read_value()?, d.read_value()?))
 }
 
-/// The response of a method that returns only a Win32 error (`RpcAbortPrinter`).
+/// The response of a method that returns only a Win32 error (`RpcAbortPrinter`, `RpcSetJob`,
+/// `RpcSetPrinter`).
 pub fn error_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<u32> {
     let mut d = NdrDecoder::new(syntax, stub);
     d.read_value()

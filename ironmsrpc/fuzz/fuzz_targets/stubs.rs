@@ -16,7 +16,7 @@ fuzz_target!(|input: &[u8]| {
         u32::MAX >> (options >> 3)
     };
     let sids = [RpcSid::new(5, vec![32, 544]), RpcSid::new(5, vec![18])];
-    match which % 149 {
+    match which % 164 {
         0 => drop(ironmsrpc_drsr::bind_response(syntax, data)),
         1 => drop(ironmsrpc_drsr::unbind_response(syntax, data)),
         2 => drop(ironmsrpc_drsr::crack_names_response(syntax, data)),
@@ -166,6 +166,26 @@ fuzz_target!(|input: &[u8]| {
         146 => drop(ironmsrpc_even6::control_response(syntax, data)),
         147 => drop(ironmsrpc_even6::info_response(syntax, data)),
         148 => drop(ironmsrpc_srvs::ShareEnumResponse::from_stub(syntax, data)),
+        149 => drop(ironmsrpc_dnsp::DataResponse::decode(syntax, data)),
+        150 => drop(ironmsrpc_dnsp::EnumRecordsResponse::decode(syntax, data)),
+        151 => drop(ironmsrpc_dnsp::StatusResponse::decode(syntax, data)),
+        152 => drop(ironmsrpc_dnsp::OperationRequest::decode(syntax, data)),
+        153 => drop(ironmsrpc_dnsp::ComplexOperationRequest::decode(syntax, data)),
+        154 => drop(ironmsrpc_dnsp::UpdateRecordRequest::decode(syntax, data)),
+        155 => drop(ironmsrpc_dnsp::EnumRecordsRequest::decode(syntax, data)),
+        156 => drop(ironmsrpc_dnsp::DnsNode::decode_all(data)),
+        157 => {
+            // A record can only be deleted with the bytes that were read.
+            let [low, high, data @ ..] = data else { return };
+            let record = ironmsrpc_dnsp::RecordData::decode(u16::from_le_bytes([*low, *high]), 0, data);
+            assert_eq!(record.encode().ok().as_deref(), Some(data));
+        }
+        158 => drop(ironmsrpc_samr::DisplayInformationResponse::from_stub(syntax, data)),
+        159 => drop(ironmsrpc_rprn::parse_driver_info_6(data, count)),
+        160 => drop(ironmsrpc_rprn::parse_port_info_2(data, count)),
+        161 => drop(ironmsrpc_rprn::parse_job_info_4(data, count)),
+        162 => drop(ironmsrpc_gkdi::GetKeyRequest::decode(syntax, data)),
+        163 => drop(ironmsrpc_gkdi::GetKeyResponse::decode(syntax, data)),
         _ => {}
     }
 });

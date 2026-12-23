@@ -4,6 +4,7 @@ Part of the Security Account Manager Remote Protocol ([MS-SAMR], interface `samr
 `SamrConnect`, `SamrCloseHandle`, `SamrEnumerateDomainsInSamServer`, `SamrLookupDomainInSamServer`,
 `SamrOpenDomain`, `SamrQueryInformationDomain2` (password and lockout policies, general information),
 `SamrEnumerateUsersInDomain`, `SamrEnumerateGroupsInDomain`, `SamrEnumerateAliasesInDomain`,
+`SamrQueryDisplayInformation3` (users and groups with their descriptions, page by page),
 `SamrLookupNamesInDomain`, `SamrLookupIdsInDomain`, `SamrOpenUser`, `SamrQueryInformationUser2`
 (`UserAllInformation`: names, account control, logon and password times and counts), `SamrGetGroupsForUser`,
 `SamrOpenGroup`, `SamrQueryInformationGroup`, `SamrGetMembersInGroup`, `SamrOpenAlias`,
@@ -23,6 +24,18 @@ let server = sam.connect(access::SAM_SERVER_CONNECT | access::SAM_SERVER_ENUMERA
 for name in sam.enumerate_domains(&server).await? {
     let sid = sam.lookup_domain(&server, &name).await?;
     println!("{name}: {sid}");
+}
+```
+
+`SamClient::find_accounts` finds the users, groups and aliases of a computer by a part of their names, or one account by
+its SID or its `DOMAIN\name`. What the server refuses is in `AccountSearch::failures`, next to what was found. The
+accounts of other domains need a client of MS-LSAT (`ironmsrpc-lsa`) on the same server, on a connection of its own. It
+reads all the names: a domain with many accounts is for LDAP.
+
+```rust,ignore
+let search = sam.find_accounts("admin", AccountKinds::ALL, 100, Some(&lsa)).await?;
+for account in &search.accounts {
+    println!("{}: {}", account.display_name(), account.sid);
 }
 ```
 

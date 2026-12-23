@@ -306,6 +306,7 @@ fn read_only_opnums() {
         OPNUM_QUERY_INFORMATION_DOMAIN2,
         OPNUM_QUERY_INFORMATION_GROUP,
         OPNUM_QUERY_INFORMATION_ALIAS,
+        OPNUM_QUERY_DISPLAY_INFORMATION3,
     ] {
         assert!(READ_ONLY_OPNUMS.contains(&opnum), "{opnum}");
     }
@@ -374,4 +375,135 @@ fn password_layout() {
     assert_ne!(&stub[108..112], &[0; 4]);
     assert_eq!(&stub[112..121], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(&stub[124..], &[4, 0, 0, 0, 1, 2, 3, 4]);
+}
+
+/// The bytes are worked out from the IDL of [MS-SAMR] 6.
+#[test]
+fn display_requests() {
+    use crate::{OPNUM_QUERY_DISPLAY_INFORMATION3, display_information_class, query_display_information3_stub};
+
+    assert_eq!(OPNUM_QUERY_DISPLAY_INFORMATION3, 51);
+    for syntax in [NdrSyntax::Ndr20, NdrSyntax::Ndr64] {
+        let class = display_information_class::GROUP;
+        let stub = query_display_information3_stub(syntax, &HANDLE, class, 7, 1000, 0x1_0000).unwrap();
+        // The handle, then the class: 2 bytes and padding in NDR20, 4 bytes in NDR64.
+        #[rustfmt::skip]
+        assert_eq!(stub, [
+            0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 3, 0, 4, 4, 4, 4, 4, 4, 4, 4,
+            3, 0, 0, 0, 7, 0, 0, 0, 0xE8, 3, 0, 0, 0, 0, 1, 0,
+        ]);
+    }
+}
+
+#[test]
+fn display_responses() {
+    use crate::{
+        DisplayGroup, DisplayGroupBuffer, DisplayInfoBuffer, DisplayInformationResponse, DisplayUser,
+        DisplayUserBuffer, user_account_control,
+    };
+
+    fn check(syntax: NdrSyntax, buffer: &DisplayInfoBuffer, expected: &[u8]) {
+        let response = DisplayInformationResponse {
+            total_available: 9,
+            total_returned: 8,
+            buffer: buffer.clone(),
+            status: status::MORE_ENTRIES,
+        };
+        assert_eq!(response.to_stub(syntax).unwrap(), expected);
+        assert_eq!(
+            DisplayInformationResponse::from_stub(syntax, expected).unwrap(),
+            response
+        );
+        // Cut short, it is malformed; with a wrong byte, it is something else or malformed.
+        for i in 0..expected.len() {
+            assert!(DisplayInformationResponse::from_stub(syntax, &expected[..i]).is_err());
+            for value in [0, 1, 0x7F, 0x80, 0xFF] {
+                let mut changed = expected.to_vec();
+                changed[i] = value;
+                let _ = DisplayInformationResponse::from_stub(syntax, &changed);
+            }
+        }
+    }
+
+    // Both totals, the class, the count, a referent, the maximum count, then the structures: the index, the RID, the
+    // account control or the attributes, and the strings (Length, MaximumLength, referent), whose characters follow.
+    let users = DisplayInfoBuffer::Users(DisplayUserBuffer {
+        entries_read: 1,
+        buffer: Some(vec![DisplayUser {
+            index: 1,
+            rid: 500,
+            account_control: user_account_control::NORMAL_ACCOUNT | user_account_control::ACCOUNT_DISABLED,
+            name: RpcUnicodeString::from("a"),
+            admin_comment: RpcUnicodeString::from("bc"),
+            full_name: RpcUnicodeString(None),
+        }]),
+    });
+    #[rustfmt::skip]
+    check(NdrSyntax::Ndr20, &users, &[
+        9, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0,
+        1, 0, 0, 0, 0xF4, 1, 0, 0, 0x11, 0, 0, 0,
+        2, 0, 2, 0, 4, 0, 2, 0, 4, 0, 4, 0, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a', 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'b', 0, b'c', 0,
+        5, 1, 0, 0,
+    ]);
+    #[rustfmt::skip]
+    check(NdrSyntax::Ndr64, &users, &[
+        9, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0xF4, 1, 0, 0, 0x11, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 2, 0, 0, 0, 0, 0, 4, 0, 2, 0, 0, 0, 0, 0,
+        4, 0, 4, 0, 0, 0, 0, 0, 8, 0, 2, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'a', 0,
+        0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, b'b', 0, b'c', 0,
+        5, 1, 0, 0,
+    ]);
+
+    let groups = DisplayInfoBuffer::Groups(DisplayGroupBuffer {
+        entries_read: 1,
+        buffer: Some(vec![DisplayGroup {
+            index: 2,
+            rid: 513,
+            attributes: 7,
+            name: RpcUnicodeString::from("a"),
+            admin_comment: RpcUnicodeString(None),
+        }]),
+    });
+    #[rustfmt::skip]
+    check(NdrSyntax::Ndr20, &groups, &[
+        9, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0,
+        2, 0, 0, 0, 1, 2, 0, 0, 7, 0, 0, 0, 2, 0, 2, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a', 0, 0, 0,
+        5, 1, 0, 0,
+    ]);
+
+    // The other classes are not described.
+    let mut other = [0; 24];
+    other[8] = 2;
+    assert!(DisplayInformationResponse::from_stub(NdrSyntax::Ndr20, &other).is_err());
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn sids_in_text() {
+    for (text, expected) in [
+        ("S-1-5-32-544", Some("S-1-5-32-544")),
+        ("s-1-0x5-18", Some("S-1-5-18")),
+        ("S-1-5", None),
+        ("S-2-5-18", None),
+        ("S-1-5-4294967296", None),
+        ("S-1-281474976710656-1", None),
+        ("S-1-5--1", None),
+        ("S-1-5- 18", None),
+        ("S-1-5-+18", None),
+        ("S-1-0x+5-18", None),
+        ("S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", None),
+        ("alice", None),
+        ("", None),
+    ] {
+        let sid = crate::search::parse_sid(text).map(|sid| sid.to_string());
+        assert_eq!(sid.as_deref(), expected, "{text}");
+    }
 }

@@ -4,12 +4,14 @@ use ironmsrpc_ndr::ContextHandle;
 use ironmsrpc_tokio::{Error, Result, RpcClient, Transport};
 
 use crate::stubs::{
-    DocInfo1, DriverInfo2, JobInfo1, OPNUM_ABORT_PRINTER, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_JOBS, OPNUM_ENUM_PORTS,
-    OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_PRINTER, OPNUM_OPEN_PRINTER, OPNUM_START_DOC_PRINTER,
-    PrinterInfo1, PrinterInfo2, SPOOLSS, close_printer_stub, enum_jobs_stub, enum_ports_stub,
-    enum_printer_drivers_stub, enum_printers_stub, enum_response, error, error_response, get_printer_response,
-    get_printer_stub, handle_response, open_printer_stub, parse_driver_info_2, parse_job_info_1, parse_port_info_1,
-    parse_printer_info_1, parse_printer_info_2, start_doc_printer_response, start_doc_printer_stub,
+    DocInfo1, DriverInfo2, DriverInfo6, JobInfo1, JobInfo4, OPNUM_ABORT_PRINTER, OPNUM_CLOSE_PRINTER, OPNUM_ENUM_JOBS,
+    OPNUM_ENUM_PORTS, OPNUM_ENUM_PRINTER_DRIVERS, OPNUM_ENUM_PRINTERS, OPNUM_GET_JOB, OPNUM_GET_PRINTER,
+    OPNUM_OPEN_PRINTER, OPNUM_SET_JOB, OPNUM_SET_PRINTER, OPNUM_START_DOC_PRINTER, PortInfo2, PrinterInfo1,
+    PrinterInfo2, SPOOLSS, close_printer_stub, enum_jobs_stub, enum_ports_stub, enum_printer_drivers_stub,
+    enum_printers_stub, enum_response, error, error_response, get_job_stub, get_printer_response, get_printer_stub,
+    handle_response, open_printer_stub, parse_driver_info_2, parse_driver_info_6, parse_job_info_1, parse_job_info_4,
+    parse_port_info_1, parse_port_info_2, parse_printer_info_1, parse_printer_info_2, set_job_stub, set_printer_stub,
+    start_doc_printer_response, start_doc_printer_stub,
 };
 
 /// A print system client on a connection bound to [`SPOOLSS`].
@@ -20,6 +22,9 @@ pub struct PrintClient<T: Transport> {
 
 /// The largest buffer a server may ask for: the request carries one of that size.
 const MAX_BUFFER: u32 = 64 * 1024 * 1024;
+
+/// The level of [`JobInfo4`].
+const JOB_INFO_4: u32 = 4;
 
 /// How many sizes a call is made with. A server that always wants a byte more would be asked for ever; one whose data
 /// grows between two calls is asked again.
@@ -90,6 +95,31 @@ impl<T: Transport> PrintClient<T> {
         }
     }
 
+    /// Runs a query for one structure: asks the size, then fetches the buffer.
+    async fn query(
+        &self,
+        operation: &'static str,
+        opnum: u16,
+        stub: impl Fn(ironmsrpc_ndr::NdrSyntax, u32) -> ironmsrpc_core::EncodeResult<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let mut size = 0;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (syntax, bytes) = self.call(opnum, |s| stub(s, size)).await?;
+            let (buffer, needed, status) = get_printer_response(syntax, &bytes)?;
+            match status {
+                error::INSUFFICIENT_BUFFER if needed > size && attempt < MAX_ATTEMPTS => {
+                    size = buffer_size(operation, needed)?
+                }
+                _ => {
+                    check(operation, status)?;
+                    return Ok(buffer);
+                }
+            }
+        }
+    }
+
     /// `RpcEnumPrinters` at any level: the buffer and the number of structures.
     pub async fn enum_printers_raw(&self, flags: u32, name: Option<&str>, level: u32) -> Result<(Vec<u8>, u32)> {
         self.enumerate("RpcEnumPrinters", OPNUM_ENUM_PRINTERS, |s, size| {
@@ -98,23 +128,45 @@ impl<T: Transport> PrintClient<T> {
         .await
     }
 
+    async fn enum_printer_drivers_raw(&self, environment: Option<&str>, level: u32) -> Result<(Vec<u8>, u32)> {
+        self.enumerate("RpcEnumPrinterDrivers", OPNUM_ENUM_PRINTER_DRIVERS, |s, size| {
+            enum_printer_drivers_stub(s, environment, level, size)
+        })
+        .await
+    }
+
     /// `RpcEnumPrinterDrivers` at level 2: the drivers installed for `environment` (such as
-    /// [`ENVIRONMENT_X64`](crate::ENVIRONMENT_X64)), or for the server's own when `None`.
+    /// [`ENVIRONMENT_X64`](crate::ENVIRONMENT_X64)), or for the server's own when `None`. Windows takes `All` for the
+    /// drivers of every environment.
     pub async fn enum_printer_drivers(&self, environment: Option<&str>) -> Result<Vec<DriverInfo2>> {
-        let (buffer, count) = self
-            .enumerate("RpcEnumPrinterDrivers", OPNUM_ENUM_PRINTER_DRIVERS, |s, size| {
-                enum_printer_drivers_stub(s, environment, 2, size)
-            })
-            .await?;
+        let (buffer, count) = self.enum_printer_drivers_raw(environment, 2).await?;
         Ok(parse_driver_info_2(&buffer, count)?)
+    }
+
+    /// `RpcEnumPrinterDrivers` at level 6: the drivers of [`enum_printer_drivers`](Self::enum_printer_drivers), with
+    /// their versions, dates and publishers.
+    pub async fn enum_printer_driver_details(&self, environment: Option<&str>) -> Result<Vec<DriverInfo6>> {
+        let (buffer, count) = self.enum_printer_drivers_raw(environment, 6).await?;
+        Ok(parse_driver_info_6(&buffer, count)?)
+    }
+
+    async fn enum_ports_raw(&self, level: u32) -> Result<(Vec<u8>, u32)> {
+        self.enumerate("RpcEnumPorts", OPNUM_ENUM_PORTS, |s, size| {
+            enum_ports_stub(s, level, size)
+        })
+        .await
     }
 
     /// `RpcEnumPorts` at level 1: the port names.
     pub async fn enum_ports(&self) -> Result<Vec<String>> {
-        let (buffer, count) = self
-            .enumerate("RpcEnumPorts", OPNUM_ENUM_PORTS, |s, size| enum_ports_stub(s, 1, size))
-            .await?;
+        let (buffer, count) = self.enum_ports_raw(1).await?;
         Ok(parse_port_info_1(&buffer, count)?)
+    }
+
+    /// `RpcEnumPorts` at level 2: the ports with their monitors and descriptions.
+    pub async fn enum_port_details(&self) -> Result<Vec<PortInfo2>> {
+        let (buffer, count) = self.enum_ports_raw(2).await?;
+        Ok(parse_port_info_2(&buffer, count)?)
     }
 
     /// `RpcEnumPrinters` at level 1: names, descriptions and comments.
@@ -141,24 +193,10 @@ impl<T: Transport> PrintClient<T> {
 
     /// `RpcGetPrinter`: asks the size, then fetches the buffer of a level.
     pub async fn get_printer_raw(&self, handle: &ContextHandle, level: u32) -> Result<Vec<u8>> {
-        let mut size = 0;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let (syntax, stub) = self
-                .call(OPNUM_GET_PRINTER, |s| get_printer_stub(s, handle, level, size))
-                .await?;
-            let (buffer, needed, status) = get_printer_response(syntax, &stub)?;
-            match status {
-                error::INSUFFICIENT_BUFFER if needed > size && attempt < MAX_ATTEMPTS => {
-                    size = buffer_size("RpcGetPrinter", needed)?
-                }
-                _ => {
-                    check("RpcGetPrinter", status)?;
-                    return Ok(buffer);
-                }
-            }
-        }
+        self.query("RpcGetPrinter", OPNUM_GET_PRINTER, |s, size| {
+            get_printer_stub(s, handle, level, size)
+        })
+        .await
     }
 
     /// `RpcGetPrinter` at level 2.
@@ -178,14 +216,60 @@ impl<T: Transport> PrintClient<T> {
         check("RpcClosePrinter", status)
     }
 
+    async fn enum_jobs_raw(
+        &self,
+        handle: &ContextHandle,
+        first: u32,
+        count: u32,
+        level: u32,
+    ) -> Result<(Vec<u8>, u32)> {
+        self.enumerate("RpcEnumJobs", OPNUM_ENUM_JOBS, |s, size| {
+            enum_jobs_stub(s, handle, first, count, level, size)
+        })
+        .await
+    }
+
     /// `RpcEnumJobs` at level 1: up to `count` jobs of a printer, from the `first` (0-based).
     pub async fn enum_jobs(&self, handle: &ContextHandle, first: u32, count: u32) -> Result<Vec<JobInfo1>> {
-        let (buffer, returned) = self
-            .enumerate("RpcEnumJobs", OPNUM_ENUM_JOBS, |s, size| {
-                enum_jobs_stub(s, handle, first, count, 1, size)
+        let (buffer, returned) = self.enum_jobs_raw(handle, first, count, 1).await?;
+        Ok(parse_job_info_1(&buffer, returned)?)
+    }
+
+    /// `RpcEnumJobs` at level 4: the jobs of [`enum_jobs`](Self::enum_jobs), with their sizes and how they are printed.
+    pub async fn enum_job_details(&self, handle: &ContextHandle, first: u32, count: u32) -> Result<Vec<JobInfo4>> {
+        let (buffer, returned) = self.enum_jobs_raw(handle, first, count, JOB_INFO_4).await?;
+        Ok(parse_job_info_4(&buffer, returned)?)
+    }
+
+    /// `RpcGetJob` at level 4. It fails with [`error::INVALID_PARAMETER`] when the job is no longer in the queue.
+    pub async fn get_job(&self, handle: &ContextHandle, job_id: u32) -> Result<JobInfo4> {
+        let buffer = self
+            .query("RpcGetJob", OPNUM_GET_JOB, |s, size| {
+                get_job_stub(s, handle, job_id, JOB_INFO_4, size)
             })
             .await?;
-        Ok(parse_job_info_1(&buffer, returned)?)
+        parse_job_info_4(&buffer, 1)?
+            .pop()
+            .ok_or_else(|| Error::Protocol(String::from("RpcGetJob returned nothing")))
+    }
+
+    /// `RpcSetJob`: pauses, resumes, deletes or restarts a job, with a [`job_control`](crate::job_control) command.
+    /// Users may do it with their own jobs; with those of others, only who manages the documents of the printer.
+    pub async fn control_job(&self, handle: &ContextHandle, job_id: u32, command: u32) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_JOB, |s| set_job_stub(s, handle, job_id, command))
+            .await?;
+        check("RpcSetJob", error_response(syntax, &stub)?)
+    }
+
+    /// `RpcSetPrinter`: pauses or resumes a printer, or deletes all its jobs, with a
+    /// [`printer_control`](crate::printer_control) command. The printer must be open with
+    /// [`PRINTER_ACCESS_ADMINISTER`](crate::access::PRINTER_ACCESS_ADMINISTER).
+    pub async fn control(&self, handle: &ContextHandle, command: u32) -> Result<()> {
+        let (syntax, stub) = self
+            .call(OPNUM_SET_PRINTER, |s| set_printer_stub(s, handle, command))
+            .await?;
+        check("RpcSetPrinter", error_response(syntax, &stub)?)
     }
 
     /// `RpcStartDocPrinter` at level 1 on a printer opened with
