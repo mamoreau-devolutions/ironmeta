@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Devolutions.IronMeta.Common.Tests" />
+    <InternalsVisibleTo Include="Devolutions.IronSql.Tests" />
   </ItemGroup>
 
 </Project>

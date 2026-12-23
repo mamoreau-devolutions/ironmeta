@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Reflection;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Proxy;
@@ -60,18 +59,22 @@ public sealed class SystemLoginTests
     [InlineData(SspiPackage.Negotiate, false)]
     public async Task A_login_waits_for_the_other_clients_of_the_account(SspiPackage package, bool acquires)
     {
-        Skip.IfNot(OperatingSystem.IsWindows(), "Windows only");
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("Windows only");
+        }
 
         // No other test has this account.
         var user = $"carol-{package}-{acquires}";
+        var name = new AccountName(user, "EXAMPLE");
         await using var server = new EchoServer();
         await using var proxy = Serve(server, user);
         Task<Client> login;
-        using (await Turns.EnterAsync(user, acquires))
+        using (await AccountGate.EnterAsync(name, acquires, CancellationToken.None))
         {
             login = ProxyFixture.ConnectAsync(Config(proxy, user, package));
             var patience = Stopwatch.StartNew();
-            while (Turns.CountWaiters(user) == 0)
+            while (AccountGate.CountWaiters(name) == 0)
             {
                 Assert.False(login.IsCompleted, "the login did not wait for its turn");
                 Assert.True(patience.Elapsed < TimeSpan.FromSeconds(10), "the login does not come to its turn");
@@ -82,7 +85,7 @@ public sealed class SystemLoginTests
         }
 
         await using var client = await login;
-        Assert.Equal(0, Turns.CountWaiters(user));
+        Assert.Equal(0, AccountGate.CountWaiters(name));
     }
 
     private static Listener Serve(EchoServer server, string user) => ProxyFixture.Terminate(
@@ -106,23 +109,4 @@ public sealed class SystemLoginTests
                 ChannelBinding = true,
             }),
         };
-
-    /// <summary>The turns of the shared library, which it does not show: a test takes one in the place of another client.</summary>
-    private static class Turns
-    {
-        private const BindingFlags Any = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
-        private static readonly Assembly s_library = typeof(SspiSecurityContextFactory).Assembly;
-        private static readonly Type s_gate = s_library.GetType("Devolutions.IronMeta.Security.AccountGate", throwOnError: true)!;
-        private static readonly Type s_name = s_library.GetType("Devolutions.IronMeta.Security.AccountName", throwOnError: true)!;
-
-        public static async Task<IDisposable> EnterAsync(string user, bool acquires) =>
-            await (ValueTask<IDisposable>)s_gate.GetMethod("EnterAsync", Any)!
-                .Invoke(null, [Name(user), acquires, CancellationToken.None])!;
-
-        public static int CountWaiters(string user) =>
-            (int)s_gate.GetMethod("CountWaiters", Any)!.Invoke(null, [Name(user)])!;
-
-        private static object Name(string user) =>
-            s_name.GetMethod("Of", Any)!.Invoke(null, [new NetworkCredential(user, "", "EXAMPLE")])!;
-    }
 }
