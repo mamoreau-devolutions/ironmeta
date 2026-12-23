@@ -12,6 +12,9 @@ namespace Devolutions.IronMsrpc.Interfaces.Registry;
 /// <param name="rpc">The connection, which the client does not own.</param>
 public sealed class RegistryClient(RpcClient rpc)
 {
+    /// <summary>How many names are tried for the copy of a value that is renamed.</summary>
+    private const int MaxCopyNames = 16;
+
     /// <summary>Room for a class.</summary>
     private const int ClassCapacity = 256;
 
@@ -50,18 +53,23 @@ public sealed class RegistryClient(RpcClient rpc)
     /// <param name="key">An open key.</param>
     /// <param name="path">The path under it, with <c>\</c> between the names.</param>
     /// <param name="access">What the returned handle allows.</param>
+    /// <param name="options">
+    /// <see cref="RegistryKeyOptions.OpenLink"/> to open a symbolic link itself, and not its target.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call.</param>
     public async Task<RegistryKeyHandle> OpenKeyAsync(
         RegistryKeyHandle key,
         string path,
         RegistryAccess access = RegistryAccess.Read,
+        RegistryKeyOptions options = RegistryKeyOptions.None,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(path);
-        var (opened, status) = await Rpc
-            .CallAsync(RemoteRegistry.OpenKey, (key.Value, new RrpString(path), 0u, (uint)access), cancellationToken)
-            .ConfigureAwait(false);
+        var (opened, status) = await Rpc.CallAsync(
+            RemoteRegistry.OpenKey,
+            (key.Value, new RrpString(path), (uint)options, (uint)access),
+            cancellationToken).ConfigureAwait(false);
         return Opened(RemoteRegistry.OpenKey.Name, opened, status);
     }
 
@@ -71,7 +79,11 @@ public sealed class RegistryClient(RpcClient rpc)
     /// <param name="key">An open key.</param>
     /// <param name="path">The path under it, with <c>\</c> between the names.</param>
     /// <param name="access">What the returned handle allows.</param>
-    /// <param name="options">How to create the key. Ignored if it exists.</param>
+    /// <param name="options">
+    /// How to create the key. If it exists, only <see cref="RegistryKeyOptions.OpenLink"/> counts, to open a symbolic
+    /// link itself; <see cref="RegistryKeyOptions.CreateLink"/> then fails with
+    /// <see cref="RegistryStatus.AlreadyExists"/>.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call; the key may have been created.</param>
     /// <returns>The key, and whether it is new.</returns>
     public async Task<(RegistryKeyHandle Key, bool IsNew)> CreateKeyAsync(
@@ -101,6 +113,34 @@ public sealed class RegistryClient(RpcClient rpc)
         ArgumentNullException.ThrowIfNull(key);
         ArgumentException.ThrowIfNullOrEmpty(path);
         return ActAsync(RemoteRegistry.DeleteKey, (key.Value, new RrpString(path)), cancellationToken);
+    }
+
+    /// <summary>
+    /// Deletes a key with all its subkeys. The protocol has no such call: this lists the subkeys, and deletes them from
+    /// the bottom, a few calls for each key.
+    /// </summary>
+    /// <remarks>
+    /// A key that somebody else deletes meanwhile is no error. A key that the server refuses to delete fails the call,
+    /// with its path in the message, and so does a symbolic link, the key itself or one under it: the protocol cannot
+    /// delete a link, so it is neither followed nor changed. The keys deleted before that stay deleted.
+    /// </remarks>
+    /// <param name="key">An open key.</param>
+    /// <param name="path">
+    /// The path of the key to delete, under it. Neither it nor a part of it can be empty, which would be that key.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the calls; a part of the subkeys may have been deleted.</param>
+    /// <exception cref="NotSupportedException">There is a symbolic link. The message has its path.</exception>
+    public Task DeleteTreeAsync(RegistryKeyHandle key, string path, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(path);
+        CheckName(path, nameof(path));
+        if (path.Split('\\').Contains(""))
+        {
+            throw new ArgumentException("the path of the key to delete is empty or has an empty part", nameof(path));
+        }
+
+        return new RegistryTreeDeletion(this, cancellationToken).RunAsync(key, path);
     }
 
     /// <summary>How many subkeys and values a key has, and when it last changed.</summary>
@@ -225,6 +265,90 @@ public sealed class RegistryClient(RpcClient rpc)
     }
 
     /// <summary>
+    /// Renames a value, with <see cref="RegistryAccess.QueryValue"/> and <see cref="RegistryAccess.SetValue"/>. The
+    /// protocol has no such call: this writes a copy, then deletes the old value. Fails with
+    /// <see cref="RegistryStatus.AlreadyExists"/> if there is a value of the new name.
+    /// </summary>
+    /// <remarks>
+    /// The names of values ignore case, and writing a value keeps the case that its name has. To change the case only,
+    /// the value is deleted before it is written, with a copy beside it all the while, named
+    /// <c>ironmsrpc-rename-</c> and a number: a connection that breaks in between leaves the copy.
+    /// </remarks>
+    /// <param name="key">The key.</param>
+    /// <param name="name">The name of the value, empty for the default value.</param>
+    /// <param name="newName">Its new name. Nothing is done if it is the same.</param>
+    /// <param name="cancellationToken">Cancels the calls.</param>
+    public async Task RenameValueAsync(
+        RegistryKeyHandle key, string name, string newName, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(newName);
+        CheckName(name, nameof(name));
+        CheckName(newName, nameof(newName));
+        if (name == newName)
+        {
+            return;
+        }
+
+        var value = await GetValueAsync(key, name, cancellationToken).ConfigureAwait(false);
+        var isSameValue = name.Equals(newName, StringComparison.OrdinalIgnoreCase);
+        var copy = newName;
+        for (var i = 0; isSameValue; i++)
+        {
+            copy = $"ironmsrpc-rename-{i}";
+            if (i == MaxCopyNames - 1 || await IsFreeAsync(copy).ConfigureAwait(false))
+            {
+                break;
+            }
+        }
+
+        await CheckIsFreeAsync(copy).ConfigureAwait(false);
+        await SetValueAsync(key, copy, value, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await DeleteValueAsync(key, name, cancellationToken).ConfigureAwait(false);
+        }
+        catch (RpcException e) when (e.Error == RpcError.Status)
+        {
+            // The server refused: the old value is there.
+            await Rpc.CallAsync(RemoteRegistry.DeleteValue, (key.Value, new RrpString(copy)), cancellationToken)
+                .ConfigureAwait(false);
+            throw;
+        }
+
+        if (isSameValue)
+        {
+            // The server may not agree that the two names are the same. The copy stays if this fails.
+            await CheckIsFreeAsync(newName).ConfigureAwait(false);
+            await SetValueAsync(key, newName, value, cancellationToken).ConfigureAwait(false);
+            await DeleteValueAsync(key, copy, cancellationToken).ConfigureAwait(false);
+        }
+
+        async Task CheckIsFreeAsync(string free)
+        {
+            if (!await IsFreeAsync(free).ConfigureAwait(false))
+            {
+                RpcException.ThrowIfFailed(nameof(RenameValueAsync), RegistryStatus.AlreadyExists);
+            }
+        }
+
+        async Task<bool> IsFreeAsync(string free)
+        {
+            var (_, _, _, _, status) = await Rpc.CallAsync(
+                RemoteRegistry.QueryValue,
+                (key.Value, new RrpString(free), Zero, Room(FirstDataSize), (uint?)FirstDataSize, Zero),
+                cancellationToken).ConfigureAwait(false);
+            if (status is not (RegistryStatus.FileNotFound or RegistryStatus.MoreData))
+            {
+                RpcException.ThrowIfFailed(RemoteRegistry.QueryValue.Name, status);
+            }
+
+            return status == RegistryStatus.FileNotFound;
+        }
+    }
+
+    /// <summary>
     /// The security descriptor of a key, self-relative (MS-DTYP 2.4.6), with <see cref="RegistryAccess.ReadControl"/>.
     /// </summary>
     public async Task<byte[]> GetSecurityAsync(
@@ -299,6 +423,15 @@ public sealed class RegistryClient(RpcClient rpc)
     {
         RpcException.ThrowIfFailed(operation, status);
         return new RegistryKeyHandle(Rpc, key);
+    }
+
+    /// <summary>The server stops reading a name at a null character, and would take it for another one.</summary>
+    private static void CheckName(string name, string parameter)
+    {
+        if (name.Contains('\0'))
+        {
+            throw new ArgumentException("a name of the registry has a null character", parameter);
+        }
     }
 
     private async Task ActAsync<TRequest>(

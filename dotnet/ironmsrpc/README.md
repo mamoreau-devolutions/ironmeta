@@ -12,7 +12,7 @@ Windows services. It follows the Rust crates layer by layer; see [the porting ru
 | `Devolutions.IronMsrpc` | `ironmsrpc-async`, `ironmsrpc-tokio` | done: concurrent and streaming calls over TCP or any `Stream`, endpoint resolution, RPC over HTTP (v1, and v2 straight to a server or through an RPC proxy) |
 | `Devolutions.IronMsrpc.NamedPipes` | `ironmsrpc-async`, `ironmsrpc-tokio` (feature `smb`) | done: calls over the named pipes of [ironsmb](../ironsmb/README.md) |
 | `Devolutions.IronMsrpc.Dcom` | `ironmsrpc-dcom`, `ironmsrpc-tokio` (`dcom`) | done: object references, activation, ORPC, `IRemUnknown`, `IObjectExporter`, the client and its pings, the server's side of the messages |
-| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`: all of MS-TSTS, that is sessions, their enumeration and notifications, connections, listeners, virtual IP addresses, shadowing and the legacy `IcaApi` with its typed information classes; and `InterfaceOperations`, the operations that read and those that act, for the rules of a proxy), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`) |
+| `Devolutions.IronMsrpc.Interfaces` | the interface crates | done, a namespace for each: `TerminalServices` (`ironmsrpc-tsts`: all of MS-TSTS, that is sessions, their enumeration and notifications, connections, listeners, virtual IP addresses, shadowing and the legacy `IcaApi` with its typed information classes), `Accounts` (`ironmsrpc-samr`), `RemoteShutdown` (`ironmsrpc-rsp`), `TaskScheduler` (`ironmsrpc-tsch`), `Services` (`ironmsrpc-scmr`), `Registry` (`ironmsrpc-rrp`), `Shares` (`ironmsrpc-srvs`), `EventLog` (`ironmsrpc-even`), `WindowsEvents` (`ironmsrpc-even6`), `Printing` (`ironmsrpc-rprn`), `SecurityPolicy` (`ironmsrpc-lsa`), `Workstation` (`ironmsrpc-wkst`), `DirectoryReplication` (`ironmsrpc-drsr`), `DirectoryRoles` (`ironmsrpc-dssp`), `Netlogon` (`ironmsrpc-nrpc`). For the rules of a proxy, an `InterfaceOperations` has the operations that read and those that act: `Operations` of `ServiceControl`, `RemoteRegistry`, `ServerService`, `EventLogService` and `WindowsEventService`, and `TerminalServicesOperations` |
 | `Devolutions.IronMsrpc.Server` | `ironmsrpc-server`, the server side of `ironmsrpc-tokio` | done: services over TCP, RPC over HTTP, an RPC proxy, named pipes or any `Stream`, authentication, streaming calls, the endpoint mapper, DCOM |
 | `Devolutions.IronMsrpc.Proxy` | `ironmsrpc-proxy` | done: a filtering relay, credential injection, a policy of interfaces, operations and DCOM classes |
 | `Devolutions.IronMsrpc.Tests` | the tests of every crate | follows |
@@ -26,7 +26,7 @@ Live tests run when the environment variables of the Rust ones are set: `IRONMSR
 `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. Those of `Services` also need
 `IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP. The one of `TerminalServices` that
 disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
-session that was opened for it.
+session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
 
 The tests of the server with the Rust client run when `IRONMSRPC_TEST_RUST_CLIENT` has the path of its program, which
 `cargo build -p ironmsrpc-tokio --example echo` builds as `target/debug/examples/echo`. The one of `ServerSessions` does with
@@ -192,6 +192,13 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
   of the server.
 - `Registry` keeps every character of a string, where Rust stops at the first null, and at least doubles the room for a value
   each time that the server asks for more. `Shares` also closes open files and sessions.
+- `Registry` deletes a key with its subkeys (`DeleteTreeAsync`): the error of a key that the server refuses to delete has its
+  path. The protocol cannot delete a symbolic link: one is never followed or changed, and fails the call with a
+  `NotSupportedException`. The keys deleted before stay deleted. `RenameValueAsync` writes a copy before it deletes anything.
+- `Services` restarts a service with those that depend on it (`RestartServiceAsync`, `StopServiceAsync`), within one time
+  limit whose `TimeoutException` tells what was waited for. After a failure, those that ran are started again.
+- `EventLog` and `WindowsEvents` clear a log, after a backup to a file of the server if one is asked for. `EventLog` takes an
+  ordinary path, and makes the NT object path that the protocol wants of it.
 - `EventLog` ignores the offset of data that has no length, as MS-EVEN asks, and refuses records out of order. `EventLog` and
   `Printing` stop asking when a server wants a larger buffer each time.
 - `WindowsEvents` gives the events of a channel as an `IAsyncEnumerable` of `WindowsEvent`, which has the fields of an event

@@ -39,6 +39,9 @@ public static class RemoteRegistry
     /// <summary>The most data of a value that one call returns: the <c>range</c> of the IDL.</summary>
     public const uint MaxDataSize = 0x400_0000;
 
+    /// <summary>The most levels of keys that Windows allows.</summary>
+    public const int MaxDepth = 512;
+
     public static readonly SyntaxId Interface = new("338cd001-2244-31f1-aaaa-900038001003", 1, 0);
 
     /// <summary>
@@ -203,6 +206,51 @@ public static class RemoteRegistry
     public static readonly RpcOperation<
         (ushort? ServerName, uint DesiredAccess), (ContextHandle Key, uint Status)> OpenPerformanceNlsText =
         OpenRootOperation(33, "OpenPerformanceNlsText");
+
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number, and so are the shutdowns of <see cref="RemoteShutdown.RegistryShutdown"/>, which is the same interface.
+    /// </summary>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            OpenClassesRoot.Opnum,
+            OpenCurrentUser.Opnum,
+            OpenLocalMachine.Opnum,
+            OpenPerformanceData.Opnum,
+            OpenUsers.Opnum,
+            CloseKey.Opnum,
+            EnumKey.Opnum,
+            EnumValue.Opnum,
+            GetKeySecurity.Opnum,
+            OpenKey.Opnum,
+            QueryInfoKey.Opnum,
+            QueryValue.Opnum,
+            GetVersion.Opnum,
+            OpenCurrentConfig.Opnum,
+            29, // BaseRegQueryMultipleValues
+            OpenPerformanceText.Opnum,
+            OpenPerformanceNlsText.Opnum,
+            34, // BaseRegQueryMultipleValues2
+        ],
+        [
+            CreateKey.Opnum,
+            DeleteKey.Opnum,
+            DeleteValue.Opnum,
+            FlushKey.Opnum,
+            13, // BaseRegLoadKey
+            18, // BaseRegReplaceKey
+            19, // BaseRegRestoreKey
+            20, // BaseRegSaveKey, which writes a file on the server
+            21, // BaseRegSetKeySecurity
+            SetValue.Opnum,
+            23, // BaseRegUnLoadKey
+            24, // BaseInitiateSystemShutdown
+            RemoteShutdown.RegistryShutdown.AbortSystemShutdown.Opnum,
+            RemoteShutdown.RegistryShutdown.InitiateSystemShutdownEx.Opnum,
+            31, // BaseRegSaveKeyEx
+            35, // BaseRegDeleteKeyEx
+        ]);
 
     private static NdrParameters<ContextHandle> KeyRequest => Parameters(ContextHandle.Ndr);
 

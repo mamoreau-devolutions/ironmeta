@@ -68,4 +68,16 @@ public class EventLogLiveTests
         Assert.Equal(logged.Strings, read.Strings);
         Assert.Equal(logged.Data, read.Data);
     }
+
+    /// <summary>Clears the classic log that <c>IRONMSRPC_TEST_EVENT_LOG</c> names, and no other.</summary>
+    [SkippableFact]
+    public async Task ClearsALog()
+    {
+        var name = LiveServer.Require("IRONMSRPC_TEST_EVENT_LOG");
+        await using var rpc = await LiveServer.ConnectPipeAsync(
+            EventLogService.Pipe, EventLogService.Interface, AuthLevel.PacketPrivacy);
+        await using var log = await new EventLogClient(rpc).OpenLogAsync(name);
+        await log.ClearAsync();
+        Assert.Equal(0u, await log.GetRecordCountAsync());
+    }
 }

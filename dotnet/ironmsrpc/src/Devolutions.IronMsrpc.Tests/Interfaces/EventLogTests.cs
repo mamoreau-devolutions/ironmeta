@@ -38,6 +38,8 @@ public class EventLogTests
         Check("Handle", EventLogService.DeregisterEventSource.Request, Handle);
         Check("Handle", EventLogService.GetRecordCount.Request, Handle);
         Check("Handle", EventLogService.GetOldestRecord.Request, Handle);
+        Check("Clear", EventLogService.ClearLog.Request, (Handle, null));
+        Check("ClearWithBackup", EventLogService.ClearLog.Request, (Handle, @"\??\C:\a.evt"));
         Check("Read", EventLogService.Read.Request, (Handle, (uint)SeekForwards, 1234u, 0x10000u));
         Check("Report", EventLogService.ReportEvent.Request, Report(["a", "", "two"], [9, 8, 7]));
         Check("ReportEmpty", EventLogService.ReportEvent.Request, Report(null, null));
@@ -380,6 +382,41 @@ public class EventLogTests
             EventLogStatus.AccessDenied, (await rpc.CallAsync(EventLogService.ReportEvent, request)).Status);
     }
 
+    [Theory]
+    [MemberData(nameof(Syntaxes))]
+    public async Task ClearsALog(NdrSyntax syntax)
+    {
+        var service = new EventLogs();
+        await using var rpc = await ConnectAsync(service, syntax);
+        var client = new EventLogClient(rpc);
+        await using (var log = await client.OpenLogAsync("Application"))
+        {
+            await log.ClearAsync(@"C:\logs\a.evt");
+            Assert.Equal(0u, await log.GetRecordCountAsync());
+
+            // The file is there now: nothing is cleared. The numbers start again.
+            await using (var source = await client.OpenSourceAsync("IronTest"))
+            {
+                await source.ReportAsync(new NewEvent { ComputerName = "CLIENT01" });
+            }
+
+            await FailsAsync(EventLogStatus.ObjectNameCollision, () => log.ClearAsync(@"C:\logs\a.evt"));
+            Assert.Equal(1u, await log.GetRecordCountAsync());
+            Assert.Equal(1u, await log.GetOldestRecordNumberAsync());
+            await log.ClearAsync();
+            Assert.Equal(0u, await log.GetRecordCountAsync());
+
+            // The paths of objects are for Windows: the caller has those of files.
+            await log.ClearAsync(@"\\server\share\b.evt");
+            await log.ClearAsync(@"\??\C:\logs\c.evt");
+            Assert.Equal(
+                [@"\??\C:\logs\a.evt", @"\??\UNC\server\share\b.evt", @"\??\C:\logs\c.evt"], service.Files);
+            await Assert.ThrowsAsync<ArgumentException>(() => log.ClearAsync(""));
+            service.Handles.Clear();
+            await FailsAsync(EventLogStatus.InvalidHandle, () => log.ClearAsync());
+        }
+    }
+
     [Fact]
     public async Task ClosedHandles()
     {
@@ -581,12 +618,14 @@ public class EventLogTests
         private int _nextHandle = 1;
 
         public EventLogs() => _service = new RpcService(EventLogService.Interface)
+            .Serve(EventLogService.ClearLog, (_, r) => Clear(r.Log, r.BackupPath))
             .Serve(EventLogService.OpenLog, (_, r) => OpenLog(r.LogName, r.ServerName, r.ModuleName))
             .Serve(EventLogService.CloseLog, (_, handle) => Close(handle, isSource: false))
             .Serve(EventLogService.RegisterEventSource, (_, r) => (Open("Application", r.SourceName), 0u))
             .Serve(EventLogService.DeregisterEventSource, (_, handle) => Close(handle, isSource: true))
             .Serve(EventLogService.GetRecordCount, (_, handle) => Number(handle, log => (uint)log.Count))
-            .Serve(EventLogService.GetOldestRecord, (_, handle) => Number(handle, log => log[0].RecordNumber))
+            .Serve(EventLogService.GetOldestRecord, (_, handle) =>
+                Number(handle, log => log.Count == 0 ? 0 : log[0].RecordNumber))
             .Serve(EventLogService.Read, (_, r) => Read(r.Log, r.Flags, r.RecordNumber, r.BufferSize))
             .Serve(EventLogService.ReportEvent, (_, request) => Report(request))
             .Serve(EventLogService.GetLogInformation, (_, r) => GetInformation(r.Log, r.Level, r.BufferSize));
@@ -594,6 +633,9 @@ public class EventLogTests
         public SyntaxId Interface => _service.Interface;
 
         public Dictionary<Guid, OpenHandle> Handles { get; } = [];
+
+        /// <summary>The backups of logs.</summary>
+        public List<string> Files { get; } = [];
 
         /// <summary>The number of reads that returned records.</summary>
         public int Reads { get; set; }
@@ -616,6 +658,27 @@ public class EventLogTests
         public ValueTask<byte[]> CallAsync(
             RpcCall call, ReadOnlyMemory<byte> stub, CancellationToken cancellationToken) =>
             _service.CallAsync(call, stub, cancellationToken);
+
+        private uint Clear(ContextHandle handle, string? backupPath)
+        {
+            if (!Handles.TryGetValue(handle.Uuid, out var open))
+            {
+                return EventLogStatus.InvalidHandle;
+            }
+
+            if (backupPath is not null)
+            {
+                if (Files.Contains(backupPath))
+                {
+                    return EventLogStatus.ObjectNameCollision;
+                }
+
+                Files.Add(backupPath);
+            }
+
+            _logs[open.Log].Clear();
+            return 0;
+        }
 
         private (ContextHandle Log, uint Status) OpenLog(string name, ushort? serverName, string? moduleName) =>
             _logs.ContainsKey(name) && serverName is null && moduleName is null
@@ -699,7 +762,7 @@ public class EventLogTests
             var log = _logs[open.Log];
             log.Add(new EventLogRecord
             {
-                RecordNumber = log[^1].RecordNumber + 1,
+                RecordNumber = (log.LastOrDefault()?.RecordNumber ?? 0) + 1,
                 TimeGenerated = DateTimeOffset.FromUnixTimeSeconds(request.Time).UtcDateTime,
                 TimeWritten = DateTime.UtcNow,
                 EventId = request.EventId,

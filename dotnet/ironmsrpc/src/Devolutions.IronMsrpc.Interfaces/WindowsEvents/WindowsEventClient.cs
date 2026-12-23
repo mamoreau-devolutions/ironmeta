@@ -179,13 +179,9 @@ public sealed class WindowsEventClient(RpcClient rpc)
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
-        if ((flags & (EventQueryFlags.ChannelPath | EventQueryFlags.FilePath)) == 0)
-        {
-            flags |= EventQueryFlags.ChannelPath;
-        }
-
         var response = await Rpc
-            .CallAsync(WindowsEventService.Query, (path, query, (uint)flags), cancellationToken).ConfigureAwait(false);
+            .CallAsync(WindowsEventService.Query, (path, query, (uint)WithPathKind(flags)), cancellationToken)
+            .ConfigureAwait(false);
         RpcException.ThrowIfFailed(WindowsEventService.Query.Name, response.Error);
         return new RemoteEventQuery(Rpc, response.Handle, response.Control, response.Channels ?? [], false);
     }
@@ -258,6 +254,57 @@ public sealed class WindowsEventClient(RpcClient rpc)
 
         async Task<DateTime?> GetTimeAsync(EventLogProperty property) =>
             WindowsTypes.ToFileTime((long)await GetAsync(property).ConfigureAwait(false));
+    }
+
+    /// <summary>Removes all the events of a channel, after a backup of them if one is asked for.</summary>
+    /// <param name="channel">The channel.</param>
+    /// <param name="backupPath">
+    /// The file to write them to first, a path on the server, which must not exist; null for no backup. The channel is
+    /// not cleared if that fails.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call, also on the server; the channel may be cleared.</param>
+    /// <exception cref="ArgumentException">The path is empty, which the server would take for no backup.</exception>
+    public Task ClearLogAsync(
+        string channel, string? backupPath = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(channel);
+        if (backupPath is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(backupPath);
+        }
+
+        return ControlAsync(
+            WindowsEventService.ClearLog, control => (control, channel, backupPath, 0u), cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes events to a file on the server, an <c>.evtx</c> log. It has the data of the events, and not the text of
+    /// their messages.
+    /// </summary>
+    /// <param name="path">
+    /// A channel, or an exported log on the server with <see cref="EventQueryFlags.FilePath"/>; null for a structured
+    /// query, which names its channels.
+    /// </param>
+    /// <param name="backupPath">The file, a path on the server, which must not exist.</param>
+    /// <param name="query">An XPath query, <c>*</c> for all of the events, or a structured query.</param>
+    /// <param name="flags">
+    /// What the path is: a channel, unless they say that it is a file; and
+    /// <see cref="EventQueryFlags.TolerateQueryErrors"/>.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call, also on the server; the file may be there.</param>
+    public Task ExportLogAsync(
+        string? path,
+        string backupPath,
+        string query = "*",
+        EventQueryFlags flags = EventQueryFlags.ChannelPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(backupPath);
+        ArgumentException.ThrowIfNullOrEmpty(query);
+        return ControlAsync(
+            WindowsEventService.ExportLog,
+            control => (control, path, query, backupPath, (uint)WithPathKind(flags)),
+            cancellationToken);
     }
 
     /// <summary>The names of the channels.</summary>
@@ -364,6 +411,59 @@ public sealed class WindowsEventClient(RpcClient rpc)
             0x0A or 0x11 => value,
             var type => throw new WireFormatException($"a property of a log of type 0x{type:x}"),
         };
+    }
+
+    /// <summary>A path is that of a channel, unless the flags say that it is a file.</summary>
+    private static EventQueryFlags WithPathKind(EventQueryFlags flags) =>
+        (flags & (EventQueryFlags.ChannelPath | EventQueryFlags.FilePath)) == 0
+            ? flags | EventQueryFlags.ChannelPath
+            : flags;
+
+    /// <summary>Calls an operation that takes a control handle, with which it is canceled on the server too.</summary>
+    private async Task ControlAsync<TRequest>(
+        RpcOperation<TRequest, (EventErrorInfo Info, uint Error)> operation,
+        Func<ContextHandle, TRequest> request,
+        CancellationToken cancellationToken)
+    {
+        var (control, opening) = await Rpc.CallAsync(WindowsEventService.OpenControl, default, cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(WindowsEventService.OpenControl.Name, opening);
+        try
+        {
+            var (info, error) = await Rpc.CallAsync(operation, request(control), cancellationToken)
+                .ConfigureAwait(false);
+            ThrowIfFailed(operation.Name, info, error);
+        }
+        catch (OperationCanceledException)
+        {
+            // The same as closing: whether it succeeds changes nothing here.
+            await Rpc.CloseAsync(WindowsEventService.Cancel, control).ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            await Rpc.CloseAsync(WindowsEventService.Close, control).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Windows may return success, with an error in the <c>RpcInfo</c> only (MS-EVEN6, note 32): all of it is 0 when a
+    /// call succeeds.
+    /// </summary>
+    private static void ThrowIfFailed(string operation, EventErrorInfo info, uint error)
+    {
+        var status = error != 0 ? error
+            : info.Error != 0 ? info.Error
+            : info.SubError != 0 ? info.SubError
+            : info.SubErrorParameter;
+        if (status != 0)
+        {
+            throw new RpcException(
+                RpcError.Status,
+                $"{operation} failed with status 0x{status:X8} (error 0x{info.Error:X8}, "
+                + $"0x{info.SubError:X8}, 0x{info.SubErrorParameter:X8})",
+                status);
+        }
     }
 
     internal async Task<string> RenderAsync(

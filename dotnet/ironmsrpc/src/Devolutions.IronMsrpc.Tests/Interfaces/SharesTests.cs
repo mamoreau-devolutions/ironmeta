@@ -3,7 +3,9 @@ using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.Shares;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
+using Devolutions.IronMsrpc.Server;
 using Devolutions.IronMsrpc.Tests.Client;
+using Devolutions.IronMsrpc.Tests.Server;
 
 namespace Devolutions.IronMsrpc.Tests.Interfaces;
 
@@ -20,6 +22,12 @@ public class SharesTests
         MaxUses = ShareInformation.Unlimited,
     };
 
+    /// <summary>A self-relative security descriptor with an empty DACL.</summary>
+    private static readonly byte[] NoAccess =
+    [
+        1, 0, 4, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0,
+    ];
+
     public static TheoryData<NdrSyntax> Syntaxes => [.. Enum.GetValues<NdrSyntax>()];
 
     [Theory]
@@ -33,6 +41,19 @@ public class SharesTests
             (null, 2, Info(2, new ShareInformation { Name = "s", Path = @"C:\", Remark = "r" }), 0));
         Check("ShareSetRemark", ServerService.ShareSetInfo)(
             (null, "s", 1004, Info(1004, new ShareInformation { Remark = "r" }), 0));
+        Check("ShareAdd502", ServerService.ShareAdd)(
+            (null, 502, Info(502, new ShareInformation
+            {
+                Name = "s",
+                Path = @"C:\",
+                Remark = "r",
+                MaxUses = 5,
+                SecurityDescriptor = NoAccess,
+            }), 0));
+        Check("ShareSetMaxUses", ServerService.ShareSetInfo)(
+            (null, "s", 1006, Info(1006, new ShareInformation { MaxUses = 10 }), 0));
+        Check("ShareSetSecurity", ServerService.ShareSetInfo)(
+            (null, "s", 1501, Info(1501, new ShareInformation { SecurityDescriptor = NoAccess }), 0));
         Check("ShareDel", ServerService.ShareDel)((null, "data", 0));
         Check("ServerGetInfo", ServerService.ServerGetInfo)((null, 101));
         Check("RemoteTod", ServerService.RemoteTod)(null);
@@ -92,6 +113,10 @@ public class SharesTests
 
         var share = CheckResponse("ShareGetInfoResponse", ServerService.ShareGetInfo, syntax)((Info(2, Data), 0));
         Assert.Equal((2u, Data), (share.Info.Level, share.Info.Value));
+        share = CheckResponse("ShareGetInfo502Response", ServerService.ShareGetInfo, syntax)(
+            (Info(502, Data with { SecurityDescriptor = NoAccess }), 0));
+        Assert.Equal(NoAccess, share.Info.Value!.SecurityDescriptor);
+        Assert.Equal(Data, share.Info.Value with { SecurityDescriptor = null });
         share = CheckResponse("ShareGetInfoMissing", ServerService.ShareGetInfo, syntax)(
             (Info<ShareInformation>(1, null), ServerStatus.ShareNotFound));
         Assert.Null(share.Info.Value);
@@ -255,6 +280,71 @@ public class SharesTests
         var deleting = client.DeleteShareAsync("data");
         Assert.Equal((null, "data", 0u), await AnswerAsync(server, ServerService.ShareDel)(0));
         await deleting;
+    }
+
+    /// <summary>The limit of users and the permissions, on a server in memory.</summary>
+    [Theory]
+    [MemberData(nameof(Syntaxes))]
+    public async Task LimitsAndPermissions(NdrSyntax syntax)
+    {
+        var shares = new Dictionary<string, ShareInformation>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["C$"] = new() { Name = "C$", Path = @"C:\", Type = ShareType.Disk | ShareType.Special },
+            ["IPC$"] = new() { Name = "IPC$", Type = ShareType.Ipc | ShareType.Special },
+            ["Printer"] = new() { Name = "Printer", Type = ShareType.PrintQueue },
+        };
+        var levels = new List<uint>();
+        var isAdministrator = true;
+        var service = new RpcService(ServerService.Interface)
+            .Serve(ServerService.ShareEnum, (_, r) => isAdministrator || r.Info.Level < 2
+                ? (Page(r.Info.Level, [.. shares.Values]), (uint)shares.Count, r.ResumeHandle, 0u)
+                : (Info<EntryContainer<ShareInformation>>(r.Info.Level, null), 0u, r.ResumeHandle, 5u))
+            .Serve(ServerService.ShareAdd, (_, r) =>
+            {
+                levels.Add(r.Level);
+                shares.Add(r.Info.Value!.Name, r.Info.Value);
+                return (r.ParameterError, 0u);
+            })
+            .Serve(ServerService.ShareGetInfo, (_, r) => isAdministrator
+                ? (Info(r.Level, shares[r.Name]), 0u)
+                : (Info<ShareInformation>(r.Level, null), 5u))
+            .Serve(ServerService.ShareSetInfo, (_, r) =>
+            {
+                levels.Add(r.Level);
+                var (old, value) = (shares[r.Name], r.Info.Value!);
+                shares[r.Name] = r.Level switch
+                {
+                    1006 => old with { MaxUses = value.MaxUses },
+                    1501 => old with { SecurityDescriptor = value.SecurityDescriptor },
+                    _ => old,
+                };
+                return (r.ParameterError, isAdministrator ? 0u : 5u);
+            });
+        var config = new BindConfig(service.Interface) { Ndr64 = syntax == NdrSyntax.Ndr64 };
+        await using var rpc = await TestServer.ConnectAsync(new RpcServer([service]), new Binder(config));
+        var client = new ServerServiceClient(rpc);
+        await client.AddShareAsync("Data", @"C:\data", "r", 5, NoAccess);
+        var share = await client.GetShareWithSecurityAsync("data");
+        Assert.Equal((5u, @"C:\data", "r"), (share.MaxUses, share.Path, share.Remark));
+        Assert.Equal(NoAccess, share.SecurityDescriptor);
+        await client.SetShareMaxUsesAsync("Data", ShareInformation.Unlimited);
+        byte[] everyone = [.. NoAccess[..16], 0, 0, 0, 0];
+        await client.SetShareSecurityAsync("Data", everyone);
+        share = await client.GetShareWithSecurityAsync("Data");
+        Assert.Equal(ShareInformation.Unlimited, share.MaxUses);
+        Assert.Equal(everyone, share.SecurityDescriptor);
+        Assert.Equal([502, 1006, 1501], levels);
+
+        // The administrative shares are there, and say so.
+        var disks = await client.GetDiskSharesAsync(withDetails: true);
+        Assert.Equal([("C$", true), ("Data", false)], disks.Select(s => (s.Name, s.IsSpecial)));
+
+        isAdministrator = false;
+        Assert.Equal(["C$", "Data"], (await client.GetDiskSharesAsync()).Select(s => s.Name));
+        await AssertFailsAsync(client.GetSharesAsync(withDetails: true), ServerStatus.AccessDenied);
+        await AssertFailsAsync(client.GetDiskSharesAsync(withDetails: true), ServerStatus.AccessDenied);
+        await AssertFailsAsync(client.GetShareWithSecurityAsync("Data"), ServerStatus.AccessDenied);
+        await AssertFailsAsync(client.SetShareMaxUsesAsync("Data", 1), ServerStatus.AccessDenied);
     }
 
     [Fact]

@@ -85,6 +85,13 @@ public static class EventLogService
 
     public static readonly SyntaxId Interface = new("82273fdc-e32a-18c3-3f78-827929dc23ea", 0, 0);
 
+    /// <summary>
+    /// <c>ElfrClearELFW</c>. The backup is an NT object path, <c>\??\C:\...</c>, of a file that does not exist; null
+    /// for none.
+    /// </summary>
+    public static readonly RpcOperation<(ContextHandle Log, string? BackupPath), uint> ClearLog = new(
+        Interface, 0, "ElfrClearELFW", Parameters(ContextHandle.Ndr, Unique(LogName.Ndr)), Parameters(U32));
+
     public static readonly RpcOperation<ContextHandle, (ContextHandle Log, uint Status)> CloseLog =
         new(Interface, 2, "ElfrCloseEL", Parameters(ContextHandle.Ndr), Parameters(ContextHandle.Ndr, U32));
 
@@ -158,6 +165,40 @@ public static class EventLogService
             "ElfrGetLogInformation",
             Parameters(ContextHandle.Ndr, U32, Ranged(U32, 0, MaxInformationBuffer)),
             Parameters(ConformantBytes, U32, U32));
+
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number. Opening an event source counts as acting: it only serves to log events.
+    /// </summary>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            CloseLog.Opnum,
+            DeregisterEventSource.Opnum,
+            GetRecordCount.Opnum,
+            GetOldestRecord.Opnum,
+            6, // ElfrChangeNotify
+            OpenLog.Opnum,
+            9, // ElfrOpenBELW
+            Read.Opnum,
+            14, // ElfrOpenELA
+            16, // ElfrOpenBELA
+            17, // ElfrReadELA
+            GetLogInformation.Opnum,
+        ],
+        [
+            ClearLog.Opnum,
+            1, // ElfrBackupELFW, which writes a file on the server
+            RegisterEventSource.Opnum,
+            ReportEvent.Opnum,
+            12, // ElfrClearELFA
+            13, // ElfrBackupELFA
+            15, // ElfrRegisterEventSourceA
+            18, // ElfrReportEventA
+            24, // ElfrReportEventAndSourceW
+            25, // ElfrReportEventExW
+            26, // ElfrReportEventExA
+        ]);
 }
 
 /// <summary>

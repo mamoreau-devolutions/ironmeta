@@ -70,8 +70,8 @@ public static class ServerService
             Parameters(U32));
 
     /// <summary>
-    /// <c>NetrShareAdd</c>, for level 2. After <see cref="ServerStatus.InvalidParameter"/>, <c>ParameterError</c> is
-    /// the index of the member at fault (MS-SRVS 2.2.2.11).
+    /// <c>NetrShareAdd</c>, for levels 2 and 502. After <see cref="ServerStatus.InvalidParameter"/>,
+    /// <c>ParameterError</c> is the index of the member at fault (MS-SRVS 2.2.2.11).
     /// </summary>
     public static readonly RpcOperation<
         (string? ServerName, uint Level, LeveledInfo<ShareInformation> Info, uint? ParameterError),
@@ -83,7 +83,7 @@ public static class ServerService
             Parameters(Unique(WideString), U32, Share, UniqueValue(U32)),
             Parameters(UniqueValue(U32), U32));
 
-    /// <summary><c>NetrShareEnum</c>, for levels 1 and 2.</summary>
+    /// <summary><c>NetrShareEnum</c>, for levels 1, 2 and 502.</summary>
     public static readonly RpcOperation<
         (string? ServerName, LeveledInfo<EntryContainer<ShareInformation>> Info, uint PreferredLength,
             uint? ResumeHandle),
@@ -96,7 +96,7 @@ public static class ServerService
             Parameters(Unique(WideString), Shares, U32, UniqueValue(U32)),
             Parameters(Shares, U32, UniqueValue(U32), U32));
 
-    /// <summary><c>NetrShareGetInfo</c>, for levels 1 and 2.</summary>
+    /// <summary><c>NetrShareGetInfo</c>, for levels 1, 2 and 502.</summary>
     public static readonly RpcOperation<
         (string? ServerName, string Name, uint Level), (LeveledInfo<ShareInformation> Info, uint Status)>
         ShareGetInfo =
@@ -107,7 +107,10 @@ public static class ServerService
             Parameters(Unique(WideString), WideString, U32),
             Parameters(Share, U32));
 
-    /// <summary><c>NetrShareSetInfo</c>, for level 1004 (the remark) and level 2.</summary>
+    /// <summary>
+    /// <c>NetrShareSetInfo</c>, for levels 1004 (the remark), 1006 (the limit of users) and 1501 (the permissions), and
+    /// for levels 2 and 502.
+    /// </summary>
     public static readonly RpcOperation<
         (string? ServerName, string Name, uint Level, LeveledInfo<ShareInformation> Info, uint? ParameterError),
         (uint? ParameterError, uint Status)> ShareSetInfo =
@@ -139,6 +142,64 @@ public static class ServerService
             Parameters(Unique(WideString)),
             Parameters(Unique(ServerTime.Ndr), U32));
 
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number.
+    /// </summary>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            ConnectionEnum.Opnum,
+            FileEnum.Opnum,
+            10, // NetrFileGetInfo
+            SessionEnum.Opnum,
+            ShareEnum.Opnum,
+            ShareGetInfo.Opnum,
+            20, // NetrShareCheck
+            ServerGetInfo.Opnum,
+            23, // NetrServerDiskEnum
+            24, // NetrServerStatisticsGet
+            26, // NetrServerTransportEnum
+            RemoteTod.Opnum,
+            30, // NetprPathType
+            31, // NetprPathCanonicalize
+            32, // NetprPathCompare
+            33, // NetprNameValidate
+            34, // NetprNameCanonicalize
+            35, // NetprNameCompare
+            36, // NetrShareEnumSticky
+            39, // NetrpGetFileSecurity
+            43, // NetrDfsGetVersion
+            52, // NetrDfsManagerReportSiteInfo
+            55, // NetrServerAliasEnum
+        ],
+        [
+            FileClose.Opnum,
+            SessionDel.Opnum,
+            ShareAdd.Opnum,
+            ShareSetInfo.Opnum,
+            ShareDel.Opnum,
+            19, // NetrShareDelSticky
+            22, // NetrServerSetInfo
+            25, // NetrServerTransportAdd
+            27, // NetrServerTransportDel
+            37, // NetrShareDelStart
+            38, // NetrShareDelCommit
+            40, // NetrpSetFileSecurity
+            41, // NetrServerTransportAddEx
+            44, // NetrDfsCreateLocalPartition
+            45, // NetrDfsDeleteLocalPartition
+            46, // NetrDfsSetLocalVolumeState
+            48, // NetrDfsCreateExitPoint
+            49, // NetrDfsDeleteExitPoint
+            50, // NetrDfsModifyPrefix
+            51, // NetrDfsFixLocalVolume
+            53, // NetrServerTransportDelEx
+            54, // NetrServerAliasAdd
+            56, // NetrServerAliasDel
+            57, // NetrShareDelEx
+        ]);
+
     private static NdrType<LeveledInfo<EntryContainer<ShareConnection>>> Connections =>
         ServerNdr.Enumeration((1, ShareConnection.Level1));
 
@@ -149,9 +210,15 @@ public static class ServerService
         ServerNdr.Enumeration((10, SessionInformation.Level10), (502, SessionInformation.Level502));
 
     private static NdrType<LeveledInfo<EntryContainer<ShareInformation>>> Shares =>
-        ServerNdr.Enumeration((1, ShareInformation.Level1), (2, ShareInformation.Level2));
+        ServerNdr.Enumeration(
+            (1, ShareInformation.Level1), (2, ShareInformation.Level2), (502, ShareInformation.Level502));
 
     /// <summary><c>SHARE_INFO</c>.</summary>
     private static LeveledInfoType<ShareInformation> Share => new(
-        (1, ShareInformation.Level1), (2, ShareInformation.Level2), (1004, ShareInformation.Level1004));
+        (1, ShareInformation.Level1),
+        (2, ShareInformation.Level2),
+        (502, ShareInformation.Level502),
+        (1004, ShareInformation.Level1004),
+        (1006, ShareInformation.Level1006),
+        (1501, ShareInformation.Level1501));
 }

@@ -69,7 +69,7 @@ public static class ServerStatus
     public const uint InvalidComputer = 2351;
 }
 
-/// <summary>A share, from <c>SHARE_INFO_1</c> or <c>SHARE_INFO_2</c>.</summary>
+/// <summary>A share, from <c>SHARE_INFO_1</c>, <c>SHARE_INFO_2</c> or <c>SHARE_INFO_502_I</c>.</summary>
 public sealed record ShareInformation
 {
     /// <summary><c>shi2_max_uses</c> without a limit.</summary>
@@ -91,9 +91,31 @@ public sealed record ShareInformation
         .Field(Unique(WideString), s => s.Path, (s, v) => s.Path = v)
         .Field(Unique(WideString), _ => null, (_, _) => { });
 
+    /// <summary><c>SHARE_INFO_502_I</c>: level 2 and the security descriptor.</summary>
+    internal static readonly NdrType<ShareInformation> Level502 = Struct<ShareInformation>()
+        .Field(Unique(WideString), s => s.Name, (s, v) => s.Name = v ?? "")
+        .Field(U32, s => (uint)s.Type, (s, v) => s.Type = (ShareType)v)
+        .Field(Unique(WideString), s => s.Remark, (s, v) => s.Remark = v)
+        .Field(U32, _ => 0u, (_, _) => { })
+        .Field(U32, s => s.MaxUses ?? Unlimited, (s, v) => s.MaxUses = v)
+        .Field(U32, s => s.CurrentUses ?? 0, (s, v) => s.CurrentUses = v)
+        .Field(Unique(WideString), s => s.Path, (s, v) => s.Path = v)
+        .Field(Unique(WideString), _ => null, (_, _) => { })
+        .Field(U32, s => (uint)(s.SecurityDescriptor?.Length ?? 0), (_, _) => { })
+        .Field(Unique(ConformantBytes), s => s.SecurityDescriptor, (s, v) => s.SecurityDescriptor = v);
+
     /// <summary><c>SHARE_INFO_1004</c>.</summary>
     internal static readonly NdrType<ShareInformation> Level1004 = Struct<ShareInformation>()
         .Field(Unique(WideString), s => s.Remark, (s, v) => s.Remark = v);
+
+    /// <summary><c>SHARE_INFO_1006</c>.</summary>
+    internal static readonly NdrType<ShareInformation> Level1006 = Struct<ShareInformation>()
+        .Field(U32, s => s.MaxUses ?? Unlimited, (s, v) => s.MaxUses = v);
+
+    /// <summary><c>SHARE_INFO_1501_I</c>.</summary>
+    internal static readonly NdrType<ShareInformation> Level1501 = Struct<ShareInformation>()
+        .Field(U32, s => (uint)(s.SecurityDescriptor?.Length ?? 0), (_, _) => { })
+        .Field(Unique(ConformantBytes), s => s.SecurityDescriptor, (s, v) => s.SecurityDescriptor = v);
 
     public string Name { get; set; } = "";
 
@@ -108,6 +130,15 @@ public sealed record ShareInformation
 
     /// <summary><see cref="Unlimited"/>, or how many users can use the share at once.</summary>
     public uint? MaxUses { get; set; }
+
+    /// <summary>
+    /// Who may use the share: a self-relative security descriptor (MS-DTYP 2.4.6). Level 502 only; null if the server
+    /// returns none, as for an administrative share.
+    /// </summary>
+    public byte[]? SecurityDescriptor { get; set; }
+
+    /// <summary>Whether it shares a directory, as <c>C$</c> does too.</summary>
+    public bool IsDisk => (Type & ShareType.KindMask) == ShareType.Disk;
 
     /// <summary>Whether it is an administrative share, such as <c>C$</c>.</summary>
     public bool IsSpecial => Type.HasFlag(ShareType.Special);

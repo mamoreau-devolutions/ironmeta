@@ -58,7 +58,7 @@ public class TerminalServicesProxyTests
         }
 
         // All the others too, and one that the protocol does not describe.
-        foreach (var operations in InterfaceOperations.All)
+        foreach (var operations in TerminalServicesOperations.All)
         {
             foreach (var opnum in operations.Acting.Append((ushort)200))
             {
@@ -97,7 +97,7 @@ public class TerminalServicesProxyTests
                 (ushort)o.GetType().GetProperty("Opnum")!.GetValue(o)!))
             .Order(Comparer<(SyntaxId, ushort)>.Create(Compare))
             .ToList();
-        var sorted = InterfaceOperations.All
+        var sorted = TerminalServicesOperations.All
             .SelectMany(i => i.Reading.Concat(i.Acting).Select(o => (i.Interface, o)))
             .Order(Comparer<(SyntaxId, ushort)>.Create(Compare))
             .ToList();
@@ -112,7 +112,7 @@ public class TerminalServicesProxyTests
     private static RpcFilter ReadOnlyFilter()
     {
         var policy = new RpcPolicy();
-        foreach (var operations in InterfaceOperations.All)
+        foreach (var operations in TerminalServicesOperations.All)
         {
             policy.AllowOperations(operations.Interface, operations.Reading);
         }
@@ -135,7 +135,7 @@ public class TerminalServicesProxyTests
             _server.WinStationService,
         ]);
         var (client, proxy) = DuplexStream.Create();
-        SyntaxId[] interfaces = [.. InterfaceOperations.All.Select(o => o.Interface)];
+        SyntaxId[] interfaces = [.. TerminalServicesOperations.All.Select(o => o.Interface)];
         if (terminates)
         {
             var options = new RpcServerOptions

@@ -197,6 +197,26 @@ public sealed class RemoteEventLog : IAsyncDisposable
             : throw new WireFormatException($"an EVENTLOG_FULL_INFORMATION of {buffer.Length} bytes");
     }
 
+    /// <summary>Removes all the events of the log, after a backup of them if one is asked for.</summary>
+    /// <param name="backupPath">
+    /// The file to write them to first, a path on the server such as <c>C:\Logs\system.evtx</c>, which must not exist;
+    /// null for no backup. The log is not cleared if that fails.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call; the log may have been cleared.</param>
+    /// <exception cref="ArgumentException">The path is empty, which the server would take for no backup.</exception>
+    public async Task ClearAsync(string? backupPath = null, CancellationToken cancellationToken = default)
+    {
+        if (backupPath is not null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(backupPath);
+        }
+
+        var status = await Rpc
+            .CallAsync(EventLogService.ClearLog, (Handle, ToObjectPath(backupPath)), cancellationToken)
+            .ConfigureAwait(false);
+        RpcException.ThrowIfFailed(EventLogService.ClearLog.Name, status);
+    }
+
     /// <summary>
     /// Reads the next records, as many as the server puts in one response; none at the end of the log.
     /// <see cref="EventLogClient.ReadAsync"/> reads a whole log.
@@ -243,6 +263,15 @@ public sealed class RemoteEventLog : IAsyncDisposable
         {
             await Rpc.CloseAsync(EventLogService.CloseLog, _handle).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>An NT object path (MS-EVEN 2.2.4.1), from the path that a user knows.</summary>
+    private static string? ToObjectPath(string? path)
+    {
+        const string Prefix = @"\??\";
+        return path is null || path.StartsWith(Prefix, StringComparison.Ordinal) ? path
+            : path.StartsWith(@"\\", StringComparison.Ordinal) ? $@"{Prefix}UNC\{path[2..]}"
+            : Prefix + path;
     }
 }
 

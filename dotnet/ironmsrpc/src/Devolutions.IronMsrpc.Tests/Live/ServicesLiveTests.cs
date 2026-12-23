@@ -153,6 +153,45 @@ public class ServicesLiveTests
             ServiceError.ServiceDoesNotExist, () => manager.OpenServiceAsync(name, ServiceAccess.QueryStatus));
     }
 
+    /// <summary>
+    /// Creates a service whose program is no service, tries to restart it, and deletes it: the service manager starts
+    /// the program, which ends at once.
+    /// </summary>
+    [SkippableFact]
+    public async Task RestartsAServiceThatFails()
+    {
+        await using var rpc = await ConnectAsync(SecurityPackage.Ntlm);
+        await using var manager = await new ServiceControlClient(rpc).OpenManagerAsync(
+            ServiceManagerAccess.Connect | ServiceManagerAccess.CreateService);
+        var name = $"ironmsrpc-test-{Guid.NewGuid():N}";
+        await using var service = await manager.CreateServiceAsync(
+            new NewService
+            {
+                ServiceName = name,
+                ErrorControl = ServiceErrorControl.Ignore,
+                BinaryPath = @"%SystemRoot%\System32\cmd.exe /c exit 0",
+            },
+            ServiceAccess.QueryStatus | ServiceAccess.Delete);
+        try
+        {
+            Assert.Empty(await manager.StopServiceAsync(name, TimeSpan.FromSeconds(30)));
+            var status = await service.WaitForStateAsync(ServiceState.Stopped, TimeSpan.FromSeconds(5));
+            Assert.Equal(ServiceState.Stopped, status.State);
+
+            // The start itself fails, or the service is seen to have stopped.
+            var error = await Assert.ThrowsAnyAsync<RpcException>(
+                () => manager.RestartServiceAsync(name, TimeSpan.FromSeconds(60)));
+            Assert.Equal(RpcError.Status, error.Error);
+            var late = await Assert.ThrowsAsync<TimeoutException>(
+                () => service.WaitForStateAsync(ServiceState.Running, TimeSpan.FromSeconds(1)));
+            Assert.Contains(name, late.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await service.DeleteAsync();
+        }
+    }
+
     private static async Task<RpcClient> ConnectAsync(SecurityPackage package)
     {
         var (host, options) = (LiveServer.Host, LiveServer.OptionsFor(package));

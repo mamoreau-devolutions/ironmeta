@@ -8,6 +8,10 @@ namespace Devolutions.IronMsrpc.Interfaces.RemoteShutdown;
 /// their named pipes. The caller needs the right to shut down the computer from the network. A failed call throws an
 /// <see cref="RpcException"/> with its Win32 error (<see cref="ShutdownStatus"/>).
 /// </summary>
+/// <remarks>
+/// The protocol has nothing to document an unexpected shutdown afterwards, as the Windows tool <c>shutdown /e</c> does.
+/// The <see cref="ShutdownOptions.Reason"/> and the message are those of a shutdown that this asks for.
+/// </remarks>
 /// <param name="rpc">The connection, which the client does not own.</param>
 public sealed class RemoteShutdownClient(RpcClient rpc)
 {

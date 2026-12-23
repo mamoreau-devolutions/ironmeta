@@ -107,6 +107,97 @@ public class PipeLiveTests
         await FailsAsync(RegistryStatus.FileNotFound, () => registry.OpenKeyAsync(software, name));
     }
 
+    /// <summary>
+    /// In a volatile key of its own, <c>HKLM\SOFTWARE\ironmsrpc-test-&lt;guid&gt;</c>: values that are renamed, and the
+    /// deletion of all of it. Without a symbolic link, which nothing could delete afterwards over this protocol.
+    /// </summary>
+    [SkippableFact]
+    public async Task DeletesARegistryTree()
+    {
+        await using var rpc = await LiveServer.ConnectPipeAsync(RemoteRegistry.Pipe, RemoteRegistry.Interface);
+        var registry = new RegistryClient(rpc);
+        await using var machine = await registry.OpenRootAsync(
+            RegistryRoot.LocalMachine, RegistryAccess.MaximumAllowed);
+        await using var software = await registry.OpenKeyAsync(
+            machine, "SOFTWARE", RegistryAccess.Read | RegistryAccess.CreateSubKey);
+        var name = $"ironmsrpc-test-{Guid.NewGuid():N}";
+        await CreateAsync(name, RegistryKeyOptions.Volatile);
+        try
+        {
+            await CreateAsync($@"{name}\Kept\Child", RegistryKeyOptions.Volatile);
+            await CreateAsync($@"{name}\Tree\A\B", RegistryKeyOptions.Volatile);
+            await CreateAsync($@"{name}\Tree\C", RegistryKeyOptions.Volatile);
+            await using (var tree = await registry.OpenKeyAsync(
+                software, $@"{name}\Tree", RegistryAccess.QueryValue | RegistryAccess.SetValue))
+            {
+                await registry.SetValueAsync(tree, "Old", RegistryValue.FromString("text"));
+                await registry.SetValueAsync(tree, "Other", RegistryValue.FromString("other"));
+                await FailsAsync(RegistryStatus.AlreadyExists, () => registry.RenameValueAsync(tree, "Old", "other"));
+                await registry.RenameValueAsync(tree, "Old", "New");
+                await registry.RenameValueAsync(tree, "New", "NEW");
+                var values = await registry.GetValuesAsync(tree);
+                Assert.Equal(["NEW", "Other"], values.Select(v => v.Name).Order(StringComparer.Ordinal));
+                Assert.Equal("text", values.Single(v => v.Name == "NEW").Value.AsString());
+            }
+
+            await registry.DeleteTreeAsync(software, $@"{name}\Tree");
+            await FailsAsync(RegistryStatus.FileNotFound, () => registry.OpenKeyAsync(software, $@"{name}\Tree"));
+            await using var kept = await registry.OpenKeyAsync(software, $@"{name}\Kept");
+            Assert.Equal("Child", Assert.Single(await registry.GetSubKeysAsync(kept)).Name);
+        }
+        finally
+        {
+            await registry.DeleteTreeAsync(software, name);
+        }
+
+        await FailsAsync(RegistryStatus.FileNotFound, () => registry.OpenKeyAsync(software, name));
+
+        async Task CreateAsync(string path, RegistryKeyOptions options)
+        {
+            var (key, _) = await registry.CreateKeyAsync(software, path, options: options);
+            await key.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Shares <c>C:\Windows\Temp</c> under a name of its own, which nobody can use, and deletes the share.
+    /// </summary>
+    [SkippableFact]
+    public async Task ChangesTheLimitAndPermissionsOfAShare()
+    {
+        await using var rpc = await LiveServer.ConnectPipeAsync(ServerService.Pipe, ServerService.Interface);
+        var server = new ServerServiceClient(rpc);
+        Assert.Contains(await server.GetDiskSharesAsync(), s => s is { Name: "ADMIN$", IsSpecial: true });
+        var name = $"ironmsrpc-test-{Guid.NewGuid():N}";
+
+        // An empty DACL, then one that lets BUILTIN\Administrators read.
+        byte[] nobody = [1, 0, 4, 0x80, .. new byte[12], 20, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0];
+        byte[] administrators =
+        [
+            1, 0, 4, 0x80, .. new byte[12], 20, 0, 0, 0, 2, 0, 32, 0, 1, 0, 0, 0,
+            0, 0, 24, 0, 0xA9, 0, 0x12, 0, 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0,
+        ];
+        await server.AddShareAsync(name, @"C:\Windows\Temp", "ironmsrpc live test", 5, nobody);
+        try
+        {
+            var share = await server.GetShareWithSecurityAsync(name);
+            Assert.Equal((5u, @"C:\Windows\Temp"), (share.MaxUses, share.Path));
+            Assert.Equal(0, AceCount(share.SecurityDescriptor!));
+            await server.SetShareMaxUsesAsync(name, ShareInformation.Unlimited);
+            await server.SetShareSecurityAsync(name, administrators);
+            share = await server.GetShareWithSecurityAsync(name);
+            Assert.Equal(ShareInformation.Unlimited, share.MaxUses);
+            Assert.Equal(1, AceCount(share.SecurityDescriptor!));
+        }
+        finally
+        {
+            await server.DeleteShareAsync(name);
+        }
+
+        static int AceCount(byte[] descriptor) =>
+            BitConverter.ToUInt16(descriptor, (int)BitConverter.ToUInt32(descriptor, 16) + 4);
+    }
+
     /// <summary>Shares <c>C:\Windows\Temp</c> under a name of its own, and deletes the share.</summary>
     [SkippableFact]
     public async Task ReadsAndWritesShares()

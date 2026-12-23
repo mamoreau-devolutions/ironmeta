@@ -111,9 +111,14 @@ public class DcomServerTests
         await using var first = await dcom.ActivateAsync(ClsidAdder, IidAdder);
         await UntilAsync(() => server.PingedOids.Contains(first.Oid));
 
-        // The set expires; the object was reclaimed with it.
-        clock.Advance(DcomServer.DefaultPingTimeout);
-        server.CollectUnpinged();
+        // The set expires; the object was reclaimed with it. A ping that comes in between keeps it: then once more.
+        do
+        {
+            clock.Advance(DcomServer.DefaultPingTimeout);
+            server.CollectUnpinged();
+        }
+        while (server.PingedOids.Contains(first.Oid));
+
         await using var second = await dcom.ActivateAsync(ClsidAdder, IidAdder);
         await UntilAsync(() => server.PingedOids.Contains(second.Oid));
         Assert.Equal([second.Oid], server.PingedOids);

@@ -1,32 +1,15 @@
-using System.Collections.Frozen;
-using Devolutions.IronMsrpc.Pdu;
-
 namespace Devolutions.IronMsrpc.Interfaces.TerminalServices;
 
 /// <summary>
-/// The operations of an interface of the terminal services, by what they do: for the rules of a proxy.
+/// The operations of the interfaces of the terminal services, by what they do: for the rules of a proxy.
 /// </summary>
 /// <remarks>
-/// <para>
-/// To let clients only read, allow <see cref="Reading"/> of each interface of <see cref="All"/>, for example with
-/// <c>RpcPolicy.AllowOperations(operations.Interface, operations.Reading)</c>. A rule that denies <see cref="Acting"/>
-/// instead lets through the operations that the protocol does not describe, and Windows has some.
-/// </para>
-/// <para>
-/// This goes by the number of the operation, which a proxy sees whatever the protection. Two that read have a parameter
-/// that does more, for a caller with the rights: <c>RpcWinStationWaitSystemEvent</c> can end the waits of all the
-/// clients, and <c>RpcWinStationQueryInformation</c> can give a process of the server the token of a user.
-/// </para>
+/// Two that read have a parameter that does more, for a caller with the rights: <c>RpcWinStationWaitSystemEvent</c> can
+/// end the waits of all the clients, and <c>RpcWinStationQueryInformation</c> can give a process of the server the
+/// token of a user.
 /// </remarks>
-public sealed class InterfaceOperations
+public static class TerminalServicesOperations
 {
-    private InterfaceOperations(SyntaxId syntax, ushort[] reading, ushort[] acting)
-    {
-        Interface = syntax;
-        Reading = reading.ToFrozenSet();
-        Acting = acting.ToFrozenSet();
-    }
-
     /// <summary><c>TermSrvSession</c>. A message box counts as acting, since it disturbs a user.</summary>
     public static InterfaceOperations Sessions { get; } = new(
         LocalSessionManager.SessionInterface,
@@ -165,12 +148,4 @@ public sealed class InterfaceOperations
     [
         Sessions, Enumeration, Notifications, Connections, Listeners, VirtualAddresses, Shadowing, WinStations,
     ];
-
-    public SyntaxId Interface { get; }
-
-    /// <summary>The opnums that read, open and close handles, and wait.</summary>
-    public IReadOnlySet<ushort> Reading { get; }
-
-    /// <summary>The opnums that change something, end something, or reach a user.</summary>
-    public IReadOnlySet<ushort> Acting { get; }
 }

@@ -147,9 +147,15 @@ public static class ServiceError
     public const uint InvalidHandle = 6;
     public const uint InsufficientBuffer = 122;
     public const uint MoreData = 234;
+
+    /// <summary>Services that depend on it run: see <see cref="ServiceManager.StopServiceAsync"/>.</summary>
+    public const uint DependentServicesRunning = 1051;
     public const uint ServiceAlreadyRunning = 1056;
     public const uint InvalidServiceAccount = 1057;
     public const uint ServiceDoesNotExist = 1060;
+
+    /// <summary>The service starts, or stops already.</summary>
+    public const uint CannotAcceptControl = 1061;
     public const uint ServiceNotActive = 1062;
     public const uint ServiceMarkedForDelete = 1072;
     public const uint ServiceExists = 1073;

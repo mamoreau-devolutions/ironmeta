@@ -52,6 +52,9 @@ public static class EventLogStatus
 
     /// <summary>The next record does not fit the buffer.</summary>
     public const uint BufferTooSmall = 0xC000_0023;
+
+    /// <summary>The file of a backup exists.</summary>
+    public const uint ObjectNameCollision = 0xC000_0035;
     public const uint LogFileFull = 0xC000_0188;
 }
 

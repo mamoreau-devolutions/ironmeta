@@ -172,6 +172,9 @@ public static class WindowsEventError
 
     /// <summary>A query of an analytic or debug channel that is off.</summary>
     public const uint NotSupported = 50;
+
+    /// <summary>The file to export to exists.</summary>
+    public const uint FileExists = 80;
     public const uint InvalidParameter = 87;
     public const uint InsufficientBuffer = 122;
 
@@ -188,7 +191,7 @@ public static class WindowsEventError
 }
 
 /// <summary>
-/// The operations of <c>IEventService</c> (MS-EVEN6 3.1.4) that read. They return a Win32 error
+/// The operations of <c>IEventService</c> (MS-EVEN6 3.1.4), without those that configure it. They return a Win32 error
 /// (<see cref="WindowsEventError"/>).
 /// </summary>
 /// <remarks>
@@ -230,6 +233,41 @@ public static class WindowsEventService
         (ContextHandle Handle, uint Count, uint Timeout, uint Flags),
         (uint Count, uint[]? Offsets, uint[]? Sizes, uint BufferSize, byte[]? Buffer, uint Error)>
         SubscriptionNext = NextOperation(2, "EvtRpcRemoteSubscriptionNext");
+
+    /// <summary>
+    /// <c>EvtRpcRegisterControllableOperation</c>: a control handle for <see cref="ClearLog"/> or
+    /// <see cref="ExportLog"/>, with which <see cref="Cancel"/> ends them.
+    /// </summary>
+    public static readonly RpcOperation<ValueTuple, (ContextHandle Control, uint Error)> OpenControl = new(
+        Interface,
+        4,
+        "EvtRpcRegisterControllableOperation",
+        Parameters(),
+        Parameters(ContextHandle.Ndr, U32));
+
+    /// <summary><c>EvtRpcClearLog</c>, with a file to write the events to first, or null. The flags are 0.</summary>
+    public static readonly RpcOperation<
+        (ContextHandle Control, string Channel, string? BackupPath, uint Flags), (EventErrorInfo Info, uint Error)>
+        ClearLog = new(
+            Interface,
+            6,
+            "EvtRpcClearLog",
+            Parameters(ContextHandle.Ndr, WideString, Unique(WideString), U32),
+            Parameters(EventErrorInfo.Ndr, U32));
+
+    /// <summary>
+    /// <c>EvtRpcExportLog</c>: writes what a query finds to a file on the server. The flags are those of
+    /// <see cref="EventQueryFlags"/>, without the direction.
+    /// </summary>
+    public static readonly RpcOperation<
+        (ContextHandle Control, string? Path, string Query, string BackupPath, uint Flags),
+        (EventErrorInfo Info, uint Error)>
+        ExportLog = new(
+            Interface,
+            7,
+            "EvtRpcExportLog",
+            Parameters(ContextHandle.Ndr, Unique(WideString), WideString, WideString, U32),
+            Parameters(EventErrorInfo.Ndr, U32));
 
     /// <summary><c>EvtRpcRegisterLogQuery</c>, with <see cref="EventQueryFlags"/>.</summary>
     public static readonly RpcOperation<
@@ -372,6 +410,46 @@ public static class WindowsEventService
             "EvtRpcGetClassicLogDisplayName",
             Parameters(WideString, U32, U32),
             Parameters(Unique(WideString), U32));
+
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number. Exporting a log counts as acting: it writes a file on the server.
+    /// </summary>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            Subscribe.Opnum,
+            1, // EvtRpcRemoteSubscriptionNextAsync
+            SubscriptionNext.Opnum,
+            3, // EvtRpcRemoteSubscriptionWaitAsync
+            OpenControl.Opnum,
+            Query.Opnum,
+            RenderMessage.Opnum,
+            RenderDefaultMessage.Opnum,
+            QueryNext.Opnum,
+            QuerySeek.Opnum,
+            Close.Opnum,
+            Cancel.Opnum,
+            OpenLog.Opnum,
+            GetLogProperty.Opnum,
+            GetChannels.Opnum,
+            GetChannelConfiguration.Opnum,
+            GetPublishers.Opnum,
+            23, // EvtRpcGetPublisherListForChannel
+            OpenPublisher.Opnum,
+            GetPublisherDefinitions.Opnum,
+            26, // EvtRpcGetEventMetadataEnum
+            27, // EvtRpcGetNextEventMetadata
+            GetClassicLogDisplayName.Opnum,
+        ],
+        [
+            ClearLog.Opnum,
+            ExportLog.Opnum,
+            8, // EvtRpcLocalizeExportLog
+            15, // EvtRpcAssertConfig
+            16, // EvtRpcRetractConfig
+            21, // EvtRpcPutChannelConfig
+        ]);
 
     private static RpcOperation<
         (ContextHandle Handle, uint Count, uint Timeout, uint Flags),

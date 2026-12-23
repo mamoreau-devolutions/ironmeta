@@ -29,57 +29,93 @@ public sealed class ServerServiceClient(RpcClient rpc)
             (info, resume) => Rpc.CallAsync(
                 ServerService.ShareEnum, (null, info, PreferredLength, resume), cancellationToken));
 
+    /// <summary>
+    /// The shares of directories, without the printers, devices and <c>IPC$</c>. The administrative ones, such as
+    /// <c>C$</c>, are there: <see cref="ShareInformation.IsSpecial"/> tells them apart.
+    /// </summary>
+    /// <param name="withDetails">Their paths and uses too (level 2), which only administrators can read.</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    public async Task<IReadOnlyList<ShareInformation>> GetDiskSharesAsync(
+        bool withDetails = false, CancellationToken cancellationToken = default) =>
+        [.. (await GetSharesAsync(withDetails, cancellationToken).ConfigureAwait(false)).Where(s => s.IsDisk)];
+
     /// <summary>A share. Fails with <see cref="ServerStatus.ShareNotFound"/> if there is none of that name.</summary>
     /// <param name="name">Its name.</param>
     /// <param name="withDetails">Its path and uses too (level 2), which only administrators can read.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
-    public async Task<ShareInformation> GetShareAsync(
-        string name, bool withDetails = false, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(name);
-        var (info, status) = await Rpc
-            .CallAsync(ServerService.ShareGetInfo, (null, name, withDetails ? 2u : 1), cancellationToken)
-            .ConfigureAwait(false);
-        return Returned(ServerService.ShareGetInfo.Name, info.Value, status);
-    }
+    public Task<ShareInformation> GetShareAsync(
+        string name, bool withDetails = false, CancellationToken cancellationToken = default) =>
+        GetShareAsync(name, withDetails ? 2u : 1, cancellationToken);
+
+    /// <summary>
+    /// A share with its details and its <see cref="ShareInformation.SecurityDescriptor"/> (level 502), which only
+    /// administrators can read.
+    /// </summary>
+    public Task<ShareInformation> GetShareWithSecurityAsync(
+        string name, CancellationToken cancellationToken = default) => GetShareAsync(name, 502u, cancellationToken);
 
     /// <summary>Shares a directory. For administrators.</summary>
     /// <param name="name">The name of the share, of 80 characters at most.</param>
     /// <param name="path">The directory on the server, which must exist.</param>
     /// <param name="remark">A description, of 48 characters at most.</param>
     /// <param name="maxUses">How many users can use the share at once.</param>
+    /// <param name="securityDescriptor">
+    /// Who may use the share: a self-relative security descriptor (MS-DTYP 2.4.6); the default of the server if null.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call; the share may have been added.</param>
     public async Task AddShareAsync(
         string name,
         string path,
         string remark = "",
         uint maxUses = ShareInformation.Unlimited,
+        byte[]? securityDescriptor = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(remark);
-        var share = new ShareInformation { Name = name, Path = path, Remark = remark, MaxUses = maxUses };
+        var share = new ShareInformation
+        {
+            Name = name,
+            Path = path,
+            Remark = remark,
+            MaxUses = maxUses,
+            SecurityDescriptor = securityDescriptor,
+        };
+        var level = securityDescriptor is null ? 2u : 502;
         var (_, status) = await Rpc.CallAsync(
             ServerService.ShareAdd,
-            (null, 2, new LeveledInfo<ShareInformation> { Level = 2, Value = share }, 0),
+            (null, level, new LeveledInfo<ShareInformation> { Level = level, Value = share }, 0),
             cancellationToken).ConfigureAwait(false);
         RpcException.ThrowIfFailed(ServerService.ShareAdd.Name, status);
     }
 
     /// <summary>Changes the remark of a share.</summary>
-    public async Task SetShareRemarkAsync(
-        string name, string remark, CancellationToken cancellationToken = default)
+    public Task SetShareRemarkAsync(string name, string remark, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(remark);
-        const uint Level = 1004;
-        var share = new ShareInformation { Remark = remark };
-        var (_, status) = await Rpc.CallAsync(
-            ServerService.ShareSetInfo,
-            (null, name, Level, new LeveledInfo<ShareInformation> { Level = Level, Value = share }, 0),
-            cancellationToken).ConfigureAwait(false);
-        RpcException.ThrowIfFailed(ServerService.ShareSetInfo.Name, status);
+        return SetShareAsync(name, 1004, new ShareInformation { Remark = remark }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Changes how many users can use a share at once; <see cref="ShareInformation.Unlimited"/> for no limit. Those
+    /// that use it stay.
+    /// </summary>
+    public Task SetShareMaxUsesAsync(string name, uint maxUses, CancellationToken cancellationToken = default) =>
+        SetShareAsync(name, 1006, new ShareInformation { MaxUses = maxUses }, cancellationToken);
+
+    /// <summary>Changes who may use a share.</summary>
+    /// <param name="name">The name of the share.</param>
+    /// <param name="securityDescriptor">
+    /// A self-relative security descriptor (MS-DTYP 2.4.6), which replaces the one of the share.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the call; the permissions may have changed.</param>
+    public Task SetShareSecurityAsync(
+        string name, byte[] securityDescriptor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(securityDescriptor);
+        return SetShareAsync(
+            name, 1501, new ShareInformation { SecurityDescriptor = securityDescriptor }, cancellationToken);
     }
 
     /// <summary>Stops sharing a directory, which stays.</summary>
@@ -230,6 +266,25 @@ public sealed class ServerServiceClient(RpcClient rpc)
 
             resume = page.ResumeHandle;
         }
+    }
+
+    private async Task<ShareInformation> GetShareAsync(string name, uint level, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        var (info, status) = await Rpc
+            .CallAsync(ServerService.ShareGetInfo, (null, name, level), cancellationToken).ConfigureAwait(false);
+        return Returned(ServerService.ShareGetInfo.Name, info.Value, status);
+    }
+
+    private async Task SetShareAsync(
+        string name, uint level, ShareInformation share, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        var (_, status) = await Rpc.CallAsync(
+            ServerService.ShareSetInfo,
+            (null, name, level, new LeveledInfo<ShareInformation> { Level = level, Value = share }, 0),
+            cancellationToken).ConfigureAwait(false);
+        RpcException.ThrowIfFailed(ServerService.ShareSetInfo.Name, status);
     }
 
     private async Task ActAsync<TRequest>(

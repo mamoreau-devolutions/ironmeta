@@ -119,6 +119,9 @@ public static class RegistryStatus
     public const uint AccessDenied = 5;
     public const uint InvalidParameter = 87;
     public const uint InsufficientBuffer = 122;
+
+    /// <summary><c>ERROR_ALREADY_EXISTS</c>.</summary>
+    public const uint AlreadyExists = 183;
     public const uint MoreData = 234;
     public const uint NoMoreItems = 259;
 

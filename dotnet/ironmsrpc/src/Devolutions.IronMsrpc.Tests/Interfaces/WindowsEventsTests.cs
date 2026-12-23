@@ -4,7 +4,9 @@ using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Interfaces.WindowsEvents;
 using Devolutions.IronMsrpc.Ndr;
+using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Server;
+using Devolutions.IronMsrpc.Tests.Client;
 using Devolutions.IronMsrpc.Tests.Server;
 
 namespace Devolutions.IronMsrpc.Tests.Interfaces;
@@ -44,6 +46,12 @@ public class WindowsEventsTests
         Check("Next", WindowsEventService.QueryNext.Request, (Handle, 100u, 5000u, 0u));
         Check("Next", WindowsEventService.SubscriptionNext.Request, (Handle, 100u, 5000u, 0u));
         Check("Seek", WindowsEventService.QuerySeek.Request, (Handle, -5L, null, 0u, 2u));
+        Check("Clear", WindowsEventService.ClearLog.Request, (Handle, "Test", null, 0u));
+        Check("ClearWithBackup", WindowsEventService.ClearLog.Request, (Handle, "Test", @"C:\a.evtx", 0u));
+        Check("Export", WindowsEventService.ExportLog.Request, (Handle, "Test", "*", @"C:\a.evtx", 0x1001u));
+        var info = new EventErrorInfo { Error = 80, SubError = 1, SubErrorParameter = 2 };
+        Check("ErrorInfo", WindowsEventService.ClearLog.Response, (info, 0u));
+        Check("ErrorInfo", WindowsEventService.ExportLog.Response, (info, 0u));
         Check("OpenLog", WindowsEventService.OpenLog.Request, ("System", 1u));
         Check("LogInfo", WindowsEventService.GetLogProperty.Request, (Handle, 5u, 16u));
         Check("DisplayName", WindowsEventService.GetClassicLogDisplayName.Request, ("System", 1033u, 0u));
@@ -435,6 +443,81 @@ public class WindowsEventsTests
         }
     }
 
+    [Theory]
+    [MemberData(nameof(Syntaxes))]
+    public async Task ClearsAndExports(NdrSyntax syntax)
+    {
+        var log = new Log();
+        var config = new BindConfig(WindowsEventService.Interface) { Ndr64 = syntax == NdrSyntax.Ndr64 };
+        await using var rpc = await TestServer.ConnectAsync(new RpcServer([log.Service]), new Binder(config));
+        var client = new WindowsEventClient(rpc);
+        await client.ClearLogAsync("Test");
+        await client.ClearLogAsync("Test", @"C:\a.evtx");
+        await client.ExportLogAsync("Test", @"C:\b.evtx");
+        await client.ExportLogAsync(null, @"C:\c.evtx", "<QueryList/>", EventQueryFlags.TolerateQueryErrors);
+        await client.ExportLogAsync(@"C:\b.evtx", @"C:\d.evtx", "*[System]", EventQueryFlags.FilePath);
+        Assert.Equal(
+            [
+                "clear Test ", @"clear Test C:\a.evtx", @"export Test * C:\b.evtx 1",
+                @"export  <QueryList/> C:\c.evtx 1001", @"export C:\b.evtx *[System] C:\d.evtx 2",
+            ],
+            log.Changes);
+
+        // An error of the call, and one that is only in its information.
+        await FailsAsync(WindowsEventError.ChannelNotFound, () => client.ClearLogAsync("Missing"));
+        await FailsAsync(WindowsEventError.FileExists, () => client.ClearLogAsync("Test", @"C:\a.evtx"));
+        await FailsAsync(WindowsEventError.FileExists, () => client.ExportLogAsync("Test", @"C:\a.evtx"));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ClearLogAsync("Test", ""));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.ExportLogAsync("Test", ""));
+        Assert.Equal(5, log.Changes.Count);
+        Assert.Empty(log.Handles);
+
+        static async Task FailsAsync(uint status, Func<Task> call)
+        {
+            var error = await Assert.ThrowsAsync<RpcException>(call);
+            Assert.Equal((RpcError.Status, status), (error.Error, error.Status));
+        }
+    }
+
+    /// <summary>The server goes on with a call that its client gave up, unless it is told.</summary>
+    [Fact]
+    public async Task CancelsAnExportOnTheServer()
+    {
+        var (rpc, server) = await ScriptedServer.ConnectAsync(new BindConfig(WindowsEventService.Interface));
+        await using var a = rpc;
+        await using var b = server;
+        using var canceled = new CancellationTokenSource();
+        var exporting = new WindowsEventClient(rpc).ExportLogAsync(
+            "Test", @"C:\a.evtx", cancellationToken: canceled.Token);
+        await AnswerAsync(WindowsEventService.OpenControl, (Handle, 0u));
+        Assert.Equal(7, Assert.IsType<Request>((await server.ReceiveAsync()).Body).Opnum);
+        await canceled.CancelAsync();
+        while (true)
+        {
+            // The connection may tell it too, in its own way.
+            var pdu = await server.ReceiveAsync();
+            if (pdu.Body is Request request)
+            {
+                Assert.Equal(WindowsEventService.Cancel.Opnum, request.Opnum);
+                Assert.Equal(Handle, WindowsEventService.Cancel.Request.Decode(NdrSyntax.Ndr64, pdu.StubData));
+                await server.RespondAsync(
+                    pdu.CallId, WindowsEventService.Cancel.Response.Encode(NdrSyntax.Ndr64, 0u));
+                break;
+            }
+        }
+
+        await AnswerAsync(WindowsEventService.Close, (default, 0u));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => exporting);
+
+        async Task AnswerAsync<TRequest, TResponse>(
+            RpcOperation<TRequest, TResponse> operation, TResponse response)
+        {
+            var pdu = await server.ReceiveAsync();
+            Assert.Equal(operation.Opnum, Assert.IsType<Request>(pdu.Body).Opnum);
+            await server.RespondAsync(pdu.CallId, operation.Response.Encode(NdrSyntax.Ndr64, response));
+        }
+    }
+
     private static async Task<List<ulong>> ReadAsync(WindowsEventClient client, WindowsEventQuery query)
     {
         var numbers = new List<ulong>();
@@ -454,6 +537,11 @@ public class WindowsEventsTests
         private int _nextHandle = 1;
 
         public Log() => Service = new RpcService(WindowsEventService.Interface)
+            .Serve(WindowsEventService.OpenControl, (_, _) => (NewHandle(), 0u))
+            .Serve(WindowsEventService.ClearLog, (_, r) =>
+                Change(r.Control, r.Channel, r.BackupPath, $"clear {r.Channel} {r.BackupPath}"))
+            .Serve(WindowsEventService.ExportLog, (_, r) =>
+                Change(r.Control, r.Path, r.BackupPath, $"export {r.Path} {r.Query} {r.BackupPath} {r.Flags:X}"))
             .Serve(WindowsEventService.GetChannels, (_, _) => (2, ["Application", "System"], 0))
             .Serve(WindowsEventService.Query, (_, r) => Open(r.Path, r.Query, (r.Flags & 0x200) != 0, r.Flags))
             .Serve(WindowsEventService.Subscribe, (_, r) => Open(r.Channel, r.Query, false, r.Flags - 0x1000_0000))
@@ -502,6 +590,9 @@ public class WindowsEventsTests
 
         public int Reads { get; private set; }
 
+        /// <summary>The logs cleared and exported.</summary>
+        public List<string> Changes { get; } = [];
+
         public List<RenderMessageRequest> Renders { get; } = [];
 
         public bool WantsMore { get; set; }
@@ -512,6 +603,28 @@ public class WindowsEventsTests
             byte[] id = [1, 0, 0, 0, 0, .. Name("EventRecordID"), 2, .. type, 4];
             byte[] system = [1, 0, 0, 0, 0, .. Name("System"), 2, .. id, 4];
             return Record([0x0F, 1, 1, 0, 1, 0, 0, 0, 0, .. Name("Event"), 2, .. system, 4, 0], 0, [], [number]);
+        }
+
+        private (EventErrorInfo Info, uint Error) Change(
+            ContextHandle control, string? path, string? backupPath, string change)
+        {
+            if (!Handles.ContainsKey(control.Uuid))
+            {
+                return (new EventErrorInfo(), 6);
+            }
+
+            if (path == "Missing")
+            {
+                return (new EventErrorInfo { Error = 1 }, WindowsEventError.ChannelNotFound);
+            }
+
+            if (backupPath is not null && Changes.Exists(c => c.Contains(backupPath, StringComparison.Ordinal)))
+            {
+                return (new EventErrorInfo { Error = WindowsEventError.FileExists }, 0);
+            }
+
+            Changes.Add(change);
+            return (new EventErrorInfo(), 0);
         }
 
         private ContextHandle NewHandle()

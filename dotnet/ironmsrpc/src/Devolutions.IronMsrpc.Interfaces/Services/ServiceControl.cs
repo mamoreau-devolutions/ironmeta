@@ -366,4 +366,65 @@ public static class ServiceControl
             "RQueryServiceStatusEx",
             Parameters(ContextHandle.Ndr, Enum16, U32),
             Parameters(ConformantBytes, U32, U32));
+
+    /// <summary>
+    /// What reads and what acts, for the rules of a proxy. Those that this class does not describe are there by their
+    /// number. Every control counts as acting, also one that only asks for the status.
+    /// </summary>
+    public static InterfaceOperations Operations { get; } = new(
+        Interface,
+        [
+            CloseServiceHandle.Opnum,
+            QueryServiceObjectSecurity.Opnum,
+            QueryServiceStatus.Opnum,
+            EnumDependentServices.Opnum,
+            EnumServicesStatus.Opnum,
+            OpenManager.Opnum,
+            OpenService.Opnum,
+            QueryServiceConfig.Opnum,
+            18, // RQueryServiceLockStatusW
+            GetServiceDisplayName.Opnum,
+            GetServiceKeyName.Opnum,
+            25, // REnumDependentServicesA
+            26, // REnumServicesStatusA
+            27, // ROpenSCManagerA
+            28, // ROpenServiceA
+            29, // RQueryServiceConfigA
+            30, // RQueryServiceLockStatusA
+            32, // RGetServiceDisplayNameA
+            33, // RGetServiceKeyNameA
+            35, // REnumServiceGroupW
+            38, // RQueryServiceConfig2A
+            QueryServiceConfig2.Opnum,
+            QueryServiceStatusEx.Opnum,
+            41, // REnumServicesStatusExA
+            42, // REnumServicesStatusExW
+            47, // RNotifyServiceStatusChange
+            48, // RGetNotifyResults
+            49, // RCloseNotifyHandle
+            56, // RQueryServiceConfigEx
+            64, // ROpenSCManager2
+        ],
+        [
+            ControlService.Opnum,
+            DeleteService.Opnum,
+            3, // RLockServiceDatabase
+            SetServiceObjectSecurity.Opnum,
+            7, // RSetServiceStatus
+            8, // RUnlockServiceDatabase
+            9, // RNotifyBootConfigStatus
+            ChangeServiceConfig.Opnum,
+            CreateService.Opnum,
+            StartService.Opnum,
+            23, // RChangeServiceConfigA
+            24, // RCreateServiceA
+            31, // RStartServiceA
+            36, // RChangeServiceConfig2A
+            ChangeServiceConfig2.Opnum,
+            44, // RCreateServiceWOW64A
+            45, // RCreateServiceWOW64W
+            50, // RControlServiceExA
+            51, // RControlServiceExW
+            60, // RCreateWowService
+        ]);
 }

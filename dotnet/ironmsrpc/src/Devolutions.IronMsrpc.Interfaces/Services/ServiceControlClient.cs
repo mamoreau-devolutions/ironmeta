@@ -242,7 +242,7 @@ public sealed class ServiceManager : ServiceObject
             .CallAsync(ServiceControl.OpenService, (Handle, serviceName, (uint)access), cancellationToken)
             .ConfigureAwait(false);
         RpcException.ThrowIfFailed(ServiceControl.OpenService.Name, error);
-        return new RemoteService(Rpc, service);
+        return new RemoteService(Rpc, service) { Name = serviceName };
     }
 
     /// <summary>Creates a service. It takes <see cref="ServiceManagerAccess.CreateService"/>.</summary>
@@ -276,12 +276,52 @@ public sealed class ServiceManager : ServiceObject
             var (_, handle, error) = await Rpc.CallAsync(ServiceControl.CreateService, request, cancellationToken)
                 .ConfigureAwait(false);
             RpcException.ThrowIfFailed(ServiceControl.CreateService.Name, error);
-            return new RemoteService(Rpc, handle);
+            return new RemoteService(Rpc, handle) { Name = service.ServiceName };
         }
         finally
         {
             CryptographicOperations.ZeroMemory(password);
         }
+    }
+
+    /// <summary>
+    /// Stops a service, after the active services that depend on it, and waits until each is stopped. Nothing is done
+    /// if it is stopped.
+    /// </summary>
+    /// <remarks>
+    /// Without the right to stop one of them, none is stopped. If something fails later, those that ran are started
+    /// again as well as that goes, for 30 seconds at most, and the first error is thrown.
+    /// </remarks>
+    /// <param name="serviceName">The service.</param>
+    /// <param name="timeout">The time limit for all of them.</param>
+    /// <param name="cancellationToken">Cancels, which counts as a failure.</param>
+    /// <returns>The dependents that ran, in the order in which to start them again after the service.</returns>
+    /// <exception cref="TimeoutException">The time is over. The message tells what was waited for.</exception>
+    public Task<IReadOnlyList<string>> StopServiceAsync(
+        string serviceName, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(serviceName);
+        return ServiceTransition.RunAsync(timeout, t => t.StopAsync(this, serviceName), cancellationToken);
+    }
+
+    /// <summary>
+    /// Restarts a service: stops it as <see cref="StopServiceAsync"/> does, starts it, then starts again the dependents
+    /// that ran, and waits until each runs. A service that is stopped only starts.
+    /// </summary>
+    /// <remarks>
+    /// A failure is as that of <see cref="StopServiceAsync"/>. A dependent that was paused runs afterwards. Restarting
+    /// a service that carries this connection ends it: the services that stopped then stay so.
+    /// </remarks>
+    /// <param name="serviceName">The service.</param>
+    /// <param name="timeout">The time limit for all of it.</param>
+    /// <param name="cancellationToken">Cancels, which counts as a failure.</param>
+    /// <exception cref="TimeoutException">The time is over. The message tells what was waited for.</exception>
+    /// <exception cref="ServiceStoppedException">A service stopped again when it was started.</exception>
+    public Task RestartServiceAsync(
+        string serviceName, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(serviceName);
+        return ServiceTransition.RunAsync(timeout, t => t.RestartAsync(this, serviceName), cancellationToken);
     }
 
     /// <summary>The display name of the service <paramref name="serviceName"/>.</summary>
@@ -313,6 +353,9 @@ public sealed class RemoteService : ServiceObject
         : base(rpc, handle)
     {
     }
+
+    /// <summary>For the errors.</summary>
+    internal string Name { get; init; } = "";
 
     /// <summary>The status. It takes <see cref="ServiceAccess.QueryStatus"/>.</summary>
     public async Task<ServiceStatus> GetStatusAsync(CancellationToken cancellationToken = default)
@@ -422,6 +465,21 @@ public sealed class RemoteService : ServiceObject
         RpcException.ThrowIfFailed(ServiceControl.ControlService.Name, error);
         return status;
     }
+
+    /// <summary>
+    /// Waits until the service is in a state, such as after <see cref="StartAsync"/> or <see cref="ControlAsync"/>,
+    /// which return before that. It takes <see cref="ServiceAccess.QueryStatus"/>.
+    /// </summary>
+    /// <param name="state">The state.</param>
+    /// <param name="timeout">For how long.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <exception cref="TimeoutException">The time is over. The message tells the last state.</exception>
+    /// <exception cref="ServiceStoppedException">
+    /// The service stopped, after it was seen in another state, while it was waited for to run.
+    /// </exception>
+    public Task<ServiceStatus> WaitForStateAsync(
+        ServiceState state, TimeSpan timeout, CancellationToken cancellationToken = default) =>
+        ServiceTransition.RunAsync(timeout, t => t.WaitAsync(this, state), cancellationToken);
 
     /// <summary>
     /// Changes the configuration (<c>RChangeServiceConfigW</c>, MS-SCMR 3.1.4.11). It takes

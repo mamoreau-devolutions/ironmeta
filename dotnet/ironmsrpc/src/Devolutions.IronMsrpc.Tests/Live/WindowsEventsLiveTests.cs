@@ -6,7 +6,8 @@ using Devolutions.IronMsrpc.Interfaces.WindowsEvents;
 namespace Devolutions.IronMsrpc.Tests.Live;
 
 /// <summary>
-/// Over TCP, on a server whose firewall lets the event log service in; skipped on another. They only read.
+/// Over TCP, on a server whose firewall lets the event log service in; skipped on another. They only read, but for
+/// <see cref="ClearsALog"/>.
 /// </summary>
 public class WindowsEventsLiveTests
 {
@@ -48,6 +49,22 @@ public class WindowsEventsLiveTests
         }
 
         Assert.True(events > 50 && messages * 2 > events, $"{messages} messages for {events} events");
+    }
+
+    /// <summary>
+    /// Clears the channel that <c>IRONMSRPC_TEST_EVENT_LOG</c> names, and no other. Without a file, which nothing could
+    /// delete from the server afterwards.
+    /// </summary>
+    [SkippableFact]
+    public async Task ClearsALog()
+    {
+        var name = LiveServer.Require("IRONMSRPC_TEST_EVENT_LOG");
+        await using var rpc = await ConnectAsync(SecurityPackage.Ntlm);
+        var client = new WindowsEventClient(rpc);
+        await client.ClearLogAsync(name);
+        Assert.Empty(await ReadAsync(client, name, new WindowsEventQuery { MaximumCount = 1 }));
+        var error = await Assert.ThrowsAsync<RpcException>(() => client.ClearLogAsync("ironmsrpc-no-such-channel"));
+        Assert.Equal(WindowsEventError.ChannelNotFound, error.Status);
     }
 
     [SkippableFact]
