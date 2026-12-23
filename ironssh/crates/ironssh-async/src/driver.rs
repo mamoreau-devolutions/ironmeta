@@ -17,6 +17,8 @@ use ironssh_connector::{
 };
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 
+#[cfg(windows)]
+use crate::SspiBackend;
 use crate::{ChannelEvent, Client, ConnectionInfo, Error, Result};
 
 type Reply<T> = oneshot::Sender<Result<T>>;
@@ -684,6 +686,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     }
 }
 
+/// The token of a step, and the MIC once the context is complete.
+type GssapiToken = (KerberosContext, Vec<u8>, Option<Vec<u8>>);
+
+/// A step of sspi-rs, whose KDC exchanges go through `network`.
+async fn portable_step(
+    context: Option<KerberosContext>,
+    settings: &KerberosSettings,
+    server_token: Option<Vec<u8>>,
+    mic_data: &[u8],
+    network: &dyn AsyncNetworkClient,
+) -> core::result::Result<GssapiToken, ConnectorError> {
+    let mut context = match context {
+        Some(context) => context,
+        None => KerberosContext::new(settings)?,
+    };
+    let token = context.step_async(server_token.as_deref(), network).await?;
+    let mic = if context.is_complete() {
+        Some(context.get_mic(mic_data)?)
+    } else {
+        None
+    };
+    Ok((context, token, mic))
+}
+
+/// A step of Windows' SSPI, which blocks: on a thread of its own, as this crate has no runtime to ask for one.
+#[cfg(windows)]
+async fn system_step(
+    context: Option<KerberosContext>,
+    settings: &KerberosSettings,
+    server_token: Option<Vec<u8>>,
+    mic_data: Vec<u8>,
+) -> core::result::Result<GssapiToken, ConnectorError> {
+    let failed = |reason: String| ConnectorError::Gssapi {
+        reason: format!("the thread of the login failed: {reason}"),
+    };
+    let settings = settings.clone();
+    let (sender, receiver) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("ironssh-sspi".to_owned())
+        .spawn(move || {
+            let step = || {
+                let mut context = match context {
+                    Some(context) => context,
+                    None => KerberosContext::new(&settings)?,
+                };
+                let token = context.step(server_token.as_deref())?;
+                let mic = if context.is_complete() {
+                    Some(context.get_mic(&mic_data)?)
+                } else {
+                    None
+                };
+                Ok((context, token, mic))
+            };
+            // Nobody waits any more when the connection is given up.
+            let _ = sender.send(step());
+        })
+        .map_err(|e| failed(e.to_string()))?;
+    receiver.await.map_err(|e| failed(e.to_string()))?
+}
+
 /// Answers a `gssapi-with-mic` step with the Kerberos context, whose KDC exchanges go through `network`. A
 /// failing context abandons the method.
 async fn gssapi_step(
@@ -694,28 +756,20 @@ async fn gssapi_step(
     network: &dyn AsyncNetworkClient,
     error: &mut Option<String>,
 ) -> Result<()> {
-    let mut current = match (context.take(), settings) {
-        (Some(context), _) => context,
-        (None, Some(settings)) => match KerberosContext::new(settings) {
-            Ok(context) => context,
-            Err(e) => {
-                *error = Some(e.to_string());
-                return Ok(connector.gssapi_failed()?);
-            }
-        },
-        (None, None) => {
-            *error = Some("no Kerberos settings in the configuration".to_owned());
-            return Ok(connector.gssapi_failed()?);
-        }
+    let Some(settings) = settings else {
+        *error = Some("no Kerberos settings in the configuration".to_owned());
+        return Ok(connector.gssapi_failed()?);
     };
+    let current = context.take();
     let mic_data = connector.gssapi_mic_data()?;
-    let step = match current.step_async(server_token.as_deref(), network).await {
-        Ok(token) if current.is_complete() => current.get_mic(&mic_data).map(|mic| (token, Some(mic))),
-        Ok(token) => Ok((token, None)),
+    let step = match settings.checked_backend() {
+        #[cfg(windows)]
+        Ok(SspiBackend::System) => system_step(current, settings, server_token, mic_data).await,
+        Ok(_) => portable_step(current, settings, server_token, &mic_data, network).await,
         Err(e) => Err(e),
     };
     match step {
-        Ok((token, mic)) => {
+        Ok((current, token, mic)) => {
             *context = Some(current);
             connector.gssapi_step(token, mic)?;
         }

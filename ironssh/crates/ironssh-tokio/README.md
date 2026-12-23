@@ -8,7 +8,10 @@ connector; `Client` and `Channel` are handles that talk to it.
   `Config::kerberos` is set and the method is listed; its KDC exchanges run on a blocking thread). The KDC may be a KDC proxy (MS-KKDCP, `http://` or
   `https://host/KdcProxy`): the POSTs are made on the runtime, over TLS with rustls and aws-lc-rs trusting
   the system's roots plus `KerberosSettings::kdc_proxy_ca_certificate` (or that CA alone,
-  `kdc_proxy_exclude_system_roots`), within 15 s and 1 MiB per exchange.
+  `kdc_proxy_exclude_system_roots`), within 15 s and 1 MiB per exchange. On Windows, `KerberosSettings::backend` can choose its own
+  SSPI instead of sspi-rs, and `KerberosSettings::current_user` logs in as the current user (see `ironssh-connector`); so can the
+  login of the proxy to the server. The examples have `--kerberos`, `--current-user`, `--kdc URL`, `--delegate` and
+  `--sspi auto|sspi-rs|system`.
 - `Agent`, a client of an SSH agent (`Agent::connect_default`: `SSH_AUTH_SOCK`, or on Windows the OpenSSH
   agent's `\\.\pipe\openssh-ssh-agent`; any stream with `Agent::new`). `Client::connect_with_agent` tries
   the keys it holds for `publickey`, after the configured ones; a key the agent refuses to use is skipped,

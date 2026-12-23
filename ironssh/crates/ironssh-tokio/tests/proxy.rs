@@ -630,13 +630,10 @@ async fn kerberos_upstream_through_the_proxy() {
     );
     upstream_config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
     upstream_config.kerberos = Some(ironssh_tokio::KerberosSettings {
-        principal: format!("{account}@{}", realm.to_uppercase()),
-        password: password.into(),
-        service_host: host,
         kdc_url: Some(kdc_url),
-        client_computer_name: "ironssh-proxy-test".to_owned(),
         kdc_proxy_exclude_system_roots: ca.is_some(),
         kdc_proxy_ca_certificate: ca,
+        ..ironssh_tokio::KerberosSettings::new(format!("{account}@{}", realm.to_uppercase()), password, host)
     });
     let upstream = move || {
         let tcp = std::net::TcpStream::connect(&server).ok()?;

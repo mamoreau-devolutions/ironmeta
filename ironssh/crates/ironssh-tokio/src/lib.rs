@@ -20,9 +20,9 @@ pub use agent::{Agent, AgentIdentity};
 pub use config_file::{expand_home, load_ssh_config, local_user};
 pub use error::{TokioError, TokioResult};
 pub use ironssh_connector::{
-    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostConfig, HostKey, HostKeyPolicy,
+    AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostConfig, HostKey, HostKeyPolicy,
     KerberosSettings, KnownHostStatus, KnownHosts, MatchContext, NegotiatedAlgorithms, SshConfig, SshConfigWarning,
-    UserCertificateOptions, UserKey,
+    SspiBackend, UserCertificateOptions, UserKey,
 };
 use std::net::SocketAddr;
 

@@ -19,7 +19,8 @@ let data = sftp.read_file("/etc/hostname").await?;
   `Connection::run_with_timer`, a disconnect also waits, within limits, for a server whose window is full.
 - Logins: password, private keys, `keyboard-interactive` and `gssapi-with-mic`. Kerberos's KDC exchanges go
   through an `AsyncNetworkClient` (a KDC proxy over HTTP; `fetch` in a browser); `NoNetwork` refuses them.
-  Agent-held keys are not supported here.
+  Agent-held keys are not supported here. When the settings are for Windows' own SSPI (`KerberosSettings::backend`,
+  `KerberosSettings::current_user`), which blocks and does not use that client, each step runs on a thread of its own.
 - Channels: sessions (`exec`, `shell`, `pty-req`, `env`, `window-change`, `signal`, subsystems) and
   `direct-tcpip` / `direct-streamlocal@openssh.com`, with flow control both ways. Remote forwarding
   (`forward_remote`, `forward_remote_socket`) hands each connection the server accepts to a `RemoteListener`

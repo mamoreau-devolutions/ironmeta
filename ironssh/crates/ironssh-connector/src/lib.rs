@@ -23,8 +23,8 @@ pub use forwards::RemoteForwards;
 pub use hostkeys::{HOSTKEYS, HOSTKEYS_PROVE};
 pub use ironssh_crypto::{HostKey, KexMethod, UserCertificateOptions, UserKey};
 pub use kerberos::{
-    AsyncNetworkClient, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext, KerberosSettings,
-    LocalBoxFuture, kerberos_key_from_password, url_origin,
+    AsyncNetworkClient, CurrentUser, KdcClient, KerberosAcceptor, KerberosAcceptorSettings, KerberosContext,
+    KerberosSettings, LocalBoxFuture, SspiBackend, kerberos_key_from_password, url_origin,
 };
 pub use known_hosts::{KnownHostStatus, KnownHosts, host_name};
 pub use login_slots::LoginSlots;

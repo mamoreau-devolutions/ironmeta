@@ -13,6 +13,11 @@
 //! refused, and with `IRONSSH_PROXY_RECORDINGS` naming a directory each session channel is recorded there
 //! as an asciicast v2 file. The proxy's host key is new on every run and the server's is not checked:
 //! this is an example.
+//!
+//! Options choose a Kerberos login to the server (`gssapi-with-mic`): `--kerberos` with the user
+//! (`user@REALM`) and password, or `--current-user` as the current user of Windows, with `--kdc URL`,
+//! `--delegate`, and `--sspi auto|sspi-rs|system` for the security library. The host of `IRONSSH_SERVER` must
+//! then be its full name.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -29,13 +34,15 @@ use ironssh_tokio::{ChannelId, Config, Credentials, HostKeyPolicy, UserKey};
 
 #[path = "../src/accept.rs"]
 mod accept;
+#[path = "common/login.rs"]
+mod login;
 
 /// What every connection shares.
 struct Settings {
     proxy_password: String,
     server: String,
-    user: String,
-    password: String,
+    /// The login to the server, the same for every connection.
+    upstream: Config,
     deny: Option<String>,
     recordings: Option<PathBuf>,
     /// Numbers recordings.
@@ -74,11 +81,7 @@ impl ProxyFilter for Filter {
                 return None;
             }
         };
-        let credentials = Credentials::password(self.settings.user.clone(), self.settings.password.clone());
-        Some(Upstream::new(
-            Box::new(stream),
-            Config::new(credentials, HostKeyPolicy::AcceptAny),
-        ))
+        Some(Upstream::new(Box::new(stream), self.settings.upstream.clone()))
     }
 
     fn upstream_login_failed(&mut self, reason: &str) {
@@ -153,11 +156,26 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<(), String> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let required = |name: &str| var(name).ok_or_else(|| format!("{name} is not set"));
+    let (login, rest) = login::LoginOptions::parse(std::env::args().skip(1))?;
+    if let Some(argument) = rest.first() {
+        return Err(format!("unexpected argument {argument}"));
+    }
+    let server = required("IRONSSH_SERVER")?;
+    let credentials = Credentials {
+        username: required("IRONSSH_USER")?,
+        password: var("IRONSSH_PASSWORD").map(Into::into),
+        private_keys: Vec::new(),
+        external_keys: Vec::new(),
+    };
+    let mut upstream = Config::new(credentials, HostKeyPolicy::AcceptAny);
+    login.apply(&mut upstream, &server)?;
+    if upstream.kerberos.is_none() {
+        required("IRONSSH_PASSWORD")?;
+    }
     let settings = Arc::new(Settings {
         proxy_password: required("IRONSSH_PROXY_PASSWORD")?,
-        server: required("IRONSSH_SERVER")?,
-        user: required("IRONSSH_USER")?,
-        password: required("IRONSSH_PASSWORD")?,
+        server,
+        upstream,
         deny: var("IRONSSH_PROXY_DENY"),
         recordings: var("IRONSSH_PROXY_RECORDINGS").map(PathBuf::from),
         recordings_made: AtomicUsize::new(0),

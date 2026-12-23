@@ -111,6 +111,8 @@ also need `RDP_USERNAME` and `RDP_PASSWORD`, which are only sent to the server:
   or PEM file; `kdc_proxy_exclude_system_roots`), and checks it is refused with no CA or another one. Local port forwarding
   to the server's own SSH port, twice through one listener, and a `direct-tcpip` channel to a closed port.
   A second connection through the first to the server's own SSH port (a jump host).
+  On Windows, with the Kerberos variables, `tests/system_sspi_live.rs` logs in through its own SSPI, as the account and as
+  the current user: several connections with one configuration, a jump host, the proxy, and a request for delegation.
   Host key rotation: every host key the server lists after the login, proven. Keepalives on an idle connection, and a connection closed after its keepalives go unanswered (through a
   local proxy that stops relaying the server's bytes).
   Remote port forwarding from a loopback port the server chooses to a service on the test machine, which

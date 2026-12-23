@@ -217,6 +217,10 @@ ironssh (meta) ──► ironssh-tokio ──► ironssh-connector ──► iro
 - During authentication the driver answers `Event::GssapiStep` itself: it builds a `KerberosContext` from
   `Config::kerberos` and runs each step on `spawn_blocking`, since the steps talk to the KDC. A context error
   abandons the method, and is reported instead of the bare authentication failure if nothing else succeeds.
+  The context is of sspi-rs or of Windows' SSPI (the workspace's `system-sspi`, which only Windows builds), as
+  `KerberosSettings::checked_backend` says. It is made on that blocking thread too: Windows may wait there for another
+  login of the same account. `ironssh-async`, without a runtime, starts a thread for each step of Windows. The current
+  user is captured with the settings, so threads and later connections do not matter.
 - It answers `Event::SignRequest` with the `Agent` given to `connect_with_agent` (whose identities were
   appended to the external keys), or with `sign_failed` when there is none or the agent refuses.
 - Local port forwarding: `Client::open_direct_tcpip` opens a `direct-tcpip` channel, and `forward_local`

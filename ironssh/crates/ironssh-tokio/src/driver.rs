@@ -726,8 +726,8 @@ pub(crate) async fn write_some<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Answers a `gssapi-with-mic` step: runs the Kerberos context (which talks to the KDC) on a blocking thread,
-/// then gives its token, and its MIC once complete, to the connector. A failing context abandons the method.
+/// Answers a `gssapi-with-mic` step: makes and runs the Kerberos context (which talks to the KDC) on a blocking
+/// thread, then gives its token, and its MIC once complete, to the connector. A failing context abandons the method.
 pub(crate) async fn gssapi_step(
     connector: &mut ClientConnector,
     context: &mut Option<KerberosContext>,
@@ -735,48 +735,40 @@ pub(crate) async fn gssapi_step(
     server_token: Option<Vec<u8>>,
     error: &mut Option<String>,
 ) -> TokioResult<()> {
-    let current = match (context.take(), settings) {
-        (Some(context), _) => context,
-        (None, Some(settings)) => match KerberosContext::new(settings) {
-            Ok(context) => context,
-            Err(e) => {
-                *error = Some(e.to_string());
-                return Ok(connector.gssapi_failed()?);
-            }
-        },
-        (None, None) => {
-            *error = Some("no Kerberos settings in the configuration".to_owned());
-            return Ok(connector.gssapi_failed()?);
-        }
+    let Some(settings) = settings.cloned() else {
+        *error = Some("no Kerberos settings in the configuration".to_owned());
+        return Ok(connector.gssapi_failed()?);
     };
+    let current = context.take();
     let mic_data = connector.gssapi_mic_data()?;
     // KDC proxy requests (`https://` KDC URLs) are made on this runtime while the step blocks its thread.
     let network = KdcNetworkClient::new(
-        settings.and_then(|s| s.kdc_proxy_ca_certificate.clone()),
-        settings.is_some_and(|s| s.kdc_proxy_exclude_system_roots),
+        settings.kdc_proxy_ca_certificate.clone(),
+        settings.kdc_proxy_exclude_system_roots,
     );
     let joined = tokio::task::spawn_blocking(move || {
-        let mut current = current;
-        let result = current.step_with(server_token.as_deref(), &network).and_then(|token| {
-            let mic = if current.is_complete() {
-                Some(current.get_mic(&mic_data)?)
-            } else {
-                None
-            };
-            Ok((token, mic))
-        });
-        (current, result)
+        let mut current = match current {
+            Some(current) => current,
+            None => KerberosContext::new(&settings)?,
+        };
+        let token = current.step_with(server_token.as_deref(), &network)?;
+        let mic = if current.is_complete() {
+            Some(current.get_mic(&mic_data)?)
+        } else {
+            None
+        };
+        Ok::<_, ConnectorError>((current, token, mic))
     })
     .await
     .map_err(|e| TokioError::Closed {
         reason: Some(format!("Kerberos task failed: {e}")),
     })?;
     match joined {
-        (current, Ok((token, mic))) => {
+        Ok((current, token, mic)) => {
             *context = Some(current);
             connector.gssapi_step(token, mic)?;
         }
-        (_, Err(e)) => {
+        Err(e) => {
             *error = Some(e.to_string());
             connector.gssapi_failed()?;
         }

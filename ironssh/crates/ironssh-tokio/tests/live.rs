@@ -303,13 +303,12 @@ async fn kerberos_gssapi_with_mic() {
         .rsplit_once('\\')
         .map_or_else(|| config.credentials.username.clone(), |(_, user)| user.to_owned());
     config.kerberos = Some(ironssh_tokio::KerberosSettings {
-        principal: format!("{account}@{}", realm.to_uppercase()),
-        password: config.credentials.password.clone().expect("password"),
-        service_host: host,
         kdc_url: Some(var("IRONSSH_TEST_KDC").unwrap_or_else(|| format!("tcp://{realm}:88"))),
-        client_computer_name: "ironssh-test".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
+        ..ironssh_tokio::KerberosSettings::new(
+            format!("{account}@{}", realm.to_uppercase()),
+            config.credentials.password.clone().expect("password"),
+            host,
+        )
     });
     // Kerberos only: no password fallback.
     config.credentials.password = None;

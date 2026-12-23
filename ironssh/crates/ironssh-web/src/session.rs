@@ -142,14 +142,11 @@ impl SshOptions {
             if !kdc_proxy_url.starts_with("https://") && !kdc_proxy_url.starts_with("http://") {
                 return Err(js_error("Kerberos in a browser needs a KDC proxy URL (https://...)"));
             }
+            let password = self.password.clone().unwrap_or_default();
             config.kerberos = Some(KerberosSettings {
-                principal: self.username.clone(),
-                password: self.password.clone().unwrap_or_default(),
-                service_host: service_host.clone(),
                 kdc_url: Some(kdc_proxy_url.clone()),
                 client_computer_name: "browser".to_owned(),
-                kdc_proxy_ca_certificate: None,
-                kdc_proxy_exclude_system_roots: false,
+                ..KerberosSettings::new(self.username.clone(), password, service_host.clone())
             });
             config.auth_methods.insert(0, AuthMethodKind::GssapiWithMic);
         }

@@ -6,7 +6,10 @@
 //! `IRONSSH_TEST_KERBEROS_SERVICE_HOST` (tickets are for `host/<it>`), `IRONSSH_TEST_KERBEROS_SERVICE_PASSWORD`
 //! and `IRONSSH_TEST_KERBEROS_SERVICE_SALT` (Active Directory: the realm in upper case, then the account name of
 //! the service, which needs AES enabled). The KDC is `IRONSSH_TEST_KDC_PROXY` (with `IRONSSH_TEST_KDC_PROXY_CA`)
-//! or `IRONSSH_TEST_KDC`. `kerberos_to_the_proxy_and_upstream` also needs `IRONSSH_TEST_SERVER` and
+//! or `IRONSSH_TEST_KDC`. On Windows, its own SSPI logs in there too, and with
+//! `IRONSSH_TEST_KERBEROS_SERVICE_DELEGATION=1` the login must delegate: the domain must then trust the service for it,
+//! and the machine must not have Credential Guard, which refuses it.
+//! `kerberos_to_the_proxy_and_upstream` also needs `IRONSSH_TEST_SERVER` and
 //! `IRONSSH_TEST_KERBEROS_HOST`.
 
 mod common;
@@ -74,13 +77,12 @@ async fn local(realm: &str) -> (KerberosSettings, KerberosAcceptorSettings) {
     let kdc = kdc::TestKdc::new(realm);
     let acceptor = KerberosAcceptorSettings::new(kdc::SERVICE_HOST, kdc.service_key());
     let settings = KerberosSettings {
-        principal: format!("{}@{realm}", kdc::USER),
-        password: kdc::PASSWORD.to_owned().into(),
-        service_host: kdc::SERVICE_HOST.to_owned(),
         kdc_url: Some(kdc.start().await),
-        client_computer_name: "client".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
+        ..KerberosSettings::new(
+            format!("{}@{realm}", kdc::USER),
+            kdc::PASSWORD.to_owned(),
+            kdc::SERVICE_HOST,
+        )
     };
     (settings, acceptor)
 }
@@ -170,13 +172,10 @@ fn lab() -> Option<Lab> {
     let key = kerberos_key_from_password(&service_password, &salt).expect("service key");
     Some(Lab {
         client: KerberosSettings {
-            principal: format!("{account}@{realm}"),
-            password: password.into(),
-            service_host: service_host.clone(),
             kdc_url: Some(kdc_url),
-            client_computer_name: "ironssh-acceptor-test".to_owned(),
             kdc_proxy_exclude_system_roots: ca.is_some(),
             kdc_proxy_ca_certificate: ca,
+            ..KerberosSettings::new(format!("{account}@{realm}"), password, service_host.clone())
         },
         acceptor: KerberosAcceptorSettings::new(service_host, key),
         account,
@@ -232,6 +231,58 @@ async fn kerberos_login_to_the_test_server() {
             .await
             .is_err()
     );
+}
+
+/// Windows' own SSPI: its MIC is one that the test server verifies. Then step by step, for what it says of delegation.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_logs_in_to_the_test_server() {
+    use ironssh_connector::{KerberosAcceptor, KerberosContext, SspiBackend};
+
+    let Some(lab) = lab() else {
+        return;
+    };
+    let mut server = common::server_config(&[]);
+    server.kerberos = Some(lab.acceptor.clone());
+    server.kerberos_principals = vec![("user".to_owned(), format!("{}@{}", lab.account, lab.realm))];
+    let settings = KerberosSettings {
+        backend: SspiBackend::System,
+        kdc_url: None,
+        ..lab.client
+    };
+    let client = common::connect(server, kerberos_client("user", settings.clone()))
+        .await
+        .expect("login through Windows");
+    assert_eq!(client.exec("echo krb").await.expect("exec").stdout, b"krb\n");
+
+    let trusted = std::env::var("IRONSSH_TEST_KERBEROS_SERVICE_DELEGATION").is_ok_and(|v| v == "1");
+    let principal = format!("{}@{}", lab.account, lab.realm);
+    tokio::task::spawn_blocking(move || {
+        for delegate in [false, true] {
+            let settings = KerberosSettings {
+                delegate,
+                ..settings.clone()
+            };
+            let mut context = KerberosContext::new(&settings).expect("context");
+            let mut acceptor = KerberosAcceptor::new(&lab.acceptor).expect("acceptor");
+            assert!(context.is_blocking() && !context.is_delegated());
+            let token = context.step(None).expect("AP-REQ");
+            let reply = acceptor.step(&token).expect("AP-REP");
+            context.step(Some(&reply)).expect("the end");
+            assert!(context.is_complete() && acceptor.is_complete());
+            assert!(
+                acceptor
+                    .client_principal()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&principal))
+            );
+            let mic = context.get_mic(b"data").expect("MIC");
+            acceptor.verify_mic(b"data", &mic).expect("the MIC of the data");
+            assert!(acceptor.verify_mic(b"other", &mic).is_err());
+            assert_eq!(context.is_delegated(), delegate && trusted, "asked for: {delegate}");
+        }
+    })
+    .await
+    .expect("steps");
 }
 
 /// Kerberos to the proxy (its filter hears the principal), and a password injected upstream.

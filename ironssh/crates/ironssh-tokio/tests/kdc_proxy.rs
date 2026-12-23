@@ -48,15 +48,11 @@ fn lab() -> Option<Lab> {
         HostKeyPolicy::AcceptAny,
     );
     config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
-    config.kerberos = Some(KerberosSettings {
-        principal: format!("{account}@{}", realm.to_uppercase()),
-        password: var("RDP_PASSWORD")?.into(),
-        service_host: var("IRONSSH_TEST_KERBEROS_HOST")?,
-        kdc_url: None,
-        client_computer_name: "ironssh-test".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
-    });
+    config.kerberos = Some(KerberosSettings::new(
+        format!("{account}@{}", realm.to_uppercase()),
+        var("RDP_PASSWORD")?,
+        var("IRONSSH_TEST_KERBEROS_HOST")?,
+    ));
     Some(Lab {
         server,
         config,

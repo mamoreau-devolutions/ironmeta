@@ -8,6 +8,11 @@
 //! `IRONSSH_AGENT=1` adds the keys of the SSH agent (`SSH_AUTH_SOCK`, or the Windows OpenSSH agent). The host
 //! key is not checked: this is an example.
 //!
+//! Options before the command choose a Kerberos login to the server (`gssapi-with-mic`): `--kerberos` with the user
+//! (`user@REALM`) and password, or `--current-user` as the current user of Windows, with `--kdc URL`,
+//! `--delegate`, and `--sspi auto|sspi-rs|system` for the security library. The host of `IRONSSH_SERVER` must
+//! then be its full name.
+//!
 //! With `IRONSSH_CONFIG` naming an OpenSSH client configuration file (such as `~/.ssh/config`),
 //! `IRONSSH_SERVER` may be a `Host` alias: its `HostName`, `Port`, `User` (when `IRONSSH_USER` is unset),
 //! `IdentityFile`s (unencrypted ones that exist), algorithm lists, `PreferredAuthentications`,
@@ -20,6 +25,9 @@ use ironssh_tokio::{
     Agent, Client, Config, Credentials, HostConfig, HostKeyPolicy, MatchContext, UserKey, expand_home, load_ssh_config,
     local_user,
 };
+
+#[path = "common/login.rs"]
+mod login;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -55,7 +63,8 @@ async fn run() -> Result<ExitCode, String> {
     let username = var("IRONSSH_USER")
         .or_else(|| host_config.as_ref().and_then(|h| h.user.clone()))
         .ok_or("IRONSSH_USER is not set")?;
-    let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+    let (login, command) = login::LoginOptions::parse(std::env::args().skip(1))?;
+    let command = command.join(" ");
     if command.is_empty() {
         return Err("no command given".to_owned());
     }
@@ -89,6 +98,7 @@ async fn run() -> Result<ExitCode, String> {
     if let Some(host_config) = &host_config {
         host_config.apply(&mut config)?;
     }
+    login.apply(&mut config, &server)?;
     let client = if var("IRONSSH_AGENT").is_some() {
         let agent = Agent::connect_default().await.map_err(|e| e.to_string())?;
         Client::connect_with_agent(&server, config, agent).await

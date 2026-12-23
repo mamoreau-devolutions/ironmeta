@@ -33,6 +33,10 @@ zeroize = "1" # public
 # zlib and zlib@openssh.com packet compression (approved addition, pure-Rust miniz_oxide backend).
 flate2 = { workspace = true }
 
+# Windows' own SSPI, by choice at run time.
+[target.'cfg(windows)'.dependencies]
+system-sspi = { workspace = true }
+
 [dev-dependencies]
 ed25519-dalek = "3"
 picky = { version = "7.0.0-rc.31", default-features = false, features = ["ssh"] }

@@ -354,15 +354,11 @@ fn a_bad_kerberos_token_fails_gssapi_with_mic() {
     let mut server = ServerConnector::new(server_config).expect("test harness");
     let mut config = Config::new(Credentials::password("user", "secret"), HostKeyPolicy::AcceptAny);
     config.auth_methods = vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password];
-    config.kerberos = Some(ironssh_connector::KerberosSettings {
-        principal: "user@EXAMPLE.TEST".to_owned(),
-        password: "unused".to_owned().into(),
-        service_host: "ssh.example.test".to_owned(),
-        kdc_url: None,
-        client_computer_name: "client".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
-    });
+    config.kerberos = Some(ironssh_connector::KerberosSettings::new(
+        "user@EXAMPLE.TEST",
+        "unused".to_owned(),
+        "ssh.example.test",
+    ));
     let mut client = ClientConnector::new(config).expect("test harness");
     let mut steps = 0;
     let mut events = pump(&mut client, &mut server);

@@ -36,5 +36,9 @@ picky-krb = "0.13"
 # Host certificate lines from ssh-keygen, in the OpenSSH interoperability tests.
 base64 = "0.23"
 
+# A process with other credentials for the network, for `tests/system_sspi_live.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

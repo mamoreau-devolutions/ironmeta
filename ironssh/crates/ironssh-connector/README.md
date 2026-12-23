@@ -55,6 +55,15 @@ The SSH client sequence, and that of a server for tests and proxies, without I/O
   any sspi-rs network client, such as ironssh-tokio's, which also reaches KDC proxies (MS-KKDCP,
   `https://host/KdcProxy` in `KerberosSettings::kdc_url`, with `kdc_proxy_ca_certificate` as an extra CA, or the only one
   with `kdc_proxy_exclude_system_roots`).
+- `KerberosSettings::backend` chooses the security library of that context at run time: `Portable` (sspi-rs), `System` (Windows'
+  own SSPI, for its current user or an account with its password) or `Auto`, the default, which is Windows for the current user
+  and sspi-rs for an account. `KerberosSettings::current_user` logs in as the user that the calling thread runs as; the
+  settings and their clones keep that user, for later connections too. Only that asks for it: a missing user name is an error.
+  With `delegate`, Windows lets the server act as the user, if the domain trusts the server for it
+  and the machine has no Credential Guard (`KerberosContext::is_delegated`).
+  What a library cannot do is an error with the reason, never a change of library: Windows finds the KDC itself and takes no
+  `kdc_url`; sspi-rs has no current user and does not delegate; other systems have only sspi-rs. The steps of Windows always block
+  (`KerberosContext::is_blocking`).
 - `KerberosAcceptor`: the server side of that context, with the service principal's long-term key
   (`KerberosAcceptorSettings`, `kerberos_key_from_password` for an AES256 key from a password and salt): it
   checks the AP-REQ (no KDC needed), answers with an AP-REP and verifies the client's MIC.

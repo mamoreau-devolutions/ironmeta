@@ -1,4 +1,5 @@
-//! A Kerberos GSS-API client context for `gssapi-with-mic`, through sspi-rs.
+//! A Kerberos GSS-API client context for `gssapi-with-mic`, through sspi-rs or Windows' own SSPI
+//! ([`SspiBackend`]).
 //!
 //! sspi-rs produces the context establishment tokens (the AP-REQ, framed as a GSS-API initial context token)
 //! but has no `GSS_GetMIC`, so the MIC token ([RFC 4121] section 4.2.6.1) is built here from the context's
@@ -6,7 +7,8 @@
 //!
 //! [`KerberosContext::step`] talks to the KDC and blocks: run it where blocking is allowed (such as
 //! `spawn_blocking`). [`KerberosContext::step_async`] sends the KDC exchanges through an
-//! [`AsyncNetworkClient`] instead (an HTTP client in a runtime, `fetch` in a browser).
+//! [`AsyncNetworkClient`] instead (an HTTP client in a runtime, `fetch` in a browser). Windows makes the
+//! exchanges itself, and always blocks.
 //!
 //! [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.6.1
 
@@ -14,6 +16,7 @@ use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs as _, UdpSocket};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,10 +58,82 @@ fn sspi_error(e: sspi::Error) -> ConnectorError {
     ConnectorError::Gssapi { reason: e.to_string() }
 }
 
-/// Settings of the Kerberos context.
+/// The security library that authenticates, chosen for each connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SspiBackend {
+    /// Windows' for its current user, sspi-rs for an account.
+    #[default]
+    Auto,
+    /// sspi-rs: portable, for an account with its password.
+    Portable,
+    /// Windows' own SSPI, for its current user or an account. It uses the tickets, the KDC discovery and the
+    /// policies of the machine, so it takes no [`KerberosSettings::kdc_url`]. An error on other systems.
+    System,
+}
+
+impl FromStr for SspiBackend {
+    type Err = ConnectorError;
+
+    /// `auto`, `sspi-rs` or `system`, in any case.
+    fn from_str(name: &str) -> ConnectorResult<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "sspi-rs" => Ok(Self::Portable),
+            "system" => Ok(Self::System),
+            _ => Err(ConnectorError::Gssapi {
+                reason: format!("the security library is one of auto, sspi-rs, system, not {name}"),
+            }),
+        }
+    }
+}
+
+/// A user of Windows who is logged on: [`KerberosSettings::current_user`]. Clones are of the same user, on any
+/// thread.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CurrentUser(
+    #[cfg(windows)] system_sspi::CurrentUser,
+    #[cfg(not(windows))] core::convert::Infallible,
+);
+
+impl CurrentUser {
+    /// The user that the calling thread runs as: the one it impersonates, or that of the process. An error on
+    /// other systems than Windows.
+    pub fn capture() -> ConnectorResult<Self> {
+        #[cfg(windows)]
+        {
+            system_sspi::CurrentUser::new().map(Self).map_err(system_error)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(refused("only Windows can authenticate as its current user"))
+        }
+    }
+}
+
+impl core::fmt::Debug for CurrentUser {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CurrentUser").finish_non_exhaustive()
+    }
+}
+
+fn refused(reason: &str) -> ConnectorError {
+    ConnectorError::Gssapi {
+        reason: reason.to_owned(),
+    }
+}
+
+#[cfg(windows)]
+#[expect(clippy::needless_pass_by_value, reason = "for map_err")]
+fn system_error(e: system_sspi::Error) -> ConnectorError {
+    ConnectorError::Gssapi { reason: e.to_string() }
+}
+
+/// Settings of the Kerberos context: [`new`](Self::new) for an account, [`current_user`](Self::current_user) for
+/// the current user of Windows.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KerberosSettings {
-    /// The client principal (`user@REALM`, or `DOMAIN\user`).
+    /// The client principal (`user@REALM`, or `DOMAIN\user`). Outside of the domain, Windows finds no KDC for the
+    /// short domain name: give it `user@dns.domain`.
     pub principal: String,
     /// Wiped when dropped.
     pub password: Zeroizing<String>,
@@ -69,13 +144,84 @@ pub struct KerberosSettings {
     /// [`KerberosContext::step`]) speaks TCP and UDP only: proxies need a network client that makes HTTP
     /// requests, such as ironssh-tokio's, given to [`KerberosContext::step_with`].
     pub kdc_url: Option<String>,
-    /// The name of this computer, sent to the KDC.
+    /// The name of this computer, sent to the KDC. sspi-rs only.
     pub client_computer_name: String,
     /// An extra trusted CA certificate (DER, or PEM with one or more certificates) for an `https://` KDC
     /// proxy, besides the system's roots. Used by the network client, not the context.
     pub kdc_proxy_ca_certificate: Option<Vec<u8>>,
     /// Trust only `kdc_proxy_ca_certificate` for an `https://` KDC proxy, not the system's trusted roots.
     pub kdc_proxy_exclude_system_roots: bool,
+    /// The security library.
+    pub backend: SspiBackend,
+    /// The user of Windows to log in as, instead of `principal` and `password`, which must then be empty.
+    pub current_user: Option<CurrentUser>,
+    /// Lets the server act as the user on other machines, if the domain allows it
+    /// ([`KerberosContext::is_delegated`]). sspi-rs cannot: an error with it. Only for servers to trust with the
+    /// user's identity.
+    pub delegate: bool,
+}
+
+impl KerberosSettings {
+    /// An account with its password, for the service `host/<service_host>`.
+    pub fn new(
+        principal: impl Into<String>,
+        password: impl Into<Zeroizing<String>>,
+        service_host: impl Into<String>,
+    ) -> Self {
+        Self {
+            principal: principal.into(),
+            password: password.into(),
+            service_host: service_host.into(),
+            kdc_url: None,
+            client_computer_name: "ironssh".to_owned(),
+            kdc_proxy_ca_certificate: None,
+            kdc_proxy_exclude_system_roots: false,
+            backend: SspiBackend::default(),
+            current_user: None,
+            delegate: false,
+        }
+    }
+
+    /// The user that the calling thread runs as, without a password, for the service `host/<service_host>`. The
+    /// settings and their clones keep that user. An error on other systems than Windows.
+    pub fn current_user(service_host: impl Into<String>) -> ConnectorResult<Self> {
+        Ok(Self {
+            current_user: Some(CurrentUser::capture()?),
+            ..Self::new("", String::new(), service_host)
+        })
+    }
+
+    /// The library that these settings are for, [`SspiBackend::Portable`] or [`SspiBackend::System`], or why it
+    /// cannot do what they ask. Never the other library instead.
+    pub fn checked_backend(&self) -> ConnectorResult<SspiBackend> {
+        if self.current_user.is_some() {
+            if !self.principal.is_empty() || !self.password.is_empty() {
+                return Err(refused("the current user of Windows and an account were both given"));
+            }
+            if self.backend == SspiBackend::Portable {
+                return Err(refused(
+                    "sspi-rs cannot authenticate as the current user: choose auto or system",
+                ));
+            }
+        } else if self.principal.is_empty() || self.principal.ends_with('\\') || self.principal.starts_with('@') {
+            return Err(refused("no user name for Kerberos"));
+        }
+        if self.backend == SspiBackend::System || self.current_user.is_some() {
+            if !cfg!(windows) {
+                return Err(refused("only Windows has its SSPI: choose sspi-rs"));
+            }
+            if self.kdc_url.is_some() {
+                return Err(refused(
+                    "the SSPI of Windows finds the KDC itself: do not give its URL, or choose sspi-rs",
+                ));
+            }
+            return Ok(SspiBackend::System);
+        }
+        if self.delegate {
+            return Err(refused("sspi-rs cannot delegate the user's identity: choose system"));
+        }
+        Ok(SspiBackend::Portable)
+    }
 }
 
 /// The scheme, host and port of `url`, to show in errors and logs: the path of a Devolutions Gateway KDC proxy
@@ -104,16 +250,30 @@ impl core::fmt::Debug for KerberosSettings {
                 &self.kdc_proxy_ca_certificate.as_ref().map(Vec::len),
             )
             .field("kdc_proxy_exclude_system_roots", &self.kdc_proxy_exclude_system_roots)
+            .field("backend", &self.backend)
+            .field("current_user", &self.current_user)
+            .field("delegate", &self.delegate)
             .finish()
     }
 }
 
 /// The client side of a Kerberos GSS-API context.
 pub struct KerberosContext {
-    provider: Box<Kerberos>,
-    handle: <Kerberos as SspiImpl>::CredentialsHandle,
+    library: Library,
     target: String,
     complete: bool,
+}
+
+enum Library {
+    Portable(Portable),
+    #[cfg(windows)]
+    System(system_sspi::Context),
+}
+
+/// A context of sspi-rs.
+struct Portable {
+    provider: Box<Kerberos>,
+    handle: <Kerberos as SspiImpl>::CredentialsHandle,
 }
 
 impl core::fmt::Debug for KerberosContext {
@@ -126,7 +286,137 @@ impl core::fmt::Debug for KerberosContext {
 }
 
 impl KerberosContext {
+    /// Picks the library ([`KerberosSettings::checked_backend`]) and acquires the credentials: Windows may block
+    /// there too, while another login of the same account begins.
     pub fn new(settings: &KerberosSettings) -> ConnectorResult<Self> {
+        let backend = settings.checked_backend()?;
+        let target = format!("host/{}", settings.service_host);
+        let library = match backend {
+            #[cfg(windows)]
+            SspiBackend::System => Library::System(system_context(settings, &target)?),
+            _ => Library::Portable(Portable::new(settings)?),
+        };
+        Ok(Self {
+            library,
+            target,
+            complete: false,
+        })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Whether this context is of Windows' SSPI, which blocks in [`step_async`](Self::step_async) too: run its steps
+    /// where blocking is allowed.
+    pub fn is_blocking(&self) -> bool {
+        match &self.library {
+            Library::Portable(_) => false,
+            #[cfg(windows)]
+            Library::System(_) => true,
+        }
+    }
+
+    /// Whether the server got what it needs to act as the user ([`KerberosSettings::delegate`]), once the context is
+    /// complete. The domain decides: a login succeeds without it.
+    pub fn is_delegated(&self) -> bool {
+        match &self.library {
+            Library::Portable(_) => false,
+            #[cfg(windows)]
+            Library::System(context) => self.complete && context.attributes().delegation,
+        }
+    }
+
+    /// Runs one `GSS_Init_sec_context` step with the server's token (none for the first step) and returns the
+    /// token for the server, which may be empty. Blocks while talking to the KDC, over TCP or UDP only
+    /// ([`KdcClient`]); see [`step_with`](Self::step_with) for KDC proxies.
+    pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<Vec<u8>> {
+        self.step_with(server_token, &KdcClient)
+    }
+
+    /// [`step`](Self::step) with the network client that carries the KDC exchanges (sspi-rs calls it
+    /// synchronously, from this thread; Windows does not use it).
+    pub fn step_with(&mut self, server_token: Option<&[u8]>, network: &dyn NetworkClient) -> ConnectorResult<Vec<u8>> {
+        let step = match &mut self.library {
+            Library::Portable(context) => context.step_with(&self.target, server_token, network),
+            #[cfg(windows)]
+            Library::System(context) => system_step(context, server_token),
+        };
+        self.finish_step(step)
+    }
+
+    /// [`step`](Self::step) with the KDC exchanges sent through `network`, without blocking, except with Windows'
+    /// SSPI ([`is_blocking`](Self::is_blocking)), which does not use `network`.
+    pub async fn step_async(
+        &mut self,
+        server_token: Option<&[u8]>,
+        network: &dyn AsyncNetworkClient,
+    ) -> ConnectorResult<Vec<u8>> {
+        let step = match &mut self.library {
+            Library::Portable(context) => context.step_async(&self.target, server_token, network).await,
+            #[cfg(windows)]
+            Library::System(context) => system_step(context, server_token),
+        };
+        self.finish_step(step)
+    }
+
+    fn finish_step(&mut self, step: ConnectorResult<(Vec<u8>, bool)>) -> ConnectorResult<Vec<u8>> {
+        let (token, complete) = step?;
+        self.complete = complete;
+        Ok(token)
+    }
+
+    /// `GSS_GetMIC`: a MIC token over `data` ([RFC 4121] section 4.2.6.1), once the context is complete.
+    ///
+    /// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.6.1
+    pub fn get_mic(&mut self, data: &[u8]) -> ConnectorResult<Vec<u8>> {
+        if !self.complete {
+            return Err(ConnectorError::InvalidState {
+                reason: "the Kerberos context is not complete",
+            });
+        }
+        match &mut self.library {
+            Library::Portable(context) => context.get_mic(data),
+            #[cfg(windows)]
+            Library::System(context) => system_mic(context, data),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_context(settings: &KerberosSettings, target: &str) -> ConnectorResult<system_sspi::Context> {
+    use system_sspi::{Context, Identity, Options, Package, Protection};
+
+    let identity = match &settings.current_user {
+        Some(user) => Identity::User(&user.0),
+        None => Identity::account(&settings.principal, None, &settings.password),
+    };
+    let options = Options::new(Protection::Integrity).with_delegation(settings.delegate);
+    Context::new(identity, Package::Kerberos, target, options).map_err(system_error)
+}
+
+#[cfg(windows)]
+fn system_step(context: &mut system_sspi::Context, server_token: Option<&[u8]>) -> ConnectorResult<(Vec<u8>, bool)> {
+    let step = context.step(server_token).map_err(system_error)?;
+    Ok((step.token, step.complete))
+}
+
+/// The MIC token of Windows: `MakeSignature` is its `GSS_GetMIC`.
+#[cfg(windows)]
+fn system_mic(context: &mut system_sspi::Context, data: &[u8]) -> ConnectorResult<Vec<u8>> {
+    use system_sspi::Buffer;
+
+    let mut data = data.to_vec();
+    let mut token = vec![0; context.sizes().map_err(system_error)?.signature];
+    let lengths = context
+        .sign(&mut [Buffer::Data(&mut data), Buffer::Token(&mut token)])
+        .map_err(system_error)?;
+    token.truncate(lengths.token);
+    Ok(token)
+}
+
+impl Portable {
+    fn new(settings: &KerberosSettings) -> ConnectorResult<Self> {
         let username = match settings.principal.split_once('\\') {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
             None => Username::parse(&settings.principal),
@@ -150,28 +440,16 @@ impl KerberosContext {
             .execute(&mut *provider)
             .map_err(sspi_error)?
             .credentials_handle;
-        Ok(Self {
-            provider,
-            handle,
-            target: format!("host/{}", settings.service_host),
-            complete: false,
-        })
+        Ok(Self { provider, handle })
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    /// Runs one `GSS_Init_sec_context` step with the server's token (none for the first step) and returns the
-    /// token for the server, which may be empty. Blocks while talking to the KDC, over TCP or UDP only
-    /// ([`KdcClient`]); see [`step_with`](Self::step_with) for KDC proxies.
-    pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<Vec<u8>> {
-        self.step_with(server_token, &KdcClient)
-    }
-
-    /// [`step`](Self::step) with the network client that carries the KDC exchanges (sspi-rs calls it
-    /// synchronously, from this thread).
-    pub fn step_with(&mut self, server_token: Option<&[u8]>, network: &dyn NetworkClient) -> ConnectorResult<Vec<u8>> {
+    /// The token for the server, and whether the context is complete.
+    fn step_with(
+        &mut self,
+        target: &str,
+        server_token: Option<&[u8]>,
+        network: &dyn NetworkClient,
+    ) -> ConnectorResult<(Vec<u8>, bool)> {
         let mut input = Vec::with_capacity(1);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
@@ -184,7 +462,7 @@ impl KerberosContext {
             .with_credentials_handle(&mut self.handle)
             .with_context_requirements(CONTEXT_FLAGS)
             .with_target_data_representation(DataRepresentation::Native)
-            .with_target_name(&self.target)
+            .with_target_name(target)
             .with_input(&mut input)
             .with_output(&mut output);
         let status = provider
@@ -193,15 +471,15 @@ impl KerberosContext {
             .resolve_with_client(network)
             .map_err(sspi_error)?
             .status;
-        self.finish_step(status, output)
+        Self::finish_step(status, output)
     }
 
-    /// [`step`](Self::step) with the KDC exchanges sent through `network`, without blocking.
-    pub async fn step_async(
+    async fn step_async(
         &mut self,
+        target: &str,
         server_token: Option<&[u8]>,
         network: &dyn AsyncNetworkClient,
-    ) -> ConnectorResult<Vec<u8>> {
+    ) -> ConnectorResult<(Vec<u8>, bool)> {
         let mut input = Vec::with_capacity(1);
         if let Some(token) = server_token {
             input.push(SecurityBuffer::new(token.to_vec(), BufferType::Token));
@@ -214,7 +492,7 @@ impl KerberosContext {
                 .with_credentials_handle(&mut self.handle)
                 .with_context_requirements(CONTEXT_FLAGS)
                 .with_target_data_representation(DataRepresentation::Native)
-                .with_target_name(&self.target)
+                .with_target_name(target)
                 .with_input(&mut input)
                 .with_output(&mut output);
             let mut generator = provider
@@ -231,11 +509,11 @@ impl KerberosContext {
                 }
             }
         };
-        self.finish_step(status, output)
+        Self::finish_step(status, output)
     }
 
-    fn finish_step(&mut self, status: SecurityStatus, output: [SecurityBuffer; 1]) -> ConnectorResult<Vec<u8>> {
-        self.complete = match status {
+    fn finish_step(status: SecurityStatus, output: [SecurityBuffer; 1]) -> ConnectorResult<(Vec<u8>, bool)> {
+        let complete = match status {
             SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
             SecurityStatus::ContinueNeeded | SecurityStatus::CompleteAndContinue => false,
             other => {
@@ -245,18 +523,11 @@ impl KerberosContext {
             }
         };
         let [output] = output;
-        Ok(output.buffer)
+        Ok((output.buffer, complete))
     }
 
-    /// `GSS_GetMIC`: a MIC token over `data` ([RFC 4121] section 4.2.6.1), once the context is complete.
-    ///
-    /// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121#section-4.2.6.1
-    pub fn get_mic(&mut self, data: &[u8]) -> ConnectorResult<Vec<u8>> {
-        if !self.complete {
-            return Err(ConnectorError::InvalidState {
-                reason: "the Kerberos context is not complete",
-            });
-        }
+    /// sspi-rs has no `GSS_GetMIC`.
+    fn get_mic(&mut self, data: &[u8]) -> ConnectorResult<Vec<u8>> {
         let keys = self.provider.query_context_session_key().map_err(sspi_error)?;
         let sequence_number = u64::from(self.provider.next_seq_number());
         // Initiator flags: sent by the initiator, with the acceptor's subkey (sspi-rs always takes the subkey of
@@ -555,16 +826,109 @@ impl NetworkClient for KdcClient {
 mod tests {
     use super::*;
 
+    fn alice() -> KerberosSettings {
+        KerberosSettings::new("alice@EXAMPLE.TEST", "password".to_owned(), "ssh.example.test")
+    }
+
+    #[test]
+    fn the_names_of_the_libraries() {
+        for (name, backend) in [
+            ("auto", SspiBackend::Auto),
+            ("sspi-rs", SspiBackend::Portable),
+            ("System", SspiBackend::System),
+        ] {
+            assert_eq!(name.parse::<SspiBackend>().unwrap(), backend);
+        }
+        let error = "gssapi".parse::<SspiBackend>().unwrap_err().to_string();
+        assert!(error.contains("one of auto, sspi-rs, system, not gssapi"), "{error}");
+    }
+
+    fn with(backend: SspiBackend, settings: KerberosSettings) -> Result<SspiBackend, String> {
+        let settings = KerberosSettings { backend, ..settings };
+        let checked = settings.checked_backend();
+        if let Err(error) = &checked {
+            assert_eq!(&KerberosContext::new(&settings).unwrap_err(), error);
+        }
+        checked.map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_library_of_an_account() {
+        use SspiBackend::{Auto, Portable, System};
+
+        let kdc = || KerberosSettings {
+            kdc_url: Some("tcp://kdc.example.test:88".to_owned()),
+            ..alice()
+        };
+        let delegate = || KerberosSettings {
+            delegate: true,
+            ..alice()
+        };
+        for backend in [Auto, Portable] {
+            assert_eq!(with(backend, alice()).unwrap(), Portable);
+            assert_eq!(with(backend, kdc()).unwrap(), Portable);
+            assert!(with(backend, delegate()).unwrap_err().contains("cannot delegate"));
+        }
+        if cfg!(windows) {
+            assert_eq!(with(System, alice()).unwrap(), System);
+            assert_eq!(with(System, delegate()).unwrap(), System);
+            assert!(with(System, kdc()).unwrap_err().contains("finds the KDC itself"));
+        } else {
+            assert!(with(System, alice()).unwrap_err().contains("only Windows has its SSPI"));
+        }
+        // Never the current user because the name is missing.
+        for principal in ["", "DOMAIN\\", "@EXAMPLE.TEST"] {
+            for backend in [Auto, Portable, System] {
+                let nobody = KerberosSettings {
+                    principal: principal.to_owned(),
+                    ..alice()
+                };
+                assert!(
+                    with(backend, nobody).unwrap_err().contains("no user name"),
+                    "{principal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_library_of_the_current_user() {
+        use SspiBackend::{Auto, Portable, System};
+
+        let settings = match KerberosSettings::current_user("ssh.example.test") {
+            Ok(settings) if cfg!(windows) => settings,
+            other => {
+                let error = other.expect_err("only Windows has a current user").to_string();
+                assert!(!cfg!(windows) && error.contains("only Windows"), "{error}");
+                return;
+            }
+        };
+        for backend in [Auto, System] {
+            assert_eq!(with(backend, settings.clone()).unwrap(), System);
+            let kdc = KerberosSettings {
+                kdc_url: Some("tcp://kdc.example.test:88".to_owned()),
+                ..settings.clone()
+            };
+            assert!(with(backend, kdc).unwrap_err().contains("finds the KDC itself"));
+        }
+        let error = with(Portable, settings.clone()).unwrap_err();
+        assert!(error.contains("cannot authenticate as the current user"), "{error}");
+        // An account beside it.
+        for (principal, password) in [("alice@EXAMPLE.TEST", ""), ("", "password")] {
+            let both = KerberosSettings {
+                principal: principal.to_owned(),
+                password: password.to_owned().into(),
+                ..settings.clone()
+            };
+            assert!(with(Auto, both).unwrap_err().contains("both given"));
+        }
+    }
+
     #[test]
     fn mic_needs_a_complete_context() {
         let mut context = KerberosContext::new(&KerberosSettings {
-            principal: "alice@EXAMPLE.TEST".to_owned(),
-            password: Zeroizing::new("password".to_owned()),
-            service_host: "ssh.example.test".to_owned(),
             kdc_url: Some("tcp://127.0.0.1:1".to_owned()),
-            client_computer_name: "client".to_owned(),
-            kdc_proxy_ca_certificate: None,
-            kdc_proxy_exclude_system_roots: false,
+            ..alice()
         })
         .unwrap();
         assert!(context.get_mic(b"data").is_err());
@@ -592,13 +956,8 @@ mod tests {
     #[test]
     fn debug_hides_the_kdc_proxy_token() {
         let settings = KerberosSettings {
-            principal: "alice@EXAMPLE.TEST".to_owned(),
-            password: Zeroizing::new("password".to_owned()),
-            service_host: "ssh.example.test".to_owned(),
             kdc_url: Some("https://gateway.test:7171/jet/KdcProxy/s3cr3t-token".to_owned()),
-            client_computer_name: "client".to_owned(),
-            kdc_proxy_ca_certificate: None,
-            kdc_proxy_exclude_system_roots: false,
+            ..alice()
         };
         let shown = format!("{settings:?}");
         assert!(!shown.contains("s3cr3t"), "{shown}");

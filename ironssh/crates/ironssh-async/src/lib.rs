@@ -14,8 +14,8 @@ use ironssh_pdu::{ChannelRequestKind, ChannelType, PtyRequest, TerminalModes};
 pub use driver::{Connection, connect};
 pub use error::{Error, Result};
 pub use ironssh_connector::{
-    AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, HostKey, HostKeyPolicy,
-    KerberosSettings, LocalBoxFuture, NegotiatedAlgorithms, UserKey,
+    AsyncNetworkClient, AuthMethodKind, ChannelId, Config, ConnectorError, Credentials, CurrentUser, HostKey,
+    HostKeyPolicy, KerberosSettings, LocalBoxFuture, NegotiatedAlgorithms, SspiBackend, UserKey,
 };
 pub use ironssh_sftp::{FileAttributes, NameEntry, OpenFlags, SftpPath, StatusCode};
 pub use sftp::{SftpClient, SftpFile};
