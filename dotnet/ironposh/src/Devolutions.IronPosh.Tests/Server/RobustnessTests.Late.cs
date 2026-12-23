@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronPosh.Proxy;
 using Devolutions.IronPosh.Psrp;
@@ -98,6 +99,38 @@ public partial class RobustnessTests
         Assert.True(running.Completion.IsCompleted);
         await pool.DisposeAsync().AsTask().WaitAsync(Limit);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => shell.SendAsync(Guid.Empty, PsrpStream.Default, default, default));
+    }
+
+    /// <summary>A session may open connections at any time, and what refuses one is not an <see cref="IOException"/>.</summary>
+    [Fact]
+    public async Task Refused_connection_is_a_lost_session()
+    {
+        var isDown = false;
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        static Exception Refused() => new SocketException((int)SocketError.ConnectionRefused);
+        await using var pool = await RunspacePool.OpenAsync(new Hooked(new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            OnCreate = () => isDown ? throw Refused() : Task.CompletedTask,
+            OnSend = async id =>
+            {
+                if (id != Guid.Empty)
+                {
+                    await ended.Task;
+                    throw Refused();
+                }
+            },
+        });
+
+        // Input that nobody needs any more is not missed.
+        await using var running = await pool.StartAsync(Exercise.Command("echo", 1), hasInput: true);
+        var completing = running.CompleteInputAsync();
+        await running.Completion.WaitAsync(Limit);
+        ended.SetResult();
+        await completing.WaitAsync(Limit);
+
+        isDown = true;
+        var lost = await Assert.ThrowsAsync<RunspacePoolException>(() => pool.StartAsync(Exercise.Command("echo", 1)));
+        Assert.IsType<SocketException>(lost.InnerException);
     }
 
     /// <summary>The script would wait for ever.</summary>

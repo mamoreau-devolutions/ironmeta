@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Management.Automation;
 using System.Management.Automation.Runspaces;
 using Devolutions.IronPosh.WinRm;
@@ -11,7 +12,9 @@ namespace Devolutions.IronPosh.Automation;
 /// </summary>
 /// <remarks>
 /// <see cref="Options"/> has everything. The properties that PowerShell has for all connections show, and change, the same
-/// settings.
+/// settings. <see cref="RunspaceConnectionInfo.UICulture"/> is the culture of scripts, for messages, numbers and dates
+/// alike; <see cref="RunspaceConnectionInfo.Culture"/> is not used. They start as
+/// <see cref="WinRmShellOptions.Locale"/> says, and not as the culture of this computer.
 /// </remarks>
 public sealed class WinRmConnectionInfo : TransportConnectionInfo
 {
@@ -24,6 +27,7 @@ public sealed class WinRmConnectionInfo : TransportConnectionInfo
         OpenTimeout = Milliseconds(options.OpenTimeout);
         OperationTimeout = Milliseconds(options.OperationTimeout);
         IdleTimeout = options.IdleTimeout is { } idle ? Milliseconds(idle) : -1;
+        UICulture = Culture = CultureInfo.GetCultureInfo(options.Locale);
     }
 
     /// <summary>
@@ -36,6 +40,7 @@ public sealed class WinRmConnectionInfo : TransportConnectionInfo
         OpenTimeout = Time(OpenTimeout),
         OperationTimeout = Time(OperationTimeout),
         IdleTimeout = IdleTimeout > 0 ? Time(IdleTimeout) : null,
+        Locale = UICulture.Name.Length > 0 ? UICulture.Name : _options.Locale,
     };
 
     /// <summary>Null for the current Windows user.</summary>

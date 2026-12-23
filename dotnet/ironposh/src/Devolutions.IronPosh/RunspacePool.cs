@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronPosh.Psrp;
@@ -90,10 +91,12 @@ public sealed class RunspacePool : IAsyncDisposable
     /// <param name="options">How to open it.</param>
     /// <param name="cancellationToken">Gives up.</param>
     /// <exception cref="RunspacePoolException">
-    /// The connection was lost, or the server refused, sent something else than PowerShell does, or took too long.
+    /// The connection was lost, or the server refused, sent something else than PowerShell does, or took too long to open
+    /// the session.
     /// </exception>
     /// <remarks>
-    /// Other exceptions of the transport come as they are, such as those for refused credentials or certificates.
+    /// Other exceptions of the transport come as they are, such as those for refused credentials or certificates, a
+    /// <see cref="SocketException"/> for a refused connection, or a <see cref="TimeoutException"/> for one that took too long.
     /// </remarks>
     public static async Task<RunspacePool> OpenAsync(
         IPsrpTransport transport, RunspacePoolOptions? options = null, CancellationToken cancellationToken = default)
@@ -138,12 +141,15 @@ public sealed class RunspacePool : IAsyncDisposable
                 await _transport.SendAsync(Guid.Empty, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
             }
 
-            await _opened.Task.WaitAsync(_options.OpenTimeout, cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException e) when (!_opened.Task.IsCompleted)
-        {
-            throw new RunspacePoolException(
-                $"the server did not open the session within {_options.OpenTimeout.TotalSeconds} seconds", e);
+            try
+            {
+                await _opened.Task.WaitAsync(_options.OpenTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException e) when (!_opened.Task.IsCompleted)
+            {
+                throw new RunspacePoolException(
+                    $"the server did not open the session within {_options.OpenTimeout.TotalSeconds} seconds", e);
+            }
         }
         catch (Exception e) when (e is IOException or PsrpException)
         {
@@ -821,7 +827,7 @@ public sealed class RunspacePool : IAsyncDisposable
 
     /// <summary>The errors of a transport, and of a session that is over.</summary>
     internal static bool IsExpected(Exception e) =>
-        e is IOException or OperationCanceledException or ObjectDisposedException or PowerShellException
+        e is IOException or SocketException or OperationCanceledException or ObjectDisposedException or PowerShellException
             or WireFormatException or TimeoutException or AuthenticationException;
 
     /// <summary>What a failed operation throws: why the session is over, if it is.</summary>
@@ -830,7 +836,7 @@ public sealed class RunspacePool : IAsyncDisposable
         PowerShellException => e,
         _ when _failure is { } failure => new RunspacePoolException(
             failure.Message, failure.InnerException ?? e, failure.ErrorRecord),
-        IOException => new RunspacePoolException($"the session is lost: {e.Message}", e),
+        IOException or SocketException => new RunspacePoolException($"the session is lost: {e.Message}", e),
         _ => e,
     };
 

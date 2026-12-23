@@ -28,7 +28,10 @@ public sealed record WinRmShellOptions
     /// <summary>Does not load the profile of the user on the server.</summary>
     public bool NoProfile { get; init; }
 
-    /// <summary>The culture of the messages of the server.</summary>
+    /// <summary>
+    /// The culture that scripts run with, for their messages, numbers and dates, whatever that of the server is; such as
+    /// <c>en-US</c> or <c>fr-CA</c>.
+    /// </summary>
     public string Locale { get; init; } = "en-US";
 
     /// <summary>

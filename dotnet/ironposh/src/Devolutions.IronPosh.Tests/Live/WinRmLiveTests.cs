@@ -42,6 +42,16 @@ public class WinRmLiveTests
         RunspacePool.OpenAsync(new WinRmShellTransport(new() { Connection = connection }), options);
 
     [SkippableTheory]
+    [InlineData("en-US", "1.5")]
+    [InlineData("fr-CA", "1,5")]
+    public async Task Scripts_have_the_culture_of_the_options(string locale, string number)
+    {
+        await using var pool = await RunspacePool.OpenAsync(new WinRmShellTransport(new() { Connection = Connection(), Locale = locale }));
+        var result = await pool.InvokeAsync("(Get-Culture).Name; (Get-UICulture).Name; (1.5).ToString()");
+        Assert.Equal([locale, locale, number], result.EnsureNoErrors().Output.Select(o => o.AsString()));
+    }
+
+    [SkippableTheory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(5)]

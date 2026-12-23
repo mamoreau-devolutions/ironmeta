@@ -40,6 +40,8 @@ internal static class Shell
     public static bool IsTimeout(Fault fault) =>
         fault.WsManCode == TimedOut || fault.Subcode?.EndsWith("TimedOut", StringComparison.Ordinal) == true;
 
+    public static bool IsQuota(Fault fault) => fault.Subcode?.EndsWith("QuotaLimit", StringComparison.Ordinal) == true;
+
     public static Request CreateRequest(WinRmShellOptions options, Guid shellId, ReadOnlySpan<byte> creation)
     {
         var body = new StringBuilder();

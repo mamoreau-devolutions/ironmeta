@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Management.Automation;
 using System.Management.Automation.Remoting;
 using System.Management.Automation.Runspaces;
@@ -251,12 +252,15 @@ public class ServerTests
         info.AuthenticationMechanism = AuthenticationMechanism.Credssp;
         info.OperationTimeout = 30_000;
         info.IdleTimeout = 120_000;
+        Assert.Equal("en-US", info.UICulture.Name);
+        info.UICulture = CultureInfo.GetCultureInfo("fr-CA");
         foreach (var options in new[] { info.Options, ((WinRmConnectionInfo)info.Clone()).Options })
         {
             var connection = options.Connection;
             Assert.Equal(("two.test", null, true, WinRmAuthentication.CredSsp), (
                 connection.ServerName, connection.Credential, connection.UseCurrentUser, connection.Authentication));
             Assert.Equal((TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2)), (options.OperationTimeout, options.IdleTimeout));
+            Assert.Equal("fr-CA", options.Locale);
         }
 
         Assert.Throws<NotSupportedException>(() => info.AuthenticationMechanism = AuthenticationMechanism.Digest);

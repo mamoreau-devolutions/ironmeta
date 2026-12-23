@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.Server;
 using Devolutions.IronPosh.WinRm;
@@ -109,15 +111,71 @@ public class ShellServerTests
         Assert.Equal(WinRmError.AuthenticationFailed, refused.Error);
     }
 
+    /// <summary>Applications try HTTPS after HTTP, or not, depending on what went wrong.</summary>
     [Fact]
-    public async Task Shells_are_limited_and_end_when_idle()
+    public async Task Failures_to_connect_say_what_happened()
+    {
+        static WinRmShellTransport Transport(Func<CancellationToken, Task<Stream>> connect) => new(new()
+        {
+            Connection = new()
+            {
+                ServerName = "server.test",
+                Authentication = WinRmAuthentication.Basic,
+                AllowCleartextPassword = true,
+                Credential = new NetworkCredential("alice", "password"),
+                ConnectTimeout = TimeSpan.FromSeconds(1),
+                Connector = new Connector(connect),
+            },
+        });
+
+        var refused = await Assert.ThrowsAsync<SocketException>(() => RunspacePool.OpenAsync(
+            Transport(_ => throw new SocketException((int)SocketError.ConnectionRefused))));
+        Assert.Equal(SocketError.ConnectionRefused, refused.SocketErrorCode);
+
+        var late = await Assert.ThrowsAsync<TimeoutException>(() => RunspacePool.OpenAsync(Transport(async cancellationToken =>
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return Stream.Null;
+        })));
+        Assert.Contains("server.test", late.Message, StringComparison.Ordinal);
+
+        var closed = await Assert.ThrowsAsync<RunspacePoolException>(() => RunspacePool.OpenAsync(
+            Transport(_ => Task.FromResult(Stream.Null))));
+        Assert.IsAssignableFrom<IOException>(closed.InnerException);
+    }
+
+    private sealed class Connector(Func<CancellationToken, Task<Stream>> connect) : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
+            new(await connect(cancellationToken));
+    }
+
+    [Fact]
+    public async Task Quota_that_is_free_again_soon_is_no_error()
+    {
+        var service = new WinRmShellService(() => new SimulatedPowerShell(Exercise.RunAsync), new() { MaxShells = 1 });
+        await using var server = new TestShellServer(service);
+        var first = await OpenAsync(server, 1);
+        var opening = OpenAsync(server, 1);
+        await Task.Delay(500);
+        Assert.False(opening.IsCompleted);
+        await first.DisposeAsync();
+        await using var second = await opening;
+        Assert.Equal(1, (await second.InvokeAsync(Exercise.Command("echo", 1))).Output[0].AsInt32());
+
+        // One that stays full is one.
+        var quota = await Assert.ThrowsAsync<WinRmFaultException>(() => OpenAsync(server, 1));
+        Assert.Equal("w:QuotaLimit", quota.Fault.Subcode);
+        Assert.Equal(1, service.ShellCount);
+    }
+
+    [Fact]
+    public async Task Shells_end_when_idle()
     {
         var service = new WinRmShellService(
             () => new SimulatedPowerShell(Exercise.RunAsync), new() { MaxShells = 1, IdleTimeout = TimeSpan.FromMilliseconds(500) });
         await using var server = new TestShellServer(service);
         var pool = await OpenAsync(server, 1);
-        var quota = await Assert.ThrowsAsync<WinRmFaultException>(() => OpenAsync(server, 1));
-        Assert.Equal("w:QuotaLimit", quota.Fault.Subcode);
         for (var i = 0; service.ShellCount > 0 && i < 100; i++)
         {
             await Task.Delay(100);

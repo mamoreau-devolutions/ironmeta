@@ -27,6 +27,9 @@ public sealed class WinRmShellTransport : IPsrpTransport
     /// <summary>How long the server waits for output before it answers that there is none.</summary>
     private const uint LongPoll = 20, MediumPoll = 2, ShortPoll = 1;
 
+    /// <summary>How often a request that exceeds a quota is sent again: after 1, 2 and 4 seconds.</summary>
+    private const int QuotaRetries = 3;
+
     /// <summary>What a request may take longer than the time the server has for it.</summary>
     private static readonly TimeSpan s_grace = TimeSpan.FromSeconds(30);
 
@@ -345,8 +348,31 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
     }
 
+    /// <summary>
+    /// Sends a request, again after a while if the server has too much to do for this user: what it counts, such as shells
+    /// and requests at the same time, is often free again soon, and the refused request has done nothing.
+    /// </summary>
     /// <exception cref="WinRmFaultException">The server refused it.</exception>
     private async Task<Element> ExchangeAsync(Request request, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        for (var retry = 0; ; retry++)
+        {
+            try
+            {
+                return await ExchangeOnceAsync(request, timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (WinRmFaultException e) when (retry < QuotaRetries && Shell.IsQuota(e.Fault) && !_closing.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1 << retry), _closing.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (_closing.IsCancellationRequested)
+                {
+                    throw;
+                }
+            }
+        }
+    }
+
+    private async Task<Element> ExchangeOnceAsync(Request request, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var settings = new Settings(_connections.Endpoint)
         {

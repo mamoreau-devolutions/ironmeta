@@ -58,6 +58,7 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - `Authentication` is Negotiate by default. With `CredSsp` the server gets the password, so that scripts can sign in to
   other computers as the user: only for servers that are trusted with it.
 - A request that the server refuses is a `WinRmFaultException`, with the code of WinRM.
+- Scripts run with the culture in `Locale`, `en-US` by default: it decides how they write numbers and dates.
 - Values go in as parameters and arguments, never into the text of a script. A `SecureString` or a `NetworkCredential`
   is encrypted with the key of the session, which is exchanged when it is first needed.
 - `OutOfProcessTransport` takes any stream, or pair of streams, to a PowerShell in server mode: `pwsh -s`, or the
@@ -67,6 +68,17 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing, starting a pipeline and requests to the pool have time limits.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.
+
+What went wrong when a session does not open over WinRM:
+
+| Exception | Reason |
+| --- | --- |
+| `SocketException`, `TimeoutException` | the server is not there, or does not answer |
+| `WinRmException` with `AuthenticationFailed`, `SecurityContextException` | the account is refused, by the server or before it |
+| `WinRmException` with another error | it is not WinRM, or does not offer the authentication |
+| any other `AuthenticationException` | the certificate is refused; `SecurityContextException` derives from it, so look for that first |
+| `WinRmFaultException` | the account may not use the configuration, or there is none of that name. A quota that is reached is one only after a few seconds, when it is still not free |
+| `RunspacePoolException` | the connection was lost, or PowerShell did not start |
 
 ### Command line
 
