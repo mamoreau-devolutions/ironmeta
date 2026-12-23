@@ -197,4 +197,6 @@ opt-level = 3
 # mechListMIC). Keep the rev equal to the sspi-rs submodule pointer. A git source, not a path, because CI does not
 # check out submodules.
 [patch.crates-io]
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "f60dcfcc5506ab855a4d8547140ae9a362a9e5ea" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "1149163b141343ef0b3cfe6d2124741435d93618" }
+# Kerberos names outside ASCII, from the ironmeta branch of picky-rs. Keep the rev equal to the one in sspi-rs.
+picky-asn1 = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
