@@ -9,11 +9,10 @@ use ironssh_core::{Mpint, ReadCursor, WriteBuf};
 use picky::hash::HashAlgorithm;
 use picky::signature::SignatureAlgorithm;
 use picky::ssh::SshPrivateKey;
-use picky::ssh::certificate::SshCertType;
 use picky::ssh::encode::SshComplexTypeEncode as _;
 use picky::ssh::private_key::SshBasePrivateKey;
 
-use crate::host_key::{CERT_SUFFIX, HostKey, RSA_SHA2_256, RSA_SHA2_512, SSH_ED25519, SSH_RSA};
+use crate::host_key::{CERT_SUFFIX, HostKey, RSA_SHA2_256, RSA_SHA2_512, SSH_CERT_TYPE_USER, SSH_ED25519, SSH_RSA};
 use crate::{CryptoError, CryptoResult};
 
 pub const ECDSA_SHA2_NISTP256: &str = "ecdsa-sha2-nistp256";
@@ -178,75 +177,73 @@ impl UserKey {
     /// Issues a user certificate for `subject`'s public key with this key as the CA, and returns it in
     /// `-cert.pub` form, for [`Self::with_certificate`] on the subject or for `ssh -i`. An RSA CA signs with
     /// `rsa-sha2-512`. Servers trust it through `TrustedUserCAKeys` (OpenSSH) or `trusted_user_ca_keys`.
-    /// NIST P-521 keys cannot be certified or certify.
     pub fn sign_user_certificate(&self, subject: &UserKey, options: &UserCertificateOptions) -> CryptoResult<String> {
-        use picky::ssh::certificate::{
-            SshCertKeyType, SshCertificateBuilder, SshCriticalOption, SshCriticalOptionType, SshExtension,
-            SshExtensionType,
-        };
+        if options.valid_after > options.valid_before {
+            return Err(CryptoError::InvalidUserKey {
+                reason: "a certificate that ends before it starts".to_owned(),
+            });
+        }
+        let name = format!("{}{CERT_SUFFIX}", subject.key_type);
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|e| CryptoError::Random { reason: e.to_string() })?;
 
-        let invalid = |reason: String| CryptoError::InvalidUserKey { reason };
-        let cert_key_type = match subject.key_type {
-            SSH_ED25519 => SshCertKeyType::SshEd25519V01,
-            SSH_RSA => SshCertKeyType::SshRsaV01,
-            ECDSA_SHA2_NISTP256 => SshCertKeyType::EcdsaSha2Nistp256V01,
-            ECDSA_SHA2_NISTP384 => SshCertKeyType::EcdsaSha2Nistp384V01,
-            other => return Err(CryptoError::unsupported(format!("a certificate for a {other} key"))),
-        };
-        let signature_algo = match self.key_type {
-            SSH_ED25519 => SignatureAlgorithm::Ed25519,
-            SSH_RSA => SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_512),
-            ECDSA_SHA2_NISTP256 => SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256),
-            ECDSA_SHA2_NISTP384 => SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_384),
-            other => return Err(CryptoError::unsupported(format!("a {other} certificate authority"))),
-        };
-        let mut critical_options = Vec::new();
-        if let Some(command) = &options.force_command {
-            critical_options.push(SshCriticalOption {
-                option_type: SshCriticalOptionType::ForceCommand,
-                data: command.clone(),
-            });
+        let mut dst = WriteBuf::new();
+        dst.write_utf8(&name)?;
+        dst.write_string(&nonce)?;
+        // The fields of the public key, after its type.
+        dst.write_slice(&subject.public_key[4 + subject.key_type.len()..]);
+        dst.write_u64(options.serial);
+        dst.write_u32(SSH_CERT_TYPE_USER);
+        dst.write_utf8(&options.key_id)?;
+        let mut principals = WriteBuf::new();
+        for principal in &options.principals {
+            principals.write_utf8(principal)?;
         }
-        if let Some(addresses) = &options.source_address {
-            critical_options.push(SshCriticalOption {
-                option_type: SshCriticalOptionType::SourceAddress,
-                data: addresses.clone(),
-            });
+        dst.write_string(principals.as_slice())?;
+        dst.write_u64(options.valid_after);
+        dst.write_u64(options.valid_before);
+
+        // Both lists are sorted by name, and the data of an option is itself a string.
+        let mut critical_options = WriteBuf::new();
+        for (option, value) in [
+            ("force-command", &options.force_command),
+            ("source-address", &options.source_address),
+        ] {
+            if let Some(value) = value {
+                let mut data = WriteBuf::new();
+                data.write_utf8(value)?;
+                critical_options.write_utf8(option)?;
+                critical_options.write_string(data.as_slice())?;
+            }
         }
-        let extensions = if options.permit_all {
-            [
-                SshExtensionType::PermitX11Forwarding,
-                SshExtensionType::PermitAgentForwarding,
-                SshExtensionType::PermitPortForwarding,
-                SshExtensionType::PermitPty,
-                SshExtensionType::PermitUserPc,
-            ]
-            .into_iter()
-            .map(|extension| SshExtension::new(extension, String::new()))
-            .collect()
+        dst.write_string(critical_options.as_slice())?;
+        let mut extensions = WriteBuf::new();
+        if options.permit_all {
+            for extension in [
+                "permit-X11-forwarding",
+                "permit-agent-forwarding",
+                "permit-port-forwarding",
+                "permit-pty",
+                "permit-user-rc",
+            ] {
+                extensions.write_utf8(extension)?;
+                extensions.write_string(b"")?;
+            }
+        }
+        dst.write_string(extensions.as_slice())?;
+        dst.write_string(b"")?;
+        dst.write_string(&self.public_key)?;
+        let algorithm = if self.key_type == SSH_RSA {
+            RSA_SHA2_512
         } else {
-            // Not empty, or picky adds the defaults: `no-touch-required` grants nothing to non-FIDO keys.
-            vec![SshExtension::new(SshExtensionType::NoTouchRequired, String::new())]
+            self.key_type
         };
-        let builder = SshCertificateBuilder::init();
-        builder.cert_key_type(cert_key_type);
-        builder.key(subject.key.public_key().clone());
-        builder.serial(options.serial);
-        builder.cert_type(SshCertType::Client);
-        builder.key_id(options.key_id.clone());
-        builder.principals(options.principals.clone());
-        builder.valid_after(options.valid_after);
-        builder.valid_before(options.valid_before);
-        builder.critical_options(critical_options);
-        builder.extensions(extensions);
-        builder.signature_key(self.key.clone());
-        builder.signature_algo(signature_algo);
-        builder
-            .build()
-            .map_err(|e| invalid(e.to_string()))?
-            .to_string()
-            .map(|line| line.trim_end().to_owned())
-            .map_err(|e| invalid(e.to_string()))
+        let signature = self.sign(algorithm, dst.as_slice())?;
+        dst.write_string(&signature)?;
+        Ok(format!(
+            "{name} {}",
+            base64::engine::general_purpose::STANDARD.encode(dst.as_slice())
+        ))
     }
 
     /// The attached certificate, if any.
@@ -459,6 +456,7 @@ fn ecdsa_der_to_ssh(der: &[u8]) -> CryptoResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use picky::key::EcCurve;
+    use picky::ssh::certificate::SshCertType;
 
     use super::*;
 
@@ -643,6 +641,49 @@ mod tests {
         let error = UserKey::from_openssh(&key_file("none", "none", b"", private.as_slice()), None).unwrap_err();
         // Our check's error, not picky's.
         assert!(matches!(error, CryptoError::Decode(_)), "{error:?}");
+    }
+
+    /// The value of an option was written as it is instead of as a string in the option's data: OpenSSH's server
+    /// refused every certificate with a forced command or a source address. P-521 keys could not take part.
+    #[test]
+    fn issued_certificates_have_options_that_openssh_reads() {
+        for (ca, subject) in [
+            ("ed25519", "p521"),
+            ("p521", "rsa"),
+            ("rsa", "p256"),
+            ("p384", "ed25519"),
+        ] {
+            let (ca, subject) = (generated(ca), generated(subject));
+            let mut options = UserCertificateOptions::new("id", vec!["a".to_owned(), "b".to_owned()], 1000, 60);
+            options.force_command = Some("ls".to_owned());
+            options.source_address = Some("::1".to_owned());
+            options.permit_all = false;
+            let line = ca.sign_user_certificate(&subject, &options).unwrap();
+            let blob = base64::engine::general_purpose::STANDARD
+                .decode(line.split(' ').nth(1).unwrap())
+                .unwrap();
+            // Checks the signature.
+            let key = HostKey::parse(&blob).unwrap();
+            assert_eq!(key.public_key_blob(), subject.public_key_blob());
+            let certificate = key.certificate().unwrap();
+            assert_eq!(certificate.ca_key(), ca.public_key_blob());
+            assert_eq!(
+                certificate.critical_options(),
+                [
+                    ("force-command".to_owned(), b"\0\0\0\x02ls".to_vec()),
+                    ("source-address".to_owned(), b"\0\0\0\x03::1".to_vec())
+                ]
+            );
+            assert_eq!(
+                subject
+                    .with_certificate(&line)
+                    .unwrap()
+                    .certificate()
+                    .unwrap()
+                    .principals(),
+                ["a", "b"]
+            );
+        }
     }
 
     /// Round 11 bug: a certificate with an extension or critical option OpenSSH does not define itself

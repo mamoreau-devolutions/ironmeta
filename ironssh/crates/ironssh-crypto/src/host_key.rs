@@ -98,7 +98,7 @@ pub const HOST_CERT_ALGORITHMS: &[&str] = &[
     "rsa-sha2-256-cert-v01@openssh.com",
 ];
 
-const SSH_CERT_TYPE_USER: u32 = 1;
+pub(crate) const SSH_CERT_TYPE_USER: u32 = 1;
 const SSH_CERT_TYPE_HOST: u32 = 2;
 
 /// An OpenSSH certificate: a host key, or a user key presented for `publickey`. Its CA signature is checked
