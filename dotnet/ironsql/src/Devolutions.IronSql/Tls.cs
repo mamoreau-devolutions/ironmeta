@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 
@@ -22,7 +23,7 @@ internal static class Tls
     /// <summary>Does the handshake over <paramref name="connection"/>.</summary>
     /// <param name="inPreLogin">Whether it travels in PRELOGIN packets (TDS 7.x), rather than come first (TDS 8.0).</param>
     /// <param name="loginOnly">Whether only the login is encrypted.</param>
-    public static async ValueTask<(SslStream Tls, PreLoginStream Inner)> Handshake(
+    public static async ValueTask<(TlsStream Tls, PreLoginStream Inner)> Handshake(
         bool async,
         Stream connection,
         SqlConfig config,
@@ -32,7 +33,7 @@ internal static class Tls
         Deadline deadline)
     {
         var inner = new PreLoginStream(connection, inPreLogin);
-        var tls = new SslStream(inner, leaveInnerStreamOpen: true);
+        var tls = new TlsStream(inner, leaveTransportOpen: true);
         CertificateRefusedException? refused = null;
         var authentication = new SslClientAuthenticationOptions
         {

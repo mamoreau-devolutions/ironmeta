@@ -214,6 +214,8 @@ which is only verified for a user that was given with a domain.
 
 - It takes one service principal name for Kerberos. It checks the channel binding of TDS 8.0 clients only.
 - `RESETCONNECTIONSKIPTRAN` keeps the transaction, as SQL Server does.
-- The server and the proxies end a connection only once the peer closed too, for five seconds at most, so that what they wrote
-  last gets there. This needs a `NetworkStream` or an `SslStream`: another stream of the caller is disposed at once.
+- The server and the proxies end a connection only once the peer closed too, so that what they wrote last gets there: they
+  wait five seconds for a peer that does nothing, and thirty in all. A stream of the caller that is TLS should be a
+  `TlsStream` (`Devolutions.IronMeta.Core`), because an `SslStream` does not tell the peer. One that is neither these nor a
+  `NetworkStream` is disposed at once.
 - An exception of a handler closes the connection and goes to `SqlServerOptions.OnConnectionError`.

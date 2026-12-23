@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Principal;
 using Devolutions.IronMeta.Common.Tests;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Server;
@@ -170,7 +171,7 @@ public sealed class ImpersonationTests
         using var certificate = new ServerCertificate(TestTdsClient.Certificate);
         await using var listener = new MemoryListener((stream, stop) => ProcessUser.RunAsync(async () =>
         {
-            await using var tls = new SslStream(stream);
+            await using var tls = new TlsStream(stream);
             await tls.AuthenticateAsServerAsync(
                 new SslServerAuthenticationOptions
                 {

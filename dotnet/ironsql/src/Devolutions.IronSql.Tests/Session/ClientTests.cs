@@ -252,7 +252,7 @@ public sealed class ClientTests
         {
             Wrap = stream =>
             {
-                var tls = new SslStream(stream);
+                var tls = new TlsStream(stream);
                 tls.AuthenticateAsClient(new SslClientAuthenticationOptions
                 {
                     TargetHost = "gateway",

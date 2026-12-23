@@ -510,7 +510,7 @@ internal static class Establish
             Math.Min(Packet.DefaultSize, Tls.MaxWrite));
 
         private WindowsLogin? _windows;
-        private SslStream? _tls;
+        private TlsStream? _tls;
         private PreLoginStream? _inner;
         private ChannelBinding? _binding;
         private byte[]? _certificate;

@@ -1,34 +1,58 @@
+using System.Net.Security;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 
 namespace Devolutions.IronSql.Proxy;
 
 /// <summary>Moves the bytes that a <see cref="Relay"/> says to.</summary>
-internal static class RelayDriver
+internal sealed class RelayDriver
 {
     private const int BufferSize = 16 * 1024;
+
+    private readonly Stream _client;
+    private readonly Stream _server;
+    private readonly CancellationToken _cancellationToken;
+
+    /// <summary>What reads each side: one read, or all of them once the messages are not followed.</summary>
+    private Task? _readingClient;
+    private Task? _readingServer;
+
+    /// <summary>What a side still sends is only read so that it can leave.</summary>
+    private volatile bool _isEnding;
+
+    private RelayDriver(Stream client, Stream server, CancellationToken cancellationToken)
+    {
+        _client = client;
+        _server = server;
+        _cancellationToken = cancellationToken;
+    }
 
     /// <summary>Relays until either side closes, or the filter disconnects.</summary>
     public static async Task RunAsync(Stream client, Stream server, Relay relay, CancellationToken cancellationToken)
     {
+        var driver = new RelayDriver(client, server, cancellationToken);
         try
         {
-            await RelayAsync(client, server, relay, cancellationToken).ConfigureAwait(false);
+            await driver.RelayAsync(relay).ConfigureAwait(false);
         }
         finally
         {
             // What was written last still gets there, also when the other side failed.
+            driver._isEnding = true;
             await Task.WhenAll(
-                LastWrites.CloseAsync(client, cancellationToken),
-                LastWrites.CloseAsync(server, cancellationToken)).ConfigureAwait(false);
+                LastWrites.CloseAsync(client, driver._readingClient, null, cancellationToken),
+                LastWrites.CloseAsync(server, driver._readingServer, null, cancellationToken)).ConfigureAwait(false);
         }
     }
 
-    private static async Task RelayAsync(Stream client, Stream server, Relay relay, CancellationToken cancellationToken)
+    private async Task RelayAsync(Relay relay)
     {
         var fromClient = new byte[BufferSize];
         var fromServer = new byte[BufferSize];
-        var clientRead = client.ReadAsync(fromClient, cancellationToken).AsTask();
-        var serverRead = server.ReadAsync(fromServer, cancellationToken).AsTask();
+        var clientRead = _client.ReadAsync(fromClient, _cancellationToken).AsTask();
+        var serverRead = _server.ReadAsync(fromServer, _cancellationToken).AsTask();
+        _readingClient = clientRead;
+        _readingServer = serverRead;
 
         // A server that takes no more may have said why: that is still to be read.
         IOException? refused = null;
@@ -66,11 +90,11 @@ internal static class RelayDriver
                 switch (output.Action)
                 {
                     case RelayAction.ToServer:
-                        refused ??= await SendAsync(server, output.Data, cancellationToken).ConfigureAwait(false);
+                        refused ??= await SendAsync(_server, output.Data).ConfigureAwait(false);
                         break;
                     case RelayAction.ToClient:
                         hasClientLeft = hasClientLeft ||
-                            await SendAsync(client, output.Data, cancellationToken).ConfigureAwait(false) is not null;
+                            await SendAsync(_client, output.Data).ConfigureAwait(false) is not null;
                         break;
                     case RelayAction.Close:
                         return;
@@ -79,16 +103,20 @@ internal static class RelayDriver
 
             if (read == clientRead)
             {
-                clientRead = client.ReadAsync(fromClient, cancellationToken).AsTask();
+                clientRead = _client.ReadAsync(fromClient, _cancellationToken).AsTask();
+                _readingClient = clientRead;
             }
             else
             {
-                serverRead = server.ReadAsync(fromServer, cancellationToken).AsTask();
+                serverRead = _server.ReadAsync(fromServer, _cancellationToken).AsTask();
+                _readingServer = serverRead;
             }
         }
 
-        var sending = SendRequestsAsync(clientRead, client, fromClient, server, cancellationToken);
-        var receiving = SendResponsesAsync(serverRead, server, fromServer, client, cancellationToken);
+        var sending = SendRequestsAsync(clientRead, fromClient);
+        var receiving = SendResponsesAsync(serverRead, fromServer);
+        _readingClient = sending;
+        _readingServer = receiving;
         var ended = await Task.WhenAny(sending, receiving).ConfigureAwait(false);
         await ended.ConfigureAwait(false);
         if (ended == sending && await sending.ConfigureAwait(false))
@@ -98,26 +126,26 @@ internal static class RelayDriver
         }
     }
 
-    /// <summary>Copies the requests. Returns whether the server knows that nothing more comes, or takes no more.</summary>
+    /// <summary>
+    /// Copies the requests. Returns whether the server still answers: it takes no more, or knows that nothing more comes. TLS
+    /// may not decrypt any more once it told that, so it does so only at the end, as for a client whose messages are followed.
+    /// </summary>
     /// <param name="reading">The first read.</param>
-    private static async Task<bool> SendRequestsAsync(
-        Task<int> reading,
-        Stream client,
-        byte[] buffer,
-        Stream server,
-        CancellationToken cancellationToken)
+    /// <param name="buffer">What the reads fill.</param>
+    private async Task<bool> SendRequestsAsync(Task<int> reading, byte[] buffer)
     {
         while (await EndOrLengthAsync(reading).ConfigureAwait(false) is var length and > 0)
         {
-            if (await SendAsync(server, buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false) is not null)
+            if (await SendAsync(_server, buffer.AsMemory(0, length)).ConfigureAwait(false) is not null)
             {
                 return true;
             }
 
-            reading = client.ReadAsync(buffer, cancellationToken).AsTask();
+            reading = _client.ReadAsync(buffer, _cancellationToken).AsTask();
         }
 
-        return await LastWrites.EndWritingAsync(server, cancellationToken).ConfigureAwait(false);
+        return !_isEnding && _server is not SslStream
+            && await LastWrites.EndWritingAsync(_server, _cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -125,28 +153,25 @@ internal static class RelayDriver
     /// to read the last request.
     /// </summary>
     /// <param name="reading">The first read.</param>
-    private static async Task SendResponsesAsync(
-        Task<int> reading,
-        Stream server,
-        byte[] buffer,
-        Stream client,
-        CancellationToken cancellationToken)
+    /// <param name="buffer">What the reads fill.</param>
+    private async Task SendResponsesAsync(Task<int> reading, byte[] buffer)
     {
         var hasClientLeft = false;
         while (await EndOrLengthAsync(reading).ConfigureAwait(false) is var length and > 0)
         {
             hasClientLeft = hasClientLeft ||
-                await SendAsync(client, buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false) is not null;
-            reading = server.ReadAsync(buffer, cancellationToken).AsTask();
+                await SendAsync(_client, buffer.AsMemory(0, length)).ConfigureAwait(false) is not null;
+            reading = _server.ReadAsync(buffer, _cancellationToken).AsTask();
         }
     }
 
     /// <summary>A side that ends its TLS then resets its connection: nothing tells it from an end.</summary>
-    private static async Task<int> EndOrLengthAsync(Task<int> reading)
+    private async Task<int> EndOrLengthAsync(Task<int> reading)
     {
         try
         {
-            return await reading.ConfigureAwait(false);
+            var length = await reading.ConfigureAwait(false);
+            return _isEnding ? 0 : length;
         }
         catch (IOException)
         {
@@ -155,15 +180,12 @@ internal static class RelayDriver
     }
 
     /// <summary>Returns why the other side takes no more; null when it does.</summary>
-    private static async Task<IOException?> SendAsync(
-        Stream destination,
-        ReadOnlyMemory<byte> data,
-        CancellationToken cancellationToken)
+    private async Task<IOException?> SendAsync(Stream destination, ReadOnlyMemory<byte> data)
     {
         try
         {
-            await destination.WriteAsync(data, cancellationToken).ConfigureAwait(false);
-            await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await destination.WriteAsync(data, _cancellationToken).ConfigureAwait(false);
+            await destination.FlushAsync(_cancellationToken).ConfigureAwait(false);
             return null;
         }
         catch (IOException e)

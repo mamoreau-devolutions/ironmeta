@@ -20,7 +20,7 @@ internal sealed class TestTdsClient : IDisposable
 
     private readonly ServerPreLoginStream _raw;
     private readonly Stream _stream;
-    private SslStream? _tls;
+    private TlsStream? _tls;
     private byte _packetId = 1;
 
     internal TestTdsClient(Stream stream)
@@ -85,7 +85,7 @@ internal sealed class TestTdsClient : IDisposable
     public async Task StartTlsAsync(bool inPreLogin)
     {
         _raw.StartTls(inPreLogin);
-        _tls = new SslStream(_raw, leaveInnerStreamOpen: true);
+        _tls = new TlsStream(_raw, leaveTransportOpen: true);
         var options = new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",

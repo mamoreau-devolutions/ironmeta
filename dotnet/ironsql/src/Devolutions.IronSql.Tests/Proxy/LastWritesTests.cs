@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
@@ -95,13 +96,18 @@ public class LastWritesTests
         }
     });
 
-    /// <summary>With messages that the relay follows (a response), and with those it only copies (TLS).</summary>
+    /// <summary>
+    /// With messages that the relay follows (a response), and with those it only copies (TLS). The caller may have TLS of its
+    /// own under them.
+    /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public Task The_last_response_gets_through_the_relay(bool opaque) => TryAsync(async () =>
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public Task The_last_response_gets_through_the_relay(bool opaque, bool tls) => TryAsync(async () =>
     {
-        var (near, far) = await ConnectAsync();
+        var (near, far) = await ConnectAsync(tls ? stream => new TlsStream(stream) : null);
         var (upstream, server) = MemoryListener.CreatePair();
         var serving = Relay(far, upstream);
         await using var client = new SlowStream(near);
@@ -113,7 +119,14 @@ public class LastWritesTests
         Assert.Equal(response.Length, await client.CountAsync());
         await answering;
         await client.DisposeAsync();
-        await serving.WaitAsync(Limit);
+        try
+        {
+            await serving.WaitAsync(Limit);
+        }
+        catch (IOException)
+        {
+            // The server is gone, and an attention came for it before its end did.
+        }
 
         async Task AnswerAsync()
         {
@@ -124,11 +137,28 @@ public class LastWritesTests
 
     /// <summary>A client that leaves after its last request: the server gets all of it, though it still sends.</summary>
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public Task The_last_request_gets_through_the_relay(bool opaque, bool tls) => TryAsync(async () =>
+    {
+        var (near, far) = await ConnectAsync(tls ? stream => new TlsStream(stream) : null);
+        await CheckLastRequestAsync(near, far, opaque);
+    });
+
+    /// <summary>TLS that cannot tell its end while it is read: the server gets the request all the same, and the time to.</summary>
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task The_last_request_gets_through_the_relay(bool opaque) => TryAsync(async () =>
+    public Task The_last_request_gets_through_other_TLS(bool opaque) => TryAsync(async () =>
     {
-        var (near, far) = await ConnectAsync();
+        var (near, far) = await ConnectAsync(stream => new SslStream(stream));
+        await CheckLastRequestAsync(near, far, opaque);
+    });
+
+    private static async Task CheckLastRequestAsync(Stream near, Stream far, bool opaque)
+    {
         var (downstream, client) = MemoryListener.CreatePair();
         var serving = Relay(downstream, far);
         var request = Request(opaque, Length);
@@ -144,7 +174,7 @@ public class LastWritesTests
             await client.WriteAsync(request);
             await client.DisposeAsync();
         }
-    });
+    }
 
     private static async Task Relay(Stream client, Stream server)
     {
@@ -182,6 +212,30 @@ public class LastWritesTests
         return (new NetworkStream(near, ownsSocket: true), new NetworkStream(far, ownsSocket: true));
     }
 
+    /// <summary>The same, in TLS or not. <paramref name="tls"/> makes that of the far end, which is the client of it.</summary>
+    private static async Task<(Stream Near, Stream Far)> ConnectAsync(Func<Stream, SslStream>? tls)
+    {
+        var (near, far) = await ConnectAsync();
+        if (tls is null)
+        {
+            return (near, far);
+        }
+
+        using var certificate = new ServerCertificate(TestTdsClient.Certificate, null);
+        var (server, client) = (new TlsStream(near), tls(far));
+        var accepting = server.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificateContext = certificate.Context,
+        });
+        var connecting = client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "server",
+            RemoteCertificateValidationCallback = (_, _, _, _) => true,
+        });
+        await Task.WhenAll(accepting, connecting).WaitAsync(Limit);
+        return (server, client);
+    }
+
     private static async Task TryAsync(Func<Task> test)
     {
         for (var attempt = 1; ; attempt++)
@@ -211,7 +265,7 @@ public class LastWritesTests
     }
 
     /// <summary>Reads little at a time, and once enough came sends an attention with each.</summary>
-    private sealed class SlowStream(NetworkStream inner) : Stream
+    private sealed class SlowStream(Stream inner) : Stream
     {
         private static readonly byte[] Attention = [(byte)PacketType.Attention, 1, 0, 8, 0, 0, 1, 0];
 

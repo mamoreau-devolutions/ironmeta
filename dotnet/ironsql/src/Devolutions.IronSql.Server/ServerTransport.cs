@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
@@ -36,12 +37,16 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
 
     private readonly PreLoginStream _raw = new(stream);
     private readonly byte[] _record = new byte[MaxRecordLength];
-    private SslStream? _tls;
+    private TlsStream? _tls;
     private int _recordStart;
     private int _recordEnd;
+    private long _received;
 
     /// <summary>Whether the client knows that nothing more comes. Not every stream can tell, short of closing.</summary>
     public bool HasEnded { get; private set; }
+
+    /// <summary>How much came from the client, to see whether it goes on.</summary>
+    public long Received => Interlocked.Read(ref _received);
 
     public ValueTask<byte?> PeekAsync(CancellationToken cancellationToken) => _raw.PeekAsync(cancellationToken);
 
@@ -62,7 +67,7 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
         }
 
         _raw.StartTls(inPreLogin);
-        _tls = new SslStream(_raw, leaveInnerStreamOpen: true);
+        _tls = new TlsStream(_raw, leaveTransportOpen: true);
         var authentication = new SslServerAuthenticationOptions
         {
             ServerCertificateContext = certificate.Context,
@@ -101,7 +106,9 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
     {
         if (_tls is null)
         {
-            return await _raw.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            var count = await _raw.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            Interlocked.Add(ref _received, count);
+            return count;
         }
 
         if (_recordStart == _recordEnd)
@@ -113,6 +120,7 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
                 return 0;
             }
 
+            Interlocked.Add(ref _received, _recordEnd);
             CheckRecord(_record.AsSpan(0, _recordEnd));
         }
 
@@ -132,27 +140,27 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
 
     public async ValueTask CloseAsync(CancellationToken cancellationToken)
     {
-        if (_tls is not null)
-        {
-            try
-            {
-                await _tls.ShutdownAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is IOException or InvalidOperationException)
-            {
-                // The client is gone.
-            }
-        }
-
-        HasEnded = await LastWrites.EndWritingAsync(stream, cancellationToken).ConfigureAwait(false);
+        // A client that does not take the end of TLS is gone, or does not read.
+        HasEnded = (_tls is null || await LastWrites.EndWritingAsync(_tls, cancellationToken).ConfigureAwait(false))
+            && await LastWrites.EndWritingAsync(stream, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// After <see cref="CloseAsync"/>, when nobody reads any more: gives the client the time to get what was written last, and to
     /// close.
     /// </summary>
-    public Task DrainAsync(CancellationToken cancellationToken) =>
-        HasEnded ? LastWrites.DrainAsync(stream, cancellationToken) : Task.CompletedTask;
+    public async Task DrainAsync(CancellationToken cancellationToken)
+    {
+        if (!HasEnded)
+        {
+            return;
+        }
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var dropping = LastWrites.DropAsync(stream, null, () => Interlocked.Increment(ref _received), stop.Token);
+        await LastWrites.WaitAsync(dropping, () => Received, cancellationToken).ConfigureAwait(false);
+        await stop.CancelAsync().ConfigureAwait(false);
+    }
 
     public void Dispose()
     {

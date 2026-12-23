@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSql.Connector;
 
 namespace Devolutions.IronSql;
@@ -98,14 +99,19 @@ internal sealed partial class StreamTransport(Stream stream, Stream connection, 
     /// <summary>
     /// Ends the connection after requests whose responses nobody waits for, which the server still gets. To be closed then.
     /// </summary>
-    public async Task EndAsync(CancellationToken cancellationToken)
+    /// <param name="reading">What still reads the responses. It may fail once TLS ended.</param>
+    /// <param name="cancellationToken">Gives up.</param>
+    public async Task EndAsync(Task reading, CancellationToken cancellationToken)
     {
         if (!ReferenceEquals(stream, connection))
         {
             await LastWrites.EndWritingAsync(stream, cancellationToken).ConfigureAwait(false);
         }
 
-        await LastWrites.CloseAsync(connection, cancellationToken).ConfigureAwait(false);
+        await LastWrites.CloseAsync(connection, SettleAsync(), null, cancellationToken).ConfigureAwait(false);
+
+        // The connection is still to be read when only TLS is over.
+        async Task SettleAsync() => await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     public override async ValueTask Close(bool async)

@@ -10,9 +10,6 @@ internal sealed class TerminatedConnection : IAsyncDisposable
 {
     private const int LoginFailed = 18456;
 
-    /// <summary>A side that does not read must not hold up the end.</summary>
-    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
-
     // Only a server has to refuse the records that SQL Server refuses.
     private static readonly SqlServerOptions TransportOptions = new() { RequireOnePacketPerTlsRecord = false };
 
@@ -24,6 +21,10 @@ internal sealed class TerminatedConnection : IAsyncDisposable
     private readonly IMessageFilter _filter;
     private readonly CancellationToken _caller;
     private readonly CancellationTokenSource _stop;
+
+    /// <summary>What a side still sends is only read so that it can leave.</summary>
+    private readonly CancellationTokenSource _ending;
+
     private readonly CancellationTokenRegistration _stopping;
     private readonly ServerTransport _transport;
     private readonly ReadAhead _fromClient;
@@ -38,9 +39,6 @@ internal sealed class TerminatedConnection : IAsyncDisposable
 
     /// <summary>The server left in the middle of a response, whose rest does not come.</summary>
     private volatile bool _isCut;
-
-    /// <summary>What the client still sends is only read so that it can leave.</summary>
-    private volatile bool _isEnding;
 
     public TerminatedConnection(
         SqlProxyOptions options,
@@ -59,6 +57,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         _filter = filter;
         _caller = cancellationToken;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _ending = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         _transport = new ServerTransport(client, TransportOptions);
         _fromClient = new ReadAhead(_transport, _stop.Token);
         _toClient = new PacketWriter(_transport);
@@ -93,6 +92,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         await _stop.CancelAsync().ConfigureAwait(false);
         Abort();
         _transport.Dispose();
+        _ending.Dispose();
         _stop.Dispose();
     }
 
@@ -366,9 +366,9 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             }
 
             // What was written last still gets there, also when the other side failed.
-            _isEnding = true;
+            await _ending.CancelAsync().ConfigureAwait(false);
             var leavesServer = ended == requests && !_isRefused && server.Transport is StreamTransport transport
-                ? transport.EndAsync(_stop.Token)
+                ? transport.EndAsync(responses, _stop.Token)
                 : Task.CompletedTask;
             await CloseClientAsync(requests).ConfigureAwait(false);
             await leavesServer.ConfigureAwait(false);
@@ -390,21 +390,16 @@ internal sealed class TerminatedConnection : IAsyncDisposable
             return;
         }
 
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        limit.CancelAfter(CloseTimeout);
-        try
+        await _transport.CloseAsync(_stop.Token).ConfigureAwait(false);
+        if (!_transport.HasEnded)
         {
-            await _transport.CloseAsync(limit.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
-        {
-            // The client does not read.
+            return;
         }
 
-        if (_transport.HasEnded)
+        await LastWrites.WaitAsync(requests, () => _transport.Received, _stop.Token).ConfigureAwait(false);
+        if (requests.IsCompleted)
         {
-            await requests.WaitAsync(limit.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            await _transport.DrainAsync(limit.Token).ConfigureAwait(false);
+            await _transport.DrainAsync(_stop.Token).ConfigureAwait(false);
         }
     }
 
@@ -415,7 +410,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         var maxLength = _options.Messages.MaxMessageLength;
         while (await Framing.ReadMessageAsync(_fromClient, maxLength, null, _stop.Token).ConfigureAwait(false) is { } incoming)
         {
-            if (_isEnding)
+            if (_ending.IsCancellationRequested)
             {
                 continue;
             }
@@ -521,7 +516,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
         async ValueTask StreamAsync(PacketHeader first)
         {
             // Nothing goes among the packets of a response.
-            await _responding.WaitAsync(_stop.Token).ConfigureAwait(false);
+            await _responding.WaitAsync(_ending.Token).ConfigureAwait(false);
             for (var header = first; ; header = await ReadNextAsync().ConfigureAwait(false))
             {
                 await _toClient
@@ -560,7 +555,7 @@ internal sealed class TerminatedConnection : IAsyncDisposable
 
     private async ValueTask RespondAsync(TdsMessage message)
     {
-        await _responding.WaitAsync(_stop.Token).ConfigureAwait(false);
+        await _responding.WaitAsync(_ending.Token).ConfigureAwait(false);
         await _toClient.WriteAsync(message.Type, message.Payload, isLast: true, _stop.Token).ConfigureAwait(false);
         _responding.Release();
     }
