@@ -23,6 +23,14 @@ public sealed class InstanceProperty : IEquatable<InstanceProperty>
     /// <summary>A property that holds the default value of its class.</summary>
     public static InstanceProperty DefaultValue() => new() { Nd = NdFlags.Default };
 
+    /// <summary>
+    /// The state of <paramref name="property"/> in a new instance: the default value of the class, which is NULL (both flags,
+    /// as Windows writes it) when the class gives none. Some providers read the slot of a property that has only
+    /// <see cref="NdFlags.Default"/>.
+    /// </summary>
+    public static InstanceProperty DefaultOf(Property property) =>
+        new() { Nd = property.Default is null ? NdFlags.Default | NdFlags.Null : NdFlags.Default };
+
     /// <summary>A deep copy.</summary>
     public InstanceProperty Clone() => new() { Nd = Nd, Value = Value?.DeepClone() };
 

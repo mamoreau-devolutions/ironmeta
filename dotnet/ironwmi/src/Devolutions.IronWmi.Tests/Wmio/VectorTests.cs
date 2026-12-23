@@ -256,4 +256,19 @@ public class VectorTests
         var reader = new WireReader(encoded);
         Assert.Equal(obj, ObjectBlock.Decode(ref reader));
     }
+
+    /// <summary>As Windows spawns an instance: a property without a default value is NULL and default.</summary>
+    [Fact]
+    public void NewInstance()
+    {
+        var instance = ClassTypeOf(DecodeUnit(MyClass).Object).SpawnInstance();
+        NdFlags Of(string name) => instance.Instance.Values[instance.Class.Properties.FindIndex(p => p.Name == name)].Nd;
+        Assert.Equal(NdFlags.Null | NdFlags.Default, Of("Id"));
+        Assert.Equal(NdFlags.Default, Of("Data2"));
+        Assert.Null(instance.Get("Id"));
+        Assert.Equal(new CimValue.String("defaultValue"), instance.Get("Data2"));
+        instance.Set("Id", new CimValue.Sint32(5));
+        Assert.Equal(NdFlags.None, Of("Id"));
+        Assert.Equal(instance, ObjectBlock.DecodeExact(ObjectBlock.Instance(instance).Encode()).AsInstance());
+    }
 }

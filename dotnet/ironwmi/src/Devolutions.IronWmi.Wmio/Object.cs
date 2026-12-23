@@ -160,7 +160,7 @@ public sealed partial class InstanceType : Encoding, IEquatable<InstanceType>
         Instance = new InstancePart
         {
             ClassName = classPart.Name ?? "",
-            Values = classPart.Properties.ConvertAll(_ => InstanceProperty.DefaultValue()),
+            Values = classPart.Properties.ConvertAll(InstanceProperty.DefaultOf),
         },
     };
 

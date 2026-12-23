@@ -138,7 +138,7 @@ impl InstanceType {
     pub fn of_class(class: ClassPart) -> Self {
         let instance = InstancePart {
             class_name: class.name.clone().unwrap_or_default(),
-            values: vec![InstanceProperty::default_value(); class.properties.len()],
+            values: class.properties.iter().map(InstanceProperty::default_of).collect(),
             ..InstancePart::default()
         };
         Self { class, instance }

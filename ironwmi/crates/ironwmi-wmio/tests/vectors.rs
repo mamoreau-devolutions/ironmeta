@@ -215,6 +215,26 @@ fn instance() {
     assert_eq!(EncodingUnit::decode(&mut ReadCursor::new(&encoded)).unwrap(), unit);
 }
 
+/// As Windows spawns an instance: a property without a default value is NULL and default.
+#[test]
+fn new_instance() {
+    let unit = EncodingUnit::decode(&mut ReadCursor::new(MY_CLASS)).unwrap();
+    let mut instance = class_type(&unit.object).spawn_instance();
+    let of = |name: &str, instance: &InstanceType| {
+        let position = instance.class.properties.iter().position(|p| p.name == name);
+        instance.instance.values[position.unwrap()].nd
+    };
+    assert_eq!(of("Id", &instance), NdFlags::NULL | NdFlags::DEFAULT);
+    assert_eq!(of("Data2", &instance), NdFlags::DEFAULT);
+    assert_eq!(instance.get("Id"), None);
+    assert_eq!(instance.get("Data2"), Some(&CimValue::String("defaultValue".into())));
+    instance.set("Id", CimValue::Sint32(5)).unwrap();
+    assert_eq!(of("Id", &instance), NdFlags::empty());
+    let bytes = encode_vec(&ObjectBlock::instance(instance.clone())).unwrap();
+    let decoded = ObjectBlock::decode(&mut ReadCursor::new(&bytes)).unwrap();
+    assert_eq!(decoded.as_instance(), Some(&instance));
+}
+
 #[test]
 fn class_with_method() {
     let object = object_block(MY_CLASS2);

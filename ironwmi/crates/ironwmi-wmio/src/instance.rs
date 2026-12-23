@@ -3,7 +3,7 @@
 use ironwmi_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, ReadCursor, WriteBuf, u32_field};
 
 use crate::cim::{CimValue, decode_value, encode_absent, encode_value};
-use crate::class::{ClassPart, NdFlags, ValueLayout, nd_index, nd_table_len, read_nd, value_at, write_nd};
+use crate::class::{ClassPart, NdFlags, Property, ValueLayout, nd_index, nd_table_len, read_nd, value_at, write_nd};
 use crate::heap::{HeapBuilder, HeapReader, read_heap, write_heap};
 use crate::qualifier::{Qualifier, decode_qualifier_set, encode_qualifier_set};
 
@@ -40,6 +40,17 @@ impl InstanceProperty {
             nd: NdFlags::DEFAULT,
             value: None,
         }
+    }
+
+    /// The state of `property` in a new instance: the default value of the class, which is NULL (both
+    /// flags, as Windows writes it) when the class gives none. Some providers read the slot of a property
+    /// that has only [`NdFlags::DEFAULT`].
+    pub fn default_of(property: &Property) -> Self {
+        let mut slot = Self::default_value();
+        if property.default.is_none() {
+            slot.nd |= NdFlags::NULL;
+        }
+        slot
     }
 }
 
@@ -333,7 +344,7 @@ impl InstancePart {
 }
 
 /// The NdTable index of `property` in a class of `count` properties.
-fn nd_index_decode(ctx: &'static str, property: &crate::class::Property, count: usize) -> DecodeResult<usize> {
+fn nd_index_decode(ctx: &'static str, property: &Property, count: usize) -> DecodeResult<usize> {
     let index = usize::from(property.declaration_order);
     if index >= count {
         return Err(DecodeError::invalid_field(ctx, "DeclarationOrder", format!("{index}")));
