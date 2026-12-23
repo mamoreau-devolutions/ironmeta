@@ -223,15 +223,22 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
         if (AssociationQuery.Is(text))
         {
             var association = AssociationQuery.Parse(text) ?? throw new WbemFailure(WbemStatus.InvalidQuery);
+            CheckClass(association.Class);
             return Results(association.Evaluate(_repository, ns));
         }
 
         var query = Wql.Parse(text) ?? throw new WbemFailure(WbemStatus.InvalidQuery);
-        var instances = AsciiCase.Equals(query.Class, "__NAMESPACE")
-            ? _repository.ChildNamespaces(ns).ConvertAll(
-                name => Instance.New("__NAMESPACE", "").With("Name", Value.Text(name)))
-            : _repository.InstancesOf(ns, query.Class, deep: true);
+        CheckClass(query.Class);
+        var instances = _repository.InstancesOf(ns, query.Class, deep: true);
         return Results(instances.Where(query.Selects), query.Properties, (flags & WbemFlags.EnsureLocatable) != 0);
+    }
+
+    private void CheckClass(string className)
+    {
+        if (!_repository.HasClass(ns, className))
+        {
+            throw new WbemFailure(WbemStatus.InvalidClass);
+        }
     }
 
     private ResultSource EventQuery(string text) => new EventSource(

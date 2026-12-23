@@ -10,17 +10,18 @@ use ironwmi_wsman::request::{
     ASSOCIATION_DIALECT, CIM_XML_SCHEMA_URI, WMI_RESOURCE_PREFIX, WQL_DIALECT, action, duration, ns, parse_duration,
 };
 use ironwmi_wsman::xml::{Element, escape, parse};
-use ironwmi_wsman::{Fault, Instance, Reference, Value, wmi_resource_uri};
+use ironwmi_wsman::{CimError, Fault, Instance, Reference, Value, wmi_resource_uri};
 
-use crate::repository::{Repository, normalize};
+use crate::repository::{NAMESPACE_CLASS, Repository, normalize};
 use crate::wql;
 
 /// The namespace of `WSManFault` details.
 const WSMAN_FAULT: &str = "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault";
 /// The namespace of `MSFT_WmiError` instances.
 const WMI_ERROR: &str = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/MSFT_WmiError";
-/// WBEM_E_NOT_FOUND and WBEM_E_INVALID_QUERY.
+/// Some of the codes of WMI ([MS-WMI] 2.2.11).
 const WBEM_E_NOT_FOUND: u32 = 0x8004_1002;
+const WBEM_E_INVALID_CLASS: u32 = 0x8004_1010;
 const WBEM_E_INVALID_QUERY: u32 = 0x8004_1017;
 const WBEM_E_INVALID_METHOD: u32 = 0x8004_1055;
 
@@ -184,6 +185,70 @@ fn split_resource_uri(uri: &str) -> Result<(String, String), Fault> {
                 Some(0x8033_8000),
             )
         })
+}
+
+/// The fault of WinRM when a class or a namespace does not exist: `status` is a CIM status (DSP0200).
+fn missing(subcode: &str, reason: &str, code: u32, status: u16, message: String) -> Fault {
+    Fault {
+        message: Some(message),
+        cim_error: Some(Box::new(CimError {
+            status: status.into(),
+            message_id: format!("HRESULT {code:#010x}"),
+        })),
+        ..fault("s:Sender", subcode, reason, Some(code))
+    }
+}
+
+/// The fault for a resource URI of something that does not exist.
+fn unreachable(status: u16, what: &str) -> Fault {
+    missing(
+        "a:DestinationUnreachable",
+        "The WS-Management service cannot process the request. The service cannot find the resource identified by the \
+         resource URI and selectors.",
+        0x8033_8000,
+        status,
+        format!("The WS-Management service cannot process the request. {what}"),
+    )
+}
+
+const INVALID_NAMESPACE: u16 = 3;
+const INVALID_CLASS: u16 = 5;
+
+fn check_namespace(repository: &Repository, namespace: &str) -> Result<(), Fault> {
+    if repository.has_namespace(namespace) {
+        return Ok(());
+    }
+    let what = format!("The CIM namespace {namespace} is invalid.");
+    Err(unreachable(INVALID_NAMESPACE, &what))
+}
+
+fn no_class(namespace: &str, class: &str) -> String {
+    format!("The class {class} does not exist in the {namespace} namespace.")
+}
+
+/// Checks the class of a resource URI, `*` for any.
+fn check_class(repository: &Repository, namespace: &str, class: &str) -> Result<(), Fault> {
+    check_namespace(repository, namespace)?;
+    if class == "*" || repository.has_class(namespace, class) {
+        return Ok(());
+    }
+    Err(unreachable(INVALID_CLASS, &no_class(namespace, class)))
+}
+
+/// Checks the class that a query selects from.
+fn check_queried(repository: &Repository, namespace: &str, class: &str) -> Result<(), Fault> {
+    check_namespace(repository, namespace)?;
+    if repository.has_class(namespace, class) {
+        return Ok(());
+    }
+    Err(missing(
+        "n:CannotProcessFilter",
+        "The data source could not process the filter. The filter might be missing or it might be invalid. Change the filter \
+         and try the request again.",
+        0x8033_801A,
+        INVALID_CLASS,
+        "The specified class does not exist in the given namespace.".to_owned(),
+    ))
 }
 
 fn instance_body(instance: &Instance, resource_uri: &str) -> String {
@@ -355,21 +420,41 @@ impl Responder {
                         .unwrap_or_default()
                 };
                 let (namespace, class) = (selector("__cimnamespace"), selector("ClassName"));
-                self.repository()
-                    .class_definition(namespace, class)
-                    .ok_or_else(|| not_found(&format!("class {class}")))
+                let repository = self.repository();
+                check_namespace(&repository, namespace)?;
+                repository.class_definition(namespace, class).ok_or_else(|| Fault {
+                    code: "s:Receiver".to_owned(),
+                    ..missing(
+                        "w:InternalError",
+                        "",
+                        WBEM_E_INVALID_CLASS,
+                        INVALID_CLASS,
+                        format!(
+                            "The WS-Management service cannot process the request. {}",
+                            no_class(namespace, class)
+                        ),
+                    )
+                })
             }
             action::GET => {
                 let (namespace, class) = split_resource_uri(&header.resource_uri)?;
-                let mut repository = self.repository();
+                let repository = self.repository();
+                check_class(&repository, &namespace, &class)?;
+                if class.eq_ignore_ascii_case(NAMESPACE_CLASS) {
+                    return (repository.child_instances(&namespace).iter())
+                        .find(|instance| crate::repository::matches(instance, &header.selectors))
+                        .map(|instance| instance_body(instance, &header.resource_uri))
+                        .ok_or_else(|| not_found(&class));
+                }
                 one_instance(&repository, &namespace, &class, &header.selectors)?;
                 let instance = repository
-                    .find_mut(&namespace, &class, &header.selectors)
+                    .find(&namespace, &class, &header.selectors)
                     .ok_or_else(|| not_found(&class))?;
                 Ok(instance_body(instance, &header.resource_uri))
             }
             action::DELETE => {
                 let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+                check_class(&self.repository(), &namespace, &class)?;
                 // Without selectors every instance of the class would match: name the instance to delete.
                 if header.selectors.is_empty() {
                     return Err(fault(
@@ -394,6 +479,7 @@ impl Responder {
                     .map(Instance::from_element)
                     .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "empty Put", None))?;
                 let mut repository = self.repository();
+                check_class(&repository, &namespace, &class)?;
                 one_instance(&repository, &namespace, &class, &header.selectors)?;
                 let instance = repository
                     .find_mut(&namespace, &class, &header.selectors)
@@ -419,6 +505,7 @@ impl Responder {
                     .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "empty Create", None))?;
                 instance.class_name = Some(class.clone());
                 let mut repository = self.repository();
+                check_class(&repository, &namespace, &class)?;
                 let keys = repository.keys(&namespace, &class).to_vec();
                 let selectors = instance
                     .properties
@@ -483,6 +570,7 @@ impl Responder {
             .child("Enumerate")
             .ok_or_else(|| fault("s:Sender", "w:SchemaValidationError", "no n:Enumerate", None))?;
         let (namespace, class) = split_resource_uri(&header.resource_uri)?;
+        check_class(&self.repository(), &namespace, &class)?;
         let query = match enumerate.child("Filter") {
             Some(filter) if filter.attribute("Dialect").map(str::trim) == Some(ASSOCIATION_DIALECT) => {
                 let items = self.associations(&namespace, enumerate, filter)?;
@@ -500,7 +588,7 @@ impl Responder {
                         Some(WBEM_E_INVALID_QUERY),
                     )
                 })?;
-                let items = self.evaluate_associations(&namespace, enumerate, &query);
+                let items = self.evaluate_associations(&namespace, enumerate, &query)?;
                 return self.start_enumeration(enumerate, items);
             }
             Some(filter) => {
@@ -531,8 +619,16 @@ impl Responder {
         let mode = enumeration_mode(enumerate);
         let repository = self.repository();
         let keys = repository.keys(&namespace, &query.class);
-        let items: Vec<String> = repository
-            .instances(&namespace, &query.class)
+        check_queried(&repository, &namespace, &query.class)?;
+        let namespaces;
+        let instances: Vec<&Instance> = if query.class.eq_ignore_ascii_case(NAMESPACE_CLASS) {
+            namespaces = repository.child_instances(&namespace);
+            namespaces.iter().collect()
+        } else {
+            repository.instances(&namespace, &query.class).collect()
+        };
+        let items: Vec<String> = instances
+            .into_iter()
             .filter(|i| query.selects(i))
             .map(|i| item(mode.as_deref(), &uri, keys, i, &query.project(i, keys)))
             .collect();
@@ -595,7 +691,7 @@ impl Responder {
             role: condition("Role"),
             result_role: condition("ResultRole").filter(|_| associators),
         };
-        Ok(self.evaluate_associations(namespace, enumerate, &association))
+        self.evaluate_associations(namespace, enumerate, &association)
     }
 
     /// The instances an association query returns, as `w:Items` content.
@@ -604,23 +700,23 @@ impl Responder {
         namespace: &str,
         enumerate: &Element,
         query: &wql::AssociationQuery,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, Fault> {
         let mode = enumeration_mode(enumerate);
         let repository = self.repository();
-        association_results(&repository, namespace, query)
-            .iter()
-            .map(|instance| {
-                let class = instance.class_name.as_deref().unwrap_or_default();
-                let keys = repository.keys(namespace, class);
-                item(
-                    mode.as_deref(),
-                    &wmi_resource_uri(namespace, class),
-                    keys,
-                    instance,
-                    instance,
-                )
-            })
-            .collect()
+        check_queried(&repository, namespace, &query.class)?;
+        let results = association_results(&repository, namespace, query);
+        let items = results.iter().map(|instance| {
+            let class = instance.class_name.as_deref().unwrap_or_default();
+            let keys = repository.keys(namespace, class);
+            item(
+                mode.as_deref(),
+                &wmi_resource_uri(namespace, class),
+                keys,
+                instance,
+                instance,
+            )
+        });
+        Ok(items.collect())
     }
 
     /// The next `max` items of the enumeration `context`, with the context or the end of sequence: fewer when
@@ -789,6 +885,7 @@ impl Responder {
         let (namespace, class) = split_resource_uri(&header.resource_uri)?;
         let input = body.children.first().map(Instance::from_element).unwrap_or_default();
         let repository = self.repository();
+        check_class(&repository, &namespace, &class)?;
         let handler = repository.method(&namespace, &class, method).ok_or_else(|| {
             fault(
                 "s:Sender",
@@ -1136,6 +1233,84 @@ mod tests {
     }
 
     // The server rewrites the DMTF URI of a class, and then did not find it in the action any more.
+    /// As Windows Server 2025 answers.
+    #[test]
+    fn classes_and_namespaces_that_do_not_exist() {
+        let mut responder = responder();
+        let mut ask = |request: &request::Request| {
+            let answer = send(&mut responder, request);
+            let Err(Error::Fault(fault)) = response::body(&answer) else {
+                panic!("{answer}");
+            };
+            let error = fault.cim_error.expect("a CIM error");
+            (error.status, error.message_id, fault.subcode.unwrap_or_default())
+        };
+        let expected = |status, message_id: &str, subcode: &str| (status, message_id.to_owned(), subcode.to_owned());
+        for (namespace, class, status) in [
+            ("root/cimv2", "Win32_Nope", 5),
+            ("root/nope", "Win32_Nope", 3),
+            ("root/nope", "Win32_Process", 3),
+        ] {
+            let uri = wmi_resource_uri(namespace, class);
+            let unreachable = expected(status, "HRESULT 0x80338000", "a:DestinationUnreachable");
+            let handle = [("Handle", "4")];
+            for request in [
+                request::get(&uri, &handle),
+                request::enumerate(&uri, 10),
+                request::delete(&uri, &handle),
+                request::invoke(&uri, &[], "Create", &[]),
+            ] {
+                assert_eq!(ask(&request), unreachable);
+            }
+            let query = if status == 5 {
+                expected(5, "HRESULT 0x8033801a", "n:CannotProcessFilter")
+            } else {
+                unreachable
+            };
+            for wql in [
+                format!("SELECT * FROM {class}"),
+                format!("ASSOCIATORS OF {{{class}.Handle='4'}}"),
+            ] {
+                assert_eq!(ask(&request::enumerate_wql(namespace, &wql, 10)), query, "{wql}");
+            }
+        }
+    }
+
+    #[test]
+    fn namespaces_are_instances() {
+        let mut repository = Repository::new();
+        repository.add("root/cimv2/security", Instance::new("Win32_Tpm", ""));
+        repository.add(
+            "ROOT",
+            Instance::new("__NAMESPACE", "").with("Name", Value::Text("CIMV2".into())),
+        );
+        repository.add(
+            "root",
+            Instance::new("__NAMESPACE", "").with("Name", Value::Text("empty".into())),
+        );
+        repository.on_method("root/default", "StdRegProv", "EnumKey", Box::new(|_, _| Ok(Vec::new())));
+        let mut responder = Responder::new(Arc::new(Mutex::new(repository)));
+        let mut names = |namespace: &str, query: &str| {
+            let answer = send(&mut responder, &request::enumerate_wql(namespace, query, 10));
+            let page = EnumerationPage::decode(&answer).unwrap_or_else(|error| panic!("{error}: {answer}"));
+            let names = page.items.iter().map(|item| item.text("Name").unwrap().to_owned());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("root", "SELECT * FROM __NAMESPACE"),
+            ["CIMV2", "empty", "default"]
+        );
+        assert_eq!(
+            names("root", "SELECT Name FROM __Namespace WHERE Name LIKE 'd%'"),
+            ["default"]
+        );
+        assert_eq!(names("root/cimv2", "SELECT Name FROM __NAMESPACE"), ["security"]);
+        assert!(names("root/empty", "SELECT Name FROM __NAMESPACE").is_empty());
+        let uri = wmi_resource_uri("root/cimv2", "__NAMESPACE");
+        let answer = send(&mut responder, &request::get(&uri, &[("Name", "security")]));
+        assert_eq!(response::instance(&answer).unwrap().text("Name"), Some("security"));
+    }
+
     #[test]
     fn a_method_through_the_dmtf_uri() {
         let request = request::invoke(

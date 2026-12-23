@@ -133,6 +133,7 @@ Next:
 | `ironwmi-web` | WMI from the browser (wasm-bindgen) through the gateway: WinRM over `/jet/fwd/tcp` or `/jet/fwd/tls`, DCOM over `/jet/jmux`; Kerberos through a KDC proxy with `fetch` (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |
+| `ironwmi-sqlserver` | the configuration of SQL Server over WMI: services, network protocols, aliases and advanced properties, on either transport (implemented; see its [README](crates/ironwmi-sqlserver/README.md)) |
 | `ironwmi` | meta crate: re-exports `ironwmi-tokio` |
 
 ## License

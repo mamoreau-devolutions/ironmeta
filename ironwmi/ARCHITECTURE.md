@@ -53,6 +53,8 @@ a firewall must let it in, as it lets `winmgmt` in. Semisynchronous calls return
 `IWbemCallResult`; `open_namespace_semisync` returns a `PendingNamespace`, whose `client` reads
 `GetResultServices` into the `WmiClient` of the namespace. `WinRmClient` (feature `winrm`) is the WS-Management
   transport (see WinRM below).
+- `ironwmi-sqlserver`: the classes of `root\Microsoft\SQLServer\ComputerManagementNN`, on top of `ironwmi-tokio` and its two
+  transports. It has no protocol of its own.
 
 ## ironwmi-wmio
 

@@ -31,6 +31,9 @@ public sealed class Repository
     /// <summary>The events kept per namespace until the subscriptions take them; the oldest is dropped beyond.</summary>
     public const int MaxPendingEvents = 10_000;
 
+    /// <summary>The class whose instances are the namespaces right below another one.</summary>
+    private const string NamespaceClass = "__NAMESPACE";
+
     /// <summary>The superclasses followed.</summary>
     private const int MaxInheritance = 64;
 
@@ -45,6 +48,9 @@ public sealed class Repository
 
     /// <summary>The CIM-XML definitions, by namespace and class.</summary>
     private readonly Dictionary<(string Namespace, string Class), string> _classes = [];
+
+    /// <summary>The classes that ever had an instance, keys or a definition.</summary>
+    private readonly HashSet<(string Namespace, string Class)> _names = [];
 
     /// <summary>
     /// The events by namespace, with their sequence numbers: each subscription reads them from its own cursor, so that
@@ -96,6 +102,7 @@ public sealed class Repository
     {
         lock (_lock)
         {
+            _names.Add(Key(ns, className));
             _keys[Key(ns, className)] = [.. keys];
         }
     }
@@ -105,7 +112,7 @@ public sealed class Repository
     {
         lock (_lock)
         {
-            return _keys.GetValueOrDefault(Key(ns, className)) ?? [];
+            return _keys.GetValueOrDefault(Key(ns, className)) ?? (IsNamespaceClass(className) ? ["Name"] : []);
         }
     }
 
@@ -126,6 +133,7 @@ public sealed class Repository
                 _keys[Key(ns, schema.Name)] = keys;
             }
 
+            _names.Add(Key(ns, schema.Name));
             _classes[Key(ns, schema.Name)] = classXml;
         }
     }
@@ -268,7 +276,7 @@ public sealed class Repository
     {
         lock (_lock)
         {
-            return [.. All(ns).Where(i => IsOf(i, className)).Select(Copy)];
+            return [.. OfClass(ns, className).Select(Copy)];
         }
     }
 
@@ -447,7 +455,25 @@ public sealed class Repository
         }
     }
 
-    /// <summary>Whether a namespace exists: it, or one below it, holds instances or classes.</summary>
+    /// <summary>
+    /// Whether a class exists: it is one of the system, or has or had an instance, keys, a definition or a method, or it is the
+    /// superclass of another one.
+    /// </summary>
+    internal bool HasClass(string ns, string className)
+    {
+        var key = Key(ns, className);
+        lock (_lock)
+        {
+            return className.StartsWith("__", StringComparison.Ordinal)
+                || _names.Contains(key)
+                || _methods.Keys.Any(m => (m.Namespace, m.Class) == key)
+                || DescendantsLocked(ns, className).Count > 0;
+        }
+    }
+
+    /// <summary>
+    /// Whether a namespace exists: it was created, or it, or one below it, holds instances, classes or methods.
+    /// </summary>
     internal bool HasNamespace(string ns)
     {
         var space = Normalize(ns);
@@ -488,6 +514,7 @@ public sealed class Repository
             foreach (var doomed in DescendantsLocked(ns, className).Append(AsciiCase.ToLower(className)))
             {
                 _classes.Remove(Key(ns, doomed));
+                _names.Remove(Key(ns, doomed));
                 _keys.Remove(Key(ns, doomed));
                 if (_instances.TryGetValue(Normalize(ns), out var instances))
                 {
@@ -513,6 +540,11 @@ public sealed class Repository
     {
         lock (_lock)
         {
+            if (IsNamespaceClass(className))
+            {
+                return [.. OfClass(ns, className).Select(Copy)];
+            }
+
             var classes = new HashSet<string> { AsciiCase.ToLower(className) };
             if (deep)
             {
@@ -540,7 +572,7 @@ public sealed class Repository
     {
         lock (_lock)
         {
-            return new RepositorySnapshot(CopyOf(_instances), new(_keys), new(_classes));
+            return new RepositorySnapshot(CopyOf(_instances), new(_keys), new(_classes), [.. _names]);
         }
     }
 
@@ -552,6 +584,8 @@ public sealed class Repository
             Replace(_instances, CopyOf(snapshot.Instances));
             Replace(_keys, snapshot.Keys);
             Replace(_classes, snapshot.Classes);
+            _names.Clear();
+            _names.UnionWith(snapshot.Names);
             _events.Clear();
         }
 
@@ -609,6 +643,8 @@ public sealed class Repository
 
     private static Dictionary<string, List<Instance>> CopyOf(Dictionary<string, List<Instance>> instances) =>
         instances.ToDictionary(e => e.Key, e => e.Value.ConvertAll(Copy));
+
+    private static bool IsNamespaceClass(string className) => AsciiCase.Equals(className, NamespaceClass);
 
     private static bool IsMethod(Element element) => element.Name == "METHOD";
 
@@ -670,14 +706,29 @@ public sealed class Repository
             _instances[space] = instances = [];
         }
 
+        _names.Add(Key(ns, instance.ClassName!));
         instances.Add(Copy(instance));
+    }
+
+    /// <summary>The instances of a class. For <c>__NAMESPACE</c>, those added, and the other namespaces below this one.</summary>
+    private IEnumerable<Instance> OfClass(string ns, string className)
+    {
+        var instances = All(ns).Where(i => IsOf(i, className));
+        if (!IsNamespaceClass(className))
+        {
+            return instances;
+        }
+
+        List<Instance> children = [.. instances];
+        var others = ChildNamespaces(ns).Where(name => !children.Exists(c => AsciiCase.Equals(c.Text("Name") ?? "", name)));
+        return [.. children, .. others.Select(name => Instance.New(NamespaceClass, "").With("Name", Value.Text(name)))];
     }
 
     private IEnumerable<Instance> Matching(
         string ns,
         string className,
         IReadOnlyList<(string Name, string Value)> selectors) =>
-        All(ns).Where(i => IsOf(i, className) && selectors.All(s =>
+        OfClass(ns, className).Where(i => selectors.All(s =>
             i.Get(s.Name) switch
             {
                 null => false,
@@ -702,7 +753,15 @@ public sealed class Repository
         return found;
     }
 
-    private IEnumerable<string> Namespaces() => _instances.Keys.Concat(_classes.Keys.Select(k => k.Namespace));
+    private IEnumerable<string> Namespaces() =>
+    [
+        .. _instances.Keys,
+        .. _names.Select(k => k.Namespace),
+        .. _methods.Keys.Select(k => k.Namespace),
+        .. _instances.SelectMany(e => e.Value
+            .Where(i => IsNamespaceClass(i.ClassName ?? "") && i.Text("Name") is not null)
+            .Select(i => $"{e.Key}/{Normalize(i.Text("Name")!)}")),
+    ];
 
     private List<string> ClassesInLocked(string ns)
     {
@@ -732,4 +791,5 @@ public sealed class Repository
 internal sealed record RepositorySnapshot(
     Dictionary<string, List<Instance>> Instances,
     Dictionary<(string Namespace, string Class), string[]> Keys,
-    Dictionary<(string Namespace, string Class), string> Classes);
+    Dictionary<(string Namespace, string Class), string> Classes,
+    HashSet<(string Namespace, string Class)> Names);

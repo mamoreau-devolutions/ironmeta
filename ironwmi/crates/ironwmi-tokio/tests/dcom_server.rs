@@ -559,6 +559,12 @@ async fn error_codes() {
     assert_eq!(error.hresult(), WbemStatus::WBEM_E_INVALID_NAMESPACE.0, "{error}");
     assert_eq!(error.cim_status(), CimStatus::INVALID_NAMESPACE);
     assert_eq!(error.message_id(), "HRESULT 0x8004100e");
+    let client = connect(&server, NAMESPACE).await.unwrap();
+    for query in ["SELECT * FROM Win32_Nope", "ASSOCIATORS OF {Win32_Nope.Handle='4'}"] {
+        let error = client.query_instances(query).await.expect_err("no class");
+        assert_eq!(error.cim_status(), CimStatus::INVALID_CLASS);
+        assert_eq!(error.message_id(), "HRESULT 0x80041010");
+    }
 
     let refused = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

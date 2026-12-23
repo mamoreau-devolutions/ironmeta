@@ -11,6 +11,7 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | `ironwmi-pdu`, `ironwmi-connector`, `ironwmi-tokio` (DCOM) | `Devolutions.IronWmi.Pdu`, `.Connector`, `Devolutions.IronWmi` | done, except sinks that the client hosts |
 | `ironwmi-server` | `Devolutions.IronWmi.WinRm.Server` (any service), `Devolutions.IronWmi.Server` (WMI) | done, except CredSSP and calls to sinks |
 | `ironwmi-proxy` | `Devolutions.IronWmi.Proxy` | done |
+| `ironwmi-sqlserver` | `Devolutions.IronWmi.SqlServer`: the configuration of SQL Server | done |
 | `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 

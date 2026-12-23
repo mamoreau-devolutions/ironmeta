@@ -102,9 +102,10 @@ public sealed record WmiClientOptions
     private RpcConnectionOptions? User { get; init; }
 
     /// <summary>
-    /// The same options, for clients that are made later: with <see cref="UseCurrentUser"/>, that is the user of this thread.
+    /// The same options, for clients that are made later: with <see cref="UseCurrentUser"/>, that is the user of this thread,
+    /// whomever the thread that makes them acts as.
     /// </summary>
-    internal WmiClientOptions WithCapturedUser() =>
+    public WmiClientOptions WithCapturedUser() =>
         this with { User = new RpcConnectionOptions { UseCurrentUser = UseCurrentUser }.WithCapturedUser() };
 
     /// <summary>The options of the DCOM connections.</summary>

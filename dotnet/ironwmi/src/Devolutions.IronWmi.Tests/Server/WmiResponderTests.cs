@@ -67,6 +67,62 @@ public class WmiResponderTests
             WmiMessage.Parse(query.Envelope(settings, "uuid:1")).ResourceUri);
     }
 
+    /// <summary>As Windows Server 2025 answers.</summary>
+    [Theory]
+    [InlineData("root/cimv2", "Win32_Nope", 5)]
+    [InlineData("root/nope", "Win32_Nope", 3)]
+    [InlineData("root/nope", "Win32_Process", 3)]
+    public async Task ClassesAndNamespacesThatDoNotExist(string ns, string className, uint status)
+    {
+        var uri = WmiRequest.WmiResourceUri(ns, className);
+        (uint, string, string?) unreachable = (status, "HRESULT 0x80338000", "a:DestinationUnreachable");
+        foreach (var request in new[]
+        {
+            Request.Get(uri, [("Handle", "4")]),
+            Request.Delete(uri, [("Handle", "4")]),
+            Request.Enumerate(uri, 10),
+            WmiRequest.Invoke(uri, [], "Create", []),
+        })
+        {
+            Assert.Equal(unreachable, await ErrorAsync(request));
+        }
+
+        foreach (var wql in new[] { $"SELECT * FROM {className}", $"ASSOCIATORS OF {{{className}.Handle='4'}}" })
+        {
+            Assert.Equal(
+                status == 5 ? (5, "HRESULT 0x8033801a", "n:CannotProcessFilter") : unreachable,
+                await ErrorAsync(WmiRequest.EnumerateWql(ns, wql, 10)));
+        }
+
+        Assert.Equal(
+            status == 5 ? (5, "HRESULT 0x80041010", "w:InternalError") : unreachable,
+            await ErrorAsync(WmiRequest.GetClass(ns, className)));
+
+        async Task<(uint, string, string?)> ErrorAsync(Request request)
+        {
+            var fault = await FaultAsync(request);
+            return (fault.CimError!.Status, fault.CimError.MessageId, fault.Subcode);
+        }
+    }
+
+    [Fact]
+    public async Task NamespacesAreInstances()
+    {
+        _repository.Add("root/cimv2/security", Instance.New("Win32_Tpm", ""));
+        _repository.Add("ROOT", Instance.New("__NAMESPACE", "").With("Name", Value.Text("CIMV2")));
+        _repository.Add("root", Instance.New("__NAMESPACE", "").With("Name", Value.Text("empty")));
+        _repository.OnMethod("root/default", "StdRegProv", "EnumKey", _ => []);
+        Assert.Equal(["CIMV2", "empty", "default"], await NamesAsync("root", "SELECT * FROM __NAMESPACE"));
+        Assert.Equal(["default"], await NamesAsync("root", "SELECT Name FROM __Namespace WHERE Name LIKE 'd%'"));
+        Assert.Equal(["security"], await NamesAsync(Ns, "SELECT Name FROM __NAMESPACE"));
+        Assert.Empty(await NamesAsync("root/empty", "SELECT Name FROM __NAMESPACE"));
+        var uri = WmiRequest.WmiResourceUri(Ns, "__NAMESPACE");
+        Assert.Contains("security", await SendAsync(Request.Get(uri, [("Name", "security")])), StringComparison.Ordinal);
+
+        async Task<IEnumerable<string?>> NamesAsync(string ns, string wql) =>
+            EnumerationPage.Decode(await SendAsync(WmiRequest.EnumerateWql(ns, wql, 10))).Items.Select(i => i.Text("Name"));
+    }
+
     [Fact]
     public async Task OpenEnumerationsAndSubscriptionsAreBounded()
     {
@@ -254,6 +310,7 @@ public class WmiResponderTests
         var uri = WmiRequest.WmiResourceUri(Ns, "Thing a=\"\"><x");
         Assert.Equal("w:SchemaValidationError", (await FaultAsync(Request.Create(uri, "<p:Thing xmlns:p=\"x\"/>"))).Subcode);
         uri = WmiRequest.WmiResourceUri(Ns, "Thing");
+        _repository.SetKeys(Ns, "Thing", "Id");
         var instance = "<p:Thing xmlns:p=\"x\"><p:Id>1</p:Id><p:Inner xsi:type=\"p:A&quot;>&lt;b/>&lt;c d=&quot;_Type\"><p:N>1</p:N></p:Inner></p:Thing>";
         Response.Body(await SendAsync(Request.Create(uri, instance)));
         var thing = WmiResponse.Instance(await SendAsync(Request.Get(uri, [("Id", "1")])));

@@ -153,6 +153,9 @@ public class WmiDcomServerTests
             Assert.Single(await security.EnumerateAsync("Win32_Tpm").ToListAsync());
         }
 
+        await FailsAsync(WbemStatus.InvalidClass, () => client.QueryAsync("SELECT * FROM Win32_Nope").ToListAsync().AsTask());
+        await FailsAsync(
+            WbemStatus.InvalidClass, () => client.QueryAsync("ASSOCIATORS OF {Win32_Nope.Handle='4'}").ToListAsync().AsTask());
         await FailsAsync(WbemStatus.InvalidNamespace, () => client.OpenNamespaceAsync("nowhere"));
         await using (var pending = await client.StartOpenNamespaceAsync("security"))
         {

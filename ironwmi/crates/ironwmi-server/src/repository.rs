@@ -1,6 +1,7 @@
 //! The in-memory WMI repository: instances by namespace and class, keys, method handlers and events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use ironwmi_wmio::PathParts;
 use ironwmi_wsman::xml::Element;
@@ -33,6 +34,8 @@ pub struct Repository {
     methods: HashMap<String, ContextMethodHandler>,
     /// CIM-XML class definitions (`<CLASS>` elements) by `namespace:class` (lower case).
     classes: HashMap<String, String>,
+    /// The classes that ever had an instance, keys or a definition, by `namespace:class` (lower case).
+    names: HashSet<String>,
     /// Pending events by namespace, delivered to the subscriptions whose query selects their class.
     /// Raised events by namespace, with their sequence numbers: each subscription reads them from its own
     /// cursor, so that every matching subscription gets each event, and one created later none raised before.
@@ -62,6 +65,7 @@ pub(crate) struct Snapshot {
     instances: HashMap<String, Vec<Instance>>,
     keys: HashMap<String, Vec<String>>,
     classes: HashMap<String, String>,
+    names: HashSet<String>,
 }
 
 #[cfg(feature = "dcom")]
@@ -71,6 +75,7 @@ impl Repository {
             instances: self.instances.clone(),
             keys: self.keys.clone(),
             classes: self.classes.clone(),
+            names: self.names.clone(),
         }
     }
 
@@ -79,9 +84,15 @@ impl Repository {
         self.instances = snapshot.instances;
         self.keys = snapshot.keys;
         self.classes = snapshot.classes;
+        self.names = snapshot.names;
         self.events.clear();
     }
 }
+
+/// The class whose instances are the namespaces right below another one.
+pub(crate) const NAMESPACE_CLASS: &str = "__NAMESPACE";
+
+static NAMESPACE_KEYS: LazyLock<Vec<String>> = LazyLock::new(|| vec!["Name".to_owned()]);
 
 /// `root\cimv2`, `root/cimv2` and `ROOT/CIMV2` are the same namespace.
 pub(crate) fn normalize(namespace: &str) -> String {
@@ -177,6 +188,9 @@ impl Repository {
 
     /// Adds `instance` (whose `class_name` must be set) to `namespace`.
     pub fn add(&mut self, namespace: &str, instance: Instance) {
+        if let Some(class) = &instance.class_name {
+            self.names.insert(class_key(namespace, class));
+        }
         self.instances.entry(normalize(namespace)).or_default().push(instance);
     }
 
@@ -195,6 +209,7 @@ impl Repository {
 
     /// Declares the key properties of `class`, which make the selectors of the references `Create` returns.
     pub fn set_keys(&mut self, namespace: &str, class: &str, keys: &[&str]) {
+        self.names.insert(class_key(namespace, class));
         self.keys.insert(
             class_key(namespace, class),
             keys.iter().map(|k| (*k).to_owned()).collect(),
@@ -203,7 +218,11 @@ impl Repository {
 
     /// The key properties of `class`; empty when not declared.
     pub fn keys(&self, namespace: &str, class: &str) -> &[String] {
-        self.keys.get(&class_key(namespace, class)).map_or(&[], Vec::as_slice)
+        match self.keys.get(&class_key(namespace, class)) {
+            Some(keys) => keys,
+            None if class.eq_ignore_ascii_case(NAMESPACE_CLASS) => &NAMESPACE_KEYS,
+            None => &[],
+        }
     }
 
     /// Adds the class definition `class_xml`, a CIM-XML `<CLASS NAME="...">` element (DSP0201) as WinRM
@@ -215,6 +234,7 @@ impl Repository {
         if !keys.is_empty() {
             self.set_keys(namespace, &schema.name, &keys);
         }
+        self.names.insert(class_key(namespace, &schema.name));
         self.classes
             .insert(class_key(namespace, &schema.name), class_xml.to_owned());
         Ok(())
@@ -429,19 +449,47 @@ impl Repository {
     }
 }
 
-/// The namespaces and classes the DCOM side lists.
-#[cfg(feature = "dcom")]
+/// The namespaces and classes that exist.
 impl Repository {
-    /// The namespaces holding instances, classes or events, normalized (`root/cimv2`).
+    /// The namespaces holding instances, classes or methods, and those created, normalized (`root/cimv2`).
     fn namespaces(&self) -> impl Iterator<Item = String> + '_ {
-        let from_classes = self
-            .classes
-            .keys()
-            .filter_map(|key| key.rsplit_once(':').map(|(namespace, _)| namespace.to_owned()));
-        self.instances.keys().cloned().chain(from_classes)
+        let of_classes = (self.names.iter().chain(self.methods.keys()))
+            .filter_map(|key| key.split_once(':').map(|(namespace, _)| namespace.to_owned()));
+        let created = self.instances.iter().flat_map(|(namespace, instances)| {
+            let children = instances.iter().filter(|instance| is_of(instance, NAMESPACE_CLASS));
+            children.filter_map(move |child| Some(format!("{namespace}/{}", normalize(child.text("Name")?))))
+        });
+        self.instances.keys().cloned().chain(of_classes).chain(created)
     }
 
-    /// Whether `namespace` exists: it, or one of its descendants, holds instances or classes.
+    /// Whether `class` exists in `namespace`: it is one of the system, or has or had an instance, keys, a definition or a
+    /// method, or it is the superclass of another one.
+    pub(crate) fn has_class(&self, namespace: &str, class: &str) -> bool {
+        let key = class_key(namespace, class);
+        let method = format!("{key}.");
+        class.starts_with("__")
+            || self.names.contains(&key)
+            || self.methods.keys().any(|name| name.starts_with(&method))
+            || !self.descendants(namespace, class).is_empty()
+    }
+
+    /// The instances of `__NAMESPACE` in `namespace`: those added, and the other namespaces right below it.
+    pub(crate) fn child_instances(&self, namespace: &str) -> Vec<Instance> {
+        let mut children: Vec<_> = self.instances(namespace, NAMESPACE_CLASS).cloned().collect();
+        for name in self.child_namespaces(namespace) {
+            let is_same = |child: &Instance| {
+                child
+                    .text("Name")
+                    .is_some_and(|other| other.eq_ignore_ascii_case(&name))
+            };
+            if !children.iter().any(is_same) {
+                children.push(Instance::new(NAMESPACE_CLASS, "").with("Name", Value::Text(name)));
+            }
+        }
+        children
+    }
+
+    /// Whether `namespace` exists: it, or one of its descendants, holds instances, classes or methods.
     pub(crate) fn has_namespace(&self, namespace: &str) -> bool {
         let namespace = normalize(namespace);
         self.namespaces()
@@ -464,8 +512,8 @@ impl Repository {
         children.dedup();
         children
     }
-
     /// Removes the class `class` of `namespace`, its subclasses and their instances; whether it was there.
+    #[cfg(feature = "dcom")]
     pub(crate) fn remove_class(&mut self, namespace: &str, class: &str) -> bool {
         if self.class(namespace, class).is_none() {
             return false;
@@ -474,6 +522,7 @@ impl Repository {
         doomed.push(class.to_ascii_lowercase());
         for class in &doomed {
             self.classes.remove(&class_key(namespace, class));
+            self.names.remove(&class_key(namespace, class));
             self.keys.remove(&class_key(namespace, class));
             if let Some(instances) = self.instances.get_mut(&normalize(namespace)) {
                 instances.retain(|instance| !is_of(instance, class));
@@ -509,6 +558,7 @@ impl Repository {
     }
 
     /// The instances of `class` in `namespace`, and with `deep` those of the classes that derive from it.
+    #[cfg(feature = "dcom")]
     pub(crate) fn instances_of<'a>(
         &'a self,
         namespace: &str,

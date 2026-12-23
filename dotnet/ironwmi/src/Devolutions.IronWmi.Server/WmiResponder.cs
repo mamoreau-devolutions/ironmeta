@@ -83,21 +83,22 @@ public sealed class WmiResponder : IWinRmSession
         {
             case Actions.Get when request.ResourceUri == WmiRequest.CimXmlSchemaUri:
                 {
+                    var ns = request.Selector("__cimnamespace") ?? "root/cimv2";
                     var className = request.Selector("ClassName") ?? "";
-                    return _repository.ClassDefinition(request.Selector("__cimnamespace") ?? "root/cimv2", className)
-                        ?? throw Faults.NotFound($"class {className}");
+                    CheckNamespace(ns);
+                    return _repository.ClassDefinition(ns, className) ?? throw Faults.NoDefinition(ns, className);
                 }
 
             case Actions.Get:
                 {
-                    var (ns, className) = request.Resource();
+                    var (ns, className) = Resource(request);
                     var instance = _repository.FindOne(ns, className, request.Selectors);
                     return InstanceXml(instance ?? throw Faults.NotFound(className), request.ResourceUri);
                 }
 
             case Actions.Put:
                 {
-                    var (ns, className) = request.Resource();
+                    var (ns, className) = Resource(request);
                     var update = request.BodyInstance() ?? throw Faults.Invalid("empty Put");
                     var instance = _repository.Update(ns, className, request.Selectors, update.Properties);
                     return InstanceXml(instance ?? throw Faults.NotFound(className), request.ResourceUri);
@@ -107,7 +108,7 @@ public sealed class WmiResponder : IWinRmSession
                 return Create(request);
             case Actions.Delete:
                 {
-                    var (ns, className) = request.Resource();
+                    var (ns, className) = Resource(request);
                     if (request.Selectors.Count == 0)
                     {
                         // Every instance of the class would match.
@@ -149,6 +150,31 @@ public sealed class WmiResponder : IWinRmSession
         }
     }
 
+    /// <summary>The namespace and class of a request, which exist; the class may be <c>*</c>, for any.</summary>
+    private (string Namespace, string ClassName) Resource(WmiMessage request)
+    {
+        var (ns, className) = request.Resource();
+        Check(ns, className);
+        return (ns, className);
+    }
+
+    private void Check(string ns, string className)
+    {
+        CheckNamespace(ns);
+        if (className != "*" && !_repository.HasClass(ns, className))
+        {
+            throw Faults.NoClass(ns, className);
+        }
+    }
+
+    private void CheckNamespace(string ns)
+    {
+        if (!_repository.HasNamespace(ns))
+        {
+            throw Faults.NoNamespace(ns);
+        }
+    }
+
     private string Create(WmiMessage request)
     {
         var (ns, className) = request.Resource();
@@ -158,6 +184,7 @@ public sealed class WmiResponder : IWinRmSession
             throw Faults.Invalid("invalid class name");
         }
 
+        Check(ns, className);
         var instance = request.BodyInstance() ?? throw Faults.Invalid("empty Create");
         instance.ClassName = className;
         var selectors = _repository.Create(ns, instance)
@@ -168,7 +195,7 @@ public sealed class WmiResponder : IWinRmSession
 
     private async ValueTask<string> InvokeAsync(WmiMessage request, string method, CancellationToken cancellationToken)
     {
-        var (ns, className) = request.Resource();
+        var (ns, className) = Resource(request);
         var handler = _repository.Method(ns, className, method) ?? throw Faults.NoMethod(className, method);
         Instance? target = null;
         if (request.Selectors.Count > 0)
@@ -187,7 +214,7 @@ public sealed class WmiResponder : IWinRmSession
     private string Enumerate(WmiMessage request)
     {
         var enumerate = request.Body.Child("Enumerate") ?? throw Faults.Invalid("no n:Enumerate");
-        var (ns, className) = request.Resource();
+        var (ns, className) = Resource(request);
         if (enumerate.Child("Expires") is not null)
         {
             // As WinRM, whose enumeration contexts do not expire.
@@ -246,6 +273,11 @@ public sealed class WmiResponder : IWinRmSession
         var query = filter is null
             ? new WqlQuery(null, className, null)
             : Wql.Parse(filter.Text) ?? throw Faults.InvalidQuery();
+        if (!_repository.HasClass(ns, query.Class))
+        {
+            throw Faults.NoQueriedClass();
+        }
+
         var uri = WmiRequest.WmiResourceUri(ns, query.Class);
         var keys = _repository.Keys(ns, query.Class);
         return
@@ -256,12 +288,19 @@ public sealed class WmiResponder : IWinRmSession
         ];
     }
 
-    private List<string> AssociationItems(string ns, string? mode, AssociationQuery query) =>
-        query.Evaluate(_repository, ns).ConvertAll(i =>
+    private List<string> AssociationItems(string ns, string? mode, AssociationQuery query)
+    {
+        if (!_repository.HasClass(ns, query.Class))
+        {
+            throw Faults.NoQueriedClass();
+        }
+
+        return query.Evaluate(_repository, ns).ConvertAll(i =>
         {
             var className = i.ClassName ?? "";
             return ItemXml(mode, WmiRequest.WmiResourceUri(ns, className), _repository.Keys(ns, className), i, i);
         });
+    }
 
     /// <summary>
     /// An item of an enumeration in <paramref name="mode"/>: <paramref name="selected"/>, the properties of

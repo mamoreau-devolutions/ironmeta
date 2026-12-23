@@ -51,7 +51,7 @@ use ironwmi_wmio::{
 use ironwmi_wsman::{ClassSchema, Instance, PropertySchema, Value};
 use tokio::task::JoinHandle;
 
-use crate::repository::{Repository, normalize};
+use crate::repository::{NAMESPACE_CLASS, Repository, normalize};
 use crate::{ServerConfig, responder, wql};
 
 /// The server name of the objects' decoration (`__SERVER`).
@@ -861,6 +861,9 @@ impl Services {
         let repository = self.context.repository();
         if responder::is_association_query(text) {
             let query = wql::parse_association(text).ok_or(invalid)?;
+            if !repository.has_class(&self.namespace, &query.class) {
+                return Err(wbem(WbemStatus::WBEM_E_INVALID_CLASS));
+            }
             return Ok(responder::association_results(&repository, &self.namespace, &query)
                 .iter()
                 .map(|instance| self.instance_unit(&repository, instance))
@@ -868,18 +871,18 @@ impl Services {
         }
         let query = wql::parse(text).ok_or(invalid)?;
         let namespaces: Vec<Instance>;
-        let instances: Box<dyn Iterator<Item = &Instance>> = if query.class.eq_ignore_ascii_case("__NAMESPACE") {
-            namespaces = repository
-                .child_namespaces(&self.namespace)
-                .into_iter()
-                .map(|name| Instance::new("__NAMESPACE", "").with("Name", Value::Text(name)))
-                .collect();
-            Box::new(namespaces.iter())
+        let instances: Vec<&Instance> = if query.class.eq_ignore_ascii_case(NAMESPACE_CLASS) {
+            namespaces = repository.child_instances(&self.namespace);
+            namespaces.iter().collect()
         } else {
             // As WMI, a query on a class also selects the instances of its subclasses.
-            Box::new(repository.instances_of(&self.namespace, &query.class, true))
+            repository.instances_of(&self.namespace, &query.class, true).collect()
         };
+        if !repository.has_class(&self.namespace, &query.class) {
+            return Err(wbem(WbemStatus::WBEM_E_INVALID_CLASS));
+        }
         Ok(instances
+            .into_iter()
             .filter(|instance| query.selects(instance))
             .map(|instance| {
                 let selected = query.properties.as_ref().map(|names| {
