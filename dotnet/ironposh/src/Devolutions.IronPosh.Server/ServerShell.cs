@@ -2,14 +2,18 @@ using System.Collections.Concurrent;
 using System.Text;
 using Devolutions.IronPosh.Psrp;
 using Devolutions.IronPosh.WinRm;
+using Devolutions.IronWmi.WsMan;
 
 namespace Devolutions.IronPosh.Server;
 
 /// <summary>A WinRM shell with a PowerShell in it.</summary>
 internal sealed class ServerShell : IAsyncDisposable
 {
-    /// <summary>What a response has at most, in fragments: with base64 it stays below the 500 KB of WinRM.</summary>
-    private const int MaxOutput = 256 * 1024;
+    /// <summary>What a response has at most, as the client gets it: it stays below the 500 KB of WinRM.</summary>
+    private const int MaxOutput = 350_000;
+
+    /// <summary>What the envelope of a response takes besides the streams, and a stream besides its data, amply.</summary>
+    private const int EnvelopeOverhead = 2048, StreamOverhead = 128;
 
     /// <summary>
     /// How often the limit for output that waits goes in what makes requests fail that would add to it, and in what waits at
@@ -19,6 +23,15 @@ internal sealed class ServerShell : IAsyncDisposable
 
     /// <summary>How long ending a session may take, whatever the client asks for: it does not count as one any more.</summary>
     private static readonly TimeSpan s_closeLimit = TimeSpan.FromMinutes(1);
+
+    /// <summary>How long the client waits at most for the end of what does not stop, once that is given up.</summary>
+    private static readonly TimeSpan s_disposeWait = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// How long a session that ended by itself is kept while the client takes none of its last output, and how long the client
+    /// may take to ask for more after it had the last of a pipeline.
+    /// </summary>
+    private static readonly TimeSpan s_lastOutput = TimeSpan.FromSeconds(5), s_lastAnswer = TimeSpan.FromSeconds(1);
 
     private readonly IPsrpTransport _transport;
     private readonly WinRmShellService _service;
@@ -34,6 +47,10 @@ internal sealed class ServerShell : IAsyncDisposable
     private Guid _clientPoolId;
     private int _uses;
     private int _isDisposed;
+
+    /// <summary>Whether the session behind has ended by itself, and when the client last took some of what it left.</summary>
+    private volatile bool _isOver;
+    private long _lastTake;
 
     /// <summary>The bytes that wait for the client, how many requests need the shell to go on, and what tells of a change.</summary>
     private long _waiting;
@@ -68,6 +85,9 @@ internal sealed class ServerShell : IAsyncDisposable
         private bool _isDone;
         private bool _isAbandoned;
 
+        /// <summary>Whether some was taken, and the client did not ask for more yet: it may still be on its way.</summary>
+        private bool _isOnItsWay;
+
         /// <summary>Finds the end of the pipeline, which WinRM tells apart from the messages.</summary>
         public Defragmenter Messages { get; } = new();
 
@@ -97,10 +117,23 @@ internal sealed class ServerShell : IAsyncDisposable
             }
         }
 
+        /// <summary>Whether there is some for the client, and whether the last of it may still be on its way.</summary>
+        public (bool IsWaiting, bool IsOnItsWay) Rest
+        {
+            get
+            {
+                lock (_blocks)
+                {
+                    return (_blocks.Count > 0, _isOnItsWay);
+                }
+            }
+        }
+
         public Task WaitAsync(CancellationToken cancellationToken)
         {
             lock (_blocks)
             {
+                _isOnItsWay = false;
                 return _changed.Task.WaitAsync(cancellationToken);
             }
         }
@@ -114,20 +147,29 @@ internal sealed class ServerShell : IAsyncDisposable
                 var size = _blocks.Sum(b => (long)b.Length);
                 _blocks.Clear();
                 _isAbandoned = true;
+                _isOnItsWay = false;
                 return size;
             }
         }
 
-        public (List<ReadOnlyMemory<byte>> Blocks, bool IsDone) Take()
+        /// <summary>Takes what a response of <paramref name="room"/> bytes has room for, and one block in any case.</summary>
+        public (List<ReadOnlyMemory<byte>> Blocks, bool IsDone) Take(long room)
         {
             lock (_blocks)
             {
                 var result = new List<ReadOnlyMemory<byte>>();
-                for (var size = 0; _blocks.TryPeek(out var block) && (size == 0 || size + block.Length <= MaxOutput);)
+                while (_blocks.TryPeek(out var block))
                 {
-                    size += block.Length;
+                    room -= StreamOverhead + ((block.Length + 2L) / 3 * 4);
+                    if (room < 0 && result.Count > 0)
+                    {
+                        break;
+                    }
+
                     result.Add(_blocks.Dequeue());
                 }
+
+                _isOnItsWay = result.Count > 0;
 
                 var isDone = _isDone && _blocks.Count == 0;
                 IsDoneTold |= isDone;
@@ -215,6 +257,11 @@ internal sealed class ServerShell : IAsyncDisposable
     /// </summary>
     private void RefuseIfFull()
     {
+        if (_isOver)
+        {
+            throw Ended();
+        }
+
         if (Interlocked.Read(ref _waiting) > (long)_service.Options.MaxWaitingOutput * RefusalFactor)
         {
             throw WinRmShellService.Refuse("w:QuotaLimit", "too much output waits for the client");
@@ -321,13 +368,26 @@ internal sealed class ServerShell : IAsyncDisposable
         async Task EndAsync()
         {
             Taken(output.Abandon());
-            await _transport.ClosePipelineAsync(id, _closing.Token).ConfigureAwait(false);
-            output.Add(default, isDone: true);
-            _outputs.TryRemove(id, out _);
+            try
+            {
+                await _transport.ClosePipelineAsync(id, _closing.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                output.Add(default, isDone: true);
+                _outputs.TryRemove(id, out _);
+            }
         }
     }
 
-    public async Task<string> ReceiveAsync(Guid id, TimeSpan timeout, CancellationToken cancellationToken)
+    private WsManFaultException Ended() =>
+        WinRmShellService.Refuse("w:InvalidSelectors", $"the shell {Id} has ended", Shell.ShellNotFound);
+
+    /// <param name="id">The command; empty for the shell.</param>
+    /// <param name="timeout">How long to wait for output.</param>
+    /// <param name="maxEnvelope">The bytes that the client takes in a response.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    public async Task<string> ReceiveAsync(Guid id, TimeSpan timeout, long maxEnvelope, CancellationToken cancellationToken)
     {
         var output = OutputOf(id);
         using var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
@@ -339,11 +399,12 @@ internal sealed class ServerShell : IAsyncDisposable
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw _closing.IsCancellationRequested
-                ? WinRmShellService.Refuse("w:InvalidSelectors", $"the shell {Id} has ended", Shell.ShellNotFound)
+                ? Ended()
                 : WinRmShellService.Refuse("w:TimedOut", "there is no output yet", Shell.TimedOut, isSender: false);
         }
 
-        var (blocks, isDone) = output.Take();
+        var (blocks, isDone) = output.Take(Math.Min(maxEnvelope - EnvelopeOverhead, MaxOutput));
+        Volatile.Write(ref _lastTake, Environment.TickCount64);
         Taken(blocks.Sum(b => (long)b.Length));
         var command = id == Guid.Empty ? "" : $" CommandId=\"{Shell.Format(id)}\"";
         var result = new StringBuilder("<rsp:ReceiveResponse>");
@@ -377,7 +438,13 @@ internal sealed class ServerShell : IAsyncDisposable
         }
         finally
         {
-            await DisposeAsync().ConfigureAwait(false);
+            // It goes on without the client, if need be: a command may not listen at all.
+            var disposing = DisposeAsync().AsTask();
+            await Task.WhenAny(disposing, Task.Delay(s_disposeWait, CancellationToken.None)).ConfigureAwait(false);
+            if (disposing.IsCompleted)
+            {
+                await disposing.ConfigureAwait(false);
+            }
         }
     }
 
@@ -472,9 +539,36 @@ internal sealed class ServerShell : IAsyncDisposable
             reason = e;
         }
 
-        if (!_closing.IsCancellationRequested)
+        try
         {
-            _service.Forget(this, reason);
+            await WaitForLastOutputAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        _service.Forget(this, reason);
+    }
+
+    /// <summary>
+    /// The client learns that the shell is gone from the first request that says so, and then ends all pipelines: it must have
+    /// what they wrote before. One that takes nothing does not keep the shell, though.
+    /// </summary>
+    private async Task WaitForLastOutputAsync()
+    {
+        Volatile.Write(ref _lastTake, Environment.TickCount64);
+        _isOver = true;
+        while (true)
+        {
+            var rests = _outputs.Values.Select(o => o.Rest).ToList();
+            var limit = rests.Any(r => r.IsWaiting) ? s_lastOutput : rests.Any(r => r.IsOnItsWay) ? s_lastAnswer : TimeSpan.Zero;
+            if (Environment.TickCount64 - Volatile.Read(ref _lastTake) >= limit.TotalMilliseconds)
+            {
+                return;
+            }
+
+            await Task.Delay(20, _closing.Token).ConfigureAwait(false);
         }
     }
 }

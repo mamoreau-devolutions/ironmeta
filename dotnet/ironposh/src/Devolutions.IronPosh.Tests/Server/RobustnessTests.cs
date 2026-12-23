@@ -461,7 +461,7 @@ public partial class RobustnessTests
         var total = 0L;
         for (var isDone = false; !isDone;)
         {
-            var answer = await shell.ReceiveAsync(first, Limit, default);
+            var answer = await shell.ReceiveAsync(first, Limit, long.MaxValue, default);
             isDone = answer.Contains("CommandState/Done", StringComparison.Ordinal);
             total += answer.Length;
         }
@@ -475,7 +475,7 @@ public partial class RobustnessTests
         await shell.SignalAsync(first, isEnd: true, Limit, default).WaitAsync(Limit);
         var third = Guid.NewGuid();
         await shell.CreateCommandAsync(third, Creation(poolId, third, "c"), default);
-        Assert.Contains("rsp:Stream", await shell.ReceiveAsync(third, Limit, default), StringComparison.Ordinal);
+        Assert.Contains("rsp:Stream", await shell.ReceiveAsync(third, Limit, long.MaxValue, default), StringComparison.Ordinal);
         await shell.CloseAsync(Limit, default).WaitAsync(Limit);
     }
 
@@ -522,7 +522,7 @@ public partial class RobustnessTests
         await shell.CreateCommandAsync(second, Creation(poolId, second, "b"), default).WaitAsync(Limit);
         for (var i = 0; i < 5; i++)
         {
-            await shell.ReceiveAsync(first, Limit, default).WaitAsync(Limit);
+            await shell.ReceiveAsync(first, Limit, long.MaxValue, default).WaitAsync(Limit);
         }
 
         await Task.Delay(300);

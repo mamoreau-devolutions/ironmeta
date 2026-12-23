@@ -276,7 +276,8 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
                 return "<rsp:SendResponse/>";
             case Shell.Receive:
                 var desired = Required(Required(body, "Receive"), "DesiredStream");
-                return await shell.ReceiveAsync(CommandOf(desired), Timeout(), cancellationToken).ConfigureAwait(false);
+                var maxEnvelope = long.TryParse(header.Child("MaxEnvelopeSize")?.Text.Trim(), out var size) ? size : long.MaxValue;
+                return await shell.ReceiveAsync(CommandOf(desired), Timeout(), maxEnvelope, cancellationToken).ConfigureAwait(false);
             case Shell.Signal:
                 var signal = Required(body, "Signal");
                 await shell.SignalAsync(

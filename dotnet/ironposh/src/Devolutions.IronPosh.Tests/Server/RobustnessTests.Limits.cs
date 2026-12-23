@@ -255,12 +255,12 @@ public partial class RobustnessTests
         // It may go on when it has taken some.
         while (Interlocked.Read(ref transport.Received) < Max * 8)
         {
-            await shell.ReceiveAsync(id, Limit, default);
+            await shell.ReceiveAsync(id, Limit, long.MaxValue, default);
         }
 
         for (var i = 0; i < 3; i++)
         {
-            await shell.ReceiveAsync(id, Limit, default);
+            await shell.ReceiveAsync(id, Limit, long.MaxValue, default);
         }
 
         await SendAsync();

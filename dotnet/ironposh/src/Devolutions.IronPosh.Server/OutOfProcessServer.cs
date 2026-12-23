@@ -163,7 +163,15 @@ public static class OutOfProcessServer
                     case OutOfProcessPacketKind.Signal:
                         if (_pipelines.TryGetValue(packet.Id, out var state))
                         {
-                            await SignalAsync(packet.Id, state).ConfigureAwait(false);
+                            try
+                            {
+                                await SignalAsync(packet.Id, state).ConfigureAwait(false);
+                            }
+                            catch (PowerShellException e)
+                            {
+                                // The client waits for the end, and the other pipelines go on.
+                                await FailAsync(packet.Id, e).ConfigureAwait(false);
+                            }
                         }
 
                         await AnswerAsync(OutOfProcessPacketKind.SignalAck).ConfigureAwait(false);
@@ -171,7 +179,14 @@ public static class OutOfProcessServer
                     case OutOfProcessPacketKind.Close when packet.Id != Guid.Empty:
                         if (_pipelines.TryRemove(packet.Id, out state) && state == PipelineState.Created)
                         {
-                            await shell.ClosePipelineAsync(packet.Id, _ending.Token).ConfigureAwait(false);
+                            try
+                            {
+                                await shell.ClosePipelineAsync(packet.Id, _ending.Token).ConfigureAwait(false);
+                            }
+                            catch (PowerShellException)
+                            {
+                                // The client is done with it: it ends with the session at the latest.
+                            }
                         }
 
                         await AnswerAsync(OutOfProcessPacketKind.CloseAck).ConfigureAwait(false);

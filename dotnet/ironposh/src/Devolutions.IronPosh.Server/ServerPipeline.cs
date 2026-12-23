@@ -11,6 +11,12 @@ public sealed class ServerPipeline
     /// <summary>The bytes of input that may wait for the handler before the client does.</summary>
     private const long MaxWaitingInput = 16 << 20;
 
+    /// <summary>
+    /// How often that much may wait while the handler waits for an answer of the host, and the milliseconds that the client waits
+    /// with each block then. Over a stream the answer comes only after the input before it was taken.
+    /// </summary>
+    private const int QuestionFactor = 4, QuestionPause = 1000;
+
     private readonly SimulatedPowerShell _session;
 
     /// <summary>Of who created it, which may have to wait for the pipeline of somebody else.</summary>
@@ -118,8 +124,14 @@ public sealed class ServerPipeline
     /// <summary>Waits while there is much input that the handler did not read: a client could send it without end.</summary>
     internal async Task WaitForReaderAsync(CancellationToken cancellationToken)
     {
-        while (Interlocked.Read(ref _waitingInput) > MaxWaitingInput && !_ended.Task.IsCompleted)
+        var start = Environment.TickCount64;
+        while (Interlocked.Read(ref _waitingInput) is > MaxWaitingInput and var waiting && !_ended.Task.IsCompleted)
         {
+            if (!_calls.IsEmpty && waiting <= MaxWaitingInput * QuestionFactor && Environment.TickCount64 - start >= QuestionPause)
+            {
+                return;
+            }
+
             await Task.Delay(10, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -168,8 +180,35 @@ public sealed class ServerPipeline
             state = new(PsPipelineState.Failed, new PsErrorRecord(e.Message) { FullyQualifiedErrorId = e.GetType().Name });
         }
 
-        _session.Post(PsrpMessageType.PipelineState, Id, state.ToValue());
-        _ended.TrySetResult();
+        try
+        {
+            await PostStateAsync(state).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ended.TrySetResult();
+        }
+    }
+
+    private async Task PostStateAsync(PipelineStateMessage state)
+    {
+        try
+        {
+            // The error may have a secret in it, such as the credential that a command could not use.
+            var value = state.ToValue();
+            var key = await _session.KeyForAsync(value, _stopping.Token).ConfigureAwait(false);
+            _session.Post(PsrpMessageType.PipelineState, Id, value, key);
+        }
+        catch (Exception) when (state.Error is not null)
+        {
+            // It cannot be sent, or the key did not come. The client must learn of the end all the same.
+            var error = new PsErrorRecord(state.Error.Message)
+            {
+                Category = state.Error.Category,
+                FullyQualifiedErrorId = state.Error.FullyQualifiedErrorId,
+            };
+            _session.Post(PsrpMessageType.PipelineState, Id, (state with { Error = error }).ToValue());
+        }
     }
 
     /// <summary>Fails one that no handler runs.</summary>
