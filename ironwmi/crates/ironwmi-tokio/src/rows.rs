@@ -2,11 +2,11 @@
 
 use ironwmi_connector::{Poll, PutInstance};
 use ironwmi_pdu::{WBEM_INFINITE, WbemStatus, flags};
-use ironwmi_wmio::{CimType, CimValue, InstanceType, PathParts, PropertyError};
+use ironwmi_wmio::{CimBaseType, CimType, CimValue, ClassPart, InstanceType, PathParts, PropertyError};
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
-use crate::row::{Row, relative_path};
+use crate::row::{Row, instance_path, object_path};
 
 /// The class that WMI gives the parameters of a method.
 #[cfg(feature = "winrm")]
@@ -23,6 +23,18 @@ fn check_instance(path: &str) -> Result<()> {
     is_instance.then_some(()).ok_or_else(|| invalid_path("DeleteInstance"))
 }
 
+/// `path` without its namespace, which must be that of the client, `namespace`.
+fn within<'p>(path: &'p str, namespace: &str) -> Result<&'p str> {
+    let own = PathParts::parse(path).and_then(|parts| parts.namespace);
+    match own {
+        Some(own) if !own.eq_ignore_ascii_case(&namespace.replace('/', "\\")) => {
+            let message = format!("the object is in {own}, and the client in {namespace}");
+            Err(Error::Wmi(ironwmi_connector::Error::Protocol(message)))
+        }
+        _ => Ok(PathParts::relative(path)),
+    }
+}
+
 /// `value` as the type that the class declares; [`CimValue::Null`] for no value.
 fn declared(name: &str, value: CimValue, ty: CimType) -> Result<CimValue> {
     if value == CimValue::Null {
@@ -37,10 +49,35 @@ fn declared(name: &str, value: CimValue, ty: CimType) -> Result<CimValue> {
     })
 }
 
-fn set_all(instance: &mut InstanceType, values: &[(&str, CimValue)]) -> Result<()> {
+/// A reference as WinRM gives it to WMI: with the namespace, on the local server. WMI finds the associations that it keeps
+/// itself by the text of their references.
+fn full_reference(path: &str, namespace: &str) -> String {
+    let own = PathParts::parse(path).and_then(|parts| parts.namespace);
+    if path.starts_with(['\\', '/']) || !path.contains('=') {
+        return path.to_owned();
+    }
+    let namespace = own.unwrap_or_else(|| namespace.replace('/', "\\"));
+    format!(r"\\.\{namespace}:{}", PathParts::relative(path))
+}
+
+fn is_reference(class: &ClassPart, property: &str) -> bool {
+    class
+        .property(property)
+        .is_some_and(|p| p.cim_type.base == CimBaseType::Reference)
+}
+
+fn set_all(instance: &mut InstanceType, values: &[(&str, CimValue)], namespace: &str) -> Result<()> {
+    let full = |value: &CimValue| match value {
+        CimValue::String(path) | CimValue::Reference(path) => CimValue::Reference(full_reference(path, namespace)),
+        value => value.clone(),
+    };
     for (name, value) in values {
         match value {
             CimValue::Null => instance.set_null(name)?,
+            CimValue::Array(items) if is_reference(&instance.class, name) => {
+                instance.set(name, CimValue::Array(items.iter().map(full).collect()))?;
+            }
+            value if is_reference(&instance.class, name) => instance.set(name, full(value))?,
             value => instance.set(name, value.clone())?,
         }
     }
@@ -48,10 +85,44 @@ fn set_all(instance: &mut InstanceType, values: &[(&str, CimValue)]) -> Result<(
 }
 
 impl WmiClient {
-    /// The object at `path`, as [`crate::WinRmClient`] gives it too.
+    /// `path` as WMI finds the object by it. The references among its keys are as those that WinRM makes or, for an object
+    /// that has them so, without a namespace.
+    async fn found_by(&self, path: &str) -> Result<String> {
+        let path = within(path, self.namespace())?;
+        let parts = PathParts::parse(path).filter(|parts| parts.keys.iter().any(|(_, value)| value.contains('=')));
+        let Some(parts) = parts else {
+            return Ok(path.to_owned());
+        };
+        let class = self.cached_class(&parts.class).await?.current.class;
+        if !parts.keys.iter().any(|(name, _)| is_reference(&class, name)) {
+            return Ok(path.to_owned());
+        }
+        let keys: Vec<_> = parts
+            .keys
+            .into_iter()
+            .map(|(name, value)| {
+                let is_reference = is_reference(&class, &name);
+                let value = if is_reference {
+                    full_reference(&value, self.namespace())
+                } else {
+                    value
+                };
+                (name, value)
+            })
+            .collect();
+        let full = instance_path(&parts.class, &keys);
+        match self.get_instance(&full).await {
+            Err(error) if error.status() == Some(WbemStatus::WBEM_E_NOT_FOUND) => Ok(path.to_owned()),
+            _ => Ok(full),
+        }
+    }
+
+    /// The object at `path`, as [`crate::WinRmClient`] gives it too. A path may name the namespace of the client, as
+    /// [`Row::path`] does, but no other.
     pub async fn get_row(&self, path: &str) -> Result<Row> {
-        let instance = self.get_instance(PathParts::relative(path)).await?;
-        Ok(Row::from_dcom(&instance, self.namespace()))
+        let path = &self.found_by(path).await?;
+        let instance = self.get_instance(path).await?;
+        Ok(Row::located(&instance, self.home(), Some(path)))
     }
 
     /// Calls `method` on the object or the class at `path` and returns its output parameters, `ReturnValue` included.
@@ -59,10 +130,10 @@ impl WmiClient {
     /// The arguments get the types that the method declares: any integer does for an integer that holds it, and a string for a
     /// date-time (in the DMTF form) or a reference. [`CimValue::Null`] is an argument without value.
     pub async fn invoke_row(&self, path: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row> {
-        let path = PathParts::relative(path);
+        let path = &self.found_by(path).await?;
         let input = match self.method_input(path, method, []).await? {
             Some(mut input) => {
-                set_all(&mut input, arguments)?;
+                set_all(&mut input, arguments, self.namespace())?;
                 Some(input)
             }
             // Fails when there are arguments.
@@ -70,15 +141,17 @@ impl WmiClient {
         };
         let output = self.exec_method(path, method, input).await?;
         Ok(output.map_or_else(
-            || Row::new(String::new(), Vec::new()),
-            |output| Row::from_dcom(&output, self.namespace()),
+            || Row::new(self.home(), String::new(), Vec::new()),
+            |output| Row::from_dcom(&output, self.home()),
         ))
     }
 
-    /// Creates an instance of `class` with `properties`, typed as those of [`WmiClient::invoke_row`], and returns its path.
+    /// Creates an instance of `class` with `properties`, typed as those of [`WmiClient::invoke_row`], and returns its path,
+    /// in the form of [`Row::path`].
     pub async fn create_row(&self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
-        let mut instance = self.get_class(PathParts::relative(class)).await?.spawn_instance();
-        set_all(&mut instance, properties)?;
+        let mut instance = self.get_class(within(class, self.namespace())?).await?.spawn_instance();
+        set_all(&mut instance, properties, self.namespace())?;
+        let types = instance.class.clone();
         let mut request = PutInstance::new(instance);
         request.flags = flags::CREATE_ONLY;
         let call = self.put_instance_semisync(&request).await?;
@@ -91,13 +164,15 @@ impl WmiClient {
         };
         // The object is there: that its call cannot be released changes nothing.
         let _ = call.release().await;
-        Ok(relative_path(&path?, self.namespace()))
+        let path = path?;
+        let type_of = |key: &str| types.property(key).map(|p| p.cim_type);
+        Ok(object_path(&path, self.namespace(), type_of).unwrap_or(path))
     }
 
     /// Gives `properties` new values in the object at `path`, typed as those of [`WmiClient::invoke_row`].
     pub async fn update_row(&self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
-        let mut instance = self.get_instance(PathParts::relative(path)).await?;
-        set_all(&mut instance, properties)?;
+        let mut instance = self.get_instance(&self.found_by(path).await?).await?;
+        set_all(&mut instance, properties, self.namespace())?;
         let mut request = PutInstance::new(instance);
         request.flags = flags::UPDATE_ONLY;
         self.put_instance(&request).await
@@ -106,29 +181,49 @@ impl WmiClient {
     /// Deletes the object at `path`: not a class, which [`WmiClient::delete_class`] does.
     pub async fn delete_row(&self, path: &str) -> Result<()> {
         check_instance(path)?;
-        self.delete_instance(PathParts::relative(path)).await
+        self.delete_instance(&self.found_by(path).await?).await
     }
 }
 
 #[cfg(feature = "winrm")]
 mod winrm {
-    use ironwmi_wsman::Value;
+    use ironwmi_wsman::request::{self, Request};
     use ironwmi_wsman::schema::{ClassSchema, PropertySchema};
+    use ironwmi_wsman::{Reference, Value, response};
 
     use super::{
-        CimValue, Error, PARAMETERS, PathParts, PropertyError, Result, Row, check_instance, declared, invalid_path,
-        relative_path,
+        CimBaseType, CimValue, Error, PARAMETERS, PathParts, PropertyError, Result, Row, check_instance, declared,
+        invalid_path, within,
     };
     use crate::WinRmClient;
-    use crate::row::path_of;
+    use crate::row::{path_of, write_path};
 
     /// The class and the keys of a path.
     struct Target {
         class: String,
         keys: Vec<(String, String)>,
+        /// The keys whose value is a reference.
+        references: Vec<(String, Reference)>,
     }
 
     impl Target {
+        /// The path of the object, whose class is `class`.
+        fn path(self, class: &str, namespace: &str) -> String {
+            let references = self.references.iter();
+            let references = references.map(|(name, reference)| (name.clone(), path_of(reference)));
+            let mut keys = self.keys;
+            keys.extend(references);
+            let parts = PathParts {
+                namespace: None,
+                class: class.to_owned(),
+                keys,
+            };
+            let is_reference = |key: &str| self.references.iter().any(|(name, _)| name == key);
+            write_path(parts, namespace, |key| {
+                is_reference(key).then(|| CimBaseType::Reference.into())
+            })
+        }
+
         fn selectors(&self) -> Vec<(&str, &str)> {
             self.keys.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect()
         }
@@ -136,6 +231,7 @@ mod winrm {
 
     impl WinRmClient {
         async fn target(&mut self, path: &str) -> Result<Target> {
+            let path = within(path, self.namespace())?;
             let parts = PathParts::parse(path).ok_or_else(|| invalid_path("the request"))?;
             let (class, mut keys) = (parts.class, parts.keys);
             if let [(name, _)] = keys.as_mut_slice()
@@ -148,7 +244,32 @@ mod winrm {
                     .ok_or_else(|| invalid_path("the request"))?
                     .to_owned();
             }
-            Ok(Target { class, keys })
+            let mut references = Vec::new();
+            // The path of an instance has a `=`.
+            if keys.iter().any(|(_, value)| value.contains('=')) {
+                let schema = self.class_schema(&class).await?;
+                let mut others = Vec::with_capacity(keys.len());
+                for (name, value) in keys {
+                    let is_reference = schema
+                        .property(&name)
+                        .is_some_and(|p| p.ty.base == CimBaseType::Reference);
+                    match Reference::from_path(&value, self.namespace()).filter(|_| is_reference) {
+                        Some(reference) => references.push((name, reference)),
+                        None => others.push((name, value)),
+                    }
+                }
+                keys = others;
+            }
+            Ok(Target {
+                class,
+                keys,
+                references,
+            })
+        }
+
+        async fn send_to(&mut self, target: &Target, mut request: Request) -> Result<String> {
+            request.references.clone_from(&target.references);
+            self.send(&request).await
         }
 
         /// `values` with the types of `declarations`, as WS-Management has them.
@@ -185,9 +306,12 @@ mod winrm {
         /// The object at `path`, as [`WmiClient`] gives it too.
         pub async fn get_row(&mut self, path: &str) -> Result<Row> {
             let target = self.target(path).await?;
-            let instance = self.get(&target.class, &target.selectors()).await?;
+            let request = request::get(&self.resource_uri(&target.class), &target.selectors());
+            let instance = response::instance(&self.send_to(&target, request).await?).map_err(Error::WsMan)?;
             let class = instance.class_name.as_deref().unwrap_or(&target.class);
-            self.row(Some(class), &instance, None).await
+            let row = self.row(Some(class), &instance, None).await?;
+            let path = target.path(row.class_name(), self.namespace());
+            Ok(row.with_path(Some(path)))
         }
 
         /// Calls `method` on the object or the class at `path` and returns its output parameters, `ReturnValue` included: see
@@ -206,9 +330,9 @@ mod winrm {
                 signature.parameters.iter().filter(|p| p.output).cloned().collect(),
             );
             let inputs = self.values(&signature.name, &inputs, arguments)?;
-            let output = self
-                .invoke(&target.class, &target.selectors(), &signature.name, &inputs)
-                .await?;
+            let uri = self.resource_uri(&target.class);
+            let request = request::invoke(&uri, &target.selectors(), &signature.name, &inputs);
+            let output = response::method_output(&self.send_to(&target, request).await?).map_err(Error::WsMan)?;
             if let Some(ty) = signature.return_type {
                 outputs.push(PropertySchema {
                     name: "ReturnValue".to_owned(),
@@ -235,7 +359,7 @@ mod winrm {
             let schema = self.class_schema(&target.class).await?;
             let properties = self.values(&schema.name, &schema.properties, properties)?;
             let reference = self.create(&schema.name, &properties).await?;
-            Ok(relative_path(&path_of(&reference), self.namespace()))
+            Ok(self.path_of(&reference).unwrap_or_else(|| path_of(&reference)))
         }
 
         /// Gives `properties` new values in the object at `path`: see [`WmiClient::update_row`].
@@ -243,7 +367,8 @@ mod winrm {
             let target = self.target(path).await?;
             let schema = self.class_schema(&target.class).await?;
             let properties = self.values(&schema.name, &schema.properties, properties)?;
-            self.put(&target.class, &target.selectors(), &properties).await?;
+            let request = self.put_request(&target.class, &target.selectors(), &properties);
+            response::instance(&self.send_to(&target, request).await?).map_err(Error::WsMan)?;
             Ok(())
         }
 
@@ -251,7 +376,9 @@ mod winrm {
         pub async fn delete_row(&mut self, path: &str) -> Result<()> {
             check_instance(path)?;
             let target = self.target(path).await?;
-            self.delete(&target.class, &target.selectors()).await
+            let request = request::delete(&self.resource_uri(&target.class), &target.selectors());
+            response::body(&self.send_to(&target, request).await?).map_err(Error::WsMan)?;
+            Ok(())
         }
     }
 }

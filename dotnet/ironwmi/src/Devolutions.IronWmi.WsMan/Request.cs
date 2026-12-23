@@ -151,6 +151,12 @@ public sealed class Request
     /// <summary>The selectors (keys) of an instance, by name.</summary>
     public List<(string Name, string Value)> Selectors { get; set; } = [];
 
+    /// <summary>
+    /// The selectors whose value is a reference, such as those of an association, as the content of an
+    /// <c>a:EndpointReference</c>, already serialized: servers do not find the instance by the text of a path.
+    /// </summary>
+    public List<(string Name, string Reference)> References { get; set; } = [];
+
     /// <summary>The body content (inside <c>s:Body</c>), already serialized.</summary>
     public string Body { get; set; } = "";
 
@@ -202,13 +208,19 @@ public sealed class Request
 
         x.Append("<w:OperationTimeout>PT").Append(settings.OperationTimeout.ToString(CultureInfo.InvariantCulture))
             .Append(".000S</w:OperationTimeout>");
-        if (Selectors.Count > 0)
+        if (Selectors.Count > 0 || References.Count > 0)
         {
             x.Append("<w:SelectorSet>");
             foreach (var (name, value) in Selectors)
             {
                 x.Append("<w:Selector Name=\"").Append(Xml.Escape(name)).Append("\">")
                     .Append(Xml.Escape(value)).Append("</w:Selector>");
+            }
+
+            foreach (var (name, reference) in References)
+            {
+                x.Append("<w:Selector Name=\"").Append(Xml.Escape(name)).Append("\"><a:EndpointReference>")
+                    .Append(reference).Append("</a:EndpointReference></w:Selector>");
             }
 
             x.Append("</w:SelectorSet>");

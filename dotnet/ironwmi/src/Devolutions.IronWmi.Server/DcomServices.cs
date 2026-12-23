@@ -105,7 +105,7 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
                 var query = ExecQueryRequest.Decode(stub, out _);
                 return Enumerate(
                     () => !AsciiCase.Equals(query.Language, "WQL") ? throw new WbemFailure(WbemStatus.InvalidQueryType)
-                        : opnum == ServicesOpnum.ExecQuery ? Query(query.Query)
+                        : opnum == ServicesOpnum.ExecQuery ? Query(query.Query, query.Flags)
                         : EventQuery(query.Query),
                     query.Flags);
 
@@ -218,7 +218,7 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
     /// <c>SELECT</c>, which also gives the instances of the subclasses, <c>ASSOCIATORS OF</c> and <c>REFERENCES OF</c>. The
     /// instances of <c>__NAMESPACE</c> are the namespaces right below this one.
     /// </summary>
-    private ResultSource Query(string text)
+    private ResultSource Query(string text, int flags)
     {
         if (AssociationQuery.Is(text))
         {
@@ -231,16 +231,20 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
             ? _repository.ChildNamespaces(ns).ConvertAll(
                 name => Instance.New("__NAMESPACE", "").With("Name", Value.Text(name)))
             : _repository.InstancesOf(ns, query.Class, deep: true);
-        return Results(instances.Where(query.Selects), query.Properties);
+        return Results(instances.Where(query.Selects), query.Properties, (flags & WbemFlags.EnsureLocatable) != 0);
     }
 
     private ResultSource EventQuery(string text) => new EventSource(
         _repository, ns, Wql.Parse(text) ?? throw new WbemFailure(WbemStatus.InvalidQuery), _repository.EventCursor());
 
-    private ObjectSource Results(IEnumerable<Instance> instances, IReadOnlyList<string>? selected = null)
+    private ObjectSource Results(
+        IEnumerable<Instance> instances, IReadOnlyList<string>? selected = null, bool isLocatable = false)
     {
         var objects = new WmiObjects(_repository, ns);
-        return new ObjectSource([.. instances.Select(i => objects.Decorate(i, selected))]);
+        return new ObjectSource([.. instances.Select(i => objects.Decorate(i, Properties(i)))]);
+
+        IReadOnlyList<string>? Properties(Instance instance) =>
+            selected is null || !isLocatable ? selected : [.. selected, .. _repository.Keys(ns, instance.ClassName ?? "")];
     }
 
     /// <summary>Calls a method; gives its output parameters, null when it has none.</summary>
@@ -280,7 +284,7 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
         [
             .. instance.Properties
                 .Where(p => keys.Count == 0 || keys.Any(k => AsciiCase.Equals(k, p.Name)))
-                .Select(p => (p.Name, Text: Repository.TextOf(p.Value)!))
+                .Select(p => (p.Name, Text: Repository.KeyText(p.Value)!))
                 .Where(p => p.Text is not null),
         ];
         var isCreateOnly = (request.Flags & WbemFlags.CreateOnly) != 0;

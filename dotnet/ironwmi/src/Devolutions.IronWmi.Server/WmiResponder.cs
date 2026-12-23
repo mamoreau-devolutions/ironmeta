@@ -162,13 +162,8 @@ public sealed class WmiResponder : IWinRmSession
         instance.ClassName = className;
         var selectors = _repository.Create(ns, instance)
             ?? throw Faults.Sender("w:AlreadyExists", "an instance with these keys exists", 0x8033_8033);
-        var reference = new Reference
-        {
-            Address = Ns.Anonymous,
-            ResourceUri = request.ResourceUri,
-            Selectors = selectors,
-        };
-        return $"<t:ResourceCreated>{reference.EprXml()}</t:ResourceCreated>";
+        var reference = ReferenceXml(request.ResourceUri, selectors.ConvertAll(s => s.Name), instance);
+        return $"<t:ResourceCreated>{reference}</t:ResourceCreated>";
     }
 
     private async ValueTask<string> InvokeAsync(WmiMessage request, string method, CancellationToken cancellationToken)
@@ -232,9 +227,10 @@ public sealed class WmiResponder : IWinRmSession
     {
         var filter = enumerate.Child("Filter");
         var dialect = filter?.Attribute("Dialect")?.Trim();
+        var mode = enumerate.Child("EnumerationMode")?.Text.Trim();
         if (filter is not null && dialect == WmiRequest.AssociationDialect)
         {
-            return AssociationItems(ns, ReadAssociationFilter(filter));
+            return AssociationItems(ns, mode, ReadAssociationFilter(filter));
         }
 
         if (filter is not null && dialect != WmiRequest.WqlDialect)
@@ -244,33 +240,45 @@ public sealed class WmiResponder : IWinRmSession
 
         if (filter is not null && AssociationQuery.Is(filter.Text))
         {
-            return AssociationItems(ns, AssociationQuery.Parse(filter.Text) ?? throw Faults.InvalidQuery());
+            return AssociationItems(ns, mode, AssociationQuery.Parse(filter.Text) ?? throw Faults.InvalidQuery());
         }
 
         var query = filter is null
             ? new WqlQuery(null, className, null)
             : Wql.Parse(filter.Text) ?? throw Faults.InvalidQuery();
         var uri = WmiRequest.WmiResourceUri(ns, query.Class);
-        var mode = enumerate.Child("EnumerationMode")?.Text.Trim();
         var keys = _repository.Keys(ns, query.Class);
-        var items = new List<string>();
-        foreach (var instance in _repository.Instances(ns, query.Class).Where(query.Selects))
-        {
-            items.Add(mode switch
-            {
-                "EnumerateObjectAndEPR" =>
-                    $"<w:Item>{InstanceXml(query.Project(instance), uri)}{ReferenceXml(uri, keys, instance)}</w:Item>",
-                "EnumerateEPR" => $"<w:Item>{ReferenceXml(uri, keys, instance)}</w:Item>",
-                _ => InstanceXml(query.Project(instance), uri),
-            });
-        }
-
-        return items;
+        return
+        [
+            .. _repository.Instances(ns, query.Class)
+                .Where(query.Selects)
+                .Select(i => ItemXml(mode, uri, keys, i, query.Project(i, keys))),
+        ];
     }
 
-    private List<string> AssociationItems(string ns, AssociationQuery query) =>
-        query.Evaluate(_repository, ns)
-            .ConvertAll(i => InstanceXml(i, WmiRequest.WmiResourceUri(ns, i.ClassName ?? "")));
+    private List<string> AssociationItems(string ns, string? mode, AssociationQuery query) =>
+        query.Evaluate(_repository, ns).ConvertAll(i =>
+        {
+            var className = i.ClassName ?? "";
+            return ItemXml(mode, WmiRequest.WmiResourceUri(ns, className), _repository.Keys(ns, className), i, i);
+        });
+
+    /// <summary>
+    /// An item of an enumeration in <paramref name="mode"/>: <paramref name="selected"/>, the properties of
+    /// <paramref name="instance"/> that the query selects, its endpoint reference or both.
+    /// </summary>
+    private static string ItemXml(
+        string? mode, string uri, IReadOnlyList<string> keys, Instance instance, Instance selected)
+    {
+        return mode switch
+        {
+            "EnumerateObjectAndEPR" => $"<w:Item>{InstanceXml(selected, uri)}{Epr()}</w:Item>",
+            "EnumerateEPR" => $"<w:Item>{Epr()}</w:Item>",
+            _ => InstanceXml(selected, uri),
+        };
+
+        string Epr() => $"<a:EndpointReference>{ReferenceXml(uri, keys, instance)}</a:EndpointReference>";
+    }
 
     /// <summary>The query of a filter in the association dialect (DSP0227 8.2).</summary>
     private static AssociationQuery ReadAssociationFilter(Element filter)
@@ -399,7 +407,7 @@ public sealed class WmiResponder : IWinRmSession
                 break;
             }
 
-            var item = InstanceXml(subscription.Query.Project(next), subscription.ResourceUri);
+            var item = InstanceXml(subscription.Query.Project(next, []), subscription.ResourceUri);
             used += Encoding.UTF8.GetByteCount(item);
             if (used > maxEnvelopeSize && count > 0)
             {
@@ -529,11 +537,11 @@ public sealed class WmiResponder : IWinRmSession
         return $"<w:XmlFragment xmlns:p=\"{Xml.Escape(uri)}\">{x[start..^$"</p:{Name}>".Length]}</w:XmlFragment>";
     }
 
-    /// <summary>The endpoint reference of an instance: its key values, a reference as a nested one (DSP0226 5.1.2.2).</summary>
+    /// <summary>The content of the endpoint reference of an instance: its key values, a reference as a nested one (DSP0226 5.1.2.2).</summary>
     private static string ReferenceXml(string uri, IReadOnlyList<string> keys, Instance instance)
     {
         var x = new StringBuilder();
-        x.Append("<a:EndpointReference><a:Address>").Append(Ns.Anonymous)
+        x.Append("<a:Address>").Append(Ns.Anonymous)
             .Append("</a:Address><a:ReferenceParameters><w:ResourceURI>").Append(Xml.Escape(uri))
             .Append("</w:ResourceURI><w:SelectorSet>");
         foreach (var key in keys)
@@ -548,7 +556,7 @@ public sealed class WmiResponder : IWinRmSession
             }
         }
 
-        return x.Append("</w:SelectorSet></a:ReferenceParameters></a:EndpointReference>").ToString();
+        return x.Append("</w:SelectorSet></a:ReferenceParameters>").ToString();
     }
 
     private static int MaxElements(Element element) =>

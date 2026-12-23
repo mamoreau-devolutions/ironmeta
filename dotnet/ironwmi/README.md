@@ -84,8 +84,24 @@ await foreach (var dependency in either.AssociatorsAsync(Service, new() { Result
 }
 ```
 
-A `WmiRow` has .NET values and is the same with both clients. One thing WinRM does not tell: a query that selects some
-properties gives the class that it names, even for an instance of a derived class. `QueryAsync`, `QueryTypedAsync` and the other methods give the
+A `WmiRow` has .NET values and is the same with both clients. It tells its server, namespace, class and path, and has the keys
+of the object, also when the query selects other properties. The calls take a row in the place of a path, to go on with an
+object got earlier, and `GetReference` gives the path in a property that refers to another one:
+
+```csharp
+await foreach (var service in either.QueryAsync("SELECT State FROM Win32_Service WHERE Name = 'W32Time'"))
+{
+    var whole = await either.GetAsync(service);
+    await either.InvokeAsync(service, "StartService");
+    await foreach (var link in either.ReferencesAsync(service, new() { Role = "Dependent" }))
+    {
+        var needed = await either.GetAsync(link.GetReference("Antecedent")!);
+        Console.WriteLine($"{whole["DisplayName"]} and {needed["DisplayName"]}");
+    }
+}
+```
+
+`QueryAsync`, `QueryTypedAsync` and the other methods give the
 values as CIM has them.
 
 `WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the

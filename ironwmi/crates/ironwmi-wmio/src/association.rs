@@ -1,5 +1,7 @@
 //! WQL queries for the associations of an object.
 
+use crate::path::PathParts;
+
 /// `ASSOCIATORS OF {path}` (the objects associated with the one at `path`) or `REFERENCES OF {path}` (the
 /// associations that refer to it), with the conditions that are set.
 ///
@@ -25,12 +27,12 @@ pub struct AssociationQuery {
 }
 
 impl AssociationQuery {
-    /// The objects associated with the one at `path`, which goes in the query as it is.
+    /// The objects associated with the one at `path`, which may name its namespace.
     pub fn associators(path: impl Into<String>) -> Self {
         Self::new(false, path.into())
     }
 
-    /// The associations that refer to the object at `path`, which goes in the query as it is.
+    /// The associations that refer to the object at `path`, which may name its namespace.
     pub fn references(path: impl Into<String>) -> Self {
         Self::new(true, path.into())
     }
@@ -76,7 +78,7 @@ impl AssociationQuery {
         self
     }
 
-    /// The path of the object, as it goes in the query.
+    /// The path of the object.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -101,7 +103,14 @@ impl AssociationQuery {
             ("Role", &self.role),
             ("ResultRole", result_role),
         ];
-        let mut wql = format!("{keyword} OF {{{}}}", self.path);
+        // WMI wants a server before a namespace here.
+        let has_namespace = PathParts::parse(&self.path).is_some_and(|parts| parts.namespace.is_some());
+        let server = if has_namespace && !self.path.trim_start().starts_with(['\\', '/']) {
+            r"\\.\"
+        } else {
+            ""
+        };
+        let mut wql = format!("{keyword} OF {{{server}{}}}", self.path);
         let mut separator = " WHERE ";
         for (name, value) in conditions {
             let Some(value) = value else { continue };
@@ -122,6 +131,19 @@ fn is_name(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespaces() {
+        for (path, expected) in [
+            ("X=@", "X=@"),
+            (r#"root\a:X.K="b:c""#, r#"\\.\root\a:X.K="b:c""#),
+            (r#"X.K="b:c""#, r#"X.K="b:c""#),
+            (r"\\host\root:X=@", r"\\host\root:X=@"),
+        ] {
+            let query = AssociationQuery::references(path).to_wql();
+            assert_eq!(query, Some(format!("REFERENCES OF {{{expected}}}")));
+        }
+    }
 
     #[test]
     fn conditions() {

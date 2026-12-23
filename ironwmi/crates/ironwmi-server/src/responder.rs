@@ -208,6 +208,26 @@ fn instance_body(instance: &Instance, resource_uri: &str) -> String {
     }
 }
 
+fn enumeration_mode(enumerate: &Element) -> Option<String> {
+    enumerate.child("EnumerationMode").map(|m| m.text.trim().to_owned())
+}
+
+/// An item of an enumeration in `mode`: `selected`, the properties of `instance` that the query selects, its endpoint
+/// reference or both.
+fn item(mode: Option<&str>, uri: &str, keys: &[String], instance: &Instance, selected: &Instance) -> String {
+    let epr = || {
+        format!(
+            "<a:EndpointReference>{}</a:EndpointReference>",
+            instance_epr(uri, keys, instance)
+        )
+    };
+    match mode {
+        Some("EnumerateObjectAndEPR") => format!("<w:Item>{}{}</w:Item>", instance_body(selected, uri), epr()),
+        Some("EnumerateEPR") => format!("<w:Item>{}</w:Item>", epr()),
+        _ => instance_body(selected, uri),
+    }
+}
+
 /// The content of the endpoint reference of `instance` (resource URI `uri`): its key properties as
 /// selectors, a reference-valued key as a nested endpoint reference (DSP0226 5.1.2.2).
 fn instance_epr(uri: &str, keys: &[String], instance: &Instance) -> String {
@@ -404,7 +424,7 @@ impl Responder {
                     .properties
                     .iter()
                     .filter(|(n, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(n)))
-                    .filter_map(|(n, v)| crate::repository::value_text(v).map(|t| (n.clone(), t.to_owned())))
+                    .filter_map(|(n, v)| Some((n.clone(), crate::repository::key_text(v)?)))
                     .collect::<Vec<_>>();
                 // Two instances with the same keys: a Get would see the first only, and a Delete remove both.
                 if !selectors.is_empty() && repository.matching(&namespace, &class, &selectors) > 0 {
@@ -415,16 +435,10 @@ impl Responder {
                         Some(0x8033_8033),
                     ));
                 }
+                let names: Vec<String> = selectors.into_iter().map(|(name, _)| name).collect();
+                let reference = instance_epr(&header.resource_uri, &names, &instance);
                 repository.add(&namespace, instance);
-                let reference = Reference {
-                    address: ns::ANONYMOUS.to_owned(),
-                    resource_uri: header.resource_uri.clone(),
-                    selectors,
-                };
-                Ok(format!(
-                    "<t:ResourceCreated>{}</t:ResourceCreated>",
-                    reference.epr_xml()
-                ))
+                Ok(format!("<t:ResourceCreated>{reference}</t:ResourceCreated>"))
             }
             action::ENUMERATE => self.enumerate(header, body),
             action::PULL => self.pull(body),
@@ -471,7 +485,7 @@ impl Responder {
         let (namespace, class) = split_resource_uri(&header.resource_uri)?;
         let query = match enumerate.child("Filter") {
             Some(filter) if filter.attribute("Dialect").map(str::trim) == Some(ASSOCIATION_DIALECT) => {
-                let items = self.associations(&namespace, filter)?;
+                let items = self.associations(&namespace, enumerate, filter)?;
                 return self.start_enumeration(enumerate, items);
             }
             Some(filter)
@@ -486,7 +500,7 @@ impl Responder {
                         Some(WBEM_E_INVALID_QUERY),
                     )
                 })?;
-                let items = self.evaluate_associations(&namespace, &query);
+                let items = self.evaluate_associations(&namespace, enumerate, &query);
                 return self.start_enumeration(enumerate, items);
             }
             Some(filter) => {
@@ -514,27 +528,13 @@ impl Responder {
             },
         };
         let uri = wmi_resource_uri(&namespace, &query.class);
-        let mode = enumerate.child("EnumerationMode").map(|m| m.text.trim().to_owned());
+        let mode = enumeration_mode(enumerate);
         let repository = self.repository();
         let keys = repository.keys(&namespace, &query.class);
         let items: Vec<String> = repository
             .instances(&namespace, &query.class)
             .filter(|i| query.selects(i))
-            .map(|i| {
-                let epr = || {
-                    format!(
-                        "<a:EndpointReference>{}</a:EndpointReference>",
-                        instance_epr(&uri, keys, i)
-                    )
-                };
-                match mode.as_deref() {
-                    Some("EnumerateObjectAndEPR") => {
-                        format!("<w:Item>{}{}</w:Item>", instance_body(&query.project(i), &uri), epr())
-                    }
-                    Some("EnumerateEPR") => format!("<w:Item>{}</w:Item>", epr()),
-                    _ => instance_body(&query.project(i), &uri),
-                }
-            })
+            .map(|i| item(mode.as_deref(), &uri, keys, i, &query.project(i, keys)))
             .collect();
         drop(repository);
         self.start_enumeration(enumerate, items)
@@ -571,7 +571,7 @@ impl Responder {
 
     /// An association query (DSP0227 8.2): the association instances of `namespace` with a reference to the
     /// object, or the instances they associate it with.
-    fn associations(&mut self, namespace: &str, filter: &Element) -> Result<Vec<String>, Fault> {
+    fn associations(&mut self, namespace: &str, enumerate: &Element, filter: &Element) -> Result<Vec<String>, Fault> {
         let invalid = |reason: &str| fault("s:Sender", "w:CannotProcessFilter", reason, Some(WBEM_E_INVALID_QUERY));
         let (query, associators) = match (
             filter.child("AssociatedInstances"),
@@ -595,16 +595,30 @@ impl Responder {
             role: condition("Role"),
             result_role: condition("ResultRole").filter(|_| associators),
         };
-        Ok(self.evaluate_associations(namespace, &association))
+        Ok(self.evaluate_associations(namespace, enumerate, &association))
     }
 
     /// The instances an association query returns, as `w:Items` content.
-    fn evaluate_associations(&mut self, namespace: &str, query: &wql::AssociationQuery) -> Vec<String> {
-        association_results(&self.repository(), namespace, query)
+    fn evaluate_associations(
+        &mut self,
+        namespace: &str,
+        enumerate: &Element,
+        query: &wql::AssociationQuery,
+    ) -> Vec<String> {
+        let mode = enumeration_mode(enumerate);
+        let repository = self.repository();
+        association_results(&repository, namespace, query)
             .iter()
             .map(|instance| {
                 let class = instance.class_name.as_deref().unwrap_or_default();
-                instance_body(instance, &wmi_resource_uri(namespace, class))
+                let keys = repository.keys(namespace, class);
+                item(
+                    mode.as_deref(),
+                    &wmi_resource_uri(namespace, class),
+                    keys,
+                    instance,
+                    instance,
+                )
             })
             .collect()
     }
@@ -695,7 +709,7 @@ impl Responder {
             let uri = wmi_resource_uri(&namespace, &query.class);
             let mut x = format!("<n:PullResponse><n:EnumerationContext>{context}</n:EnumerationContext><w:Items>");
             for event in &selected {
-                x.push_str(&instance_body(&query.project(event), &uri));
+                x.push_str(&instance_body(&query.project(event, &[]), &uri));
             }
             x.push_str("</w:Items></n:PullResponse>");
             return Ok(x);
@@ -961,7 +975,11 @@ fn parse_request(request: &str) -> Result<(Header, Element), Fault> {
             .child("SelectorSet")
             .map(|set| {
                 set.children_named("Selector")
-                    .map(|s| (s.attribute("Name").unwrap_or_default().to_owned(), s.text.clone()))
+                    .map(|s| {
+                        let reference = s.child("EndpointReference").and_then(Reference::from_element);
+                        let value = reference.map_or_else(|| s.text.clone(), |r| r.to_path());
+                        (s.attribute("Name").unwrap_or_default().to_owned(), value)
+                    })
                     .collect()
             })
             .unwrap_or_default(),

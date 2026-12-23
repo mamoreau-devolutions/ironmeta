@@ -8,10 +8,17 @@ namespace Devolutions.IronWmi;
 public sealed partial class WmiClient
 {
     /// <summary>The object at a path, as <see cref="WinRmClient.GetRowAsync"/> gives it too.</summary>
-    /// <param name="path">Such as <c>Win32_Service.Name="W32Time"</c>. Its server and its namespace are left out.</param>
+    /// <param name="path">
+    /// Such as <c>Win32_Service.Name="W32Time"</c>. It may name the namespace of the client, as <see cref="WmiRow.Path"/> does,
+    /// but no other. A server in it is left out.
+    /// </param>
     /// <param name="cancellationToken">Cancels the call.</param>
-    public async Task<WmiRow> GetRowAsync(string path, CancellationToken cancellationToken = default) =>
-        WmiRow.Portable(await GetAsync(PathParts.Relative(path), cancellationToken).ConfigureAwait(false), Namespace);
+    /// <exception cref="ArgumentException">The path is of another namespace.</exception>
+    public async Task<WmiRow> GetRowAsync(string path, CancellationToken cancellationToken = default)
+    {
+        path = await FoundByAsync(path, cancellationToken).ConfigureAwait(false);
+        return WmiRow.Located(await GetAsync(path, cancellationToken).ConfigureAwait(false), Home, path);
+    }
 
     /// <summary>
     /// Calls a method of the object or, for a static one, of the class at a path, and returns its output parameters,
@@ -20,7 +27,7 @@ public sealed partial class WmiClient
     /// <remarks>
     /// The arguments get the types that the method declares: any integer does for an integer that holds it, and any number for a
     /// real. A <see cref="DateTimeOffset"/>, a <see cref="DateTime"/>, a <see cref="TimeSpan"/> or a string in the form of WMI
-    /// does for a date, a path for a reference, and any sequence for an array. A <see cref="CimValue"/> is one of these too, and
+    /// does for a date, a path or a <see cref="WmiRow"/> that has one for a reference, and any sequence for an array. A <see cref="CimValue"/> is one of these too, and
     /// null an argument without value.
     /// </remarks>
     /// <param name="path">The path of the object, or the name of the class.</param>
@@ -36,7 +43,7 @@ public sealed partial class WmiClient
         IReadOnlyList<(string Name, object? Value)>? arguments = null,
         CancellationToken cancellationToken = default)
     {
-        path = PathParts.Relative(path);
+        path = await FoundByAsync(path, cancellationToken).ConfigureAwait(false);
         var input = await InputAsync(path, method, null, cancellationToken).ConfigureAwait(false);
         if (arguments is { Count: > 0 })
         {
@@ -45,10 +52,10 @@ public sealed partial class WmiClient
 
         var output = await CallAsync(ServicesOperation.ExecMethod(path, method, input, 0, Context), cancellationToken)
             .ConfigureAwait(false);
-        return output is null ? new WmiRow("", Array.Empty<(string, object?)>()) : WmiRow.Portable(output, Namespace);
+        return output is null ? new WmiRow("", Array.Empty<(string, object?)>(), Home) : WmiRow.Portable(output, Home);
     }
 
-    /// <summary>Creates an instance and returns its path, without the server and the namespace.</summary>
+    /// <summary>Creates an instance and returns its path, in the form of <see cref="WmiRow.Path"/>.</summary>
     /// <param name="className">The class.</param>
     /// <param name="properties">Its properties, of the types that <see cref="InvokeRowAsync"/> takes.</param>
     /// <param name="cancellationToken">Cancels the wait; the object may still be made.</param>
@@ -59,7 +66,7 @@ public sealed partial class WmiClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(properties);
-        var definition = await GetClassAsync(PathParts.Relative(className), false, cancellationToken).ConfigureAwait(false);
+        var definition = await GetClassAsync(Home.Within(className), false, cancellationToken).ConfigureAwait(false);
         var instance = definition.SpawnInstance();
         Set(instance, properties);
 
@@ -67,8 +74,8 @@ public sealed partial class WmiClient
         var call = await StartPutAsync(instance, PutMode.CreateOnly, cancellationToken).ConfigureAwait(false);
         await using (call.ConfigureAwait(false))
         {
-            var path = await call.GetResultAsync(cancellationToken).ConfigureAwait(false);
-            return WmiRow.RelativePath(path ?? "", Namespace);
+            var path = await call.GetResultAsync(cancellationToken).ConfigureAwait(false) ?? "";
+            return WmiRow.ObjectPath(path, Namespace, k => WmiRow.IsReference(instance.Class, k)) ?? path;
         }
     }
 
@@ -83,18 +90,68 @@ public sealed partial class WmiClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(properties);
-        var instance = await GetAsync(PathParts.Relative(path), cancellationToken).ConfigureAwait(false);
+        path = await FoundByAsync(path, cancellationToken).ConfigureAwait(false);
+        var instance = await GetAsync(path, cancellationToken).ConfigureAwait(false);
         Set(instance, properties);
         await PutAsync(instance, PutMode.UpdateOnly, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Deletes the object at a path: not a class, which <see cref="DeleteClassAsync"/> does.</summary>
     /// <exception cref="ArgumentException">The path is that of a class, or not valid.</exception>
-    public Task DeleteRowAsync(string path, CancellationToken cancellationToken = default)
+    public async Task DeleteRowAsync(string path, CancellationToken cancellationToken = default)
     {
         CheckInstance(path);
-        return DeleteAsync(PathParts.Relative(path), cancellationToken);
+        path = await FoundByAsync(path, cancellationToken).ConfigureAwait(false);
+        await DeleteAsync(path, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// A path as WMI finds the object by it. The references among its keys are as those that WinRM makes or, for an object that
+    /// has them so, without a namespace.
+    /// </summary>
+    private async Task<string> FoundByAsync(string path, CancellationToken cancellationToken)
+    {
+        path = Home.Within(path);
+        if (PathParts.Parse(path) is not { } parts || !parts.Keys.Any(k => k.Value.Contains('=', StringComparison.Ordinal)))
+        {
+            return path;
+        }
+
+        var part = (await CachedClassAsync(parts.Class, cancellationToken).ConfigureAwait(false)).Current.Class;
+        if (!parts.Keys.Any(k => WmiRow.IsReference(part, k.Name)))
+        {
+            return path;
+        }
+
+        var full = WmiRow.InstancePath(
+            parts.Class,
+            [.. parts.Keys.Select(k => (k.Name, WmiRow.IsReference(part, k.Name) ? FullReference(k.Value) : k.Value))]);
+        try
+        {
+            await GetAsync(full, cancellationToken).ConfigureAwait(false);
+            return full;
+        }
+        catch (WmiException e) when (e.Status == WbemStatus.NotFound)
+        {
+            return path;
+        }
+    }
+
+    /// <summary>
+    /// A reference as WinRM gives it to WMI: with the namespace, on the local server. WMI finds the associations that it keeps
+    /// itself by the text of their references.
+    /// </summary>
+    private string FullReference(string path) =>
+        path is ['\\' or '/', ..] || !path.Contains('=', StringComparison.Ordinal)
+            ? path
+            : $@"\\.\{PathParts.Parse(path)?.Namespace ?? Home.Namespace}:{PathParts.Relative(path)}";
+
+    private CimValue FullReference(CimValue value) => value switch
+    {
+        CimValue.Reference reference => new CimValue.Reference(FullReference(reference.Value)),
+        CimValue.Array array => new CimValue.Array([.. array.Items.Select(FullReference)]) { ElementType = array.ElementType },
+        _ => value,
+    };
 
     internal static void CheckInstance(string path)
     {
@@ -105,7 +162,7 @@ public sealed partial class WmiClient
         }
     }
 
-    private static void Set(InstanceType instance, IReadOnlyList<(string Name, object? Value)> values)
+    private void Set(InstanceType instance, IReadOnlyList<(string Name, object? Value)> values)
     {
         foreach (var (name, value) in values)
         {
@@ -113,7 +170,7 @@ public sealed partial class WmiClient
                 ?? throw new UnknownPropertyException(instance.ClassName, name);
             if (WmiArgument.Convert(name, value, property.CimType) is { } converted)
             {
-                instance.Set(name, converted);
+                instance.Set(name, FullReference(converted));
             }
             else
             {

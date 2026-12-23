@@ -4,7 +4,7 @@
 use core::fmt::Write as _;
 use std::collections::HashMap;
 
-use ironwmi_wmio::{CimBaseType, CimDateTime, CimType, CimValue};
+use ironwmi_wmio::{CimBaseType, CimDateTime, CimType, CimValue, PathParts};
 
 use crate::xml::{Element, escape};
 
@@ -55,35 +55,56 @@ impl Reference {
     /// Reads an endpoint reference: the element that holds `a:Address` and `a:ReferenceParameters`.
     pub fn from_element(element: &Element) -> Option<Self> {
         let parameters = element.child("ReferenceParameters")?;
+        let resource_uri = parameters.child("ResourceURI")?.text.trim().to_owned();
         Some(Self {
             address: element
                 .child("Address")
                 .map(|a| a.text.trim().to_owned())
                 .unwrap_or_default(),
-            resource_uri: parameters.child("ResourceURI")?.text.trim().to_owned(),
             selectors: parameters
                 .child("SelectorSet")
                 .map(|set| {
                     set.children_named("Selector")
                         .map(|s| {
                             // A reference-valued key holds an endpoint reference (DSP0226 5.1.2.2): kept as
-                            // the object path of the instance it refers to.
+                            // the object path of the instance it refers to, with its namespace if it is another.
                             let value = s
                                 .child("EndpointReference")
                                 .and_then(Self::from_element)
-                                .map_or_else(|| s.text.clone(), |r| r.to_path());
+                                .map_or_else(|| s.text.clone(), |r| r.to_path_from(&resource_uri));
                             (s.attribute("Name").unwrap_or_default().to_owned(), value)
                         })
                         .collect()
                 })
                 .unwrap_or_default(),
+            resource_uri,
         })
+    }
+
+    /// The namespace of a WMI resource URI, such as `root\\cimv2`; `None` for another URI.
+    pub fn namespace(&self) -> Option<String> {
+        namespace_of(&self.resource_uri).map(|namespace| namespace.replace('/', "\\"))
+    }
+
+    /// The path, with the namespace when it is not that of `resource_uri`.
+    fn to_path_from(&self, resource_uri: &str) -> String {
+        let path = self.to_path();
+        match (self.namespace(), namespace_of(resource_uri)) {
+            (Some(own), Some(other)) if !own.eq_ignore_ascii_case(&other.replace('/', "\\")) => format!("{own}:{path}"),
+            _ => path,
+        }
     }
 
     /// The class name: the last segment of the resource URI.
     pub fn class_name(&self) -> &str {
         self.resource_uri.rsplit('/').next().unwrap_or_default()
     }
+}
+
+/// The namespace of a WMI resource URI, with slashes.
+fn namespace_of(resource_uri: &str) -> Option<&str> {
+    let class = resource_uri.strip_prefix(crate::request::WMI_RESOURCE_PREFIX)?;
+    class.rsplit_once('/').map(|(namespace, _)| namespace)
 }
 
 impl Instance {
@@ -269,7 +290,8 @@ impl Value {
     }
 
     /// As [`Value::from_cim`], with embedded instances converted too, their classes taken in the WMI
-    /// namespace `namespace` (`root\\cimv2`). Embedded classes give `None`.
+    /// namespace `namespace` (`root\\cimv2`), and the path of an instance as a [`Value::Reference`], in that namespace
+    /// when it names none. Embedded classes give `None`.
     pub fn from_cim_in(value: &CimValue, namespace: &str) -> Option<Self> {
         Self::convert(value, Some(namespace))
     }
@@ -301,7 +323,10 @@ impl Value {
             CimValue::Char16(c) => Self::Text(char::from_u32(u32::from(*c))?.to_string()),
             CimValue::Real32(v) => Self::Text(v.to_string()),
             CimValue::Real64(v) => Self::Text(v.to_string()),
-            CimValue::String(s) | CimValue::Reference(s) => Self::Text(s.clone()),
+            CimValue::Reference(path) => namespace
+                .and_then(|namespace| Reference::from_path(path, namespace))
+                .map_or_else(|| Self::Text(path.clone()), Self::Reference),
+            CimValue::String(s) => Self::Text(s.clone()),
             integer => Self::Text(
                 integer
                     .as_i64()
@@ -339,6 +364,21 @@ impl Reference {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         }
+    }
+
+    /// The reference to the instance at `path`, of `namespace` when the path names none. `None` for the path of a class, and
+    /// for one that leaves out the name of the key.
+    pub fn from_path(path: &str, namespace: &str) -> Option<Self> {
+        let parts = PathParts::parse(path)?;
+        let is_instance = !parts.keys.is_empty() || path.trim_end().ends_with("=@");
+        if !is_instance || parts.keys.iter().any(|(name, _)| name.is_empty()) {
+            return None;
+        }
+        Some(Self {
+            address: Self::ANONYMOUS.to_owned(),
+            resource_uri: crate::wmi_resource_uri(parts.namespace.as_deref().unwrap_or(namespace), &parts.class),
+            selectors: parts.keys,
+        })
     }
 
     /// The content of an `a:EndpointReference` for the reference: `a:Address` and `a:ReferenceParameters`.

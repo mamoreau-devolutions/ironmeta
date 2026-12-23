@@ -7,6 +7,7 @@ using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.Server;
 using Devolutions.IronWmi.Tests.Server;
 using Devolutions.IronWmi.WinRm;
+using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 using Xunit;
 
@@ -21,11 +22,39 @@ public class WmiQueryClientTests
         "SELECT * FROM Test_Link",
         "SELECT Tags,Snapshot FROM Test_Link",
         "REFERENCES OF {Win32_Process.Handle='1001'}",
+        "ASSOCIATORS OF {Win32_Process.Handle='1001'} WHERE AssocClass = Test_Member",
+        "SELECT Note FROM Test_Member",
+        "SELECT Size FROM Test_Only",
     ];
+
+    private const string MemberClass = """
+        <CLASS NAME="Test_Member">
+        <PROPERTY.REFERENCE NAME="Whole" REFERENCECLASS="Win32_Process"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY.REFERENCE>
+        <PROPERTY.REFERENCE NAME="Part" REFERENCECLASS="Win32_Process"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY.REFERENCE>
+        <PROPERTY NAME="Note" TYPE="string"></PROPERTY>
+        </CLASS>
+        """;
+
+    private const string OnlyClass = """
+        <CLASS NAME="Test_Only">
+        <QUALIFIER NAME="Singleton" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>
+        <PROPERTY NAME="Note" TYPE="string"></PROPERTY>
+        <PROPERTY NAME="Size" TYPE="uint32"></PROPERTY>
+        </CLASS>
+        """;
 
     private static Repository CreateRepository()
     {
         var repository = DcomHost.CreateRepository();
+        repository.AddClass(DcomHost.Namespace, MemberClass);
+        repository.AddClass(DcomHost.Namespace, OnlyClass);
+        repository.Add(DcomHost.Namespace, Instance.New("Test_Member", "")
+            .With("Whole", ReferenceTo("1001"))
+            .With("Part", ReferenceTo("1002"))
+            .With("Note", Value.Text("first")));
+        repository.Add(DcomHost.Namespace, Instance.New("Test_Only", "")
+            .With("Note", Value.Text("one"))
+            .With("Size", Value.Text("3")));
         repository.Add(DcomHost.Namespace, Instance.New("Test_Link", "")
             .With("Id", Value.Text("full"))
             .With("Target", new Value.ReferenceValue(Reference.New(DcomHost.Namespace, "Win32_Process", [("Handle", "1001")])))
@@ -36,6 +65,9 @@ public class WmiQueryClientTests
             .With("Id", Value.Text("holes"))
             .With("Tags", new Value.ArrayValue([Value.Null, Value.Text("key"), Value.Null])));
         return repository;
+
+        static Value ReferenceTo(string handle) =>
+            new Value.ReferenceValue(Reference.New(DcomHost.Namespace, "Win32_Process", [("Handle", handle)]));
     }
 
     private static void AssertSame(IReadOnlyList<WmiRow> expected, IReadOnlyList<WmiRow> actual, params string[] except)
@@ -46,7 +78,8 @@ public class WmiQueryClientTests
 
     private static void AssertSame(WmiRow expected, WmiRow actual, params string[] except)
     {
-        Assert.Equal(expected.ClassName, actual.ClassName);
+        Assert.Equal((expected.Namespace, expected.ClassName), (actual.Namespace, actual.ClassName));
+        Assert.Equal(expected.Path, actual.Path);
         Assert.Equal(expected.Keys.Order(StringComparer.Ordinal), actual.Keys.Order(StringComparer.Ordinal));
         foreach (var (name, value) in expected.Where(p => !except.Contains(p.Key)))
         {
@@ -144,7 +177,7 @@ public class WmiQueryClientTests
 
             var rows = new List<WmiRow>();
             var path = await client.CreateAsync("Test_Priority", [("id", "one"), ("Since", since)]);
-            Assert.Equal("Test_Priority.Id=\"one\"", path, ignoreCase: true);
+            Assert.Equal("root\\cimv2:Test_Priority.Id=\"one\"", path, ignoreCase: true);
             rows.Add(await client.GetAsync(path));
             Assert.Equal(since, rows[0]["Since"]);
             rows.Add(await client.GetAsync("Test_Priority='one'"));
@@ -200,6 +233,83 @@ public class WmiQueryClientTests
 
         AssertSame(results[1], results[0]);
     }
+
+    /// <summary>
+    /// What a query gave, even of some properties only, is enough to go on with: read it again, call a method on it, follow it
+    /// to others, change it and delete it.
+    /// </summary>
+    [Fact]
+    public async Task AnObjectGotEarlier()
+    {
+        var results = new List<List<WmiRow>>();
+        foreach (var transport in new[] { WmiTransport.WinRm, WmiTransport.Dcom })
+        {
+            var repository = CreateRepository();
+            await using var winRm = new TestServer(new WmiService(repository));
+            await using var dcom = new DcomHost(repository);
+            var options = transport == WmiTransport.WinRm
+                ? winRm.Client()
+                : winRm.Client() with { Connector = new Failing(new SocketException((int)SocketError.ConnectionRefused)) };
+            await using var client = await WmiQueryClient.ConnectAsync(options, dcom.Client with { Namespace = "root\\cimv2\\security" });
+
+            const string Query = "SELECT Name FROM Win32_Process WHERE Handle = '1001'";
+            var rows = await client.QueryAsync(Query, "root/cimv2").ToListAsync();
+            var process = Assert.Single(rows);
+            var server = transport == WmiTransport.WinRm ? options.ServerName : dcom.Client.ServerName;
+            Assert.Equal((server, "root\\cimv2"), (process.ServerName, process.Namespace));
+            Assert.Equal("root\\cimv2:Win32_Process.Handle=\"1001\"", process.Path);
+            Assert.Equal(["Handle", "Name"], process.Keys.Order(StringComparer.Ordinal));
+
+            var whole = await client.GetAsync(process);
+            Assert.Equal(process.Path, whole.Path);
+            Assert.True(whole.Count > process.Count);
+            var output = await client.InvokeAsync(process, "GetOwner");
+            Assert.Equal(("owner-of-p1.exe", null), (output["User"], output.Path));
+            await Assert.ThrowsAsync<ArgumentException>(() => client.GetAsync(output));
+            rows.AddRange([whole, output]);
+
+            var member = Assert.Single(
+                await client.ReferencesAsync(process, new() { ResultClass = "Test_Member" }).ToListAsync());
+            Assert.Equal(
+                "root\\cimv2:Test_Member.Part=\"Win32_Process.Handle=\\\"1002\\\"\",Whole=\"Win32_Process.Handle=\\\"1001\\\"\"",
+                member.Path);
+            AssertSame(member, await client.GetAsync(member));
+            Assert.Equal("root\\cimv2:Win32_Process.Handle=\"1002\"", member.GetReference("Part"));
+            var part = await client.GetAsync(member.GetReference("Part")!);
+            var associated = await client.AssociatorsAsync(process, new() { AssociationClass = "Test_Member" }).ToListAsync();
+            AssertSame([part], associated);
+
+            await client.UpdateAsync(member, [("Note", "changed")]);
+            var changed = await client.GetAsync(member);
+            Assert.Equal("changed", changed["Note"]);
+            await client.DeleteAsync(member);
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => client.GetAsync(member));
+            Assert.Equal(CimStatus.NotFound, WmiError.StatusOf(error));
+
+            // A row does for a reference, as its path.
+            var path = await client.CreateAsync("root\\cimv2:Test_Member", [("Whole", process), ("Part", process.Path)]);
+            var created = await client.GetAsync(path);
+            Assert.Equal((process.Path, process.Path), (created.GetReference("Whole"), created.GetReference("Part")));
+
+            var only = Assert.Single(await client.QueryAsync("SELECT Size FROM Test_Only", "root\\cimv2").ToListAsync());
+            Assert.Equal("root\\cimv2:Test_Only=@", only.Path);
+            rows.AddRange([part, member, changed, created, await client.GetAsync(only)]);
+            results.Add(rows);
+        }
+
+        AssertSame(results[1], results[0]);
+    }
+
+    [Theory]
+    [InlineData("A=@", @"root\cimv2:A=@")]
+    [InlineData(@"\\HOST\ROOT\CIMV2:A.L=2,K=""v""", @"root\cimv2:A.K=""v"",L=""2""")]
+    [InlineData(@"root/other:A=""v""", @"root\other:A=""v""")]
+    [InlineData(@"A.K=""C:\\a.b=c""", @"root\cimv2:A.K=""C:\\a.b=c""")]
+    [InlineData(@"A.Ref=""\\\\HOST\\root\\cimv2:B.K=1""", @"root\cimv2:A.Ref=""B.K=\""1\""""")]
+    [InlineData(@"A.Ref=""\\\\HOST\\root\\other:B.K=1""", @"root\cimv2:A.Ref=""root\\other:B.K=\""1\""""")]
+    [InlineData("A.K", null)]
+    public void PathsOfObjects(string path, string? expected) =>
+        Assert.Equal(expected, WmiRow.ObjectPath(path, "root\\cimv2", key => key == "Ref"));
 
     [Fact]
     public async Task ARefusedPasswordIsNotTriedAgain()
@@ -260,6 +370,12 @@ public class WmiQueryClientTests
     [InlineData("SELECT * FROM Win32_Group WHERE LocalAccount = 'True'")]
     [InlineData("SELECT * FROM Win32_QuickFixEngineering")]
     [InlineData("SELECT * FROM Win32_LogicalDiskToPartition")]
+    [InlineData("SELECT EndingAddress FROM Win32_LogicalDiskToPartition")]
+    [InlineData("SELECT Started FROM CIM_Service WHERE Name = 'LanmanWorkstation'")]
+    [InlineData("SELECT CSName, Version FROM Win32_OperatingSystem")]
+    [InlineData("SELECT * FROM Win32_WMISetting")]
+    [InlineData("SELECT Name FROM Win32_Volume")]
+    [InlineData("SELECT PartComponent FROM Win32_SystemServices")]
     [InlineData("SELECT Caption, InstallDate, MUILanguages FROM Win32_OperatingSystem")]
     [InlineData("SELECT Name, State, DelayedAutoStart FROM Win32_Service WHERE StartMode = 'Auto'")]
     [InlineData("ASSOCIATORS OF {Win32_DiskPartition.DeviceID='Disk #0, Partition #0'} WHERE ResultClass = Win32_DiskDrive")]
@@ -269,7 +385,15 @@ public class WmiQueryClientTests
         await using (first)
         await using (second)
         {
-            AssertSame(await second.QueryAsync(query).ToListAsync(), await first.QueryAsync(query).ToListAsync(), changing);
+            // Some providers give another order each time.
+            List<WmiRow> expected = [.. (await second.QueryAsync(query).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
+            List<WmiRow> actual = [.. (await first.QueryAsync(query).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
+            AssertSame(expected, actual, changing);
+            foreach (var row in actual.Where(r => r.Path is not null).Take(2))
+            {
+                Assert.Equal(row.Path, (await first.GetAsync(row)).Path);
+                Assert.Equal(row.Path, (await second.GetAsync(row)).Path);
+            }
         }
     }
 
@@ -319,7 +443,104 @@ public class WmiQueryClientTests
         }
     }
 
-    private static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync()
+    /// <summary>
+    /// Against Windows: an association, whose keys are references, made by each transport in a throwaway namespace; got, changed,
+    /// followed and deleted by its path.
+    /// </summary>
+    [SkippableFact]
+    public async Task WindowsFollowsAssociations()
+    {
+        var (first, second) = await ConnectToWindowsAsync();
+        await using (first)
+        await using (second)
+        {
+            var name = $"IronWmiTestLinks{Environment.ProcessId}";
+            var ns = await second.CreateAsync("root:__NAMESPACE", [("Name", name)]);
+            try
+            {
+                await DefineLinksAsync($"root\\{name}");
+                foreach (var thing in new[] { "w", "a \"quoted\" \\ name" })
+                {
+                    await second.CreateAsync($"root\\{name}:IronWmi_Thing", [("Name", thing)]);
+                }
+
+                async Task<WmiRow> OneAsync(string query)
+                {
+                    var row = Assert.Single(await first.QueryAsync(query, $"root\\{name}").ToListAsync());
+                    AssertSame(Assert.Single(await second.QueryAsync(query, $"root\\{name}").ToListAsync()), row);
+                    return row;
+                }
+
+                var whole = await OneAsync("SELECT Count FROM IronWmi_Thing WHERE Name = 'w'");
+                var part = await OneAsync("SELECT Count FROM IronWmi_Thing WHERE Name LIKE 'a %'");
+                foreach (var client in new[] { first, second })
+                {
+                    var path = await client.CreateAsync($"root\\{name}:IronWmi_Link", [("Whole", whole), ("Part", part)]);
+                    await client.UpdateAsync(path, [("Spare", whole)]);
+                    var link = await second.GetAsync(path);
+                    AssertSame(link, await first.GetAsync(path));
+                    Assert.Equal(path, link.Path);
+                    Assert.Equal(
+                        (whole.Path, part.Path, whole.Path),
+                        (link.GetReference("Whole"), link.GetReference("Part"), link.GetReference("Spare")));
+                    AssertSame(link, await OneAsync("SELECT * FROM IronWmi_Link"));
+                    Assert.Equal(path, (await OneAsync("SELECT Spare FROM IronWmi_Link")).Path);
+                    var filter = new AssociationFilter { AssociationClass = "IronWmi_Link", ResultRole = "Part" };
+                    foreach (var other in new[] { first, second })
+                    {
+                        Assert.Equal(part.Path, Assert.Single(await other.AssociatorsAsync(whole, filter).ToListAsync()).Path);
+                    }
+
+                    await client.DeleteAsync(link);
+                    var error = await Assert.ThrowsAnyAsync<Exception>(() => first.GetAsync(link));
+                    Assert.Equal(CimStatus.NotFound, WmiError.StatusOf(error));
+                }
+            }
+            finally
+            {
+                await second.DeleteAsync(ns);
+            }
+        }
+    }
+
+    /// <summary>The classes as the MOF compiler makes them: WinRM finds no key without these qualifiers.</summary>
+    private static async Task DefineLinksAsync(string ns)
+    {
+        const QualifierFlavor ToAll = QualifierFlavor.PropagateToInstance | QualifierFlavor.PropagateToDerivedClass;
+        static Property Declare(string name, CimBaseType type, string cimType, ushort order, bool isKey)
+        {
+            var property = new Property(name, type, order, 0);
+            property.Qualifiers.Add(new Qualifier("CIMTYPE", ToAll, CimBaseType.String, new CimValue.String(cimType)));
+            if (isKey)
+            {
+                property.Qualifiers.Add(Qualifier.Flag("key", ToAll | QualifierFlavor.NotOverridable));
+            }
+
+            return property;
+        }
+
+        static ClassType Define(string name, List<Property> properties, params List<Qualifier> qualifiers)
+        {
+            var part = new ClassPart { Name = name, Properties = properties, Qualifiers = qualifiers };
+            part.SortProperties();
+            return new ClassType { Current = new ClassAndMethods { Class = part } };
+        }
+
+        await using var client = await WmiClient.ConnectAsync(LabOptions() with { Namespace = ns });
+        await client.PutClassAsync(Define(
+            "IronWmi_Thing",
+            [Declare("Name", CimBaseType.String, "string", 0, true), Declare("Count", CimBaseType.Uint32, "uint32", 1, false)]));
+        await client.PutClassAsync(Define(
+            "IronWmi_Link",
+            [
+                Declare("Whole", CimBaseType.Reference, "ref:IronWmi_Thing", 0, true),
+                Declare("Part", CimBaseType.Reference, "ref:IronWmi_Thing", 1, true),
+                Declare("Spare", CimBaseType.Reference, "ref:IronWmi_Thing", 2, false),
+            ],
+            Qualifier.Flag("Association", default)));
+    }
+
+    private static WmiClientOptions LabOptions()
     {
         static string Variable(string name)
         {
@@ -331,8 +552,13 @@ public class WmiQueryClientTests
         var server = Variable("IRONWMI_TEST_SERVER");
         var user = Variable("IRONWMI_TEST_USER").Split('\\');
         var credential = new NetworkCredential(user[^1], Variable("IRONWMI_TEST_PASSWORD"), user.Length > 1 ? user[0] : "");
-        var winRm = new WinRmOptions { ServerName = server, Credential = credential };
-        var dcom = new WmiClientOptions { ServerName = server, Credential = credential };
+        return new WmiClientOptions { ServerName = server, Credential = credential };
+    }
+
+    private static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync()
+    {
+        var dcom = LabOptions();
+        var winRm = new WinRmOptions { ServerName = dcom.ServerName, Credential = dcom.Credential };
         var first = await WmiQueryClient.ConnectAsync(winRm, dcom);
         var second = await WmiQueryClient.ConnectAsync(winRm with { Connector = new Failing(new IOException()) }, dcom);
         Assert.Equal((WmiTransport.WinRm, WmiTransport.Dcom), (first.Transport, second.Transport));

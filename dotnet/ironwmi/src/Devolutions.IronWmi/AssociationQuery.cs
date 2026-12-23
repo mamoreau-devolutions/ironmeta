@@ -1,3 +1,4 @@
+using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 
 namespace Devolutions.IronWmi;
@@ -20,7 +21,10 @@ internal static class AssociationQuery
             ("Role", filter?.Role),
             ("ResultRole", isReferences ? null : filter?.ResultRole),
         ];
-        var query = $"{(isReferences ? "REFERENCES" : "ASSOCIATORS")} OF {{{path}}}";
+
+        // WMI wants a server before a namespace here.
+        var server = path.TrimStart() is not ['\\' or '/', ..] && PathParts.Parse(path)?.Namespace is not null ? @"\\.\" : "";
+        var query = $"{(isReferences ? "REFERENCES" : "ASSOCIATORS")} OF {{{server}{path}}}";
         var separator = " WHERE ";
         foreach (var (keyword, value) in conditions)
         {

@@ -128,9 +128,21 @@ internal sealed class WmiObjects(Repository repository, string ns)
         }
 
         var result = InstanceType.OfClass(Part(className, schema?.Superclass, declared));
+        if (schema?.Keys().Any() == false && IsSingleton(className))
+        {
+            result.Class.Qualifiers.Add(Flag("singleton"));
+        }
+
         Fill(result, instance);
         return result;
     }
+
+    /// <summary>Whether the definition of a class says that it has a single instance.</summary>
+    private bool IsSingleton(string className) =>
+        repository.Class(ns, className) is { } xml
+        && Xml.Parse(xml).ChildrenNamed("QUALIFIER").Any(q =>
+            AsciiCase.Equals(q.Attribute("NAME") ?? "", "singleton")
+            && !AsciiCase.Equals(q.Child("VALUE")?.Text.Trim() ?? "", "false"));
 
     /// <summary>A class or an instance, with the names of the server and the namespace.</summary>
     public EncodingUnit Decorate(ObjectBlock block)
@@ -170,8 +182,8 @@ internal sealed class WmiObjects(Repository repository, string ns)
         string[] keys = Schema(instance.ClassName ?? "") is { } schema ? [.. schema.Keys()] : [];
         var values = instance.Properties
             .Where(p => keys.Length == 0 || keys.Any(k => AsciiCase.Equals(k, p.Name)))
-            .Where(p => p.Value is Value.TextValue or Value.DateTimeValue)
-            .Select(p => $"{p.Name}=\"{Quote(Repository.TextOf(p.Value)!)}\"")
+            .Where(p => p.Value is Value.TextValue or Value.DateTimeValue or Value.ReferenceValue)
+            .Select(p => $"{p.Name}=\"{Quote(Repository.KeyText(p.Value)!)}\"")
             .ToArray();
         return values.Length > 0
             ? $"{instance.ClassName}.{string.Join(",", values)}"

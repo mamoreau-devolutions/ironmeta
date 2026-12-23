@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::KdcProxyConfig;
 use crate::error::{Error, Result};
 use crate::object::{Object, Timeouts};
-use crate::row::Row;
+use crate::row::{Home, Row};
 use crate::scope::WithContext;
 
 /// A connection to one WMI namespace of a server: the `IWbemServices` object of a login.
@@ -472,6 +472,20 @@ impl WmiClient {
         self.exec_method(path, method, input).await
     }
 
+    /// The definition of a class, asked for once.
+    pub(crate) async fn cached_class(&self, name: &str) -> Result<ClassType> {
+        let key = name.to_lowercase();
+        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
+        if let Some(class) = cached {
+            return Ok(class);
+        }
+        let class = self.get_class(name).await?;
+        if let Ok(mut classes) = self.classes.lock() {
+            classes.insert(key, class.clone());
+        }
+        Ok(class)
+    }
+
     /// The input parameters of a method, for [`ExecMethod`].
     pub(crate) async fn method_input<'a>(
         &self,
@@ -481,18 +495,7 @@ impl WmiClient {
     ) -> Result<Option<InstanceType>> {
         let class_name = path_class(path)
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol(format!("{path} names no class"))))?;
-        let key = class_name.to_lowercase();
-        let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
-        let class = match cached {
-            Some(class) => class,
-            None => {
-                let class = self.get_class(class_name).await?;
-                if let Ok(mut classes) = self.classes.lock() {
-                    classes.insert(key, class.clone());
-                }
-                class
-            }
-        };
+        let class = self.cached_class(class_name).await?;
         let signature = class.method(method).ok_or_else(|| {
             Error::Wmi(ironwmi_connector::Error::Protocol(format!(
                 "{class_name} has no method {method}"
@@ -585,7 +588,11 @@ impl WmiClient {
 
     /// Runs a WQL query and returns all its objects.
     pub async fn query(&self, wql: &str) -> Result<Vec<EncodingUnit>> {
-        let mut results = self.exec_query(&Query::new(wql), 64).await?;
+        self.read_all(&Query::new(wql)).await
+    }
+
+    async fn read_all(&self, query: &Query) -> Result<Vec<EncodingUnit>> {
+        let mut results = self.exec_query(query, 64).await?;
         let mut objects = Vec::new();
         while let Some(page) = results.next_page().await? {
             objects.extend(page.objects);
@@ -602,10 +609,22 @@ impl WmiClient {
             .collect())
     }
 
-    /// Runs a WQL query and returns its instances as [`crate::WinRmClient`] gives them too.
+    /// Runs a WQL query and returns its instances as [`crate::WinRmClient`] gives them too: with their path, and with the
+    /// keys even when the query selects other properties.
     pub async fn query_rows(&self, wql: &str) -> Result<Vec<Row>> {
-        let instances = self.query_instances(wql).await?;
-        Ok(instances.iter().map(|i| Row::from_dcom(i, &self.namespace)).collect())
+        let mut query = Query::new(wql);
+        query.flags |= ironwmi_pdu::flags::ENSURE_LOCATABLE;
+        let instances = self.read_all(&query).await?.into_iter();
+        let instances = instances.filter_map(|unit| unit.object.into_instance());
+        Ok(instances.map(|i| Row::located(&i, self.home(), None)).collect())
+    }
+
+    /// Where the objects of this client are.
+    pub(crate) fn home(&self) -> Home<'_> {
+        Home {
+            server_name: self.dcom.host(),
+            namespace: &self.namespace,
+        }
     }
 
     /// The objects associated with `object`, one that this client gave: through any association or only through

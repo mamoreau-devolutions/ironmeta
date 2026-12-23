@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use ironwmi_wmio::PathParts;
 use ironwmi_wsman::xml::Element;
-use ironwmi_wsman::{Fault, Instance, Value};
+use ironwmi_wsman::{Fault, Instance, Reference, Value};
 
 /// A method implementation: receives the target instance (`None` for a static call) and the input
 /// parameters, returns the output parameters (`ReturnValue` included) or a fault.
@@ -147,6 +148,28 @@ pub(crate) fn value_text(value: &Value) -> Option<&str> {
     }
 }
 
+/// The text of the value of a key: for a reference, the path.
+pub(crate) fn key_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Reference(reference) => Some(reference.to_path()),
+        value => value_text(value).map(str::to_owned),
+    }
+}
+
+/// Whether `path` is that of the instance `reference` refers to; whatever their namespaces, which the test server does not
+/// compare.
+fn is_path_of(path: &str, reference: &Reference) -> bool {
+    PathParts::parse(path).is_some_and(|parts| {
+        parts.class.eq_ignore_ascii_case(reference.class_name())
+            && parts.keys.len() == reference.selectors.len()
+            && parts.keys.iter().all(|(name, value)| {
+                let mut selectors = reference.selectors.iter();
+                selectors
+                    .any(|(n, v)| (name.is_empty() || n.eq_ignore_ascii_case(name)) && v.eq_ignore_ascii_case(value))
+            })
+    })
+}
+
 impl Repository {
     pub fn new() -> Self {
         Self::default()
@@ -162,7 +185,7 @@ impl Repository {
         let class = instance.class_name.clone().unwrap_or_default();
         let keys = self.keys(namespace, &class).iter();
         let selectors: Vec<_> = keys
-            .filter_map(|key| Some((key.clone(), instance.text(key)?.to_owned())))
+            .filter_map(|key| Some((key.clone(), key_text(instance.get(key)?)?)))
             .collect();
         if !selectors.is_empty() {
             self.remove(namespace, &class, &selectors);
@@ -514,10 +537,10 @@ impl Repository {
 
 pub(crate) fn matches(instance: &Instance, selectors: &[(String, String)]) -> bool {
     selectors.iter().all(|(name, expected)| {
-        instance
-            .get(name)
-            .and_then(value_text)
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        instance.get(name).is_some_and(|actual| match actual {
+            Value::Reference(reference) => is_path_of(expected, reference),
+            actual => value_text(actual).is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+        })
     })
 }
 

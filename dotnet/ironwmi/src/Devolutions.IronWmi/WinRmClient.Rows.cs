@@ -1,5 +1,6 @@
 using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
+using Devolutions.IronWmi.WsMan;
 
 namespace Devolutions.IronWmi;
 
@@ -7,12 +8,14 @@ namespace Devolutions.IronWmi;
 public sealed partial class WinRmClient
 {
     /// <summary>The object at a path, as <see cref="WmiClient.GetRowAsync"/> gives it too.</summary>
-    /// <exception cref="ArgumentException">The path is not valid.</exception>
+    /// <exception cref="ArgumentException">The path is not valid, or of another namespace.</exception>
     public async Task<WmiRow> GetRowAsync(string path, CancellationToken cancellationToken = default)
     {
-        var (className, keys) = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
-        var instance = await GetAsync(className, keys, cancellationToken).ConfigureAwait(false);
-        return await RowAsync(instance.ClassName ?? className, instance, null, cancellationToken).ConfigureAwait(false);
+        var target = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
+        var request = Request.Get(Uri(target.Class), target.Keys);
+        var instance = WmiResponse.Instance(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
+        var schema = await GetClassAsync(instance.ClassName ?? target.Class, cancellationToken).ConfigureAwait(false);
+        return await RowOfAsync(schema, instance, null, PathOf(target, schema.Name), cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc cref="WmiClient.InvokeRowAsync"/>
@@ -22,12 +25,13 @@ public sealed partial class WinRmClient
         IReadOnlyList<(string Name, object? Value)>? arguments = null,
         CancellationToken cancellationToken = default)
     {
-        var (className, keys) = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
-        var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
+        var target = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
+        var schema = await GetClassAsync(target.Class, cancellationToken).ConfigureAwait(false);
         var signature = schema.Method(method)
-            ?? throw new ArgumentException($"{className} has no method {method}", nameof(method));
+            ?? throw new ArgumentException($"{target.Class} has no method {method}", nameof(method));
         var inputs = Values(signature.Name, signature.Parameters.Where(p => p.Input), arguments ?? []);
-        var output = await InvokeAsync(className, keys, signature.Name, inputs, cancellationToken).ConfigureAwait(false);
+        var request = WmiRequest.Invoke(Uri(target.Class), target.Keys, signature.Name, inputs);
+        var output = WmiResponse.MethodOutput(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
         var outputs = signature.Parameters.Where(p => p.Output).ToList();
         if (signature.ReturnType is { } type)
         {
@@ -36,7 +40,7 @@ public sealed partial class WinRmClient
 
         // The class that WMI gives the parameters of a method.
         var parameters = new ClassSchema { Name = "__PARAMETERS", Properties = outputs };
-        return await RowOfAsync(parameters, output, null, cancellationToken).ConfigureAwait(false);
+        return await RowOfAsync(parameters, output, null, null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc cref="WmiClient.CreateRowAsync"/>
@@ -46,9 +50,10 @@ public sealed partial class WinRmClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(properties);
-        var schema = await GetClassAsync(PathParts.Relative(className), cancellationToken).ConfigureAwait(false);
+        var schema = await GetClassAsync(Home.Within(className), cancellationToken).ConfigureAwait(false);
         var values = Values(schema.Name, schema.Properties, properties);
-        return PathOf(await CreateAsync(schema.Name, values, cancellationToken).ConfigureAwait(false));
+        var reference = await CreateAsync(schema.Name, values, cancellationToken).ConfigureAwait(false);
+        return ObjectPathOf(reference) ?? FullPath(reference);
     }
 
     /// <inheritdoc cref="WmiClient.UpdateRowAsync"/>
@@ -58,10 +63,10 @@ public sealed partial class WinRmClient
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(properties);
-        var (className, keys) = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
-        var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
-        await PutAsync(className, keys, Values(schema.Name, schema.Properties, properties), cancellationToken)
-            .ConfigureAwait(false);
+        var target = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
+        var schema = await GetClassAsync(target.Class, cancellationToken).ConfigureAwait(false);
+        var request = PutRequest(target.Class, target.Keys, Values(schema.Name, schema.Properties, properties));
+        WmiResponse.Instance(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>Deletes the object at a path.</summary>
@@ -69,15 +74,15 @@ public sealed partial class WinRmClient
     public async Task DeleteRowAsync(string path, CancellationToken cancellationToken = default)
     {
         WmiClient.CheckInstance(path);
-        var (className, keys) = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
-        await DeleteAsync(className, keys, cancellationToken).ConfigureAwait(false);
+        var target = await TargetAsync(path, cancellationToken).ConfigureAwait(false);
+        var request = Request.Delete(Uri(target.Class), target.Keys);
+        Response.Body(await SendToAsync(target, request, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>The class and the keys of a path. A key without its name is the only one of the class.</summary>
-    private async Task<(string Class, IReadOnlyList<(string Name, string Value)> Keys)> TargetAsync(
-        string path, CancellationToken cancellationToken)
+    private async Task<Target> TargetAsync(string path, CancellationToken cancellationToken)
     {
-        var (_, className, keys) = PathParts.Parse(path)
+        var (_, className, keys) = PathParts.Parse(Home.Within(path))
             ?? throw new ArgumentException($"{path} is not an object path", nameof(path));
         if (keys is [("", var value)])
         {
@@ -85,8 +90,51 @@ public sealed partial class WinRmClient
             keys = [(schema.Keys().FirstOrDefault() ?? throw new ArgumentException($"{className} has no key", nameof(path)), value)];
         }
 
-        return (className, keys);
+        // The path of an instance has a `=`.
+        if (!keys.Any(k => k.Value.Contains('=', StringComparison.Ordinal)))
+        {
+            return new Target(className, keys, []);
+        }
+
+        var definition = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
+        var others = new List<(string Name, string Value)>();
+        var references = new List<(string Name, Reference Value)>();
+        foreach (var (name, text) in keys)
+        {
+            var type = definition.Properties.Find(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase))?.Type;
+            if (type?.Base == CimBaseType.Reference && Reference.FromPath(text, Namespace) is { } reference)
+            {
+                references.Add((name, reference));
+            }
+            else
+            {
+                others.Add((name, text));
+            }
+        }
+
+        return new Target(className, others, references);
     }
+
+    private Task<string> SendToAsync(Target target, Request request, CancellationToken cancellationToken)
+    {
+        request.References = [.. target.References.Select(r => (r.Name, r.Value.EprXml()))];
+        return SendAsync(request, cancellationToken);
+    }
+
+    /// <summary>The path of the object, whose class is <paramref name="className"/>.</summary>
+    private string? PathOf(Target target, string className)
+    {
+        var references = target.References.Select(r => (r.Name, PathOf(r.Value)));
+        return WmiRow.ObjectPath(WmiRow.InstancePath(className, [.. target.Keys, .. references]), Namespace, _ => false);
+    }
+
+    /// <param name="Class">The class of a path.</param>
+    /// <param name="Keys">Its keys.</param>
+    /// <param name="References">Those whose value is a reference.</param>
+    private sealed record Target(
+        string Class,
+        IReadOnlyList<(string Name, string Value)> Keys,
+        IReadOnlyList<(string Name, Reference Value)> References);
 
     private List<(string Name, Value Value)> Values(
         string owner, IEnumerable<PropertySchema> declarations, IReadOnlyList<(string Name, object? Value)> values)

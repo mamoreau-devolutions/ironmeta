@@ -135,7 +135,8 @@ impl WmiQueryClient {
     }
 
     /// The object at `path`: `Win32_Service.Name="W32Time"`, or `root\\other:Class.Key="value"` for one of another namespace,
-    /// here and in all the other calls. A server in the path is left out.
+    /// here and in all the other calls. A server in the path is left out. [`Row::path`] and [`Row::reference`] give paths to use
+    /// here.
     pub async fn get(&mut self, path: &str) -> Result<Row> {
         match self.client_of(path).await? {
             Client::WinRm(mut client) => client.get_row(path).await,
@@ -169,7 +170,7 @@ impl WmiQueryClient {
     }
 
     /// Creates an instance of `class` with `properties`, typed as the arguments of [`WmiQueryClient::invoke`], and returns its
-    /// path, without its namespace.
+    /// path, in the form of [`Row::path`].
     pub async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
         match self.client_of(class).await? {
             Client::WinRm(mut client) => client.create_row(class, properties).await,

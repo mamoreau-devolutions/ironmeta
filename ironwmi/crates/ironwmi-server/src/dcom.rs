@@ -696,7 +696,7 @@ impl ComObject for Services {
                         let result = if !language.eq_ignore_ascii_case("WQL") {
                             Err(wbem(WbemStatus::WBEM_E_INVALID_QUERY_TYPE))
                         } else if opnum == opnum::EXEC_QUERY {
-                            self.query(&query).map(Source::objects)
+                            self.query(&query, flags).map(Source::objects)
                         } else {
                             self.notification_query(&query)
                         };
@@ -856,7 +856,7 @@ impl Services {
     }
 
     /// `ExecQuery`: `SELECT`, `ASSOCIATORS OF`, `REFERENCES OF`, and the child namespaces (`__NAMESPACE`).
-    fn query(&self, text: &str) -> WbemResult<VecDeque<EncodingUnit>> {
+    fn query(&self, text: &str, flags: i32) -> WbemResult<VecDeque<EncodingUnit>> {
         let invalid = wbem(WbemStatus::WBEM_E_INVALID_QUERY);
         let repository = self.context.repository();
         if responder::is_association_query(text) {
@@ -882,12 +882,19 @@ impl Services {
         Ok(instances
             .filter(|instance| query.selects(instance))
             .map(|instance| {
-                let selected = query.properties.as_deref();
+                let selected = query.properties.as_ref().map(|names| {
+                    let mut names = names.clone();
+                    if flags & flags::ENSURE_LOCATABLE != 0 {
+                        let class = instance.class_name.as_deref().unwrap_or_default();
+                        names.extend_from_slice(repository.keys(&self.namespace, class));
+                    }
+                    names
+                });
                 self.decorate(ObjectBlock::instance(select_wmio(
                     &repository,
                     &self.namespace,
                     instance,
-                    selected,
+                    selected.as_deref(),
                 )))
             })
             .collect())
@@ -989,7 +996,7 @@ impl Services {
             .properties
             .iter()
             .filter(|(name, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
-            .filter_map(|(name, value)| crate::repository::value_text(value).map(|t| (name.clone(), t.to_owned())))
+            .filter_map(|(name, value)| Some((name.clone(), crate::repository::key_text(value)?)))
             .collect();
         match repository.find_mut(&self.namespace, &class, &selectors) {
             Some(_) if flags & flags::CREATE_ONLY != 0 => Err(wbem(WbemStatus::WBEM_E_ALREADY_EXISTS)),
@@ -1250,12 +1257,10 @@ fn path_of(repository: &Repository, namespace: &str, instance: &Instance) -> Wbe
         .iter()
         .filter(|(name, _)| keys.is_empty() || keys.iter().any(|k| k.eq_ignore_ascii_case(name)))
         .filter_map(|(name, value)| {
+            let text = crate::repository::key_text(value)?;
             Some(format!(
                 "{name}=\"{}\"",
-                match value {
-                    Value::Text(text) | Value::DateTime(text) => Some(text.replace('\\', r"\\").replace('"', r#"\""#)),
-                    _ => None,
-                }?
+                text.replace('\\', r"\\").replace('"', r#"\""#)
             ))
         })
         .collect();
@@ -1782,6 +1787,18 @@ fn parameters_class(properties: Vec<(String, CimType, Vec<Qualifier>)>) -> Optio
     }))
 }
 
+/// Whether the CIM-XML definition of a class says that it has a single instance.
+fn is_singleton(definition: &str) -> bool {
+    ironwmi_wsman::xml::parse(definition).is_ok_and(|class| {
+        class.children_named("QUALIFIER").any(|q| {
+            q.attribute("NAME")
+                .is_some_and(|name| name.eq_ignore_ascii_case("singleton"))
+                && q.child("VALUE")
+                    .is_none_or(|v| !v.text.trim().eq_ignore_ascii_case("false"))
+        })
+    })
+}
+
 /// Clients make the path of an instance from its keys.
 fn key_qualifier(property: &PropertySchema) -> Option<Qualifier> {
     property.key.then(|| qualifier("key", CimValue::Boolean(true)))
@@ -2053,7 +2070,9 @@ fn select_wmio(
     selected: Option<&[String]>,
 ) -> InstanceType {
     let class = instance.class_name.as_deref().unwrap_or_default();
-    let schema = repository.class(namespace, class).and_then(schema_of);
+    let definition = repository.class(namespace, class);
+    let schema = definition.and_then(schema_of);
+    let keys = repository.keys(namespace, class);
     let properties = instance
         .properties
         .iter()
@@ -2062,7 +2081,9 @@ fn select_wmio(
                 .as_ref()
                 .and_then(|s| s.property(name))
                 .map_or_else(|| untyped(value), property_type);
-            (name.clone(), ty, Vec::new())
+            let is_key = keys.iter().any(|key| key.eq_ignore_ascii_case(name));
+            let key = is_key.then(|| qualifier("key", CimValue::Boolean(true)));
+            (name.clone(), ty, key.into_iter().collect())
         })
         .collect::<Vec<_>>();
     // The class's own properties first (all of them, NULL when the instance does not carry them).
@@ -2088,6 +2109,10 @@ fn select_wmio(
         schema.as_ref().and_then(|s| s.superclass.as_deref()),
         declared,
     ));
+    if keys.is_empty() && definition.is_some_and(is_singleton) {
+        let singleton = qualifier("singleton", CimValue::Boolean(true));
+        wmio.class.qualifiers.push(singleton);
+    }
     for (name, value) in &instance.properties {
         let Some(ty) = wmio.class.property(name).map(|p| p.cim_type) else {
             continue;
@@ -2386,11 +2411,12 @@ impl Services {
                 _ => {
                     let language = text(params)?;
                     let query = text(params)?;
-                    header(params)?;
+                    let flags = header(params)?;
                     if !language.eq_ignore_ascii_case("WQL") {
                         Err(wbem(WbemStatus::WBEM_E_INVALID_QUERY_TYPE))
                     } else if opnum == OPNUM_EXEC_QUERY_ASYNC {
-                        self.query(&query).map(|objects| Delivery::Objects(objects.into()))
+                        self.query(&query, flags)
+                            .map(|objects| Delivery::Objects(objects.into()))
                     } else {
                         self.notification_query(&query).map(listed)
                     }

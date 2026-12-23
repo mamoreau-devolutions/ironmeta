@@ -75,7 +75,7 @@ internal abstract record WqlCondition
                 return Literal is WqlLiteral.Null && Operator == WqlOperator.Equal;
             }
 
-            if (Repository.TextOf(value) is not { } text)
+            if (Repository.KeyText(value) is not { } text)
             {
                 return false;
             }
@@ -138,8 +138,10 @@ internal sealed record WqlQuery(IReadOnlyList<string>? Properties, string Class,
     /// <summary>Whether an instance meets the condition.</summary>
     public bool Selects(Instance instance) => Filter is null || Filter.Holds(instance);
 
-    /// <summary>The selected properties of an instance; unless they are all, it has no class name.</summary>
-    public Instance Project(Instance instance)
+    /// <summary>
+    /// The selected properties of an instance; unless they are all, it has no class name, and the keys too, as WinRM.
+    /// </summary>
+    public Instance Project(Instance instance, IReadOnlyList<string> keys)
     {
         if (Properties is null)
         {
@@ -147,7 +149,7 @@ internal sealed record WqlQuery(IReadOnlyList<string>? Properties, string Class,
         }
 
         var projected = new Instance();
-        foreach (var name in Properties)
+        foreach (var name in Properties.Concat(keys.Where(k => !Properties.Any(p => AsciiCase.Equals(p, k)))))
         {
             if (instance.Get(name) is { } value)
             {

@@ -50,7 +50,7 @@ internal sealed record WmiMessage
         var action = Text("Action") ?? throw Faults.Invalid("no a:Action");
         var resourceUri = Text("ResourceURI") ?? "";
         var method = MethodOf(action, resourceUri);
-        var selectors = Named(header.Child("SelectorSet"), "Selector");
+        var selectors = KeysOf(header.Child("SelectorSet"));
         var cimClass = resourceUri == AllCimClasses ? "*"
             : WmiInspect.StandardClass(resourceUri);
         if (cimClass is not null)
@@ -121,6 +121,12 @@ internal sealed record WmiMessage
         && action[resourceUri.Length] == '/'
             ? action[(resourceUri.Length + 1)..]
             : null;
+
+    /// <summary>The selectors, those that are references as paths.</summary>
+    private static List<(string Name, string Value)> KeysOf(Element? set) =>
+        set is null ? [] : [.. set.ChildrenNamed("Selector").Select(e => (
+            e.Attribute("Name") ?? "",
+            e.Child("EndpointReference") is { } epr && Reference.FromElement(epr) is { } reference ? reference.ToPath() : e.Text))];
 
     private static List<(string Name, string Value)> Named(Element? set, string name) =>
         set is null ? [] : [.. set.ChildrenNamed(name).Select(e => (e.Attribute("Name") ?? "", e.Text))];

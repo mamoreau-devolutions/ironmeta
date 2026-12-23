@@ -21,7 +21,7 @@ use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 
 use crate::error::{Error, Result};
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
-use crate::row::{self, Row, RowValue};
+use crate::row::{self, Home, Row, RowValue};
 use crate::scope::WithContext;
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironwmi_pdu::{WbemContext, hresult};
@@ -874,7 +874,7 @@ impl WinRmClient {
     }
 
     /// The resource URI of `class`.
-    fn resource_uri(&self, class: &str) -> String {
+    pub(crate) fn resource_uri(&self, class: &str) -> String {
         request::standard_resource_uri(class)
             .filter(|_| self.settings.is_standard)
             .unwrap_or_else(|| ironwmi_wsman::wmi_resource_uri(&self.namespace, class))
@@ -1123,17 +1123,37 @@ impl WinRmClient {
         Ok(typed)
     }
 
-    /// Runs a WQL query and returns its instances as [`crate::WmiClient`] gives them too: typed, with embedded objects, and
-    /// with each property selected that has no value, some of which WinRM leaves out.
+    /// Runs a WQL query and returns its instances as [`crate::WmiClient`] gives them too: typed, with embedded objects, with
+    /// their path and their keys, and with each property selected that has no value, some of which WinRM leaves out.
     pub async fn query_rows(&mut self, wql: &str) -> Result<Vec<Row>> {
-        let instances = self.query(wql).await?;
+        let instances = self.query_with_references(wql).await?;
         let selected = schema::wql_properties(wql);
         let mut rows = Vec::with_capacity(instances.len());
         for instance in &instances {
-            let class = instance.class_name.as_deref().or_else(|| schema::wql_class(wql));
-            rows.push(self.row(class, instance, selected.as_deref()).await?);
+            let reference = instance.reference.as_ref();
+            // Selected properties come without their class.
+            let class = instance.class_name.as_deref();
+            let class = class.or_else(|| reference.map(Reference::class_name).filter(|class| !class.is_empty()));
+            let class = class.or_else(|| schema::wql_class(wql));
+            let row = self.row(class, instance, selected.as_deref()).await?;
+            let path = reference.and_then(|reference| self.path_of(reference));
+            rows.push(row.with_path(path));
         }
         Ok(rows)
+    }
+
+    /// Where the objects of this client are.
+    pub(crate) fn home(&self) -> Home<'_> {
+        Home {
+            server_name: &self.connector.server,
+            namespace: &self.namespace,
+        }
+    }
+
+    /// The path of an object, as rows have it.
+    pub(crate) fn path_of(&self, reference: &Reference) -> Option<String> {
+        // Paths among the keys are in the right form already.
+        row::object_path(&row::path_of(reference), &self.namespace, |_| None)
     }
 
     /// Recursion bounded by the depth of the XML.
@@ -1194,14 +1214,14 @@ impl WinRmClient {
                 } else {
                     paths.into_iter().next()
                 };
-                value.and_then(|v| row::from_cim(&v, &self.namespace))
+                value.and_then(|v| row::from_cim(&v, self.home()))
             } else {
                 let value = value.and_then(|v| v.to_cim(property.ty));
-                value.and_then(|v| row::from_cim(&v, &self.namespace))
+                value.and_then(|v| row::from_cim(&v, self.home()))
             };
             properties.push((property.name.clone(), value));
         }
-        Ok(Row::new(schema.name.clone(), properties))
+        Ok(Row::new(self.home(), schema.name.clone(), properties))
     }
 
     /// Calls `method` with typed input parameters and returns the typed output parameters
@@ -1297,6 +1317,11 @@ impl WinRmClient {
         selectors: &[(&str, &str)],
         properties: &[(&str, Value)],
     ) -> Result<Instance> {
+        let request = self.put_request(class, selectors, properties);
+        response::instance(&self.send(&request).await?).map_err(Error::WsMan)
+    }
+
+    pub(crate) fn put_request(&self, class: &str, selectors: &[(&str, &str)], properties: &[(&str, Value)]) -> Request {
         let uri = self.resource_uri(class);
         // Servers other than Windows take no `xsi:nil`: a property without a value is left out.
         let is_standard = self.settings.is_standard;
@@ -1304,8 +1329,7 @@ impl WinRmClient {
             .iter()
             .filter(|(_, value)| !is_standard || *value != Value::Null);
         let properties: Vec<_> = properties.cloned().collect();
-        let request = request::put(&uri, selectors, ironwmi_wsman::instance_xml(class, &uri, &properties));
-        response::instance(&self.send(&request).await?).map_err(Error::WsMan)
+        request::put(&uri, selectors, ironwmi_wsman::instance_xml(class, &uri, &properties))
     }
 
     /// Deletes the instance of `class` with `selectors` (WS-Transfer `Delete`).

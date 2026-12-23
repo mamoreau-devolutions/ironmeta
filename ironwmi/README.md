@@ -25,8 +25,8 @@ for os in client.query_instances("SELECT * FROM Win32_OperatingSystem").await? {
 
 With the `winrm` feature of `ironwmi-tokio`, `WmiQueryClient` runs queries over WinRM or, when the server does not have
 it, over DCOM. Its `Row`s are the same by both, although WinRM leaves out properties without value and writes dates and
-references its own way. One thing WinRM does not tell: a query that selects some properties gives the class that it names,
-even for an instance of a derived class.
+references its own way. A row tells its server, namespace, class and path, and has the keys of the object, also when the query
+selects other properties.
 
 It also gets one object by its path, calls methods, follows associations, and creates, changes and deletes objects. The
 arguments get the types that the class declares:
@@ -36,6 +36,21 @@ let output = client
     .invoke(r#"Win32_Service.Name="W32Time""#, "ChangeStartMode", &[("StartMode", CimValue::String("Manual".into()))])
     .await?;
 println!("{:?}", output.get("ReturnValue"));
+```
+
+`Row::path` is what these calls take, for an object got earlier: to read it again, call a method on it or follow it to others.
+`Row::reference` gives the path in a property that refers to another object. A path has its namespace, so that one client goes
+from object to object whatever their namespaces:
+
+```rust,ignore
+for service in client.query("SELECT State FROM Win32_Service WHERE Name = 'W32Time'").await? {
+    let Some(path) = service.path() else { continue };
+    let whole = client.get(path).await?;
+    let needed = AssociationQuery::associators(path).result_class("Win32_Service").role("Dependent");
+    for other in client.query_associations(&needed).await? {
+        println!("{:?} needs {:?}", whole.get("DisplayName"), other.path());
+    }
+}
 ```
 
 Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`) and

@@ -21,10 +21,8 @@ public enum WmiTransport
 /// </summary>
 /// <remarks>
 /// A path is <c>Win32_Service.Name="W32Time"</c>, or <c>root\other:Class.Key="value"</c> for an object of another namespace than
-/// that of the options of DCOM; a server in it is left out. WinRM does not find an object that has a reference as a key.
-/// <para/>
-/// A query that selects some properties of a class with derived ones says which class each object is of over DCOM only:
-/// <see cref="WmiRow.ClassName"/> is that of the query over WinRM.
+/// that of the options of DCOM; a server in it is left out. <see cref="WmiRow.Path"/> and <see cref="WmiRow.GetReference"/> give
+/// such paths, and the calls take a row that has a path in the place of it.
 /// </remarks>
 public sealed class WmiQueryClient : IAsyncDisposable
 {
@@ -142,6 +140,53 @@ public sealed class WmiQueryClient : IAsyncDisposable
         string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
         AssociatedAsync(AssociationKind.References, path, filter, cancellationToken);
 
+    /// <summary>The objects associated with one got earlier.</summary>
+    /// <param name="row">The object.</param>
+    /// <param name="filter">Which ones; all by default.</param>
+    /// <param name="cancellationToken">Ends the query.</param>
+    /// <exception cref="ArgumentException">The row has no path, or a condition of the filter is not a name.</exception>
+    public IAsyncEnumerable<WmiRow> AssociatorsAsync(
+        WmiRow row, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        AssociatorsAsync(PathOf(row), filter, cancellationToken);
+
+    /// <summary>The associations that refer to an object got earlier.</summary>
+    /// <param name="row">The object.</param>
+    /// <param name="filter">Which ones, by <c>ResultClass</c> and <c>Role</c>; all by default.</param>
+    /// <param name="cancellationToken">Ends the query.</param>
+    /// <exception cref="ArgumentException">The row has no path, or a condition of the filter is not a name.</exception>
+    public IAsyncEnumerable<WmiRow> ReferencesAsync(
+        WmiRow row, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        ReferencesAsync(PathOf(row), filter, cancellationToken);
+
+    /// <summary>An object got earlier, as it is now, with all its properties.</summary>
+    /// <exception cref="ArgumentException">The row has no path.</exception>
+    public Task<WmiRow> GetAsync(WmiRow row, CancellationToken cancellationToken = default) =>
+        GetAsync(PathOf(row), cancellationToken);
+
+    /// <summary>Calls a method of an object got earlier: see the overload that takes a path.</summary>
+    /// <exception cref="ArgumentException">
+    /// The row has no path; the class no such method, the method no such parameter, or the parameter another type.
+    /// </exception>
+    public Task<WmiRow> InvokeAsync(
+        WmiRow row,
+        string method,
+        IReadOnlyList<(string Name, object? Value)>? arguments = null,
+        CancellationToken cancellationToken = default) => InvokeAsync(PathOf(row), method, arguments, cancellationToken);
+
+    /// <summary>Gives properties of an object got earlier new values, which the row does not get.</summary>
+    /// <exception cref="ArgumentException">
+    /// The row has no path; the class no such property, or it has another type.
+    /// </exception>
+    public Task UpdateAsync(
+        WmiRow row,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default) => UpdateAsync(PathOf(row), properties, cancellationToken);
+
+    /// <summary>Deletes an object got earlier.</summary>
+    /// <exception cref="ArgumentException">The row has no path.</exception>
+    public Task DeleteAsync(WmiRow row, CancellationToken cancellationToken = default) =>
+        DeleteAsync(PathOf(row), cancellationToken);
+
     /// <inheritdoc cref="WmiClient.GetRowAsync"/>
     public async Task<WmiRow> GetAsync(string path, CancellationToken cancellationToken = default)
     {
@@ -225,11 +270,19 @@ public sealed class WmiQueryClient : IAsyncDisposable
         AssociationFilter? filter,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var wql = AssociationQuery.Create(kind, PathParts.Relative(path), filter);
-        await foreach (var row in QueryAsync(wql, PathParts.Parse(path)?.Namespace, cancellationToken).ConfigureAwait(false))
+        var ns = PathParts.Parse(path)?.Namespace;
+        path = PathParts.Relative(path);
+        var wql = AssociationQuery.Create(kind, ns is null ? path : $"{ns}:{path}", filter);
+        await foreach (var row in QueryAsync(wql, ns, cancellationToken).ConfigureAwait(false))
         {
             yield return row;
         }
+    }
+
+    private static string PathOf(WmiRow row)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        return row.Path ?? throw new ArgumentException("the object has no path", nameof(row));
     }
 
     private Task<(WinRmClient? WinRm, WmiClient? Dcom)> ClientOfAsync(string path, CancellationToken cancellationToken) =>

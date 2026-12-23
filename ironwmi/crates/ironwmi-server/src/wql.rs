@@ -9,7 +9,7 @@
 use ironwmi_wmio::PathParts;
 use ironwmi_wsman::{Instance, Value};
 
-use crate::repository::{is_of, value_text};
+use crate::repository::{is_of, key_text, value_text};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Query {
@@ -443,14 +443,16 @@ impl Query {
         self.filter.as_ref().is_none_or(|condition| condition.holds(instance))
     }
 
-    /// The selected properties of `instance`: all of them for `*`, else an `XmlFragment` (no class name).
-    pub(crate) fn project(&self, instance: &Instance) -> Instance {
+    /// The selected properties of `instance`: all of them for `*`, else an `XmlFragment` (no class name) with the `keys` too,
+    /// as WinRM.
+    pub(crate) fn project(&self, instance: &Instance, keys: &[String]) -> Instance {
         match &self.properties {
             None => instance.clone(),
             Some(names) => Instance {
                 class_name: None,
                 properties: names
                     .iter()
+                    .chain(keys.iter().filter(|k| !names.iter().any(|n| n.eq_ignore_ascii_case(k))))
                     .filter_map(|n| instance.get(n).map(|v| (n.clone(), v.clone())))
                     .collect(),
                 resource_uri: None,
@@ -501,9 +503,10 @@ fn compare(value: Option<&Value>, operator: Operator, literal: &Literal) -> bool
     let Some(value) = value else {
         return *literal == Literal::Null && operator == Operator::Equal;
     };
-    let Some(text) = value_text(value) else {
+    let Some(text) = key_text(value) else {
         return false;
     };
+    let text = text.as_str();
     let ordering = match literal {
         Literal::Null => return operator == Operator::NotEqual,
         Literal::Bool(b) => {

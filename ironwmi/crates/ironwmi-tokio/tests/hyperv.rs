@@ -216,7 +216,11 @@ async fn server(calls: &Calls) -> WmiDcomServer {
             method,
             Box::new(move |target, input| {
                 assert!(target.is_some());
-                let inputs: Vec<_> = inputs.iter().map(|name| input.text(name).unwrap_or("null")).collect();
+                let input_text = |name: &&str| match input.get(name) {
+                    Some(Value::Reference(reference)) => reference.to_path(),
+                    _ => input.text(name).unwrap_or("null").to_owned(),
+                };
+                let inputs: Vec<_> = inputs.iter().map(input_text).collect();
                 calls
                     .lock()
                     .expect("lock")

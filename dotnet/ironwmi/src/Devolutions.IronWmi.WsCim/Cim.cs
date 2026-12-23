@@ -229,6 +229,9 @@ public sealed record Reference
     /// <summary>The class name: the last segment of the resource URI.</summary>
     public string ClassName => ResourceUri[(ResourceUri.LastIndexOf('/') + 1)..];
 
+    /// <summary>The namespace of a WMI resource URI, such as <c>root\cimv2</c>; null for another URI.</summary>
+    public string? Namespace => WmiRequest.NamespaceOf(ResourceUri);
+
     /// <summary>A reference to the instance of <paramref name="className"/> in the WMI namespace <paramref name="ns"/>
     /// with the key values <paramref name="selectors"/>.</summary>
     public static Reference New(string ns, string className, IReadOnlyList<(string Name, string Value)>? selectors = null) =>
@@ -249,6 +252,20 @@ public sealed record Reference
             Selectors = selectors is null ? [] : [.. selectors],
         };
 
+    /// <summary>The reference to the instance at <paramref name="path"/>, in the namespace <paramref name="ns"/> when the path
+    /// names none. Null for the path of a class, and for one that leaves out the name of the key.</summary>
+    public static Reference? FromPath(string path, string ns)
+    {
+        if (PathParts.Parse(path) is not { } parts
+            || (parts.Keys.Count == 0 && !path.TrimEnd().EndsWith("=@", StringComparison.Ordinal))
+            || parts.Keys.Any(k => k.Name.Length == 0))
+        {
+            return null;
+        }
+
+        return New(parts.Namespace ?? ns, parts.Class, parts.Keys);
+    }
+
     /// <summary>Reads an endpoint reference: the element that holds <c>a:Address</c> and
     /// <c>a:ReferenceParameters</c>.</summary>
     public static Reference? FromElement(Element element) => FromElement(element, 0);
@@ -262,11 +279,12 @@ public sealed record Reference
             return null;
         }
 
+        var uri = resourceUri.Text.Trim();
         return new Reference
         {
             Address = element.Child("Address")?.Text.Trim() ?? "",
-            ResourceUri = resourceUri.Text.Trim(),
-            Selectors = ReadSelectors(parameters.Child("SelectorSet"), depth),
+            ResourceUri = uri,
+            Selectors = ReadSelectors(parameters.Child("SelectorSet"), uri, depth),
         };
     }
 
@@ -280,11 +298,12 @@ public sealed record Reference
     private const int MaxNestedPath = 1024 * 1024;
 
     /// <summary>The selectors of a <c>w:SelectorSet</c>: a reference-valued key holds an endpoint reference (DSP0226
-    /// 5.1.2.2), kept as the object path of the instance it refers to.</summary>
+    /// 5.1.2.2), kept as the object path of the instance it refers to. In an endpoint reference, that path has its namespace
+    /// when it is another.</summary>
     /// <exception cref="WsManException">References are nested too deep, or too long.</exception>
-    internal static List<(string Name, string Value)> ReadSelectors(Element? set) => ReadSelectors(set, 0);
+    internal static List<(string Name, string Value)> ReadSelectors(Element? set) => ReadSelectors(set, null, 0);
 
-    private static List<(string Name, string Value)> ReadSelectors(Element? set, int depth)
+    private static List<(string Name, string Value)> ReadSelectors(Element? set, string? resourceUri, int depth)
     {
         if (set is null)
         {
@@ -305,7 +324,7 @@ public sealed record Reference
                     throw WsManException.Protocol($"references nested deeper than {MaxNesting}");
                 }
 
-                var path = FromElement(epr, depth + 1)?.ToPath();
+                var path = FromElement(epr, depth + 1)?.ToPathFrom(resourceUri);
                 return path?.Length > MaxNestedPath
                     ? throw WsManException.Protocol($"a nested reference longer than {MaxNestedPath} characters")
                     : (name, path ?? s.Text);
@@ -352,6 +371,15 @@ public sealed record Reference
 
         return path.ToString();
     }
+
+    /// <summary>The path, with the namespace when it is not that of <paramref name="resourceUri"/>.</summary>
+    private string ToPathFrom(string? resourceUri) =>
+        Namespace is { } own
+        && resourceUri is not null
+        && WmiRequest.NamespaceOf(resourceUri) is { } other
+        && !own.Equals(other, StringComparison.OrdinalIgnoreCase)
+            ? $"{own}:{ToPath()}"
+            : ToPath();
 
     /// <inheritdoc />
     public bool Equals(Reference? other) =>
@@ -719,7 +747,8 @@ public abstract partial record Value
     public static Value? FromCim(CimValue value) => Convert(value, null);
 
     /// <summary>As <see cref="FromCim"/>, with embedded instances converted too, their classes taken in the WMI namespace
-    /// <paramref name="ns"/> (<c>root\cimv2</c>). Embedded classes give null.</summary>
+    /// <paramref name="ns"/> (<c>root\cimv2</c>), and the path of an instance as a <see cref="ReferenceValue"/>, in that
+    /// namespace when it names none. Embedded classes give null.</summary>
     public static Value? FromCimIn(CimValue value, string ns) => Convert(value, ns);
 
     private static Value? Convert(CimValue value, string? ns)
@@ -787,7 +816,9 @@ public abstract partial record Value
             case CimValue.String s:
                 return new TextValue(s.Value);
             case CimValue.Reference r:
-                return new TextValue(r.Value);
+                return ns is not null && Reference.FromPath(r.Value, ns) is { } reference
+                    ? new ReferenceValue(reference)
+                    : new TextValue(r.Value);
             default:
                 if (value.AsInt64() is { } signed)
                 {

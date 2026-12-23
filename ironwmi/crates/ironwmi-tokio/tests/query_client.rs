@@ -31,6 +31,18 @@ const LINK_CLASS: &str = r#"<CLASS NAME="Test_Link">
 <PROPERTY.ARRAY NAME="Tags" TYPE="string"></PROPERTY.ARRAY>
 </CLASS>"#;
 
+const MEMBER_CLASS: &str = r#"<CLASS NAME="Test_Member">
+<PROPERTY.REFERENCE NAME="Whole" REFERENCECLASS="Win32_Process"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY.REFERENCE>
+<PROPERTY.REFERENCE NAME="Part" REFERENCECLASS="Win32_Process"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY.REFERENCE>
+<PROPERTY NAME="Note" TYPE="string"></PROPERTY>
+</CLASS>"#;
+
+const ONLY_CLASS: &str = r#"<CLASS NAME="Test_Only">
+<QUALIFIER NAME="Singleton" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>
+<PROPERTY NAME="Note" TYPE="string"></PROPERTY>
+<PROPERTY NAME="Size" TYPE="uint32"></PROPERTY>
+</CLASS>"#;
+
 fn process(name: &str, id: u32) -> Instance {
     Instance::new("Win32_Process", "")
         .with("Handle", Value::Text(id.to_string()))
@@ -44,7 +56,7 @@ fn repository() -> Repository {
     for i in 0..150 {
         repository.add(NAMESPACE, process(&format!("p{i}.exe"), 1000 + i));
     }
-    for class in [PROCESS_CLASS, LINK_CLASS] {
+    for class in [PROCESS_CLASS, LINK_CLASS, MEMBER_CLASS, ONLY_CLASS] {
         repository.add_class(NAMESPACE, class).expect("class definition");
     }
     repository.on_method_with_context(
@@ -72,6 +84,22 @@ fn repository() -> Repository {
         }),
     );
     let target = Reference::new(NAMESPACE, "Win32_Process", &[("Handle", "1001")]);
+    repository.add(
+        NAMESPACE,
+        Instance::new("Test_Member", "")
+            .with("Whole", Value::Reference(target.clone()))
+            .with(
+                "Part",
+                Value::Reference(Reference::new(NAMESPACE, "Win32_Process", &[("Handle", "1002")])),
+            )
+            .with("Note", Value::Text("first".into())),
+    );
+    repository.add(
+        NAMESPACE,
+        Instance::new("Test_Only", "")
+            .with("Note", Value::Text("one".into()))
+            .with("Size", Value::Text("3".into())),
+    );
     repository.add(
         NAMESPACE,
         Instance::new("Test_Link", "")
@@ -138,6 +166,9 @@ async fn both_transports_give_the_same_rows() {
         "SELECT * FROM Test_Link",
         "SELECT Tags,Snapshot FROM Test_Link",
         "REFERENCES OF {Win32_Process.Handle='1001'}",
+        "ASSOCIATORS OF {Win32_Process.Handle='1001'} WHERE AssocClass = Test_Member",
+        "SELECT Note FROM Test_Member",
+        "SELECT Size FROM Test_Only",
     ] {
         let rows = first.query(query).await.expect(query);
         assert!(!rows.is_empty(), "{query}");
@@ -228,7 +259,7 @@ async fn both_transports_do_the_same() {
 
         let properties = [("Id", string("new")), ("Tags", CimValue::Array(vec![string("x")]))];
         let path = client.create("Test_Link", &properties).await.expect("create");
-        assert_eq!(path, r#"Test_Link.Id="new""#);
+        assert_eq!(path, r#"root\cimv2:Test_Link.Id="new""#);
         let error = client.create("Test_Link", &properties).await.expect_err("it is there");
         assert_eq!(error.cim_status(), CimStatus::ALREADY_EXISTS, "{error}");
         rows.push(client.get(&path).await.expect("get"));
@@ -246,6 +277,81 @@ async fn both_transports_do_the_same() {
         }
         assert!(client.get("Test_Link.Id").await.is_err(), "not a path");
         assert!(client.delete("Test_Link").await.is_err(), "a class");
+        client.close().await.expect("close");
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// What a query gave, even of some properties only, is enough to go on with: read it again, call a method on it, follow it to
+/// others, change it and delete it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_got_earlier() {
+    let mut results = Vec::new();
+    for is_dcom in [false, true] {
+        let config = || ServerConfig::with_user("alice", "s3cret!");
+        let winrm = WinRmServer::start(config(), repository()).await.expect("WinRM server");
+        let dcom = WmiDcomServer::start(config(), repository()).await.expect("DCOM server");
+        let port = if is_dcom { closed_port() } else { winrm.address().port() };
+        let winrm = WinRmConnector::http(&format!("127.0.0.1:{port}"), credentials("s3cret!"));
+        let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_connector(dcom.connector());
+        let mut client = WmiQueryClient::connect(winrm, dcom, "root\\other")
+            .await
+            .expect("connect");
+
+        let query = "SELECT Name FROM Win32_Process WHERE Handle = '1001'";
+        let mut rows = client.query_in(NAMESPACE, query).await.expect("query");
+        assert_eq!((rows[0].server_name(), rows[0].namespace()), ("127.0.0.1", NAMESPACE));
+        let path = rows[0].path().expect("a path").to_owned();
+        assert_eq!(path, r#"root\cimv2:Win32_Process.Handle="1001""#);
+        let names: Vec<_> = rows[0].properties().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Handle", "Name"]);
+
+        let whole = client.get(&path).await.expect("get");
+        assert_eq!(whole.path(), Some(path.as_str()));
+        assert_eq!(whole.get("ProcessId"), Some(&CimValue::Uint32(1001)));
+        let output = client.invoke(&path, "SetPriority", &[("Priority", CimValue::Sint32(5))]);
+        let output = output.await.expect("invoke");
+        assert_eq!(output.path(), None);
+        rows.extend([whole, output]);
+
+        let references = AssociationQuery::references(path.as_str()).result_class("Test_Member");
+        let member = client.query_associations(&references).await.expect("references");
+        let member = member.into_iter().next().expect("a reference");
+        let member_path = member.path().expect("a path").to_owned();
+        assert_eq!(
+            member_path,
+            r#"root\cimv2:Test_Member.Part="Win32_Process.Handle=\"1002\"",Whole="Win32_Process.Handle=\"1001\"""#
+        );
+        assert_eq!(client.get(&member_path).await.expect("get"), member);
+        let part = member.reference("Part").expect("a reference");
+        assert_eq!(part, r#"root\cimv2:Win32_Process.Handle="1002""#);
+        let part = client.get(&part).await.expect("get");
+        let associators = AssociationQuery::associators(path.as_str()).association_class("Test_Member");
+        let associated = client.query_associations(&associators).await.expect("associators");
+        assert_eq!(associated, [part]);
+
+        let note = [("Note", CimValue::String("changed".into()))];
+        client.update(&member_path, &note).await.expect("update");
+        let changed = client.get(&member_path).await.expect("get");
+        assert_eq!(changed.get("Note"), Some(&note[0].1));
+        client.delete(&member_path).await.expect("delete");
+        let error = client.get(&member_path).await.expect_err("it is gone");
+        assert_eq!(error.cim_status(), CimStatus::NOT_FOUND, "{error}");
+        let keys = [
+            ("Whole", CimValue::Reference(path.clone())),
+            ("Part", CimValue::Reference(path.clone())),
+        ];
+        let created = client.create(r"root\cimv2:Test_Member", &keys).await.expect("create");
+        let created = client.get(&created).await.expect("get");
+        assert_eq!(created.reference("Part"), Some(path));
+
+        let only = client.query_in(NAMESPACE, "SELECT Size FROM Test_Only").await;
+        let only = only.expect("query").remove(0);
+        assert_eq!(only.path(), Some(r"root\cimv2:Test_Only=@"));
+        let only = client.get(only.path().expect("a path")).await.expect("get");
+        rows.extend(associated);
+        rows.extend([member, changed, created, only]);
         client.close().await.expect("close");
         results.push(rows);
     }
@@ -375,6 +481,12 @@ async fn windows_gives_the_same_rows() {
         ("SELECT * FROM Win32_Group WHERE LocalAccount = 'True'", ""),
         ("SELECT * FROM Win32_QuickFixEngineering", ""),
         ("SELECT * FROM Win32_LogicalDiskToPartition", ""),
+        ("SELECT EndingAddress FROM Win32_LogicalDiskToPartition", ""),
+        ("SELECT Started FROM CIM_Service WHERE Name = 'LanmanWorkstation'", ""),
+        ("SELECT CSName, Version FROM Win32_OperatingSystem", ""),
+        ("SELECT * FROM Win32_WMISetting", ""),
+        ("SELECT Name FROM Win32_Volume", ""),
+        ("SELECT PartComponent FROM Win32_SystemServices", ""),
         (
             "SELECT Caption, InstallDate, MUILanguages FROM Win32_OperatingSystem",
             "",
@@ -388,11 +500,22 @@ async fn windows_gives_the_same_rows() {
             "",
         ),
     ] {
-        let expected = second.query(query).await.expect(query);
-        let actual = first.query(query).await.expect(query);
+        let mut expected = second.query(query).await.expect(query);
+        let mut actual = first.query(query).await.expect(query);
+        // Some providers give another order each time.
+        for rows in [&mut expected, &mut actual] {
+            rows.sort_by_cached_key(|row| row.path().map(str::to_owned));
+        }
         assert_eq!(expected.len(), actual.len(), "{query}");
-        for (expected, actual) in expected.iter().zip(&actual) {
+        for (i, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
             assert_eq!(expected.class_name(), actual.class_name(), "{query}");
+            assert_eq!(expected.path(), actual.path(), "{query}");
+            assert_eq!(expected.server_name(), actual.server_name());
+            if let Some(path) = expected.path().filter(|_| i < 2) {
+                let again = first.get(path).await.expect(path);
+                assert_eq!(again.path(), Some(path), "{query}");
+                assert_eq!(second.get(path).await.expect(path).path(), Some(path), "{query}");
+            }
             let values = |row| Row::properties(row).filter(|p| p.0 != changing).collect::<Vec<_>>();
             for (expected, actual) in values(expected).iter().zip(&values(actual)) {
                 assert_eq!(expected, actual, "{query}");

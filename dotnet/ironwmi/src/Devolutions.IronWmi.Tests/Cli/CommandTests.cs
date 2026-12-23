@@ -24,7 +24,7 @@ public class CommandTests
     {
         await using var server = new TestServer(new WmiService(TestRepository.Create()));
         Assert.Equal(
-            "Win32_Process.Handle=\"1007\"\n  Name = p7.exe\n",
+            "Win32_Process.Handle=\"1007\"\n  Name = p7.exe\n  Handle = 1007\n",
             (await RunAsync(server, "query", "SELECT Name FROM Win32_Process WHERE Handle = '1007'")).Succeeded());
         Assert.Contains(
             "\n  LastBootUpTime = 2026-12-20T08:45:29.557429-05:00\n",

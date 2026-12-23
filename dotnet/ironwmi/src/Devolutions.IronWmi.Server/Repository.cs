@@ -1,4 +1,5 @@
 using System.Text;
+using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 using Devolutions.IronWmi.WsMan;
 
@@ -419,7 +420,7 @@ public sealed class Repository
             var selectors = new List<(string Name, string Value)>();
             foreach (var (name, value) in instance.Properties)
             {
-                if ((keys.Length == 0 || keys.Any(k => AsciiCase.Equals(k, name))) && TextOf(value) is { } text)
+                if ((keys.Length == 0 || keys.Any(k => AsciiCase.Equals(k, name))) && KeyText(value) is { } text)
                 {
                     selectors.Add((name, text));
                 }
@@ -580,6 +581,21 @@ public sealed class Repository
         _ => null,
     };
 
+    /// <summary>The text of the value of a key: for a reference, the path.</summary>
+    internal static string? KeyText(Value value) =>
+        value is Value.ReferenceValue { Reference: var reference } ? reference.ToPath() : TextOf(value);
+
+    /// <summary>
+    /// Whether a path is that of the instance that the reference refers to; whatever their namespaces, which the test server
+    /// does not compare.
+    /// </summary>
+    private static bool IsPathOf(string path, Reference reference) =>
+        PathParts.Parse(path) is { } parts
+        && AsciiCase.Equals(parts.Class, reference.ClassName)
+        && parts.Keys.Count == reference.Selectors.Count
+        && parts.Keys.All(k => reference.Selectors.Exists(s =>
+            (k.Name.Length == 0 || AsciiCase.Equals(k.Name, s.Name)) && AsciiCase.Equals(k.Value, s.Value)));
+
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static (string Namespace, string Class) Key(string ns, string className)
@@ -662,7 +678,12 @@ public sealed class Repository
         string className,
         IReadOnlyList<(string Name, string Value)> selectors) =>
         All(ns).Where(i => IsOf(i, className) && selectors.All(s =>
-            i.Get(s.Name) is { } value && TextOf(value) is { } text && AsciiCase.Equals(text, s.Value)));
+            i.Get(s.Name) switch
+            {
+                null => false,
+                Value.ReferenceValue reference => IsPathOf(s.Value, reference.Reference),
+                var value => TextOf(value) is { } text && AsciiCase.Equals(text, s.Value),
+            }));
 
     /// <summary>
     /// With selectors that match several instances, taking the first would read, change or delete one that the client did

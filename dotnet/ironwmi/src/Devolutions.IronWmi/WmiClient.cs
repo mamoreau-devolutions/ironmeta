@@ -35,7 +35,7 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
     private readonly bool _ownsConnection;
     private readonly bool _ownsServices;
 
-    /// <summary>The classes whose methods were called, for the types of their parameters.</summary>
+    /// <summary>The classes asked for, for the types of their keys and parameters.</summary>
     private readonly ConcurrentDictionary<string, ClassType> _classes = new(StringComparer.OrdinalIgnoreCase);
 
     private WmiClient(
@@ -51,11 +51,15 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
         _ownsConnection = ownsConnection;
         _ownsServices = ownsServices;
         Namespace = ns;
+        Home = new WmiHome(connection.Options.ServerName, ns);
         Context = context;
     }
 
     /// <summary>The WMI namespace.</summary>
     public string Namespace { get; }
+
+    /// <summary>Where the objects of this client are.</summary>
+    private WmiHome Home { get; }
 
     /// <summary>The context sent with every call.</summary>
     public WbemContext? Context { get; }
@@ -159,14 +163,17 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// The same as <see cref="QueryAsync"/>, with .NET values, and as over WinRM: a reference has no server, nor a namespace when
-    /// it is that of the client, and an empty array is null. <see cref="WmiRow.From(InstanceType)"/> keeps them.
+    /// it is that of the client, and an empty array is null; <see cref="WmiRow.From(InstanceType)"/> keeps them. The rows have
+    /// their path, and the keys even when the query selects other properties.
     /// </summary>
     public async IAsyncEnumerable<WmiRow> QueryRowsAsync(
         string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        await foreach (var instance in QueryAsync(wql, cancellationToken).ConfigureAwait(false))
+        var query = ServicesOperation.ExecQuery(
+            wql, ServicesOperation.EnumerationFlags | WbemFlags.EnsureLocatable, Context);
+        await foreach (var instance in InstancesAsync(query, cancellationToken).ConfigureAwait(false))
         {
-            yield return WmiRow.Portable(instance, Namespace);
+            yield return WmiRow.Located(instance, Home);
         }
     }
 
@@ -180,7 +187,7 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
         InstanceType instance, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
         AssociatorsAsync(PathOf(instance), filter, cancellationToken);
 
-    /// <summary>The objects associated with the one at <paramref name="path"/>, which goes in the query as it is.</summary>
+    /// <summary>The objects associated with the one at <paramref name="path"/>, which may name its namespace.</summary>
     /// <exception cref="ArgumentException">A condition is not a name.</exception>
     public IAsyncEnumerable<InstanceType> AssociatorsAsync(
         string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
@@ -197,7 +204,7 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
         ReferencesAsync(PathOf(instance), filter, cancellationToken);
 
     /// <summary>
-    /// The associations that refer to the object at <paramref name="path"/>, which goes in the query as it is.
+    /// The associations that refer to the object at <paramref name="path"/>, which may name its namespace.
     /// </summary>
     /// <exception cref="ArgumentException">A condition is not a name.</exception>
     public IAsyncEnumerable<InstanceType> ReferencesAsync(
@@ -372,6 +379,12 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
     /// </summary>
     public WmiRegistry OpenRegistry(int bits = 64) => new(this, bits);
 
+    /// <summary>The definition of a class, asked for once.</summary>
+    private async Task<ClassType> CachedClassAsync(string className, CancellationToken cancellationToken) =>
+        _classes.TryGetValue(className, out var known)
+            ? known
+            : _classes.GetOrAdd(className, await GetClassAsync(className, false, cancellationToken).ConfigureAwait(false));
+
     private async Task<InstanceType?> InputAsync(
         string path,
         string method,
@@ -379,12 +392,7 @@ public sealed partial class WmiClient : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken)
     {
         var className = ObjectPath.PathClass(path) ?? throw new ArgumentException("the path names no class", nameof(path));
-        if (!_classes.TryGetValue(className, out var classType))
-        {
-            classType = _classes.GetOrAdd(
-                className, await GetClassAsync(className, false, cancellationToken).ConfigureAwait(false));
-        }
-
+        var classType = await CachedClassAsync(className, cancellationToken).ConfigureAwait(false);
         var signature = classType.Method(method)
             ?? throw new ArgumentException($"{className} has no method {method}", nameof(method));
         var input = signature.InputParameters();

@@ -2,6 +2,7 @@
 
 use core::fmt::Write as _;
 
+use crate::cim::Reference;
 use crate::xml::escape;
 
 pub mod ns {
@@ -169,6 +170,9 @@ pub struct Request {
     pub action: String,
     /// The selectors (keys) of an instance, by name.
     pub selectors: Vec<(String, String)>,
+    /// The selectors whose value is a reference, such as those of an association: servers do not find the instance by the
+    /// text of a path.
+    pub references: Vec<(String, Reference)>,
     /// The body content (inside `s:Body`), already serialized.
     pub body: String,
     /// The options (`w:OptionSet`) of this request.
@@ -222,7 +226,7 @@ impl Request {
             languages = languages,
             timeout = settings.operation_timeout,
         );
-        if !self.selectors.is_empty() {
+        if !self.selectors.is_empty() || !self.references.is_empty() {
             x.push_str("<w:SelectorSet>");
             for (name, value) in &self.selectors {
                 let _ = write!(
@@ -230,6 +234,14 @@ impl Request {
                     r#"<w:Selector Name="{}">{}</w:Selector>"#,
                     escape(name),
                     escape(value)
+                );
+            }
+            for (name, reference) in &self.references {
+                let _ = write!(
+                    x,
+                    r#"<w:Selector Name="{}"><a:EndpointReference>{}</a:EndpointReference></w:Selector>"#,
+                    escape(name),
+                    reference.epr_xml()
                 );
             }
             x.push_str("</w:SelectorSet>");
@@ -271,6 +283,7 @@ fn request(resource_uri: &str, action: &str, selectors: &[(&str, &str)], body: S
             .iter()
             .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
             .collect(),
+        references: Vec::new(),
         body,
         options: Vec::new(),
         headers: Vec::new(),
@@ -365,7 +378,7 @@ pub struct AssociationFilter {
 /// to it, in `namespace` (DSP0227 8.2).
 pub fn enumerate_associated(
     namespace: &str,
-    object: &crate::Reference,
+    object: &Reference,
     kind: AssociationKind,
     filter: &AssociationFilter,
     max_elements: u32,

@@ -127,7 +127,10 @@ public class HyperVTests
         _repository.OnMethod(Namespace, className, method, call =>
         {
             Assert.NotNull(call.Target);
-            _calls.Enqueue($"{method}({string.Join(", ", inputs.Select(name => call.Input.Text(name) ?? "null"))})");
+            _calls.Enqueue($"{method}({string.Join(", ", inputs.Select(Input))})");
+            string Input(string name) => call.Input.Get(name) is Value.ReferenceValue v
+                ? v.Reference.ToPath()
+                : call.Input.Text(name) ?? "null";
 
             // Windows gives the whole path, with a name of the server that the client may not know.
             return result == "4096"

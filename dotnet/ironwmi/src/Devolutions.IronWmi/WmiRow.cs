@@ -7,6 +7,23 @@ using Devolutions.IronWmi.WsCim;
 
 namespace Devolutions.IronWmi;
 
+/// <summary>Where the objects of a client are.</summary>
+internal sealed record WmiHome
+{
+    public WmiHome(string serverName, string ns) => (ServerName, Namespace) = (serverName, ns.Replace('/', '\\'));
+
+    public string ServerName { get; }
+
+    public string Namespace { get; }
+
+    /// <summary>A path without its namespace, which must be this one.</summary>
+    /// <exception cref="ArgumentException">It is another.</exception>
+    public string Within(string path) =>
+        PathParts.Parse(path)?.Namespace is { } own && !own.Equals(Namespace, StringComparison.OrdinalIgnoreCase)
+            ? throw new ArgumentException($"the object is in {own}, and the client in {Namespace}", nameof(path))
+            : PathParts.Relative(path);
+}
+
 /// <summary>
 /// The properties of an instance as .NET values, the same over DCOM and WinRM. Names are compared without case.
 /// </summary>
@@ -15,6 +32,9 @@ namespace Devolutions.IronWmi;
 /// which references are too, are as in <c>System.Management</c>. A date is a <see cref="DateTimeOffset"/> and an interval a
 /// <see cref="TimeSpan"/>, or the string itself when it is incomplete (with asterisks) or invalid. An embedded instance is
 /// a <see cref="WmiRow"/>. An array is an array of one of these types, also when it is empty.
+/// <para/>
+/// <see cref="Path"/> names the object in other calls. A query that gives rows gives their keys with the properties that it
+/// selects.
 /// </remarks>
 public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 {
@@ -27,18 +47,65 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
     }
 
     /// <summary>The instance as WinRM gives it: see <see cref="WmiClient.QueryRowsAsync"/>.</summary>
-    internal static WmiRow Portable(InstanceType instance, string ns)
+    internal static WmiRow Portable(InstanceType instance, WmiHome home, string? path = null)
     {
-        return new(instance.ClassName, instance.Properties().Select(p => (p.Name, p.Value is null ? null : ToPortable(p.Value))));
+        return new(
+            instance.ClassName,
+            instance.Properties().Select(p => (p.Name, p.Value is null ? null : ToPortable(p.Value))),
+            home,
+            path);
 
         object? ToPortable(CimValue value) => value switch
         {
-            CimValue.Reference v => RelativePath(v.Value, ns),
-            CimValue.Object v when v.Value.AsInstance() is { } embedded => Portable(embedded, ns),
+            CimValue.Reference v => RelativePath(v.Value, home.Namespace),
+            CimValue.Object v when v.Value.AsInstance() is { } embedded => Portable(embedded, home),
             CimValue.Array { Items.Count: 0 } => null,
             CimValue.Array v => TypedArray([.. v.Items.Select(ToPortable)]),
             _ => ToObject(value),
         };
+    }
+
+    /// <summary>
+    /// <see cref="Portable"/> for an object of the namespace: with its path, or <paramref name="path"/> when it does not have
+    /// what makes it.
+    /// </summary>
+    internal static WmiRow Located(InstanceType instance, WmiHome home, string? path = null) => Portable(
+        instance,
+        home,
+        (instance.RelativePath() ?? path) is { } own ? ObjectPath(own, home.Namespace, k => IsReference(instance.Class, k)) : null);
+
+    internal static bool IsReference(ClassPart part, string property) =>
+        part.Property(property)?.CimType.Base == CimBaseType.Reference;
+
+    /// <summary>
+    /// The path of an instance as <see cref="Path"/> has it, in <paramref name="ns"/> when it names none; null when it is not
+    /// valid.
+    /// </summary>
+    internal static string? ObjectPath(string path, string ns, Func<string, bool> isReference)
+    {
+        if (PathParts.Parse(path) is not { } parts)
+        {
+            return null;
+        }
+
+        ns = ns.Replace('/', '\\');
+        var own = parts.Namespace is { } other && !other.Equals(ns, StringComparison.OrdinalIgnoreCase) ? other : ns;
+        var keys = parts.Keys
+            .Select(k => (k.Name, Value: isReference(k.Name) ? RelativePath(k.Value, own) : k.Value))
+            .OrderBy(k => k.Name, StringComparer.OrdinalIgnoreCase);
+        return $"{own}:{InstancePath(parts.Class, [.. keys])}";
+    }
+
+    /// <summary>The path of an instance without its namespace, with all the keys in quotes.</summary>
+    internal static string InstancePath(string className, IReadOnlyList<(string Name, string Value)> keys)
+    {
+        return keys.Count == 0
+            ? $"{className}=@"
+            : className + string.Concat(keys.Select((k, i) =>
+                $"{(k.Name.Length == 0 ? "" : i == 0 ? "." : ",")}{k.Name}=\"{Quote(k.Value)}\""));
+
+        static string Quote(string text) =>
+            text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -91,9 +158,15 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
 
     /// <param name="className">The class.</param>
     /// <param name="properties">The values, of the types above.</param>
-    internal WmiRow(string className, IEnumerable<(string Name, object? Value)> properties)
+    /// <param name="home">Where the object is.</param>
+    /// <param name="path">Its path.</param>
+    internal WmiRow(
+        string className, IEnumerable<(string Name, object? Value)> properties, WmiHome? home = null, string? path = null)
     {
         ClassName = className;
+        ServerName = home?.ServerName;
+        Namespace = home?.Namespace;
+        Path = path;
         foreach (var (name, value) in properties)
         {
             if (_values.TryAdd(name, value))
@@ -103,7 +176,25 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
         }
     }
 
+    /// <summary>The class of the object, which may derive from that of the query.</summary>
     public string ClassName { get; }
+
+    /// <summary>
+    /// The name of the server, as the options of the client have it; null for a row that comes from <c>From</c>.
+    /// </summary>
+    public string? ServerName { get; }
+
+    /// <summary>
+    /// The namespace that the object comes from, such as <c>root\cimv2</c>; null for a row that comes from <c>From</c>.
+    /// </summary>
+    public string? Namespace { get; }
+
+    /// <summary>
+    /// The path of the object, with its namespace: <c>root\cimv2:Win32_Service.Name="W32Time"</c>. Its keys are in quotes, in the
+    /// order of their names. Null for what is not in the namespace (an event, an embedded object, the output of a method), and
+    /// for a row that comes from <c>From</c>.
+    /// </summary>
+    public string? Path { get; }
 
     public int Count => _names.Count;
 
@@ -222,6 +313,16 @@ public sealed class WmiRow : IReadOnlyDictionary<string, object?>
     /// <summary>The embedded instance, or null without value or property.</summary>
     /// <exception cref="InvalidCastException">It is of another type.</exception>
     public WmiRow? GetObject(string name) => (WmiRow?)_values.GetValueOrDefault(name);
+
+    /// <summary>
+    /// The path in a property that is a reference, with its namespace when the row has one; null without value or property.
+    /// </summary>
+    /// <exception cref="InvalidCastException">It is of another type.</exception>
+    public string? GetReference(string name)
+    {
+        var path = (string?)_values.GetValueOrDefault(name);
+        return path is not null && Namespace is { } ns && PathParts.Parse(path) is { Namespace: null } ? $"{ns}:{path}" : path;
+    }
 
     public IEnumerator<KeyValuePair<string, object?>> GetEnumerator() =>
         _names.Select(n => KeyValuePair.Create(n, _values[n])).GetEnumerator();

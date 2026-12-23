@@ -457,6 +457,71 @@ async fn semisynchronous_calls() {
     client.close().await.expect("close");
 }
 
+/// An association, whose keys are references, made by each transport: got, changed, followed and deleted by its path.
+#[cfg(feature = "winrm")]
+async fn links(dcom: &WmiClient, winrm: &mut ironwmi_tokio::WinRmClient) {
+    use ironwmi_tokio::wmio::AssociationQuery;
+
+    let string = |s: &str| CimValue::String(s.into());
+    for name in ["w", r#"a "quoted" \ name"#] {
+        dcom.create_row("IronWmi_Thing", &[("Name", string(name))])
+            .await
+            .expect("create a thing");
+    }
+    let query = r"SELECT Count FROM IronWmi_Thing WHERE Name LIKE 'a %'";
+    let things = winrm.query_rows(query).await.expect("WinRM rows");
+    assert_eq!(things, dcom.query_rows(query).await.expect("DCOM rows"));
+    let part = things[0].path().expect("a path").to_owned();
+    let whole = part.replace(r#"a \"quoted\" \\ name"#, "w");
+    assert_ne!(part, whole);
+    let reference = |path: &str| CimValue::Reference(path.to_owned());
+    let properties = [("Whole", reference(&whole)), ("Part", reference(&part))];
+    let mut results = Vec::new();
+    for is_dcom in [false, true] {
+        let path = if is_dcom {
+            dcom.create_row("IronWmi_Link", &properties).await
+        } else {
+            winrm.create_row("IronWmi_Link", &properties).await
+        };
+        let path = path.expect("create a link");
+        let spare = [("Spare", reference(&whole))];
+        if is_dcom {
+            dcom.update_row(&path, &spare).await.expect("update");
+        } else {
+            winrm.update_row(&path, &spare).await.expect("update");
+        }
+        let row = dcom.get_row(&path).await.expect("get over DCOM");
+        assert_eq!(row.path(), Some(path.as_str()));
+        assert_eq!(row.reference("Spare"), row.reference("Whole"));
+        assert_eq!(row.reference("Part").as_deref(), Some(part.as_str()));
+        assert_eq!(row, winrm.get_row(&path).await.expect("get over WinRM"));
+        for query in [
+            "SELECT * FROM IronWmi_Link".to_owned(),
+            "SELECT Spare FROM IronWmi_Link".to_owned(),
+            AssociationQuery::associators(whole.as_str())
+                .association_class("IronWmi_Link")
+                .result_role("Part")
+                .to_wql()
+                .expect("a query"),
+        ] {
+            let rows = dcom.query_rows(&query).await.expect("DCOM rows");
+            assert_eq!(rows.len(), 1, "{query}");
+            let expected = if query.starts_with("ASSOC") { &part } else { &path };
+            assert_eq!(rows[0].path(), Some(expected.as_str()), "{query}");
+            assert_eq!(rows, winrm.query_rows(&query).await.expect("WinRM rows"), "{query}");
+        }
+        if is_dcom {
+            dcom.delete_row(&path).await.expect("delete");
+        } else {
+            winrm.delete_row(&path).await.expect("delete");
+        }
+        let error = winrm.get_row(&path).await.expect_err("it is gone");
+        assert_eq!(error.cim_status(), ironwmi_tokio::CimStatus::NOT_FOUND, "{error}");
+        results.push(row);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 /// `PutClass` of a static class in a throwaway namespace, an instance of it, then `DeleteClass` and the
 /// deletion of the namespace.
 #[tokio::test(flavor = "multi_thread")]
@@ -486,8 +551,15 @@ async fn class_put_and_delete() {
     let client = WmiClient::connect(&server, credentials, &format!("root\\{namespace}"))
         .await
         .expect("connect test namespace");
+    // As the MOF compiler makes them: WinRM finds no key without them.
+    let to_all = QualifierFlavor::PROPAGATE_TO_INSTANCE | QualifierFlavor::PROPAGATE_TO_DERIVED_CLASS;
+    let key = || Qualifier::flag("key", to_all | QualifierFlavor::NOT_OVERRIDABLE);
+    let kind = |text: &str| {
+        let value = CimValue::String(text.into());
+        Qualifier::new("CIMTYPE", to_all, CimBaseType::String.into(), value)
+    };
     let mut name = Property::new("Name", CimBaseType::String.into(), 0, 0);
-    name.qualifiers.push(Qualifier::flag("key", QualifierFlavor::empty()));
+    name.qualifiers.extend([kind("string"), key()]);
     let count = Property::new("Count", CimBaseType::Uint32.into(), 1, 0);
     let tags = Property::new("Tags", CimType::array_of(CimBaseType::String), 2, 0);
     let mut class = ClassPart {
@@ -545,6 +617,34 @@ async fn class_put_and_delete() {
         let query = "SELECT * FROM IronWmi_Thing";
         let rows = winrm.query_rows(query).await.expect("WinRM rows");
         assert_eq!(rows, client.query_rows(query).await.expect("DCOM rows"));
+        let reference = |name: &str, order, is_key: bool| {
+            let mut property = Property::new(name, CimBaseType::Reference.into(), order, 0);
+            property.qualifiers.push(kind("ref:IronWmi_Thing"));
+            if is_key {
+                property.qualifiers.push(key());
+            }
+            property
+        };
+        let mut class = ClassPart {
+            name: Some("IronWmi_Link".into()),
+            qualifiers: vec![Qualifier::flag("Association", QualifierFlavor::empty())],
+            properties: vec![
+                reference("Whole", 0, true),
+                reference("Part", 1, true),
+                reference("Spare", 2, false),
+            ],
+            ..ClassPart::default()
+        };
+        class.sort_properties();
+        client
+            .put_class(&PutClass::new(ClassType {
+                parent: ClassAndMethods::default(),
+                current: ClassAndMethods { class, methods: vec![] },
+            }))
+            .await
+            .expect("PutClass");
+        links(&client, &mut winrm).await;
+        client.delete_class("IronWmi_Link").await.expect("DeleteClass");
     }
 
     client.delete_class("IronWmi_Thing").await.expect("DeleteClass");

@@ -104,8 +104,8 @@ async fn query_get_call_watch() {
     let mut args = vec!["query", "SELECT Name FROM Win32_Process WHERE Handle = '100'"];
     let (ok, out) = ironwmi(&server, &args).await;
     assert!(ok);
-    // The server gives the object path of a projection too.
-    assert_eq!(out, "Win32_Process.Handle=\"100\"\n  Name = cmd.exe\n");
+    // The server gives the object path and the keys of a projection too.
+    assert_eq!(out, "Win32_Process.Handle=\"100\"\n  Name = cmd.exe\n  Handle = 100\n");
 
     args = vec!["get", r#"Win32_Process.Handle="4""#];
     let (ok, out) = ironwmi(&server, &args).await;

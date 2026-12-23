@@ -191,6 +191,9 @@ public static class WbemFlags
 
     public const int DirectRead = 0x200;
 
+    /// <summary>The objects of a query have what makes their paths, the keys, whatever the properties selected.</summary>
+    public const int EnsureLocatable = 0x100;
+
     public const int Prototype = 0x2;
 
     public const int UseAmendedQualifiers = 0x0002_0000;

@@ -63,6 +63,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             IsStandard = transport.Options.Authentication == WinRmAuthentication.Digest,
         };
         Namespace = ns;
+        Home = new WmiHome(transport.Options.ServerName, ns);
         _classes = new(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -72,12 +73,16 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
         _classes = client._classes;
         _settings = client._settings.Clone();
         Namespace = client.Namespace;
+        Home = client.Home;
         BatchSize = client.BatchSize;
         ContextOptions = options;
     }
 
     /// <summary>The WMI namespace of the queries.</summary>
     public string Namespace { get; }
+
+    /// <summary>Where the objects of this client are.</summary>
+    private WmiHome Home { get; }
 
     /// <summary>The most instances in one response.</summary>
     public uint BatchSize { get; init; } = 100;
@@ -210,32 +215,43 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// The same as <see cref="QueryTypedAsync"/>, with .NET values, and as over DCOM: with embedded objects, and null for each
-    /// property selected that has no value, some of which WinRM leaves out.
+    /// The same as <see cref="QueryTypedAsync"/>, with .NET values, and as over DCOM: with embedded objects, with their path
+    /// and their keys, and null for each property selected that has no value, some of which WinRM leaves out.
     /// </summary>
     public async IAsyncEnumerable<WmiRow> QueryRowsAsync(
         string wql, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var selected = Schema.WqlProperties(wql);
-        await foreach (var instance in QueryAsync(wql, cancellationToken).ConfigureAwait(false))
+        await foreach (var instance in QueryWithReferencesAsync(wql, cancellationToken).ConfigureAwait(false))
         {
-            var className = instance.ClassName ?? Schema.WqlClass(wql)
+            // Selected properties come without their class.
+            var className = instance.ClassName
+                ?? (instance.Reference is { ClassName.Length: > 0 } reference ? reference.ClassName : Schema.WqlClass(wql))
                 ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type the instance with");
-            yield return await RowAsync(className, instance, selected, cancellationToken).ConfigureAwait(false);
+            var path = instance.Reference is { } own ? ObjectPathOf(own) : null;
+            yield return await RowAsync(className, instance, selected, path, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>Recursion bounded by the depth of the XML.</summary>
     private async Task<WmiRow> RowAsync(
-        string className, Instance instance, IReadOnlyList<string>? selected, CancellationToken cancellationToken)
+        string className,
+        Instance instance,
+        IReadOnlyList<string>? selected,
+        string? path,
+        CancellationToken cancellationToken)
     {
         var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
-        return await RowOfAsync(schema, instance, selected, cancellationToken).ConfigureAwait(false);
+        return await RowOfAsync(schema, instance, selected, path, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The values of <paramref name="instance"/> with the types of <paramref name="schema"/>.</summary>
     private async Task<WmiRow> RowOfAsync(
-        ClassSchema schema, Instance instance, IReadOnlyList<string>? selected, CancellationToken cancellationToken)
+        ClassSchema schema,
+        Instance instance,
+        IReadOnlyList<string>? selected,
+        string? path,
+        CancellationToken cancellationToken)
     {
         // As Instance.Get finds them: the first, whatever the case.
         var values = new Dictionary<string, Value>(StringComparer.OrdinalIgnoreCase);
@@ -267,11 +283,12 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             }));
         }
 
-        return new WmiRow(schema.Name, properties);
+        return new WmiRow(schema.Name, properties, Home, path);
 
         Task<WmiRow> EmbeddedAsync(Instance embedded) => RowAsync(
             embedded.ClassName ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type an embedded instance with"),
             embedded,
+            null,
             null,
             cancellationToken);
 
@@ -288,9 +305,13 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
     }
 
     /// <summary>The path that a reference stands for, without the server, nor the namespace when it is this one.</summary>
-    private string PathOf(Reference reference) => WmiRow.RelativePath(
-        WmiRequest.NamespaceOf(reference.ResourceUri) is { } home ? $"{home}:{reference.ToPath()}" : reference.ToPath(),
-        Namespace);
+    private string PathOf(Reference reference) => WmiRow.RelativePath(FullPath(reference), Namespace);
+
+    /// <summary>The path of an object, as rows have it. Those among the keys are in the right form already.</summary>
+    private string? ObjectPathOf(Reference reference) => WmiRow.ObjectPath(FullPath(reference), Namespace, _ => false);
+
+    private static string FullPath(Reference reference) =>
+        reference.Namespace is { } home ? $"{home}:{reference.ToPath()}" : reference.ToPath();
 
     /// <summary>
     /// The instances of <paramref name="className"/> or, with a WQL filter in <paramref name="options"/>, those that it
@@ -460,7 +481,13 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
         string className,
         IReadOnlyList<(string Name, string Value)>? keys,
         IReadOnlyList<(string Name, Value Value)> properties,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        WmiResponse.Instance(await SendAsync(PutRequest(className, keys, properties), cancellationToken).ConfigureAwait(false));
+
+    private Request PutRequest(
+        string className,
+        IReadOnlyList<(string Name, string Value)>? keys,
+        IReadOnlyList<(string Name, Value Value)> properties)
     {
         var uri = Uri(className);
         if (_settings.IsStandard)
@@ -469,8 +496,7 @@ public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
             properties = [.. properties.Where(p => p.Value is not Value.NullValue)];
         }
 
-        var request = Request.Put(uri, keys, CimXml.InstanceXml(className, uri, properties));
-        return WmiResponse.Instance(await SendAsync(request, cancellationToken).ConfigureAwait(false));
+        return Request.Put(uri, keys, CimXml.InstanceXml(className, uri, properties));
     }
 
     /// <summary>Deletes an instance.</summary>

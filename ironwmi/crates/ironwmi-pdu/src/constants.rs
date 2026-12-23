@@ -239,6 +239,8 @@ pub mod flags {
     pub const RETURN_IMMEDIATELY: i32 = 0x10;
     /// An enumerator without `Reset`, which lets the server free returned objects.
     pub const FORWARD_ONLY: i32 = 0x20;
+    /// `ExecQuery`: the objects have what makes their path, the keys included, even when the query selects others.
+    pub const ENSURE_LOCATABLE: i32 = 0x100;
     pub const DIRECT_READ: i32 = 0x200;
     pub const PROTOTYPE: i32 = 0x2;
     pub const USE_AMENDED_QUALIFIERS: i32 = 0x0002_0000;

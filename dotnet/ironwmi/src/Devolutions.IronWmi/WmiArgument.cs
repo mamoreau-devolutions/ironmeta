@@ -40,6 +40,8 @@ internal static class WmiArgument
                 return cim;
             case string text:
                 return new CimValue.String(text);
+            case WmiRow { Path: { } path } when type.Base == CimBaseType.Reference:
+                return new CimValue.Reference(path);
             case IEnumerable items when type.IsArray:
                 var values = new List<CimValue>();
                 foreach (var item in items)
