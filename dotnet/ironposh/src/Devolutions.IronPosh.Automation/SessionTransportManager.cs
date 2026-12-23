@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Management.Automation.Remoting;
 using System.Management.Automation.Remoting.Client;
@@ -14,6 +15,9 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
     private readonly ConcurrentDictionary<Guid, CommandTransportManager> _commands = new();
     private readonly CancellationTokenSource _ending = new();
     private readonly TaskCompletionSource _opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when PowerShell can take the messages that follow the first one.</summary>
+    private readonly TaskCompletionSource _established = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Outbox _outbox;
     private Task _opening = Task.CompletedTask;
     private volatile bool _isClosing;
@@ -60,6 +64,50 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
         }
     }
 
+    /// <summary>PowerShell calls this once the server's first message, with its version, has been dealt with.</summary>
+    protected override void StartReceivingData() => _established.TrySetResult();
+
+    /// <summary>
+    /// Hands the first message of the session to PowerShell, and the others when it is ready for them. It deals with the
+    /// first one on the thread that opens the session, which may still be busy: until then it drops any other message, and
+    /// closes the session.
+    /// </summary>
+    private async Task ReceiveFirstAsync(ReadOnlyMemory<byte> block)
+    {
+        var (end, isWhole) = FirstMessage(block.Span);
+        ProcessReceivedData(block[..end].ToArray(), ClientRemotingDataPriority.Default);
+        if (isWhole)
+        {
+            await _established.Task.ConfigureAwait(false);
+            if (end < block.Length)
+            {
+                ProcessReceivedData(block[end..].ToArray(), ClientRemotingDataPriority.Default);
+            }
+        }
+    }
+
+    /// <summary>Where the first message in a block ends, and whether it does. PowerShell refuses what is not valid.</summary>
+    private static (int End, bool IsWhole) FirstMessage(ReadOnlySpan<byte> block)
+    {
+        for (var end = 0; block.Length - end >= Fragmenter.HeaderSize;)
+        {
+            var header = block[end..];
+            var length = BinaryPrimitives.ReadUInt32BigEndian(header[17..]);
+            if (length > header.Length - Fragmenter.HeaderSize)
+            {
+                break;
+            }
+
+            end += Fragmenter.HeaderSize + (int)length;
+            if ((header[16] & 2) != 0)
+            {
+                return (end, true);
+            }
+        }
+
+        return (block.Length, false);
+    }
+
     /// <summary>Hands out what the server sends, until the session ends.</summary>
     private async Task ReceiveAsync()
     {
@@ -72,6 +120,12 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
                 if (block.PipelineId == Guid.Empty)
                 {
                     _answers.Received(block.Data);
+                    if (!_established.Task.IsCompleted)
+                    {
+                        await ReceiveFirstAsync(block.Data).ConfigureAwait(false);
+                        continue;
+                    }
+
                     ProcessReceivedData(block.Data.ToArray(), ClientRemotingDataPriority.Default);
                 }
                 else if (_commands.TryGetValue(block.PipelineId, out var command))
@@ -164,6 +218,9 @@ internal sealed class SessionTransportManager : BaseClientSessionTransportManage
     private async Task EndAsync()
     {
         _isClosing = true;
+
+        // It may never have come that far, and what the server sends must still be read.
+        _established.TrySetResult();
         try
         {
             using var limit = new CancellationTokenSource(CloseLimit);
