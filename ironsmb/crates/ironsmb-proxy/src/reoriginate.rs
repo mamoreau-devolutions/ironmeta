@@ -585,7 +585,7 @@ impl<F: Filter> CallContext<F> {
                 }
                 return self.outbound(call, body).await;
             }
-            RequestBody::Write(write) => match pipe.writer(&self.outbound, &call.user, &write.data) {
+            RequestBody::Write(write) => match pipe.writer(&self.outbound, &call.user, &write.data)? {
                 Some((service, written)) => {
                     if !written {
                         service.write(&write.data).await?;
@@ -598,6 +598,7 @@ impl<F: Filter> CallContext<F> {
                 let service = match pipe.reader() {
                     Reader::Service(service) => service,
                     Reader::Server => return self.outbound(call, body).await,
+                    Reader::Nobody => return Err(NtStatus::PIPE_BROKEN.into()),
                     Reader::ServerUntilTaken(mut taken) => {
                         // Dropped before `taken`, which cancels it on the server.
                         let request = self.outbound(call, body.clone());
@@ -613,7 +614,7 @@ impl<F: Filter> CallContext<F> {
                 pipe::read_response(service.read(read.length as usize, commit).await?)
             }
             RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::PIPE_TRANSCEIVE => {
-                let Some((service, written)) = pipe.writer(&self.outbound, &call.user, &ioctl.input) else {
+                let Some((service, written)) = pipe.writer(&self.outbound, &call.user, &ioctl.input)? else {
                     return self.outbound(call, body).await;
                 };
                 if !written {

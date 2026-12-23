@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -42,7 +43,8 @@ pub struct PipeOpen {
 /// ([`reoriginate_with_pipes`](crate::reoriginate_with_pipes)).
 pub trait PipeInterceptor: Send + Sync {
     /// Called at most once per open, with the first bytes the client writes (a WRITE, or the input of
-    /// `FSCTL_PIPE_TRANSCEIVE`) and that the filter let through. `None`: the pipe is relayed. Must not block.
+    /// `FSCTL_PIPE_TRANSCEIVE`) and that the filter let through. `None`: the pipe is relayed. Must not block. When it
+    /// panics, nothing goes to the server and the client gets `STATUS_PIPE_BROKEN`.
     fn intercept(&self, open: &PipeOpen, first: &[u8]) -> Option<PipeService>;
 }
 
@@ -127,12 +129,15 @@ enum State {
     Undecided,
     Relayed,
     Taken(Arc<Taken>),
+    /// The interceptor panicked: nobody serves the pipe.
+    Failed,
 }
 
 /// Who answers a READ.
 pub(crate) enum Reader {
     Service(Arc<Taken>),
     Server,
+    Nobody,
     /// The server, until the pipe is taken ([`taken`]).
     ServerUntilTaken(watch::Receiver<bool>),
 }
@@ -173,27 +178,48 @@ impl Pipe {
         match &*lock(&self.state) {
             State::Taken(service) => Reader::Service(Arc::clone(service)),
             State::Relayed => Reader::Server,
+            State::Failed => Reader::Nobody,
             State::Undecided => Reader::ServerUntilTaken(self.taken.subscribe()),
         }
     }
 
-    /// Who gets what the client writes; the first write decides. The `bool` says that the service has `data` already.
-    pub(crate) fn writer(&self, session: &Session, user: &str, data: &[u8]) -> Option<(Arc<Taken>, bool)> {
+    /// Who gets what the client writes, `None` for the server; the first write decides. The `bool` says that the
+    /// service has `data` already.
+    pub(crate) fn writer(
+        &self,
+        session: &Session,
+        user: &str,
+        data: &[u8],
+    ) -> Result<Option<(Arc<Taken>, bool)>, NtStatus> {
         let mut state = lock(&self.state);
         match &*state {
-            State::Taken(service) => return Some((Arc::clone(service), false)),
-            State::Relayed => return None,
+            State::Taken(service) => return Ok(Some((Arc::clone(service), false))),
+            State::Relayed => return Ok(None),
+            State::Failed => return Err(NtStatus::PIPE_BROKEN),
             // Not the first bytes yet.
-            State::Undecided if data.is_empty() => return None,
+            State::Undecided if data.is_empty() => return Ok(None),
             State::Undecided => {}
         }
-        // Also when the interceptor panics.
-        *state = State::Relayed;
         let open = PipeOpen {
             name: self.name.clone(),
             user: user.to_owned(),
         };
-        let service = self.interceptor.intercept(&open, data)?;
+        // The state stays as it is when the interceptor panics, and a call that panics leaves its client waiting.
+        let decision = catch_unwind(AssertUnwindSafe(|| self.interceptor.intercept(&open, data)));
+        let service = match decision {
+            Ok(Some(service)) => service,
+            Ok(None) => {
+                *state = State::Relayed;
+                return Ok(None);
+            }
+            Err(_) => {
+                tracing::error!(name = open.name, "the interceptor of pipes panicked: refusing the pipe");
+                *state = State::Failed;
+                // A READ that waits at the server ends too.
+                self.taken.send_replace(true);
+                return Err(NtStatus::PIPE_BROKEN);
+            }
+        };
         tracing::debug!(name = open.name, "serving a pipe of the client");
         let opened = &self.opened;
         let file = session.lend_file(
@@ -206,7 +232,7 @@ impl Pipe {
         let taken = Arc::new(Taken::start(service, file, data, self.taken.clone()));
         *state = State::Taken(Arc::clone(&taken));
         self.taken.send_replace(true);
-        Some((taken, true))
+        Ok(Some((taken, true)))
     }
 }
 

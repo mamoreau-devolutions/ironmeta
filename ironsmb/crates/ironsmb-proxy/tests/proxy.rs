@@ -1653,6 +1653,7 @@ impl TakeAuth {
 impl PipeInterceptor for TakeAuth {
     fn intercept(&self, open: &PipeOpen, first: &[u8]) -> Option<PipeService> {
         self.asked.lock().unwrap().push((open.clone(), first.to_vec()));
+        assert_ne!(first, b"bad", "the interceptor fails, as the test wants");
         if !first.starts_with(b"auth") {
             return None;
         }
@@ -2046,4 +2047,119 @@ async fn the_filter_comes_before_the_interceptor() {
     drop((tree, disk));
     finish(task).await;
     backend.handle.shutdown().await;
+}
+
+/// A failing interceptor or service breaks its own pipe: nothing goes to the server, the other pipes go on.
+#[tokio::test]
+async fn a_hook_that_fails_breaks_only_its_pipe() {
+    let (backend, server) = pipe_backend().await;
+    let pipes = TakeAuth::new(async |mut client: ClientPipe, server: File| {
+        let first = client.reader.receive().await.unwrap();
+        assert_ne!(first, b"auth, bad", "the service fails, as the test wants");
+        client.writer.send(first).await;
+        mark(client, server).await;
+    });
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, Arc::clone(&pipes));
+    let tree = pipe_client(proxy).await;
+    let (good, relayed) = (open_pipe(&tree).await, open_pipe(&tree).await);
+    good.write_all_at(0, b"auth").await.unwrap();
+    assert_eq!(good.read_at(0, 100).await.unwrap(), b"auth");
+
+    // The interceptor, while a READ waits.
+    let failed = open_pipe(&tree).await;
+    let (read, write) = tokio::join!(failed.read_at(0, 100), async {
+        tokio::time::sleep(A_WHILE).await;
+        failed.write_all_at(0, b"bad").await
+    });
+    assert_eq!(status(&write.unwrap_err()), Some(NtStatus::PIPE_BROKEN));
+    assert_eq!(status(&read.unwrap_err()), Some(NtStatus::PIPE_BROKEN));
+    for data in [&b"plain"[..], b"auth"] {
+        let error = failed.write_all_at(0, data).await.unwrap_err();
+        assert_eq!(status(&error), Some(NtStatus::PIPE_BROKEN), "{error}");
+    }
+    failed.close().await.unwrap();
+
+    // The service.
+    let failed = open_pipe(&tree).await;
+    failed.write_all_at(0, b"auth, bad").await.unwrap();
+    let error = failed.read_at(0, 100).await.unwrap_err();
+    assert_eq!(status(&error), Some(NtStatus::PIPE_BROKEN), "{error}");
+    failed.close().await.unwrap();
+    assert!(server.written.lock().unwrap().is_empty());
+
+    good.write_all_at(0, b"x").await.unwrap();
+    assert_eq!(good.read_at(0, 100).await.unwrap(), b">re:<x");
+    relayed.write_all_at(0, b"plain").await.unwrap();
+    assert_eq!(relayed.read_at(0, 100).await.unwrap(), b"re:plain");
+    drop((good, relayed, tree));
+    finish(task).await;
+    until("the pipes are closed", || server.open.load(Ordering::SeqCst) == 0).await;
+    backend.handle.shutdown().await;
+}
+
+/// Two pipes at once, one taken and one relayed, whose bytes reach the server once and in order, for every dialect,
+/// signed and encrypted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipes_of_signed_and_encrypted_sessions() {
+    for (dialect, encrypt) in [
+        (Dialect::SMB_2_0_2, false),
+        (Dialect::SMB_2_1, false),
+        (Dialect::SMB_3_0_2, false),
+        (Dialect::SMB_3_0_2, true),
+        (Dialect::SMB_3_1_1, false),
+        (Dialect::SMB_3_1_1, true),
+    ] {
+        let (backend, server) = pipe_backend().await;
+        let pipes: Arc<dyn PipeInterceptor> = TakeAuth::new(mark);
+        let config = ClientConfig {
+            require_signing: true,
+            always_sign: true,
+            encryption: if encrypt {
+                ironsmb_tokio::EncryptionMode::Required
+            } else {
+                ironsmb_tokio::EncryptionMode::Disabled
+            },
+            ..patient(ClientConfig::default().with_dialect_range(dialect, dialect))
+        };
+        let (end, client) = tokio::io::duplex(1 << 20);
+        let (stream, outbound) = (backend.connect(), config.clone());
+        let task = tokio::spawn(async move {
+            let outbound = open_session(stream, outbound, SERVER_USER, SERVER_PASSWORD)
+                .await
+                .unwrap();
+            assert_eq!(outbound.is_encrypted(), encrypt);
+            let inbound = inbound().with_signing_required(true).with_encrypted_sessions(encrypt);
+            reoriginate_with_pipes(client, outbound, Arc::new(inbound), AllowAll, pipes)
+                .await
+                .unwrap()
+        });
+        let session = open_session(end, config, PROXY_USER, PROXY_PASSWORD).await.unwrap();
+        assert_eq!(session.is_encrypted(), encrypt);
+        let tree = session.tree_connect("IPC$").await.unwrap();
+        let (taken, relayed) = (open_pipe(&tree).await, open_pipe(&tree).await);
+        let exchange = async |pipe: &File, first: &str, marked: bool| {
+            for i in 0..20 {
+                let data = format!("{first} {i}");
+                pipe.write_all_at(0, data.as_bytes()).await.unwrap();
+                let answer = String::from_utf8(pipe.read_at(0, 100).await.unwrap()).unwrap();
+                let expected = if marked {
+                    format!(">re:<{data}")
+                } else {
+                    format!("re:{data}")
+                };
+                assert_eq!(answer, expected);
+            }
+        };
+        tokio::join!(exchange(&taken, "auth", true), exchange(&relayed, "plain", false));
+        let written = server.written.lock().unwrap().clone();
+        for first in ["<auth", "plain"] {
+            let of_pipe: Vec<&Vec<u8>> = written.iter().filter(|w| w.starts_with(first.as_bytes())).collect();
+            let expected: Vec<Vec<u8>> = (0..20).map(|i| format!("{first} {i}").into_bytes()).collect();
+            assert_eq!(of_pipe, expected.iter().collect::<Vec<_>>());
+        }
+        assert_eq!(written.len(), 40);
+        drop((taken, relayed, tree, session));
+        finish(task).await;
+        backend.handle.shutdown().await;
+    }
 }
