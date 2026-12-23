@@ -206,6 +206,8 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
 
     public bool? IsEncryptionRequested => Usable.IsEncryptionRequested;
 
+    public bool IsDelegated => Usable.IsDelegated;
+
     public SecuritySizes Sizes => Usable.Sizes;
 
     /// <summary>The mechanism, once it can protect messages and as long as nothing has failed.</summary>

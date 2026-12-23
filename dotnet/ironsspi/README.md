@@ -58,6 +58,10 @@ A login with NTLM through Windows may fail with `InvalidToken` when the same pro
 during its first step. The contexts here keep out of each other's way, but cannot do so for another library, such as
 `NegotiateAuthentication`, which has the same user at the same time.
 
+A login through Windows fails when it does not get what was asked for: signing, encryption, the order of the messages and, but for
+NTLM, the proof of the server's identity. Delegation is the domain's to give: `ISecurityContext.IsDelegated` tells whether the
+server got it.
+
 Neither ever takes over from the other. A server is always the port. Together with the DNS lookups on Windows (`dnsapi.dll`), this
 is all that calls native code directly.
 

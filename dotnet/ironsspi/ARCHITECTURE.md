@@ -111,6 +111,8 @@ CredSspClient, CredSspServer    the order of the messages                   Devo
 does SPNEGO itself. `IronSspiSecurityContextFactory` chooses it when `ClientSecurityOptions.ResolveBackend` says so;
 `ManagedSecurityContext`, which does not have it, refuses then.
 
+`ContextFlags` has what Windows is asked for, and checks what it granted after the last step.
+
 The credentials of the current user are those of the thread that creates the context, whoever calls the steps. Those of an account
 are acquired and used as the process, whomever the thread impersonates. `WindowsAccount` shares them between the contexts that have
 the same package, name and password at the same time, and knows the password by a MAC only. Windows may refuse the second step of

@@ -53,6 +53,9 @@ internal abstract class Mechanism : SecurityExchange
     /// <inheritdoc cref="ISecurityContext.IsEncryptionRequested"/>
     internal virtual bool? IsEncryptionRequested => null;
 
+    /// <inheritdoc cref="ISecurityContext.IsDelegated"/>
+    internal virtual bool IsDelegated => false;
+
     internal abstract byte[] GetSessionKey();
 
     /// <inheritdoc cref="ISecurityContext.Seal"/>

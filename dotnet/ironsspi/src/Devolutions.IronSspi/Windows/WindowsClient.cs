@@ -16,19 +16,6 @@ internal sealed class WindowsClient : Mechanism
     private const string KerberosPackage = "Kerberos";
     private const int NtlmTokenLength = 16;
 
-    // What InitializeSecurityContext is asked for (ISC_REQ_), and tells it gave.
-    private const uint Delegate = 0x1;
-    private const uint MutualAuthentication = 0x2;
-    private const uint ReplayDetection = 0x4;
-    private const uint SequenceDetection = 0x8;
-    private const uint Confidentiality = 0x10;
-    private const uint AllocateMemory = 0x100;
-    private const uint DceStyle = 0x200;
-    private const uint Integrity = 0x10000;
-
-    /// <summary>Not to negotiate signatures that nobody asked for: a server may refuse them under TLS.</summary>
-    private const uint NoIntegrity = 0x800000;
-
     /// <summary>The credentials of the current user; null for an account.</summary>
     private readonly SafeCredentialsHandle? _currentUser;
 
@@ -43,6 +30,9 @@ internal sealed class WindowsClient : Mechanism
     private string _packageName = string.Empty;
     private SecuritySizes _sizes;
 
+    /// <summary>What Windows granted, which is final with the last step.</summary>
+    private uint _granted;
+
     /// <summary>The current user is the one of the calling thread, whoever calls the steps.</summary>
     internal WindowsClient(ClientSecurityOptions options)
     {
@@ -50,11 +40,7 @@ internal sealed class WindowsClient : Mechanism
         _targetName = options.TargetName;
         _channelBindings = EncodeBindings(options.ChannelBinding);
         IsConfidential = options.Encrypt;
-        _requirements = AllocateMemory | MutualAuthentication
-            | (options.Delegate ? Delegate : 0)
-            | (options.DceStyle ? DceStyle : 0)
-            | (options.Encrypt ? Confidentiality : 0)
-            | (options.Sign || options.Encrypt ? Integrity | ReplayDetection | SequenceDetection : NoIntegrity);
+        _requirements = ContextFlags.Of(options);
 
         // Without the list, SPNEGO would also try PKU2U and others, for the users of Entra ID.
         var (package, packageList) = options.Package switch
@@ -88,6 +74,8 @@ internal sealed class WindowsClient : Mechanism
     internal override SecuritySizes Sizes => _sizes;
 
     internal override bool IsConfidential { get; }
+
+    internal override bool IsDelegated => (_granted & ContextFlags.Delegate) != 0;
 
     private bool IsNtlm => _packageName == NtlmPackage;
 
@@ -296,7 +284,7 @@ internal sealed class WindowsClient : Mechanism
             token,
             _channelBindings,
             out var output,
-            out var granted);
+            out _granted);
         if (status is WindowsStatus.CompleteNeeded or WindowsStatus.CompleteAndContinue)
         {
             var completion = SecurityPackages.CompleteAuthToken(_context);
@@ -314,17 +302,13 @@ internal sealed class WindowsClient : Mechanism
             throw WindowsStatus.StepFailed(status);
         }
 
-        if ((_requirements & (Integrity | Confidentiality) & ~granted) != 0)
-        {
-            throw new SecurityContextException(SecurityError.Other, "the server does not protect messages as asked");
-        }
-
         _packageName = _package switch
         {
             SecurityPackage.Ntlm => NtlmPackage,
             SecurityPackage.Kerberos => KerberosPackage,
             _ => SecurityPackages.QueryNegotiatedPackage(_context),
         };
+        ContextFlags.CheckGranted(_requirements, _granted, IsNtlm);
         _sizes = SecurityPackages.QuerySizes(_context);
         return new SecurityStep(output, true);
     }

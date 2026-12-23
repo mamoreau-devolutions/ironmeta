@@ -371,6 +371,23 @@ public sealed class KerberosClientTests
         }
     }
 
+    /// <summary>A server that ends without its AP-REP did not prove that it has the key of the service.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    public async Task TheServerHasToProveItself(SecurityPackage package, bool protects)
+    {
+        using var client = Create(new TestKdc(), Options(package, sign: protects, encrypt: protects));
+        Assert.False((await client.StepAsync(default)).IsComplete);
+
+        // Either nothing, or SPNEGO's accept-completed without a token.
+        var end = package == SecurityPackage.Kerberos ? Array.Empty<byte>() : [0xA1, 7, 0x30, 5, 0xA0, 3, 0x0A, 1, 0];
+        await Assert.ThrowsAsync<SecurityContextException>(async () => await client.StepAsync(end));
+        Assert.False(client.IsComplete);
+    }
+
     /// <summary>
     /// A name in another encoding than UTF-8 is refused, but a text that nobody reads hides no error.
     /// </summary>
