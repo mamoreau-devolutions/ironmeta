@@ -15,70 +15,8 @@ internal static class Syntax
     /// <exception cref="FormatException">The keys are malformed.</exception>
     public static (string Class, List<(string Name, string Value)> Keys) ParsePath(string path)
     {
-        // A namespace path ends at the last colon before the keys: key values hold colons too (`DeviceID="C:"`).
-        var equals = path.IndexOf('=', StringComparison.Ordinal);
-        var head = equals < 0 ? path : path[..equals];
-        path = path[(head.LastIndexOf(':') + 1)..];
-        var keys = new List<(string Name, string Value)>();
-        if (path.EndsWith("=@", StringComparison.Ordinal))
-        {
-            return (path[..^2], keys);
-        }
-
-        if (path.Split('.', 2) is not [var className, var rest])
-        {
-            return (path, keys);
-        }
-
-        while (rest.Length > 0)
-        {
-            if (rest.Split('=', 2) is not [var name, var after])
-            {
-                throw new FormatException($"bad key in {path}");
-            }
-
-            string value;
-            if (after.StartsWith('"'))
-            {
-                (value, rest) = Unquote(after) ?? throw new FormatException($"unterminated string in {path}");
-            }
-            else
-            {
-                var end = after.IndexOf(',', StringComparison.Ordinal);
-                (value, rest) = end < 0 ? (after, "") : (after[..end], after[end..]);
-            }
-
-            keys.Add((name.Trim(), value));
-            rest = rest.StartsWith(',') ? rest[1..] : rest;
-        }
-
-        return (className, keys);
-    }
-
-    /// <summary>The quoted string at the start of <paramref name="text"/>, and what follows; null without its end.</summary>
-    private static (string Value, string Remainder)? Unquote(string text)
-    {
-        var value = new StringBuilder();
-        for (var i = 1; i < text.Length; i++)
-        {
-            switch (text[i])
-            {
-                case '"':
-                    return (value.ToString(), text[(i + 1)..]);
-                case '\\':
-                    if (++i < text.Length)
-                    {
-                        value.Append(text[i]);
-                    }
-
-                    break;
-                default:
-                    value.Append(text[i]);
-                    break;
-            }
-        }
-
-        return null;
+        var parts = PathParts.Parse(path) ?? throw new FormatException($"{path} is not an object path");
+        return (parts.Class, [.. parts.Keys]);
     }
 
     /// <summary>

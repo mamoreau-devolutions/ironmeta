@@ -11,6 +11,7 @@ mod jobs;
 mod object;
 mod refresher;
 mod row;
+mod rows;
 mod scope;
 
 pub use admin::{Hive, Registry, RegistryValue, Shutdown};

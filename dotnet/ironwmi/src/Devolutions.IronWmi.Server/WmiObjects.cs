@@ -185,8 +185,8 @@ internal sealed class WmiObjects(Repository repository, string ns)
     /// <exception cref="WbemFailure">The path is invalid.</exception>
     public (string Class, List<(string Name, string Value)> Selectors) ParsePath(string path)
     {
-        var (className, selectors) = AssociationQuery.ParseObjectPath(path)
-            ?? throw new WbemFailure(WbemStatus.InvalidObjectPath);
+        var (_, className, keys) = PathParts.Parse(path) ?? throw new WbemFailure(WbemStatus.InvalidObjectPath);
+        List<(string Name, string Value)> selectors = [.. keys];
         if (selectors is [("", var value)] && repository.Keys(ns, className) is [var key])
         {
             selectors = [(key, value)];
@@ -196,7 +196,7 @@ internal sealed class WmiObjects(Repository repository, string ns)
     }
 
     /// <summary>The class of a path, which may also be its name only.</summary>
-    public static string ClassOfPath(string path) => AssociationQuery.ParseObjectPath(path)?.Class ?? path;
+    public static string ClassOfPath(string path) => PathParts.Parse(path)?.Class ?? path;
 
     /// <summary>The instance at a path.</summary>
     /// <exception cref="WbemFailure">There is none, or several.</exception>
@@ -215,7 +215,7 @@ internal sealed class WmiObjects(Repository repository, string ns)
 
     /// <summary>Whether a path is that of an instance, not of a class.</summary>
     public static bool IsInstancePath(string path) => path.AsSpan().IndexOfAny('.', '=') >= 0
-        && (AssociationQuery.ParseObjectPath(path) is not { Selectors.Count: 0 } || path.Contains('='));
+        && (PathParts.Parse(path) is not { Keys.Count: 0 } || path.Contains('='));
 
     /// <summary>An instance that a client sent, for the repository.</summary>
     /// <exception cref="WbemFailure">There is none, or it is not an instance.</exception>

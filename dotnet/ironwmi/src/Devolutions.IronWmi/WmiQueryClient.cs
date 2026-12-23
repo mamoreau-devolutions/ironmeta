@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronWmi.Pdu;
 using Devolutions.IronWmi.WinRm;
+using Devolutions.IronWmi.Wmio;
+using Devolutions.IronWmi.WsCim;
 
 namespace Devolutions.IronWmi;
 
@@ -13,10 +16,13 @@ public enum WmiTransport
 }
 
 /// <summary>
-/// Runs queries over WinRM or, when the server does not have it, over DCOM. The rows are the same by both. Its members can be
-/// used at the same time.
+/// Queries, method calls and changes over WinRM or, when the server does not have it, over DCOM. The rows are the same by both.
+/// Its members can be used at the same time.
 /// </summary>
 /// <remarks>
+/// A path is <c>Win32_Service.Name="W32Time"</c>, or <c>root\other:Class.Key="value"</c> for an object of another namespace than
+/// that of the options of DCOM; a server in it is left out. WinRM does not find an object that has a reference as a key.
+/// <para/>
 /// A query that selects some properties of a class with derived ones says which class each object is of over DCOM only:
 /// <see cref="WmiRow.ClassName"/> is that of the query over WinRM.
 /// </remarks>
@@ -28,7 +34,14 @@ public sealed class WmiQueryClient : IAsyncDisposable
     private readonly Dictionary<string, WmiClient> _dcomClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _connecting = new(1);
 
+    /// <summary>The client that has the connections, when it is not this one.</summary>
+    private readonly WmiQueryClient? _owner;
+    private readonly WbemContext? _context;
+
     private WmiQueryClient(WinRmTransport? winRm, WmiClientOptions dcom) => (_winRm, _dcom) = (winRm, dcom);
+
+    private WmiQueryClient(WmiQueryClient other, WbemContext? context)
+        : this(other._winRm, other._dcom) => (_owner, _context) = (other._owner ?? other, context);
 
     /// <summary>The transport that the server has: the same for all queries.</summary>
     public WmiTransport Transport => _winRm is null ? WmiTransport.Dcom : WmiTransport.WinRm;
@@ -103,18 +116,96 @@ public sealed class WmiQueryClient : IAsyncDisposable
     public async IAsyncEnumerable<WmiRow> QueryAsync(
         string wql, string? ns = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        ns = (ns ?? _dcom.Namespace).Replace('/', '\\');
-        var rows = _winRm is { } transport
-            ? _winRmClients.GetOrAdd(ns, n => new WinRmClient(transport, n)).QueryRowsAsync(wql, cancellationToken)
-            : (await GetDcomAsync(ns, cancellationToken).ConfigureAwait(false)).QueryRowsAsync(wql, cancellationToken);
+        var (winRm, dcom) = await ClientAsync(ns, cancellationToken).ConfigureAwait(false);
+        var rows = winRm?.QueryRowsAsync(wql, cancellationToken) ?? dcom!.QueryRowsAsync(wql, cancellationToken);
         await foreach (var row in rows.ConfigureAwait(false))
         {
             yield return row;
         }
     }
 
+    /// <summary>The objects associated with the one at a path.</summary>
+    /// <param name="path">The path.</param>
+    /// <param name="filter">Which ones; all by default.</param>
+    /// <param name="cancellationToken">Ends the query.</param>
+    /// <exception cref="ArgumentException">A condition of the filter is not a name.</exception>
+    public IAsyncEnumerable<WmiRow> AssociatorsAsync(
+        string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        AssociatedAsync(AssociationKind.Associators, path, filter, cancellationToken);
+
+    /// <summary>The associations that refer to the object at a path.</summary>
+    /// <param name="path">The path.</param>
+    /// <param name="filter">Which ones, by <c>ResultClass</c> and <c>Role</c>; all by default.</param>
+    /// <param name="cancellationToken">Ends the query.</param>
+    /// <exception cref="ArgumentException">A condition of the filter is not a name.</exception>
+    public IAsyncEnumerable<WmiRow> ReferencesAsync(
+        string path, AssociationFilter? filter = null, CancellationToken cancellationToken = default) =>
+        AssociatedAsync(AssociationKind.References, path, filter, cancellationToken);
+
+    /// <inheritdoc cref="WmiClient.GetRowAsync"/>
+    public async Task<WmiRow> GetAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(path, cancellationToken).ConfigureAwait(false);
+        return await (winRm?.GetRowAsync(path, cancellationToken) ?? dcom!.GetRowAsync(path, cancellationToken))
+            .ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WmiClient.InvokeRowAsync"/>
+    public async Task<WmiRow> InvokeAsync(
+        string path,
+        string method,
+        IReadOnlyList<(string Name, object? Value)>? arguments = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(path, cancellationToken).ConfigureAwait(false);
+        return await (winRm?.InvokeRowAsync(path, method, arguments, cancellationToken)
+            ?? dcom!.InvokeRowAsync(path, method, arguments, cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WmiClient.CreateRowAsync"/>
+    public async Task<string> CreateAsync(
+        string className,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(className, cancellationToken).ConfigureAwait(false);
+        return await (winRm?.CreateRowAsync(className, properties, cancellationToken)
+            ?? dcom!.CreateRowAsync(className, properties, cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WmiClient.UpdateRowAsync"/>
+    public async Task UpdateAsync(
+        string path,
+        IReadOnlyList<(string Name, object? Value)> properties,
+        CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(path, cancellationToken).ConfigureAwait(false);
+        await (winRm?.UpdateRowAsync(path, properties, cancellationToken)
+            ?? dcom!.UpdateRowAsync(path, properties, cancellationToken)).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes the object at a path.</summary>
+    /// <exception cref="ArgumentException">The path is that of a class, or not valid.</exception>
+    public async Task DeleteAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var (winRm, dcom) = await ClientOfAsync(path, cancellationToken).ConfigureAwait(false);
+        await (winRm?.DeleteRowAsync(path, cancellationToken) ?? dcom!.DeleteRowAsync(path, cancellationToken))
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// This client with a WMI context, or none: for one call, say, whose provider takes options. It shares this client's
+    /// connections, and ends with it: it need not be disposed.
+    /// </summary>
+    public WmiQueryClient WithContext(WbemContext? context) => new(this, context);
+
     public async ValueTask DisposeAsync()
     {
+        if (_owner is not null)
+        {
+            return;
+        }
+
         foreach (var client in _dcomClients.Values)
         {
             await client.DisposeAsync().ConfigureAwait(false);
@@ -126,6 +217,37 @@ public sealed class WmiQueryClient : IAsyncDisposable
         }
 
         _connecting.Dispose();
+    }
+
+    private async IAsyncEnumerable<WmiRow> AssociatedAsync(
+        AssociationKind kind,
+        string path,
+        AssociationFilter? filter,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var wql = AssociationQuery.Create(kind, PathParts.Relative(path), filter);
+        await foreach (var row in QueryAsync(wql, PathParts.Parse(path)?.Namespace, cancellationToken).ConfigureAwait(false))
+        {
+            yield return row;
+        }
+    }
+
+    private Task<(WinRmClient? WinRm, WmiClient? Dcom)> ClientOfAsync(string path, CancellationToken cancellationToken) =>
+        ClientAsync(PathParts.Parse(path)?.Namespace, cancellationToken);
+
+    /// <summary>The client of a namespace, one of the two: that of the options of DCOM by default.</summary>
+    private async Task<(WinRmClient? WinRm, WmiClient? Dcom)> ClientAsync(string? ns, CancellationToken cancellationToken)
+    {
+        ns = (ns ?? _dcom.Namespace).Replace('/', '\\');
+        var owner = _owner ?? this;
+        if (_winRm is { } transport)
+        {
+            var winRm = owner._winRmClients.GetOrAdd(ns, n => new WinRmClient(transport, n));
+            return (_context is null ? winRm : winRm.WithContext(_context), null);
+        }
+
+        var dcom = await owner.GetDcomAsync(ns, cancellationToken).ConfigureAwait(false);
+        return (null, _context is null ? dcom : dcom.WithContext(_context));
     }
 
     private async Task<WmiClient> GetDcomAsync(string ns, CancellationToken cancellationToken)

@@ -73,6 +73,99 @@ impl ObjectPath {
     }
 }
 
+/// The parts of an object path, with the key values as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathParts {
+    /// The namespace, such as `root\cimv2`; `None` when the path has none. The server of a path is left out.
+    pub namespace: Option<String>,
+    pub class: String,
+    /// Empty for a class, and for the instance of a singleton class. A key written without its name has an empty one.
+    pub keys: Vec<(String, String)>,
+}
+
+impl PathParts {
+    /// Reads `[[\\server\]namespace:]Class.Key="value",Key2=2`, `Class="value"` (the only key, without its name), `Class=@`
+    /// (a singleton) or `Class`. Single quotes do as well. `None` when it is not valid.
+    pub fn parse(path: &str) -> Option<Self> {
+        let (home, relative) = split_namespace(path)?;
+        let namespace = home
+            .map(|home| home.replace('/', "\\"))
+            .and_then(|home| match home.strip_prefix("\\\\") {
+                Some(rest) => rest.split_once('\\').map(|(_, namespace)| namespace.to_owned()),
+                None => Some(home),
+            });
+        let (class, keys) = parse_relative(relative)?;
+        Some(Self { namespace, class, keys })
+    }
+
+    /// The part of a path that follows the server and the namespace, as it is written.
+    pub fn relative(path: &str) -> &str {
+        split_namespace(path).map_or(path, |(_, relative)| relative)
+    }
+}
+
+/// What comes before the colon that ends the namespace, if there is one, and the rest.
+fn split_namespace(path: &str) -> Option<(Option<&str>, &str)> {
+    let path = path.trim();
+    if path.starts_with(['\\', '/']) {
+        return path.split_once(':').map(|(home, relative)| (Some(home), relative));
+    }
+    // The namespace ends at the first `:` before any key.
+    Some(match path.split_once(':') {
+        Some((home, relative)) if !home.contains(['.', '=']) => (Some(home), relative),
+        _ => (None, path),
+    })
+}
+
+/// The class and the keys of a path without namespace.
+fn parse_relative(path: &str) -> Option<(String, Vec<(String, String)>)> {
+    let Some(i) = path.find(['.', '=']) else {
+        return (!path.is_empty()).then(|| (path.to_owned(), Vec::new()));
+    };
+    let (class, mut keys) = path.split_at_checked(i)?;
+    let class = class.trim().to_owned();
+    if keys.trim() == "=@" {
+        return Some((class, Vec::new()));
+    }
+    let mut selectors = Vec::new();
+    while !keys.is_empty() {
+        // `.Name=` (first key), `,Name=`, or `=` for a single unnamed key.
+        let name = if let Some(rest) = keys.strip_prefix('=') {
+            keys = rest;
+            String::new()
+        } else {
+            let rest = keys.strip_prefix(['.', ','])?;
+            let (name, rest) = rest.split_once('=')?;
+            keys = rest;
+            name.trim().to_owned()
+        };
+        let quote = keys.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let value = if let Some((quote, rest)) = quote.and_then(|q| Some((q, keys.strip_prefix(q)?))) {
+            let mut value = String::new();
+            let mut chars = rest.char_indices();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                match c {
+                    '\\' => value.push(chars.next()?.1),
+                    c if c == quote => {
+                        end = Some(i + 1);
+                        break;
+                    }
+                    c => value.push(c),
+                }
+            }
+            keys = rest.get(end?..)?;
+            value
+        } else {
+            let (value, rest) = keys.split_at_checked(keys.find(',').unwrap_or(keys.len()))?;
+            keys = rest;
+            value.trim().to_owned()
+        };
+        selectors.push((name, value));
+    }
+    Some((class, selectors))
+}
+
 /// The class of an object path: `Win32_Process` for `Win32_Process.Handle="4"`, `Win32_OS=@`,
 /// `\\server\root\cimv2:Win32_Process.Handle="4"` or the class path `Win32_Process`; `None` for an empty path.
 pub fn path_class(path: &str) -> Option<&str> {
@@ -448,6 +541,28 @@ mod tests {
                 .to_path()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parts() {
+        let parts = |path| PathParts::parse(path).map(|p| (p.namespace.unwrap_or_default(), p.class, p.keys));
+        let of = |namespace: &str, class: &str, keys: &[(&str, &str)]| {
+            let keys = keys.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
+            Some((namespace.to_owned(), class.to_owned(), keys))
+        };
+        assert_eq!(parts("A"), of("", "A", &[]));
+        assert_eq!(parts("A=@"), of("", "A", &[]));
+        assert_eq!(parts(r#"A="C:""#), of("", "A", &[("", "C:")]));
+        assert_eq!(
+            parts(r#"\\.\root\cimv2:A.K='C:\\',L=2"#),
+            of(r"root\cimv2", "A", &[("K", r"C:\"), ("L", "2")])
+        );
+        assert_eq!(parts("root/other:A.K=1"), of(r"root\other", "A", &[("K", "1")]));
+        for path in ["", r"\\server\root", "A.K", r#"A.K="open"#] {
+            assert_eq!(parts(path), None, "{path}");
+        }
+        assert_eq!(PathParts::relative(r#"//HOST/root/cimv2:A.K="C:""#), r#"A.K="C:""#);
+        assert_eq!(PathParts::relative(r#"A.K="C:""#), r#"A.K="C:""#);
     }
 
     #[test]

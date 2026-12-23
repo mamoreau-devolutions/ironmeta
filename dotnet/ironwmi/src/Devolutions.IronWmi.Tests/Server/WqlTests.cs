@@ -158,9 +158,5 @@ public class WqlTests
         {
             Assert.Null(AssociationQuery.Parse(invalid));
         }
-
-        var path = AssociationQuery.ParseObjectPath("Win32_Process=\"4\"")!.Value;
-        Assert.Equal("Win32_Process", path.Class);
-        Assert.Equal([("", "4")], path.Selectors);
     }
 }

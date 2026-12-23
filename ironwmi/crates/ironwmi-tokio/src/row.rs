@@ -121,7 +121,7 @@ fn scalar(value: &CimValue, namespace: &str) -> CimValue {
 }
 
 /// An object path without the server, nor the namespace when it is `namespace`, and with its keys in quotes.
-fn relative_path(path: &str, namespace: &str) -> String {
+pub(crate) fn relative_path(path: &str, namespace: &str) -> String {
     // Key values follow the first `=`; a namespace path ends at the last colon before them.
     let head = path.split('=').next().unwrap_or_default();
     let (home, relative) = match head.rfind(':').and_then(|colon| path.split_at_checked(colon)) {

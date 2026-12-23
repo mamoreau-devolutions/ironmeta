@@ -1,4 +1,4 @@
-using System.Text;
+using Devolutions.IronWmi.Wmio;
 using Devolutions.IronWmi.WsCim;
 
 namespace Devolutions.IronWmi.Server;
@@ -52,7 +52,7 @@ internal sealed record AssociationQuery
         rest = rest[2..].TrimStart();
         if (!rest.StartsWith('{')
             || PathEnd(rest) is not { } end
-            || ParseObjectPath(rest[1..end]) is not { } path
+            || PathParts.Parse(rest[1..end]) is not { } path
             || Wql.Tokenize(rest[(end + 1)..]) is not { } tokens)
         {
             return null;
@@ -62,7 +62,7 @@ internal sealed record AssociationQuery
         {
             IsAssociators = isAssociators,
             Class = path.Class,
-            Selectors = path.Selectors,
+            Selectors = [.. path.Keys],
         };
         if (tokens.Count == 0)
         {
@@ -102,82 +102,6 @@ internal sealed record AssociationQuery
         }
 
         return query;
-    }
-
-    /// <summary>
-    /// Reads an object path: <c>[\\server\namespace:]Class.Key="value",Key2=2</c>, <c>Class="value"</c> (a key without its
-    /// name, given with an empty one), <c>Class=@</c> or <c>Class</c>. Single quotes do as well. Null when invalid.
-    /// </summary>
-    public static (string Class, List<(string Name, string Value)> Selectors)? ParseObjectPath(string path)
-    {
-        path = path.Trim();
-
-        // The namespace ends at the first colon before any key.
-        var mark = path.AsSpan().IndexOfAny(':', '.', '=');
-        if (path.StartsWith('\\') || path.StartsWith('/'))
-        {
-            var colon = path.IndexOf(':', StringComparison.Ordinal);
-            if (colon < 0)
-            {
-                return null;
-            }
-
-            path = path[(colon + 1)..];
-        }
-        else if (mark >= 0 && path[mark] == ':')
-        {
-            path = path[(mark + 1)..];
-        }
-
-        mark = path.AsSpan().IndexOfAny('.', '=');
-        if (mark < 0)
-        {
-            return path.Length == 0 ? null : (path, []);
-        }
-
-        var className = path[..mark].Trim();
-        if (path.AsSpan(mark).Trim() is "=@")
-        {
-            return (className, []);
-        }
-
-        var selectors = new List<(string Name, string Value)>();
-        var position = mark;
-        while (position < path.Length)
-        {
-            var name = string.Empty;
-            if (path[position] != '=')
-            {
-                var equal = path.IndexOf('=', position);
-                if (path[position] is not ('.' or ',') || equal < 0)
-                {
-                    return null;
-                }
-
-                name = path[(position + 1)..equal].Trim();
-                position = equal;
-            }
-
-            position++;
-            if (position < path.Length && path[position] is '"' or '\'')
-            {
-                if (ReadQuoted(path, ref position) is not { } value)
-                {
-                    return null;
-                }
-
-                selectors.Add((name, value));
-            }
-            else
-            {
-                var comma = path.IndexOf(',', position);
-                var end = comma < 0 ? path.Length : comma;
-                selectors.Add((name, path[position..end].Trim()));
-                position = end;
-            }
-        }
-
-        return (className, selectors);
     }
 
     /// <summary>The instances that the query selects.</summary>
@@ -276,30 +200,6 @@ internal sealed record AssociationQuery
                 default:
                     break;
             }
-        }
-
-        return null;
-    }
-
-    /// <summary>Reads a quoted value, with its escapes, and moves past it.</summary>
-    private static string? ReadQuoted(string text, ref int position)
-    {
-        var quote = text[position];
-        var value = new StringBuilder();
-        for (var i = position + 1; i < text.Length; i++)
-        {
-            if (text[i] == quote)
-            {
-                position = i + 1;
-                return value.ToString();
-            }
-
-            if (text[i] == '\\' && ++i == text.Length)
-            {
-                break;
-            }
-
-            value.Append(text[i]);
         }
 
         return null;

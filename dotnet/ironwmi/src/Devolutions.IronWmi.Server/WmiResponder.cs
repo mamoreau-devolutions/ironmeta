@@ -161,7 +161,7 @@ public sealed class WmiResponder : IWinRmSession
         var instance = request.BodyInstance() ?? throw Faults.Invalid("empty Create");
         instance.ClassName = className;
         var selectors = _repository.Create(ns, instance)
-            ?? throw Faults.Sender("w:AlreadyExists", "an instance with these keys exists");
+            ?? throw Faults.Sender("w:AlreadyExists", "an instance with these keys exists", 0x8033_8033);
         var reference = new Reference
         {
             Address = Ns.Anonymous,

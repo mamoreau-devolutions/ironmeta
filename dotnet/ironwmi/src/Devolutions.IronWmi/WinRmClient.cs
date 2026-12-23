@@ -18,7 +18,7 @@ namespace Devolutions.IronWmi;
 /// A SOAP fault is a <see cref="WsManFaultException"/>. The other failures are those of
 /// <see cref="WinRmTransport.SendAsync"/>.
 /// </remarks>
-public sealed class WinRmClient : IAsyncDisposable, IDisposable
+public sealed partial class WinRmClient : IAsyncDisposable, IDisposable
 {
     /// <summary>What a request waits for on top of the operation timeout that the server applies.</summary>
     private static readonly TimeSpan TimeoutMargin = TimeSpan.FromSeconds(30);
@@ -229,6 +229,14 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
     private async Task<WmiRow> RowAsync(
         string className, Instance instance, IReadOnlyList<string>? selected, CancellationToken cancellationToken)
     {
+        var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
+        return await RowOfAsync(schema, instance, selected, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The values of <paramref name="instance"/> with the types of <paramref name="schema"/>.</summary>
+    private async Task<WmiRow> RowOfAsync(
+        ClassSchema schema, Instance instance, IReadOnlyList<string>? selected, CancellationToken cancellationToken)
+    {
         // As Instance.Get finds them: the first, whatever the case.
         var values = new Dictionary<string, Value>(StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in instance.Properties)
@@ -236,7 +244,6 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
             values.TryAdd(name, value);
         }
 
-        var schema = await GetClassAsync(className, cancellationToken).ConfigureAwait(false);
         var properties = new List<(string, object?)>(schema.Properties.Count);
         foreach (var property in schema.Properties)
         {
@@ -262,10 +269,6 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
 
         return new WmiRow(schema.Name, properties);
 
-        string PathOf(Reference reference) => WmiRow.RelativePath(
-            WmiRequest.NamespaceOf(reference.ResourceUri) is { } home ? $"{home}:{reference.ToPath()}" : reference.ToPath(),
-            Namespace);
-
         Task<WmiRow> EmbeddedAsync(Instance embedded) => RowAsync(
             embedded.ClassName ?? throw new WsManException(WsManErrorKind.Protocol, "no class to type an embedded instance with"),
             embedded,
@@ -283,6 +286,11 @@ public sealed class WinRmClient : IAsyncDisposable, IDisposable
             return rows;
         }
     }
+
+    /// <summary>The path that a reference stands for, without the server, nor the namespace when it is this one.</summary>
+    private string PathOf(Reference reference) => WmiRow.RelativePath(
+        WmiRequest.NamespaceOf(reference.ResourceUri) is { } home ? $"{home}:{reference.ToPath()}" : reference.ToPath(),
+        Namespace);
 
     /// <summary>
     /// The instances of <paramref name="className"/> or, with a WQL filter in <paramref name="options"/>, those that it

@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use ironmsrpc_tokio::dcom::DcomClient;
 use ironwmi_connector::Login;
-use ironwmi_pdu::hresult;
+use ironwmi_pdu::{WbemContext, hresult};
+use ironwmi_wmio::{AssociationQuery, CimValue, PathParts};
 
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
 use crate::object::Timeouts;
 use crate::row::Row;
+use crate::scope::{Contextual, WithContext};
 use crate::winrm::{WinRmClient, WinRmConnector};
 
 /// What a [`WmiQueryClient`] goes through.
@@ -19,14 +21,21 @@ pub enum WmiTransport {
     Dcom,
 }
 
-/// Runs queries over WinRM or, when the server does not have it, over DCOM. The rows are the same by both.
+/// Queries, method calls and changes over WinRM or, when the server does not have it, over DCOM. The rows are the same by both.
 ///
 /// The transport is chosen once, by [`WmiQueryClient::connect`]. Each namespace has its connection over WinRM, and its login
 /// over DCOM.
 #[derive(Debug)]
 pub struct WmiQueryClient {
     namespace: String,
+    context: Option<WbemContext>,
     clients: Clients,
+}
+
+/// The client of a call, with its context.
+enum Client<'a> {
+    WinRm(WithContext<'a, WinRmClient>),
+    Dcom(WithContext<'a, WmiClient>),
 }
 
 #[derive(Debug)]
@@ -76,7 +85,11 @@ impl WmiQueryClient {
             }
             Err(error) => return Err(error),
         };
-        Ok(Self { namespace, clients })
+        Ok(Self {
+            namespace,
+            context: None,
+            clients,
+        })
     }
 
     /// Whether the server has no WinRM: it cannot be reached there, drops the connection, does not offer the authentication,
@@ -115,7 +128,85 @@ impl WmiQueryClient {
 
     /// The objects that a WQL query gives in another namespace, such as `root\\microsoftdns`.
     pub async fn query_in(&mut self, namespace: &str, wql: &str) -> Result<Vec<Row>> {
-        let namespace = namespace.replace('/', "\\");
+        match self.client(Some(namespace)).await? {
+            Client::WinRm(mut client) => client.query_rows(wql).await,
+            Client::Dcom(client) => client.query_rows(wql).await,
+        }
+    }
+
+    /// The object at `path`: `Win32_Service.Name="W32Time"`, or `root\\other:Class.Key="value"` for one of another namespace,
+    /// here and in all the other calls. A server in the path is left out.
+    pub async fn get(&mut self, path: &str) -> Result<Row> {
+        match self.client_of(path).await? {
+            Client::WinRm(mut client) => client.get_row(path).await,
+            Client::Dcom(client) => client.get_row(path).await,
+        }
+    }
+
+    /// Calls `method` on the object, or for a static method the class, at `path`. The row returned has its output parameters,
+    /// `ReturnValue` included.
+    ///
+    /// The arguments get the types that the method declares: any integer does for an integer that holds it, and a string for a
+    /// date-time (in the DMTF form) or a reference. [`CimValue::Null`] is an argument without value.
+    pub async fn invoke(&mut self, path: &str, method: &str, arguments: &[(&str, CimValue)]) -> Result<Row> {
+        match self.client_of(path).await? {
+            Client::WinRm(mut client) => client.invoke_row(path, method, arguments).await,
+            Client::Dcom(client) => client.invoke_row(path, method, arguments).await,
+        }
+    }
+
+    /// The objects associated with another, or the associations that refer to it.
+    pub async fn query_associations(&mut self, query: &AssociationQuery) -> Result<Vec<Row>> {
+        let relative = query.clone().with_path(PathParts::relative(query.path()));
+        let wql = relative.to_wql().ok_or_else(|| {
+            let reason = "a condition of the association query is not a name";
+            Error::Wmi(ironwmi_connector::Error::Protocol(reason.to_owned()))
+        })?;
+        match self.client_of(query.path()).await? {
+            Client::WinRm(mut client) => client.query_rows(&wql).await,
+            Client::Dcom(client) => client.query_rows(&wql).await,
+        }
+    }
+
+    /// Creates an instance of `class` with `properties`, typed as the arguments of [`WmiQueryClient::invoke`], and returns its
+    /// path, without its namespace.
+    pub async fn create(&mut self, class: &str, properties: &[(&str, CimValue)]) -> Result<String> {
+        match self.client_of(class).await? {
+            Client::WinRm(mut client) => client.create_row(class, properties).await,
+            Client::Dcom(client) => client.create_row(class, properties).await,
+        }
+    }
+
+    /// Gives `properties` new values in the object at `path`, typed as the arguments of [`WmiQueryClient::invoke`].
+    pub async fn update(&mut self, path: &str, properties: &[(&str, CimValue)]) -> Result<()> {
+        match self.client_of(path).await? {
+            Client::WinRm(mut client) => client.update_row(path, properties).await,
+            Client::Dcom(client) => client.update_row(path, properties).await,
+        }
+    }
+
+    /// Deletes the object at `path`.
+    pub async fn delete(&mut self, path: &str) -> Result<()> {
+        match self.client_of(path).await? {
+            Client::WinRm(mut client) => client.delete_row(path).await,
+            Client::Dcom(client) => client.delete_row(path).await,
+        }
+    }
+
+    /// This client with a WMI context, for the calls made through what it returns:
+    /// `client.with_context(Some(context)).invoke(...)`. It has its own again once that is dropped.
+    pub fn with_context(&mut self, context: Option<WbemContext>) -> WithContext<'_, Self> {
+        WithContext::new(self, context)
+    }
+
+    async fn client_of(&mut self, path: &str) -> Result<Client<'_>> {
+        let namespace = PathParts::parse(path).and_then(|parts| parts.namespace);
+        self.client(namespace.as_deref()).await
+    }
+
+    /// The client of a namespace, connected by the first call that needs it; that of the queries that name none by default.
+    async fn client(&mut self, namespace: Option<&str>) -> Result<Client<'_>> {
+        let namespace = namespace.unwrap_or(&self.namespace).replace('/', "\\");
         let key = key(&namespace);
         match &mut self.clients {
             Clients::WinRm { connector, clients } => {
@@ -124,7 +215,7 @@ impl WmiQueryClient {
                     clients.insert(key.clone(), client);
                 }
                 match clients.get_mut(&key) {
-                    Some(client) => client.query_rows(wql).await,
+                    Some(client) => Ok(Client::WinRm(client.with_context(self.context.as_ref()))),
                     None => unreachable!("connected above"),
                 }
             }
@@ -138,8 +229,8 @@ impl WmiQueryClient {
                     let client = WmiClient::connect_with_timeouts(dcom.clone(), login, *timeouts).await?;
                     clients.insert(key.clone(), client);
                 }
-                match clients.get(&key) {
-                    Some(client) => client.query_rows(wql).await,
+                match clients.get_mut(&key) {
+                    Some(client) => Ok(Client::Dcom(client.with_context(self.context.clone()))),
                     None => unreachable!("connected above"),
                 }
             }
@@ -161,6 +252,14 @@ impl WmiQueryClient {
             }
         }
         Ok(())
+    }
+}
+
+impl Contextual for WmiQueryClient {
+    type Context = Option<WbemContext>;
+
+    fn swap_context(&mut self, context: Self::Context) -> Self::Context {
+        std::mem::replace(&mut self.context, context)
     }
 }
 

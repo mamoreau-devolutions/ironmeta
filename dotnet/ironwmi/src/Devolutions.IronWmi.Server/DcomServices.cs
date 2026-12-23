@@ -325,6 +325,12 @@ internal sealed class ServicesObject(DcomContext context, string ns, int generat
     private Outcome.Done DeleteInstance(string path)
     {
         var (className, selectors) = new WmiObjects(_repository, ns).ParsePath(path);
+        if (!WmiObjects.IsInstancePath(path))
+        {
+            // Every instance of the class would match.
+            throw new WbemFailure(WbemStatus.InvalidObjectPath);
+        }
+
         try
         {
             return _repository.Remove(ns, className, selectors)

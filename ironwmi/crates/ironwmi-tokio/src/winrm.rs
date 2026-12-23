@@ -1137,9 +1137,24 @@ impl WinRmClient {
     }
 
     /// Recursion bounded by the depth of the XML.
-    async fn row(&mut self, class: Option<&str>, instance: &Instance, selected: Option<&[String]>) -> Result<Row> {
+    pub(crate) async fn row(
+        &mut self,
+        class: Option<&str>,
+        instance: &Instance,
+        selected: Option<&[String]>,
+    ) -> Result<Row> {
         let class = class.ok_or_else(|| http_error("no class to type the instance with"))?;
         let schema = self.class_schema(class).await?;
+        self.row_of(&schema, instance, selected).await
+    }
+
+    /// The values of `instance` with the types of `schema`.
+    pub(crate) async fn row_of(
+        &mut self,
+        schema: &ClassSchema,
+        instance: &Instance,
+        selected: Option<&[String]>,
+    ) -> Result<Row> {
         // As `Instance::get` finds them: the first, whatever the case.
         let mut values = HashMap::new();
         for (name, value) in &instance.properties {

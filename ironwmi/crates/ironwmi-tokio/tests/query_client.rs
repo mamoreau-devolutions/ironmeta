@@ -2,9 +2,10 @@
 
 use ironwmi_server::wsman::{Instance, Reference, Value};
 use ironwmi_server::{Repository, ServerConfig, WinRmServer, WmiDcomServer};
-use ironwmi_tokio::wmio::CimValue;
+use ironwmi_tokio::wmio::{AssociationQuery, CimValue};
 use ironwmi_tokio::{
-    AuthPackage, Credentials, DcomClient, Error, Row, Timeouts, WinRmConnector, WmiQueryClient, WmiTransport,
+    AuthPackage, CimStatus, Credentials, DcomClient, Error, Row, Timeouts, WinRmConnector, WmiQueryClient,
+    WmiTransport, new_context,
 };
 
 const NAMESPACE: &str = "root\\cimv2";
@@ -14,6 +15,13 @@ const PROCESS_CLASS: &str = r#"<CLASS NAME="Win32_Process">
 <PROPERTY NAME="Name" TYPE="string"></PROPERTY>
 <PROPERTY NAME="ProcessId" TYPE="uint32"></PROPERTY>
 <PROPERTY NAME="CreationDate" TYPE="datetime"></PROPERTY>
+<METHOD NAME="SetPriority" TYPE="uint32">
+<PARAMETER NAME="Priority" TYPE="uint32"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="When" TYPE="datetime"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER.ARRAY NAME="Names" TYPE="string"><QUALIFIER NAME="In" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER.ARRAY>
+<PARAMETER NAME="Result" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+<PARAMETER NAME="Nothing" TYPE="string"><QUALIFIER NAME="Out" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PARAMETER>
+</METHOD>
 </CLASS>"#;
 
 const LINK_CLASS: &str = r#"<CLASS NAME="Test_Link">
@@ -39,6 +47,30 @@ fn repository() -> Repository {
     for class in [PROCESS_CLASS, LINK_CLASS] {
         repository.add_class(NAMESPACE, class).expect("class definition");
     }
+    repository.on_method_with_context(
+        NAMESPACE,
+        "Win32_Process",
+        "SetPriority",
+        Box::new(|target, input, context| {
+            let names = match input.get("Names") {
+                Some(Value::Array(names)) => names.len(),
+                value => usize::from(value.is_some_and(|v| *v != Value::Null)),
+            };
+            let date =
+                matches!(input.get("When"), Some(Value::DateTime(date)) if date.starts_with("2026-12-20T08:45:29"));
+            let context: Vec<_> = context.iter().map(|(name, value)| format!("{name}={value}")).collect();
+            let result = format!(
+                "{} {} {date} {names} [{}]",
+                target.and_then(|t| t.text("Name")).unwrap_or("?"),
+                input.text("Priority").unwrap_or("?"),
+                context.join(",")
+            );
+            Ok(vec![
+                ("ReturnValue".into(), Value::Text("0".into())),
+                ("Result".into(), Value::Text(result)),
+            ])
+        }),
+    );
     let target = Reference::new(NAMESPACE, "Win32_Process", &[("Handle", "1001")]);
     repository.add(
         NAMESPACE,
@@ -138,6 +170,88 @@ async fn both_transports_give_the_same_rows() {
     second.close().await.expect("close");
 }
 
+/// Methods, associations, one object, create, change and delete, with the same results by both transports.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_transports_do_the_same() {
+    let string = |s: &str| CimValue::String(s.into());
+    let mut results = Vec::new();
+    for is_dcom in [false, true] {
+        let config = || ServerConfig::with_user("alice", "s3cret!");
+        let winrm = WinRmServer::start(config(), repository()).await.expect("WinRM server");
+        let dcom = WmiDcomServer::start(config(), repository()).await.expect("DCOM server");
+        let port = if is_dcom { closed_port() } else { winrm.address().port() };
+        let winrm = WinRmConnector::http(&format!("127.0.0.1:{port}"), credentials("s3cret!"));
+        let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_connector(dcom.connector());
+        let mut client = WmiQueryClient::connect(winrm, dcom, NAMESPACE).await.expect("connect");
+        assert_eq!(client.transport() == WmiTransport::Dcom, is_dcom);
+
+        let mut rows = Vec::new();
+        let process = r#"Win32_Process.Handle="1003""#;
+        rows.push(client.get(process).await.expect("get"));
+        rows.push(
+            client
+                .get("Win32_Process='1003'")
+                .await
+                .expect("a key without its name"),
+        );
+        assert_eq!(rows[0], rows[1]);
+        rows.push(client.get(r"//./root/other:Other=@").await.expect("another namespace"));
+
+        // Any integer for a uint32, a date as text, an array, and nothing.
+        let arguments = [
+            ("Priority", CimValue::Sint32(64)),
+            ("When", string("20261220084529.500000-300")),
+            ("Names", CimValue::Array(vec![string("a"), string("b")])),
+        ];
+        let context = new_context().with("Verbose", true.into());
+        let mut scope = client.with_context(Some(context));
+        let output = scope.invoke(process, "SetPriority", &arguments).await.expect("invoke");
+        drop(scope);
+        assert_eq!(output.get("Result"), Some(&string("p3.exe 64 true 2 [Verbose=true]")));
+        assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(0)));
+        assert!(output.properties().any(|p| p == ("Nothing", None)));
+        rows.push(output);
+        let arguments = [("Priority", CimValue::Uint8(1)), ("Names", CimValue::Null)];
+        let output = client.invoke(process, "SetPriority", &arguments).await.expect("invoke");
+        assert_eq!(output.get("Result"), Some(&string("p3.exe 1 false 0 []")));
+        rows.push(output);
+        for (name, value) in [("Priority", CimValue::Sint32(-1)), ("Nope", string("x"))] {
+            let error = client.invoke(process, "SetPriority", &[(name, value)]).await;
+            assert!(matches!(error, Err(Error::Property(_))), "{error:?}");
+        }
+        assert!(client.invoke(process, "Nope", &[]).await.is_err());
+
+        let query = AssociationQuery::references(r#"root\cimv2:Win32_Process.Handle="1001""#).result_class("Test_Link");
+        let links = client.query_associations(&query).await.expect("references");
+        assert_eq!(links.len(), 1);
+        rows.extend(links);
+
+        let properties = [("Id", string("new")), ("Tags", CimValue::Array(vec![string("x")]))];
+        let path = client.create("Test_Link", &properties).await.expect("create");
+        assert_eq!(path, r#"Test_Link.Id="new""#);
+        let error = client.create("Test_Link", &properties).await.expect_err("it is there");
+        assert_eq!(error.cim_status(), CimStatus::ALREADY_EXISTS, "{error}");
+        rows.push(client.get(&path).await.expect("get"));
+        let tags = [("Tags", CimValue::Array(vec![string("y"), string("z")]))];
+        client.update(&path, &tags).await.expect("update");
+        rows.push(client.get(&path).await.expect("get"));
+        assert_eq!(rows.last().and_then(|r| r.get("Tags")), Some(&tags[0].1));
+        client.delete(&path).await.expect("delete");
+        for error in [
+            client.get(&path).await.expect_err("it is gone"),
+            client.delete(&path).await.expect_err("it is gone"),
+            client.update(&path, &tags).await.expect_err("it is gone"),
+        ] {
+            assert_eq!(error.cim_status(), CimStatus::NOT_FOUND, "{error}");
+        }
+        assert!(client.get("Test_Link.Id").await.is_err(), "not a path");
+        assert!(client.delete("Test_Link").await.is_err(), "a class");
+        client.close().await.expect("close");
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_password_is_not_tried_again() {
     let config = || ServerConfig::with_user("alice", "s3cret!");
@@ -165,16 +279,15 @@ fn unavailable() {
     assert!(WmiQueryClient::is_unavailable(&Error::Timeout("late".into())));
 }
 
-/// Against Windows: what each transport leaves out or writes its own way.
-#[tokio::test(flavor = "multi_thread")]
-async fn windows_gives_the_same_rows() {
+/// Clients of a Windows server over WinRM and over DCOM.
+async fn connect_to_windows() -> Option<[WmiQueryClient; 2]> {
     let variable = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (Some(server), Some(user), Some(password)) = (
         variable("IRONWMI_TEST_SERVER"),
         variable("IRONWMI_TEST_USER"),
         variable("IRONWMI_TEST_PASSWORD"),
     ) else {
-        return;
+        return None;
     };
     let credentials = || Credentials::new(user.as_str(), password.as_str()).with_package(AuthPackage::Ntlm);
     let connect = |host: String| {
@@ -182,12 +295,73 @@ async fn windows_gives_the_same_rows() {
         let dcom = DcomClient::new(&server, credentials());
         async move { WmiQueryClient::connect(winrm, dcom, NAMESPACE).await.expect("connect") }
     };
-    let mut first = connect(server.clone()).await;
-    let mut second = connect(format!("127.0.0.1:{}", closed_port())).await;
+    let first = connect(server.clone()).await;
+    let second = connect(format!("127.0.0.1:{}", closed_port())).await;
     assert_eq!(
         (first.transport(), second.transport()),
         (WmiTransport::WinRm, WmiTransport::Dcom)
     );
+    Some([first, second])
+}
+
+/// Against Windows: one object, a method, associations, and an environment variable made, changed and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_does_the_same() {
+    let Some(clients) = connect_to_windows().await else {
+        return;
+    };
+    let string = |s: &str| CimValue::String(s.into());
+    let mut results = Vec::new();
+    for mut client in clients {
+        let service = r#"Win32_Service.Name="LanmanWorkstation""#;
+        let mut rows = vec![client.get(service).await.expect("get")];
+        assert_eq!(rows[0].class_name(), "Win32_Service");
+        for query in [
+            AssociationQuery::associators(service).result_class("Win32_ComputerSystem"),
+            AssociationQuery::references(service).result_class("Win32_SystemServices"),
+        ] {
+            let associated = client.query_associations(&query).await.expect("associations");
+            assert_eq!(associated.len(), 1, "{query:?}");
+            rows.extend(associated);
+        }
+        let arguments = [
+            ("hDefKey", CimValue::Sint64(0x8000_0002)),
+            ("sSubKeyName", string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")),
+            ("sValueName", string("SystemRoot")),
+        ];
+        let output = client.invoke("StdRegProv", "GetStringValue", &arguments).await;
+        rows.push(output.expect("invoke"));
+        let root = rows.last().and_then(|r| r.get("sValue"));
+        assert!(matches!(root, Some(CimValue::String(root)) if root.eq_ignore_ascii_case(r"C:\Windows")));
+
+        let name = format!("IRONWMI_TEST_{}_{}", std::process::id(), results.len());
+        let properties = [
+            ("Name", string(&name)),
+            ("UserName", string("<SYSTEM>")),
+            ("VariableValue", string("one")),
+        ];
+        let path = client.create("Win32_Environment", &properties).await.expect("create");
+        let before = client.get(&path).await;
+        let update = client.update(&path, &[("VariableValue", string("two"))]).await;
+        let after = client.get(&path).await;
+        client.delete(&path).await.expect("delete");
+        update.expect("update");
+        for (row, value) in [(before, "one"), (after, "two")] {
+            assert_eq!(row.expect("get").get("VariableValue"), Some(&string(value)));
+        }
+        let error = client.get(&path).await.expect_err("it is gone");
+        assert_eq!(error.cim_status(), CimStatus::NOT_FOUND, "{error}");
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// Against Windows: what each transport leaves out or writes its own way.
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_gives_the_same_rows() {
+    let Some([mut first, mut second]) = connect_to_windows().await else {
+        return;
+    };
     for (query, changing) in [
         ("SELECT * FROM Win32_BIOS", ""),
         ("SELECT * FROM Win32_ComputerSystem", ""),

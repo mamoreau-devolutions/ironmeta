@@ -1019,6 +1019,10 @@ impl Services {
     fn delete_instance(&self, path: &str) -> WbemResult<()> {
         let mut repository = self.context.repository();
         let (class, selectors) = resolve_path(&repository, &self.namespace, path)?;
+        // The path of the class: every instance of it would match.
+        if selectors.is_empty() && !path.contains('=') {
+            return Err(wbem(WbemStatus::WBEM_E_INVALID_OBJECT_PATH));
+        }
         if repository.remove(&self.namespace, &class, &selectors) {
             Ok(())
         } else {
@@ -1027,7 +1031,6 @@ impl Services {
     }
 }
 
-/// The class and selectors of an instance path; an unnamed key (`Class="value"`) names the class's only key.
 /// What an `IWbemRefreshingServices` call adds to a refresher.
 enum Target {
     Object(String),
@@ -1382,6 +1385,7 @@ impl ComObject for RemoteRefresher {
     }
 }
 
+/// The class and selectors of an instance path; an unnamed key (`Class="value"`) names the class's only key.
 fn resolve_path(repository: &Repository, namespace: &str, path: &str) -> WbemResult<(String, Vec<(String, String)>)> {
     let (class, mut selectors) = wql::parse_object_path(path).ok_or(wbem(WbemStatus::WBEM_E_INVALID_OBJECT_PATH))?;
     if let ([(name, _)], [key]) = (selectors.as_mut_slice(), repository.keys(namespace, &class))

@@ -6,6 +6,27 @@ namespace Devolutions.IronWmi.Tests.Wmio;
 /// <summary>The unit tests of path.rs.</summary>
 public class PathTests
 {
+    [Fact]
+    public void Parts()
+    {
+        static void Check(string path, string? ns, string className, params (string, string)[] keys)
+        {
+            var parts = PathParts.Parse(path);
+            Assert.NotNull(parts);
+            Assert.Equal((ns, className), (parts.Namespace, parts.Class));
+            Assert.Equal(keys, parts.Keys);
+        }
+
+        Check("A", null, "A");
+        Check("A=@", null, "A");
+        Check("A=\"C:\"", null, "A", ("", "C:"));
+        Check(@"\\.\root\cimv2:A.K='C:\\',L=2", @"root\cimv2", "A", ("K", @"C:\"), ("L", "2"));
+        Check("root/other:A.K=1", @"root\other", "A", ("K", "1"));
+        Assert.All(new[] { "", @"\\server\root", "A.K", "A.K=\"open" }, path => Assert.Null(PathParts.Parse(path)));
+        Assert.Equal("A.K=\"C:\"", PathParts.Relative("//HOST/root/cimv2:A.K=\"C:\""));
+        Assert.Equal("A.K=\"C:\"", PathParts.Relative("A.K=\"C:\""));
+    }
+
     // Tokenized otherwise than WMI reads them, these hid a class from a filter.
     [Fact]
     public void ClassesBehindTokenizerTricks()

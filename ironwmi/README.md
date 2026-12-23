@@ -28,6 +28,16 @@ it, over DCOM. Its `Row`s are the same by both, although WinRM leaves out proper
 references its own way. One thing WinRM does not tell: a query that selects some properties gives the class that it names,
 even for an instance of a derived class.
 
+It also gets one object by its path, calls methods, follows associations, and creates, changes and deletes objects. The
+arguments get the types that the class declares:
+
+```rust,ignore
+let output = client
+    .invoke(r#"Win32_Service.Name="W32Time""#, "ChangeStartMode", &[("StartMode", CimValue::String("Manual".into()))])
+    .await?;
+println!("{:?}", output.get("ReturnValue"));
+```
+
 Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`) and
 `IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live`.
 

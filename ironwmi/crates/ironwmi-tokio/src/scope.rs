@@ -31,6 +31,8 @@ mod private {
     impl Sealed for crate::WmiClient {}
     #[cfg(feature = "winrm")]
     impl Sealed for crate::WinRmClient {}
+    #[cfg(feature = "winrm")]
+    impl Sealed for crate::WmiQueryClient {}
 }
 
 impl<'a, C: Contextual> WithContext<'a, C> {

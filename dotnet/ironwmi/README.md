@@ -71,6 +71,19 @@ await foreach (var row in either.QueryAsync("SELECT * FROM Win32_LogicalDisk"))
 }
 ```
 
+It also gets one object by its path, calls methods, follows associations, and creates, changes and deletes objects. The
+arguments are .NET values, which get the types that the class declares:
+
+```csharp
+const string Service = "Win32_Service.Name=\"W32Time\"";
+var output = await either.InvokeAsync(Service, "ChangeStartMode", [("StartMode", "Manual")]);
+Console.WriteLine(output["ReturnValue"]);
+await foreach (var dependency in either.AssociatorsAsync(Service, new() { ResultClass = "Win32_Service" }))
+{
+    Console.WriteLine(dependency["Name"]);
+}
+```
+
 A `WmiRow` has .NET values and is the same with both clients. One thing WinRM does not tell: a query that selects some
 properties gives the class that it names, even for an instance of a derived class. `QueryAsync`, `QueryTypedAsync` and the other methods give the
 values as CIM has them.

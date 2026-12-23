@@ -76,6 +76,18 @@ impl AssociationQuery {
         self
     }
 
+    /// The path of the object, as it goes in the query.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The same query for the object at `path`.
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<String>) -> Self {
+        self.path = path.into();
+        self
+    }
+
     /// The query; `None` when a class or a role is not a name, which could otherwise change the query.
     pub fn to_wql(&self) -> Option<String> {
         let (keyword, association_class, result_role) = if self.is_references {

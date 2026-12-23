@@ -6,6 +6,7 @@
 //! else as text, case-insensitively, as WMI compares strings. And `ASSOCIATORS OF {path}` / `REFERENCES OF {path}`
 //! with `WHERE AssocClass = A ResultClass = C Role = R ResultRole = S` (any of them, in any order).
 
+use ironwmi_wmio::PathParts;
 use ironwmi_wsman::{Instance, Value};
 
 use crate::repository::{is_of, value_text};
@@ -431,61 +432,9 @@ pub(crate) fn parse_association(text: &str) -> Option<AssociationQuery> {
     Some(query)
 }
 
-/// Reads a WMI object path: `[\\server\namespace:]Class.Key="value",Key2=2`, `Class="value"` (a single
-/// unnamed key, returned with an empty name) or `Class=@`. Single quotes do as well.
+/// The class and the keys of a WMI object path (see [`PathParts::parse`]).
 pub(crate) fn parse_object_path(path: &str) -> Option<(String, Vec<(String, String)>)> {
-    let path = path.trim();
-    // A namespace prefix (`\\server\namespace:` or `namespace:`) ends at the first `:` before any key.
-    let path = match path.find([':', '.', '=']) {
-        _ if path.starts_with(['\\', '/']) => path.split_once(':')?.1,
-        Some(i) if path.get(i..)?.starts_with(':') => path.get(i + 1..)?,
-        _ => path,
-    };
-    let Some(i) = path.find(['.', '=']) else {
-        return (!path.is_empty()).then(|| (path.to_owned(), Vec::new()));
-    };
-    let (class, mut keys) = path.split_at_checked(i)?;
-    let class = class.trim().to_owned();
-    if keys.trim() == "=@" {
-        return Some((class, Vec::new()));
-    }
-    let mut selectors = Vec::new();
-    while !keys.is_empty() {
-        // `.Name=` (first key), `,Name=`, or `=` for a single unnamed key.
-        let name = if let Some(rest) = keys.strip_prefix('=') {
-            keys = rest;
-            String::new()
-        } else {
-            let rest = keys.strip_prefix(['.', ','])?;
-            let (name, rest) = rest.split_once('=')?;
-            keys = rest;
-            name.trim().to_owned()
-        };
-        let quote = keys.chars().next().filter(|c| matches!(c, '"' | '\''));
-        let value = if let Some((quote, rest)) = quote.and_then(|q| Some((q, keys.strip_prefix(q)?))) {
-            let mut value = String::new();
-            let mut chars = rest.char_indices();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                match c {
-                    '\\' => value.push(chars.next()?.1),
-                    c if c == quote => {
-                        end = Some(i + 1);
-                        break;
-                    }
-                    c => value.push(c),
-                }
-            }
-            keys = rest.get(end?..)?;
-            value
-        } else {
-            let (value, rest) = keys.split_at_checked(keys.find(',').unwrap_or(keys.len()))?;
-            keys = rest;
-            value.trim().to_owned()
-        };
-        selectors.push((name, value));
-    }
-    Some((class, selectors))
+    PathParts::parse(path).map(|parts| (parts.class, parts.keys))
 }
 
 impl Query {

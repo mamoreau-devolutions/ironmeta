@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ironwmi::connector::{Login, NotificationQuery, PutInstance};
 use ironwmi::pdu::flags;
-use ironwmi::wmio::{AssociationQuery, CimValue, InstanceType};
+use ironwmi::wmio::{AssociationQuery, CimValue, InstanceType, PathParts};
 use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, cim_type_name};
 use ironwmi::{
     AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient,
@@ -251,52 +251,8 @@ fn context_value(name: &str, value: CimValue) -> Result<ContextValue, String> {
 
 /// `Class.Key="value",Other=5`, `Class=@` or `Class` → the class and the keys (as text).
 fn parse_path(path: &str) -> Result<(String, Vec<(String, String)>), String> {
-    // A namespace path ends at the last colon before the keys: key values hold colons too (`DeviceID="C:"`).
-    let (head, keys) = path.split_at(path.find('=').unwrap_or(path.len()));
-    let head = head.rsplit_once(':').map_or(head, |(_, class)| class);
-    let relative = format!("{head}{keys}");
-    let path = relative.as_str();
-    if let Some(class) = path.strip_suffix("=@") {
-        return Ok((class.to_owned(), Vec::new()));
-    }
-    let Some((class, keys)) = path.split_once('.') else {
-        return Ok((path.to_owned(), Vec::new()));
-    };
-    let mut parsed = Vec::new();
-    let mut rest = keys;
-    while !rest.is_empty() {
-        let (name, after) = rest.split_once('=').ok_or_else(|| format!("bad key in {path}"))?;
-        let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
-            let mut value = String::new();
-            let mut chars = quoted.char_indices();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                match c {
-                    '\\' => {
-                        if let Some((_, escaped)) = chars.next() {
-                            value.push(escaped);
-                        }
-                    }
-                    '"' => {
-                        end = Some(i + 1);
-                        break;
-                    }
-                    c => value.push(c),
-                }
-            }
-            let end = end.ok_or_else(|| format!("unterminated string in {path}"))?;
-            (value, quoted.get(end..).unwrap_or_default())
-        } else {
-            let end = after.find(',').unwrap_or(after.len());
-            (
-                after.get(..end).unwrap_or_default().to_owned(),
-                after.get(end..).unwrap_or_default(),
-            )
-        };
-        parsed.push((name.trim().to_owned(), value));
-        rest = after.strip_prefix(',').unwrap_or(after);
-    }
-    Ok((class.to_owned(), parsed))
+    let parts = PathParts::parse(path).ok_or_else(|| format!("{path} is not an object path"))?;
+    Ok((parts.class, parts.keys))
 }
 
 /// A method argument `name=value`: an integer, `true` / `false`, or text (`'quoted'` or `"quoted"` to force

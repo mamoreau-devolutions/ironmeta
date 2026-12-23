@@ -412,7 +412,7 @@ impl Responder {
                         "s:Sender",
                         "w:AlreadyExists",
                         "an instance with these keys exists",
-                        None,
+                        Some(0x8033_8033),
                     ));
                 }
                 repository.add(&namespace, instance);
