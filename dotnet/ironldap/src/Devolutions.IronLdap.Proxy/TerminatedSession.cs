@@ -421,7 +421,8 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
                     _stop.Token).ConfigureAwait(false);
             }
         }
-        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException)
+        catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException
+            || _stop.IsCancellationRequested)
         {
             // The client is gone.
         }

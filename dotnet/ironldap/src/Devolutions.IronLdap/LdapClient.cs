@@ -91,8 +91,7 @@ public sealed class LdapClient : IAsyncDisposable
     /// Binds on this connection, for the first time or again; a SASL bind replaces the security layer.
     /// </summary>
     /// <remarks>
-    /// The other operations should wait for the end of the bind (RFC 4511 section 4.2.1): those sent meanwhile run with
-    /// either identity. When the server refuses the bind, the connection is anonymous and, as Active Directory does,
+    /// The operations started during the bind are sent once it is over (RFC 4511 section 4.2.1). When the server refuses the bind, the connection is anonymous and, as Active Directory does,
     /// without security layer. A bind given up before the server's answer (timeout or cancellation), or whose success
     /// the client does not trust, closes the connection, whose identity nobody knows. Active Directory accepts a new
     /// SASL bind on a connection with a security layer only when its rootDSE lists
@@ -719,7 +718,7 @@ public sealed class LdapClient : IAsyncDisposable
                 await stream.DisposeAsync().ConfigureAwait(false);
             }
 
-            if (TimeoutError(e, options, timeout) is { } error)
+            if (ConnectError(e, options, timeout) is { } error)
             {
                 throw error;
             }
@@ -728,10 +727,18 @@ public sealed class LdapClient : IAsyncDisposable
         }
     }
 
-    internal static TimeoutException? TimeoutError(Exception e, LdapClientOptions options, ConnectTimeout timeout) =>
-        timeout.HasExpired && e is OperationCanceledException or IOException or ObjectDisposedException
-            ? new TimeoutException($"no LDAP connection to {options.ServerName} in time", e)
-            : null;
+    internal static Exception? ConnectError(Exception e, LdapClientOptions options, ConnectTimeout timeout)
+    {
+        if (e is not (OperationCanceledException or IOException or ObjectDisposedException))
+        {
+            return null;
+        }
+
+        return timeout.HasExpired ? new TimeoutException($"no LDAP connection to {options.ServerName} in time", e)
+            : timeout.Caller.IsCancellationRequested && e is not OperationCanceledException
+                ? new OperationCanceledException("the connection was given up", e, timeout.Caller)
+                : null;
+    }
 
     internal static async Task<LdapClient> SetUpAsync(
         Func<Task<ConnectedStream>> open,
@@ -768,7 +775,7 @@ public sealed class LdapClient : IAsyncDisposable
                 .ConfigureAwait(false);
             await BindAsync(authentication, timeout.Token).ConfigureAwait(false);
         }
-        catch (Exception e) when (TimeoutError(e, _options, timeout) is { } error)
+        catch (Exception e) when (ConnectError(e, _options, timeout) is { } error)
         {
             throw error;
         }
@@ -958,7 +965,7 @@ public sealed class LdapClient : IAsyncDisposable
             else if (final is null)
             {
                 // The client gave up between two steps.
-                _connection.ContinueBind();
+                _connection.GiveUpBind();
             }
             else if (final.IsSuccess)
             {

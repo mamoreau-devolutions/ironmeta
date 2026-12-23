@@ -19,6 +19,9 @@ internal sealed class Connection : IAsyncDisposable
     /// </summary>
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long to go on reading once a write failed.</summary>
+    private static readonly TimeSpan LastReadTimeout = TimeSpan.FromSeconds(1);
+
     private readonly object _gate = new();
     private readonly Stream _stream;
     private readonly UnreadLimit _unread;
@@ -43,8 +46,16 @@ internal sealed class Connection : IAsyncDisposable
     private long _nextId;
     private int _bindId;
     private TaskCompletionSource<LayerChange>? _bindEnd;
+
+    /// <summary>
+    /// The requests sent during a bind, to encode for the security layer that it ends with; null when there is no bind.
+    /// </summary>
+    private List<(int Id, byte[] Request)>? _held;
     private bool _isUnbound;
     private bool _areLayersDisposed;
+
+    /// <summary>Why no more requests are sent, while the responses that came are still read.</summary>
+    private LdapConnectionClosedException? _broken;
     private LdapConnectionClosedException? _closed;
 
     /// <param name="stream">The transport, which the connection owns.</param>
@@ -67,7 +78,7 @@ internal sealed class Connection : IAsyncDisposable
         {
             lock (_gate)
             {
-                return _closed is not null || _isUnbound;
+                return _closed is not null || _broken is not null || _isUnbound;
             }
         }
     }
@@ -84,7 +95,8 @@ internal sealed class Connection : IAsyncDisposable
     }
 
     /// <summary>
-    /// Sends a request. After the response to a bind, the connection stops reading until <see cref="EndBind"/>.
+    /// Sends a request. After the response to a bind, the connection stops reading until <see cref="ContinueBind"/> or
+    /// the end of the bind, which the other requests wait for.
     /// </summary>
     public Route Send(ProtocolOp operation, IReadOnlyList<Control> controls, bool isBind = false)
     {
@@ -92,7 +104,17 @@ internal sealed class Connection : IAsyncDisposable
         {
             ThrowIfClosed();
             var id = NextId();
-            Enqueue(new LdapMessage(id, operation, controls));
+            var request = new LdapMessage(id, operation, controls);
+            if (isBind)
+            {
+                _held ??= [];
+                Enqueue(request.Encode());
+            }
+            else
+            {
+                Send(request);
+            }
+
             var route = new Route(id, _unread);
             _routes.Add(id, route);
             if (isBind)
@@ -112,18 +134,25 @@ internal sealed class Connection : IAsyncDisposable
         route.Drop();
         lock (_gate)
         {
-            if (_routes.Remove(route.MessageId) && _closed is null && !_isUnbound && _nextId <= int.MaxValue)
+            if (_routes.Remove(route.MessageId)
+                && !(_held?.RemoveAll(held => held.Id == route.MessageId) > 0)
+                && _closed is null
+                && !_isUnbound
+                && _nextId <= int.MaxValue)
             {
-                Enqueue(new LdapMessage(NextId(), new AbandonRequest(route.MessageId)));
+                Send(new LdapMessage(NextId(), new AbandonRequest(route.MessageId)));
             }
         }
     }
 
-    /// <summary>The bind response is handled: the connection reads again, with the same security layer.</summary>
-    public void ContinueBind() => EndBind(new LayerChange(false, null));
+    /// <summary>The bind goes on with another request: the connection reads again.</summary>
+    public void ContinueBind() => ReadOn(new LayerChange(false, null), isOver: false);
 
-    /// <summary>The bind is over: the connection reads again, with this security layer or none.</summary>
-    public void EndBind(SaslLayer? layer) => EndBind(new LayerChange(true, layer));
+    /// <summary>The bind is given up: the connection goes on with the same security layer.</summary>
+    public void GiveUpBind() => ReadOn(new LayerChange(false, null), isOver: true);
+
+    /// <summary>The bind is over: the connection goes on with this security layer or none.</summary>
+    public void EndBind(SaslLayer? layer) => ReadOn(new LayerChange(true, layer), isOver: true);
 
     /// <summary>Sends an unbind request, then closes the connection, without waiting for either.</summary>
     public void Unbind()
@@ -139,7 +168,7 @@ internal sealed class Connection : IAsyncDisposable
             _stop.CancelAfter(CloseTimeout);
 
             // A request's message ID is not zero (RFC 4511 section 4.1.1.1).
-            Enqueue(new LdapMessage(_nextId <= int.MaxValue ? NextId() : 1, new UnbindRequest()));
+            Enqueue(new LdapMessage(_nextId <= int.MaxValue ? NextId() : 1, new UnbindRequest()).Encode());
             _outgoing.Writer.TryComplete();
         }
 
@@ -209,6 +238,11 @@ internal sealed class Connection : IAsyncDisposable
             throw new LdapConnectionClosedException(_closed);
         }
 
+        if (_broken is not null)
+        {
+            throw new LdapConnectionClosedException(_broken);
+        }
+
         if (_isUnbound)
         {
             throw new LdapConnectionClosedException("unbound");
@@ -222,10 +256,23 @@ internal sealed class Connection : IAsyncDisposable
 
     private int NextId() => (int)_nextId++;
 
-    /// <summary>Encodes a request. Under the lock, since the security layer numbers the messages.</summary>
-    private void Enqueue(LdapMessage message)
+    /// <summary>Sends a request now, or once the bind in progress is over. Under the lock.</summary>
+    private void Send(LdapMessage message)
     {
         var bytes = message.Encode();
+        if (_held is not null)
+        {
+            _held.Add((message.MessageId, bytes));
+        }
+        else
+        {
+            Enqueue(bytes);
+        }
+    }
+
+    /// <summary>Queues an encoded request. Under the lock, since the security layer numbers the messages.</summary>
+    private void Enqueue(byte[] bytes)
+    {
         if (_layer is not null)
         {
             var wrapped = _layer.Wrap(bytes);
@@ -236,7 +283,7 @@ internal sealed class Connection : IAsyncDisposable
         _outgoing.Writer.TryWrite(bytes);
     }
 
-    private void EndBind(LayerChange change)
+    private void ReadOn(LayerChange change, bool isOver)
     {
         TaskCompletionSource<LayerChange>? end;
         lock (_gate)
@@ -257,9 +304,33 @@ internal sealed class Connection : IAsyncDisposable
 
             _bindId = 0;
             (end, _bindEnd) = (_bindEnd, null);
+            if (isOver && _held is { } held)
+            {
+                _held = null;
+                if (_closed is null && !_isUnbound)
+                {
+                    held.ForEach(SendHeld);
+                }
+            }
         }
 
         end?.SetResult(change);
+    }
+
+    private void SendHeld((int Id, byte[] Request) held)
+    {
+        try
+        {
+            Enqueue(held.Request);
+        }
+        catch (ArgumentException e)
+        {
+            // Too large for the security layer.
+            if (_routes.Remove(held.Id, out var route))
+            {
+                route.Close(e);
+            }
+        }
     }
 
     private async Task RunAsync()
@@ -313,7 +384,16 @@ internal sealed class Connection : IAsyncDisposable
         }
         catch (Exception e)
         {
-            Close($"write failed: {e.Message}", e);
+            var reason = $"write failed: {e.Message}";
+            lock (_gate)
+            {
+                _broken = new LdapConnectionClosedException(reason, e);
+            }
+
+            // The server may have answered, or said why it leaves, before it closed the connection.
+            await reading.WaitAsync(_stop.IsCancellationRequested ? TimeSpan.Zero : LastReadTimeout)
+                .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Close(reason, e);
         }
     }
 
@@ -349,7 +429,7 @@ internal sealed class Connection : IAsyncDisposable
                 var count = await _stream.ReadAsync(framer.GetMemory(), _stop.Token).ConfigureAwait(false);
                 if (count == 0)
                 {
-                    Close("the server closed it");
+                    End("the server closed it");
                     return;
                 }
 
@@ -365,7 +445,22 @@ internal sealed class Connection : IAsyncDisposable
         }
         catch (Exception e)
         {
-            Close(e.Message, e);
+            End(e.Message, e);
+        }
+    }
+
+    /// <summary>Closes the connection, which has nothing more to read; a write that failed before is the reason.</summary>
+    private void End(string reason, Exception? cause = null)
+    {
+        LdapConnectionClosedException? broken;
+        lock (_gate)
+        {
+            broken = _broken;
+        }
+
+        if (broken is null)
+        {
+            Close(reason, cause);
         }
     }
 

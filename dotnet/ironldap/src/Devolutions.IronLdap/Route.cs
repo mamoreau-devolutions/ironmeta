@@ -32,7 +32,7 @@ internal sealed class Route(int messageId, UnreadLimit unread)
     }
 
     /// <summary>No response follows: reads fail with this error once those received are read.</summary>
-    public void Close(LdapConnectionClosedException error) => _messages.Writer.TryComplete(error);
+    public void Close(Exception error) => _messages.Writer.TryComplete(error);
 
     /// <summary>Nobody reads the responses any more.</summary>
     public void Drop()
@@ -73,6 +73,10 @@ internal sealed class Route(int messageId, UnreadLimit unread)
             catch (ChannelClosedException e) when (e.InnerException is LdapConnectionClosedException closed)
             {
                 throw new LdapConnectionClosedException(closed);
+            }
+            catch (ChannelClosedException e) when (e.InnerException is ArgumentException refused)
+            {
+                throw new ArgumentException(refused.Message, refused);
             }
             catch (ChannelClosedException)
             {

@@ -381,7 +381,11 @@ public sealed class DomainControllerLocator
         catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
             // Whatever the connector throws: a gateway has its own errors for a server that it cannot reach.
-            return (null, null, LdapClient.TimeoutError(e, options, timeout) ?? e);
+            return (null, null, LdapClient.ConnectError(e, options, timeout) ?? e);
+        }
+        catch (Exception e) when (LdapClient.ConnectError(e, options, timeout) is { } error)
+        {
+            throw error;
         }
 
         LdapClient? client = null;
@@ -409,13 +413,18 @@ public sealed class DomainControllerLocator
                 await client.DisposeAsync().ConfigureAwait(false);
             }
 
-            var error = LdapClient.TimeoutError(e, options, timeout) ?? e;
-            if (cancellationToken.IsCancellationRequested || !IsUnreachable(error))
+            var error = LdapClient.ConnectError(e, options, timeout);
+            if (cancellationToken.IsCancellationRequested && error is not null)
+            {
+                throw error;
+            }
+
+            if (cancellationToken.IsCancellationRequested || !IsUnreachable(error ?? e))
             {
                 throw;
             }
 
-            return (null, null, error);
+            return (null, null, error ?? e);
         }
     }
 

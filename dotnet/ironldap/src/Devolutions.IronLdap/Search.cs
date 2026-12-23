@@ -39,6 +39,7 @@ public sealed class LdapExchange : IDisposable
     private readonly Connection _connection;
     private readonly Route _route;
     private bool _isOver;
+    private volatile bool _isGivenUp;
 
     internal LdapExchange(Connection connection, Route route, TimeSpan? timeout)
     {
@@ -58,7 +59,8 @@ public sealed class LdapExchange : IDisposable
 
     /// <summary>
     /// The next response, the final one last; null after it. After <see cref="TimeoutException"/> or a cancellation the
-    /// request is still in progress: call this again to go on waiting.
+    /// request is still in progress: call this again to go on waiting. Disposed before the final one, this throws
+    /// <see cref="InvalidOperationException"/>.
     /// </summary>
     public ValueTask<LdapMessage?> ReadAsync(CancellationToken cancellationToken = default) =>
         ReadAsync(null, cancellationToken);
@@ -73,6 +75,11 @@ public sealed class LdapExchange : IDisposable
             return null;
         }
 
+        if (_isGivenUp)
+        {
+            throw GivenUp();
+        }
+
         var (message, size) = await _route.ReadAsync(Timeout, cancellationToken).ConfigureAwait(false);
         _isOver = message.ProtocolOp.IsFinalResponse();
         tally?.Add(message, size);
@@ -81,12 +88,15 @@ public sealed class LdapExchange : IDisposable
 
     public void Dispose()
     {
-        if (!_isOver)
+        if (!_isOver && !_isGivenUp)
         {
+            _isGivenUp = true;
             _connection.Abandon(_route);
-            _isOver = true;
         }
     }
+
+    /// <summary>What a reader gets after a dispose before the end: no more results is not the same as all of them.</summary>
+    internal static InvalidOperationException GivenUp() => new("the request was given up");
 }
 
 /// <summary>
@@ -194,6 +204,7 @@ public sealed class LdapSearch : IAsyncEnumerable<SearchItem>, IDisposable
 /// </summary>
 public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
 {
+    private readonly object _gate = new();
     private readonly LdapClient _client;
     private readonly SearchRequest _request;
     private readonly int _pageSize;
@@ -201,6 +212,7 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
     private LdapSearch? _current;
     private byte[] _cookie = [];
     private bool _isOver;
+    private bool _isGivenUp;
 
     internal LdapPagedSearch(LdapClient client, SearchRequest request, int pageSize, IReadOnlyList<Control> controls)
     {
@@ -260,23 +272,37 @@ public sealed class LdapPagedSearch : IAsyncEnumerable<SearchItem>, IDisposable
 
     public void Dispose()
     {
-        _isOver = true;
-        _current?.Dispose();
+        lock (_gate)
+        {
+            _isGivenUp = !_isOver;
+            _current?.Dispose();
+        }
+    }
+
+    /// <summary>The page in progress, asked for now if there is none.</summary>
+    private LdapSearch Current()
+    {
+        lock (_gate)
+        {
+            return _isGivenUp
+                ? throw LdapExchange.GivenUp()
+                : _current ??= _client.Search(
+                    _request,
+                    [.. _controls, Control.Create(new PagedResults(_pageSize, _cookie), true)]);
+        }
     }
 
     private async ValueTask<SearchItem?> ReadAnyAsync(ResultTally? tally, CancellationToken cancellationToken)
     {
         while (!_isOver)
         {
-            _current ??= _client.Search(
-                _request,
-                [.. _controls, Control.Create(new PagedResults(_pageSize, _cookie), true)]);
-            if (await _current.ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
+            var current = Current();
+            if (await current.ReadAnyAsync(tally, cancellationToken).ConfigureAwait(false) is { } item)
             {
                 return item;
             }
 
-            Response = _current.Response;
+            Response = current.Response;
             _current = null;
             Pages++;
             var isSuccess = Response?.Result.IsSuccess == true;

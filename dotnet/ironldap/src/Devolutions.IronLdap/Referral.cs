@@ -33,6 +33,9 @@ public sealed class ReferralFollower : IAsyncDisposable
 {
     private readonly LdapClientOptions _template;
     private readonly Dictionary<Target, Slot> _slots = [];
+
+    /// <summary>Ends the connections being opened. Not disposed: they may still look at it.</summary>
+    private readonly CancellationTokenSource _closing = new();
     private volatile bool _isDisposed;
 
     /// <param name="template">
@@ -154,6 +157,7 @@ public sealed class ReferralFollower : IAsyncDisposable
         }
 
         await slot.Connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
         try
         {
             // What would close a connection opened now has run.
@@ -171,13 +175,17 @@ public sealed class ReferralFollower : IAsyncDisposable
 
             if (Configure is { } configure)
             {
-                options = await configure(url, options, cancellationToken).ConfigureAwait(false);
+                options = await configure(url, options, stop.Token).ConfigureAwait(false);
             }
 
             options = options with { Authentication = options.Authentication?.As(caller.User) };
-            client = await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
+            client = await ConnectAsync(options, stop.Token).ConfigureAwait(false);
             slot.Client = client;
             return client;
+        }
+        catch (OperationCanceledException e) when (_isDisposed && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException("the follower was disposed", e);
         }
         finally
         {
@@ -319,6 +327,7 @@ public sealed class ReferralFollower : IAsyncDisposable
     {
         // Before any slot is looked at: a connection that starts later sees it.
         _isDisposed = true;
+        await _closing.CancelAsync().ConfigureAwait(false);
         List<Slot> slots;
         lock (_slots)
         {

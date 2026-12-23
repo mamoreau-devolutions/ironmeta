@@ -84,7 +84,7 @@ server you do not trust, whose certificate is not checked, or to which referrals
   and throws `LdapLimitExceededException`. An entry takes more memory decoded than encoded, several times as much when its
   values are short.
 - Or read the results one by one, with `await foreach` or `ReadAsync` on `Search` or `SearchPaged`, and stop when you want:
-  leaving the loop, or disposing the search, abandons it.
+  leaving the loop, or disposing the search, abandons it. A search disposed before its end throws when it is read again.
 - Set `MaxUnreadBytes` too, for the responses that come faster than they are read.
 - Give the whole call a `CancellationToken` with a timeout: a server can also send little, slowly, without end.
 

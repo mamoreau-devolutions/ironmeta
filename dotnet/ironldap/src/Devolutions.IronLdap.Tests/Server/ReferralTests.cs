@@ -202,7 +202,7 @@ public class ReferralTests
         var disposed = follower.DisposeAsync();
         disposing.SetResult();
         await disposed;
-        Assert.True((await first).IsClosed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => first);
         await Assert.ThrowsAsync<ObjectDisposedException>(() => second);
 
         // Not one more reference that failed: the search ends.

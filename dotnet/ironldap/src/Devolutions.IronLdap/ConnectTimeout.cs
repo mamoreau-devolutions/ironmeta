@@ -23,6 +23,9 @@ internal sealed class ConnectTimeout : IDisposable
 
     public CancellationToken Token => _source.Token;
 
+    /// <summary>The caller's part of <see cref="Token"/>.</summary>
+    public CancellationToken Caller => _caller;
+
     /// <summary>Whether a cancellation of <see cref="Token"/> comes from the time, not from the caller.</summary>
     public bool HasExpired => _source.IsCancellationRequested && !_caller.IsCancellationRequested;
 
