@@ -3,6 +3,7 @@ using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
+using Devolutions.IronMeta.Common.Tests;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
@@ -276,7 +277,15 @@ public class ReferralTests
             Assert.NotSame(client, other);
         }
 
+        // The same user, whom the thread may only identify: they could not bind themself.
+        var identified = await IdentifiedAsync();
+        Assert.NotSame(client, identified);
+        Assert.Same(identified, await IdentifiedAsync());
         Assert.Same(client, await follower.ConnectAsync(url));
+
+        Task<LdapClient> IdentifiedAsync() => OperatingSystem.IsWindows()
+            ? WindowsUser.RunAsync(WindowsUserKind.Identified, true, () => follower.ConnectAsync(url))
+            : throw new PlatformNotSupportedException();
     }
 
     /// <summary>What a server found before its size limit is kept, whichever alternative it is.</summary>

@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using Devolutions.IronLdap.Connector;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap.Server;
 
@@ -111,7 +112,7 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
     }
 
     /// <summary>Serves a request, then closes the connection.</summary>
-    private async Task ServeAsync(Stream stream, CancellationToken cancellationToken)
+    internal async Task ServeAsync(Stream stream, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(Timeout);
@@ -120,7 +121,10 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
             var tls = new SslStream(stream, leaveInnerStreamOpen: false);
             stream = tls;
             var options = new SslServerAuthenticationOptions { ServerCertificateContext = certificate };
-            await tls.AuthenticateAsServerAsync(options, timeout.Token).ConfigureAwait(false);
+
+            // Windows may refuse TLS to a user whom the caller impersonates.
+            await ProcessUser.RunAsync(() => tls.AuthenticateAsServerAsync(options, timeout.Token))
+                .ConfigureAwait(false);
         }
 
         await using (stream.ConfigureAwait(false))

@@ -62,8 +62,11 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
 - `LdapCredentials.KdcCertificateAuthorities` are for the certificate of a KDC proxy that the system does not trust.
 - `LdapCredentials.UseCurrentUser` binds as the current Windows user: that of the thread that makes the call, also when the
   bind comes later on another thread, as in a followed referral or a proxy that connects again.
+- TLS works while the caller impersonates a Windows user whom the thread may only identify, to whom Windows can refuse it:
+  the handshake runs as the process, the certificate callback and the bind as the caller. With a client certificate, the
+  handshake is the caller's too, as only they may have its key.
 - `ReferralFollower` reuses a connection within one Windows logon session only, as an application can impersonate several
-  users.
+  users, and not for a user who is only identified when the same user opened it with all their rights.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it; with a `Locator`, a URL
   that names a domain, as those of Active Directory do, reaches one of its domain controllers.
 - `Filter.ParseLenient` takes the filters that users type: spaces between components, `&(a=1)(b=2)`, `(!a=1)`. What it does

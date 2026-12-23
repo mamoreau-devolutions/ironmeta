@@ -23,7 +23,8 @@ public sealed record LdapTlsOptions
 {
     /// <summary>
     /// Decides on the server's certificate instead of the result of the validation, which it receives. It may wait for
-    /// the user: the connection timeout does not run meanwhile. Null to accept only a valid certificate.
+    /// the user: the connection timeout does not run meanwhile. Null to accept only a valid certificate. TLS runs as the
+    /// process when the caller impersonates a Windows user, but this runs as the caller.
     /// </summary>
     public RemoteCertificateValidationCallback? CertificateValidationCallback { get; init; }
 
@@ -39,7 +40,7 @@ public sealed record LdapTlsOptions
     /// <summary>
     /// The certificate and private key that authenticate the client, for <see cref="LdapAuthentication.External"/>. The
     /// client sends its intermediates only when the system's certificate stores have them: it downloads and installs
-    /// none.
+    /// none. TLS then runs as the caller, for only a Windows user whom they impersonate may have the key.
     /// </summary>
     public X509Certificate2? ClientCertificate { get; init; }
 }

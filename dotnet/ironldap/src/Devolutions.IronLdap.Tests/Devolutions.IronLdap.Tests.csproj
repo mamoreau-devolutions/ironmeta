@@ -13,6 +13,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Whom a test impersonates. -->
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Common" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronLdap\Devolutions.IronLdap.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Cli\Devolutions.IronLdap.Cli.csproj" />
     <ProjectReference Include="..\Devolutions.IronLdap.Connector\Devolutions.IronLdap.Connector.csproj" />

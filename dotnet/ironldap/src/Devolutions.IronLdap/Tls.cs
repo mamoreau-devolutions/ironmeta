@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -27,13 +28,20 @@ internal static class Tls
             RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
                 Validate(sender, certificate, chain, errors, options, timeout),
         };
+        Task HandshakeAsync() => stream.AuthenticateAsClientAsync(settings, timeout.Token);
         if (options.ClientCertificate is { } client)
         {
+            // As the caller: when they impersonate a Windows user, only that user may have the certificate's key.
             // Offline: on Windows, .NET installs the intermediates that it downloads in the user's certificate store.
             settings.ClientCertificateContext = SslStreamCertificateContext.Create(client, null, offline: true);
+            await HandshakeAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            // Windows may refuse TLS to a user whom the caller impersonates.
+            await ProcessUser.RunAsync(HandshakeAsync).ConfigureAwait(false);
         }
 
-        await stream.AuthenticateAsClientAsync(settings, timeout.Token).ConfigureAwait(false);
         return stream;
     }
 
@@ -64,7 +72,7 @@ internal static class Tls
 
         using (timeout.Pause())
         {
-            return callback(sender, certificate, chain, errors);
+            return ProcessUser.RunAsCaller(() => callback(sender, certificate, chain, errors));
         }
     }
 

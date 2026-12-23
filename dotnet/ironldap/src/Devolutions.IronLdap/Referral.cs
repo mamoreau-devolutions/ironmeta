@@ -117,15 +117,16 @@ public sealed class ReferralFollower : IAsyncDisposable
 
     /// <summary>
     /// A connection to the server of a URL, opened once and reused. It belongs to this object. On Windows, each logon
-    /// session has its own: an application can impersonate several users.
+    /// session has its own: an application can impersonate several users. So has a user whom the thread may only identify.
     /// </summary>
     public async Task<LdapClient> ConnectAsync(LdapUrl url, CancellationToken cancellationToken = default)
     {
         using var user = CurrentUser.Capture();
-        return await ConnectAsync(url, user, cancellationToken).ConfigureAwait(false);
+        return await ConnectAsync(url, new Caller(user, CurrentUser.IsOnlyIdentified()), cancellationToken)
+            .ConfigureAwait(false);
     }
 
-    private async Task<LdapClient> ConnectAsync(LdapUrl url, CapturedUser? user, CancellationToken cancellationToken)
+    private async Task<LdapClient> ConnectAsync(LdapUrl url, Caller caller, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(url);
         if (url.CriticalExtension is { } extension)
@@ -142,7 +143,7 @@ public sealed class ReferralFollower : IAsyncDisposable
             (options.Host ?? options.ServerName).ToUpperInvariant(),
             options.PortOrDefault,
             options.Tls,
-            user);
+            caller);
         Slot? slot;
         lock (_slots)
         {
@@ -173,7 +174,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                 options = await configure(url, options, cancellationToken).ConfigureAwait(false);
             }
 
-            options = options with { Authentication = options.Authentication?.As(user) };
+            options = options with { Authentication = options.Authentication?.As(caller.User) };
             client = await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
             slot.Client = client;
             return client;
@@ -202,6 +203,7 @@ public sealed class ReferralFollower : IAsyncDisposable
 
         // Before anything that waits, after which this may run on another thread.
         using var user = CurrentUser.Capture();
+        var caller = new Caller(user, CurrentUser.IsOnlyIdentified());
         var queue = new Queue<(IReadOnlyList<string> Uris, int Depth)>();
         var entries = new List<SearchResultEntry>();
         var tally = new ResultTally(client.Options, _template);
@@ -259,7 +261,7 @@ public sealed class ReferralFollower : IAsyncDisposable
 
                 try
                 {
-                    var results = await FollowAsync(uri, request, controls, user, tally, cancellationToken)
+                    var results = await FollowAsync(uri, request, controls, caller, tally, cancellationToken)
                         .ConfigureAwait(false);
                     entries.AddRange(results.Entries);
                     followed.Add(uri);
@@ -364,12 +366,12 @@ public sealed class ReferralFollower : IAsyncDisposable
         string uri,
         SearchRequest original,
         IReadOnlyList<Control>? controls,
-        CapturedUser? user,
+        Caller caller,
         ResultTally tally,
         CancellationToken cancellationToken)
     {
         var url = LdapUrl.Parse(uri);
-        var client = await ConnectAsync(url, user, cancellationToken).ConfigureAwait(false);
+        var client = await ConnectAsync(url, caller, cancellationToken).ConfigureAwait(false);
         return await client.SearchAsync(url.ContinueSearch(original), controls, tally, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -399,5 +401,8 @@ public sealed class ReferralFollower : IAsyncDisposable
         }
     }
 
-    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, CapturedUser? User);
+    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, Caller Caller);
+
+    /// <summary>Whom a connection belongs to.</summary>
+    private readonly record struct Caller(CapturedUser? User, bool IsOnlyIdentified);
 }

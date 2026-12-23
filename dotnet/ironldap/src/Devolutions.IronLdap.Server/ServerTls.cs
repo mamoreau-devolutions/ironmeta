@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -38,7 +39,10 @@ internal static class ServerTls
                     ? (_, client, sent, _) => client is null || IsValid(client, sent, clientAuthorities!)
                     : null,
             };
-            await tls.AuthenticateAsServerAsync(settings, cancellationToken).ConfigureAwait(false);
+
+            // Windows may refuse TLS to a user whom the caller impersonates.
+            await ProcessUser.RunAsync(() => tls.AuthenticateAsServerAsync(settings, cancellationToken))
+                .ConfigureAwait(false);
             return tls;
         }
         catch
