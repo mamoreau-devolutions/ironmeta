@@ -2,6 +2,8 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "../../../ironsmb-testsuite/tests/e2e/loopback.rs"]
+mod loopback;
 pub(crate) mod ws;
 
 use std::net::SocketAddr;
@@ -63,8 +65,8 @@ impl Fixture {
 
     /// A client over TCP.
     pub(crate) async fn tcp_client(&self, config: ClientConfig) -> Client {
-        let stream = tokio::net::TcpStream::connect(self.addr()).await.unwrap();
-        stream.set_nodelay(true).unwrap();
+        let (stream, server) = loopback::tcp_pair(None).await;
+        self.handle.as_ref().unwrap().serve_stream(server, None);
         let (client, driver) = Client::connect(ws::Compat(stream), "localhost", config).await.unwrap();
         tokio::spawn(driver);
         client

@@ -211,6 +211,10 @@ impl Post {
     pub(crate) async fn send(self) -> io::Result<Vec<u8>> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         tcp.set_nodelay(true)?;
+        self.send_over(tcp).await
+    }
+
+    async fn send_over(self, tcp: TcpStream) -> io::Result<Vec<u8>> {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -438,13 +442,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::loopback::tcp_pair;
 
-    /// Serves one request with `response`, and returns the request received.
-    async fn serve_once(response: &'static [u8]) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
+    /// The longest a test waits for something that must happen.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// Sends a request and serves it with `response`; returns the result, and the request received.
+    async fn exchange_once(
+        response: &'static [u8],
+        options: KdcProxyOptions,
+    ) -> (io::Result<Vec<u8>>, tokio::task::JoinHandle<Vec<u8>>) {
+        let (client, mut tcp) = tcp_pair(None).await;
+        let server = tokio::spawn(async move {
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
             while !request.ends_with(b"hello") {
@@ -458,18 +467,18 @@ mod tests {
             tcp.shutdown().await.unwrap();
             request
         });
-        (port, task)
-    }
-
-    fn post(port: u16, options: KdcProxyOptions) -> Post {
-        Post {
+        let post = Post {
             host: String::from("127.0.0.1"),
-            port,
+            port: 80,
             target: String::from("/KdcProxy?realm=x"),
             body: b"hello".to_vec(),
             tls: false,
             options: Arc::new(options),
-        }
+        };
+        let result = tokio::time::timeout(PATIENCE, post.send_over(client))
+            .await
+            .expect("the request ends");
+        (result, server)
     }
 
     #[tokio::test]
@@ -479,8 +488,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nwor\r\n2;x=y\r\nld\r\n0\r\n\r\n",
             b"HTTP/1.0 200 OK\r\n\r\nworld",
         ] {
-            let (port, server) = serve_once(response).await;
-            assert_eq!(post(port, KdcProxyOptions::default()).send().await.unwrap(), b"world");
+            let (result, server) = exchange_once(response, KdcProxyOptions::default()).await;
+            assert_eq!(result.unwrap(), b"world");
             let request = String::from_utf8(server.await.unwrap()).unwrap();
             assert!(request.starts_with("POST /KdcProxy?realm=x HTTP/1.1\r\n"), "{request}");
             assert!(request.contains("Content-Type: application/kerberos\r\n"));
@@ -500,13 +509,9 @@ mod tests {
             (b"garbage", 1024),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld", 20),
         ] {
-            let (port, _server) = serve_once(response).await;
             let options = KdcProxyOptions::default().with_max_response(max);
-            assert!(
-                post(port, options).send().await.is_err(),
-                "{}",
-                String::from_utf8_lossy(response)
-            );
+            let (result, _server) = exchange_once(response, options).await;
+            assert!(result.is_err(), "{}", String::from_utf8_lossy(response));
         }
     }
 
@@ -576,20 +581,18 @@ mod tests {
         ] {
             let (config, certificate) = test_tls::server(provider);
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                acceptor.accept(tcp).await.unwrap()
-            });
+            let (client, accepted) = tcp_pair(None).await;
             let options = KdcProxyOptions::default()
                 .with_ca_certificate(certificate)
                 .with_exclude_system_roots(true);
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let stream = tls::connect(tcp, "localhost", &options).await.unwrap();
+            let handshake =
+                async { tokio::try_join!(tls::connect(client, "localhost", &options), acceptor.accept(accepted)) };
+            let (stream, _server) = tokio::time::timeout(PATIENCE, handshake)
+                .await
+                .expect("the handshake ends")
+                .unwrap();
             let negotiated = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
             assert_eq!(negotiated.name(), expected);
-            server.await.unwrap();
         }
     }
 }

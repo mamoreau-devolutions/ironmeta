@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "../../ironsmb-testsuite/tests/e2e/loopback.rs"]
+mod loopback;
 #[path = "../../ironsmb-testsuite/tests/e2e/raw.rs"]
 mod raw;
 
@@ -27,10 +29,11 @@ use ironsmb_tokio::pdu::{
     chain_compound,
 };
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Error, File, OpenOptions, Session};
+use loopback::{connect_tcp, connected, tcp_pair};
 use raw::RawClient;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 
 const SERVER_USER: &str = "alice";
 const SERVER_PASSWORD: &str = "Wonderland-2026";
@@ -2484,36 +2487,8 @@ enum Answering {
 const LAST_READS: usize = 14;
 const LAST_READ_LEN: usize = 65536;
 
-/// Makes a connection, again when the machine itself loses it: some do now and then, and then the side that accepts
-/// waits for ever, though the other may take itself for connected. Both ends must be the test's own, so that this never
-/// hides a proxy or a server that hangs.
-async fn connected<T>(connect: impl AsyncFn() -> std::io::Result<T>) -> T {
-    let mut failed = Vec::new();
-    while failed.len() < 4 {
-        match tokio::time::timeout(std::time::Duration::from_secs(10), connect()).await {
-            Ok(Ok(connection)) => return connection,
-            Ok(Err(error)) => failed.push(error),
-            Err(elapsed) => failed.push(elapsed.into()),
-        }
-    }
-    panic!("no connection to this machine: {failed:?}");
-}
-
-/// Two ends of a TCP connection, of which the near one takes little before it is read.
-async fn tcp_pair() -> (TcpStream, TcpStream) {
-    connected(connect_tcp).await
-}
-
-async fn connect_tcp() -> std::io::Result<(TcpStream, TcpStream)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let near = TcpSocket::new_v4()?;
-    near.set_recv_buffer_size(8192)?;
-    let near = near.connect(listener.local_addr()?).await?;
-    let (far, _) = listener.accept().await?;
-    near.set_nodelay(true)?;
-    far.set_nodelay(true)?;
-    Ok((near, far))
-}
+/// What the near end of a connection takes before it is read, to be slow: little.
+const RECEIVE_BUFFER: Option<u32> = Some(8192);
 
 /// TLS between the ends of a connection.
 struct Tls {
@@ -2563,14 +2538,14 @@ impl Tls {
     }
 }
 
-/// [`tcp_pair`], over TLS when there is some.
+/// Two ends of a TCP connection, of which the near one takes little before it is read; over TLS when there is some.
 async fn pair(tls: Option<&Tls>) -> (Box<dyn raw::Stream>, Box<dyn raw::Stream>) {
     let Some(tls) = tls else {
-        let (near, far) = tcp_pair().await;
+        let (near, far) = tcp_pair(RECEIVE_BUFFER).await;
         return (Box::new(near), Box::new(far));
     };
     let (near, far) = connected(async || {
-        let (near, far) = connect_tcp().await?;
+        let (near, far) = connect_tcp(RECEIVE_BUFFER).await?;
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         tokio::try_join!(tls.client.connect(name, near), tls.server.accept(far))
     })
@@ -2706,9 +2681,9 @@ async fn the_last_answers_get_to_a_very_slow_client() {
 async fn the_last_requests_get_to_a_very_slow_server() {
     const LEN: usize = 60_000;
     const FRAMES: usize = 14;
-    let (mut client, near) = tcp_pair().await;
+    let (mut client, near) = tcp_pair(RECEIVE_BUFFER).await;
     // The far end of this pair takes little before it is read.
-    let (mut server, far) = tcp_pair().await;
+    let (mut server, far) = tcp_pair(RECEIVE_BUFFER).await;
     let relaying = tokio::spawn(async move {
         relay_streams(near, far, Relay::new(Policy::new().allow_opaque(true)))
             .await

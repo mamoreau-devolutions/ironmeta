@@ -1498,8 +1498,7 @@ mod tests {
     /// Without probes, a server that vanished would leave a watch waiting forever.
     #[tokio::test]
     async fn sockets_probe_a_silent_server() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _server) = crate::loopback::tcp_pair(None).await;
         assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
         prepare_socket(&stream).unwrap();
         let socket = socket2::SockRef::from(&stream);

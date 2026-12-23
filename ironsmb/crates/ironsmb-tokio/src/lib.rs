@@ -7,6 +7,9 @@ mod error;
 mod file;
 #[cfg(feature = "kdc-proxy")]
 pub mod kdc_proxy;
+#[cfg(test)]
+#[path = "../../ironsmb-testsuite/tests/e2e/loopback.rs"]
+mod loopback;
 mod oplock;
 #[cfg(all(feature = "quic", not(target_family = "wasm")))]
 pub mod quic;

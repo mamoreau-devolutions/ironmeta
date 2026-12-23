@@ -7,7 +7,7 @@ mod common;
 #[path = "../../ironsmb-testsuite/tests/e2e/forger.rs"]
 mod forger;
 
-use common::ws::{WsClient, start_gateway};
+use common::ws::{WsClient, through_gateway};
 use common::{Fixture, SHARE, credentials, pattern};
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use ironsmb_async::pdu::fscc::ShareAccess;
@@ -147,7 +147,6 @@ async fn compressed_reads_and_writes() {
 #[tokio::test]
 async fn a_client_that_goes_leaves_no_file_open() {
     let fixture = Fixture::start().await;
-    let (gateway, _) = start_gateway(fixture.addr(), 4096).await;
     let options = OpenOptions::new()
         .read(true)
         .write(true)
@@ -156,6 +155,7 @@ async fn a_client_that_goes_leaves_no_file_open() {
     let other = fixture.tree(ClientConfig::default()).await;
     for close_gets_out in [true, false] {
         let (client, driver) = if close_gets_out {
+            let (gateway, _) = through_gateway(fixture.connect(), 4096);
             let socket = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
             Client::connect(socket, "localhost", ClientConfig::default())
                 .await
@@ -288,7 +288,7 @@ fn srvsvc_bind() -> Vec<u8> {
 async fn through_a_websocket_gateway() {
     let fixture = Fixture::start().await;
     // Messages from the gateway are cut at odd sizes: their boundaries carry no meaning.
-    let (gateway, stats) = start_gateway(fixture.addr(), 1000).await;
+    let (gateway, stats) = through_gateway(fixture.connect(), 1000);
     let ws = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=t")
         .await
         .unwrap();
