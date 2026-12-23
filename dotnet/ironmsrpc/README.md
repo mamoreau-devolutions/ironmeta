@@ -50,8 +50,7 @@ One connection serves any number of calls at once. `RpcConnectionOptions.Connect
 tunnel or Devolutions Gateway, which may give the credential and the KDC of each connection. `TargetName` is the SPN when the
 host connected to is not the name of the server. `UseCurrentUser` authenticates as the current Windows user, without a password.
 That is the user of the thread that starts to connect, or that makes a DCOM client, also for the connections opened later;
-`WithCapturedUser` keeps the user of a thread for connections made on another one, except for the SMB session of a named pipe:
-that one is of the user of the thread that connects.
+`WithCapturedUser` keeps the user of a thread for connections made on another one.
 
 Some services answer on a named pipe only. `PipeConnection` opens the SMB session, or uses one that is open:
 

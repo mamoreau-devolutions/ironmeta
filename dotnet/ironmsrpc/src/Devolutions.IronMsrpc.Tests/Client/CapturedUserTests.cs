@@ -5,7 +5,9 @@ using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Dcom;
+using Devolutions.IronMsrpc.NamedPipes;
 using Devolutions.IronMsrpc.Pdu;
+using Devolutions.IronMsrpc.Tests.NamedPipes;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 
@@ -47,6 +49,25 @@ public class CapturedUserTests
         await WindowsIdentity.RunImpersonatedAsync(
             anonymous, () => EndsAsync(() => client.ActivateAsync(Guid.NewGuid(), Guid.NewGuid())));
         Assert.Equal([Users.Own], users.Seen);
+    }
+
+    /// <summary>The user is for the SMB session too.</summary>
+    [SkippableFact]
+    public async Task ANamedPipeIsOfItsUser()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has a current user");
+        using var smb = new SmbPipes((_, _) => Task.CompletedTask, Server.EchoService.Alice);
+        var users = new Users();
+        var options = new RpcConnectionOptions { UseCurrentUser = true, Contexts = users };
+        var captured = options.WithCapturedUser();
+        var smbOptions = smb.ClientOptions with { SecurityContextFactory = users };
+        using var anonymous = GetAnonymousToken();
+        await WindowsIdentity.RunImpersonatedAsync(anonymous, async () =>
+        {
+            await EndsAsync(() => PipeConnection.ConnectAsync("server", SmbPipes.Name, Interface, captured, smbOptions));
+            await EndsAsync(() => PipeConnection.ConnectAsync("server", SmbPipes.Name, Interface, options, smbOptions));
+        });
+        Assert.Equal([Users.Own, Users.Anonymous], users.Seen);
     }
 
     [SkippableFact]
