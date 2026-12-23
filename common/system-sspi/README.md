@@ -18,6 +18,10 @@ of the same account are acquired during its first step, even with another passwo
 one account at a time. For the current user, an identity is the logon session of the
 thread, as an application may impersonate one user after another.
 
+A login that ends without the signing, encryption, replay detection or message order that was asked for fails with
+`Error::NotGranted`, before its last token goes to the server. The same goes for the server's proof of its identity, which is
+always asked for, except with NTLM, which has none. Delegation is the domain's to give: `Context::attributes` tells.
+
 `Context::step` blocks: Windows may ask a domain controller. Call it from a thread that may wait.
 
 The server side is not here: nothing needs it.

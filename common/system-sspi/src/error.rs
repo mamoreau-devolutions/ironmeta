@@ -19,6 +19,8 @@ pub enum Error {
     UnexpectedStatus(i32),
     /// Negotiate chose another package than Kerberos and NTLM.
     UnknownPackage(String),
+    /// The login ended without this, which [`Options`](crate::Options) asked for.
+    NotGranted(&'static str),
 }
 
 impl Error {
@@ -52,6 +54,7 @@ impl fmt::Display for Error {
             Self::TooLarge => f.write_str("the buffer is too large for SSPI"),
             Self::UnexpectedStatus(status) => write!(f, "unexpected SSPI status 0x{status:08X}"),
             Self::UnknownPackage(name) => write!(f, "Negotiate chose the unknown package `{name}`"),
+            Self::NotGranted(missing) => write!(f, "the login did not give what was asked for: {missing}"),
         }
     }
 }

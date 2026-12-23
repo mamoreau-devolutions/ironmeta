@@ -86,6 +86,25 @@ impl Options {
         }
         flags
     }
+
+    /// Fails a login that completed without what was asked for.
+    fn check_granted(&self, granted: u32, is_ntlm: bool) -> Result<(), Error> {
+        let missing = self.requirements() & !granted;
+        for (flag, name) in [
+            (ISC_REQ_INTEGRITY, "signing"),
+            (ISC_REQ_CONFIDENTIALITY, "encryption"),
+            (ISC_REQ_REPLAY_DETECT, "replay detection"),
+            (ISC_REQ_SEQUENCE_DETECT, "message order"),
+        ] {
+            if missing & flag != 0 {
+                return Err(Error::NotGranted(name));
+            }
+        }
+        if missing & ISC_REQ_MUTUAL_AUTH != 0 && !is_ntlm {
+            return Err(Error::NotGranted("the server's proof of its identity"));
+        }
+        Ok(())
+    }
 }
 
 /// What a step gives.
@@ -106,7 +125,8 @@ impl fmt::Debug for Step {
     }
 }
 
-/// What Windows granted, which may be less than what was asked for.
+/// What Windows granted. A login that asked for more fails with [`Error::NotGranted`], except for the delegation, which is the
+/// domain's to give, and the server's proof with NTLM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {
     /// The server proved who it is. NTLM never does.
@@ -137,6 +157,9 @@ pub struct Context {
     options: Options,
     attributes: Attributes,
     is_complete: bool,
+    /// What Windows is made not to grant.
+    #[cfg(test)]
+    withheld: u32,
 }
 
 impl fmt::Debug for Context {
@@ -160,6 +183,8 @@ impl Context {
             options,
             attributes: Attributes::default(),
             is_complete: false,
+            #[cfg(test)]
+            withheld: 0,
         })
     }
 
@@ -169,7 +194,10 @@ impl Context {
     }
 
     /// Runs one step with the token of the server, none for the first. Blocks: Windows may ask a domain controller.
+    ///
+    /// The last step fails, without a token for the server, if Windows did not grant what the [`Options`] ask for.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> Result<Step, Error> {
+        self.is_complete = false;
         let mut input = Input::new(server_token, self.options.channel_bindings.as_deref());
         let mut input_buffers = input.raw()?;
         let input = describe(&mut input_buffers)?;
@@ -224,8 +252,16 @@ impl Context {
             SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE => false,
             other => return Err(Error::UnexpectedStatus(other)),
         };
+        #[cfg(test)]
+        let attributes = attributes & !self.withheld;
+        // NTLM cannot prove who the server is, whatever Windows reports. Another package that Negotiate chose has to, also an
+        // unknown one.
+        let is_ntlm = complete && matches!(self.chosen(new_handle), Ok(Package::Ntlm));
+        if complete {
+            self.options.check_granted(attributes, is_ntlm)?;
+        }
         self.attributes = Attributes {
-            mutual_authentication: attributes & ISC_RET_MUTUAL_AUTH != 0,
+            mutual_authentication: attributes & ISC_RET_MUTUAL_AUTH != 0 && !is_ntlm,
             integrity: attributes & ISC_RET_INTEGRITY != 0,
             privacy: attributes & ISC_RET_CONFIDENTIALITY != 0,
             delegation: attributes & ISC_RET_DELEGATE != 0,
@@ -245,6 +281,10 @@ impl Context {
     /// The package that protects the messages: what Negotiate chose, or the one that was asked for.
     pub fn package(&self) -> Result<Package, Error> {
         let handle = self.established()?;
+        self.chosen(handle)
+    }
+
+    fn chosen(&self, handle: SecHandle) -> Result<Package, Error> {
         if self.package != Package::Negotiate {
             return Ok(self.package);
         }
@@ -445,5 +485,69 @@ pub(crate) fn check(function: &'static str, status: i32) -> Result<(), Error> {
         Ok(())
     } else {
         Err(Error::Windows { function, status })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::Security::Authentication::Identity::{ISC_RET_REPLAY_DETECT, ISC_RET_SEQUENCE_DETECT};
+
+    use super::*;
+
+    /// A CHALLENGE_MESSAGE ([MS-NLMP] 2.2.1.2) of the server `S`, which does everything.
+    fn challenge() -> Vec<u8> {
+        // The names of its domain and of itself, and the end of the list.
+        const INFO: &[u8] = b"\x02\0\x02\0S\0\x01\0\x02\0S\0\0\0\0\0";
+        let mut message = b"NTLMSSP\0\x02\0\0\0".to_vec();
+        message.extend_from_slice(&[2, 0, 2, 0, 56, 0, 0, 0]);
+        message.extend_from_slice(&0xE28A_8235u32.to_le_bytes());
+        message.extend_from_slice(b"\x01\x02\x03\x04\x05\x06\x07\x08");
+        message.extend_from_slice(&[0; 8]);
+        message.extend_from_slice(&[16, 0, 16, 0, 58, 0, 0, 0]);
+        message.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 15]);
+        message.extend_from_slice(b"S\0");
+        message.extend_from_slice(INFO);
+        message
+    }
+
+    /// The end of an NTLM login to which Windows does not grant the flags of `withheld`.
+    fn log_in(protection: Protection, withheld: u32, package: Package) -> (Context, Result<Step, Error>) {
+        let identity = Identity::account("nobody-of-this-machine", Some("."), "not a password");
+        let mut client = Context::new(identity, Package::Ntlm, "host/localhost", Options::new(protection)).unwrap();
+        client.withheld = withheld;
+        assert!(!client.step(None).unwrap().complete);
+        client.package = package;
+        let step = client.step(Some(&challenge()));
+        (client, step)
+    }
+
+    #[test]
+    fn a_login_without_what_was_asked_for_fails() {
+        const PROOF: &str = "the server's proof of its identity";
+        let (all, integrity, none) = (Protection::IntegrityAndPrivacy, Protection::Integrity, Protection::None);
+        for (protection, withheld, package, expected) in [
+            (all, 0, Package::Ntlm, None),
+            (all, ISC_RET_INTEGRITY, Package::Ntlm, Some("signing")),
+            (all, ISC_RET_CONFIDENTIALITY, Package::Ntlm, Some("encryption")),
+            (all, ISC_RET_REPLAY_DETECT, Package::Ntlm, Some("replay detection")),
+            (all, ISC_RET_SEQUENCE_DETECT, Package::Ntlm, Some("message order")),
+            (all, ISC_RET_MUTUAL_AUTH, Package::Ntlm, None),
+            (all, ISC_RET_MUTUAL_AUTH, Package::Kerberos, Some(PROOF)),
+            (integrity, ISC_RET_INTEGRITY, Package::Ntlm, Some("signing")),
+            (integrity, ISC_RET_CONFIDENTIALITY, Package::Ntlm, None),
+            (integrity, ISC_RET_MUTUAL_AUTH, Package::Kerberos, Some(PROOF)),
+            (none, !0, Package::Ntlm, None),
+            (none, !0, Package::Kerberos, Some(PROOF)),
+        ] {
+            let case = format!("{protection:?}, {withheld:#x}, {package:?}");
+            let (client, step) = log_in(protection, withheld, package);
+            match expected {
+                None => assert!(step.unwrap().complete, "{case}"),
+                Some(missing) => {
+                    assert_eq!(step.unwrap_err(), Error::NotGranted(missing), "{case}");
+                    assert_eq!(client.session_key().unwrap_err(), Error::NotEstablished, "{case}");
+                }
+            }
+        }
     }
 }

@@ -228,7 +228,11 @@ fn the_current_user_logs_in_and_exchanges_messages() {
         let (mut client, server) = logged_in(Identity::CurrentUser, package, dce_style);
         let attributes = client.attributes();
         assert!(attributes.integrity && attributes.privacy && !attributes.delegation);
-        assert!(matches!(client.package().unwrap(), Package::Ntlm | Package::Kerberos));
+        // Windows reports a proof of the server's identity for NTLM too.
+        assert_eq!(
+            attributes.mutual_authentication,
+            client.package().unwrap() == Package::Kerberos
+        );
         let key = client.session_key().unwrap();
         assert!(!key.is_empty());
         assert_eq!(key, server.session_key());
@@ -327,6 +331,53 @@ fn an_unknown_account_is_refused() {
     let authenticate = client.step(Some(&challenge)).unwrap();
     assert!(authenticate.complete);
     server.accept(&authenticate.token).unwrap_err();
+}
+
+/// A client that asked for protection has it or fails, whatever flags of the server's challenge were cleared on the way.
+#[test]
+fn no_challenge_turns_protection_off() {
+    let identity = Identity::account("nobody-of-this-machine", Some("."), "not a password");
+    for package in [Package::Ntlm, Package::Negotiate] {
+        for protection in [Protection::Integrity, Protection::IntegrityAndPrivacy] {
+            // SIGN, SEAL, both, ALWAYS_SIGN, EXTENDED_SESSIONSECURITY, 128, KEY_EXCH, and all of them ([MS-NLMP] 2.2.2.5).
+            for cleared in [
+                0x10u32,
+                0x20,
+                0x30,
+                0x8000,
+                0x8_0000,
+                0x2000_0000,
+                0x4000_0000,
+                0x6008_8030,
+            ] {
+                let mut client = Context::new(identity, package, "host/localhost", Options::new(protection)).unwrap();
+                let name = if package == Package::Ntlm { "NTLM" } else { "Negotiate" };
+                let mut server = Server::new(name, false);
+                let (mut challenge, _) = server.accept(&client.step(None).unwrap().token).unwrap();
+                let start = challenge.windows(8).position(|w| w == b"NTLMSSP\0").unwrap() + 20;
+                let flags = &mut challenge[start..start + 4];
+                let value = u32::from_le_bytes(flags.try_into().unwrap());
+                flags.copy_from_slice(&(value & !cleared).to_le_bytes());
+
+                let step = client.step(Some(&challenge));
+                let case = format!(
+                    "{package:?}, {protection:?}, {:#x} cleared of {value:#x}",
+                    value & cleared
+                );
+                if !step.is_ok_and(|step| step.complete) {
+                    assert_eq!(client.sizes().unwrap_err(), Error::NotEstablished, "{case}");
+                } else {
+                    let granted = client.attributes();
+                    assert!(granted.integrity, "{case}");
+                    if protection == Protection::IntegrityAndPrivacy {
+                        assert!(granted.privacy, "{case}");
+                        let wrapped = client.wrap(b"a secret body").unwrap();
+                        assert!(!wrapped.windows(6).any(|w| w == b"secret"), "{case}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
