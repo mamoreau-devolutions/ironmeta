@@ -177,7 +177,8 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
 - Always Encrypted: enclave computations (secure enclaves) are not supported, nor are the certificate store and
   Azure Key Vault reached directly (hand their RSA keys to `RsaKeyStoreProvider`, or implement
   `KeyStoreProvider`). Encrypted output parameters are decrypted when the call went through `encrypt_parameters`
-  (which `query` does), since only `sp_describe_parameter_encryption` names their key.
+  (which `query` does), since only `sp_describe_parameter_encryption` names their key. Bulk inserts refuse
+  encrypted columns.
 - Extended Protection (SQL Server set to Allowed or Required): SQL Server's channel binding is `tls-unique` (the
   TLS 1.2 Finished message), which rustls does not expose; ironsql's `Channel Binding=true` sends
   `tls-server-end-point`, which SQL Server refuses, so over TDS 7.x Windows logins fail with Required (leave

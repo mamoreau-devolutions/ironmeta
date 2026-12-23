@@ -16,10 +16,14 @@ pub struct BulkColumn {
     pub flags: ColumnFlags,
 }
 
-/// Writes the COLMETADATA token describing the bulk load columns.
-pub fn encode_bulk_metadata(dst: &mut WriteBuf, columns: &[BulkColumn]) -> EncodeResult<()> {
+/// Writes the COLMETADATA token describing the bulk load columns. When `column_encryption` was negotiated, SQL Server
+/// expects a table of keys in it, which is empty here.
+pub fn encode_bulk_metadata(dst: &mut WriteBuf, columns: &[BulkColumn], column_encryption: bool) -> EncodeResult<()> {
     dst.write_u8(token_type::COLMETADATA);
     dst.write_u16(u16::try_from(columns.len()).map_err(|_| EncodeError::invalid_field(NAME, "Count", "too many"))?);
+    if column_encryption {
+        dst.write_u16(0); // CekTable: EkValueCount
+    }
     for column in columns {
         dst.write_u32(0); // UserType
         dst.write_u16(column.flags.bits());

@@ -73,7 +73,7 @@ public sealed record BulkPlan(IReadOnlyList<ColumnMetadata> Columns, string Stat
     /// Chooses among the columns of <paramref name="table"/>, described by <c>SELECT TOP 0 * FROM table</c>.
     /// </summary>
     /// <param name="table">The name of the table, quoted as needed: it goes into the statement as it is.</param>
-    /// <exception cref="ArgumentException">A column does not exist or takes no values.</exception>
+    /// <exception cref="ArgumentException">A column does not exist or takes no values, or is encrypted.</exception>
     public static BulkPlan Create(string table, IReadOnlyList<ColumnMetadata> metadata, BulkOptions options)
     {
         var selected = options.Columns is null
@@ -82,6 +82,11 @@ public sealed record BulkPlan(IReadOnlyList<ColumnMetadata> Columns, string Stat
         if (selected.Length == 0)
         {
             throw new ArgumentException($"{table} has no column that takes values");
+        }
+
+        if (Array.Find(selected, column => column.Crypto is not null) is { } encrypted)
+        {
+            throw new ArgumentException($"column {encrypted.Name} of {table} is encrypted, which a bulk insert cannot write");
         }
 
         var types = selected.Select(column => SentType(column.Type)).ToArray();

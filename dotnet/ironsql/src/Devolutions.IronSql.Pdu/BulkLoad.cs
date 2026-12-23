@@ -7,10 +7,21 @@ public static class BulkLoad
 {
     private const string Name = "BulkLoadBCP";
 
-    public static void EncodeColumns(WireWriter writer, IReadOnlyList<ColumnMetadata> columns)
+    /// <param name="columnEncryption">
+    /// Whether it was negotiated: SQL Server then expects a table of keys, which is empty here.
+    /// </param>
+    public static void EncodeColumns(
+        WireWriter writer,
+        IReadOnlyList<ColumnMetadata> columns,
+        bool columnEncryption = false)
     {
         writer.WriteByte(TokenType.ColMetaData);
         writer.WriteUInt16LittleEndian(TdsStrings.ToUInt16(columns.Count, Name, "Count"));
+        if (columnEncryption)
+        {
+            EncryptionKeyInfo.EncodeTable(writer, []);
+        }
+
         foreach (var column in columns)
         {
             // The server ignores the name of the table, but wants one.

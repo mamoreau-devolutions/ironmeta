@@ -51,7 +51,11 @@ impl Client {
         self.unfinished = Some(PacketType::BulkLoad);
 
         let mut buf = WriteBuf::new();
-        encode_bulk_metadata(&mut buf, &columns)?;
+        encode_bulk_metadata(
+            &mut buf,
+            &columns,
+            self.connection_info().column_encryption_version() > 0,
+        )?;
 
         Ok(BulkInsert {
             client: self,

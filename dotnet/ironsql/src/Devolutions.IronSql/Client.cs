@@ -494,6 +494,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
         _unfinished = PacketType.BulkLoad;
     }
 
+    /// <summary>Whether column encryption was negotiated: metadata then has a table of keys, both ways.</summary>
+    internal bool HasColumnEncryption => _decoder.ColumnEncryption;
+
     /// <summary>How much data a packet holds.</summary>
     internal int PayloadSize => _channel.PayloadSize;
 

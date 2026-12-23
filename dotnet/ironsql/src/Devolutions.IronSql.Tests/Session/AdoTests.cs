@@ -413,6 +413,21 @@ public sealed class AdoTests
         Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
     }
 
+    /// <summary>The columns of the rows then have a table of keys, even without an encrypted column.</summary>
+    [Fact]
+    public void Bulk_copy_goes_on_with_column_encryption()
+    {
+        using var connection = Open("Column Encryption Setting=Enabled");
+        using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "t" };
+        using var table = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
+        table.Columns.Add("a", typeof(int));
+        table.Columns.Add("b", typeof(int));
+        table.Rows.Add(1, 2);
+        bulk.WriteToServer(table);
+        Assert.Equal(1, bulk.RowsCopied);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
+    }
+
     [Fact]
     public void Bulk_copy_joins_no_transaction_unasked()
     {

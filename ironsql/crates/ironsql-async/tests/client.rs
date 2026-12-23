@@ -895,6 +895,15 @@ async fn bulk_insert() {
         Err(Error::Usage(_))
     ));
     client.close().await.unwrap();
+
+    // With column encryption, the columns of the rows have a table of keys, even without an encrypted column.
+    let mut config = config(&address(&handle), EncryptionMode::NotSupported);
+    config.column_encryption = Some(Default::default());
+    let mut client = connect(&handle, config, None).await.unwrap();
+    assert!(client.connection_info().column_encryption_version() > 0);
+    let mut bulk = client.bulk_insert("people").await.unwrap();
+    bulk.send(&[SqlValue::from("x"), SqlValue::Int(1)]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
 }
 
 /// Prepared statements (prepared on first use, then run by handle, prepared again when parameter types change,

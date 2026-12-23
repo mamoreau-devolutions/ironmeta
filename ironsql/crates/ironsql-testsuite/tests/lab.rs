@@ -405,6 +405,16 @@ async fn always_encrypted_round_trip() {
         .await
         .unwrap();
 
+    // Rows go in bulk to other tables, not to encrypted columns.
+    client.execute("CREATE TABLE #plain (id int)", &[]).await.unwrap();
+    let mut bulk = client.bulk_insert("#plain").await.unwrap();
+    bulk.send(&[SqlValue::Int(7)]).await.unwrap();
+    assert_eq!(bulk.finalize().await.unwrap(), 1);
+    assert!(matches!(
+        client.bulk_insert("dbo.People").await,
+        Err(ironsql_tokio::Error::Usage(message)) if message.contains("encrypted")
+    ));
+
     // Stored encrypted: without column encryption, the column is varbinary.
     let mut plain = Client::connect(lab.config(lab.sspi(SspiPackage::Ntlm))).await.unwrap();
     let raw = plain

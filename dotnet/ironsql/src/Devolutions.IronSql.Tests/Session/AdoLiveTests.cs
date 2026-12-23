@@ -356,6 +356,21 @@ public sealed class AdoLiveTests
             procedure.ExecuteNonQuery();
             Assert.Equal("123-45-6789", ssn.Value);
 
+            // Rows go in bulk to other tables, not to encrypted columns.
+            Command(connection, "CREATE TABLE #plain (id int, name nvarchar(20))").ExecuteNonQuery();
+            using var rows = new DataTable { Locale = System.Globalization.CultureInfo.InvariantCulture };
+            rows.Columns.Add("id", typeof(int));
+            rows.Columns.Add("name", typeof(string));
+            rows.Rows.Add(7, "seven");
+            using var bulk = new SqlBulkCopy(connection) { DestinationTableName = "#plain" };
+            bulk.WriteToServer(rows);
+            Assert.Equal("seven", Command(connection, "SELECT name FROM #plain WHERE id = 7").ExecuteScalar());
+            bulk.DestinationTableName = "dbo.People";
+            bulk.ColumnMappings.Add("id", "id");
+            bulk.ColumnMappings.Add("name", "ssn");
+            Assert.Throws<ArgumentException>(() => bulk.WriteToServer(rows));
+            Assert.Equal(3, Command(connection, "SELECT COUNT(*) FROM dbo.People").ExecuteScalar());
+
             // It is encrypted for a connection that does not ask.
             var stored = Assert.IsType<byte[]>(Command(admin, "SELECT ssn FROM dbo.People WHERE id = 1").ExecuteScalar());
             Assert.True(stored.Length >= 65);

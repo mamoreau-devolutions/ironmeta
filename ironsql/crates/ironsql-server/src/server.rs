@@ -728,7 +728,7 @@ async fn handle_message<H: Handler, W: AsyncWrite + Unpin>(
         output.finish(&mut response).await?;
         return Ok(true);
     }
-    let request = match Request::decode(incoming.ty, &incoming.payload) {
+    let request = match Request::decode(incoming.ty, &incoming.payload, session.column_encryption()) {
         Ok(request) => request,
         Err(error) => {
             tracing::debug!(%error, "malformed request");

@@ -36,21 +36,23 @@ public abstract record ServerRequest
     /// <summary>Asks to cancel the request in progress.</summary>
     public sealed record Attention : ServerRequest;
 
+    /// <param name="columnEncryption">Whether it was negotiated: the columns of a bulk load then have a key table.</param>
     /// <exception cref="WireFormatException">The message is malformed, or not a request.</exception>
-    public static ServerRequest Decode(PacketType type, ReadOnlySpan<byte> payload) => type switch
-    {
-        PacketType.SqlBatch => new Batch(SqlBatch.Decode(payload)),
-        PacketType.Rpc => new Rpc(RpcRequest.Decode(payload)),
-        PacketType.TransactionManager => new TransactionManager(TransactionManagerRequest.Decode(payload)),
-        PacketType.BulkLoad => DecodeBulkLoad(payload),
-        PacketType.Attention => new Attention(),
-        _ => throw new SqlProtocolException($"unexpected {type} message"),
-    };
+    public static ServerRequest Decode(PacketType type, ReadOnlySpan<byte> payload, bool columnEncryption = false) =>
+        type switch
+        {
+            PacketType.SqlBatch => new Batch(SqlBatch.Decode(payload)),
+            PacketType.Rpc => new Rpc(RpcRequest.Decode(payload)),
+            PacketType.TransactionManager => new TransactionManager(TransactionManagerRequest.Decode(payload)),
+            PacketType.BulkLoad => DecodeBulkLoad(payload, columnEncryption),
+            PacketType.Attention => new Attention(),
+            _ => throw new SqlProtocolException($"unexpected {type} message"),
+        };
 
     // COLMETADATA, rows, DONE ([MS-TDS] 2.2.6.1).
-    private static BulkLoad DecodeBulkLoad(ReadOnlySpan<byte> payload)
+    private static BulkLoad DecodeBulkLoad(ReadOnlySpan<byte> payload, bool columnEncryption)
     {
-        var decoder = new TokenDecoder(TdsVersion.V7_4);
+        var decoder = new TokenDecoder(TdsVersion.V7_4) { ColumnEncryption = columnEncryption };
         var reader = new TdsReader(payload);
         IReadOnlyList<ColumnMetadata>? columns = null;
         var rows = new List<SqlValue[]>();

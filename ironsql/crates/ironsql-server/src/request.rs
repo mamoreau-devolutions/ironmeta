@@ -32,13 +32,14 @@ pub struct BulkLoad {
 }
 
 impl Request {
-    /// Decodes a message read after the login.
-    pub fn decode(ty: PacketType, payload: &[u8]) -> Result<Self> {
+    /// Decodes a message read after the login. When `column_encryption` was negotiated, the columns of a bulk load have
+    /// a table of keys.
+    pub fn decode(ty: PacketType, payload: &[u8], column_encryption: bool) -> Result<Self> {
         Ok(match ty {
             PacketType::SqlBatch => Self::Batch(decode_exact(payload)?),
             PacketType::Rpc => Self::Rpc(decode_exact(payload)?),
             PacketType::TransactionManager => Self::TransactionManager(decode_exact(payload)?),
-            PacketType::BulkLoad => Self::BulkLoad(decode_bulk_load(payload)?),
+            PacketType::BulkLoad => Self::BulkLoad(decode_bulk_load(payload, column_encryption)?),
             PacketType::Attention => Self::Attention,
             other => return Err(Error::Protocol(format!("unexpected {other:?} message"))),
         })
@@ -46,8 +47,9 @@ impl Request {
 }
 
 /// BULK_LOAD: COLMETADATA, ROW tokens, DONE ([MS-TDS] 2.2.6.1).
-fn decode_bulk_load(payload: &[u8]) -> Result<BulkLoad> {
+fn decode_bulk_load(payload: &[u8], column_encryption: bool) -> Result<BulkLoad> {
     let mut decoder = TokenDecoder::new(TdsVersion::V7_4);
+    decoder.set_column_encryption(column_encryption);
     let mut cursor = ReadCursor::new(payload);
     let mut columns = None;
     let mut rows = Vec::new();

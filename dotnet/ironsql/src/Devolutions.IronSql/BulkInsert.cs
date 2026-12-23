@@ -25,7 +25,7 @@ public sealed class BulkInsert
     {
         _client = client;
         _plan = plan;
-        BulkLoad.EncodeColumns(_writer, plan.Columns);
+        BulkLoad.EncodeColumns(_writer, plan.Columns, client.HasColumnEncryption);
     }
 
     /// <summary>The columns to give values for, in order.</summary>

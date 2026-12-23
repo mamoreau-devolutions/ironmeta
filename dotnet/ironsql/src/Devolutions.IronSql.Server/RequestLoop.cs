@@ -208,7 +208,7 @@ internal sealed class RequestLoop
         ServerRequest request;
         try
         {
-            request = ServerRequest.Decode(message.Type, message.Payload);
+            request = ServerRequest.Decode(message.Type, message.Payload, _session.LoginInfo.ColumnEncryption);
         }
         catch (WireFormatException)
         {

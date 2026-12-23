@@ -287,6 +287,21 @@ public class ClientConnectorTests
         Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", metadata, new BulkOptions { Columns = ["id"] }));
         Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", metadata, new BulkOptions { Columns = ["nope"] }));
 
+        // The values would arrive unencrypted.
+        var secret = Column("secret", "int") with
+        {
+            Flags = ColumnFlags.Encrypted,
+            Crypto = new CryptoMetadata(
+                TypeInfo.FromSqlType("int")!,
+                new CipherAlgorithm(CipherAlgorithm.AeadAes256CbcHmacSha256, ColumnEncryptionType.Randomized),
+                NormalizationVersion: 1),
+        };
+        Assert.Contains(
+            "secret",
+            Assert.Throws<ArgumentException>(() => BulkPlan.Create("t", [.. metadata, secret], new BulkOptions())).Message,
+            StringComparison.Ordinal);
+        BulkPlan.Create("t", [.. metadata, secret], new BulkOptions { Columns = ["a"] });
+
         static ColumnMetadata Column(string name, string type) => new(name, TypeInfo.FromSqlType(type)!);
     }
 
