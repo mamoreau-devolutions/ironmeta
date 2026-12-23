@@ -13,8 +13,6 @@ mod recovery;
 pub mod relay;
 pub mod sspi_auth;
 pub mod statement;
-#[cfg(windows)]
-mod system_sspi;
 mod windows_user;
 
 pub use config::{

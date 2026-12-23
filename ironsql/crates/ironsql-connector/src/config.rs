@@ -85,7 +85,8 @@ pub enum SspiBackend {
     Auto,
     /// `sspi-rs`: portable, needs a user name and password.
     Portable,
-    /// The operating system's security library: SSPI on Windows. Not available elsewhere yet (GSSAPI).
+    /// The operating system's security library: SSPI on Windows, an error elsewhere (no GSSAPI yet). It uses the Kerberos
+    /// tickets, the KDC discovery and the policies of the machine, so a [`SspiCredentials::kdc_url`] is an error.
     System,
 }
 
@@ -131,8 +132,8 @@ pub struct SspiCredentials {
     /// NetBIOS domain name, when not part of `username`.
     pub domain: Option<String>,
     /// KDC address, such as `tcp://dc.example.com:88`, or a KDC proxy (MS-KKDCP) such as
-    /// `https://gateway.example.com/KdcProxy`. When missing, the KDC is discovered. sspi-rs only: the system
-    /// library uses the machine's Kerberos configuration.
+    /// `https://gateway.example.com/KdcProxy`. When missing, the KDC is discovered. sspi-rs only: an error
+    /// with the system library, which uses the machine's Kerberos configuration.
     pub kdc_url: Option<String>,
     /// Extra trusted certificate (path to a PEM or DER file) for an `https://` KDC proxy, such as a private CA.
     /// The system's trusted roots are used too, unless `kdc_proxy_exclude_system_roots` is set.

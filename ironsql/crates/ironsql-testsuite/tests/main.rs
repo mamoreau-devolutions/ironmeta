@@ -916,6 +916,10 @@ async fn integrated_authentication() {
         if let Credentials::Sspi(sspi) = &mut config.credentials {
             sspi.backend = backend;
             sspi.channel_binding = channel_binding;
+            if backend == SspiBackend::System {
+                // It finds the KDC by itself, and refuses the URL of one.
+                sspi.kdc_url = None;
+            }
         }
         let mut client = Client::connect(config).await.unwrap();
         let row = client

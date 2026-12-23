@@ -22,6 +22,10 @@ use ironsql_tokio::{
 
 /// Tests that create and drop databases run one at a time: concurrent `ALTER DATABASE` statements fail with error
 /// 952 ("database is in transition").
+#[cfg(windows)]
+#[path = "../../ironsql-proxy/tests/common/net_only.rs"]
+mod net_only;
+
 static DATABASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn env(name: &str) -> Option<String> {
@@ -813,4 +817,103 @@ async fn bulk_insert_into_other_collations() {
         );
     }
     client.close().await.unwrap();
+}
+
+/// Set for the process of the current user.
+#[cfg(windows)]
+const AS_CURRENT_USER: &str = "IRONSQL_LAB_AS_CURRENT_USER";
+
+/// Logs in with Windows' own library, over TDS 7.4 and 8.0, and returns what went wrong. The channel is bound over TDS 8.0
+/// only: over TDS 7.4, SQL Server refuses this kind of binding.
+#[cfg(windows)]
+async fn system_logins(server: &str, credentials: impl Fn(SspiPackage) -> SspiCredentials) -> Vec<String> {
+    use ironsql_tokio::EncryptionMode;
+
+    let mut failures = Vec::new();
+    let mut pin = None;
+    for (package, schemes) in [
+        (SspiPackage::Ntlm, &["NTLM"][..]),
+        (SspiPackage::Negotiate, &["NTLM", "KERBEROS"]),
+        (SspiPackage::Kerberos, &["KERBEROS"]),
+    ] {
+        for (encryption, binds) in [
+            (EncryptionMode::On, false),
+            (EncryptionMode::Strict, false),
+            (EncryptionMode::Strict, true),
+        ] {
+            let mut config = Config::from_connection_string(&format!(
+                "Server={server};TrustServerCertificate=true;Connect Timeout=30"
+            ))
+            .unwrap();
+            config.encryption = encryption;
+            config.server_certificate_sha256 = pin.filter(|_| encryption == EncryptionMode::Strict);
+            config.credentials = Credentials::Sspi(SspiCredentials {
+                channel_binding: binds,
+                ..credentials(package)
+            });
+            let case = format!("{package:?} {encryption:?} binds={binds}");
+            match Client::connect(config).await {
+                Ok(mut client) => {
+                    let certificate = client.connection_info().server_certificate.as_deref();
+                    pin = certificate.map(ironsql_tokio::connector::certificate::sha256);
+                    let scheme = auth_scheme(&mut client).await;
+                    eprintln!("{case}: {scheme}");
+                    if !schemes.contains(&scheme.as_str()) {
+                        failures.push(format!("{case}: {scheme}"));
+                    }
+                }
+                Err(error) => failures.push(format!("{case}: {error}")),
+            }
+        }
+    }
+    failures
+}
+
+/// Windows' own library, with the account.
+#[cfg(windows)]
+#[tokio::test]
+async fn system_library_with_an_account() {
+    let Some(lab) = Lab::get("system_library_with_an_account") else {
+        return;
+    };
+    let failures = system_logins(&lab.server, |package| SspiCredentials {
+        backend: SspiBackend::System,
+        // Outside of the domain, Windows finds no KDC for its short name.
+        username: format!("{}@{}", lab.account(), lab.realm()),
+        ..lab.sspi(package)
+    })
+    .await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The current user, who has the account for the network, in the process that [`as_the_current_user`] starts.
+#[cfg(windows)]
+#[tokio::test]
+async fn current_user_of_windows() {
+    if env(AS_CURRENT_USER).is_none() {
+        return;
+    }
+    let failures = system_logins(&env("IRONSQL_LAB_SERVER").unwrap(), |package| SspiCredentials {
+        package,
+        ..SspiCredentials::default()
+    })
+    .await;
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn as_the_current_user() {
+    if env(AS_CURRENT_USER).is_some() {
+        return;
+    }
+    if let Some(lab) = Lab::get("as_the_current_user") {
+        net_only::run_again(
+            "current_user_of_windows",
+            lab.account(),
+            &lab.realm(),
+            &lab.password,
+            AS_CURRENT_USER,
+        );
+    }
 }

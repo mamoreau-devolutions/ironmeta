@@ -56,7 +56,8 @@ self-test of the same name runs it against `ironsql-server` in all three modes, 
 
 ## Lab tests (`tests/lab.rs`)
 
-NTLM and Kerberos logins with the portable security library, including Kerberos through a KDC proxy (MS-KKDCP)
+NTLM and Kerberos logins with the portable security library and, on Windows, with the system's (with the account, and as
+the current user, in a process that has the account for the network only), including Kerberos through a KDC proxy (MS-KKDCP)
 trusted through its CA only (`KDC Proxy Exclude System Roots`), and refused without it; a query notification
 delivered through Service Broker; and Always Encrypted (a throwaway database with a column master key the test
 generates, encrypted inserts of several types, decryption, a lookup on deterministic columns). The account needs

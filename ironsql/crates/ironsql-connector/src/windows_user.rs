@@ -6,8 +6,6 @@ use core::pin::pin;
 use core::{fmt, future};
 
 use crate::ConnectorResult;
-#[cfg(windows)]
-use crate::system_sspi::ThreadToken;
 
 /// A Windows user that a thread ran as, impersonated or not, and what it takes to log in as them later, from any thread.
 ///
@@ -20,7 +18,7 @@ pub struct WindowsUser {
     /// The logon session, when it has other credentials for the network than the user's (`runas /netonly`).
     logon: Option<u64>,
     #[cfg(windows)]
-    token: ThreadToken,
+    user: system_sspi::CurrentUser,
 }
 
 impl PartialEq for WindowsUser {
@@ -51,11 +49,11 @@ impl WindowsUser {
     pub fn current() -> ConnectorResult<Option<Self>> {
         #[cfg(windows)]
         {
-            let current = crate::system_sspi::current_token()?;
+            let user = system_sspi::CurrentUser::new()?;
             Ok(Some(Self {
-                logon: current.is_for_network_only().then_some(current.logon),
-                sid: current.sid,
-                token: current.token,
+                logon: user.is_for_network_only().then(|| user.logon_id()),
+                sid: user.sid().to_vec(),
+                user,
             }))
         }
         #[cfg(not(windows))]
@@ -69,11 +67,16 @@ impl WindowsUser {
         Self::current().is_ok_and(|current| current.as_ref() == Some(self))
     }
 
+    #[cfg(windows)]
+    pub(crate) fn as_system(&self) -> &system_sspi::CurrentUser {
+        &self.user
+    }
+
     /// Runs `f` as this user, on the calling thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> ConnectorResult<T> {
         #[cfg(windows)]
         {
-            let _impersonation = self.token.impersonate()?;
+            let _impersonation = self.user.impersonate()?;
             Ok(f())
         }
         #[cfg(not(windows))]

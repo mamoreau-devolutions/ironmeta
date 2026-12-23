@@ -18,7 +18,8 @@ pub enum ConnectorError {
     Login(ServerMessage),
     /// The SSPI provider (NTLM, Kerberos, Negotiate) failed.
     Sspi(sspi::Error),
-    /// A function of the system security library failed with this status (`SEC_E_*` on Windows).
+    /// A function of the system security library failed with this status (`SEC_E_*` on Windows, or the code of
+    /// `GetLastError`).
     SystemSspi { function: &'static str, status: i32 },
     /// Client and server could not agree on encryption.
     Encryption(&'static str),
@@ -102,5 +103,15 @@ impl From<EncodeError> for ConnectorError {
 impl From<sspi::Error> for ConnectorError {
     fn from(e: sspi::Error) -> Self {
         Self::Sspi(e)
+    }
+}
+
+#[cfg(windows)]
+impl From<system_sspi::Error> for ConnectorError {
+    fn from(e: system_sspi::Error) -> Self {
+        match e {
+            system_sspi::Error::Windows { function, status } => Self::SystemSspi { function, status },
+            other => Self::Protocol(other.to_string()),
+        }
     }
 }

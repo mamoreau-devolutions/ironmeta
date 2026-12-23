@@ -23,5 +23,9 @@ picky-krb = "0.13"
 tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "sync"] }
 tracing-subscriber.workspace = true
 
+# A process with other credentials for the network, for `tests/lab.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

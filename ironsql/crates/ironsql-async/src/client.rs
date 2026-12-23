@@ -39,7 +39,8 @@ pub struct ConnectOptions<'a> {
     /// Runs TLS handshakes; needed unless encryption is off (`Encrypt=NotSupported`) or the transport is TLS.
     pub tls: Option<&'a dyn TlsConnector>,
     /// Sends Kerberos requests to the KDC without blocking (`fetch` to a KDC proxy in a browser). Without it, the
-    /// connector's blocking client is used, which a browser does not have.
+    /// connector's blocking client is used, which a browser does not have. Windows' own library blocks either way
+    /// (`SspiBackend::System`, also by default for the current user): it finds the KDC by itself.
     pub network: Option<&'a dyn AsyncNetworkClient>,
     /// The stream already is TLS to the server, such as a Devolutions Gateway `/jet/fwd/tls` WebSocket: with
     /// strict encryption (TDS 8.0, TLS before PRELOGIN), the client sends TDS on it directly. Whatever runs that TLS

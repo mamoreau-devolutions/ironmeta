@@ -65,13 +65,13 @@ from ENVCHANGE and SESSIONSTATE tokens. A reset acknowledgment brings it back to
 set, then only what changed. It is recoverable while the server has marked every state recoverable.
 
 SSPI authentication (`Ntlm`, `Kerberos`, `Negotiate`) runs on a security library chosen per connection with
-`SspiCredentials::backend`: sspi-rs, or the system library (`system_sspi`, Windows SSPI through `windows-sys`;
-a GSSAPI backend would slot in there on other platforms). `Auto` picks the system library when no user name is
-given. The Windows backend shares one credentials handle between the contexts of an identity: acquiring explicit
-credentials while another context of the same user is between rounds makes that context fail. The first token
-is carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final server token that needs no answer
+`SspiCredentials::backend`: sspi-rs, or the system library (Windows SSPI through the shared
+crate [`system-sspi`](../common/system-sspi); a GSSAPI backend would slot in there on other platforms). `Auto`
+picks the system library when no user name is given. What the chosen library cannot do is an error, never a change of
+library: a KDC URL with the system's, the current user with sspi-rs. The first token is
+carried in LOGIN7, continuation tokens in SSPI (0x11) messages; a final server token that needs no answer
 (Kerberos AP-REP, SPNEGO accept-completed) is followed by LOGINACK without anything from the client. Kerberos may need the KDC: `KdcClient` talks to it with blocking
-`std::net` I/O, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`). The
+`std::net` I/O, and the system library asks a domain controller itself, so the Tokio driver runs those steps with `spawn_blocking` (`ClientConnector::may_block`). The
 Tokio driver hands sspi-rs its own network client, which adds KDC proxies ([MS-KKDCP]): sspi-rs wraps each
 Kerberos message in a `KDC-PROXY-MESSAGE`, and the client POSTs it (`application/kerberos`) over HTTP or HTTPS
 on the runtime, waiting for the reply on the blocking thread; `tcp://` and `udp://` go to `KdcClient`.

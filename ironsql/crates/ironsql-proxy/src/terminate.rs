@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ironsql_connector::relay::{
     Content, DEFAULT_MAX_MESSAGE_LEN, Direction, Message, MessageFilter, PendingReset, Verdict, decode_request,
 };
-use ironsql_connector::{ApplicationIntent, Config, Credentials};
+use ironsql_connector::{ApplicationIntent, Config, Credentials, WindowsUser};
 use ironsql_core::ReadCursor;
 use ironsql_pdu::TdsVersion;
 use ironsql_pdu::login7::{FeatureExt, Login7, TypeFlags, feature_id};
@@ -41,7 +41,8 @@ pub struct TerminateConfig {
     /// are turned away.
     pub tls: Option<ServerTlsConfig>,
     /// The server and the credentials the proxy logs in with (the injected credentials). The client's database,
-    /// language, application name, read-only intent and packet size are applied on top.
+    /// language, application name, read-only intent and packet size are applied on top. The current Windows user is that of
+    /// the thread that starts to serve the client, unless [`Config::keep_current_user`] noted them before.
     pub upstream: Config,
     /// Hand server responses to the filter, buffered whole. When `false`, they stream through.
     pub filter_responses: bool,
@@ -219,6 +220,8 @@ where
     C: FnOnce(Config, Option<Vec<u8>>) -> Fut,
     Fut: Future<Output = ironsql_tokio::Result<RawConnection>>,
 {
+    // Before anything is waited for: the task may go on in another thread.
+    let user = WindowsUser::current()?;
     let mut timer = LoginTimer::new(config.login_timeout);
     let Some((first, client)) = timer.within(Prefixed::new(client)).await? else {
         return Ok(filter);
@@ -307,6 +310,9 @@ where
                                 None => false,
                             },
                         };
+                        if upstream_config.current_user.is_none() {
+                            upstream_config.current_user.clone_from(&user);
+                        }
                         let connect = connect
                             .take()
                             .ok_or_else(|| Error::Config(String::from("the login was decided twice")))?;

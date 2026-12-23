@@ -49,7 +49,11 @@ enum Provider {
     Kerberos(Box<Context<Kerberos>>),
     Negotiate(Box<Context<Negotiate>>),
     #[cfg(windows)]
-    System(Box<crate::system_sspi::SystemContext>),
+    System {
+        context: Box<system_sspi::Context>,
+        /// The current user, when the login is theirs.
+        user: Option<crate::WindowsUser>,
+    },
 }
 
 /// Client side of an SSPI security context exchange.
@@ -67,7 +71,7 @@ impl core::fmt::Debug for SspiSession {
             Provider::Ntlm(_) => "NTLM",
             Provider::Kerberos(_) => "Kerberos",
             #[cfg(windows)]
-            Provider::System(_) => "system",
+            Provider::System { .. } => "system",
             Provider::Negotiate(_) => "Negotiate",
         };
         f.debug_struct("SspiSession")
@@ -167,9 +171,38 @@ impl SspiSession {
         target: String,
         network: Arc<dyn NetworkClient>,
     ) -> ConnectorResult<Self> {
-        let context = crate::system_sspi::SystemContext::new(credentials, &target)?;
+        use system_sspi::{Context, Identity, Options, Package, Protection};
+
+        if credentials.kdc_url.is_some() {
+            return Err(ConnectorError::config(
+                "the system security library finds the KDC by itself: use `SSPI Library=sspi-rs` with a user name and \
+                 password, or remove the KDC URL",
+            ));
+        }
+        let user = if credentials.username.is_empty() {
+            crate::WindowsUser::current()?
+        } else {
+            None
+        };
+        let identity = match &user {
+            Some(user) => Identity::User(user.as_system()),
+            None => Identity::account(
+                &credentials.username,
+                credentials.domain.as_deref(),
+                &credentials.password,
+            ),
+        };
+        let package = match credentials.package {
+            SspiPackage::Negotiate => Package::Negotiate,
+            SspiPackage::Kerberos => Package::Kerberos,
+            SspiPackage::Ntlm => Package::Ntlm,
+        };
+        let context = Context::new(identity, package, &target, Options::new(Protection::Integrity))?;
         Ok(Self {
-            provider: Provider::System(Box::new(context)),
+            provider: Provider::System {
+                context: Box::new(context),
+                user,
+            },
             target,
             channel_bindings: None,
             network,
@@ -186,14 +219,20 @@ impl SspiSession {
 
     /// Sets the TLS channel binding (`tls-server-end-point` certificate hash) for Extended Protection.
     pub fn set_channel_binding(&mut self, certificate_hash: &[u8]) {
-        self.channel_bindings = Some(sec_channel_bindings(b"tls-server-end-point:", certificate_hash));
+        let bindings = sec_channel_bindings(b"tls-server-end-point:", certificate_hash);
+        #[cfg(windows)]
+        if let Provider::System { context, .. } = &mut self.provider {
+            context.set_channel_bindings(Some(bindings));
+            return;
+        }
+        self.channel_bindings = Some(bindings);
     }
 
     /// The user this is for, when it is the current one of Windows.
     pub(crate) fn windows_user(&self) -> Option<crate::WindowsUser> {
         match &self.provider {
             #[cfg(windows)]
-            Provider::System(context) => context.user.clone(),
+            Provider::System { user, .. } => user.clone(),
             _ => None,
         }
     }
@@ -204,7 +243,7 @@ impl SspiSession {
 
     /// Runs one `InitializeSecurityContext` round with the server token (none for the first round).
     ///
-    /// This may block while talking to the KDC.
+    /// This may block while talking to the KDC. It may run on any thread, also for the current user.
     pub fn step(&mut self, server_token: Option<&[u8]>) -> ConnectorResult<SspiOutput> {
         let network = Arc::clone(&self.network);
         let blocking = Blocking(network.as_ref());
@@ -213,7 +252,8 @@ impl SspiSession {
         )))
     }
 
-    /// As [`SspiSession::step`], with the network requests sent through `network`, without blocking.
+    /// As [`SspiSession::step`], with the network requests sent through `network`, without blocking. The system library
+    /// blocks all the same: it has network requests of its own.
     pub async fn step_async(
         &mut self,
         server_token: Option<&[u8]>,
@@ -225,14 +265,14 @@ impl SspiSession {
             Provider::Kerberos(ctx) => isc(ctx, &self.target, server_token, cb, network).await?,
             Provider::Negotiate(ctx) => isc(ctx, &self.target, server_token, cb, network).await?,
             #[cfg(windows)]
-            Provider::System(ctx) => {
-                let (token, complete) = ctx.step(server_token, cb)?;
-                let status = if complete {
+            Provider::System { context, .. } => {
+                let step = context.step(server_token)?;
+                let status = if step.complete {
                     SecurityStatus::Ok
                 } else {
                     SecurityStatus::ContinueNeeded
                 };
-                (status, token)
+                (status, step.token)
             }
         };
 

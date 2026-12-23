@@ -352,7 +352,7 @@ impl ClientConnector {
     }
 
     /// As [`ClientConnector::step`], with the KDC requests of Kerberos sent through `network` (an HTTP client on a
-    /// runtime, `fetch` in a browser): nothing blocks.
+    /// runtime, `fetch` in a browser): nothing blocks, except the system security library ([`crate::SspiBackend::System`]).
     pub async fn step_async(
         &mut self,
         input: Option<&[u8]>,
