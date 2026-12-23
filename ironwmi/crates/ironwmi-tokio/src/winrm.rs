@@ -23,6 +23,7 @@ use crate::row::{self, Row, RowValue};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
 use ironwmi_pdu::hresult;
 use ironwmi_winrm::digest::DigestClient;
+use ironwmi_winrm::http::{Reply, ReplyReader, base64_encode};
 use ironwmi_winrm::{HttpError, HttpSecurity};
 
 /// The default WinRM HTTP port.
@@ -132,6 +133,8 @@ pub struct WinRmClient {
     connector: Connector,
     /// The longest a request may wait for its response.
     timeout: Duration,
+    /// That of the request under way.
+    request_timeout: Duration,
     /// The connection must be replaced before the next request (lost, timed out, or closed by the server).
     broken: bool,
     /// The last request could not be written whole: the server never processed it.
@@ -312,10 +315,6 @@ fn denied(message: &str) -> Error {
     Error::Http(HttpError::with_hresult(message, hresult::ACCESS_DENIED))
 }
 
-fn lost(message: &str) -> Error {
-    Error::Http(HttpError::with_hresult(message, hresult::CALL_FAILED))
-}
-
 fn unexpected_status(status: u16) -> Error {
     Error::Http(ironwmi_winrm::status_error(status))
 }
@@ -441,6 +440,7 @@ impl WinRmClient {
             timeout,
             broken: false,
             unsent: false,
+            request_timeout: timeout,
         }
     }
 
@@ -491,14 +491,6 @@ impl WinRmClient {
     async fn authenticate_credssp(&mut self, credentials: &Credentials, server: &str) -> Result<()> {
         use crate::credssp::CredSspExchange;
 
-        let token_of = |reply: &Reply| {
-            reply.header("www-authenticate").and_then(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .find_map(|v| v.strip_prefix("CredSSP "))
-                    .and_then(base64_decode)
-            })
-        };
         for _ in 0..8 {
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
             if !session.is_handshaking() {
@@ -508,15 +500,13 @@ impl WinRmClient {
             let reply = self
                 .exchange(Some(&format!("CredSSP {}", base64_encode(&records))), None, &[])
                 .await?;
-            let offered = reply
-                .header("www-authenticate")
-                .is_some_and(|v| v.split(',').any(|v| v.trim().starts_with("CredSSP")));
-            if reply.status == 401 && !offered {
+            if reply.status == 401 && !reply.offers("CredSSP") {
                 return Err(http_error(
                     "the server does not offer CredSSP (WSMan:\\localhost\\Service\\Auth\\CredSSP is off)",
                 ));
             }
-            let token = token_of(&reply)
+            let token = reply
+                .token("CredSSP")
                 .ok_or_else(|| http_error(format!("CredSSP TLS handshake: HTTP {} without token", reply.status)))?;
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
             session.incoming(&token)?;
@@ -540,10 +530,14 @@ impl WinRmClient {
                 if reply.status == 401 {
                     return Err(denied("CredSSP authentication failed (401)"));
                 }
+                if !(200..300).contains(&reply.status) {
+                    return Err(unexpected_status(reply.status));
+                }
                 return Ok(());
             }
-            let token =
-                token_of(&reply).ok_or_else(|| http_error(format!("CredSSP: HTTP {} without token", reply.status)))?;
+            let token = reply
+                .token("CredSSP")
+                .ok_or_else(|| http_error(format!("CredSSP: HTTP {} without token", reply.status)))?;
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
             server_request = Some(session.incoming(&token)?);
         }
@@ -619,7 +613,6 @@ impl WinRmClient {
     async fn authenticate(&mut self) -> Result<()> {
         let scheme = self.security.scheme();
         let network = self.connector.network();
-        let prefix = format!("{scheme} ");
         let mut server_token: Option<Vec<u8>> = None;
         for _ in 0..8 {
             let token = self.security.step(server_token.as_deref(), network.as_ref())?;
@@ -628,12 +621,7 @@ impl WinRmClient {
             }
             let header = format!("{scheme} {}", base64_encode(&token));
             let reply = self.exchange(Some(&header), None, &[]).await?;
-            let reply_token = reply.header("www-authenticate").and_then(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .find_map(|v| v.strip_prefix(prefix.as_str()))
-                    .and_then(base64_decode)
-            });
+            let reply_token = reply.token(scheme);
             if reply.status == 401 {
                 if self.security.is_complete() || reply_token.is_none() {
                     return Err(denied("authentication failed (401)"));
@@ -641,11 +629,18 @@ impl WinRmClient {
                 server_token = reply_token;
                 continue;
             }
+            if !(200..300).contains(&reply.status) {
+                return Err(unexpected_status(reply.status));
+            }
             // Mutual authentication: the last token comes with the success.
             if let Some(token) = reply_token
                 && !self.security.is_complete()
             {
                 self.security.step(Some(&token), network.as_ref())?;
+            }
+            // A server that skips the rest did not prove what it is.
+            if !self.security.is_complete() {
+                break;
             }
             return Ok(());
         }
@@ -668,8 +663,19 @@ impl WinRmClient {
     /// included: for a proxy that relays requests, after checking them with
     /// [`RequestInfo`](ironwmi_wsman::inspect::RequestInfo). Give the envelope the `a:To` of
     /// [`WinRmClient::endpoint`] (see [`replace_text`](ironwmi_wsman::inspect::replace_text)).
+    ///
+    /// A request whose `w:OperationTimeout` is longer than that of this client has as much more time, a day at most.
     pub async fn forward(&mut self, envelope: &str) -> Result<String> {
-        self.send_envelope(envelope.as_bytes().to_vec()).await
+        const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+        let asked = ironwmi_wsman::xml::parse(envelope)
+            .ok()
+            .and_then(|e| request::parse_duration(&e.path(&["Header", "OperationTimeout"])?.text))
+            .map_or(Duration::ZERO, |ms| {
+                Duration::from_millis(ms).min(MAX_TIMEOUT) + TIMEOUT_MARGIN
+            });
+        self.send_within(envelope.as_bytes().to_vec(), self.timeout.max(asked))
+            .await
     }
 
     /// The address requests go to, such as `http://server:5985/wsman`.
@@ -700,6 +706,11 @@ impl WinRmClient {
 
     /// Sends an envelope, opening a new connection first or once after as [`WinRmClient::send`] says.
     async fn send_envelope(&mut self, plain: Vec<u8>) -> Result<String> {
+        self.send_within(plain, self.timeout).await
+    }
+
+    async fn send_within(&mut self, plain: Vec<u8>, timeout: Duration) -> Result<String> {
+        self.request_timeout = timeout;
         if self.broken || self.is_stale().await {
             self.reconnect().await?;
         }
@@ -760,19 +771,13 @@ impl WinRmClient {
         if self.digest.is_some() {
             // Boxed, as it is rare and large.
             let reply = Box::pin(self.exchange_digest(&plain)).await?;
-            if reply.body.is_empty() {
-                return Err(unexpected_status(reply.status));
-            }
-            return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
+            return reply.into_envelope().map_err(Error::Http);
         }
         if !self.encrypt {
             let reply = self
                 .exchange(None, Some("application/soap+xml;charset=UTF-8"), &plain)
                 .await?;
-            if reply.status == 401 {
-                return Err(denied("unauthorized (401)"));
-            }
-            return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
+            return reply.into_envelope().map_err(Error::Http);
         }
         #[cfg(feature = "winrm-credssp")]
         if self.credssp.is_some() {
@@ -783,6 +788,13 @@ impl WinRmClient {
         let protocol = self.security.protocol();
         let body = encryption::encode(protocol, plain_length, &signature, &plain);
         let reply = self.exchange(None, Some(&protocol.content_type()), &body).await?;
+        // After an answer that cannot be read, the sequence numbers may not match any more.
+        let envelope = self.open_sealed(&reply);
+        self.broken |= envelope.is_err();
+        envelope
+    }
+
+    fn open_sealed(&mut self, reply: &Reply) -> Result<String> {
         if !reply
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
@@ -829,6 +841,7 @@ impl WinRmClient {
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
         {
+            self.broken = true;
             return Err(unexpected_status(reply.status));
         }
         let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
@@ -1172,7 +1185,7 @@ impl WinRmClient {
         // the reply of this request would otherwise be read as that of the next one.
         self.broken = true;
         let stream = &mut self.stream;
-        let result = tokio::time::timeout(self.timeout, async {
+        let result = tokio::time::timeout(self.request_timeout, async {
             stream.write_all(&message).await.map_err(Error::Io)?;
             unsent = false;
             // A stream that buffers writes (a gateway's tunnel, TLS) sends nothing until flushed.
@@ -1183,14 +1196,7 @@ impl WinRmClient {
         .unwrap_or_else(|_| Err(no_answer()));
         // A connection that failed, or that the server closed, is not used again.
         self.unsent = unsent && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
-        match &result {
-            Ok(reply) => {
-                self.broken = reply
-                    .header("connection")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("close"))
-            }
-            Err(_) => self.broken = true,
-        }
+        self.broken = result.as_ref().map_or(true, Reply::closes);
         result
     }
 }
@@ -1244,7 +1250,7 @@ async fn identify_on(mut stream: Stream, server: &str, port: u16) -> Result<Iden
     if reply.status == 401 {
         return Err(denied("the server refuses unauthenticated Identify requests (401)"));
     }
-    let document = String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"))?;
+    let document = reply.into_envelope().map_err(Error::Http)?;
     Identity::decode(&document).map_err(Error::WsMan)
 }
 
@@ -1304,195 +1310,19 @@ impl WinRmSubscription {
     }
 }
 
-/// An HTTP response.
-#[derive(Debug)]
-struct Reply {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Reply {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-const MAX_HEAD: usize = 64 * 1024;
-const MAX_BODY: usize = 64 * 1024 * 1024;
-
 /// Reads one HTTP response.
 async fn read_reply(stream: &mut Stream) -> Result<Reply> {
-    let mut buffer = Vec::with_capacity(8192);
-    let (status, headers, mut rest) = loop {
-        let head_end = loop {
-            if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i;
-            }
-            if buffer.len() > MAX_HEAD {
-                return Err(http_error("response head too large"));
-            }
-            let mut chunk = [0; 8192];
-            let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
-            if n == 0 {
-                return Err(lost(if buffer.is_empty() {
-                    "connection closed before the response"
-                } else {
-                    "connection closed in the response head"
-                }));
-            }
-            buffer.extend_from_slice(&chunk[..n]);
-        };
-        let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-        let rest = buffer.split_off(head_end + 4);
-        let mut lines = head.split("\r\n");
-        let status = lines
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| http_error("malformed status line"))?;
-        let headers: Vec<(String, String)> = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
-            .collect();
-        // An interim response (`100 Continue`) comes before the final one (RFC 9110 15.2).
-        if (100..200).contains(&status) {
-            buffer = rest;
-            continue;
-        }
-        break (status, headers, rest);
-    };
-    let find = |name: &str| {
-        headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-    let body = if find("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        read_chunked(stream, rest).await?
-    } else {
-        let length = match find("content-length") {
-            Some(value) => value
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| value.parse::<usize>().ok())
-                .flatten()
-                .ok_or_else(|| http_error("invalid Content-Length"))?,
-            // No body by definition (RFC 9112 6.3).
-            None if status == 204 || status == 304 => 0,
-            // Otherwise the body runs to the end of the connection.
-            None => {
-                loop {
-                    if rest.len() > MAX_BODY {
-                        return Err(http_error("response body too large"));
-                    }
-                    let mut chunk = [0; 8192];
-                    let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
-                    if n == 0 {
-                        break;
-                    }
-                    rest.extend_from_slice(&chunk[..n]);
-                }
-                rest.len()
-            }
-        };
-        if length > MAX_BODY {
-            return Err(http_error("response body too large"));
-        }
-        while rest.len() < length {
-            let mut chunk = vec![0; (length - rest.len()).min(65536)];
-            let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
-            if n == 0 {
-                return Err(lost("connection closed in the body"));
-            }
-            rest.extend_from_slice(&chunk[..n]);
-        }
-        rest.truncate(length);
-        rest
-    };
-    Ok(Reply { status, headers, body })
-}
-
-async fn read_chunked(stream: &mut Stream, mut buffer: Vec<u8>) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
+    let mut reader = ReplyReader::default();
+    let mut chunk = vec![0; 8192];
     loop {
-        let line_end = loop {
-            if let Some(i) = buffer.windows(2).position(|w| w == b"\r\n") {
-                break i;
-            }
-            if buffer.len() > MAX_HEAD {
-                return Err(http_error("chunk size line too long"));
-            }
-            fill(stream, &mut buffer).await?;
-        };
-        let size_text = String::from_utf8_lossy(&buffer[..line_end]).into_owned();
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| http_error("bad chunk size"))?;
-        buffer.drain(..line_end + 2);
-        // Checked before reading, so a hostile size neither overflows nor makes us buffer without bound.
-        if size > MAX_BODY - body.len() {
-            return Err(http_error("response body too large"));
+        let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
+        if n == 0 {
+            return Ok(reader.end()?);
         }
-        while buffer.len() < size + 2 {
-            fill(stream, &mut buffer).await?;
-        }
-        if size == 0 {
-            return Ok(body);
-        }
-        body.extend_from_slice(&buffer[..size]);
-        buffer.drain(..size + 2);
-    }
-}
-
-async fn fill(stream: &mut Stream, buffer: &mut Vec<u8>) -> Result<()> {
-    let mut chunk = [0; 8192];
-    let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
-    if n == 0 {
-        return Err(lost("connection closed in a chunk"));
-    }
-    buffer.extend_from_slice(&chunk[..n]);
-    Ok(())
-}
-
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
+        if let Some(reply) = reader.push(chunk.get(..n).unwrap_or_default())? {
+            return Ok(reply);
         }
     }
-    out
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for c in text.trim().bytes().filter(|&c| c != b'=') {
-        let v = ALPHABET.iter().position(|&a| a == c)?;
-        acc = (acc << 6) | u32::try_from(v).ok()?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xFF).ok()?);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1517,13 +1347,53 @@ mod tests {
         assert_eq!(connector("server:8080"), ("server".to_owned(), 8080));
     }
 
-    #[test]
-    fn base64() {
-        for data in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"] {
-            assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+    /// Answers each request on `server` with what `answers` gives, after `pause`.
+    async fn answer(mut server: tokio::io::DuplexStream, pause: Duration, answer: &'static str) {
+        let mut buffer = vec![0; 65536];
+        while let Ok(1..) = server.read(&mut buffer).await {
+            tokio::time::sleep(pause).await;
+            if server.write_all(answer.as_bytes()).await.is_err() {
+                break;
+            }
         }
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
+    }
+
+    // It was taken for authenticated: over HTTPS, where nothing else tells, it could be anyone.
+    #[tokio::test]
+    async fn a_server_that_skips_the_authentication_is_refused() {
+        for (answer_text, expected) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "did not complete"),
+            ("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n", "503"),
+        ] {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            tokio::spawn(answer(server, Duration::ZERO, answer_text));
+            let connector = WinRmConnector::http("server", Credentials::new("a".to_owned(), "b".to_owned()));
+            let stream = UpstreamStream::tls(client, None);
+            let error = connector.connect_over(stream, "root\\cimv2").await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    // A proxy gave up on a request before the time that the client asked for.
+    #[tokio::test]
+    async fn a_forwarded_request_has_the_time_it_asks_for() {
+        for (timeout, is_answered) in [("PT1S", true), ("", false)] {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            tokio::spawn(answer(
+                server,
+                Duration::from_millis(600),
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n<a/>",
+            ));
+            let credentials = Credentials::new("a".to_owned(), "b".to_owned());
+            let connector = Connector::new("server", HTTP_PORT, credentials.clone(), Transport::Http);
+            let security = HttpSecurity::new(&credentials, "HTTP/server".to_owned()).unwrap();
+            let mut client = WinRmClient::new(Box::new(client), security, "http", connector, "root\\cimv2");
+            client.encrypt = false;
+            client.set_timeout(Duration::from_millis(100));
+            let envelope = format!("<e><Header><OperationTimeout>{timeout}</OperationTimeout></Header></e>");
+            let answer = client.forward(&envelope).await;
+            assert_eq!(answer.is_ok(), is_answered, "{answer:?}");
+        }
     }
 
     /// Reads a reply that a peer writes, then hangs up (or keeps the connection open with `hold`).

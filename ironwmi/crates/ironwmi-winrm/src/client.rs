@@ -21,7 +21,7 @@ use ironwmi_wsman::{
     request,
 };
 
-use crate::error::{Error, Result, denied, http_error, unexpected_status};
+use crate::error::{Error, Result, denied, http_error, no_message, unexpected_status};
 use crate::http::{self, Reply};
 use crate::security::{HttpSecurity, KdcSender};
 
@@ -176,7 +176,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
 
     async fn authenticate(&mut self, kdc: &mut impl KdcSender) -> Result<()> {
         let scheme = self.security.scheme();
-        let prefix = format!("{scheme} ");
         let mut server_token: Option<Vec<u8>> = None;
         for _ in 0..8 {
             let token = self.security.step_async(server_token.as_deref(), kdc).await?;
@@ -185,12 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
             }
             let header = format!("{scheme} {}", http::base64_encode(&token));
             let reply = self.exchange(&[("Authorization", &header)], &[]).await?;
-            let reply_token = reply.header("www-authenticate").and_then(|v| {
-                v.split(',')
-                    .map(str::trim)
-                    .find_map(|v| v.strip_prefix(prefix.as_str()))
-                    .and_then(http::base64_decode)
-            });
+            let reply_token = reply.token(scheme);
             if reply.status == 401 {
                 if self.security.is_complete() || reply_token.is_none() {
                     return Err(denied("authentication failed (401)"));
@@ -198,11 +192,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
                 server_token = reply_token;
                 continue;
             }
+            if !(200..300).contains(&reply.status) {
+                return Err(Error::Http(no_message(reply.status)));
+            }
             // Mutual authentication: the last token comes with the success.
             if let Some(token) = reply_token
                 && !self.security.is_complete()
             {
                 self.security.step_async(Some(&token), kdc).await?;
+            }
+            // A server that skips the rest did not prove what it is.
+            if !self.security.is_complete() {
+                break;
             }
             return Ok(());
         }
@@ -273,10 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
             let reply = self
                 .exchange(&[("Content-Type", "application/soap+xml;charset=UTF-8")], &plain)
                 .await?;
-            if reply.status == 401 {
-                return Err(denied("unauthorized (401)"));
-            }
-            return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
+            return reply.into_envelope().map_err(Error::Http);
         }
         let plain_length = plain.len();
         let signature = self.security.seal(&mut plain)?;
@@ -284,6 +282,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
         let body = encryption::encode(protocol, plain_length, &signature, &plain);
         let content_type = protocol.content_type();
         let reply = self.exchange(&[("Content-Type", &content_type)], &body).await?;
+        // After an answer that cannot be read, the sequence numbers may not match any more.
+        let envelope = self.open_sealed(&reply);
+        self.broken |= envelope.is_err();
+        envelope
+    }
+
+    fn open_sealed(&mut self, reply: &Reply) -> Result<String> {
         if !reply
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
@@ -583,7 +588,7 @@ pub async fn identify<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, target:
     if reply.status == 401 {
         return Err(denied("the server refuses unauthenticated Identify requests (401)"));
     }
-    let document = String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"))?;
+    let document = reply.into_envelope().map_err(Error::Http)?;
     Ok(Identity::decode(&document)?)
 }
 

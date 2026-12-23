@@ -106,6 +106,17 @@ public static class Xml
     public const int MaxCharacters = 64 * 1024 * 1024;
 
     /// <summary>
+    /// The most elements and attributes <see cref="Parse"/> accepts. Each takes some 200 bytes of memory, and as little as 4
+    /// in the document.
+    /// </summary>
+    public const int MaxNodes = 1_000_000;
+
+    /// <summary>
+    /// The most attributes, namespace declarations included, of the elements that are open at one place of the document.
+    /// </summary>
+    public const int MaxAttributes = 1024;
+
+    /// <summary>
     /// Parses a document into its root element. A DTD is refused, and nothing outside the document is ever read.
     /// </summary>
     /// <exception cref="WsManException">The document is not well-formed, holds a DTD, or is too deep or too long.</exception>
@@ -139,13 +150,27 @@ public static class Xml
             WhitespaceHandling = WhitespaceHandling.All,
             EntityHandling = EntityHandling.ExpandEntities,
         };
-        var stack = new List<(Element Element, StringBuilder Text)>();
+        var stack = new List<(Element Element, StringBuilder Text, int Attributes)>();
+        var nodes = 0;
+        var open = 0;
         while (reader.Read())
         {
             switch (reader.NodeType)
             {
                 case XmlNodeType.Element:
                     {
+                        var attributes = reader.AttributeCount;
+                        if (attributes > MaxAttributes - open)
+                        {
+                            throw WsManException.Xml($"more than {MaxAttributes} attributes");
+                        }
+
+                        nodes += 1 + attributes;
+                        if (nodes > MaxNodes)
+                        {
+                            throw WsManException.Xml($"more than {MaxNodes} elements and attributes");
+                        }
+
                         var element = Start(reader);
                         if (reader.IsEmptyElement)
                         {
@@ -163,7 +188,8 @@ public static class Xml
                                 throw WsManException.Xml($"elements nested deeper than {MaxDepth}");
                             }
 
-                            stack.Add((element, new StringBuilder()));
+                            stack.Add((element, new StringBuilder(), attributes));
+                            open += attributes;
                         }
 
                         break;
@@ -176,7 +202,8 @@ public static class Xml
                             throw WsManException.Xml("unbalanced end tag");
                         }
 
-                        var (element, text) = stack[^1];
+                        var (element, text, attributes) = stack[^1];
+                        open -= attributes;
                         stack.RemoveAt(stack.Count - 1);
                         element.Text = text.ToString();
                         if (stack.Count == 0)

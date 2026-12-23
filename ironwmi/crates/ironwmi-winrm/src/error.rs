@@ -134,12 +134,22 @@ pub(crate) fn unexpected_status(status: u16) -> Error {
     Error::Http(status_error(status))
 }
 
-/// See [`Error::Http`]: the server answered `status` without a message.
+/// See [`Error::Http`]: the server answered `status` without an encrypted message.
 pub fn status_error(status: u16) -> HttpError {
-    let hresult = match status {
+    HttpError::with_hresult(format!("unencrypted HTTP {status} response"), status_hresult(status))
+}
+
+pub(crate) fn no_message(status: u16) -> HttpError {
+    HttpError::with_hresult(
+        format!("HTTP {status} without a WS-Management message"),
+        status_hresult(status),
+    )
+}
+
+fn status_hresult(status: u16) -> u32 {
+    match status {
         401 | 403 => hresult::ACCESS_DENIED,
         300..=599 => 0x8019_0000 | u32::from(status),
         _ => hresult::INVALID_DATA,
-    };
-    HttpError::with_hresult(format!("unencrypted HTTP {status} response"), hresult)
+    }
 }

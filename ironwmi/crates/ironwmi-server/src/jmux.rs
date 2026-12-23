@@ -53,7 +53,8 @@ impl JmuxForwarder {
         let counter = Arc::clone(&channels);
         let host = host.to_owned();
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let (stream, _) = crate::accept(|| listener.accept()).await;
                 let route = Route {
                     host: host.clone(),
                     target,

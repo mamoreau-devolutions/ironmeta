@@ -596,13 +596,49 @@ async fn associations() {
     assert!(none.is_empty());
 }
 
+/// Relays connections to `upstream`; once told to, gives `instead` for the next answer, or closes the connection.
+async fn relay(
+    upstream: std::net::SocketAddr,
+    now: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    instead: Option<&'static str>,
+) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let now = std::sync::Arc::clone(&now);
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(upstream).await.expect("connect");
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let up = tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+                let mut buffer = [0; 65536];
+                while let Ok(n @ 1..) = from_server.read(&mut buffer).await {
+                    let answer = match (now.swap(false, Ordering::SeqCst), instead) {
+                        (true, None) => break,
+                        (true, Some(instead)) => instead.as_bytes(),
+                        (false, _) => &buffer[..n],
+                    };
+                    if to_client.write_all(answer).await.is_err() {
+                        break;
+                    }
+                }
+                up.abort();
+            });
+        }
+    });
+    address
+}
+
 /// The connection is lost after the server ran a method and before the client has the answer: the client reports
 /// it, and does not run the method again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_was_sent_is_not_sent_again() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let calls = Arc::new(AtomicUsize::new(0));
     let mut repository = Repository::new();
@@ -625,27 +661,7 @@ async fn a_request_that_was_sent_is_not_sent_again() {
 
     // Closes the connection instead of relaying the next answer, once told to.
     let cut = Arc::new(AtomicBool::new(false));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let (upstream, cuts) = (server.address(), Arc::clone(&cut));
-    tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            let cut = Arc::clone(&cuts);
-            tokio::spawn(async move {
-                let server = tokio::net::TcpStream::connect(upstream).await.expect("connect");
-                let (mut from_client, mut to_client) = client.into_split();
-                let (mut from_server, mut to_server) = server.into_split();
-                let up = tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
-                let mut buffer = [0; 8192];
-                while let Ok(n @ 1..) = from_server.read(&mut buffer).await {
-                    if cut.swap(false, Ordering::SeqCst) || to_client.write_all(&buffer[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                up.abort();
-            });
-        }
-    });
+    let address = relay(server.address(), Arc::clone(&cut), None).await;
 
     let mut client = WinRmClient::connect_ntlm(
         &address.to_string(),
@@ -664,6 +680,34 @@ async fn a_request_that_was_sent_is_not_sent_again() {
     // The next request opens another connection.
     client.invoke("Win32_Process", &[], "Create", &[]).await.expect("call");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+/// Whatever comes instead of an encrypted answer, the next request goes on a new connection: the server may count one
+/// message more or less than the client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_with_an_unreadable_answer_is_replaced() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let server = server().await;
+    for answer in [
+        "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: multipart/encrypted\r\nContent-Length: 1\r\n\r\nx",
+    ] {
+        let replace = Arc::new(AtomicBool::new(false));
+        let address = relay(server.address(), Arc::clone(&replace), Some(answer)).await;
+        let mut client = WinRmClient::connect_ntlm(
+            &address.to_string(),
+            Credentials::new("alice".to_owned(), "s3cret!".to_owned()),
+            NAMESPACE,
+        )
+        .await
+        .expect("connect");
+        replace.store(true, Ordering::SeqCst);
+        let query = "SELECT * FROM Win32_OperatingSystem";
+        assert!(client.query(query).await.is_err());
+        assert_eq!(client.query(query).await.expect("on a new connection").len(), 1);
+    }
 }
 
 /// Lost connections: the server drops idle connections and closes others after two requests; the client

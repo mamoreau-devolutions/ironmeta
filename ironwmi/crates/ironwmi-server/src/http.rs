@@ -2,6 +2,7 @@
 //! messages; `CredSSP`, then messages sealed with its TLS session; or Basic on each request, with plain SOAP
 //! messages (HTTPS, or HTTP with `allow_unencrypted`).
 
+use core::task::Poll;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,14 +35,21 @@ impl HttpRequest {
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
+/// The largest `Identify` read of a client that is not authenticated.
+const MAX_IDENTIFY: usize = 16 * 1024;
+
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for S {}
 
 async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io::Result<Option<HttpRequest>> {
+    // What was looked at already: a client that sends an octet at a time costs no more than another.
+    let mut scanned = 0;
     let end = loop {
-        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end;
+        let new = buffer.get(scanned..).unwrap_or_default();
+        if let Some(end) = new.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + scanned;
         }
+        scanned = buffer.len().saturating_sub(3);
         if buffer.len() > MAX_HEAD {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -56,13 +64,8 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         buffer.extend_from_slice(chunk.get(..n).unwrap_or_default());
     };
     let head = String::from_utf8_lossy(buffer.get(..end).unwrap_or_default()).into_owned();
-    let headers: Vec<(String, String)> = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_once(':'))
-        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
-        .collect();
-    let length = body_length(&headers)?;
+    let request = read_head(&head)?;
+    let length = body_length(&request.headers)?;
     if length > MAX_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -79,13 +82,37 @@ async fn read_request(stream: &mut impl Stream, buffer: &mut Vec<u8>) -> std::io
         buffer.extend_from_slice(chunk.get(..n).unwrap_or_default());
     }
     let body = buffer.drain(..length).collect();
-    let mut line = head.lines().next().unwrap_or_default().split(' ').map(str::to_owned);
-    Ok(Some(HttpRequest {
-        method: line.next().unwrap_or_default(),
-        target: line.next().unwrap_or_default(),
+    Ok(Some(HttpRequest { body, ..request }))
+}
+
+/// A request without its body. What others could read differently is refused (RFC 9112 2.2,
+/// 3 and 5): a line feed alone, white space before the colon or at the start of a line. With a proxy in front that reads
+/// another `Content-Length` there, a request could smuggle another past it.
+fn read_head(head: &str) -> std::io::Result<HttpRequest> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let mut lines = head.split("\r\n");
+    if lines.clone().any(|line| line.contains(['\r', '\n', '\0'])) {
+        return Err(invalid("a control character in the request head"));
+    }
+    let fields: Vec<&str> = lines.next().unwrap_or_default().split(' ').collect();
+    let (method, target) = match fields.as_slice() {
+        [method, target, version] if !method.is_empty() && version.starts_with("HTTP/1.") => (method, target),
+        _ => return Err(invalid("malformed request line")),
+    };
+    let headers = lines
+        .map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| !name.is_empty() && !name.contains([' ', '\t']))
+                .map(|(name, value)| (name.to_owned(), value.trim_matches([' ', '\t']).to_owned()))
+                .ok_or_else(|| invalid("malformed header field"))
+        })
+        .collect::<std::io::Result<_>>()?;
+    Ok(HttpRequest {
+        method: (*method).to_owned(),
+        target: (*target).to_owned(),
         headers,
-        body,
-    }))
+        body: Vec::new(),
+    })
 }
 
 /// The body length of a request with `headers` (RFC 9112 6.3). The server reads only `Content-Length`
@@ -196,17 +223,50 @@ pub(crate) async fn serve(
     }
 }
 
+/// The answer of `session` to `envelope`. The client that goes away meanwhile ends the call, which would go on without it.
+/// What it sends is kept in `buffer`, up to the size of one request.
+async fn respond(
+    stream: &mut impl Stream,
+    buffer: &mut Vec<u8>,
+    session: &mut dyn Session,
+    envelope: &str,
+) -> std::io::Result<String> {
+    let mut left = core::pin::pin!(async {
+        loop {
+            // One that sends more does not wait for its answers, and could hide that it left.
+            if buffer.len() > MAX_HEAD + MAX_BODY {
+                return std::io::Error::new(std::io::ErrorKind::InvalidData, "too many requests before an answer");
+            }
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk).await {
+                Ok(0) => return std::io::ErrorKind::ConnectionAborted.into(),
+                Ok(n) => buffer.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+                Err(error) => return error,
+            }
+        }
+    });
+    let mut response = session.respond(envelope);
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(response) = response.as_mut().poll(cx) {
+            return Poll::Ready(Ok(response));
+        }
+        left.as_mut().poll(cx).map(Err)
+    })
+    .await
+}
+
 /// Answers the plain SOAP message `body` (HTTPS, or Basic over HTTP with `allow_unencrypted`); whether the
 /// connection is then closed (`requests_per_connection` reached).
 async fn respond_plain(
     stream: &mut impl Stream,
+    buffer: &mut Vec<u8>,
     session: &mut dyn Session,
     body: &[u8],
     config: &ServerConfig,
     served: &mut usize,
     extra_headers: Vec<(&'static str, String)>,
 ) -> std::io::Result<bool> {
-    let response = session.respond(&envelope_text(body)).await;
+    let response = respond(stream, buffer, session, &envelope_text(body)).await?;
     let status = if response.contains("<s:Fault>") {
         "500 Internal Server Error"
     } else {
@@ -278,6 +338,7 @@ pub(crate) async fn connection(
         // The final token of an authentication whose request also carries the first message, for its response.
         let mut auth_headers: Vec<(&'static str, String)> = Vec::new();
         if !authenticated
+            && request.body.len() <= MAX_IDENTIFY
             && request
                 .header("wsmanidentify")
                 .is_some_and(|v| v.eq_ignore_ascii_case("unauthenticated"))
@@ -345,7 +406,17 @@ pub(crate) async fn connection(
             credssp = None;
             credssp_done = false;
             let Some(session) = session.as_mut() else { continue };
-            if respond_plain(stream, session.as_mut(), &request.body, config, &mut served, Vec::new()).await? {
+            if respond_plain(
+                stream,
+                &mut buffer,
+                session.as_mut(),
+                &request.body,
+                config,
+                &mut served,
+                Vec::new(),
+            )
+            .await?
+            {
                 return Ok(());
             }
             continue;
@@ -394,7 +465,8 @@ pub(crate) async fn connection(
                     // A Windows client sends its first message, encrypted, with its credentials.
                     let content_type = request.header("content-type").unwrap_or_default();
                     if content_type.starts_with("multipart/") && !request.body.is_empty() {
-                        let reply = credssp_message(context, new_session.as_mut(), &request.body).await;
+                        let reply =
+                            credssp_message(stream, &mut buffer, context, new_session.as_mut(), &request.body).await?;
                         session = Some(new_session);
                         let Some((status, mut message_headers, body)) = reply else {
                             write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
@@ -426,7 +498,17 @@ pub(crate) async fn connection(
         if credssp_done && let (Some(context), Some(session)) = (credssp.as_mut(), session.as_mut()) {
             let content_type = request.header("content-type").unwrap_or_default();
             if bindings.is_some() && content_type.starts_with("application/soap+xml") {
-                if respond_plain(stream, session.as_mut(), &request.body, config, &mut served, Vec::new()).await? {
+                if respond_plain(
+                    stream,
+                    &mut buffer,
+                    session.as_mut(),
+                    &request.body,
+                    config,
+                    &mut served,
+                    Vec::new(),
+                )
+                .await?
+                {
                     return Ok(());
                 }
                 continue;
@@ -436,7 +518,8 @@ pub(crate) async fn connection(
                 write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
             }
-            let Some((status, mut headers, body)) = credssp_message(context, session.as_mut(), &request.body).await
+            let Some((status, mut headers, body)) =
+                credssp_message(stream, &mut buffer, context, session.as_mut(), &request.body).await?
             else {
                 write_response(stream, config.idle_timeout, "401 Unauthorized", &challenge(), &[]).await?;
                 continue;
@@ -555,6 +638,7 @@ pub(crate) async fn connection(
             // HTTPS: TLS protects the messages.
             if respond_plain(
                 stream,
+                &mut buffer,
                 session.as_mut(),
                 &request.body,
                 config,
@@ -584,7 +668,7 @@ pub(crate) async fn connection(
             continue;
         };
         plain.truncate(part.plain_length);
-        let response = session.respond(&envelope_text(&plain)).await;
+        let response = respond(stream, &mut buffer, session.as_mut(), &envelope_text(&plain)).await?;
         let status = if response.contains("<s:Fault>") {
             "500 Internal Server Error"
         } else {
@@ -615,28 +699,36 @@ pub(crate) async fn connection(
     Ok(())
 }
 
+/// A status, headers and a body.
+type SealedAnswer = (&'static str, Vec<(&'static str, String)>, Vec<u8>);
+
 /// The status, headers and encrypted body of the response to the CredSSP-encrypted message `body`; none when
 /// it cannot be read (the client is then asked to authenticate again).
 async fn credssp_message(
+    stream: &mut impl Stream,
+    buffer: &mut Vec<u8>,
     context: &mut CredSspAcceptor,
     session: &mut dyn Session,
     body: &[u8],
-) -> Option<(&'static str, Vec<(&'static str, String)>, Vec<u8>)> {
-    let plain = context
-        .unseal(body)
-        .inspect_err(|error| tracing::debug!(%error, length = body.len(), "CredSSP: cannot unseal"))
-        .ok()?;
-    let response = session.respond(&envelope_text(&plain)).await;
+) -> std::io::Result<Option<SealedAnswer>> {
+    let plain = match context.unseal(body) {
+        Ok(plain) => plain,
+        Err(error) => {
+            tracing::debug!(%error, length = body.len(), "CredSSP: cannot unseal");
+            return Ok(None);
+        }
+    };
+    let response = respond(stream, buffer, session, &envelope_text(&plain)).await?;
     let status = if response.contains("<s:Fault>") {
         "500 Internal Server Error"
     } else {
         "200 OK"
     };
-    let (body, content_type) = context
+    let sealed = context
         .seal(response.as_bytes())
         .inspect_err(|error| tracing::debug!(%error, "CredSSP: cannot seal"))
-        .ok()?;
-    Some((status, vec![("Content-Type", content_type)], body))
+        .ok();
+    Ok(sealed.map(|(body, content_type)| (status, vec![("Content-Type", content_type)], body)))
 }
 
 /// The text of a request envelope: UTF-8, or UTF-16 after its byte order mark, as Windows clients send
@@ -746,6 +838,82 @@ mod tests {
             &[("Content-Length", "99999999999999999999999999")],
         ] {
             assert!(body_length(&headers(fields)).is_err(), "{fields:?}");
+        }
+    }
+
+    // Read otherwise by a proxy in front: a request could smuggle another past it.
+    #[test]
+    fn ambiguous_heads_are_refused() {
+        assert!(super::read_head("POST /wsman HTTP/1.1\r\nHost: a").is_ok());
+        for head in [
+            "POST /wsman HTTP/1.1\r\nX: a\nContent-Length: 5",
+            "POST /wsman HTTP/1.1\r\nX: a\rContent-Length: 5",
+            "POST /wsman HTTP/1.1\r\nContent-Length : 5",
+            "POST /wsman HTTP/1.1\r\nX: a\r\n Content-Length: 5",
+            "POST /wsman HTTP/1.1\r\n: a",
+            "POST /wsman HTTP/1.1\r\nX",
+            "POST /wsman",
+            "POST  /wsman HTTP/1.1",
+        ] {
+            assert!(super::read_head(head).is_err(), "{head:?}");
+        }
+    }
+
+    struct Waiting(tokio::sync::mpsc::UnboundedSender<&'static str>);
+
+    impl crate::Service for Waiting {
+        fn session(&self, _user: &str) -> Box<dyn crate::Session> {
+            Box::new(Waiting(self.0.clone()))
+        }
+    }
+
+    impl crate::Session for Waiting {
+        fn respond<'a>(&'a mut self, _envelope: &'a str) -> crate::BoxFuture<'a, String> {
+            self.0.send("called").unwrap();
+            Box::pin(core::future::pending())
+        }
+    }
+
+    // The call went on without its client, and the connection of a proxy to the server with it.
+    #[tokio::test]
+    async fn a_client_that_leaves_ends_its_call() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            let mut config = crate::ServerConfig::with_user("alice", "secret");
+            config.allow_basic = true;
+            config.allow_unencrypted = true;
+            config.idle_timeout = None;
+            super::connection(&mut server, &config, &Waiting(sender), None).await
+        });
+        let credentials = crate::base64::encode(b"alice:secret");
+        let request =
+            format!("POST /wsman HTTP/1.1\r\nAuthorization: Basic {credentials}\r\nContent-Length: 1\r\n\r\nx");
+        client.write_all(request.as_bytes()).await.unwrap();
+        assert_eq!(events.recv().await, Some("called"));
+        drop(client);
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), serving).await;
+        assert!(served.expect("still waiting").unwrap().is_err());
+    }
+
+    // 16 MiB of XML, read into a tree many times larger, of a client that is nobody.
+    #[tokio::test]
+    async fn a_large_identify_needs_authentication() {
+        for (padding, status) in [(0, "200"), (1 << 20, "401")] {
+            let (mut client, mut server) = tokio::io::duplex(1 << 22);
+            let body = format!("{}{}", ironwmi_wsman::request::identify_envelope(), " ".repeat(padding));
+            let request = format!(
+                "POST /wsman HTTP/1.1\r\nWSMANIDENTIFY: unauthenticated\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let config = crate::ServerConfig::with_user("alice", "secret");
+            super::connection(&mut server, &config, &Big, None).await.unwrap();
+            drop(server);
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
         }
     }
 

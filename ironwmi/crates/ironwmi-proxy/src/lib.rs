@@ -442,8 +442,9 @@ impl ProxySession {
             match connected {
                 Ok(client) => self.client = Some(client),
                 Err(error) => {
+                    // The client learns neither the address of the server nor what it says of the credentials.
                     tracing::warn!(user = %self.user, %error, "connecting to the server failed");
-                    let fault = fault("w:InternalError", format!("the proxy cannot reach the server: {error}"));
+                    let fault = fault("w:InternalError", "the proxy cannot reach the server".to_owned());
                     return inspect::fault_envelope(&request.message_id, &fault);
                 }
             }
@@ -459,7 +460,7 @@ impl ProxySession {
             }
             Err(error) => {
                 tracing::warn!(user = %self.user, %error, "forwarding failed");
-                let fault = fault("w:InternalError", format!("the server did not answer: {error}"));
+                let fault = fault("w:InternalError", "the server did not answer".to_owned());
                 inspect::fault_envelope(&request.message_id, &fault)
             }
         }

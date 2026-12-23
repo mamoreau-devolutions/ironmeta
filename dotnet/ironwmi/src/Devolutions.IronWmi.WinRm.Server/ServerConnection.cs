@@ -18,6 +18,9 @@ internal sealed class ServerConnection : IDisposable
     /// <summary>The octets of an answer that the client must take within the idle timeout.</summary>
     private const int WriteSize = 64 * 1024;
 
+    /// <summary>The largest <c>Identify</c> read of a client that is not authenticated.</summary>
+    private const int MaxIdentify = 16 * 1024;
+
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly WinRmServerOptions _options;
@@ -120,6 +123,7 @@ internal sealed class ServerConnection : IDisposable
     private async ValueTask<bool> AnswerAsync(HttpRequest request)
     {
         if (_session is null
+            && request.Body.Length <= MaxIdentify
             && string.Equals(request.Header("wsmanidentify"), "unauthenticated", StringComparison.OrdinalIgnoreCase)
             && IdentifyResponder.Respond(HttpMessage.EnvelopeText(request.Body), isAuthenticated: false) is { } identity)
         {

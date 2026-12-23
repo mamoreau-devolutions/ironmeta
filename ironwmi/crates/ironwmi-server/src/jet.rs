@@ -36,7 +36,8 @@ impl JetForwarder {
         let connections = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&connections);
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let (stream, _) = crate::accept(|| listener.accept()).await;
                 let token = token.clone();
                 let counter = Arc::clone(&counter);
                 tokio::spawn(async move {

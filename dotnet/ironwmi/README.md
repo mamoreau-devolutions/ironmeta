@@ -176,7 +176,6 @@ WinRM:
 - Basic authentication, which only the Rust server has. It needs HTTPS, or `AllowCleartextPassword`.
 - CredSSP refuses servers older than version 5 of the protocol, whose proof is open to CVE-2018-0886. It also works over HTTPS.
   The tool refuses `--auth ntlm` and `--auth kerberos` with it, which the Rust one ignores: CredSSP always negotiates.
-- An HTTP error without an envelope is a `WinRmException`; Rust tries to read its body as one.
 
 DCOM:
 
@@ -214,8 +213,7 @@ DCOM proxy:
 
 WinRM proxy:
 
-- The client learns that the server failed; `OnFailure` gets the reason.
-- It waits for the server longer than its own timeout when the request asks for it.
+- `OnFailure` gets the reason when the server failed; Rust logs it.
 - The proxy refuses the requests where the policy might read another element than the server: repeated ones, or in another
   namespace. In Rust, `RequestInfo::parse` does; `RequestInfo.Parse` does not.
 

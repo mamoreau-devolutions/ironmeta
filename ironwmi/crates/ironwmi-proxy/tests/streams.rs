@@ -132,7 +132,7 @@ async fn lost_stream_without_dialer() {
         .query("SELECT * FROM Win32_Process")
         .await
         .expect_err("no connection to the server");
-    assert!(error.to_string().contains("no dialer"), "{error}");
+    assert!(error.to_string().contains("the server did not answer"), "{error}");
 }
 
 /// Every connection from the caller's dialer: the first, and the one replacing a lost connection.

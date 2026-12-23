@@ -126,8 +126,8 @@ WinRM's WQL dialect also accepts `ASSOCIATORS OF` and `REFERENCES OF` queries; t
 path quoting.
 
 A client keeps how it connected (`Connector`: server, port, credentials, transport), so it can open and
-authenticate a new connection: before a request when the last one failed, timed out or got
-`Connection: close`, and when the server closed the connection since (HTTP.sys drops idle connections after
+authenticate a new connection: before a request when the last one failed, timed out, got `Connection: close`, more
+octets than its answer or an encrypted answer that cannot be read, and when the server closed the connection since (HTTP.sys drops idle connections after
 2 minutes), which a read that does not wait tells before each request. A request that was sent whole is never
 sent again: a connection that closes before the response may have carried one that the server processed, and a
 method must not run twice. Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP

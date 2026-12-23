@@ -51,6 +51,26 @@ fn upstream(server: &WinRmServer) -> WinRmConnector {
     )
 }
 
+/// The client learns neither the address of the server nor what it said of the proxy's credentials.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_do_not_tell_about_the_server() {
+    let server = server().await;
+    let refused = WinRmConnector::http(
+        &server.address().to_string(),
+        Credentials::new("service".to_owned(), "wrong".to_owned()),
+    );
+    let proxy = WinRmProxy::start(ServerConfig::with_user("alice", "proxy secret"), refused, AllowAll)
+        .await
+        .unwrap();
+    let mut client = connect(&proxy, "alice", "proxy secret").await.unwrap();
+    match client.query("SELECT * FROM Win32_Process").await {
+        Err(Error::WsMan(ironwmi_tokio::wsman::Error::Fault(fault))) => {
+            assert_eq!(fault.reason, "the proxy cannot reach the server");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Queries, gets and method calls go through with the proxy's credentials; the client's are the proxy's own.
 #[tokio::test(flavor = "multi_thread")]
 async fn relays_with_injected_credentials() {

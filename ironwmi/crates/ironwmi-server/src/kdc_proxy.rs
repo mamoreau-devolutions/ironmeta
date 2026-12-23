@@ -54,7 +54,8 @@ impl KdcProxyServer {
         let counter = Arc::clone(&requests);
         let kdc = Arc::new(kdc);
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let (stream, _) = crate::accept(|| listener.accept()).await;
                 let (kdc, tls, counter) = (Arc::clone(&kdc), tls.clone(), Arc::clone(&counter));
                 tokio::spawn(async move {
                     let served = tokio::time::timeout(TIMEOUT, async {

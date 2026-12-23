@@ -94,6 +94,14 @@ fn entity(name: &str) -> Option<char> {
 /// overflow the stack.
 pub const MAX_DEPTH: usize = 256;
 
+/// The most elements and attributes [`parse`] accepts. Each takes some 100 octets of memory, and as little as 4 in the
+/// document.
+pub const MAX_NODES: usize = 1_000_000;
+
+/// The most attributes, namespace declarations included, of the elements that are open at one place of the document: each
+/// one is compared with the others.
+pub const MAX_ATTRIBUTES: usize = 1024;
+
 /// How deep endpoint references are accepted in the selectors of endpoint references: the key of an association can
 /// refer to another one. As the value of a selector is text, a reference there is read as an object path, and each
 /// level doubles the escapes of the paths below.
@@ -107,9 +115,43 @@ fn is_nested_reference(stack: &[Element], name: &str) -> bool {
     name == "EndpointReference" && stack.last().is_some_and(|parent| parent.name == "Selector")
 }
 
+/// What [`parse`] has read, against its limits.
+#[derive(Default)]
+struct Limits {
+    nodes: usize,
+    /// The attributes of each open element.
+    open: Vec<usize>,
+    attributes: usize,
+}
+
+impl Limits {
+    fn count(&mut self, e: &BytesStart<'_>, is_empty: bool) -> Result<()> {
+        let allowed = MAX_ATTRIBUTES - self.attributes;
+        // Without the search of duplicates, which `start` does.
+        let attributes = e.attributes().with_checks(false).take(allowed + 1).count();
+        if attributes > allowed {
+            return Err(Error::Xml(format!("more than {MAX_ATTRIBUTES} attributes")));
+        }
+        self.nodes += 1 + attributes;
+        if self.nodes > MAX_NODES {
+            return Err(Error::Xml(format!("more than {MAX_NODES} elements and attributes")));
+        }
+        if !is_empty {
+            self.attributes += attributes;
+            self.open.push(attributes);
+        }
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        self.attributes -= self.open.pop().unwrap_or(0);
+    }
+}
+
 /// Parses a document into its root element.
 pub fn parse(document: &str) -> Result<Element> {
     let mut reader = Reader::from_str(document);
+    let mut limits = Limits::default();
     let mut stack: Vec<Element> = Vec::new();
     loop {
         let event = reader.read_event().map_err(|err| Error::Xml(err.to_string()))?;
@@ -118,6 +160,7 @@ pub fn parse(document: &str) -> Result<Element> {
                 if stack.len() >= MAX_DEPTH {
                     return Err(Error::Xml(format!("elements nested deeper than {MAX_DEPTH}")));
                 }
+                limits.count(&e, false)?;
                 let element = start(&e)?;
                 if is_nested_reference(&stack, &element.name) {
                     let depth = (1..stack.len())
@@ -132,6 +175,7 @@ pub fn parse(document: &str) -> Result<Element> {
                 stack.push(element);
             }
             Event::Empty(e) => {
+                limits.count(&e, true)?;
                 let element = start(&e)?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),
@@ -139,6 +183,7 @@ pub fn parse(document: &str) -> Result<Element> {
                 }
             }
             Event::End(_) => {
+                limits.end();
                 let element = stack.pop().ok_or_else(|| Error::Xml("unbalanced end tag".into()))?;
                 // The references within this one are checked already.
                 if is_nested_reference(&stack, &element.name)
@@ -211,6 +256,21 @@ mod tests {
         assert!(parse(&ok).is_ok());
         let deep = format!("{}{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
         assert!(parse(&deep).is_err());
+    }
+
+    // Some octets for each took 100 of memory, and more time than there is for the attributes of one element.
+    #[test]
+    fn too_many_nodes_are_refused() {
+        let children = |count: usize| format!("<a>{}</a>", "<b/>".repeat(count));
+        assert_eq!(parse(&children(MAX_NODES - 1)).unwrap().children.len(), MAX_NODES - 1);
+        assert!(parse(&children(MAX_NODES)).is_err());
+        let attributes = |count: usize| -> String { (0..count).map(|i| format!(" a{i}=''")).collect() };
+        assert!(parse(&format!("<a{}/>", attributes(MAX_ATTRIBUTES))).is_ok());
+        assert!(parse(&format!("<a{}/>", attributes(500_000))).is_err());
+        // Those of elements that are closed do not count.
+        let some = attributes(MAX_ATTRIBUTES / 2);
+        assert!(parse(&format!("<r>{}</r>", format!("<a{some}><b{some}/></a>").repeat(3))).is_ok());
+        assert!(parse(&format!("<a{some}><b{some}><c x=''/></b></a>")).is_err());
     }
 
     #[test]

@@ -4,13 +4,17 @@ using System.Text;
 namespace Devolutions.IronWmi.WinRm;
 
 /// <summary>An HTTP response.</summary>
-internal sealed record HttpReply(int Status, IReadOnlyList<(string Name, string Value)> Headers, byte[] Body)
+/// <param name="Status">The status code.</param>
+/// <param name="Headers">The header fields, in order.</param>
+/// <param name="Body">The body, de-chunked.</param>
+/// <param name="Closes">
+/// Whether the connection carries no other request: the server closes it, or sent more than it was asked.
+/// </param>
+internal sealed record HttpReply(
+    int Status, IReadOnlyList<(string Name, string Value)> Headers, byte[] Body, bool Closes)
 {
     /// <summary>The value of the first header field named <paramref name="name"/> (case ignored).</summary>
     public string? Header(string name) => Http.Header(Headers, name);
-
-    /// <summary>Whether the server closes the connection after this response.</summary>
-    public bool Closes => string.Equals(Header("connection"), "close", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The token after <paramref name="scheme"/> in <c>WWW-Authenticate</c>; null when it is absent or invalid.</summary>
     public byte[]? AuthenticationToken(string scheme)
@@ -62,6 +66,11 @@ internal static class Http
         return null;
     }
 
+    /// <summary>The items of the comma-separated lists in the fields named <paramref name="name"/>.</summary>
+    private static IEnumerable<string> List(IEnumerable<(string Name, string Value)> headers, string name) => headers
+        .Where(h => h.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+        .SelectMany(h => h.Value.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+
     /// <summary>The head and body of a <c>POST</c>.</summary>
     public static byte[] Request(
         string path,
@@ -95,12 +104,28 @@ internal static class Http
     public static async ValueTask<HttpReply> ReadReplyAsync(ReadAhead stream, int maxBody, CancellationToken cancellationToken)
     {
         var reader = new Reader(stream);
+
+        // Interim responses and trailers count: a server could send them for ever.
+        var head = 0;
         while (true)
         {
             var end = await reader.FindAsync("\r\n\r\n"u8.ToArray(), MaxHead, "response head", cancellationToken)
                 .ConfigureAwait(false);
+            head += end + 4;
+            if (head > MaxHead)
+            {
+                throw WinRmException.Protocol("response head too long");
+            }
+
             var lines = Encoding.UTF8.GetString(reader.Take(end)).Split("\r\n");
             reader.Take(4);
+
+            // Values of fields go back to the server (those of a Digest challenge): a lone LF would end a line there.
+            if (lines.Any(line => line.AsSpan().ContainsAny('\r', '\n', '\0')))
+            {
+                throw WinRmException.Protocol("a control character in the response head");
+            }
+
             var fields = lines[0].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length < 2
                 || !fields[0].StartsWith("HTTP/", StringComparison.Ordinal)
@@ -125,26 +150,46 @@ internal static class Http
                 }
             }
 
-            return new HttpReply(
-                status,
-                headers,
-                await ReadBodyAsync(reader, status, headers, maxBody, cancellationToken).ConfigureAwait(false));
+            // HTTP/1.0 closes the connection unless it says otherwise.
+            var options = List(headers, "connection").ToList();
+            var closes = options.Contains("close", StringComparer.OrdinalIgnoreCase)
+                || (fields[0] == "HTTP/1.0" && !options.Contains("keep-alive", StringComparer.OrdinalIgnoreCase));
+            var (body, isToEnd) = await ReadBodyAsync(reader, status, headers, maxBody, MaxHead - head, cancellationToken)
+                .ConfigureAwait(false);
+
+            // More than was asked: it would be read as the answer to the next request.
+            return new HttpReply(status, headers, body, closes || isToEnd || reader.Length > 0);
         }
     }
 
-    private static async ValueTask<byte[]> ReadBodyAsync(
+    /// <summary>The body, and whether it ran to the end of the connection.</summary>
+    private static async ValueTask<(byte[] Body, bool IsToEnd)> ReadBodyAsync(
         Reader reader,
         int status,
         List<(string Name, string Value)> headers,
         int maxBody,
+        int maxTrailer,
         CancellationToken cancellationToken)
     {
-        if (string.Equals(Header(headers, "transfer-encoding"), "chunked", StringComparison.OrdinalIgnoreCase))
+        // No body by definition (RFC 9112 6.3).
+        if (status is 204 or 304)
         {
-            return await ReadChunkedAsync(reader, maxBody, cancellationToken).ConfigureAwait(false);
+            return ([], false);
         }
 
-        if (Header(headers, "content-length") is { } text)
+        var codings = List(headers, "transfer-encoding")
+            .Where(coding => !coding.Equals("identity", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (codings.Count > 0)
+        {
+            // Otherwise its end is not known, or it is not what it seems.
+            return codings.Count == 1 && codings[0].Equals("chunked", StringComparison.OrdinalIgnoreCase)
+                ? (await ReadChunkedAsync(reader, maxBody, maxTrailer, cancellationToken).ConfigureAwait(false), false)
+                : throw WinRmException.Protocol("unsupported Transfer-Encoding");
+        }
+
+        long? announced = null;
+        foreach (var (_, text) in headers.Where(h => h.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase)))
         {
             // Digits only, without a sign.
             if (text.Length == 0
@@ -159,13 +204,17 @@ internal static class Http
                 throw WinRmException.Protocol("response body too large");
             }
 
-            return await reader.TakeAsync((int)length, "body", cancellationToken).ConfigureAwait(false);
+            if (announced is not null && announced != length)
+            {
+                throw WinRmException.Protocol("conflicting Content-Length fields");
+            }
+
+            announced = length;
         }
 
-        // No body by definition (RFC 9112 6.3).
-        if (status is 204 or 304)
+        if (announced is { } size)
         {
-            return [];
+            return (await reader.TakeAsync((int)size, "body", cancellationToken).ConfigureAwait(false), false);
         }
 
         // Otherwise the body runs to the end of the connection.
@@ -177,10 +226,11 @@ internal static class Http
             }
         }
 
-        return reader.Take(reader.Length);
+        return (reader.Take(reader.Length), true);
     }
 
-    private static async ValueTask<byte[]> ReadChunkedAsync(Reader reader, int maxBody, CancellationToken cancellationToken)
+    private static async ValueTask<byte[]> ReadChunkedAsync(
+        Reader reader, int maxBody, int maxTrailer, CancellationToken cancellationToken)
     {
         using var body = new MemoryStream();
         while (true)
@@ -201,13 +251,35 @@ internal static class Http
                 throw WinRmException.Protocol("response body too large");
             }
 
-            var chunk = await reader.TakeAsync((int)size + 2, "chunk", cancellationToken).ConfigureAwait(false);
             if (size == 0)
             {
-                return body.ToArray();
+                break;
+            }
+
+            var chunk = await reader.TakeAsync((int)size + 2, "chunk", cancellationToken).ConfigureAwait(false);
+            if (!chunk.AsSpan((int)size).SequenceEqual("\r\n"u8))
+            {
+                throw WinRmException.Protocol("a chunk longer than its size");
             }
 
             body.Write(chunk.AsSpan(0, (int)size));
+        }
+
+        // The fields after the last chunk (RFC 9112 7.1.2), then an empty line.
+        while (true)
+        {
+            var end = await reader.FindAsync("\r\n"u8.ToArray(), MaxHead, "trailer", cancellationToken).ConfigureAwait(false);
+            reader.Take(end + 2);
+            maxTrailer -= end + 2;
+            if (maxTrailer < 0)
+            {
+                throw WinRmException.Protocol("trailer too long");
+            }
+
+            if (end == 0)
+            {
+                return body.ToArray();
+            }
         }
     }
 

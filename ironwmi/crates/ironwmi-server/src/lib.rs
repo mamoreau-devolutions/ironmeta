@@ -478,7 +478,8 @@ impl WinRmServer {
         let address = listener.local_addr()?;
         let config = Arc::new(config);
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let (stream, _) = accept(|| listener.accept()).await;
                 let tls = tls.as_ref().map(Arc::clone);
                 tokio::spawn(http::serve(stream, Arc::clone(&config), Arc::clone(&service), tls));
             }
@@ -498,6 +499,21 @@ impl WinRmServer {
     /// The repository, to change while clients are connected (add instances, raise events).
     pub fn repository(&self) -> Arc<Mutex<Repository>> {
         Arc::clone(&self.repository)
+    }
+}
+
+/// The next connection. A failure is of one connection (reset before it was accepted) or passes (no file descriptor left):
+/// clients could end the listener otherwise.
+pub(crate) async fn accept<T, F: Future<Output = std::io::Result<T>>>(mut next: impl FnMut() -> F) -> T {
+    loop {
+        match next().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                tracing::debug!(%error, "accepting a connection failed");
+                // The other connections may end meanwhile, and one that fails again and again does not keep a core busy.
+                tokio::time::sleep(core::time::Duration::from_millis(50)).await;
+            }
+        }
     }
 }
 
@@ -562,5 +578,18 @@ mod tests {
             Some(DEFAULT_IDLE_TIMEOUT)
         );
         assert_eq!(DEFAULT_IDLE_TIMEOUT.as_secs(), 120);
+    }
+
+    // One connection that was reset before it was accepted ended the listener.
+    #[tokio::test]
+    async fn a_failure_does_not_end_the_listener() {
+        let mut results = [
+            Err(std::io::ErrorKind::ConnectionAborted.into()),
+            Err(std::io::Error::other("no file descriptor left")),
+            Ok(1),
+        ]
+        .into_iter();
+        let accepted = super::accept(|| core::future::ready(results.next().unwrap())).await;
+        assert_eq!(accepted, 1);
     }
 }

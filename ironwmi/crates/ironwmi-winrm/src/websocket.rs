@@ -398,9 +398,11 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(String, Vec<u8>)> {
-    let mut buffer = Vec::with_capacity(1024);
+    let mut buffer: Vec<u8> = Vec::with_capacity(1024);
+    let mut scanned = 0;
     loop {
-        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(i) = buffer[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let i = i + scanned;
             let rest = buffer.split_off(i + 4);
             buffer.truncate(i);
             return Ok((String::from_utf8_lossy(&buffer).into_owned(), rest));
@@ -411,6 +413,7 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<(String, 
                 "WebSocket: handshake too large",
             ));
         }
+        scanned = buffer.len().saturating_sub(3);
         let mut chunk = [0; 4096];
         let n = stream.read(&mut chunk).await?;
         if n == 0 {

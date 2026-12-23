@@ -92,6 +92,21 @@ public class HostileClientTests
         Assert.Equal(1, service.Closed);
     }
 
+    /// <summary>16 MiB of XML, read into a tree many times larger, of a client that is nobody.</summary>
+    [Theory]
+    [InlineData(0, 200)]
+    [InlineData(1024 * 1024, 401)]
+    public async Task ALargeIdentifyNeedsAuthentication(int padding, int status)
+    {
+        var (stream, _) = Connect(new ScriptedService((_, _) => Task.FromResult("")), null);
+        await using var client = new RawClient(stream);
+        var response = await client.ExchangeAsync(
+            Encoding.UTF8.GetBytes(Request.IdentifyEnvelope() + new string(' ', padding)),
+            "WSMANIDENTIFY: unauthenticated",
+            RawClient.Soap);
+        Assert.Equal(status, response.Status);
+    }
+
     /// <summary>Each <c>[</c> without its end looked for it in the rest of the pattern.</summary>
     [Fact]
     public async Task ALikePatternOfOpenBrackets()

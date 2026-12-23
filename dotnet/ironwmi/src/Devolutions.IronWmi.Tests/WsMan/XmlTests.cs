@@ -25,6 +25,24 @@ public class XmlTests
         Assert.Throws<WsManException>(() => Xml.Parse(justOver));
     }
 
+    /// <summary>As little as 4 characters for each took some 200 bytes of memory.</summary>
+    [Fact]
+    public void TooManyNodesAreRefused()
+    {
+        static string Children(int count) => $"<a>{string.Concat(Enumerable.Repeat("<b/>", count))}</a>";
+        static string Attributes(int count) => string.Concat(Enumerable.Range(0, count).Select(i => $" a{i}=''"));
+
+        Assert.Equal(Xml.MaxNodes - 1, Xml.Parse(Children(Xml.MaxNodes - 1)).Children.Count);
+        Assert.Throws<WsManException>(() => Xml.Parse(Children(Xml.MaxNodes)));
+        Xml.Parse($"<a{Attributes(Xml.MaxAttributes)}/>");
+        Assert.Throws<WsManException>(() => Xml.Parse($"<a{Attributes(Xml.MaxAttributes + 1)}/>"));
+
+        // Those of elements that are closed do not count.
+        var some = Attributes(Xml.MaxAttributes / 2);
+        Xml.Parse($"<r>{string.Concat(Enumerable.Repeat($"<a{some}><b{some}/></a>", 3))}</r>");
+        Assert.Throws<WsManException>(() => Xml.Parse($"<a{some}><b{some}><c x=''/></b></a>"));
+    }
+
     private static int Depth(Element element)
     {
         var depth = 0;
