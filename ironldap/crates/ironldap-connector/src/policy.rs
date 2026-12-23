@@ -639,6 +639,11 @@ fn dn_in_value(value: &str) -> &str {
     dn.rsplit_once(">;").map_or(dn, |(_, dn)| dn)
 }
 
+/// One form for every way to write the same DN, itself a DN: compare those. `None` for a malformed DN.
+pub fn normalize_dn(dn: &str) -> Option<String> {
+    rdns(dn).map(|rdns| rdns.join(","))
+}
+
 /// The RDNs of a DN (RFC 4514), each in lowercase with the spaces around its separators removed, for comparisons:
 /// an escaped separator is written `\\xx` (so `\\,` and `\\2C` compare equal), any other escape as its byte.
 /// `None` for a malformed DN (a dangling or bad escape, or not UTF-8 once unescaped).

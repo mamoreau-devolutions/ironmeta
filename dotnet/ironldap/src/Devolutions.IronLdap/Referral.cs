@@ -21,7 +21,8 @@ public sealed record FollowedSearch(
 
 /// <summary>
 /// Follows referrals and continuation references (RFC 4511 sections 4.1.10 and 4.5.3), with a hop limit and a
-/// connection per server. The client never follows them on its own.
+/// connection per server. The client never follows them on its own. In one search, no server searches the same base
+/// twice, however its URLs are written: servers can refer to each other.
 /// </summary>
 /// <remarks>
 /// Connections have the options of the template, its authentication and TLS options included. The <c>ldaps</c> scheme
@@ -69,23 +70,49 @@ public sealed class ReferralFollower : IAsyncDisposable
     public LdapClientOptions OptionsFor(LdapUrl url)
     {
         ArgumentNullException.ThrowIfNull(url);
-        var options = _template with
+        var (host, port, tls) = ServerOf(url);
+        var options = _template with { Tls = tls };
+        if (url.Host is not null)
         {
-            Tls = (url.IsSecure, _template.Tls) switch
-            {
-                (true, _) => LdapTlsMode.Ldaps,
-                (false, LdapTlsMode.Ldaps) => LdapTlsMode.StartTls,
-                (false, var mode) => mode,
-            },
-        };
-        if (url.Host is { } host)
-        {
-            var port = url.Port ?? (options with { Port = null }).PortOrDefault;
             var (address, mappedPort) = AddressMap?.Invoke(host, port) ?? (host, port);
             return options with { ServerName = host, Host = address, Port = mappedPort };
         }
 
         return options.Tls == _template.Tls ? options : options with { Port = url.Port };
+    }
+
+    /// <summary>The server that a URL names, or that of the template: before <see cref="AddressMap"/>.</summary>
+    private (string Host, int Port, LdapTlsMode Tls) ServerOf(LdapUrl url)
+    {
+        var tls = (url.IsSecure, _template.Tls) switch
+        {
+            (true, _) => LdapTlsMode.Ldaps,
+            (false, LdapTlsMode.Ldaps) => LdapTlsMode.StartTls,
+            (false, var mode) => mode,
+        };
+        var isTemplate = url.Host is null && tls == _template.Tls;
+        var port = url.Port ?? (_template with { Tls = tls, Port = isTemplate ? _template.Port : null }).PortOrDefault;
+        return (url.Host ?? _template.ServerName, port, tls);
+    }
+
+    /// <summary>What a URL searches. One that cannot be followed is only the same as itself.</summary>
+    private Visit VisitOf(string uri, SearchRequest original)
+    {
+        try
+        {
+            var url = LdapUrl.Parse(uri);
+            if (url.CriticalExtension is null)
+            {
+                var (host, port, _) = ServerOf(url);
+                return new Visit(host, port, url.ContinueSearch(original));
+            }
+        }
+        catch (LdapUrlException)
+        {
+            // Following it says why.
+        }
+
+        return new Visit(uri, 0, "", default, "");
     }
 
     /// <summary>
@@ -189,8 +216,13 @@ public sealed class ReferralFollower : IAsyncDisposable
             Enqueue([.. e.Results.References, e.Referrals], 1);
         }
 
-        var visited = new HashSet<string>();
-        var unreachable = new HashSet<string>();
+        var visited = new HashSet<Visit>();
+        if (response is not null)
+        {
+            visited.Add(new Visit(client.Server.ServerName, client.Server.Port, request));
+        }
+
+        var unreachable = new HashSet<Visit>();
         var followed = new List<string>();
         var failed = new List<(IReadOnlyList<string>, Exception)>();
         while (queue.TryDequeue(out var reference))
@@ -207,9 +239,10 @@ public sealed class ReferralFollower : IAsyncDisposable
             LdapSearchResults? partial = null;
             foreach (var uri in uris)
             {
-                if (!visited.Add(uri))
+                var visit = VisitOf(uri, request);
+                if (!visited.Add(visit))
                 {
-                    if (unreachable.Contains(uri))
+                    if (unreachable.Contains(visit))
                     {
                         // It failed for another reference: that leaves the alternatives.
                         error ??= new InvalidOperationException($"{uri} failed before");
@@ -239,7 +272,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                 }
                 catch (Exception e) when (!cancellationToken.IsCancellationRequested && !_isDisposed)
                 {
-                    unreachable.Add(uri);
+                    unreachable.Add(visit);
                     error = e;
                     if (e is LdapSearchException { Results: var part }
                         && (partial is null || part.Entries.Count > partial.Entries.Count))
@@ -343,6 +376,20 @@ public sealed class ReferralFollower : IAsyncDisposable
         public SemaphoreSlim Connecting { get; } = new(1, 1);
 
         public LdapClient? Client { get; set; }
+    }
+
+    /// <summary>A search on a server.</summary>
+    private readonly record struct Visit(string Host, int Port, string Base, SearchScope Scope, string Filter)
+    {
+        public Visit(string host, int port, SearchRequest request)
+            : this(
+                (host.EndsWith('.') ? host[..^1] : host).ToUpperInvariant(),
+                port,
+                DistinguishedName.Normalize(request.BaseObject) ?? request.BaseObject,
+                request.Scope,
+                request.Filter.ToString())
+        {
+        }
     }
 
     private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, CapturedUser? User);

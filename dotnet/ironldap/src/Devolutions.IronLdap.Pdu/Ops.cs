@@ -330,7 +330,7 @@ public sealed record SearchResultEntry(string ObjectName, IReadOnlyList<PartialA
     public PartialAttribute? Attribute(string name) => Attributes.FirstOrDefault(a => a.Is(name));
 
     /// <summary>The first value of an attribute, as text; null without one.</summary>
-    internal string? FirstText(string name) => Attribute(name)?.StringValues.FirstOrDefault();
+    public string? FirstText(string name) => Attribute(name)?.StringValues.FirstOrDefault();
 
     /// <summary>
     /// The values of <paramref name="attribute"/> in this entry and their range: a ranged description
@@ -382,19 +382,33 @@ public enum ModifyOperation
     Increment,
 }
 
-/// <summary>One change of a modify request.</summary>
+/// <summary>
+/// One change of a modify request. A new password is not text: use <see cref="ModifyRequest.ResetPassword"/>.
+/// </summary>
 public sealed record Change(ModifyOperation Operation, PartialAttribute Modification)
 {
     public static Change Add(string attribute, params string[] values) =>
         new(ModifyOperation.Add, new PartialAttribute(attribute, values));
 
+    /// <summary>Adds a value that is not text.</summary>
+    public static Change Add(string attribute, byte[] value) =>
+        new(ModifyOperation.Add, new PartialAttribute(attribute, [value]));
+
     /// <summary>Deletes values, or the whole attribute when none is given.</summary>
     public static Change Delete(string attribute, params string[] values) =>
         new(ModifyOperation.Delete, new PartialAttribute(attribute, values));
 
+    /// <summary>Deletes a value that is not text.</summary>
+    public static Change Delete(string attribute, byte[] value) =>
+        new(ModifyOperation.Delete, new PartialAttribute(attribute, [value]));
+
     /// <summary>Replaces every value; with none, removes the attribute if it is there.</summary>
     public static Change Replace(string attribute, params string[] values) =>
         new(ModifyOperation.Replace, new PartialAttribute(attribute, values));
+
+    /// <summary>Replaces every value with one that is not text.</summary>
+    public static Change Replace(string attribute, byte[] value) =>
+        new(ModifyOperation.Replace, new PartialAttribute(attribute, [value]));
 }
 
 /// <summary><c>ModifyRequest [APPLICATION 6]</c>.</summary>

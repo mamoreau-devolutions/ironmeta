@@ -424,10 +424,10 @@ public class SearchTests
         var sid = Convert.FromHexString("01050000000000051500000061EB5B8C50EF705BEFDA808BF4010000");
         await client.ModifyAsync(
             User(1),
-            new Change(ModifyOperation.Replace, new("objectGUID", [guid])),
-            new Change(ModifyOperation.Replace, new("objectSid", [sid])));
+            Change.Replace("objectGUID", guid),
+            Change.Replace("objectSid", sid));
         guid[0] = 0;
-        await client.ModifyAsync(Group, new Change(ModifyOperation.Replace, new("objectGUID", [guid])));
+        await client.ModifyAsync(Group, Change.Replace("objectGUID", guid));
 
         var entry = await ReadAsync(ExtendedDnFormat.String);
         Assert.Equal($"<GUID=bdbfd400-453c-42ee-98e2-7b4a698a61b8>;{Group}", entry.ObjectName);
@@ -488,7 +488,7 @@ public class SearchTests
         await using var client = await server.ConnectAsync(Simple);
         await client.ModifyAsync(
             Users,
-            new Change(ModifyOperation.Replace, new("nTSecurityDescriptor", [descriptor])));
+            Change.Replace("nTSecurityDescriptor", descriptor));
         Assert.Equal(descriptor, await ReadAsync());
         var owner = await ReadAsync(Control.Create(new SdFlags(SecurityInformation.Owner), true));
         Assert.Equal([20, 0, 0, 0], Offsets(owner));

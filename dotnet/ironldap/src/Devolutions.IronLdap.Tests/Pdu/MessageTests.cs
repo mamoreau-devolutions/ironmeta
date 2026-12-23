@@ -419,4 +419,26 @@ public class MessageTests
             }
         }
     }
+
+    /// <summary>Values that are not text, and the first one that is.</summary>
+    [Fact]
+    public void ChangesWithBinaryValues()
+    {
+        byte[] value = [0xff, 0];
+        foreach (var (change, operation) in new[]
+        {
+            (Change.Add("a", value), ModifyOperation.Add),
+            (Change.Delete("a", value), ModifyOperation.Delete),
+            (Change.Replace("a", value), ModifyOperation.Replace),
+        })
+        {
+            Assert.Equal(operation, change.Operation);
+            Assert.Equal([value], change.Modification.Values);
+        }
+
+        // Without values, the attribute itself goes.
+        Assert.Empty(Change.Delete("a").Modification.Values);
+        var entry = new SearchResultEntry("CN=x", [new("a", [value, "text"u8.ToArray()]), new("b")]);
+        Assert.Equal(["text", null, null], new[] { "A", "b", "c" }.Select(entry.FirstText));
+    }
 }

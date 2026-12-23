@@ -12,8 +12,8 @@ use core::pin::Pin;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use ironldap_connector::CurrentLogon;
-use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry};
+use ironldap_connector::{CurrentLogon, normalize_dn};
+use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry, SearchScope};
 use tokio::sync::Mutex;
 
 use crate::{Client, ClientConfig, DomainControllerLocator, Error, Response, Result, SearchItem, TlsMode};
@@ -29,7 +29,17 @@ type Configure = Box<dyn Fn(LdapUrl, ClientConfig) -> Configuring + Send + Sync>
 /// the logon session: one of the current Windows user is not for another that a thread impersonates.
 type ConnectionKey = (String, u16, TlsMode, Option<String>, Option<CurrentLogon>);
 
-/// Follows referrals and continuation references, with a hop limit and a connection per server.
+/// A search on a server: the host of the URL and the port, and the base, scope and filter.
+type SearchKey = (String, u16, String, SearchScope, String);
+
+fn search_key(host: &str, port: u16, request: &SearchRequest) -> SearchKey {
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let base = normalize_dn(&request.base_object).unwrap_or_else(|| request.base_object.clone());
+    (host, port, base, request.scope, request.filter.to_string())
+}
+
+/// Follows referrals and continuation references, with a hop limit and a connection per server. In one search, no
+/// server searches the same base twice, however its URLs are written: servers can refer to each other.
 ///
 /// Followed connections use the template's authentication and TLS options. A URL's `ldaps` scheme gives LDAPS;
 /// `ldap` keeps the template's mode, StartTLS when the template uses LDAPS, so following never drops TLS. For
@@ -122,11 +132,7 @@ impl ReferralFollower {
     /// The configuration of a connection to `url`, before [`ReferralFollower::with_configure`].
     pub fn config_for(&self, url: &LdapUrl) -> ClientConfig {
         let mut config = self.template.clone();
-        config.tls = match (url.secure, self.template.tls) {
-            (true, _) => TlsMode::Ldaps,
-            (false, TlsMode::Ldaps) => TlsMode::StartTls,
-            (false, mode) => mode,
-        };
+        config.tls = self.tls_for(url);
         if let Some(host) = &url.host {
             let port = url.port.unwrap_or_else(|| config.tls.default_port());
             let (address, port) = match &self.address_map {
@@ -227,6 +233,10 @@ impl ReferralFollower {
         queue.extend(first.references.into_iter().map(|urls| (urls, 1)));
 
         let mut visited = HashSet::new();
+        if out.done.is_some() {
+            let (host, port) = client.server();
+            visited.insert(search_key(host, port, &request));
+        }
         let mut unreachable = HashSet::new();
         while let Some((urls, depth)) = queue.pop_front() {
             if depth > self.hop_limit {
@@ -238,8 +248,9 @@ impl ReferralFollower {
             // What a server found before it failed, with `sizeLimitExceeded` say, when no other gives it all.
             let mut kept = Found::default();
             for uri in &urls {
-                if !visited.insert(uri.clone()) {
-                    if unreachable.contains(uri) {
+                let key = self.key_of(uri, &request);
+                if !visited.insert(key.clone()) {
+                    if unreachable.contains(&key) {
                         // It failed for another reference: that leaves the alternatives.
                         last_error.get_or_insert_with(|| Error::Config(format!("{uri} failed before")));
                         continue;
@@ -264,7 +275,7 @@ impl ReferralFollower {
                         }
                         None => {
                             tracing::debug!(%uri, %error, "referral not followed");
-                            unreachable.insert(uri.clone());
+                            unreachable.insert(key);
                             if found.entries.len() > kept.entries.len() {
                                 kept = found;
                             }
@@ -280,6 +291,32 @@ impl ReferralFollower {
             }
         }
         Ok(out)
+    }
+
+    /// What a URL searches. One that cannot be followed is only the same as itself.
+    fn key_of(&self, uri: &str, original: &SearchRequest) -> SearchKey {
+        let followed = LdapUrl::parse(uri)
+            .ok()
+            .filter(|url| url.critical_extension().is_none())
+            .and_then(|url| Some((url.continue_search(original).ok()?, url)));
+        let Some((request, url)) = followed else {
+            return (uri.to_owned(), 0, String::new(), original.scope, String::new());
+        };
+        let tls = self.tls_for(&url);
+        let host = url.host.as_deref().unwrap_or(&self.template.host);
+        let port = url.port.unwrap_or_else(|| match url.host {
+            None if tls == self.template.tls => self.template.port(),
+            _ => tls.default_port(),
+        });
+        search_key(host, port, &request)
+    }
+
+    fn tls_for(&self, url: &LdapUrl) -> TlsMode {
+        match (url.secure, self.template.tls) {
+            (true, _) => TlsMode::Ldaps,
+            (false, TlsMode::Ldaps) => TlsMode::StartTls,
+            (false, mode) => mode,
+        }
     }
 
     async fn follow(

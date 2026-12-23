@@ -45,6 +45,9 @@ public sealed class LdapClient : IAsyncDisposable
     /// <summary>Whether the connection is closed.</summary>
     public bool IsClosed => _connection.IsClosed;
 
+    /// <summary>The server and port of the options it connected with.</summary>
+    internal (string ServerName, int Port) Server => (_options.ServerName, _options.PortOrDefault);
+
     /// <summary>Connects, starts TLS and binds, as the options say.</summary>
     public static async Task<LdapClient> ConnectAsync(
         LdapClientOptions options,

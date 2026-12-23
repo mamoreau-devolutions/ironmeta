@@ -286,6 +286,51 @@ async fn follower_across_servers() {
     client.unbind().unwrap();
 }
 
+/// Servers that refer to each other: no server searches the same base twice, however the URLs are written.
+#[tokio::test]
+async fn referral_loops() {
+    let near = Directory::new()
+        .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+        .with_entry(REMOTE, [("objectClass", vec!["referral"]), ("ref", vec![REMOTE_URL])]);
+    let near_port = start(admin_entry(near)).await;
+    let config = config(near_port);
+    let mut far = remote();
+    for (i, url) in [
+        format!("ldap://{}:{near_port}/{BASE}", config.host),
+        format!("LDAP://{}.:{near_port}/dc=EXAMPLE, dc=com", config.host.to_uppercase()),
+        format!("ldap://remote.example.com/{}", REMOTE.to_lowercase()),
+        format!("ldap://REMOTE.example.com./{REMOTE}"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        far = far.with_entry(
+            format!("OU=Back{i},{REMOTE}"),
+            [("objectClass", vec![String::from("referral")]), ("ref", vec![url])],
+        );
+    }
+    let far_port = start(far).await;
+    let client = Client::connect(&config).await.unwrap();
+    let near_host = config.host.clone();
+    let follower = ReferralFollower::new(config).with_address_map(Arc::new(move |host: &str, port| {
+        if host.to_lowercase().starts_with("remote") {
+            (near_host.clone(), far_port)
+        } else {
+            (host.to_owned(), port)
+        }
+    }));
+    let request = SearchRequest::new(BASE, SearchScope::WholeSubtree, Filter::present("objectClass"));
+    let found = follower.search(&client, request, Vec::new()).await.unwrap();
+    assert!(found.failed.is_empty(), "{:?}", found.failed);
+    assert_eq!(found.followed, [format!("{REMOTE_URL}??sub")]);
+    // The administrator is in the directory of both servers.
+    let count = |name: &str| found.entries.iter().filter(|entry| entry.object_name == name).count();
+    assert_eq!(
+        [count(BASE), count(REMOTE), count(&format!("CN=Far,{REMOTE}"))],
+        [1, 1, 1]
+    );
+}
+
 /// Search scoping as on a domain controller: `LDAP_SERVER_DOMAIN_SCOPE_OID`, or the domain scope flag of
 /// `LDAP_SERVER_SEARCH_OPTIONS_OID`, drops the continuation references; a subtree search from the empty base
 /// is refused with `noSuchObject` unless the phantom root flag asks for every naming context.

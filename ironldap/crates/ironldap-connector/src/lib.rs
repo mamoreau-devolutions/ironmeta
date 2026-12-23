@@ -24,7 +24,7 @@ pub use config::{
 pub use error::{ConnectorError, ConnectorResult};
 pub use logon::CurrentLogon;
 pub use network::{AsyncNetworkClient, LocalBoxFuture};
-pub use policy::{LINKED_ATTRIBUTES, Operation, Policy};
+pub use policy::{LINKED_ATTRIBUTES, Operation, Policy, normalize_dn};
 pub use relay::{
     DEFAULT_MAX_MESSAGE_LEN, Direction, MessageFilter, Output, Relay, RelayOptions, StartTlsMode, Verdict,
     request_refusal, response_to, result_mut,

@@ -134,6 +134,48 @@ public class ReferralTests
                 .Order(StringComparer.Ordinal));
     }
 
+    /// <summary>
+    /// Servers that refer to each other: no server searches the same base twice, however the URLs are written, but
+    /// another base or filter there is another search.
+    /// </summary>
+    [Fact]
+    public async Task ReferralLoops()
+    {
+        await using var near = Start(null, WithAdmin(new LdapDirectory()
+            .PutNamingContext(Base, new PartialAttribute("objectClass", "domain"))
+            .Put(Remote, new("objectClass", "referral"), new("ref", RemoteUrl))));
+        string[] urls =
+        [
+            $"ldap://127.0.0.1:{near.Port}/{Base}",
+            $"LDAP://127.0.0.1.:{near.Port}/dc=EXAMPLE, dc=com",
+            $"ldap://remote.example.com/{Remote.ToLowerInvariant()}",
+            $"ldap://REMOTE.example.com./{Remote}",
+        ];
+        var far = Elsewhere();
+        for (var i = 0; i < urls.Length; i++)
+        {
+            far.Put($"OU=Back{i},{Remote}", new("objectClass", "referral"), new("ref", urls[i]));
+        }
+
+        await using var remote = Start(null, far);
+        await using var client = await near.ConnectAsync(Simple);
+        await using var follower = new ReferralFollower(near.Options(Simple))
+        {
+            AddressMap = (host, port) => host.StartsWith("remote", StringComparison.OrdinalIgnoreCase)
+                ? ("127.0.0.1", remote.Port)
+                : (host, port),
+        };
+        var found = await follower.SearchAsync(
+            client,
+            new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll));
+        Assert.Empty(found.Failed);
+        Assert.Equal([$"{RemoteUrl}??sub"], found.Followed);
+        foreach (var name in new[] { Base, Remote, Far })
+        {
+            Assert.Single(found.Entries, e => e.ObjectName == name);
+        }
+    }
+
     /// <summary>Disposed as it connects, a follower closes that connection, and opens no other.</summary>
     [Fact]
     public async Task FollowerDisposedAsItConnects()

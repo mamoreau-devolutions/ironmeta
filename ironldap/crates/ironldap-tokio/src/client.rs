@@ -34,6 +34,8 @@ pub struct Response {
 }
 
 struct Inner {
+    /// The host and port of the configuration.
+    server: (String, u16),
     commands: mpsc::UnboundedSender<Command>,
     next_id: AtomicU32,
     operation_timeout: Option<Duration>,
@@ -67,6 +69,11 @@ impl core::fmt::Debug for Client {
 }
 
 impl Client {
+    /// The host and port of the configuration it connected with.
+    pub(crate) fn server(&self) -> (&str, u16) {
+        (&self.inner.server.0, self.inner.server.1)
+    }
+
     /// Connects, runs StartTLS or the LDAPS handshake as configured, and binds.
     pub async fn connect(config: &ClientConfig) -> Result<Self> {
         // Before anything that waits, after which this may run on another thread.
@@ -143,6 +150,7 @@ impl Client {
         tokio::spawn(run(stream, framer, receiver, UnreadLimit::new(config.max_unread_bytes)));
         Ok(Self {
             inner: Arc::new(Inner {
+                server: (config.host.clone(), config.port()),
                 commands,
                 next_id: AtomicU32::new(next_id),
                 operation_timeout: config.operation_timeout,
