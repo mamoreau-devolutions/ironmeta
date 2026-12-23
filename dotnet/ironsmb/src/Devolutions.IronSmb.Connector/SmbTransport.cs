@@ -12,7 +12,10 @@ namespace Devolutions.IronSmb.Connector;
 /// </summary>
 public static class SmbTransport
 {
-    /// <summary>Frames up to this size are written with their header in one piece.</summary>
+    /// <summary>
+    /// How much of a frame is copied behind its header, so that this never goes alone: that would cost a packet, and with
+    /// Nagle's algorithm a round trip.
+    /// </summary>
     private const int CoalescedFrame = 16 * 1024;
 
     /// <summary>The first buffer for a frame, which grows as its bytes come.</summary>
@@ -127,23 +130,18 @@ public static class SmbTransport
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        var small = payload.Length <= CoalescedFrame;
-        var buffer = ArrayPool<byte>.Shared.Rent(Framing.TransportHeaderSize + (small ? payload.Length : 0));
+        var start = payload[..Math.Min(payload.Length, CoalescedFrame)];
+        var first = Framing.TransportHeaderSize + start.Length;
+        var buffer = ArrayPool<byte>.Shared.Rent(first);
         try
         {
             BinaryPrimitives.WriteUInt32BigEndian(buffer, (uint)payload.Length);
-            var first = Framing.TransportHeaderSize;
-            if (small)
-            {
-                payload.CopyTo(buffer.AsMemory(first));
-                first += payload.Length;
-            }
-
+            start.CopyTo(buffer.AsMemory(Framing.TransportHeaderSize));
             await stream.WriteAsync(buffer.AsMemory(0, first), cancellationToken).ConfigureAwait(false);
             ending?.Progress();
-            if (!small)
+            var rest = payload[start.Length..];
+            if (!rest.IsEmpty)
             {
-                var rest = payload;
                 while (ending is not null && rest.Length > Piece)
                 {
                     await stream.WriteAsync(rest[..Piece], cancellationToken).ConfigureAwait(false);
