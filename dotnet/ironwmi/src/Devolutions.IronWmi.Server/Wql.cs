@@ -508,6 +508,9 @@ internal sealed class LikePattern
     public LikePattern(string pattern)
     {
         pattern = pattern.ToLowerInvariant();
+
+        // The end of a set is not looked for again when there is none left.
+        var lastClose = pattern.LastIndexOf(']');
         for (var i = 0; i < pattern.Length; i++)
         {
             switch (pattern[i])
@@ -523,7 +526,8 @@ internal sealed class LikePattern
                 case '_':
                     _parts.Add(new Part(PartKind.NoneOf, []));
                     break;
-                case '[' when pattern.IndexOf(']', i) is var close and >= 0:
+                case '[' when i < lastClose:
+                    var close = pattern.IndexOf(']', i);
                     _parts.Add(Set(pattern[(i + 1)..close]));
                     i = close;
                     break;

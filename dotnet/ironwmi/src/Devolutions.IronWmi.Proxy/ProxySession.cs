@@ -25,12 +25,12 @@ internal sealed class ProxySession(WinRmProxy proxy, ClientIdentity client) : IW
         }
         catch (WsManException e)
         {
-            return Inspect.FaultEnvelope("", new Fault
-            {
-                Code = "s:Sender",
-                Subcode = "w:SchemaValidationError",
-                Reason = $"unreadable request: {e.Message}",
-            });
+            return Inspect.FaultEnvelope("", Unreadable(e.Message));
+        }
+
+        if (EnvelopeCheck.Problem(envelope) is { } problem)
+        {
+            return Inspect.FaultEnvelope(request.MessageId, Unreadable(problem));
         }
 
         switch (proxy.Policy.Decide(client, request, envelope))
@@ -102,6 +102,13 @@ internal sealed class ProxySession(WinRmProxy proxy, ClientIdentity client) : IW
 
         return timeout;
     }
+
+    private static Fault Unreadable(string reason) => new()
+    {
+        Code = "s:Sender",
+        Subcode = "w:SchemaValidationError",
+        Reason = $"unreadable request: {reason}",
+    };
 
     private string Deny(RequestInfo request, string reason)
     {

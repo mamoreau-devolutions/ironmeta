@@ -53,13 +53,18 @@ public sealed partial class DeniedClassesPolicy : IDcomPolicy
         }
 
         // The name of a class may also come as its path.
-        var named = call.Classes;
-        if (named.FirstOrDefault(c => IsDenied(c) || (ObjectPath.PathClass(c) is { } name && IsDenied(name))) is { } denied)
+        List<string> named = [.. call.Classes.Select(c => ObjectPath.PathClass(c) ?? c)];
+        var isReadable = NamesAClass(call, named)
+            && (call is not WmiCall.ExecQuery { Query: var query } || AddQueryClasses(named, query));
+        if (named.Find(IsDenied) is { } denied)
         {
             return Decision.Deny($"access to {denied} is denied");
         }
 
-        return NamesAClass(call, named) ? Decision.Allow : Decision.Deny("the class of this call cannot be read");
+        // Empty for every class, or an object without one.
+        return isReadable && named.TrueForAll(c => c.Length == 0 || QueryReader.IsClassName(c))
+            ? Decision.Allow
+            : Decision.Deny("the class of this call cannot be read");
     }
 
     /// <summary>False for a call on objects of a class that cannot be read.</summary>

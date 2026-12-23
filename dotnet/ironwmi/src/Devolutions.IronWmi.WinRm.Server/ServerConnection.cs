@@ -15,6 +15,9 @@ internal sealed class ServerConnection : IDisposable
     private const string Negotiate = "Negotiate";
     private const string Kerberos = "Kerberos";
 
+    /// <summary>The octets of an answer that the client must take within the idle timeout.</summary>
+    private const int WriteSize = 64 * 1024;
+
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly WinRmServerOptions _options;
@@ -453,9 +456,39 @@ internal sealed class ServerConnection : IDisposable
         IEnumerable<(string Name, string Value)> headers,
         ReadOnlyMemory<byte> body = default)
     {
-        await _stream.WriteAsync(HttpMessage.Response(status, headers, body.Span), _stop).ConfigureAwait(false);
+        // In parts, so that the limit is on a client that stops reading, not on one that is slow.
+        var response = HttpMessage.Response(status, headers, body.Span).AsMemory();
+        while (!response.IsEmpty)
+        {
+            var part = response[..Math.Min(response.Length, WriteSize)];
+            response = response[part.Length..];
+            await WithinIdleTimeoutAsync(async token =>
+            {
+                await _stream.WriteAsync(part, token).ConfigureAwait(false);
+                if (response.IsEmpty)
+                {
+                    // A WebSocket or TLS may hold what is written until then.
+                    await _stream.FlushAsync(token).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
+        }
+    }
 
-        // A WebSocket or TLS may hold what is written until then.
-        await _stream.FlushAsync(_stop).ConfigureAwait(false);
+    /// <summary>A write that the client must take in time: the connection, and what the session holds, would stay for ever.</summary>
+    private async ValueTask WithinIdleTimeoutAsync(Func<CancellationToken, Task> write)
+    {
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(_stop);
+
+        // Some streams do not cancel their writes.
+        await using var closing = idle.Token.Register(_stream.Dispose).ConfigureAwait(false);
+        idle.CancelAfter(_options.IdleTimeout ?? Timeout.InfiniteTimeSpan);
+        try
+        {
+            await write(idle.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (idle.IsCancellationRequested && !_stop.IsCancellationRequested)
+        {
+            throw new TimeoutException("the client did not read its answer in time", e);
+        }
     }
 }

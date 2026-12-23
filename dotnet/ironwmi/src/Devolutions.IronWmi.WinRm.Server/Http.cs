@@ -157,7 +157,9 @@ internal static class HttpMessage
 /// </summary>
 internal sealed class RequestReader(Stream stream, int maxBody, CancellationToken cancellationToken)
 {
-    /// <summary>The largest request head, and what is kept of the next requests while one is answered.</summary>
+    /// <summary>
+    /// The largest request head. With the largest body, it is also what is kept of the next requests while one is answered.
+    /// </summary>
     private const int MaxHead = 64 * 1024;
 
     private const int ReadSize = 8192;
@@ -212,12 +214,12 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
     }
 
     /// <summary>
-    /// Cancels <paramref name="request"/> if the client closes the connection before <paramref name="answered"/>. Requests
-    /// that it sends meanwhile are kept.
+    /// Cancels <paramref name="request"/> if the client closes the connection before <paramref name="answered"/>. What it
+    /// sends meanwhile is kept, up to the size of one request: beyond, the connection ends too.
     /// </summary>
     public async Task WatchAsync(CancellationTokenSource request, Task answered)
     {
-        while (Length <= MaxHead)
+        while (true)
         {
             var read = StartRead();
             if (!read.IsCompleted && await Task.WhenAny(read, answered).ConfigureAwait(false) != read)
@@ -236,7 +238,8 @@ internal sealed class RequestReader(Stream stream, int maxBody, CancellationToke
                 more = false;
             }
 
-            if (!more)
+            // One that sends more than a whole request meanwhile does not wait for its answers, and could hide that it left.
+            if (!more || Length > MaxHead + maxBody)
             {
                 HasEnded = true;
                 await request.CancelAsync().ConfigureAwait(false);

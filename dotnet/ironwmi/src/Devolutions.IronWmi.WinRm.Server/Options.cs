@@ -66,8 +66,8 @@ public sealed class WinRmServerOptions
     public bool AllowUnencrypted { get; init; }
 
     /// <summary>
-    /// The time a client has to do the TLS handshake, and then to send each request. It does not run while a request is
-    /// answered. Null for no limit.
+    /// The time a client has to do the TLS handshake, then to send each request, and to take each 64 KiB of the answer. It does
+    /// not run while the service answers. Null for no limit.
     /// </summary>
     public TimeSpan? IdleTimeout { get; init; } = DefaultIdleTimeout;
 

@@ -26,13 +26,7 @@ internal sealed record WmiMessage
     public required Element Body { get; init; }
 
     /// <summary>The method that the action calls; null when it is another action.</summary>
-    public string? Method =>
-        ResourceUri.Length > 0
-        && Action.StartsWith(ResourceUri, StringComparison.Ordinal)
-        && Action.Length > ResourceUri.Length + 1
-        && Action[ResourceUri.Length] == '/'
-            ? Action[(ResourceUri.Length + 1)..]
-            : null;
+    public required string? Method { get; init; }
 
     /// <summary>The resource of a query, whose text names the class.</summary>
     private const string AllCimClasses = "http://schemas.dmtf.org/wbem/wscim/1/*";
@@ -55,6 +49,7 @@ internal sealed record WmiMessage
         string? Text(string name) => header.Child(name)?.Text.Trim();
         var action = Text("Action") ?? throw Faults.Invalid("no a:Action");
         var resourceUri = Text("ResourceURI") ?? "";
+        var method = MethodOf(action, resourceUri);
         var selectors = Named(header.Child("SelectorSet"), "Selector");
         var cimClass = resourceUri == AllCimClasses ? "*"
             : resourceUri.StartsWith(WmiInspect.CimResourcePrefix, StringComparison.Ordinal)
@@ -81,6 +76,7 @@ internal sealed record WmiMessage
         return new WmiMessage
         {
             Action = action,
+            Method = method,
             ResourceUri = resourceUri,
             MessageId = Text("MessageID") ?? "",
             Selectors = selectors,
@@ -118,6 +114,15 @@ internal sealed record WmiMessage
 
     /// <summary>The instance, or the parameters, in the body; null when it is empty.</summary>
     public Instance? BodyInstance() => Body.Children is [var first, ..] ? Instance.FromElement(first) : null;
+
+    /// <summary>The method of an action below the resource URI as the client sent it, which may be the DMTF one.</summary>
+    private static string? MethodOf(string action, string resourceUri) =>
+        resourceUri.Length > 0
+        && action.StartsWith(resourceUri, StringComparison.Ordinal)
+        && action.Length > resourceUri.Length + 1
+        && action[resourceUri.Length] == '/'
+            ? action[(resourceUri.Length + 1)..]
+            : null;
 
     private static List<(string Name, string Value)> Named(Element? set, string name) =>
         set is null ? [] : [.. set.ChildrenNamed(name).Select(e => (e.Attribute("Name") ?? "", e.Text))];

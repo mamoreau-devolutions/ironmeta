@@ -126,9 +126,32 @@ public sealed partial class DeniedClassesPolicy(params string[] classes) : IWinR
         }
 
         var named = request.Classes();
-        if (named.Find(c => _classes.Contains(c, StringComparer.OrdinalIgnoreCase)) is { } denied)
+        var isReadable = true;
+        switch (request.Filter)
+        {
+            case RequestFilter.Wql { Query: var query }:
+                isReadable = AddQueryClasses(named, query);
+                break;
+            case RequestFilter.Association { Object: var target }:
+                // Its resource URI may also be the name of the class alone.
+                named.Add(target.ClassName);
+                break;
+            case RequestFilter.Other:
+                // The class of the resource does not tell what the filter names.
+                isReadable = false;
+                break;
+            default:
+                break;
+        }
+
+        if (named.Find(IsDenied) is { } denied)
         {
             return Decision.Deny($"access to {denied} is denied");
+        }
+
+        if (!isReadable || !named.TrueForAll(QueryReader.IsClassName))
+        {
+            return Decision.Deny("the class of this request cannot be read");
         }
 
         var namesNone = request.Action == EndAction || request.Operation.Kind is OperationKind.Pull
@@ -138,5 +161,17 @@ public sealed partial class DeniedClassesPolicy(params string[] classes) : IWinR
         return named.Count > 0 || namesNone
             ? Decision.Allow
             : Decision.Deny("the class of this request cannot be read");
+    }
+
+    /// <summary>Adds the classes that a query names; false when it cannot be read.</summary>
+    private static bool AddQueryClasses(List<string> named, string query)
+    {
+        if (QueryReader.Classes(query) is not { } classes)
+        {
+            return false;
+        }
+
+        named.AddRange(classes);
+        return true;
     }
 }

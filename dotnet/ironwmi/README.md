@@ -107,7 +107,8 @@ Some tests need more, and are skipped without it:
 
 WMIO:
 
-- The decoding budget is an object passed down by each public decoder, not a thread-local.
+- The decoding budget is an object passed down by each public decoder, not a thread-local. It also counts arrays and sets of
+  qualifiers, which references can share too, and all the objects of a page or refresh have a common bound.
 - `PropertyError` is an exception (`UnknownPropertyException`, `PropertyTypeException`). `CimValue.TryConform` gives back
   the original value on failure, where Rust returns a partly converted array.
 - `ObjectPath.ToString()` returns the class name when a key value cannot be written in a path; Rust's `Display` fails.
@@ -118,6 +119,8 @@ WS-Management:
 
 - A document with a DOCTYPE is refused; Rust ignores the DOCTYPE. `Xml.Parse` also refuses documents over 64 Mi
   characters, which only the HTTP layer bounds in Rust.
+- An element whose `xsi:type` ends in `_Type` is an embedded instance even with a property named `Interval` or `Datetime`, which
+  Rust takes for a date. References within the selectors of references are refused beyond 4 levels.
 - `Encryption` refuses an `OriginalContent` length above `long.MaxValue`.
 
 WinRM:
@@ -133,7 +136,9 @@ WinRM:
 DCOM:
 
 - Calls have a time limit, 60 s by default; Rust waits without one. After a page that timed out or was canceled,
-  `WmiQueryResults` refuses to go on, since results may be lost.
+  `WmiQueryResults` refuses to go on, since results may be lost. So it does after one that it could not read.
+- A refresher keeps which remote refresher gave the number of each entry: values never go to an entry of an earlier one, and a
+  reconnection that failed is made again.
 - `WmiSubscription.NextAsync` asks for one event, then takes the others without waiting: Windows answers only once it has as
   many as asked for.
 - The context belongs to a client: `WithContext` gives a copy with another one.
@@ -148,6 +153,8 @@ WinRM server:
 - A client that closes its side of the connection cancels its request.
 - Waiting pulls are told of events, instead of looking for them every 50 ms, and pages of events respect `MaxEnvelopeSize`.
 - Method handlers are asynchronous and do not hold the repository.
+- A client must take each 64 KiB of an answer within `IdleTimeout`.
+- Methods can also be called through the DMTF resource URI of their class.
 
 DCOM server:
 
@@ -163,12 +170,14 @@ DCOM proxy:
   interfaces through unless its RPC policy says otherwise.
 - Clients must authenticate, and sign their calls at least.
 - Every refusal is an access denied fault; `OnDenied` gets the reason.
-- `DeniedClassesPolicy` also refuses class names written as paths, and calls whose class cannot be read.
+- `DeniedClassesPolicy` also refuses class names written as paths, and calls whose class cannot be read. For both proxies, that
+  includes queries, filters and names that a server might read otherwise.
 
 WinRM proxy:
 
 - The client learns that the server failed; `OnFailure` gets the reason.
 - It waits for the server longer than its own timeout when the request asks for it.
+- Requests where the policy might read another element than the server are refused: repeated ones, or in another namespace.
 
 Command-line tool:
 
