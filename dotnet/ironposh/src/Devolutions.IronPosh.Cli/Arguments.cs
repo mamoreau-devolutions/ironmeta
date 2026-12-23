@@ -39,6 +39,9 @@ internal sealed class Arguments
           -p, --password <password>     password (default: $IRONPOSH_PASSWORD)
               --current-user            Windows: signs in as the current user
               --auth <package>          negotiate (default), ntlm, kerberos, credssp or basic
+              --sspi <library>          the security library: auto (default), sspi-rs, or system, that of Windows,
+                                        which finds the KDC itself and has no credssp; auto is system for the current
+                                        user, and sspi-rs for an account
               --kdc <url>               the KDC, such as tcp://dc.example.com:88, or a KDC proxy
               --https                   HTTPS, port 5986
               --ca <file>               HTTPS: trust this CA certificate (PEM or DER)
@@ -66,6 +69,9 @@ internal sealed class Arguments
 
     public bool IsRaw { get; private set; }
 
+    /// <summary>The server where the script runs; null for the PowerShell of this computer.</summary>
+    public WinRmShellOptions? Server { get; private set; }
+
     /// <summary>Where the script runs.</summary>
     public Func<IPsrpTransport> Transport { get; private set; } = () => LocalPowerShell.Start();
 
@@ -77,6 +83,7 @@ internal sealed class Arguments
         var (isCurrentUser, isHttps, isInsecure, allowsCleartext, noProfile, isRobust) = (false, false, false, false, false, false);
         var connections = 3;
         var authentication = WinRmAuthentication.Negotiate;
+        SecurityBackend? backend = null;
         for (var i = 0; i < args.Count; i++)
         {
             switch (args[i])
@@ -113,6 +120,15 @@ internal sealed class Arguments
                         "credssp" => WinRmAuthentication.CredSsp,
                         "basic" => WinRmAuthentication.Basic,
                         var other => throw new UsageException($"unknown authentication {other}"),
+                    };
+                    break;
+                case "--sspi":
+                    backend = Value() switch
+                    {
+                        "auto" => SecurityBackend.Auto,
+                        "sspi-rs" => SecurityBackend.Portable,
+                        "system" => SecurityBackend.System,
+                        var other => throw new UsageException($"--sspi is one of auto, sspi-rs, system, not {other}"),
                     };
                     break;
                 case "--kdc":
@@ -174,7 +190,7 @@ internal sealed class Arguments
 
         if (computer is null)
         {
-            if (user is not null || isCurrentUser || isHttps || configuration is not null)
+            if (user is not null || isCurrentUser || isHttps || configuration is not null || backend is not null)
             {
                 throw new UsageException("the options of a server need --computer");
             }
@@ -194,6 +210,7 @@ internal sealed class Arguments
             options = options with { ConfigurationName = configuration };
         }
 
+        result.Server = options;
         result.Transport = () => new WinRmShellTransport(options);
         return result;
 
@@ -211,11 +228,17 @@ internal sealed class Arguments
                 throw new UsageException("there is no password: use --password or $IRONPOSH_PASSWORD");
             }
 
+            if (authentication == WinRmAuthentication.CredSsp && backend == SecurityBackend.System)
+            {
+                throw new UsageException("credssp works with --sspi sspi-rs only");
+            }
+
             return new WinRmOptions
             {
                 ServerName = host,
                 Port = port,
                 Authentication = authentication,
+                Backend = backend ?? SecurityBackend.Auto,
                 UseCurrentUser = isCurrentUser,
                 Credential = isCurrentUser ? null : Credential(user!, password!),
                 KdcUrl = kdc is null ? null : Uri.TryCreate(kdc, UriKind.Absolute, out var url)

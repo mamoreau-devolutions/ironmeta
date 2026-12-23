@@ -65,7 +65,8 @@ internal sealed class Tool
             return Interrupted;
         }
         catch (Exception e) when (e is PowerShellException or WinRmException or IOException or SocketException
-            or TimeoutException or AuthenticationException or UnauthorizedAccessException or ArgumentException)
+            or TimeoutException or AuthenticationException or UnauthorizedAccessException or ArgumentException
+            or NotSupportedException)
         {
             await Error.WriteLineAsync($"ironposh: {e.Message}");
             return Failure;

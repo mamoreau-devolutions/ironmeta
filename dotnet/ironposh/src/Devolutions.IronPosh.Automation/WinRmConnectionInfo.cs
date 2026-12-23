@@ -32,7 +32,8 @@ public sealed class WinRmConnectionInfo : TransportConnectionInfo
 
     /// <summary>
     /// The server, the account and the connections. Allow two connections more than the pool has runspaces, unless a tunnel
-    /// allows one only.
+    /// allows one only. <see cref="WinRmOptions.Backend"/> of the connection, the security library, stays as it is when
+    /// <see cref="Credential"/> changes: by default it is that of Windows for the current user, and the portable one for an account.
     /// </summary>
     public WinRmShellOptions Options => _options with
     {

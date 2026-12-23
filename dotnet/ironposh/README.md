@@ -57,6 +57,11 @@ await using var pool = await RunspacePool.OpenAsync(transport);
   pipelines that run at the same time.
 - `Authentication` is Negotiate by default. With `CredSsp` the server gets the password, so that scripts can sign in to
   other computers as the user: only for servers that are trusted with it.
+- `Connection.Backend` chooses the security library at run time, for the login and the encryption of messages on all
+  connections of the session: `Portable` (sspi-rs, for an account with its password), `System` (that of Windows, for the
+  current user or an account) or `Auto`, the default: Windows for the current user, portable for an account.
+  [dotnet/README.md](../README.md#portable-or-windows-sspi) tells what each can do. It is the same for
+  `WinRmConnectionInfo`, and for the server behind a proxy. `CredSsp` is portable only: with `System` it is an error.
 - A request that the server refuses is a `WinRmFaultException`, with the code of WinRM.
 - Scripts run with the culture in `Locale`, `en-US` by default: it decides how they write numbers and dates.
 - Values go in as parameters and arguments, never into the text of a script. A `SecureString` or a `NetworkCredential`
@@ -96,7 +101,8 @@ dotnet run --project ironposh/src/Devolutions.IronPosh.Cli -- run 'param($Name) 
 ```
 
 `file` runs the script in a file, and `shell` takes commands from the standard input. Without `-c`, the PowerShell of the
-computer runs them. The password is read from `IRONPOSH_PASSWORD`; `--help` lists the rest.
+computer runs them. The password is read from `IRONPOSH_PASSWORD`; `--sspi` takes `auto`, `sspi-rs` or `system`, and `--help`
+lists the rest.
 
 ### An application with a synchronous client
 
@@ -206,7 +212,13 @@ where there is none. The package for PowerShell itself has a test project of its
 | `IRONPOSH_TEST_KDC_CA` | optional: the file of a certificate to trust for the KDC proxy |
 | `IRONPOSH_TEST_CONFIGURATION` | another session configuration of the first server, such as `PowerShell.7` |
 | `IRONPOSH_TEST_DNS_SERVER`, `IRONPOSH_TEST_SQL_SERVER` | a DNS server, where zones are made and removed, and a server with an SQL Server |
+| `IRONPOSH_TEST_CURRENT_USER` | `1` when the tests run as a current user with an account for the network, see below |
 | `IRONPOSH_TEST_SILENCE` | how many seconds a command says nothing; 25 by default |
+
+Windows does not let every process act as another user. Where the tests of the current user are skipped for that, start them
+with `runas /netonly` as `EXAMPLE\alice`, password `password`, or as the live user, and `IRONPOSH_TEST_CURRENT_USER=1`. Kerberos
+with the security library of Windows, on a computer that is not in the domain, needs the DNS name of the domain in
+`IRONPOSH_TEST_USER` (`example.com\user`), and Windows must find the domain through DNS.
 
 `IRONPOSH_TEST_RUST_CLIENT` names the Rust client, `cargo build -p ironposh-client-tokio` in the submodule: the tests run
 it against the C# server and proxy. There is no Rust server to test the C# client with.

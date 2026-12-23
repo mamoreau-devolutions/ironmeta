@@ -23,6 +23,8 @@
   <ItemGroup>
     <Compile Include="..\Devolutions.IronPosh.Tests\Server\Exercise.cs" LinkBase="Server" />
     <Compile Include="..\Devolutions.IronPosh.Tests\Server\TestShellServer.cs" LinkBase="Server" />
+    <Compile Include="..\Devolutions.IronPosh.Tests\Server\NetworkUser.cs" LinkBase="Server" />
+    <Compile Include="..\Devolutions.IronPosh.Tests\Server\SecurityBackends.cs" LinkBase="Server" />
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Server" />
   </ItemGroup>
 

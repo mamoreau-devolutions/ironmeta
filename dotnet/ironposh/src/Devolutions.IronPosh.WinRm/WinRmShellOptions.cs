@@ -14,6 +14,10 @@ public sealed record WinRmShellOptions
     /// let it notice at once when the server ends the session. Give it one more for each pipeline that runs at the same
     /// time.
     /// </summary>
+    /// <remarks>
+    /// <see cref="WinRmOptions.Backend"/> chooses the security library of all of them, also of those that take the place of a lost
+    /// one: the portable one, or that of Windows.
+    /// </remarks>
     public required WinRmOptions Connection { get; init; }
 
     /// <summary>The session configuration: its name, such as <c>PowerShell.7</c>, or its whole URI.</summary>

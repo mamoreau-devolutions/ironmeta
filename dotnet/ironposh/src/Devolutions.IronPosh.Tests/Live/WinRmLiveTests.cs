@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
@@ -32,15 +33,32 @@ public class WinRmLiveTests
 
     internal static WinRmOptions Connection(int connections = 5, string server = "IRONPOSH_TEST_SERVER")
     {
-        var user = Variable("IRONPOSH_TEST_USER").Split('\\', 2);
         return new WinRmOptions
         {
             ServerName = Variable(server),
-            Credential = new NetworkCredential(user[^1], Variable("IRONPOSH_TEST_PASSWORD"), user.Length > 1 ? user[0] : ""),
+            Credential = Account(Variable("IRONPOSH_TEST_USER"), Variable("IRONPOSH_TEST_PASSWORD")),
             Authentication = WinRmAuthentication.Ntlm,
             SecurityContextFactory = SspiSecurityContextFactory.Instance,
             MaxConnections = connections,
         };
+    }
+
+    private static NetworkCredential Account(string user, string password) => user.Split('\\', 2) is [var domain, var name]
+        ? new NetworkCredential(name, password, domain)
+        : new NetworkCredential(user, password);
+
+    /// <summary>
+    /// For <see cref="Windows_logs_in_by_choice"/>, before any test makes a key: see <see cref="WindowsUser.LogOn"/>.
+    /// </summary>
+    [ModuleInitializer]
+    internal static void Prepare()
+    {
+        if (OperatingSystem.IsWindows()
+            && Environment.GetEnvironmentVariable("IRONPOSH_TEST_USER") is { Length: > 0 } user
+            && Environment.GetEnvironmentVariable("IRONPOSH_TEST_PASSWORD") is { Length: > 0 } password)
+        {
+            WindowsUser.Prepare((Account(user, password), 0));
+        }
     }
 
     private static Task<RunspacePool> OpenAsync(WinRmOptions connection, RunspacePoolOptions? options = null) =>
@@ -105,6 +123,62 @@ public class WinRmLiveTests
         var seconds = Environment.GetEnvironmentVariable("IRONPOSH_TEST_SILENCE") is { Length: > 0 } text ? int.Parse(text) : 25;
         var result = await pool.InvokeAsync($"Start-Sleep {seconds}; 'awake'");
         Assert.Equal("awake", result.EnsureNoErrors().Output[0].AsString());
+    }
+
+    /// <summary>
+    /// The security library of Windows, with the account or as a current user who has it for the network. Kerberos needs the DNS name
+    /// of the domain in <c>IRONPOSH_TEST_USER</c>, unless this computer is in the domain.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(WinRmAuthentication.Ntlm, false, false)]
+    [InlineData(WinRmAuthentication.Ntlm, false, true)]
+    [InlineData(WinRmAuthentication.Ntlm, true, false)]
+    [InlineData(WinRmAuthentication.Ntlm, true, true)]
+    [InlineData(WinRmAuthentication.Kerberos, false, false)]
+    [InlineData(WinRmAuthentication.Kerberos, false, true)]
+    [InlineData(WinRmAuthentication.Kerberos, true, false)]
+    [InlineData(WinRmAuthentication.Kerberos, true, true)]
+    [InlineData(WinRmAuthentication.Negotiate, false, false)]
+    [InlineData(WinRmAuthentication.Negotiate, false, true)]
+    public async Task Windows_logs_in_by_choice(WinRmAuthentication authentication, bool isTls, bool isCurrentUser)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var backends = new SecurityBackends();
+        var connection = Connection(server: isTls ? "IRONPOSH_TEST_HTTPS_SERVER" : "IRONPOSH_TEST_SERVER") with
+        {
+            Authentication = authentication,
+            Backend = SecurityBackend.System,
+            SecurityContextFactory = backends,
+            UseTls = isTls,
+            TlsOptions = new() { TrustServerCertificate = true },
+        };
+        if (isCurrentUser)
+        {
+            await NetworkUser.RunAsync(
+                connection.Credential!, () => UseAsync(connection with { Credential = null, UseCurrentUser = true }));
+        }
+        else
+        {
+            await UseAsync(connection);
+        }
+
+        async Task UseAsync(WinRmOptions options)
+        {
+            await using var pool = await OpenAsync(options, new() { MaxRunspaces = 3 });
+            var results = await Task.WhenAll(Enumerable.Range(0, 3).Select(
+                i => pool.InvokeAsync($"Start-Sleep -Milliseconds 300; {i}; [Security.Principal.WindowsIdentity]::GetCurrent().AuthenticationType")));
+            Assert.Equal([0, 1, 2], results.Select(r => r.EnsureNoErrors().Output[0].AsInt32()));
+            if (authentication != WinRmAuthentication.Negotiate)
+            {
+                Assert.All(results, r => Assert.Equal($"{authentication}", r.Output[1].AsString(), ignoreCase: true));
+            }
+
+            var text = new string('x', 300_000);
+            var large = await pool.InvokeAsync(PsPipeline.Script("param($a) $a").AddParameter("a", text));
+            Assert.Equal(text, large.EnsureNoErrors().Output[0].AsString());
+            Assert.InRange(backends.Used.Count, 2, 5);
+            Assert.All(backends.Used, b => Assert.Equal(SecurityBackend.System, b));
+        }
     }
 
     /// <summary>Windows keeps the answers of a client that loses its connections: the output comes once, and nothing runs twice.</summary>

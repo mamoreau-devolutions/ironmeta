@@ -5,6 +5,7 @@ using System.Management.Automation.Remoting;
 using System.Management.Automation.Runspaces;
 using System.Net;
 using System.Security;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Server;
 using Devolutions.IronPosh.Tests.Server;
 using Devolutions.IronWmi.WinRm;
@@ -241,6 +242,7 @@ public class ServerTests
                 ServerName = "one.test",
                 Credential = new NetworkCredential("user", "password", "DOMAIN"),
                 Authentication = WinRmAuthentication.Kerberos,
+                Backend = SecurityBackend.Portable,
             },
             OperationTimeout = TimeSpan.FromSeconds(20),
         });
@@ -261,9 +263,51 @@ public class ServerTests
                 connection.ServerName, connection.Credential, connection.UseCurrentUser, connection.Authentication));
             Assert.Equal((TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2)), (options.OperationTimeout, options.IdleTimeout));
             Assert.Equal("fr-CA", options.Locale);
+            Assert.Equal(SecurityBackend.Portable, connection.Backend);
         }
 
         Assert.Throws<NotSupportedException>(() => info.AuthenticationMechanism = AuthenticationMechanism.Digest);
+    }
+
+    /// <summary>The security library of Windows, for all connections of a pool.</summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Windows_logs_in_by_choice(bool isCurrentUser)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var alice = new NetworkCredential("alice", "password", "EXAMPLE");
+        await using var server = new TestShellServer(new WinRmShellService(() => new SimulatedPowerShell(Exercise.RunAsync)), alice)
+        {
+            AllowUnencrypted = false,
+        };
+        var backends = new SecurityBackends();
+        var options = server.Options(5, WinRmAuthentication.Ntlm);
+        var info = new WinRmConnectionInfo(options with
+        {
+            Connection = options.Connection with { Backend = SecurityBackend.System, SecurityContextFactory = backends },
+        })
+        {
+            Credential = isCurrentUser ? null : new PSCredential("EXAMPLE\\alice", alice.SecurePassword),
+        };
+        if (isCurrentUser)
+        {
+            await NetworkUser.RunAsync(alice, UseAsync);
+        }
+        else
+        {
+            await UseAsync();
+        }
+
+        async Task UseAsync()
+        {
+            using var pool = RunspaceFactory.CreateRunspacePool(1, 3, info);
+            await pool.OpenAsync().WaitAsync(Limit);
+            await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => InvokeAsync(pool, p => p.AddCommand("nap").AddArgument(200))))
+                .WaitAsync(Limit);
+            Assert.InRange(backends.Used.Count, 2, 5);
+            Assert.All(backends.Used, b => Assert.Equal(SecurityBackend.System, b));
+        }
     }
 
     /// <summary>The result is there: that the server does not answer any more must not hold it up for a minute.</summary>

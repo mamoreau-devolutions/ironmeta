@@ -38,7 +38,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
                 KerberosKey = KerberosKey,
                 RequireChannelBinding = RequireChannelBinding,
                 AllowBasic = true,
-                AllowUnencrypted = true,
+                AllowUnencrypted = AllowUnencrypted,
                 OnFailure = Failures.Add,
                 IdleTimeout = IdleTimeout,
                 RobustConnections = RobustConnections,
@@ -64,6 +64,9 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     public KerberosServiceKey? KerberosKey { get; init; }
 
     public bool RequireChannelBinding { get; init; }
+
+    /// <summary>Takes messages over HTTP that are not encrypted, as those of Basic.</summary>
+    public bool AllowUnencrypted { get; init; } = true;
 
     /// <summary>When the server closes a connection that nothing uses; null for never.</summary>
     public TimeSpan? IdleTimeout { get; init; } = WinRmServerOptions.DefaultIdleTimeout;

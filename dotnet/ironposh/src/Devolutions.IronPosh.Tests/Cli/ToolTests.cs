@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Cli;
 using Devolutions.IronPosh.Server;
 using Devolutions.IronPosh.Tests.Server;
@@ -46,6 +47,9 @@ public class ToolTests
     [InlineData("run 1 -c server", "a server needs --user")]
     [InlineData("run 1 -c server:x -u me", "x is not a port")]
     [InlineData("run 1 -c server -u me --auth digest", "unknown authentication digest")]
+    [InlineData("run 1 -c server -u me --sspi windows", "--sspi is one of auto, sspi-rs, system, not windows")]
+    [InlineData("run 1 -c server -u me --auth credssp --sspi system", "credssp works with --sspi sspi-rs only")]
+    [InlineData("run 1 --sspi system", "the options of a server need --computer")]
     [InlineData("run 1 --secret a=NOTHING", "the environment has no NOTHING")]
     [InlineData("run 1 -c", "-c needs a value")]
     public async Task Wrong_command_lines_are_explained(string line, string expected = "Usage:")
@@ -54,6 +58,17 @@ public class ToolTests
         Assert.Equal((2, ""), (code, output));
         Assert.Contains(expected, error, StringComparison.Ordinal);
         Assert.Contains("Usage: ironposh", error, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(SecurityBackend.Auto)]
+    [InlineData(SecurityBackend.Auto, "--sspi", "auto")]
+    [InlineData(SecurityBackend.Portable, "--sspi", "sspi-rs")]
+    [InlineData(SecurityBackend.System, "--sspi", "system")]
+    public void Security_library_is_chosen(SecurityBackend expected, params string[] options)
+    {
+        var arguments = Arguments.Parse(["run", "1", "-c", "server", "-u", "me", "-p", "password", .. options], _ => null);
+        Assert.Equal(expected, arguments.Server!.Connection.Backend);
     }
 
     [SkippableFact]
@@ -97,6 +112,12 @@ public class ToolTests
 
         (code, _, error) = await RunAsync(
             "", "run", "hello", "-c", target, "-u", TestShellServer.User, "-p", "wrong", "--auth", "basic", "--allow-cleartext");
+        Assert.Equal(1, code);
+        Assert.StartsWith("ironposh: ", error);
+
+        // What the security library cannot do: Windows finds the KDC itself, and other systems do not have its library.
+        (code, _, error) = await RunAsync(
+            "", "run", "hello", "-c", target, "-u", TestShellServer.User, "--sspi", "system", "--kdc", "tcp://kdc.example.com");
         Assert.Equal(1, code);
         Assert.StartsWith("ironposh: ", error);
     }
