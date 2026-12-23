@@ -228,6 +228,22 @@ pub struct Credentials {
     pub spn: Option<String>,
     /// Logs in as nobody ([`Credentials::anonymous`]); the other fields mean nothing then.
     pub anonymous: bool,
+    /// Who the current user is ([`Credentials::with_current_logon`]). When missing, the user of the thread that
+    /// authenticates.
+    pub logon: Option<CurrentLogon>,
+}
+
+/// The logon session of a Windows user, with its credentials: an application may impersonate one user after another.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct CurrentLogon(
+    #[cfg(windows)] pub(crate) std::sync::Arc<crate::system_sspi::SharedCredentials>,
+    #[cfg(not(windows))] core::convert::Infallible,
+);
+
+impl fmt::Debug for CurrentLogon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentLogon").finish_non_exhaustive()
+    }
 }
 
 impl Credentials {
@@ -262,6 +278,25 @@ impl Credentials {
         self.package = package;
         self
     }
+
+    /// When these stand for the current user, makes them stand for the user of the calling thread from now on, on any
+    /// thread. The clients do this for a session, which may authenticate again long after. Does nothing for other
+    /// credentials, or when it was done already. The package cannot change afterwards.
+    pub fn with_current_logon(self) -> ConnectorResult<Self> {
+        #[cfg(windows)]
+        if !self.anonymous
+            && self.username.is_empty()
+            && self.backend.resolve(&self) == SspiBackend::System
+            && self.logon.is_none()
+        {
+            let logon = crate::system_sspi::SharedCredentials::acquire(&self)?;
+            return Ok(Self {
+                logon: Some(CurrentLogon(std::sync::Arc::new(logon))),
+                ..self
+            });
+        }
+        Ok(self)
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -275,6 +310,7 @@ impl fmt::Debug for Credentials {
             .field("kdc_url", &self.kdc_url)
             .field("spn", &self.spn)
             .field("anonymous", &self.anonymous)
+            .field("logon", &self.logon)
             .finish()
     }
 }

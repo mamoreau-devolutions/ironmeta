@@ -3,6 +3,8 @@
 mod anonymous;
 mod common;
 mod compression;
+#[cfg(windows)]
+mod current_user;
 mod dfs;
 mod durable;
 mod forger;

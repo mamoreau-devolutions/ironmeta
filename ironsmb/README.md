@@ -196,6 +196,9 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 `samba-guest` of the same file lets in guests and anonymous users: `IRONSMB_TEST_GUEST_SERVER=localhost:4447
 IRONSMB_TEST_GUEST_SHARE=public`.
 
+The tests of the current Windows user (`current_user`) need one whom the test server knows: they run in a process that
+`runas /netonly /user:EXAMPLE\alice` started, with the password above and `IRONSMB_TEST_CURRENT_USER=1`.
+
 With the same variables, `cargo test -p ironsmb-proxy --test proxy live_` goes to that server through the relay
 and the terminating proxy.
 

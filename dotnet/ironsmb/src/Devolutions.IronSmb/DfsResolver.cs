@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 
@@ -10,9 +11,9 @@ namespace Devolutions.IronSmb;
 public sealed record DfsPath(SmbTree Tree, string Path, string Unc);
 
 /// <summary>
-/// Resolves UNC paths through DFS namespaces ([MS-DFSC] 3.1.4), reusing one authenticated session per server: follows
-/// referrals from a namespace to the share that holds a path, possibly on another server. Safe to use from several
-/// threads. Disposing it closes its connections.
+/// Resolves UNC paths through DFS namespaces ([MS-DFSC] 3.1.4), reusing one authenticated session per server (and user,
+/// for <see cref="SmbCredential.CurrentUser"/>): follows referrals from a namespace to the share that holds
+/// a path, possibly on another server. Safe to use from several threads. Disposing it closes its connections.
 /// </summary>
 public sealed class DfsResolver : IAsyncDisposable, IDisposable
 {
@@ -24,8 +25,10 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     private readonly ReferralCache _referrals;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    /// <summary>Two servers may have the same name and different ports.</summary>
-    private readonly Dictionary<(string Server, int Port), SmbSession> _sessions = [];
+    /// <summary>
+    /// Two servers may have the same name and different ports, and the current user may not always be the same.
+    /// </summary>
+    private readonly Dictionary<(string Server, int Port, CapturedUser? User), SmbSession> _sessions = [];
 
     /// <summary>
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name, null for
@@ -78,7 +81,10 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     public async Task<DfsPath> ResolveAsync(UncPath path, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);
-        var candidates = await ResolveDomainAsync(path, cancellationToken).ConfigureAwait(false)
+
+        // Before anything that waits, after which this may run on another thread.
+        var credential = _credential.WithCapturedUser();
+        var candidates = await ResolveDomainAsync(path, credential, cancellationToken).ConfigureAwait(false)
             ?? [new ReferralCandidate(path)];
         for (var hop = 0; hop < MaxHops; hop++)
         {
@@ -90,7 +96,8 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
                 continue;
             }
 
-            var (tree, current) = await ConnectAnyAsync(candidates, cancellationToken).ConfigureAwait(false);
+            var (tree, current) = await ConnectAnyAsync(candidates, credential, cancellationToken)
+                .ConfigureAwait(false);
             var request = RequestPath(current);
             IReadOnlyList<ReferralCandidate> next;
             try
@@ -184,10 +191,11 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// <summary>
     /// The session to a server, connecting and authenticating once per server; again when the connection was lost.
     /// </summary>
-    private async Task<SmbSession> GetSessionAsync(string server, int? port, CancellationToken cancellationToken)
+    private async Task<SmbSession> GetSessionAsync(
+        string server, int? port, SmbCredential credential, CancellationToken cancellationToken)
     {
         var options = port is { } value ? _options with { Port = value } : _options;
-        var key = (server.ToUpperInvariant(), options.Port);
+        var key = (server.ToUpperInvariant(), options.Port, credential.CapturedUser);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -209,7 +217,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
             var client = await SmbClient.ConnectAsync(server, options, cancellationToken).ConfigureAwait(false);
             try
             {
-                var session = await client.AuthenticateAsync(_credential, 0, cancellationToken).ConfigureAwait(false);
+                var session = await client.AuthenticateAsync(credential, 0, cancellationToken).ConfigureAwait(false);
                 lock (_sessions)
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
@@ -230,9 +238,11 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task<SmbTree> ConnectTreeAsync(UncPath unc, CancellationToken cancellationToken)
+    private async Task<SmbTree> ConnectTreeAsync(
+        UncPath unc, SmbCredential credential, CancellationToken cancellationToken)
     {
-        var session = await GetSessionAsync(unc.Server, unc.Port, cancellationToken).ConfigureAwait(false);
+        var session = await GetSessionAsync(unc.Server, unc.Port, credential, cancellationToken)
+            .ConfigureAwait(false);
         try
         {
             return await session.ConnectTreeAsync(unc.SharePath, cancellationToken).ConfigureAwait(false);
@@ -240,7 +250,8 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         catch (SmbConnectionClosedException) when (!_disposed)
         {
             // The connection was lost since it was last used: on a new one.
-            session = await GetSessionAsync(unc.Server, unc.Port, cancellationToken).ConfigureAwait(false);
+            session = await GetSessionAsync(unc.Server, unc.Port, credential, cancellationToken)
+                .ConfigureAwait(false);
             return await session.ConnectTreeAsync(unc.SharePath, cancellationToken).ConfigureAwait(false);
         }
     }
@@ -250,14 +261,14 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// becomes its referral's hint.
     /// </summary>
     private async Task<(SmbTree Tree, UncPath Unc)> ConnectAnyAsync(
-        IReadOnlyList<ReferralCandidate> candidates, CancellationToken cancellationToken)
+        IReadOnlyList<ReferralCandidate> candidates, SmbCredential credential, CancellationToken cancellationToken)
     {
         for (var i = 0; ; i++)
         {
             var unc = candidates[i].Unc;
             try
             {
-                var tree = await ConnectTreeAsync(unc, cancellationToken).ConfigureAwait(false);
+                var tree = await ConnectTreeAsync(unc, credential, cancellationToken).ConfigureAwait(false);
                 _referrals.SetHint(candidates[i]);
                 return (tree, unc);
             }
@@ -273,13 +284,13 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// targets of the namespace (or on the DCs); null when the first component is not a domain.
     /// </summary>
     private async Task<IReadOnlyList<ReferralCandidate>?> ResolveDomainAsync(
-        UncPath path, CancellationToken cancellationToken)
+        UncPath path, SmbCredential credential, CancellationToken cancellationToken)
     {
         bool IsShare(string name) => path.Share.Equals(name, StringComparison.OrdinalIgnoreCase);
         if (path.Share.Length == 0
             || path.Port is not null
             || IsShare("IPC$")
-            || await GetDomainControllersAsync(path.Server, cancellationToken).ConfigureAwait(false)
+            || await GetDomainControllersAsync(path.Server, credential, cancellationToken).ConfigureAwait(false)
                 is not { } controllers)
         {
             return null;
@@ -301,7 +312,8 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         {
             try
             {
-                var session = await GetSessionAsync(controllers[i], null, cancellationToken).ConfigureAwait(false);
+                var session = await GetSessionAsync(controllers[i], null, credential, cancellationToken)
+                    .ConfigureAwait(false);
                 var response = await session.GetDfsReferralAsync(root, cancellationToken).ConfigureAwait(false);
                 return Referred.Of(response) is { } referred
                     ? _referrals.Remember(root, referred, request)
@@ -319,7 +331,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// 3.1.5.4.2) sent to the host the name resolves to. An answer is cached, a failure to get one is not.
     /// </summary>
     private async Task<IReadOnlyList<string>?> GetDomainControllersAsync(
-        string name, CancellationToken cancellationToken)
+        string name, SmbCredential credential, CancellationToken cancellationToken)
     {
         lock (_domains)
         {
@@ -333,7 +345,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         SmbSession session;
         try
         {
-            session = await GetSessionAsync(name, null, cancellationToken).ConfigureAwait(false);
+            session = await GetSessionAsync(name, null, credential, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (IsFailure(e, cancellationToken))
         {

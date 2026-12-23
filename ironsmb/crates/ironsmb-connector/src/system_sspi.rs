@@ -10,8 +10,8 @@
 
 use core::ptr;
 use std::collections::HashMap;
-use std::hash::RandomState;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::hash::{Hash, Hasher, RandomState};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_TOKEN, GetLastError, HANDLE, SEC_E_OK, SEC_I_COMPLETE_AND_CONTINUE, SEC_I_COMPLETE_NEEDED,
@@ -33,7 +33,7 @@ use crate::{ConnectorError, ConnectorResult};
 
 /// A client security context of the Windows SSPI library.
 pub(crate) struct SystemContext {
-    credentials: SharedCredentials,
+    credentials: Arc<SharedCredentials>,
     context: Option<SecHandle>,
     target: Vec<u16>,
 }
@@ -41,7 +41,17 @@ pub(crate) struct SystemContext {
 impl SystemContext {
     pub(crate) fn new(credentials: &Credentials, target: &str) -> ConnectorResult<Self> {
         Ok(Self {
-            credentials: SharedCredentials::acquire(credentials)?,
+            credentials: match &credentials.logon {
+                Some(logon) if credentials.username.is_empty() => {
+                    if logon.0.key.package != package_name(credentials.package) {
+                        return Err(ConnectorError::config(
+                            "the credentials of the current user are those of another package",
+                        ));
+                    }
+                    Arc::clone(&logon.0)
+                }
+                _ => Arc::new(SharedCredentials::acquire(credentials)?),
+            },
             context: None,
             target: wide(target),
         })
@@ -251,18 +261,35 @@ struct CredentialsEntry {
 static CREDENTIALS: Mutex<Option<HashMap<CredentialsKey, CredentialsEntry>>> = Mutex::new(None);
 
 /// A reference to a process-wide credentials handle shared by the contexts of one identity.
-struct SharedCredentials {
+pub(crate) struct SharedCredentials {
     key: CredentialsKey,
     handle: SecHandle,
 }
 
+impl PartialEq for SharedCredentials {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for SharedCredentials {}
+
+impl Hash for SharedCredentials {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+fn package_name(package: SspiPackage) -> Vec<u16> {
+    wide(match package {
+        SspiPackage::Negotiate => "Negotiate",
+        SspiPackage::Kerberos => "Kerberos",
+        SspiPackage::Ntlm => "NTLM",
+    })
+}
+
 impl SharedCredentials {
-    fn acquire(credentials: &Credentials) -> ConnectorResult<Self> {
-        let package = wide(match credentials.package {
-            SspiPackage::Negotiate => "Negotiate",
-            SspiPackage::Kerberos => "Kerberos",
-            SspiPackage::Ntlm => "NTLM",
-        });
+    pub(crate) fn acquire(credentials: &Credentials) -> ConnectorResult<Self> {
         let explicit = !credentials.username.is_empty();
         // `DOMAIN\user` is split; `user@REALM` is passed whole as the user name, which SSPI accepts.
         let (domain, user) = match credentials.username.split_once('\\') {
@@ -273,7 +300,7 @@ impl SharedCredentials {
             ),
         };
         let key = CredentialsKey {
-            package,
+            package: package_name(credentials.package),
             user: wide_no_nul(user),
             domain: wide_no_nul(domain),
             password_hash: if explicit {
@@ -430,6 +457,29 @@ mod tests {
             assert!(!is_shared(&own, &other));
         }
         assert!(is_shared(&own, &SharedCredentials::acquire(&current).unwrap()));
+    }
+
+    #[test]
+    fn credentials_stay_with_the_user_they_were_made_for() {
+        let current = Credentials::current_user().with_package(SspiPackage::Ntlm);
+        let kept = current.clone().with_current_logon().unwrap();
+        let own = SystemContext::new(&current, "cifs/server").unwrap();
+        as_anonymous(|| {
+            let again = kept.clone().with_current_logon().unwrap();
+            assert_eq!(again.logon, kept.logon);
+            let mut context = SystemContext::new(&again, "cifs/server").unwrap();
+            assert!(is_shared(&context.credentials, &own.credentials));
+            assert!(!context.step(None).unwrap().0.is_empty());
+            if let Ok(other) = current.clone().with_current_logon() {
+                assert_ne!(other.logon, kept.logon);
+            }
+        });
+
+        // Only the current user has a logon session here, and one package.
+        let alice = Credentials::new("alice", "x").with_current_logon().unwrap();
+        assert_eq!(alice.logon, None);
+        assert_eq!(Credentials::anonymous().with_current_logon().unwrap().logon, None);
+        assert!(SystemContext::new(&kept.with_package(SspiPackage::Kerberos), "cifs/server").is_err());
     }
 
     #[test]

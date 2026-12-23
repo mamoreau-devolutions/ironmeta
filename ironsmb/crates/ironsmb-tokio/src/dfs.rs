@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ironsmb_connector::{ClientConfig, Credentials, UncPath};
+use ironsmb_connector::{ClientConfig, Credentials, CurrentLogon, UncPath};
 use ironsmb_pdu::NtStatus;
 use ironsmb_pdu::dfs::{DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags};
 
@@ -20,12 +20,16 @@ const MAX_HOPS: usize = 8;
 
 type AddressResolver = dyn Fn(&str) -> String + Send + Sync;
 
-/// Resolves UNC paths through DFS namespaces, reusing one authenticated session per server.
+/// Two servers may have the same name and different ports, and the current user may not always be the same.
+type SessionKey = (String, Option<CurrentLogon>);
+
+/// Resolves UNC paths through DFS namespaces, reusing one authenticated session per server (and user, when the
+/// credentials are those of the current user).
 pub struct DfsResolver {
     credentials: Credentials,
     config: ClientConfig,
     address: Arc<AddressResolver>,
-    sessions: tokio::sync::Mutex<HashMap<String, Session>>,
+    sessions: tokio::sync::Mutex<HashMap<SessionKey, Session>>,
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name,
     /// `None` for a component that is not one.
     domains: tokio::sync::Mutex<HashMap<String, Option<Vec<String>>>>,
@@ -198,8 +202,8 @@ impl DfsResolver {
     }
 
     /// The session to `unc`'s server, connecting and authenticating once per server.
-    async fn session(&self, unc: &UncPath) -> Result<Session> {
-        self.session_at(&unc.server, &self.address_of(unc)).await
+    async fn session(&self, unc: &UncPath, credentials: &Credentials) -> Result<Session> {
+        self.session_at(&unc.server, &self.address_of(unc), credentials).await
     }
 
     fn address_of(&self, unc: &UncPath) -> String {
@@ -209,14 +213,16 @@ impl DfsResolver {
         }
     }
 
-    /// The key of a session: two servers may have the same name and different ports.
-    fn session_key(server: &str, address: &str) -> String {
-        format!("{server} {address}").to_ascii_lowercase()
+    fn session_key(server: &str, address: &str, credentials: &Credentials) -> SessionKey {
+        (
+            format!("{server} {address}").to_ascii_lowercase(),
+            credentials.logon.clone(),
+        )
     }
 
     /// The session to `server` at `address`, connecting and authenticating once per server.
-    async fn session_at(&self, server: &str, address: &str) -> Result<Session> {
-        let key = Self::session_key(server, address);
+    async fn session_at(&self, server: &str, address: &str, credentials: &Credentials) -> Result<Session> {
+        let key = Self::session_key(server, address, credentials);
         let mut sessions = self.sessions.lock().await;
         // One whose connection was lost is made again.
         if let Some(session) = sessions.get(&key)
@@ -228,7 +234,7 @@ impl DfsResolver {
         if let Some(network) = &self.network {
             client = client.with_network_client(Arc::clone(network));
         }
-        let session = client.authenticate(&self.credentials).await?;
+        let session = client.authenticate(credentials).await?;
         sessions.insert(key, session.clone());
         Ok(session)
     }
@@ -242,7 +248,9 @@ impl DfsResolver {
     /// `NETLOGON` of a domain resolve to a DC's share.
     pub async fn resolve(&self, unc: &str) -> Result<ResolvedPath> {
         let start: UncPath = unc.parse()?;
-        let mut candidates = match self.domain_root(&start).await? {
+        // Before anything that waits, after which this may run on another thread.
+        let credentials = self.credentials.clone().with_current_logon()?;
+        let mut candidates = match self.domain_root(&start, &credentials).await? {
             Some(roots) => roots,
             None => vec![Candidate::plain(start)],
         };
@@ -256,7 +264,7 @@ impl DfsResolver {
                 candidates = cached;
                 continue;
             }
-            let (session, tree, current) = self.connect_any(candidates).await?;
+            let (session, tree, current) = self.connect_any(candidates, &credentials).await?;
             if !tree.is_dfs() {
                 return Ok(resolved(tree, current));
             }
@@ -308,11 +316,15 @@ impl DfsResolver {
 
     /// Connects to the share of the first candidate that answers ([MS-DFSC] 3.1.5.1: target failover); the
     /// one that did becomes its referral's hint.
-    async fn connect_any(&self, candidates: Vec<Candidate>) -> Result<(Session, Tree, UncPath)> {
+    async fn connect_any(
+        &self,
+        candidates: Vec<Candidate>,
+        credentials: &Credentials,
+    ) -> Result<(Session, Tree, UncPath)> {
         let mut last_error = None;
         for candidate in candidates {
             let attempt = async {
-                let session = self.session(&candidate.unc).await?;
+                let session = self.session(&candidate.unc, credentials).await?;
                 let tree = session.tree_connect(&candidate.unc.share_path()).await?;
                 Ok::<_, Error>((session, tree))
             }
@@ -330,6 +342,7 @@ impl DfsResolver {
                     self.sessions.lock().await.remove(&Self::session_key(
                         &candidate.unc.server,
                         &self.address_of(&candidate.unc),
+                        credentials,
                     ));
                     last_error = Some(error);
                 }
@@ -414,12 +427,12 @@ impl DfsResolver {
 impl DfsResolver {
     /// The domain controllers of `name` when it is a domain: a DC referral ([MS-DFSC] 3.1.4.2, 3.1.5.4.2) sent
     /// to the host the name resolves to. An answer is cached, a failure to get one is not.
-    async fn domain_controllers(&self, name: &str) -> Option<Vec<String>> {
+    async fn domain_controllers(&self, name: &str, credentials: &Credentials) -> Option<Vec<String>> {
         let key = name.to_ascii_lowercase();
         if let Some(cached) = self.domains.lock().await.get(&key) {
             return cached.clone();
         }
-        let controllers = match self.session_at(name, &(self.address)(name)).await {
+        let controllers = match self.session_at(name, &(self.address)(name), credentials).await {
             Ok(session) => match session.dfs_referral(&format!("\\{name}")).await {
                 Ok(response) => response
                     .referrals
@@ -466,11 +479,11 @@ impl DfsResolver {
 
     /// For a path in a domain-based namespace (or `SYSVOL` / `NETLOGON` of a domain), the path on a root target
     /// of the namespace (or on a DC); `None` when the first component is not a domain.
-    async fn domain_root(&self, unc: &UncPath) -> Result<Option<Vec<Candidate>>> {
+    async fn domain_root(&self, unc: &UncPath, credentials: &Credentials) -> Result<Option<Vec<Candidate>>> {
         if unc.share.is_empty() || unc.port.is_some() || unc.share.eq_ignore_ascii_case("IPC$") {
             return Ok(None);
         }
-        let Some(controllers) = self.domain_controllers(&unc.server).await else {
+        let Some(controllers) = self.domain_controllers(&unc.server, credentials).await else {
             return Ok(None);
         };
         let rest = if unc.path.is_empty() {
@@ -491,7 +504,7 @@ impl DfsResolver {
         let root = format!("\\{}\\{}", unc.server, unc.share);
         let mut last_error = None;
         for dc in &controllers {
-            let referral = match self.session_at(dc, &(self.address)(dc)).await {
+            let referral = match self.session_at(dc, &(self.address)(dc), credentials).await {
                 Ok(session) => session.dfs_referral(&root).await,
                 Err(error) => Err(error),
             };

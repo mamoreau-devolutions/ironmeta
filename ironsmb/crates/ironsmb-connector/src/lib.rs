@@ -13,7 +13,7 @@ pub mod sspi_auth;
 mod system_sspi;
 mod unc;
 
-pub use config::{ClientConfig, Credentials, EncryptionMode, SspiBackend, SspiPackage};
+pub use config::{ClientConfig, Credentials, CurrentLogon, EncryptionMode, SspiBackend, SspiPackage};
 pub use error::{ConnectorError, ConnectorResult};
 pub use ironsmb_crypto as crypto;
 pub use ironsmb_pdu as pdu;

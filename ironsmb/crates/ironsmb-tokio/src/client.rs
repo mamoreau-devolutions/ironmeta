@@ -308,7 +308,8 @@ impl Client {
     }
 
     /// Authenticates a new session. The session keeps the credentials, to reauthenticate when the server
-    /// reports that the session expired.
+    /// reports that the session expired. Those of the current user are of the thread that authenticates, also when the
+    /// session authenticates again on another one.
     pub async fn authenticate(&self, credentials: &Credentials) -> Result<Session> {
         self.authenticate_replacing(credentials, 0).await
     }
@@ -317,7 +318,8 @@ impl Client {
     /// ([MS-SMB2] 3.2.4.2.3): the server ends the old session at once, so its durable opens can be reclaimed
     /// without waiting for the server to notice the old connection is gone.
     pub async fn authenticate_replacing(&self, credentials: &Credentials, previous_session_id: u64) -> Result<Session> {
-        let setup = SessionSetup::new(&self.info, credentials, Arc::clone(&self.network))?
+        let credentials = credentials.clone().with_current_logon()?;
+        let setup = SessionSetup::new(&self.info, &credentials, Arc::clone(&self.network))?
             .with_previous_session(previous_session_id);
         let info = match self.run_session_setup(setup, None, false).await? {
             SessionStep::Established(info) => info,
@@ -331,7 +333,7 @@ impl Client {
             crypto,
             info: Arc::new(info),
             shared: Arc::new(SessionShared {
-                credentials: std::sync::Mutex::new(credentials.clone()),
+                credentials: std::sync::Mutex::new(credentials),
                 gate: tokio::sync::RwLock::new(()),
                 generation: AtomicU64::new(0),
                 channels: std::sync::RwLock::new(Vec::new()),
@@ -627,7 +629,11 @@ impl Session {
         force: bool,
         credentials: Option<&Credentials>,
     ) -> Result<()> {
-        let (session, credentials) = (self.clone(), credentials.cloned());
+        // The task may run on another thread.
+        let credentials = credentials
+            .map(|credentials| credentials.clone().with_current_logon())
+            .transpose()?;
+        let session = self.clone();
         tokio::spawn(async move { session.reauthenticate_now(generation, force, credentials).await })
             .await
             .map_err(|error| Error::protocol(format!("the reauthentication failed: {error}")))?

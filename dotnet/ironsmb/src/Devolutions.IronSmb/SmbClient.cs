@@ -176,6 +176,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         SmbCredential credential, ulong previousSessionId = 0, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(credential);
+        credential = credential.WithCapturedUser();
         using var setup = SessionSetup.Create(
             ConnectionInfo, CredentialHere(credential), SecurityContextFactory, previousSessionId);
         var step = await RunSessionSetupAsync(setup, null, false, cancellationToken).ConfigureAwait(false);

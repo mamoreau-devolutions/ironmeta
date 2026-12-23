@@ -27,8 +27,9 @@ public sealed record SmbCredential
     }
 
     /// <summary>
-    /// The Windows user of the thread that authenticates, whose credentials Windows keeps. Elsewhere, authenticating
-    /// throws <see cref="PlatformNotSupportedException"/>.
+    /// The Windows user of the thread that authenticates, whose credentials Windows keeps. The session stays with that
+    /// user, also when it authenticates again on a thread that impersonates another. Elsewhere, authenticating throws
+    /// <see cref="PlatformNotSupportedException"/>.
     /// </summary>
     public static SmbCredential CurrentUser { get; } = new();
 
@@ -64,10 +65,30 @@ public sealed record SmbCredential
     /// <summary>The service principal name; <c>cifs/&lt;server&gt;</c> when null.</summary>
     public string? ServicePrincipalName { get; init; }
 
+    /// <summary>
+    /// Who <see cref="CurrentUser"/> is, once <see cref="WithCapturedUser"/> found out; null for other credentials.
+    /// Nobody disposes it, as sessions may share it: its handle closes when nothing refers to it any more.
+    /// </summary>
+    public CapturedUser? CapturedUser { get; private init; }
+
+    /// <summary>
+    /// When this is <see cref="CurrentUser"/>, the same for the user of the calling thread from now on, on any thread;
+    /// itself otherwise, or when this was done already. The clients do this for a session.
+    /// </summary>
+    public SmbCredential WithCapturedUser() =>
+        OperatingSystem.IsWindows() && Credential is null && !IsAnonymous && CapturedUser is null
+            ? this with { CapturedUser = CapturedUser.Capture() }
+            : this;
+
     /// <summary>The security context of a new authentication to <paramref name="serverName"/>.</summary>
-    internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory) => IsAnonymous
-        ? new AnonymousContext()
-        : factory.CreateClient(new ClientSecurityOptions
+    internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory)
+    {
+        if (IsAnonymous)
+        {
+            return new AnonymousContext();
+        }
+
+        var options = new ClientSecurityOptions
         {
             Package = Package,
             Credential = Credential,
@@ -75,7 +96,10 @@ public sealed record SmbCredential
             TargetName = ServicePrincipalName ?? $"cifs/{serverName}",
             KdcUrl = KdcUrl,
             KdcCertificateAuthorities = KdcCertificateAuthorities,
-        });
+        };
+
+        return CapturedUser?.CreateClient(factory, options) ?? factory.CreateClient(options);
+    }
 
     /// <summary>Without the password.</summary>
     public override string ToString() => IsAnonymous

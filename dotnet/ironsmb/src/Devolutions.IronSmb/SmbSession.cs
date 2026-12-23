@@ -572,6 +572,8 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     /// </summary>
     private async Task ReauthenticateAfterAsync(long? generation, SmbCredential? credential)
     {
+        // Before anything that waits, after which this may run on another thread.
+        credential = credential?.WithCapturedUser();
         using var gate = await _gate.EnterExclusiveAsync(CancellationToken.None).ConfigureAwait(false);
         if (generation is { } known && known != Reauthentications)
         {
