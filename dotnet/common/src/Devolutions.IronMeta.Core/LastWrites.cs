@@ -133,10 +133,6 @@ public static class LastWrites
         }
     }
 
-    /// <summary>The same as <see cref="DropAsync"/>, without a read in progress. To be removed.</summary>
-    public static Task DropRawAsync(Stream stream, Action onReceived, CancellationToken cancellationToken) =>
-        DropAsync(stream, null, onReceived, cancellationToken);
-
     /// <summary>
     /// Waits for the task that reads to end, as long as <paramref name="received"/> changes at least once in
     /// <see cref="Patience"/>, up to <see cref="Longest"/>. Does not fail.
