@@ -152,6 +152,73 @@ public class RelayTests
         await proxy.WaitAsync(ScriptedServer.Patience);
     }
 
+    /// <summary>
+    /// A client that sends requests the proxy refuses, and does not read the refusals, is read no more: the proxy does
+    /// not hold any number of them.
+    /// </summary>
+    [Fact]
+    public async Task RefusalsNotRead()
+    {
+        var (client, clientEnd) = Duplex.Create(4096);
+        var (serverEnd, server) = Duplex.Create(4096);
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(clientEnd, new ConnectedStream(serverEnd), new RecordingFilter());
+        var request = new ScriptedServer(client).Encode(1, new DelRequest("CN=x"));
+        byte[] many = [.. Enumerable.Repeat(request, 1000).SelectMany(bytes => bytes)];
+        var sent = 0;
+        var sending = Task.Run(async () =>
+        {
+            for (; sent < 200; Interlocked.Increment(ref sent))
+            {
+                await client.WriteAsync(many);
+            }
+        });
+        for (var before = -1; before != Volatile.Read(ref sent);)
+        {
+            before = Volatile.Read(ref sent);
+            await Task.Delay(500);
+        }
+
+        Assert.InRange(sent, 1, 100);
+
+        // It goes on once the client reads.
+        var peer = new ScriptedServer(client);
+        for (var i = 0; i < 200 * 1000; i++)
+        {
+            Assert.IsType<DelResponse>((await peer.ReceiveAsync()).ProtocolOp);
+        }
+
+        await sending.WaitAsync(ScriptedServer.Patience);
+        await server.DisposeAsync();
+        await proxy.WaitAsync(ScriptedServer.Patience);
+    }
+
+    /// <summary>One side closes its connection, and the other does not take what is left for it: the relay ends.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EndsWithAPeerThatDoesNotRead(bool isServer)
+    {
+        var (client, clientEnd) = Duplex.Create(4096);
+        var (serverEnd, server) = Duplex.Create(4096);
+        var proxy = new LdapProxy(new LdapProxyOptions { Upstream = new() { ServerName = "dc.example.com" } })
+            .RelayAsync(clientEnd, new ConnectedStream(serverEnd));
+        var value = new PartialAttribute("jpegPhoto", [new byte[64 * 1024]]);
+        if (isServer)
+        {
+            await new ScriptedServer(client).SendAsync(1, new AddRequest(Base, [value]));
+            await client.DisposeAsync();
+        }
+        else
+        {
+            await new ScriptedServer(server).SendAsync(1, new SearchResultEntry(Base, [value]));
+            await server.DisposeAsync();
+        }
+
+        await Assert.ThrowsAsync<TimeoutException>(() => proxy.WaitAsync(ScriptedServer.Patience));
+        Assert.True(proxy.IsCompleted, "the relay goes on");
+    }
+
     /// <summary>The TLS handshake must end in time.</summary>
     [Fact]
     public async Task HandshakeTimeout()

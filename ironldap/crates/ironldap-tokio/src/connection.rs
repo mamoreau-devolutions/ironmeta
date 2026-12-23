@@ -128,7 +128,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
         let bytes = self.framer.encode(&LdapMessage::new(id, op))?;
         self.stream.write_all(&bytes).await?;
         self.stream.flush().await?;
-        let mut messages = Vec::new();
+        let mut messages: Vec<LdapMessage> = Vec::new();
         loop {
             let message = self.read_message().await?;
             if message.is_unsolicited() {
@@ -141,6 +141,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Setup<S> {
                 )));
             }
             let last = is_final(&message.protocol_op);
+            // The only search here is that of the rootDSE. The server has not shown who it is yet: it does not get to
+            // send entries without end.
+            if !last && !messages.is_empty() {
+                return Err(Error::Protocol(String::from(
+                    "more than one response before the final one while connecting",
+                )));
+            }
             messages.push(message);
             if last {
                 return Ok(messages);
@@ -472,7 +479,7 @@ pub(crate) enum Command {
 }
 
 /// The time the last requests and the unbind request get to leave when the connection closes.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The encoded requests on their way out.
 #[derive(Default)]

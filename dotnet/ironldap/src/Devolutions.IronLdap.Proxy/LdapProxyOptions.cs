@@ -94,8 +94,8 @@ public sealed record LdapProxyOptions
     public TimeSpan? InitialReceiveTimeout { get; init; } = TimeSpan.FromSeconds(120);
 
     /// <summary>
-    /// How long a client may stay idle, with no request in progress, before a proxy that ends the binds closes its
-    /// connection: Active Directory's <c>MaxConnIdleTime</c>, 900 s, by default. Null for no limit. In a relay, this is
+    /// How long a client may stay idle, with no request in progress, or take nothing of the responses sent to it, before
+    /// a proxy that ends the binds closes its connection: Active Directory's <c>MaxConnIdleTime</c>, 900 s, by default. Null for no limit. In a relay, this is
     /// up to the server.
     /// </summary>
     public TimeSpan? MaxIdleTime { get; init; } = TimeSpan.FromSeconds(900);

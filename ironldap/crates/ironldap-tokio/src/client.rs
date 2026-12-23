@@ -580,11 +580,18 @@ impl Client {
 
     /// Reads the rootDSE.
     pub async fn root_dse(&self) -> Result<RootDse> {
-        let (entries, _) = self.search(RootDse::request(), Vec::new()).await?.collect().await?;
-        entries
-            .first()
-            .map(RootDse::from_entry)
-            .ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
+        let mut search = self.search(RootDse::request(), Vec::new()).await?;
+        let mut root = None;
+        while let Some(item) = search.next().await? {
+            let SearchItem::Entry(entry) = item else {
+                continue;
+            };
+            // Any server is asked, before it has shown who it is: it does not get to send entries without end.
+            if root.replace(RootDse::from_entry(&entry)).is_some() {
+                return Err(Error::Protocol(String::from("more than one rootDSE entry")));
+            }
+        }
+        root.ok_or_else(|| Error::Protocol(String::from("no rootDSE entry")))
     }
 
     /// Asks a domain controller what it is, with an LDAP ping ([MS-ADTS] 6.3.3), for which it needs no bind: the
@@ -948,19 +955,21 @@ impl Search {
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
-        let message = match pending.recv().await {
-            Ok(message) => message,
-            Err(Error::Timeout) => return Err(Error::Timeout),
-            Err(e) => {
-                self.pending = None;
-                return Err(e);
+        let message = loop {
+            match pending.recv().await {
+                Ok(message) if matches!(message.protocol_op, ProtocolOp::IntermediateResponse(_)) => {}
+                Ok(message) => break message,
+                Err(Error::Timeout) => return Err(Error::Timeout),
+                Err(e) => {
+                    self.pending = None;
+                    return Err(e);
+                }
             }
         };
         let (op, controls) = into_parts(message);
         match op {
             ProtocolOp::SearchResultEntry(entry) => Ok(Some(SearchItem::Entry(entry))),
             ProtocolOp::SearchResultReference(reference) => Ok(Some(SearchItem::Reference(reference.uris))),
-            ProtocolOp::IntermediateResponse(_) => Box::pin(self.next()).await,
             ProtocolOp::SearchResultDone(result) => {
                 self.pending = None;
                 if !result.is_success() {

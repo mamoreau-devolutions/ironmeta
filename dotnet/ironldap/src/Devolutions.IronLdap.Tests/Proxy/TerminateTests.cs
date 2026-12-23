@@ -741,6 +741,30 @@ public sealed class TerminateTests : IDisposable
         await serving.WaitAsync(ScriptedServer.Patience);
     }
 
+    /// <summary>A client that takes nothing of its responses for the idle time is closed, as an idle one is.</summary>
+    [Fact]
+    public async Task ResponsesNotRead()
+    {
+        var (serverSide, serverEnd) = Duplex.Create();
+        var (clientSide, clientEnd) = Duplex.Create();
+        var serving = new LdapProxy(new LdapProxyOptions
+        {
+            Upstream = Options(0, LdapTlsMode.None, Simple),
+            MaxIdleTime = TimeSpan.FromSeconds(1),
+        }).TerminateAsync(clientEnd, new ConnectedStream(serverSide), new Everyone());
+        var (client, server) = (new ScriptedServer(clientSide), new ScriptedServer(serverEnd));
+        await client.SendAsync(1, BindRequest.Simple(Gateway, "token"));
+        await server.SendAsync(await server.ReceiveAsync<BindRequest>(), new BindResponse(LdapResult.Success));
+        await client.ReceiveAsync<BindResponse>();
+        await client.SendAsync(2, new SearchRequest(Base, SearchScope.BaseObject, Filter.MatchAll));
+        var id = await server.ReceiveAsync<SearchRequest>();
+        await server.SendAsync(
+            id,
+            new SearchResultEntry(Base, [new PartialAttribute("description", [new byte[1024 * 1024]])]));
+        await Assert.ThrowsAsync<TimeoutException>(() => serving.WaitAsync(ScriptedServer.Patience));
+        Assert.True(serving.IsCompleted, "the client stays connected");
+    }
+
     /// <summary>
     /// After a bind with a security layer, a request in clear is not from the client: the proxy closes the connection
     /// instead of running it. A client that asked for no layer goes on in clear.

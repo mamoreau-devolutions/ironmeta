@@ -645,6 +645,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             }
             _ => OnDrop::Abandon,
         };
+        // Asked of any server, before it has shown who it is: it does not get to send entries without end.
+        let mut root_dse_entries = matches!(&op, ProtocolOp::SearchRequest(search)
+            if search.base_object.is_empty() && search.scope == SearchScope::BaseObject)
+        .then_some(0);
         let id = self.mux.borrow_mut().enqueue(op, controls, true)?;
         let mut guard = RouteGuard {
             mux: &self.mux,
@@ -661,6 +665,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 ProtocolOp::SearchResultDone(_) => true,
                 _ => !searching,
             };
+            if let (Some(entries), ProtocolOp::SearchResultEntry(_)) = (&mut root_dse_entries, &message.protocol_op) {
+                *entries += 1;
+                if *entries > 1 {
+                    return Err(Error::Protocol(String::from("more than one rootDSE entry")));
+                }
+            }
             messages.push(message);
             if last {
                 guard.dropped = OnDrop::Finish;

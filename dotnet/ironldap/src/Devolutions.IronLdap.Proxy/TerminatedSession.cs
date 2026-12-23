@@ -462,6 +462,10 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
 
     private ValueTask ReplyAsync(int id, ProtocolOp operation) => SendAsync(new LdapMessage(id, operation).Encode());
 
+    /// <summary>
+    /// Sends a message to the client. One that takes nothing of it for the idle time is as good as gone: throws
+    /// <see cref="TimeoutException"/>.
+    /// </summary>
     private async ValueTask SendAsync(byte[] message)
     {
         if (_isSealed == true && _layer is not null)
@@ -469,8 +473,25 @@ internal sealed partial class TerminatedSession : IAsyncDisposable
             message = _layer.Wrap(message);
         }
 
-        await _client.Stream.WriteAsync(message, _stop.Token).ConfigureAwait(false);
-        await _client.Stream.FlushAsync(_stop.Token).ConfigureAwait(false);
+        const int MaxWrite = 16 * 1024;
+        var limit = Options.MaxIdleTime ?? Timeout.InfiniteTimeSpan;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        try
+        {
+            for (var start = 0; start < message.Length; start += MaxWrite)
+            {
+                timeout.CancelAfter(limit);
+                var part = message.AsMemory(start, Math.Min(MaxWrite, message.Length - start));
+                await _client.Stream.WriteAsync(part, timeout.Token).ConfigureAwait(false);
+            }
+
+            timeout.CancelAfter(limit);
+            await _client.Stream.FlushAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        {
+            throw new TimeoutException("the client does not read its responses");
+        }
     }
 
     /// <summary>Moves what was received to <see cref="_plain"/>, out of the security layer when it is in use.</summary>

@@ -266,6 +266,8 @@ authenticate to the server: a rootDSE read before the bind opens it without a bi
 bind binds it (`Client::rebind`) or opens it bound; when that fails, the client's bind is answered
 `unavailable`. `ProxyConfig::init_recv_timeout` and `max_idle_time` close silent and idle clients, as Active
 Directory's `InitRecvTimeout` and `MaxConnIdleTime` do.
+A client that takes nothing of its responses for `max_idle_time` is closed too. A relay stops reading a client that
+does not read the refusals the proxy sends it, and ends when one side closes and the other takes nothing for 5 s.
 
 ## The test server in `ironldap-server`
 

@@ -30,6 +30,7 @@
 //! whatever protection that bind brings. The two sides' security layers and TLS are independent. The client never
 //! learns those credentials, and the filter sees every message, because the proxy is an end of both connections.
 
+use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use std::collections::{HashMap, VecDeque};
@@ -54,7 +55,7 @@ use tokio::sync::mpsc;
 
 use crate::client::Unsent;
 use crate::config::{Auth, ClientConfig, TlsMode};
-use crate::connection::{MAX_MESSAGE_LEN, Setup};
+use crate::connection::{CLOSE_TIMEOUT, MAX_MESSAGE_LEN, Setup};
 use crate::transport::{self, BoxedStream as Boxed};
 use crate::{Client, Error, Exchange, Result, tls};
 
@@ -82,7 +83,8 @@ pub struct ProxyConfig {
     /// request: Active Directory's `InitRecvTimeout`, 120 s. `None` waits forever.
     pub init_recv_timeout: Option<Duration>,
     /// In [`terminate`], how long a client may stay idle (no request from it, none in progress) before the proxy
-    /// closes its connection: Active Directory's `MaxConnIdleTime`, 900 s. `None` keeps it open. (A relay leaves
+    /// closes its connection, or take nothing of the responses sent to it: Active Directory's `MaxConnIdleTime`,
+    /// 900 s. `None` keeps it open. (A relay leaves
     /// this to the server, which closes an idle connection, and the relay with it.)
     pub max_idle_time: Option<Duration>,
     /// In [`terminate`], the most requests of a client the proxy has in progress at the server, so that a client
@@ -305,7 +307,9 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
                 } else {
                     (&mut client, &server)
                 };
+                // The proxy answers some requests itself: a client that does not read these answers is not read either.
                 if to.outgoing.len() < MAX_UNSENT
+                    && from.own < MAX_UNSENT
                     && let Poll::Ready(read) = from.poll_read(cx)
                 {
                     return Poll::Ready(read.map(|len| (from_server, len)));
@@ -318,8 +322,8 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
         server_first = !from_server;
         if len == 0 {
             let to = if from_server { &mut client } else { &mut server };
-            to.send_all().await?;
-            let _ = to.stream.shutdown().await;
+            to.send_all(CLOSE_TIMEOUT).await?;
+            shut_down(&mut to.stream).await;
             return Ok(());
         }
         let outputs = if from_server {
@@ -330,20 +334,29 @@ async fn run_with<F: MessageFilter>(client: Boxed, server: Boxed, config: &Proxy
         for output in outputs {
             match output {
                 Output::ToServer(bytes) => server.outgoing.extend(bytes),
-                Output::ToClient(bytes) => client.outgoing.extend(bytes),
+                Output::ToClient(bytes) => {
+                    if !from_server {
+                        client.own += bytes.len();
+                    }
+                    client.outgoing.extend(bytes);
+                }
                 Output::SaslLayer => tracing::debug!("a SASL security layer hides the messages from here on"),
                 Output::Close => {
-                    let sent = tokio::try_join!(client.send_all(), server.send_all());
-                    let _ = client.stream.shutdown().await;
-                    let _ = server.stream.shutdown().await;
-                    return sent.map(|_| ()).map_err(Error::from);
+                    let sent = tokio::try_join!(client.send_all(CLOSE_TIMEOUT), server.send_all(CLOSE_TIMEOUT));
+                    shut_down(&mut client.stream).await;
+                    shut_down(&mut server.stream).await;
+                    return sent.map(|_| ());
                 }
                 Output::StartTls { upstream } => {
-                    client.send_all().await?;
-                    server.send_all().await?;
+                    let limit = config.upstream.connect_timeout;
+                    client.send_all(limit).await?;
+                    server.send_all(limit).await?;
                     if upstream {
                         let host = config.upstream.host.as_str();
-                        let tls = tls::connect(server.stream, host, &config.upstream.tls_options).await?;
+                        let connect = tls::connect(server.stream, host, &config.upstream.tls_options);
+                        let tls = tokio::time::timeout(limit, connect)
+                            .await
+                            .map_err(|_| Error::Timeout)??;
                         server = Side::new(Box::new(tls));
                     }
                     let Some(tls) = &config.tls else {
@@ -365,7 +378,24 @@ struct Side {
     stream: Boxed,
     incoming: Vec<u8>,
     outgoing: VecDeque<u8>,
+    /// At most how much of `outgoing` answers this side's own requests.
+    own: usize,
     is_flushed: bool,
+}
+
+/// Closes a stream; a peer that does not read does not hold it.
+async fn shut_down(stream: &mut Boxed) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await;
+}
+
+/// Waits for what the client must take, no longer than `limit`.
+async fn within<T>(limit: Option<Duration>, sending: impl Future<Output = io::Result<T>>) -> Result<T> {
+    match limit {
+        Some(limit) => Ok(tokio::time::timeout(limit, sending)
+            .await
+            .map_err(|_| Error::Timeout)??),
+        None => Ok(sending.await?),
+    }
 }
 
 impl Side {
@@ -374,6 +404,7 @@ impl Side {
             stream,
             incoming: vec![0; 16 * 1024],
             outgoing: VecDeque::new(),
+            own: 0,
             is_flushed: true,
         }
     }
@@ -397,6 +428,7 @@ impl Side {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             self.outgoing.drain(..written);
+            self.own = self.own.min(self.outgoing.len());
             self.is_flushed = false;
         }
         if !self.is_flushed {
@@ -409,13 +441,21 @@ impl Side {
         Ok(Poll::Ready(()))
     }
 
-    async fn send_all(&mut self) -> io::Result<()> {
-        core::future::poll_fn(|cx| match self.poll_send(cx) {
-            Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(error) => Poll::Ready(Err(error)),
-        })
-        .await
+    /// Writes all that waits; fails when the peer takes nothing for `limit`.
+    async fn send_all(&mut self, limit: Duration) -> Result<()> {
+        loop {
+            let before = self.outgoing.len();
+            let sending = core::future::poll_fn(|cx| match self.poll_send(cx) {
+                Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error)),
+            });
+            match tokio::time::timeout(limit, sending).await {
+                Ok(sent) => return Ok(sent?),
+                Err(_) if self.outgoing.len() < before => {}
+                Err(_) => return Err(Error::Timeout),
+            }
+        }
     }
 }
 
@@ -850,7 +890,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     self.raw.extend_from_slice(&read[..n]);
                     self.unwrap_layer()?;
                     if !self.requests().await? {
-                        let _ = self.client.shutdown().await;
+                        shut_down(&mut self.client).await;
                         return Ok(());
                     }
                 }
@@ -865,17 +905,17 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     }
                     // Requests that waited for room.
                     if !self.requests().await? {
-                        let _ = self.client.shutdown().await;
+                        shut_down(&mut self.client).await;
                         return Ok(());
                     }
                 }
                 () = sleep_until(deadline) => {
                     tracing::debug!(self.first_request, "the client was idle too long");
-                    let _ = self.client.shutdown().await;
+                    shut_down(&mut self.client).await;
                     return Ok(());
                 }
             }
-            self.client.flush().await?;
+            within(self.config.max_idle_time, self.client.flush()).await?;
         }
     }
 
@@ -989,7 +1029,8 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
         Ok(())
     }
 
-    /// Sends LDAP bytes to the client, in its security layer when it uses one.
+    /// Sends LDAP bytes to the client, in its security layer when it uses one. A client that takes nothing of them for
+    /// the idle time is as good as gone.
     async fn send(&mut self, mut bytes: Vec<u8>) -> Result<()> {
         if self.sealed == Some(true)
             && let Some(layer) = self.layer.as_mut()
@@ -998,7 +1039,10 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                 .wrap(&bytes)
                 .map_err(|e| Error::Protocol(format!("sealing for the client: {e}")))?;
         }
-        Ok(self.client.write_all(&bytes).await?)
+        for part in bytes.chunks(16 * 1024) {
+            within(self.config.max_idle_time, self.client.write_all(part)).await?;
+        }
+        Ok(())
     }
 
     async fn reply(&mut self, id: u32, op: ProtocolOp) -> Result<()> {
@@ -1250,7 +1294,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
             }
         }
         if let Some(layer) = next_layer {
-            self.client.flush().await?;
+            within(self.config.max_idle_time, self.client.flush()).await?;
             // A client that asked for a layer sends nothing in clear from here on (on TLS there is none): what came
             // in clear after its bind is from someone else, and must not run as the client.
             let protected = !self.client_tls && layer.as_ref().is_some_and(Acceptor::is_protected);
@@ -1366,7 +1410,7 @@ impl<'a, A: Authenticator, F: MessageFilter> Terminated<'a, A, F> {
                     if !self.buffer.is_empty() || !self.raw.is_empty() || !self.queued.is_empty() {
                         return Err(Error::Protocol(String::from("the client sent data before TLS started")));
                     }
-                    self.client.flush().await?;
+                    within(self.config.max_idle_time, self.client.flush()).await?;
                     let client = core::mem::replace(&mut self.client, Box::new(tokio::io::duplex(1).0));
                     let client = accept_tls(tls, client, self.config).await?;
                     self.client_certificate = client_certificate(&client);

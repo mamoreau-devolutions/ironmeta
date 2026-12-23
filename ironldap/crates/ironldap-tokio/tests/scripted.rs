@@ -1,7 +1,11 @@
 //! The client against a scripted server over an in-memory stream: binding, concurrent requests, paged
 //! searches, abandon, the Notice of Disconnection, rebinds and referrals.
 
-#![expect(clippy::unwrap_used, reason = "test code")]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ironldap_connector::{Credentials, Direction, SspiPackage, Verdict};
 use ironldap_pdu::controls::PagedResults;
@@ -11,9 +15,10 @@ use ironldap_pdu::{
     ProtocolOp, ResultCode, SearchRequest, SearchResultEntry, SearchScope, decode_exact, encode_vec, find_control,
     message_len,
 };
-use ironldap_tokio::proxy::{ProxyConfig, relay_streams};
+use ironldap_tokio::proxy::{ProxyConfig, relay_streams, terminate_streams};
 use ironldap_tokio::{Auth, Client, ClientConfig, Error, SearchItem};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::task::JoinHandle;
 
 /// The server side of the in-memory connection.
 struct Server {
@@ -248,10 +253,10 @@ async fn cleartext_simple_bind_is_refused() {
 async fn cleartext_password_change_is_refused() {
     let (client, mut server) = connect().await;
     let change = client.change_password("CN=a", "old", "new");
-    let change = tokio::time::timeout(std::time::Duration::from_secs(5), change).await;
+    let change = tokio::time::timeout(Duration::from_secs(5), change).await;
     assert!(matches!(change, Ok(Err(Error::Config(_)))), "{change:?}");
     let reset = client.reset_password("CN=a", "new");
-    let reset = tokio::time::timeout(std::time::Duration::from_secs(5), reset).await;
+    let reset = tokio::time::timeout(Duration::from_secs(5), reset).await;
     assert!(matches!(reset, Ok(Err(Error::Config(_)))), "{reset:?}");
     let search = client.search(search_request(), Vec::new()).await.unwrap();
     assert!(matches!(server.recv().await.protocol_op, ProtocolOp::SearchRequest(_)));
@@ -376,7 +381,7 @@ async fn page_size_zero_is_refused() {
     let (client, _server) = connect().await;
     let request = SearchRequest::new("DC=example,DC=com", SearchScope::WholeSubtree, Filter::present("cn"));
     let entries = client.search_paged(request, 0, Vec::new()).collect();
-    let entries = tokio::time::timeout(std::time::Duration::from_secs(5), entries).await;
+    let entries = tokio::time::timeout(Duration::from_secs(5), entries).await;
     assert!(matches!(entries, Ok(Err(Error::Config(_)))), "{entries:?}");
 }
 
@@ -401,7 +406,7 @@ async fn empty_range() {
     };
     tokio::select! {
         () = async { tokio::join!(serve, read); } => {}
-        () = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("no end"),
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("no end"),
     }
 }
 
@@ -422,7 +427,7 @@ async fn reads_while_it_writes() {
         }
     };
     let exchange = async { tokio::join!(serve, first.collect(), second.collect()) };
-    let ((), first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), exchange)
+    let ((), first, second) = tokio::time::timeout(Duration::from_secs(20), exchange)
         .await
         .expect("both sides wait for the other to read");
     assert_eq!(first.unwrap().0.len(), 1);
@@ -596,11 +601,11 @@ async fn intermediate_responses_before_the_response() {
 #[tokio::test]
 async fn timed_out_requests_are_abandoned() {
     let mut config = ClientConfig::new("dc.example.com").with_auth(Auth::Anonymous);
-    config.operation_timeout = Some(std::time::Duration::from_millis(50));
+    config.operation_timeout = Some(Duration::from_millis(50));
     let (client, mut server) = connect_with(config).await;
     assert!(matches!(client.who_am_i().await, Err(Error::Timeout)));
     let id = server.recv().await.message_id;
-    let next = tokio::time::timeout(std::time::Duration::from_secs(20), server.recv()).await;
+    let next = tokio::time::timeout(Duration::from_secs(20), server.recv()).await;
     assert_eq!(
         next.expect("no abandon").protocol_op,
         ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id })
@@ -633,7 +638,7 @@ async fn rebind_given_up() {
         name: String::from("cn=admin,dc=example,dc=com"),
         password: String::from("secret"),
     };
-    let given_up = tokio::time::timeout(std::time::Duration::from_millis(50), client.rebind(admin)).await;
+    let given_up = tokio::time::timeout(Duration::from_millis(50), client.rebind(admin)).await;
     assert!(given_up.is_err());
     // The bind takes effect all the same.
     let id = server.recv().await.message_id;
@@ -643,7 +648,7 @@ async fn rebind_given_up() {
     };
     let bytes = encode_vec(&LdapMessage::new(id, ProtocolOp::BindResponse(response))).unwrap();
     let _ = server.stream.write_all(&bytes).await;
-    let error = tokio::time::timeout(std::time::Duration::from_secs(5), client.who_am_i()).await;
+    let error = tokio::time::timeout(Duration::from_secs(5), client.who_am_i()).await;
     assert!(matches!(error, Ok(Err(Error::Closed(_)))), "{error:?}");
 }
 
@@ -680,7 +685,7 @@ async fn rebind_refused_by_the_client() {
     );
     let (result, ()) = tokio::join!(client.rebind(auth), server.accept_bind());
     assert!(result.is_err());
-    let next = tokio::time::timeout(std::time::Duration::from_secs(5), client.who_am_i()).await;
+    let next = tokio::time::timeout(Duration::from_secs(5), client.who_am_i()).await;
     assert!(matches!(next, Ok(Err(Error::Closed(_)))), "{next:?}");
 }
 
@@ -721,7 +726,162 @@ async fn relay_reads_while_it_writes() {
             assert_eq!(search.await.unwrap().unwrap().0.len(), 1);
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(20), all)
+    tokio::time::timeout(Duration::from_secs(20), all).await.unwrap();
+}
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A relay between two pipes of 1 KiB: the far ends of the client and of the server, and the relay's result.
+fn relay(
+    mut config: ProxyConfig,
+    filter: impl FnMut(Direction, &LdapMessage) -> Verdict + Send + 'static,
+) -> (DuplexStream, DuplexStream, JoinHandle<Result<(), Error>>) {
+    let (client, proxy_client) = tokio::io::duplex(1024);
+    let (proxy_server, server) = tokio::io::duplex(1024);
+    config.upstream.host = String::from("dc.example.com");
+    let relay = tokio::spawn(async move { relay_streams(proxy_client, proxy_server, &config, filter).await });
+    (client, server, relay)
+}
+
+fn proxy_config() -> ProxyConfig {
+    ProxyConfig::new(ClientConfig::new("dc.example.com"))
+}
+
+/// A client that sends requests the proxy refuses, and does not read the refusals, is read no more: the proxy does not
+/// hold any number of them.
+#[tokio::test]
+async fn relay_does_not_hold_refusals() {
+    const REQUESTS: usize = 100_000;
+    let refuse = |direction: Direction, _: &LdapMessage| match direction {
+        Direction::ClientToServer => Verdict::Deny(LdapResult::new(ResultCode::UNWILLING_TO_PERFORM, "not here")),
+        Direction::ServerToClient => Verdict::Forward,
+    };
+    let (client, _server, _relay) = relay(proxy_config(), refuse);
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let delete = ProtocolOp::DelRequest(ironldap_pdu::DelRequest {
+        entry: String::from("CN=x"),
+    });
+    let request = encode_vec(&LdapMessage::new(1, delete)).unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    let sending = tokio::spawn(async move {
+        for _ in 0..REQUESTS {
+            writer.write_all(&request).await.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut before = usize::MAX;
+    while before != sent.load(Ordering::Relaxed) {
+        before = sent.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(before < REQUESTS / 2, "{before} refusals wait");
+
+    // It goes on once the client reads.
+    let reading = tokio::spawn(async move { tokio::io::copy(&mut reader, &mut tokio::io::sink()).await });
+    tokio::time::timeout(PATIENCE, sending).await.unwrap().unwrap();
+    reading.abort();
+}
+
+/// One side closes its connection, and the other does not take what is left for it: the relay ends.
+#[tokio::test]
+async fn relay_ends_with_a_peer_that_does_not_read() {
+    for from_server in [false, true] {
+        let (mut client, mut server, relay) = relay(proxy_config(), |_: Direction, _: &LdapMessage| Verdict::Forward);
+        let bytes = encode_vec(&LdapMessage::new(1, entry(&"x".repeat(20_000)))).unwrap();
+        // The other one stays open.
+        let from = if from_server { &mut server } else { &mut client };
+        from.write_all(&bytes).await.unwrap();
+        from.shutdown().await.unwrap();
+        let ended = tokio::time::timeout(PATIENCE, relay).await.expect("the relay goes on");
+        assert!(ended.unwrap().is_err());
+    }
+}
+
+/// A client that takes nothing of its responses for the idle time is closed, as an idle one is.
+#[tokio::test]
+async fn terminated_client_that_does_not_read() {
+    let (client, end) = tokio::io::duplex(1024);
+    let (upstream, server) = tokio::io::duplex(1024);
+    let mut config = proxy_config();
+    config.max_idle_time = Some(Duration::from_secs(1));
+    let serving = tokio::spawn(async move {
+        let accept = |_: &ironldap_pdu::BindRequest| Ok(());
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        terminate_streams(end, upstream, &config, accept, forward).await
+    });
+    let mut server = Server {
+        stream: server,
+        buf: Vec::new(),
+    };
+    let mut client = Server {
+        stream: client,
+        buf: Vec::new(),
+    };
+    let root_dse = SearchRequest::new("", SearchScope::BaseObject, Filter::present("objectClass"));
+    client.send(1, ProtocolOp::SearchRequest(root_dse), Vec::new()).await;
+    let id = server.recv().await.message_id;
+    server.send(id, entry(&"x".repeat(20_000)), Vec::new()).await;
+    let ended = tokio::time::timeout(PATIENCE, serving)
         .await
-        .unwrap();
+        .expect("the client stays connected");
+    assert!(matches!(ended.unwrap(), Err(Error::Timeout)));
+}
+
+/// A server whose rootDSE has no end, before the bind and after it.
+#[tokio::test]
+async fn endless_root_dse() {
+    async fn answer(mut server: Server) {
+        let id = server.recv().await.message_id;
+        let bytes = encode_vec(&LdapMessage::new(id, entry("root"))).unwrap();
+        // Until the client closes the connection, or the test ends.
+        while server.stream.write_all(&bytes).await.is_ok() {}
+    }
+
+    let (client, server) = connect().await;
+    let answering = tokio::spawn(answer(server));
+    let read = tokio::time::timeout(PATIENCE, client.root_dse())
+        .await
+        .expect("the search goes on");
+    assert!(matches!(read, Err(Error::Protocol(_))), "{read:?}");
+    answering.abort();
+
+    let (stream, server) = tokio::io::duplex(1024);
+    let answering = tokio::spawn(answer(Server {
+        stream: server,
+        buf: Vec::new(),
+    }));
+    // The SPN comes from the rootDSE.
+    let config = ClientConfig::new("10.0.0.1").with_auth(Auth::Sasl(
+        Credentials::new("EXAMPLE\\admin", "secret").with_package(SspiPackage::Ntlm),
+    ));
+    let connected = tokio::time::timeout(PATIENCE, Client::connect_with_stream(stream, &config))
+        .await
+        .expect("the search goes on");
+    assert!(matches!(connected, Err(Error::Protocol(_))), "{connected:?}");
+    answering.abort();
+}
+
+/// However many intermediate responses come before a result.
+#[tokio::test]
+async fn many_intermediate_responses() {
+    let (client, mut server) = connect().await;
+    let serving = tokio::spawn(async move {
+        let id = server.recv().await.message_id;
+        let intermediate = ProtocolOp::IntermediateResponse(ironldap_pdu::IntermediateResponse {
+            response_name: None,
+            response_value: None,
+        });
+        let many = encode_vec(&LdapMessage::new(id, intermediate)).unwrap().repeat(1000);
+        for _ in 0..200 {
+            server.stream.write_all(&many).await.unwrap();
+        }
+        server.send(id, entry("last"), Vec::new()).await;
+        server.send(id, done(), Vec::new()).await;
+        server
+    });
+    let search = client.search(search_request(), Vec::new()).await.unwrap();
+    let (entries, _) = search.collect().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    serving.await.unwrap();
 }

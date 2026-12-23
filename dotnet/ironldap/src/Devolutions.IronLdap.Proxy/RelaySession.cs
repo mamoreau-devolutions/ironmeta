@@ -12,6 +12,11 @@ internal sealed class RelaySession : IAsyncDisposable
     /// </summary>
     private const int MaxOutgoing = 256 * 1024;
 
+    /// <summary>
+    /// How long a side may take nothing of what is left for it once the other has closed its connection.
+    /// </summary>
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
     private readonly LdapProxy _proxy;
     private readonly Relay _relay;
     private readonly Side _client;
@@ -54,7 +59,8 @@ internal sealed class RelaySession : IAsyncDisposable
                     events.Add(writing);
                 }
 
-                if (to.OutgoingBytes < MaxOutgoing)
+                // The proxy answers some requests itself: a client that does not read these answers is not read either.
+                if (to.OutgoingBytes < MaxOutgoing && from.OwnBytes < MaxOutgoing)
                 {
                     events.Add(from.Peer.Read(_cancellationToken));
                 }
@@ -72,13 +78,19 @@ internal sealed class RelaySession : IAsyncDisposable
                 if (bytes.IsEmpty)
                 {
                     // What this side sent last still goes to the other.
-                    await (from == _client ? _server : _client).DrainAsync(_cancellationToken).ConfigureAwait(false);
+                    await (from == _client ? _server : _client).DrainAsync(CloseTimeout, _cancellationToken)
+                        .ConfigureAwait(false);
                     return;
                 }
 
                 var outputs = from == _client ? _relay.FromClient(bytes.Span) : _relay.FromServer(bytes.Span);
                 foreach (var output in outputs)
                 {
+                    if (from == _client && output is RelayOutput.ToClient { Bytes.Length: var length })
+                    {
+                        _client.OwnBytes += length;
+                    }
+
                     if (!await RunAsync(output).ConfigureAwait(false))
                     {
                         return;
@@ -106,8 +118,8 @@ internal sealed class RelaySession : IAsyncDisposable
                 _client.Add(bytes);
                 return true;
             case RelayOutput.StartTls { Upstream: var isUpstream }:
-                await _client.DrainAsync(_cancellationToken).ConfigureAwait(false);
-                await _server.DrainAsync(_cancellationToken).ConfigureAwait(false);
+                await _client.DrainAsync(Options.Upstream.ConnectTimeout, _cancellationToken).ConfigureAwait(false);
+                await _server.DrainAsync(Options.Upstream.ConnectTimeout, _cancellationToken).ConfigureAwait(false);
                 if (isUpstream)
                 {
                     using var timeout = new ConnectTimeout(Options.Upstream.ConnectTimeout, _cancellationToken);
@@ -123,7 +135,7 @@ internal sealed class RelaySession : IAsyncDisposable
                 _relay.TlsStarted();
                 return true;
             case RelayOutput.Close:
-                await _client.DrainAsync(_cancellationToken).ConfigureAwait(false);
+                await _client.DrainAsync(CloseTimeout, _cancellationToken).ConfigureAwait(false);
                 return false;
             default:
                 return true;
@@ -133,14 +145,27 @@ internal sealed class RelaySession : IAsyncDisposable
     /// <summary>One of the two connections, with what waits to be written to it.</summary>
     private sealed class Side(Stream stream) : IAsyncDisposable
     {
+        private const int MaxWrite = 16 * 1024;
+
         private List<byte[]> _outgoing = [];
         private Task? _writing;
         private int _writingBytes;
         private int _waitingBytes;
+        private int _ownBytes;
+
+        /// <summary>Counts what was written, to tell a slow peer from one that does not read.</summary>
+        private long _written;
 
         public Peer Peer { get; } = new(stream);
 
         public int OutgoingBytes => _writingBytes + _waitingBytes;
+
+        /// <summary>At most how much of <see cref="OutgoingBytes"/> answers this side's own requests.</summary>
+        public int OwnBytes
+        {
+            get => _ownBytes = Math.Min(_ownBytes, OutgoingBytes);
+            set => _ownBytes = value;
+        }
 
         public void Add(byte[] bytes)
         {
@@ -171,11 +196,21 @@ internal sealed class RelaySession : IAsyncDisposable
             return _writing;
         }
 
-        public async ValueTask DrainAsync(CancellationToken cancellationToken)
+        /// <summary>
+        /// Writes all that waits. Throws <see cref="TimeoutException"/> when the peer takes nothing for the limit.
+        /// </summary>
+        public async ValueTask DrainAsync(TimeSpan limit, CancellationToken cancellationToken)
         {
             while (StartWriting(cancellationToken) is { } writing)
             {
-                await writing.ConfigureAwait(false);
+                var before = Volatile.Read(ref _written);
+                try
+                {
+                    await writing.WaitAsync(limit, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException) when (Volatile.Read(ref _written) != before)
+                {
+                }
             }
         }
 
@@ -189,7 +224,12 @@ internal sealed class RelaySession : IAsyncDisposable
         {
             foreach (var bytes in batch)
             {
-                await Peer.Stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                for (var start = 0; start < bytes.Length; start += MaxWrite)
+                {
+                    var length = Math.Min(MaxWrite, bytes.Length - start);
+                    await Peer.Stream.WriteAsync(bytes.AsMemory(start, length), cancellationToken).ConfigureAwait(false);
+                    Interlocked.Add(ref _written, length);
+                }
             }
 
             await Peer.Stream.FlushAsync(cancellationToken).ConfigureAwait(false);

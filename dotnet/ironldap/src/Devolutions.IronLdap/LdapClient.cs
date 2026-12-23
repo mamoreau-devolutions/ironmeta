@@ -391,10 +391,22 @@ public sealed class LdapClient : IAsyncDisposable
     /// <summary>Reads the rootDSE.</summary>
     public async Task<RootDse> ReadRootDseAsync(CancellationToken cancellationToken = default)
     {
-        var results = await SearchAsync(RootDse.Request(), null, cancellationToken).ConfigureAwait(false);
-        return results.Entries is [var entry, ..]
-            ? RootDse.FromEntry(entry)
-            : throw new LdapProtocolException("no rootDSE entry");
+        using var search = Search(RootDse.Request());
+        SearchResultEntry? root = null;
+        while (await search.ReadAsync(cancellationToken).ConfigureAwait(false) is { } item)
+        {
+            if (item is not SearchItem.Entry { Value: var entry })
+            {
+                continue;
+            }
+
+            // Any server is asked, before it has shown who it is: it does not get to send entries without end.
+            root = root is null
+                ? entry
+                : throw new LdapProtocolException("more than one rootDSE entry");
+        }
+
+        return root is null ? throw new LdapProtocolException("no rootDSE entry") : RootDse.FromEntry(root);
     }
 
     /// <summary>

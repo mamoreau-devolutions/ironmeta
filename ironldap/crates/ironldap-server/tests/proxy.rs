@@ -2036,3 +2036,36 @@ async fn requests_in_clear_after_a_sealed_bind() {
         }
     }
 }
+
+/// A server that accepts the StartTLS that the relay forwards, then says nothing: the relay ends.
+#[tokio::test]
+async fn forwarded_start_tls_with_a_silent_server() {
+    use ironldap_pdu::{ExtendedRequest, ExtendedResponse, encode_vec};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_, chain, key) = certificates();
+    let mut upstream = ClientConfig::new("localhost");
+    upstream.connect_timeout = std::time::Duration::from_millis(300);
+    let config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
+    let (mut client, client_end) = tokio::io::duplex(1024);
+    let (server_end, mut server) = tokio::io::duplex(1024);
+    let relay = tokio::spawn(async move {
+        let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
+        proxy::relay_streams(client_end, server_end, &config, forward).await
+    });
+    let request = LdapMessage::new(1, ProtocolOp::ExtendedRequest(ExtendedRequest::start_tls()));
+    client.write_all(&encode_vec(&request).unwrap()).await.unwrap();
+    assert!(server.read(&mut [0; 1024]).await.unwrap() > 0);
+    let accepted = ExtendedResponse {
+        result: LdapResult::success(),
+        response_name: Some(String::from(ironldap_pdu::extended::START_TLS_OID)),
+        response_value: None,
+    };
+    let accepted = LdapMessage::new(1, ProtocolOp::ExtendedResponse(accepted));
+    server.write_all(&encode_vec(&accepted).unwrap()).await.unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), relay).await;
+    assert!(
+        matches!(ended, Ok(Ok(Err(ironldap_tokio::Error::Timeout)))),
+        "the relay waits: {ended:?}"
+    );
+}

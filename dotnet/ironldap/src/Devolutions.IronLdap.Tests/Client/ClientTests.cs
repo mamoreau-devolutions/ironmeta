@@ -538,6 +538,28 @@ public class ClientTests
         Assert.Equal(new AbandonRequest(id), (await server.ReceiveAsync()).ProtocolOp);
     }
 
+    /// <summary>A server whose rootDSE has no end.</summary>
+    [Fact]
+    public async Task EndlessRootDse()
+    {
+        var (client, server) = await ScriptedServer.ConnectAsync();
+        await using var closing = client;
+        var reading = client.ReadRootDseAsync();
+        var id = await server.ReceiveAsync<SearchRequest>();
+        using var stop = new CancellationTokenSource();
+        var bytes = server.Encode(id, new SearchResultEntry("", [new PartialAttribute("dnsHostName", "dc.example.com")]));
+        var sending = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                await server.Stream.WriteAsync(bytes, stop.Token);
+            }
+        });
+        await Assert.ThrowsAsync<LdapProtocolException>(() => reading.WaitAsync(TimeSpan.FromSeconds(5)));
+        await stop.CancelAsync();
+        await sending.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
     /// <summary>These would leave the client and the server in different states.</summary>
     [Fact]
     public async Task RequestsThatChangeTheConnectionAreRefused()

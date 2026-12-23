@@ -152,3 +152,27 @@ async fn ranges_that_do_not_follow() {
         assert!(matches!(values, Err(Error::Protocol(_))), "{values:?}");
     }
 }
+
+/// A server whose rootDSE has no end.
+#[tokio::test]
+async fn endless_root_dse() {
+    let (client_side, mut server) = tokio::io::duplex(1024);
+    let mut client = Client::new(Compat(client_side));
+    let serve = async {
+        let id = recv(&mut server).await.message_id;
+        let entry = SearchResultEntry {
+            object_name: String::new(),
+            attributes: vec![PartialAttribute::new("dnsHostName", ["dc.example.com"])],
+        };
+        let bytes = encode_vec(&LdapMessage::new(id, ProtocolOp::SearchResultEntry(entry))).unwrap();
+        while server.write_all(&bytes).await.is_ok() {}
+    };
+    let read = async {
+        tokio::select! {
+            read = client.root_dse() => read,
+            () = serve => panic!("the client closed the connection"),
+        }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(20), read).await;
+    assert!(matches!(read, Ok(Err(Error::Protocol(_)))), "{read:?}");
+}
