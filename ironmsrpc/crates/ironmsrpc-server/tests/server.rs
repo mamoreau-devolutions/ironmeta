@@ -802,6 +802,47 @@ async fn downloads_recycle_the_in_channel() {
     rpc.close().await.unwrap();
 }
 
+/// As above, but the proxy takes no third connection: the call that is receiving fails with the reason. It used to go
+/// on one window at a time, each after a wait of 30 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_whose_in_channel_cannot_be_recycled() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use ironmsrpc_tokio::http::{HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions};
+
+    struct TwoOnly(InMemory, AtomicUsize);
+
+    impl ProxyConnector for TwoOnly {
+        fn connect(&self) -> ProxyConnecting<'_> {
+            if self.1.fetch_add(1, Ordering::Relaxed) < 2 {
+                return self.0.connect();
+            }
+            Box::pin(async { Err(std::io::Error::other("no more connections")) })
+        }
+    }
+
+    let server = Server::new(
+        Services::new(vec![Arc::new(Echo(ECHO))]),
+        ConnectionConfig::new(Vec::new()),
+    );
+    let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
+    options.channel_lifetime = 128 * 1024;
+    let connector = Arc::new(TwoOnly(InMemory(server, RpcProxyChannels::new()), AtomicUsize::new(0)));
+    let transport = HttpTransport::connect_proxy(connector, &options).await.unwrap();
+    let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap())
+        .await
+        .unwrap();
+    rpc.call(&ECHO, OP_ECHO, None, &vec![1; 120_000]).await.unwrap();
+    let size = 8 * 1024 * 1024_u32;
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        rpc.call(&ECHO, OP_DOWNLOAD, None, &size.to_le_bytes()),
+    )
+    .await
+    .expect("the download stalled")
+    .unwrap_err();
+    assert!(error.to_string().contains("no more connections"), "{error}");
+}
+
 /// Polls `future` once and drops it: `None` if it was not done (the call was sent and then abandoned).
 async fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     let mut future = core::pin::pin!(future);

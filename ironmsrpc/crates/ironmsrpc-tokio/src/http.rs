@@ -36,7 +36,7 @@ use ironmsrpc_pdu::rts::{self, FlowControlAck, RtsCommand, RtsPdu};
 use crate::flow::{SendWindow, acknowledge_sent, read_acks, receive_window};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::dcom::new_cid;
 pub use crate::http_auth::{
@@ -530,6 +530,7 @@ impl HttpTransport {
                 in_window: Arc::clone(&in_window),
                 in_cookie: Mutex::new(in_cookie),
                 started: AtomicBool::new(false),
+                failure: watch::Sender::new(None),
             })
         });
         Ok(Self {
@@ -667,6 +668,8 @@ struct InRecycling {
     in_cookie: Mutex<Uuid>,
     /// The reader asked for a recycling that has not begun.
     started: AtomicBool,
+    /// Why a recycling that the reader asked for failed, for the reader.
+    failure: watch::Sender<Option<String>>,
 }
 
 impl core::fmt::Debug for HttpWriter {
@@ -868,7 +871,18 @@ impl HttpReader {
 
 impl TransportReader for HttpReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
-        let received = self.receive_pdu().await;
+        let recycling = self.in_recycling.clone();
+        let failure = async {
+            match recycling {
+                Some(recycling) => recycling.failed().await,
+                None => core::future::pending().await,
+            }
+        };
+        let received = tokio::select! {
+            biased;
+            received = self.receive_pdu() => received,
+            error = failure => Err(error),
+        };
         if received.is_err() {
             // The acknowledgments of the IN channel come on the OUT channel, which this reader no longer reads.
             self.in_window.close();
@@ -911,6 +925,15 @@ impl HttpReader {
 }
 
 impl InRecycling {
+    /// Waits until a recycling that the reader asked for fails.
+    async fn failed(&self) -> Error {
+        let mut failure = self.failure.subscribe();
+        match failure.wait_for(Option::is_some).await.as_deref() {
+            Ok(Some(error)) => Error::protocol(format!("the IN channel could not be recycled: {error}")),
+            _ => Error::protocol("the IN channel could not be recycled"),
+        }
+    }
+
     /// Whether what the IN channel's content length allows is less than `needed`.
     async fn is_due(&self, needed: u64) -> bool {
         self.in_channel
@@ -934,8 +957,16 @@ impl InRecycling {
             if this.is_due(IN_RESERVE).await
                 && let Err(error) = this.recycle(&mut in_cookie).await
             {
+                // The next one to send learns it, and so does the reader: without the acknowledgments, the rest of the
+                // responses would come one window at a time, each after a long wait.
                 tracing::debug!(%error, "the IN channel could not be recycled");
                 this.in_window.close();
+                this.failure.send_if_modified(|failure| {
+                    // Another recycling may have been asked for during this one, and fails because of it.
+                    let is_first = failure.is_none();
+                    failure.get_or_insert_with(|| error.to_string());
+                    is_first
+                });
             }
         });
     }
