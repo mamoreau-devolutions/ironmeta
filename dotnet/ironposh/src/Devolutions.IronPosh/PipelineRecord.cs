@@ -31,6 +31,9 @@ public sealed record ProgressRecord(PsProgressRecord Progress) : PipelineRecord;
 /// <summary>What <c>Write-Information</c> and <c>Write-Host</c> write.</summary>
 public sealed record InformationRecord(PsInformationRecord Information) : PipelineRecord;
 
+/// <summary>A call to the host, for whoever reads to make: no reader is given it.</summary>
+internal sealed record HostCallRecord(PsHostCall Call) : PipelineRecord;
+
 /// <summary>All that a pipeline wrote, except its progress.</summary>
 public sealed class PipelineResult
 {

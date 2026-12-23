@@ -7,6 +7,7 @@ using Xunit;
 namespace Devolutions.IronPosh.Tests.Client;
 
 /// <summary>Against the PowerShell of this computer, in server mode. Skipped where there is none.</summary>
+[Collection(RealPowerShell.Collection)]
 public class LocalPowerShellTests
 {
     /// <summary>PowerShell 7, and on Windows also Windows PowerShell.</summary>
@@ -242,7 +243,7 @@ public class LocalPowerShellTests
                 [IO.File]::WriteAllText("$([IO.Path]::GetTempPath())/$Name.$I", '')
                 while (@([IO.Directory]::GetFiles([IO.Path]::GetTempPath(), "$Name.*")).Count -lt 4) { Start-Sleep -Milliseconds 20 }
                 $I
-                """).AddParameter("Name", name).AddParameter("I", i)))).WaitAsync(TimeSpan.FromSeconds(30));
+                """).AddParameter("Name", name).AddParameter("I", i)))).WaitAsync(RealPowerShell.Limit);
         await pool.InvokeAsync(
             PsPipeline.Script("param($Name) Remove-Item \"$([IO.Path]::GetTempPath())/$Name.*\"").AddParameter("Name", name));
 
@@ -372,13 +373,13 @@ public class LocalPowerShellTests
         var first = await pool.StartAsync(Endless);
         await using (var records = first.ReadAllAsync().GetAsyncEnumerator())
         {
-            Assert.True(await records.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
+            Assert.True(await records.MoveNextAsync().AsTask().WaitAsync(RealPowerShell.Limit));
         }
 
         // More than there are runspaces, so that some have not started.
         RunningPipeline[] running = [first, .. await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => pool.StartAsync(Endless)))];
 
-        await pool.CloseAsync().WaitAsync(TimeSpan.FromSeconds(60));
+        await pool.CloseAsync().WaitAsync(RealPowerShell.Limit);
 
         Assert.All(running, r => Assert.True(r.Completion.IsFaulted));
         await Assert.ThrowsAsync<RunspacePoolException>(() => pool.StartAsync("1"));

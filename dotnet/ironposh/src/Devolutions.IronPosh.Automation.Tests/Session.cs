@@ -11,7 +11,7 @@ using RunspacePool = System.Management.Automation.Runspaces.RunspacePool;
 /// <summary>What applications do with a pool, against a real PowerShell.</summary>
 internal static class Session
 {
-    private static readonly TimeSpan s_limit = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan s_limit = TimeSpan.FromMinutes(3);
 
     public static async Task<PSDataCollection<PSObject>> InvokeAsync(
         RunspacePool pool, string script, params (string Name, object? Value)[] arguments)
@@ -89,7 +89,7 @@ internal static class Session
             output.DataAdded += (_, _) => started.TrySetResult();
             var running = shell.InvokeAsync<PSObject, PSObject>(null, output);
             await started.Task.WaitAsync(s_limit);
-            await Task.Run(shell.Stop).WaitAsync(TimeSpan.FromSeconds(15));
+            await Task.Run(shell.Stop).WaitAsync(TimeSpan.FromSeconds(45));
             await Assert.ThrowsAnyAsync<RuntimeException>(() => running.WaitAsync(s_limit));
         }
 

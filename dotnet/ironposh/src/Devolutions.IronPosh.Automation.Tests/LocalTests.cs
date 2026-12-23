@@ -10,6 +10,7 @@ namespace Devolutions.IronPosh.Automation.Tests;
 using RunspacePool = System.Management.Automation.Runspaces.RunspacePool;
 
 /// <summary>With the PowerShell of this computer at the other end, over any transport.</summary>
+[Collection("Real PowerShell")]
 public class LocalTests
 {
     private static LocalPowerShell Start(string executable)
@@ -62,3 +63,7 @@ public class LocalTests
         Assert.Equal(RunspacePoolState.Broken, pool.RunspacePoolStateInfo.State);
     }
 }
+
+/// <summary>A real PowerShell takes many seconds on a busy computer: these run alone, when the others are done.</summary>
+[CollectionDefinition("Real PowerShell", DisableParallelization = true)]
+public class RealPowerShell;

@@ -79,6 +79,57 @@ public class RobustnessTests
 
     #region Client
 
+    private sealed class Console(List<string> lines) : PsHost
+    {
+        public override void Write(string text, ConsoleColor? foreground, ConsoleColor? background) => lines.Add(text.Trim());
+
+        public override async ValueTask<string> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            await Task.Delay(50, cancellationToken);
+            lines.Add("asked");
+            return "an answer";
+        }
+    }
+
+    /// <summary>However slowly the records are read, what a console shows is in the order in which the script wrote it.</summary>
+    [Fact]
+    public async Task Host_is_called_in_order()
+    {
+        var lines = new List<string>();
+        await using var pool = await RunspacePool.OpenAsync(
+            new SimulatedPowerShell(async (pipeline, _) =>
+            {
+                for (var i = 0; i < 20; i++)
+                {
+                    await pipeline.WriteAsync($"output {i}");
+                    await pipeline.CallHostAsync(PsHostMethod.WriteLine2, $"host {i}");
+                }
+
+                await pipeline.WriteAsync(await pipeline.CallHostAsync(PsHostMethod.ReadLine) ?? PsValue.Null);
+                await pipeline.CallHostAsync(PsHostMethod.WriteLine2, "last");
+            }),
+            new() { Host = new Console(lines), CallHostInOrder = true });
+        await using (var running = await pool.StartAsync("x"))
+        {
+            await foreach (var record in running.ReadAllAsync().WithCancellation(new CancellationTokenSource(Limit).Token))
+            {
+                await Task.Delay(5);
+                lines.Add(((OutputRecord)record).Value.ToString()!);
+            }
+        }
+
+        Assert.Equal([.. Enumerable.Range(0, 20).SelectMany(i => new[] { $"output {i}", $"host {i}" }), "asked", "an answer", "last"], lines);
+
+        // Nobody reads this one, and so nobody is asked: it still ends.
+        await using (var running = await pool.StartAsync("x"))
+        {
+            await Task.Delay(100);
+            await running.StopAsync().WaitAsync(Limit);
+        }
+
+        Assert.Equal("last", lines[^1]);
+    }
+
     /// <summary>
     /// Windows answers a request to stop when the pipeline has ended, which may wait until its output has been read: with a
     /// single connection there must be time for both.

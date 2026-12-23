@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Devolutions.IronPosh.Tests.Cli;
 
+[Collection(RealPowerShell.Collection)]
 public class ToolTests
 {
     private static async Task<(int Code, string Output, string Error)> RunAsync(string input, params string[] args)
@@ -22,7 +23,7 @@ public class ToolTests
                 _ => null,
             },
         };
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var limit = new CancellationTokenSource(RealPowerShell.Limit);
         var code = await tool.RunAsync(args, limit.Token);
         return (code, output.ToString().ReplaceLineEndings("\n"), error.ToString().ReplaceLineEndings("\n"));
     }
@@ -65,10 +66,7 @@ public class ToolTests
             "Write-Warning careful; Write-Host shown; Write-Information note -InformationAction Continue; [pscustomobject]@{ Column = 7 }",
             "a=5", "b='5'", "c=$true", "--secret", "s=SECRET");
         Assert.Equal((0, "WARNING: careful\nINFO: note\n"), (code, error));
-        Assert.StartsWith("Int32\nString\nTrue\nof the environment\n", output.Replace("shown\n", "", StringComparison.Ordinal));
-
-        // What a script tells the host does not wait for its output.
-        Assert.Contains("shown\n", output, StringComparison.Ordinal);
+        Assert.StartsWith("Int32\nString\nTrue\nof the environment\nshown\nnote\n", output);
         Assert.Matches(@"Column\s*\n\s*-+\s*\n\s*7", output);
 
         (code, _, error) = await RunLocalAsync("", "run", "Get-Item /there/is/none; 'on'");

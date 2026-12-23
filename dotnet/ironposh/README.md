@@ -63,6 +63,7 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - `OutOfProcessTransport` takes any stream, or pair of streams, to a PowerShell in server mode: `pwsh -s`, or the
   PowerShell subsystem of an SSH server.
 - A script that prompts asks the `PsHost` in `RunspacePoolOptions`. Without one, prompts are errors for the script.
+- The host is called at once, even when earlier output has not been read yet. A console sets `CallHostInOrder`.
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing, starting a pipeline and requests to the pool have time limits.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.

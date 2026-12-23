@@ -6,6 +6,7 @@ using Xunit;
 namespace Devolutions.IronPosh.Tests.Samples;
 
 /// <summary>The Hyper-V sample, with commands that take the place of the module, and with the module where there is one.</summary>
+[Collection(RealPowerShell.Collection)]
 public class HyperVClientTests
 {
     /// <summary>
@@ -96,7 +97,7 @@ public class HyperVClientTests
                 Assert.Null(client.SendCommand(script).Error);
                 return Task.CompletedTask;
             });
-        }).WaitAsync(TimeSpan.FromSeconds(60));
+        }).WaitAsync(RealPowerShell.Limit);
     }
 
     internal static async Task ExerciseAsync(HyperVClient client, Func<string, Task> run)

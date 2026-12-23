@@ -49,10 +49,7 @@ internal sealed class HostCallQueue
         {
             await foreach (var call in _calls.Reader.ReadAllAsync(_pool.Closing).ConfigureAwait(false))
             {
-                if (!call.NeedsResponse || !_over.IsCancellationRequested)
-                {
-                    await InvokeAsync(call, call.NeedsResponse ? _over : _pool.Closing).ConfigureAwait(false);
-                }
+                await InvokeIfWantedAsync(call).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (RunspacePool.IsExpected(e))
@@ -60,6 +57,23 @@ internal sealed class HostCallQueue
             // The pipeline or the session is over.
         }
     }
+
+    /// <summary>Makes a call that was not added, now.</summary>
+    public async Task InvokeAsync(PsHostCall call)
+    {
+        try
+        {
+            await InvokeIfWantedAsync(call).ConfigureAwait(false);
+        }
+        catch (Exception e) when (RunspacePool.IsExpected(e))
+        {
+            // The pipeline or the session is over, which the reader is about to learn.
+        }
+    }
+
+    private Task InvokeIfWantedAsync(PsHostCall call) => call.NeedsResponse && _over.IsCancellationRequested
+        ? Task.CompletedTask
+        : InvokeAsync(call, call.NeedsResponse ? _over : _pool.Closing);
 
     private async Task InvokeAsync(PsHostCall call, CancellationToken cancellationToken)
     {

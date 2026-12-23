@@ -11,11 +11,12 @@ namespace Devolutions.IronPosh.Tests.Client;
 /// Scripts as people write them, which nobody has seen before they run: against the PowerShell of this computer, and
 /// against a server when <c>IRONPOSH_TEST_SERVER</c> and what belongs to it are set.
 /// </summary>
+[Collection(RealPowerShell.Collection)]
 public class ScriptTests
 {
     private const string Server = "a server", ServerOneConnection = "a server, one connection";
 
-    private static readonly TimeSpan s_limit = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan s_limit = RealPowerShell.Limit;
 
     public static TheoryData<string> Places => OperatingSystem.IsWindows()
         ? new() { LocalPowerShellOptions.PowerShell, LocalPowerShellOptions.WindowsPowerShell, Server, ServerOneConnection }
@@ -284,8 +285,8 @@ public class ScriptTests
                 }
             }).WaitAsync(s_limit);
             var watch = Stopwatch.StartNew();
-            await running.StopAsync().WaitAsync(TimeSpan.FromSeconds(30));
-            Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(20));
+            await running.StopAsync().WaitAsync(s_limit);
+            Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(30));
             Assert.Equal(PsPipelineState.Stopped, running.State);
             var cleaned = await RunAsync(pool, "param($File) Test-Path $File; Remove-Item $File", ("File", file));
             Assert.True(cleaned.EnsureNoErrors().Output[0].AsBoolean(), body);

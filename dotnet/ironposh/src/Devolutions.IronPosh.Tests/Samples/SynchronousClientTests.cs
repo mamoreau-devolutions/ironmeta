@@ -11,6 +11,7 @@ using Xunit;
 namespace Devolutions.IronPosh.Tests.Samples;
 
 /// <summary>The sample client with a real PowerShell, on each kind of connection that applications use.</summary>
+[Collection(RealPowerShell.Collection)]
 public class SynchronousClientTests
 {
     /// <summary>The standard streams of a process.</summary>
@@ -62,7 +63,7 @@ public class SynchronousClientTests
         {
             using var client = new SynchronousClient(connect);
             action(client);
-        }).WaitAsync(TimeSpan.FromSeconds(60));
+        }).WaitAsync(RealPowerShell.Limit);
     }
 
     [SkippableTheory]

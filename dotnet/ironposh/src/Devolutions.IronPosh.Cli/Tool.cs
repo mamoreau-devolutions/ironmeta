@@ -50,7 +50,7 @@ internal sealed class Tool
                 : arguments.Script;
             var host = new Host(this);
             await using var pool = await RunspacePool.OpenAsync(
-                arguments.Transport(), new() { Host = host }, cancellationToken);
+                arguments.Transport(), new() { Host = host, CallHostInOrder = true }, cancellationToken);
             if (arguments.Command == "shell")
             {
                 return await RunShellAsync(pool, host, arguments, cancellationToken);

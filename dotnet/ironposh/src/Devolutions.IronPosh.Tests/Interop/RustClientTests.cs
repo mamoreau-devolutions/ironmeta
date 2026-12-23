@@ -10,6 +10,7 @@ namespace Devolutions.IronPosh.Tests.Interop;
 /// The Rust command-line client, <c>cargo build -p ironposh-client-tokio</c>, against the C# server.
 /// <c>IRONPOSH_TEST_RUST_CLIENT</c> names its program; without it, the tests are skipped.
 /// </summary>
+[Collection(RealPowerShell.Collection)]
 public class RustClientTests
 {
     private static async Task<(int Code, string Output)> RunAsync(int port, string password, params string[] arguments)
@@ -26,7 +27,7 @@ public class RustClientTests
         var log = Path.GetTempFileName();
         start.Environment["IRONPOSH_TOKIO_LOG_FILE"] = log;
         using var process = Process.Start(start)!;
-        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        using var limit = new CancellationTokenSource(RealPowerShell.Limit);
         try
         {
             var output = process.StandardOutput.ReadToEndAsync(limit.Token);

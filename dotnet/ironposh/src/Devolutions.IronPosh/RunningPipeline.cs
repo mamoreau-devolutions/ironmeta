@@ -55,6 +55,12 @@ public sealed class RunningPipeline : IAsyncDisposable
     {
         await foreach (var record in _records.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
+            if (record is HostCallRecord { Call: var call })
+            {
+                await _hostCalls.InvokeAsync(call).WaitAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             yield return record;
         }
 
@@ -216,7 +222,16 @@ public sealed class RunningPipeline : IAsyncDisposable
                 Add(new InformationRecord(PsInformationRecord.Read(value)));
                 break;
             case PsrpMessageType.PipelineHostCall:
-                _hostCalls.Add(PsHostCall.Read(value));
+                var call = PsHostCall.Read(value);
+                if (_pool.Options.CallHostInOrder)
+                {
+                    Add(new HostCallRecord(call));
+                }
+                else
+                {
+                    _hostCalls.Add(call);
+                }
+
                 break;
             case PsrpMessageType.PipelineState:
                 Handle(PipelineStateMessage.Read(value));

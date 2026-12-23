@@ -18,6 +18,13 @@ public sealed record RunspacePoolOptions
     public PsHost? Host { get; init; }
 
     /// <summary>
+    /// Whether what a pipeline tells and asks the host keeps its place among the records, as a console needs it: whoever
+    /// reads the pipeline calls the host, between two records, and nobody does when nobody reads. By default the host is
+    /// called at once, which may be before earlier records are read.
+    /// </summary>
+    public bool CallHostInOrder { get; init; }
+
+    /// <summary>
     /// What scripts find in <c>$PSSenderInfo.ApplicationArguments</c>; see <see cref="PsDictionary.PrimitiveDictionary"/>.
     /// </summary>
     public PsDictionary? ApplicationArguments { get; init; }
