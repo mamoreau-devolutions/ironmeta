@@ -138,7 +138,8 @@ public sealed class HttpProxyChannels
     public (long In, long Out) Recycled => (Interlocked.Read(ref _recycledIn), Interlocked.Read(ref _recycledOut));
 
     /// <summary>
-    /// Takes a connection accepted on the HTTP endpoint, after TLS if any, which it then owns. Returns the virtual connection
+    /// Takes a connection accepted on the HTTP endpoint, after TLS if any, which it then owns. With TLS, the stream should be a
+    /// <see cref="TlsStream"/>, as for <see cref="StreamTransport"/>. Returns the virtual connection
     /// once both of its channels came, and null for the first one, and for the channels that replace others. Call it for each
     /// connection concurrently. It throws when it refuses a client, after it answered.
     /// </summary>
@@ -496,6 +497,7 @@ public sealed class HttpProxyChannels
 
         /// <summary>The OUT channel whose end is that of the virtual connection; none while a successor replaces it.</summary>
         private Stream? _watched;
+        private volatile bool _isEnding;
 
         public Transport(HttpProxyChannels owner, Guid connection, string? user, Half inHalf, Half outHalf)
         {
@@ -588,7 +590,8 @@ public sealed class HttpProxyChannels
             await _writingOut.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                return await StreamTransport.EndSendingAsync(_out, cancellationToken).ConfigureAwait(false);
+                _isEnding = true;
+                return await LastWrites.EndWritingAsync(_out, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -733,6 +736,12 @@ public sealed class HttpProxyChannels
             catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException)
             {
                 // It ended.
+            }
+
+            if (_isEnding)
+            {
+                // TLS may decrypt no more, but the client is still there.
+                await LastWrites.DropRawAsync(channel, static () => { }, CancellationToken.None).ConfigureAwait(false);
             }
 
             // Not during the switch to a successor.

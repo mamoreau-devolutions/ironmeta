@@ -468,7 +468,7 @@ public class HttpTransportTests
         var channels = new List<Stream>();
         foreach (var method in new[] { "RPC_OUT_DATA", "RPC_IN_DATA" })
         {
-            var tls = new SslStream(await connector.NextAsync());
+            var tls = new TlsStream(await connector.NextAsync());
             await tls.AuthenticateAsServerAsync(certificate).WaitAsync(Limit);
             channels.Add(tls);
             foreach (var (token, answer) in new[] { ("NEGOTIATE", "CHALLENGE"), ("AUTHENTICATE", null) })
@@ -494,7 +494,7 @@ public class HttpTransportTests
 
         // A certificate that is not trusted.
         connecting = HttpTransport.ConnectProxyAsync(options with { CertificateValidationCallback = null });
-        var untrusted = new SslStream(await connector.NextAsync());
+        var untrusted = new TlsStream(await connector.NextAsync());
         var accepting = untrusted.AuthenticateAsServerAsync(certificate);
         await Assert.ThrowsAsync<AuthenticationException>(() => connecting.WaitAsync(Limit));
         await untrusted.DisposeAsync();

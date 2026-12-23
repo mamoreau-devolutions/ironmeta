@@ -68,7 +68,8 @@ public sealed record HttpProxyOptions
 
     /// <summary>
     /// Opens the connections to the proxy: two at first, then one for each channel that is recycled. When it did TLS
-    /// itself, the authentication is not bound to the certificate of the proxy, which some proxies refuse.
+    /// itself, the authentication is not bound to the certificate of the proxy, which some proxies refuse; its stream should then
+    /// be a <see cref="TlsStream"/>, as for <see cref="StreamTransport"/>.
     /// </summary>
     public IStreamConnector Connector { get; init; } = TcpStreamConnector.Instance;
 
@@ -141,7 +142,7 @@ public sealed record HttpProxyOptions
             byte[]? binding = null;
             if (IsHttps && !connected.IsTlsTerminated)
             {
-                var tls = new SslStream(stream);
+                var tls = new TlsStream(stream);
                 stream = tls;
                 var callback = CertificateValidationCallback;
                 var tlsOptions = new SslClientAuthenticationOptions

@@ -193,6 +193,9 @@ Derive from `RpcFilter` for other decisions, such as rewriting a request.
   credential.
 - `HttpTransport` opens its connections itself, through an `IStreamConnector`, and always recycles its channels through a
   proxy; Rust can also take two open streams, and then does not recycle. Basic authentication needs an `https` URL.
+- A stream with TLS that a caller passes in should be a `TlsStream` of `Devolutions.IronMeta.Core`. A mere `SslStream` cannot end
+  its writing safely while it reads, so it is never told to: its peer does not learn that nothing more comes, and the end of
+  the connection may take 5 seconds.
 - `HttpProxyChannels` takes accounts and an `ISecurityContextFactory` where Rust has `HttpAuthenticator` and
   `HttpAcceptor`.
 - `Accounts` returns a result for every name or RID looked up, however many. `SetUserPasswordAsync` needs a named pipe, whose SMB session

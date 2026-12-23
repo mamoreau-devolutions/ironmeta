@@ -1,6 +1,5 @@
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
+using System.Net.Security;
 using System.Threading.Channels;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Pdu;
@@ -29,12 +28,14 @@ public sealed class EndingTests
     /// late.
     /// </summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ThePeerOfASideThatLeavesGetsAllOfIt(bool isClient)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task ThePeerOfASideThatLeavesGetsAllOfIt(bool isClient, bool isTls)
     {
-        var (client, near) = await ConnectAsync();
-        var (far, server) = await ConnectAsync();
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls);
+        var (far, server) = await TestTls.ConnectSocketsAsync(isTls);
         var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
         var (leaving, staying) = isClient ? (client, server) : (server, client);
         var (last, noise) = isClient ? (Orphaned, Answer) : (Answer, Orphaned);
@@ -45,8 +46,9 @@ public sealed class EndingTests
         var reading = ReadLateAsync(staying);
         var count = 900_000 / last.Length;
         await leaving.WriteAsync(Enumerable.Repeat(last, count).SelectMany(pdu => pdu).ToArray());
-        leaving.Socket.Shutdown(SocketShutdown.Send);
-        var draining = DrainAsync(leaving);
+
+        // Its read goes on meanwhile, as in a program that talks both ways.
+        var draining = LastWrites.CloseAsync(leaving, null, null, CancellationToken.None);
         Assert.Equal(count * last.Length, await reading.WaitAsync(Limit));
         await stop.CancelAsync();
         await staying.DisposeAsync();
@@ -59,12 +61,12 @@ public sealed class EndingTests
     [Fact]
     public async Task TheAnswersToAClientThatSendsNothingMore()
     {
-        var (client, near) = await ConnectAsync();
-        var (far, server) = await ConnectAsync();
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls: false);
+        var (far, server) = await TestTls.ConnectSocketsAsync(isTls: false);
         await using var ofClient = client;
         var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
         await client.WriteAsync(Orphaned);
-        client.Socket.Shutdown(SocketShutdown.Send);
+        Assert.True(await LastWrites.EndWritingAsync(client, CancellationToken.None));
         Assert.Equal(Orphaned, await ReadToEndAsync(server));
         await server.WriteAsync(Answer);
         await server.DisposeAsync();
@@ -73,12 +75,61 @@ public sealed class EndingTests
         await relaying.WaitAsync(Limit);
     }
 
-    /// <summary>A side that does not close does not hold the relay.</summary>
+    /// <summary>
+    /// TLS to the server may decrypt nothing more once the relay ended its writing: that waits for the answer to the last call,
+    /// and not for more.
+    /// </summary>
     [Fact]
-    public async Task ASideThatStaysIsGivenUp()
+    public async Task TheAnswerOfATlsServerToAClientThatSendsNothingMore()
     {
-        var (client, near) = await ConnectAsync();
-        var (far, server) = await ConnectAsync();
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls: false);
+        var (far, server) = await TestTls.ConnectSocketsAsync(isTls: true);
+        await using var ofClient = client;
+        await using var ofServer = server;
+        var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
+        var request = new RpcPdu(7, new Request { StubData = new byte[24] }).Encode();
+        await client.WriteAsync(request);
+        Assert.True(await LastWrites.EndWritingAsync(client, CancellationToken.None));
+        var received = new byte[request.Length];
+        await server.ReadExactlyAsync(received).AsTask().WaitAsync(Limit);
+        Assert.Equal(request, received);
+        await Task.Delay(500);
+        await server.WriteAsync(Answer);
+        Assert.Empty(await ReadToEndAsync(server));
+        await server.DisposeAsync();
+        Assert.Equal(Answer, await ReadToEndAsync(client));
+        await client.DisposeAsync();
+        await relaying.WaitAsync(Limit);
+    }
+
+    /// <summary>A mere <see cref="SslStream"/> is not told anything, but loses nothing, and holds nobody for long.</summary>
+    [Fact]
+    public async Task AnSslStreamThatACallerPassed()
+    {
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls: false);
+        await using var ofClient = client;
+        await using var tls = new SslStream(near);
+        var connecting = TestTls.ConnectAsync(client);
+        await tls.AuthenticateAsServerAsync(TestTls.Certificate);
+        await using var ofTls = await connecting;
+        var serving = new RpcServer([]).ServeAsync(new StreamTransport(tls));
+        await ofTls.WriteAsync(BindPdu(isRefused: true));
+        var answer = await new StreamTransport(ofTls).ReceiveAsync().AsTask().WaitAsync(Limit);
+        Assert.IsType<BindNak>(RpcPdu.Decode(answer!).Body);
+        Assert.False(serving.IsCompleted);
+        await ofTls.DisposeAsync();
+        await ((Task)serving.WaitAsync(Limit)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        Assert.True(serving.IsCompleted);
+    }
+
+    /// <summary>A side that does not close does not hold the relay.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASideThatStaysIsGivenUp(bool isTls)
+    {
+        var (client, near) = await TestTls.ConnectSocketsAsync(isTls);
+        var (far, server) = await TestTls.ConnectSocketsAsync(isTls);
         await using var ofClient = client;
         var start = Stopwatch.GetTimestamp();
         var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
@@ -93,14 +144,18 @@ public sealed class EndingTests
     /// late: the refusal of a bind, or the answer to one before the client broke the protocol.
     /// </summary>
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(false, false)]
-    public async Task AClientGetsTheLastAnswer(bool isRefused, bool isProxy)
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, true)]
+    public async Task AClientGetsTheLastAnswer(bool isRefused, bool isProxy, bool isTls)
     {
         var bind = BindPdu(isRefused);
-        var (client, server) = await ConnectAsync();
+        var (client, server) = await TestTls.ConnectSocketsAsync(isTls);
         await using var ofClient = client;
         var serving = isProxy
             ? RpcProxy.TerminateAsync(
@@ -126,12 +181,14 @@ public sealed class EndingTests
 
     /// <summary>The same over HTTP, where a client goes on acknowledging what it received, on the channel of the answers.</summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AClientGetsTheLastAnswerOverHttp(bool isRefused)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task AClientGetsTheLastAnswerOverHttp(bool isRefused, bool isTls)
     {
         var channels = new HttpChannels();
-        var connector = new SocketConnector();
+        var connector = new SocketConnector(isTls);
         var connecting = HttpTransport.ConnectDirectAsync("server", 593, connector);
         var offers = new List<Task<IRpcTransport?>>
         {
@@ -162,47 +219,104 @@ public sealed class EndingTests
         Assert.True(serving.IsCompleted);
     }
 
+    /// <summary>
+    /// The same through an RPC proxy over HTTPS, which relays to a server over TLS, or serves the client itself. A relay would
+    /// refuse the second bind by itself.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task AClientOfAnHttpsProxyGetsTheLastAnswer(bool isRefused, bool isRelayed)
+    {
+        var channels = new HttpProxyChannels();
+        var connector = new SocketConnector(isTls: false);
+        var connecting = HttpTransport.ConnectProxyAsync(new HttpProxyOptions
+        {
+            Proxy = new Uri("https://proxy.example.com"),
+            Server = "server",
+            Connector = connector,
+            CertificateValidationCallback = TestTls.IsTrusted,
+        });
+        var offers = new List<Task<ProxiedConnection?>>();
+        for (var i = 0; i < 2; i++)
+        {
+            var accepted = await connector.Accepted.Reader.ReadAsync();
+            offers.Add(Task.Run(async () => await channels.OfferAsync(await TestTls.AcceptAsync(accepted))));
+        }
+
+        await using var client = await connecting.WaitAsync(Limit);
+        var proxied = Assert.Single((await Task.WhenAll(offers)).OfType<ProxiedConnection>());
+        var tasks = new List<Task>();
+        if (isRelayed)
+        {
+            var (far, behind) = await TestTls.ConnectSocketsAsync(isTls: true);
+            tasks.Add(new RpcServer([]).ServeAsync(new StreamTransport(behind)));
+            tasks.Add(RpcProxy.RelayAsync(proxied.Transport, new StreamTransport(far), new Relay(new RpcFilter())));
+        }
+        else
+        {
+            tasks.Add(new RpcServer([]).ServeAsync(proxied.Transport));
+        }
+
+        var bind = BindPdu(isRefused);
+        await client.SendAsync(bind);
+        if (!isRefused)
+        {
+            await client.SendAsync(bind);
+        }
+
+        using var stop = new CancellationTokenSource();
+        var talking = TalkAsync(token => client.SendAsync(Orphaned, token), stop.Token);
+        await Task.Delay(500);
+        var answer = await client.ReceiveAsync().AsTask().WaitAsync(Limit);
+        Assert.NotNull(answer);
+        Assert.Equal(isRefused, RpcPdu.Decode(answer).Body is BindNak);
+        Assert.Null(await client.ReceiveAsync().AsTask().WaitAsync(Limit));
+        await stop.CancelAsync();
+        await talking;
+        await client.DisposeAsync();
+        foreach (var task in tasks)
+        {
+            await ((Task)task.WaitAsync(Limit)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            Assert.True(task.IsCompleted);
+        }
+    }
+
     private static byte[] BindPdu(bool isRefused)
     {
         var size = isRefused ? (ushort)100 : Bind.DefaultMaxFragment;
         return new RpcPdu(1, new Bind { MaxTransmitFragment = size, MaxReceiveFragment = size }).Encode();
     }
 
-    private static async Task<(NetworkStream Client, NetworkStream Server)> ConnectAsync()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var client = new Socket(SocketType.Stream, ProtocolType.Tcp);
-        await client.ConnectAsync(listener.LocalEndpoint);
-        return (new NetworkStream(client, ownsSocket: true),
-            new NetworkStream(await listener.AcceptSocketAsync(), ownsSocket: true));
-    }
-
     /// <summary>Real sockets, whose other ends the test takes.</summary>
-    private sealed class SocketConnector : IStreamConnector
+    private sealed class SocketConnector(bool isTls) : IStreamConnector
     {
-        public List<NetworkStream> Connected { get; } = [];
+        public List<Stream> Connected { get; } = [];
 
-        public Channel<NetworkStream> Accepted { get; } = Channel.CreateUnbounded<NetworkStream>();
+        public Channel<Stream> Accepted { get; } = Channel.CreateUnbounded<Stream>();
 
         public async ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default)
         {
-            var (client, server) = await EndingTests.ConnectAsync();
+            var (client, server) = await TestTls.ConnectSocketsAsync(isTls);
             Connected.Add(client);
             Accepted.Writer.TryWrite(server);
             return new ConnectedStream(client);
         }
     }
 
-    private static async Task TalkAsync(Stream stream, byte[] pdu, CancellationToken cancellationToken)
+    private static Task TalkAsync(Stream stream, byte[] pdu, CancellationToken cancellationToken) =>
+        TalkAsync(token => stream.WriteAsync(pdu, token), cancellationToken);
+
+    private static async Task TalkAsync(Func<CancellationToken, ValueTask> send, CancellationToken cancellationToken)
     {
         await Task.Yield();
         try
         {
             while (true)
             {
-                await stream.WriteAsync(pdu, cancellationToken);
+                await send(cancellationToken);
                 await Task.Delay(1, cancellationToken);
             }
         }
@@ -234,18 +348,6 @@ public sealed class EndingTests
         catch (IOException)
         {
             return total;
-        }
-    }
-
-    private static async Task DrainAsync(Stream stream)
-    {
-        try
-        {
-            await stream.CopyToAsync(Stream.Null);
-        }
-        catch (IOException)
-        {
-            // Reset by the relay, which had given it up.
         }
     }
 

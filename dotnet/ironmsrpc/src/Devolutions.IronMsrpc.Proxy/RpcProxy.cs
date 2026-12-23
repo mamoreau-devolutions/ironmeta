@@ -1,3 +1,4 @@
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Connector;
 using Devolutions.IronMsrpc.Ndr;
 using Devolutions.IronMsrpc.Pdu;
@@ -28,7 +29,8 @@ public static class RpcProxy
     /// </summary>
     /// <remarks>
     /// What one side wrote last still goes to the other one, which then learns that nothing more comes. That
-    /// lasts until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all.
+    /// lasts until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all
+    /// (<see cref="LastWrites"/>).
     /// </remarks>
     /// <param name="client">The client's connection. Closed at the end.</param>
     /// <param name="server">The connection to the server. Closed at the end.</param>
@@ -40,16 +42,22 @@ public static class RpcProxy
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(relay);
-        using var ending = new Ending(cancellationToken);
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var stop = ending.Token;
         using var toClient = new SemaphoreSlim(1);
+        var moved = 0L;
+        var isAnswered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var isClientDone = false;
+        Task? endingClient = null, endingServer = null;
         var upstream = PumpAsync(client, relay.FromClient);
         var downstream = PumpAsync(server, relay.FromServer);
         try
         {
             var first = await Task.WhenAny(upstream, downstream).ConfigureAwait(false);
-            ending.Begin();
-            await Task.WhenAll(FinishUpstreamAsync(), FinishDownstreamAsync()).ConfigureAwait(false);
+            var finishing = Task.WhenAll(FinishUpstreamAsync(), FinishDownstreamAsync());
+            await LastWrites.WaitAsync(finishing, () => Interlocked.Read(ref moved), cancellationToken).ConfigureAwait(false);
+            await ending.CancelAsync().ConfigureAwait(false);
+            await finishing.ConfigureAwait(false);
             await first.ConfigureAwait(false);
         }
         finally
@@ -74,20 +82,59 @@ public static class RpcProxy
             {
                 await EndClientAsync().ConfigureAwait(false);
             }
+            else if (upstream.IsCompletedSuccessfully && !server.ReceivesAfterEnding)
+            {
+                // The answers would be lost.
+                lock (relay)
+                {
+                    isClientDone = true;
+                    SetAnswered();
+                }
 
-            await EndSendingAsync(server).ConfigureAwait(false);
-            await DrainAsync(client).ConfigureAwait(false);
+                await Task.WhenAny(isAnswered.Task, downstream).ConfigureAwait(false);
+            }
+
+            await EndServerAsync().ConfigureAwait(false);
+            await client.DropAsync(Progress, stop).ConfigureAwait(false);
         }
 
         async Task FinishDownstreamAsync()
         {
             await ((Task)downstream).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             await EndClientAsync().ConfigureAwait(false);
-            await EndSendingAsync(server).ConfigureAwait(false);
-            await DrainAsync(server).ConfigureAwait(false);
+            await EndServerAsync().ConfigureAwait(false);
+            await server.DropAsync(Progress, stop).ConfigureAwait(false);
         }
 
-        async Task EndClientAsync()
+        void Progress() => Interlocked.Increment(ref moved);
+
+        // With the relay locked.
+        void SetAnswered()
+        {
+            if (isClientDone && !relay.IsAwaitingServer)
+            {
+                isAnswered.TrySetResult();
+            }
+        }
+
+        // Each once: the second time would fail.
+        Task EndClientAsync()
+        {
+            lock (relay)
+            {
+                return endingClient ??= EndSendingToClientAsync();
+            }
+        }
+
+        Task EndServerAsync()
+        {
+            lock (relay)
+            {
+                return endingServer ??= EndSendingAsync(server);
+            }
+        }
+
+        async Task EndSendingToClientAsync()
         {
             try
             {
@@ -118,23 +165,6 @@ public static class RpcProxy
             }
         }
 
-        // Reads what a side still sends until it closes the connection too. A socket that is closed before resets it, and what
-        // was sent last may not get there. Does not fail.
-        async Task DrainAsync(IRpcTransport from)
-        {
-            try
-            {
-                while (await from.ReceiveAsync(stop).ConfigureAwait(false) is not null)
-                {
-                    ending.Progress();
-                }
-            }
-            catch (Exception)
-            {
-                // It ended.
-            }
-        }
-
         // True when a denied call ends the connection; false when the side closed it.
         async Task<bool> PumpAsync(IRpcTransport from, Func<byte[], RelayOutput> handle)
         {
@@ -161,7 +191,12 @@ public static class RpcProxy
 
                 // Only from what the client sends, so one at a time.
                 await SendAsync(server, output.ToServer).ConfigureAwait(false);
-                ending.Progress();
+                Progress();
+                lock (relay)
+                {
+                    SetAnswered();
+                }
+
                 if (output.Close)
                 {
                     return true;

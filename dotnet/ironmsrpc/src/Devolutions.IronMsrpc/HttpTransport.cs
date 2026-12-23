@@ -163,7 +163,7 @@ public sealed class HttpTransport : IRpcTransport
             // The server answers with its receive window, then acknowledges on the same connection what it receives there.
             var b3 = await ReadRtsAsync(inChannel, "CONN/B3", cancellationToken).ConfigureAwait(false);
             var window = new SendWindow(inCookie, WindowOf(b3) ?? ReceiveWindowSize);
-            _ = window.ReadAcknowledgmentsAsync(inChannel);
+            _ = ReadInAsync(window, inChannel);
             return new HttpTransport(null, connection, inChannel, outChannel, window, inCookie, outCookie);
         }
         catch
@@ -262,7 +262,7 @@ public sealed class HttpTransport : IRpcTransport
         await _writingIn.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await StreamTransport.EndSendingAsync(_in, cancellationToken).ConfigureAwait(false);
+            return await LastWrites.EndWritingAsync(_in, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -403,19 +403,17 @@ public sealed class HttpTransport : IRpcTransport
             : IPAddress.Any;
 
     /// <summary>Drops what the proxy sends on an IN channel, only on errors, so that it does not fill up.</summary>
-    private static async Task DrainAsync(Stream stream)
+    private static Task DrainAsync(Stream stream) =>
+        LastWrites.DropAsync(stream, null, static () => { }, CancellationToken.None);
+
+    /// <summary>
+    /// Takes the acknowledgments of a server on the IN channel. TLS may decrypt no more of them once the sending ended: they are
+    /// read all the same, as the connection would be reset otherwise.
+    /// </summary>
+    private static async Task ReadInAsync(SendWindow window, Stream stream)
     {
-        var buffer = new byte[4096];
-        try
-        {
-            while (await stream.ReadAsync(buffer).ConfigureAwait(false) > 0)
-            {
-            }
-        }
-        catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException)
-        {
-            // It ended.
-        }
+        await window.ReadAcknowledgmentsAsync(stream).ConfigureAwait(false);
+        await LastWrites.DropRawAsync(stream, static () => { }, CancellationToken.None).ConfigureAwait(false);
     }
 
     private static async ValueTask CloseAsync(Stream? stream)

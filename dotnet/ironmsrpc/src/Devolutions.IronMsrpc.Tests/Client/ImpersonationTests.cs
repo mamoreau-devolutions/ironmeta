@@ -131,15 +131,13 @@ public sealed class ImpersonationTests
     /// <summary>The TLS of a proxy, as the process from the start; what comes over it goes back.</summary>
     private sealed class TlsProxy : IStreamConnector, IAsyncDisposable
     {
-        private readonly X509Certificate2 _certificate = CreateCertificate();
-        private readonly SslStream _tls;
+        private readonly Stream _server;
         private readonly Task _serving;
         private Stream? _client;
 
         public TlsProxy()
         {
-            (_client, var server) = DuplexStream.Create();
-            _tls = new SslStream(server);
+            (_client, _server) = DuplexStream.Create();
             _serving = Task.Run(ServeAsync);
         }
 
@@ -152,35 +150,17 @@ public sealed class ImpersonationTests
         public async ValueTask DisposeAsync()
         {
             await Record.ExceptionAsync(() => _serving.WaitAsync(EchoService.Limit));
-            await _tls.DisposeAsync();
-            _certificate.Dispose();
+            await _server.DisposeAsync();
         }
 
         private async Task ServeAsync()
         {
-            await _tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-            {
-                // Offline: it would look for the issuer on the network.
-                ServerCertificateContext = SslStreamCertificateContext.Create(_certificate, null, offline: true),
-            });
+            await using var tls = await TestTls.AcceptAsync(_server);
             var buffer = new byte[16];
-            while (await _tls.ReadAsync(buffer) is var count and not 0)
+            while (await tls.ReadAsync(buffer) is var count and not 0)
             {
-                await _tls.WriteAsync(buffer.AsMemory(0, count));
+                await tls.WriteAsync(buffer.AsMemory(0, count));
             }
-        }
-
-        private static X509Certificate2 CreateCertificate()
-        {
-            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            var request = new CertificateRequest("CN=proxy.example.com", key, HashAlgorithmName.SHA256);
-            var names = new SubjectAlternativeNameBuilder();
-            names.AddDnsName("proxy.example.com");
-            request.CertificateExtensions.Add(names.Build());
-            using var made = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-
-            // Schannel takes no ephemeral key.
-            return X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pfx), null);
         }
     }
 }

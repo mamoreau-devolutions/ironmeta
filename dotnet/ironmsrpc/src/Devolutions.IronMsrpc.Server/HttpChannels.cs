@@ -150,7 +150,10 @@ public sealed class HttpChannels
 
     private readonly PendingChannels<Channel> _pending = new(HandshakeTimeout, TimeProvider.System);
 
-    /// <summary>Takes a connection of version 1: plain RPC after a banner.</summary>
+    /// <summary>
+    /// Takes a connection of version 1: plain RPC after a banner. With TLS, the stream should be a <see cref="TlsStream"/>, as for
+    /// <see cref="StreamTransport"/>.
+    /// </summary>
     public static async Task<StreamTransport> AcceptV1Async(Stream stream, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
@@ -160,7 +163,8 @@ public sealed class HttpChannels
 
     /// <summary>
     /// Takes a connection accepted on the endpoint, which it then owns. Returns the virtual connection once both of its
-    /// channels came, and null for the first one. The two come at the same time: call it for each connection concurrently.
+    /// channels came, and null for the first one. The two come at the same time: call it for each connection concurrently. With
+    /// TLS, the stream should be a <see cref="TlsStream"/>, as for <see cref="StreamTransport"/>.
     /// </summary>
     public async Task<IRpcTransport?> OfferAsync(Stream stream, CancellationToken cancellationToken = default)
     {
@@ -235,6 +239,7 @@ public sealed class HttpChannels
         private readonly ReceiveWindow _inWindow;
         private readonly SendWindow _outWindow;
         private readonly CancellationTokenSource _outEnded = new();
+        private volatile bool _isEnding;
 
         public Transport(Channel inChannel, Channel outChannel)
         {
@@ -288,8 +293,11 @@ public sealed class HttpChannels
             await HttpWire.WriteAsync(_out, pdu, cancellationToken).ConfigureAwait(false);
         }
 
-        public ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default) =>
-            StreamTransport.EndSendingAsync(_out, cancellationToken);
+        public ValueTask<bool> EndSendingAsync(CancellationToken cancellationToken = default)
+        {
+            _isEnding = true;
+            return new(LastWrites.EndWritingAsync(_out, cancellationToken));
+        }
 
         public async ValueTask DisposeAsync()
         {
@@ -304,6 +312,12 @@ public sealed class HttpChannels
         private async Task WatchOutAsync()
         {
             await _outWindow.ReadAcknowledgmentsAsync(_out).ConfigureAwait(false);
+            if (_isEnding)
+            {
+                // TLS may decrypt no more, but the client is still there.
+                await LastWrites.DropRawAsync(_out, static () => { }, CancellationToken.None).ConfigureAwait(false);
+            }
+
             await _outEnded.CancelAsync().ConfigureAwait(false);
         }
     }

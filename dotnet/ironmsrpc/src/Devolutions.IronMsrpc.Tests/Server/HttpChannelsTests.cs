@@ -75,6 +75,67 @@ public class HttpChannelsTests
     }
 
     /// <summary>
+    /// Over HTTPS, with a login that must be bound to the certificate, on every channel that is recycled too.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpProxyAuthentication.Ntlm)]
+    [InlineData(HttpProxyAuthentication.Negotiate)]
+    [InlineData(HttpProxyAuthentication.Basic)]
+    public async Task ThroughAProxyOverHttps(HttpProxyAuthentication authentication)
+    {
+        var isBasic = authentication == HttpProxyAuthentication.Basic;
+        var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
+        {
+            // The proxy takes no passwords: it lets the client in without a look at them.
+            Accounts = isBasic ? null : [Alice],
+            SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            ServerCertificate = TestTls.Certificate.RawData,
+            ChannelBinding = HttpChannelBinding.Required,
+            OutChannelLifetime = 100_000,
+        });
+        var connector = new ServerConnector<ProxiedConnection>(async (stream, token) =>
+            await channels.OfferAsync(await TestTls.AcceptAsync(stream), token));
+        await using var client = await HttpTransport.ConnectProxyAsync(Options(connector) with
+        {
+            Proxy = new Uri("https://proxy.example.com"),
+            CertificateValidationCallback = TestTls.IsTrusted,
+            Credential = Alice,
+            Authentication = authentication,
+            KdcUrl = TestServer.AbsentKdc,
+            ChannelLifetime = 128 * 1024,
+        }).WaitAsync(Limit);
+        var connection = await connector.NextAsync();
+        await using var server = connection.Transport;
+        Assert.Equal(isBasic ? null : @"CONTOSO\alice", connection.User, ignoreCase: true);
+        await ExchangeAsync(client, server, 100, 5000);
+        await TestServer.RecycledAsync(channels, 3, 4);
+    }
+
+    /// <summary>Over HTTPS, the proxy ends its sending while it receives, and the client still sends.</summary>
+    [Fact]
+    public async Task AnHttpsProxyEndsItsSendingWhileItReceives()
+    {
+        var channels = new HttpProxyChannels();
+        var connector = new ServerConnector<ProxiedConnection>(async (stream, token) =>
+            await channels.OfferAsync(await TestTls.AcceptAsync(stream), token));
+        await using var client = await HttpTransport.ConnectProxyAsync(Options(connector) with
+        {
+            Proxy = new Uri("https://proxy.example.com"),
+            CertificateValidationCallback = TestTls.IsTrusted,
+        }).WaitAsync(Limit);
+        await using var server = (await connector.NextAsync()).Transport;
+        await server.SendAsync(DataPdu(5000));
+        var receiving = server.ReceiveAsync().AsTask();
+        Assert.True(await server.EndSendingAsync());
+        await client.SendAsync(DataPdu(5000)).AsTask().WaitAsync(Limit);
+        Assert.Equal(5000, (await receiving.WaitAsync(Limit))!.Length);
+        Assert.Equal(5000, (await client.ReceiveAsync().AsTask().WaitAsync(Limit))!.Length);
+        Assert.Null(await client.ReceiveAsync().AsTask().WaitAsync(Limit));
+        await client.DisposeAsync();
+        await server.DropAsync(() => { }).WaitAsync(Limit);
+    }
+
+    /// <summary>
     /// The acknowledgments of a client that only receives use its IN channel up: it is recycled without anything to send.
     /// </summary>
     [Fact]

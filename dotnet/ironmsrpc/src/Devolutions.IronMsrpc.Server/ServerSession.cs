@@ -24,7 +24,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
 
     /// <summary>
     /// Serves the connection until its end, then closes the transport. When the server ends it, after it refused a bind for
-    /// example, that waits until the client closes it too (see <see cref="Ending"/>): closing at once could lose what was sent last.
+    /// example, that waits until the client closes it too (see <see cref="LastWrites"/>): closing at once could lose what was sent last.
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -55,22 +55,50 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>Ends the sending half, then drops what still comes until the client closes the connection. Does not fail.</summary>
     private async Task EndAsync(CancellationToken cancellationToken)
     {
-        using var ending = new Ending(cancellationToken);
-        ending.Begin();
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var received = 0L;
+        var dropping = DropAsync(() => Interlocked.Increment(ref received), stop.Token);
         try
         {
-            if (await transport.EndSendingAsync(ending.Token).ConfigureAwait(false))
+            if (await transport.EndSendingAsync(cancellationToken).AsTask()
+                .WaitAsync(LastWrites.Patience, cancellationToken).ConfigureAwait(false))
             {
-                await foreach (var _ in _incoming.Reader.ReadAllAsync(ending.Token).ConfigureAwait(false))
-                {
-                    ending.Progress();
-                }
+                await LastWrites.WaitAsync(dropping, () => Interlocked.Read(ref received), cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         catch (Exception)
         {
             // It ended.
         }
+
+        await stop.CancelAsync().ConfigureAwait(false);
+        await dropping.ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Drops what waits, then what still comes, even when it can no more be received as PDUs. Does not fail.
+    /// </summary>
+    private async Task DropAsync(Action onReceived, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var _ in _incoming.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                onReceived();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // A receive is still in progress.
+            return;
+        }
+        catch (Exception)
+        {
+            // The receiving ended.
+        }
+
+        await transport.DropAsync(onReceived, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task ReadAsync(CancellationToken cancellationToken)
