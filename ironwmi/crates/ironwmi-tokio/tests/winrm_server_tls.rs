@@ -300,8 +300,6 @@ enum Ending {
     LastRequest,
     /// Something that is not HTTP.
     Refusal,
-    /// A request that does not come to its end in time.
-    TimeLimit,
 }
 
 /// Answers with as much as its own number of octets.
@@ -323,7 +321,8 @@ trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for S {}
 
 /// A socket that is closed with something left to read, or that gets something afterwards, resets the connection, and what
-/// the client did not read yet is lost.
+/// the client did not read yet is lost. The end of a request that does not come in time is tested in ironwmi-server, with a
+/// clock of its own: here, a short limit would also be on how long the client may stop reading.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_is_behind_gets_the_last_answer() {
     use core::time::Duration;
@@ -336,15 +335,12 @@ async fn a_client_that_is_behind_gets_the_last_answer() {
     let tls_client = tokio_rustls::TlsConnector::from(client_config(&ca));
     for (tls, ending) in [false, true]
         .into_iter()
-        .flat_map(|tls| [Ending::LastRequest, Ending::Refusal, Ending::TimeLimit].map(|ending| (tls, ending)))
+        .flat_map(|tls| [Ending::LastRequest, Ending::Refusal].map(|ending| (tls, ending)))
     {
         let mut config = ServerConfig::with_user("alice", "s3cret!");
         config.allow_basic = true;
         config.allow_unencrypted = true;
         config.requests_per_connection = (ending == Ending::LastRequest).then_some(1);
-        if ending == Ending::TimeLimit {
-            config.idle_timeout = Some(Duration::from_secs(1));
-        }
         let address = ([127, 0, 0, 1], 0).into();
         let service = Arc::new(Big(ANSWER));
         let server = if tls {

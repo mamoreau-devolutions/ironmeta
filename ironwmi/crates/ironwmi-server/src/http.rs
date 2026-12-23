@@ -1185,6 +1185,48 @@ mod tests {
         }
     }
 
+    // It is still reading its answer when the server gives up on its next request.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_is_behind_when_its_time_is_up_gets_the_answer() {
+        const ANSWER: usize = 10_000;
+
+        struct Big;
+        impl crate::Service for Big {
+            fn session(&self, _user: &str) -> Box<dyn crate::Session> {
+                Box::new(Big)
+            }
+        }
+        impl crate::Session for Big {
+            fn respond<'a>(&'a mut self, _envelope: &'a str) -> crate::BoxFuture<'a, String> {
+                Box::pin(async { "x".repeat(ANSWER) })
+            }
+        }
+
+        let (mut client, mut server) = tokio::io::duplex(1 << 16);
+        let start = tokio::time::Instant::now();
+        let serving = tokio::spawn(async move {
+            let mut config = crate::ServerConfig::with_user("alice", "secret");
+            config.allow_basic = true;
+            config.allow_unencrypted = true;
+            config.idle_timeout = Some(std::time::Duration::from_secs(1));
+            super::connection(&mut server, &config, &Big, None).await
+        });
+        // With the start of a request that does not come to its end.
+        write(&mut client, "alice", "xPOST").await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!serving.is_finished(), "closed before the client had its answer");
+        let mut answer = Vec::new();
+        client.read_to_end(&mut answer).await.unwrap();
+        assert!(answer.ends_with(&[b'x'; ANSWER]));
+        // The server takes what still comes: a socket that is closed before that resets the connection.
+        client.write_all(b"xxx").await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!serving.is_finished());
+        drop(client);
+        serving.await.unwrap().unwrap();
+        assert_eq!(start.elapsed().as_secs(), 3);
+    }
+
     /// Tells the envelopes it gets, and answers what the test says.
     struct Counting {
         calls: tokio::sync::mpsc::UnboundedSender<String>,
