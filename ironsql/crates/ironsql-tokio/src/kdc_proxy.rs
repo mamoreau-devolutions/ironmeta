@@ -90,8 +90,7 @@ impl NetworkClient for KdcNetworkClient {
     }
 }
 
-/// An HTTP POST of a Kerberos message.
-#[derive(Debug)]
+/// An HTTP POST of a Kerberos message. No `Debug`: the target may hold a token.
 pub(crate) struct Post {
     pub(crate) host: String,
     pub(crate) port: u16,
@@ -140,8 +139,8 @@ pub(crate) async fn http_request(
     request.send(false).await.map(|(_, body)| body)
 }
 
-/// An HTTP/1.1 request, sent with `Connection: close`.
-#[derive(Debug, Clone, Copy)]
+/// An HTTP/1.1 request, sent with `Connection: close`. No `Debug`: the target and the headers may hold secrets.
+#[derive(Clone, Copy)]
 pub(crate) struct HttpRequest<'a> {
     pub(crate) method: &'a str,
     pub(crate) host: &'a str,

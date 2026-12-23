@@ -192,6 +192,19 @@ async fn stream(session: &SqlSession) {
 
 /// `/jet/fwd/tcp`, TDS 7.x: no encryption, login-only, and full TLS inside PRELOGIN with pure-Rust cryptography;
 /// then TDS 8.0 with TLS in the page.
+/// The browser quotes a URL it does not accept; the token in it is not for an error.
+#[wasm_bindgen_test]
+async fn the_token_of_the_gateway_stays_out_of_errors() {
+    let url = String::from("wss://gateway.example:port/jet/fwd/tcp/1?token=made-up-token");
+    let connection_string = format!("Server=localhost;{LOGIN};Encrypt=NotSupported");
+    let Err(error) = SqlSession::connect(url, connection_string, SqlOptions::new()).await else {
+        panic!("not a URL");
+    };
+    let message = get(&error, "message").as_string().unwrap();
+    assert!(message.contains("gateway.example"), "{message}");
+    assert!(!message.contains("made-up-token"), "{message}");
+}
+
 #[wasm_bindgen_test]
 async fn through_jet_fwd_tcp() {
     let Some(url) = env("IRONSQL_WEB_TEST_TCP") else {

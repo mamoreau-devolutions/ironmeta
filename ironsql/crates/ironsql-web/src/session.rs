@@ -10,6 +10,7 @@ use std::sync::Arc;
 use futures_util::future::{Either, select};
 use futures_util::io::AsyncReadExt as _;
 use gloo_net::websocket::futures::WebSocket;
+use ironsql_async::connector::config::without_path;
 use ironsql_async::{
     AuthenticationParameters, BoxStream, BulkOptions, Client, Config, ConnectOptions, Credentials, DetachedStream,
     EncryptionMode, IsolationLevel, LocalBoxFuture, NegotiatedEncryption, QueryItem, Reconnector, Results,
@@ -166,7 +167,7 @@ impl Reconnector for WebReconnector {
                     error.as_string().unwrap_or_else(|| format!("{error:?}"))
                 ))
             })?;
-            let socket = WebSocket::open(&url).map_err(|error| std::io::Error::other(error.to_string()))?;
+            let socket = open_socket(&url).map_err(std::io::Error::other)?;
             let stream: BoxStream = Box::new(Socket(Some(socket)));
             Ok(stream)
         })
@@ -355,7 +356,7 @@ impl SqlSession {
             ca_certificate: options.ca_certificate.as_deref().map(str::as_bytes),
             token_source: token_source.as_ref().map(|source| source as &dyn TokenSource),
         };
-        let socket = Socket(Some(WebSocket::open(&url).map_err(js_error)?));
+        let socket = Socket(Some(open_socket(&url).map_err(js_error)?));
         let mut client = Client::connect(socket, config, connect_options)
             .await
             .map_err(connect_error)?;
@@ -815,6 +816,11 @@ fn check(config: &Config, token_provider: bool) -> Result<(), JsValue> {
             "acquire the Microsoft Entra ID token in the page and pass it as Access Token",
         )),
     }
+}
+
+/// Opens a WebSocket. The error has the URL without its token, and not the browser's reason, which quotes the URL.
+fn open_socket(url: &str) -> Result<WebSocket, String> {
+    WebSocket::open(url).map_err(|error| format!("the WebSocket {} did not open: {}", without_path(url), error.name))
 }
 
 /// The WebSocket, which is never dropped before its close event: dropped, it closes and finishes in the

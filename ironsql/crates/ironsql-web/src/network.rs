@@ -36,7 +36,8 @@ impl AsyncNetworkClient for FetchNetworkClient {
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
                 .body(body)
-                .map_err(|e| error(format!("KDC proxy request: {e}")))?
+                // Not the browser's reason, which quotes the URL.
+                .map_err(|_| error(format!("KDC proxy {proxy}: the browser does not accept the URL")))?
                 .send()
                 .await
                 .map_err(|e| error(format!("KDC proxy {proxy}: {e}")))?;
