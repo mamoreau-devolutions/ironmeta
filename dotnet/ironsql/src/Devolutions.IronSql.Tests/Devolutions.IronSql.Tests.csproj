@@ -24,6 +24,7 @@
   <ItemGroup>
     <!-- A KDC for the tests, and the keys it makes tickets with. -->
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\TestKdc.cs" LinkBase="Common" />
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\KerberosContextFactory.cs" LinkBase="Common" />
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\AccountName.cs" LinkBase="Common" />
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\KerberosServiceKeys.cs" LinkBase="Common" />
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Security\KerberosSignature.cs" LinkBase="Common" />
