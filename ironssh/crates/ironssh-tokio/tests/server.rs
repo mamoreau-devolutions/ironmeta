@@ -490,3 +490,21 @@ async fn keyboard_interactive() {
     let error = common::connect(server, config).await.expect_err("a wrong answer");
     assert!(error.to_string().contains("keyboard-interactive"), "{error}");
 }
+
+/// An echo that nobody reads fills the client's window, and piles up in the server: the connection still serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_echo_does_not_stop_the_connection() {
+    let client = common::connect(common::server_config(&[]), password_config())
+        .await
+        .expect("connect");
+    let mut unread = client.open_session().await.expect("open");
+    unread.exec("cat").await.expect("exec");
+    let serving = async {
+        unread.write(&vec![0; 32 << 20]).await.expect("write");
+        client.exec("echo alive").await.expect("exec").stdout
+    };
+    let output = tokio::time::timeout(Duration::from_secs(60), serving)
+        .await
+        .expect("no answer");
+    assert_eq!(output, b"alive\n");
+}

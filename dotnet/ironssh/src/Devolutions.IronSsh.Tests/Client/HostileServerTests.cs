@@ -252,14 +252,26 @@ public class HostileServerTests
         private async Task<bool> StepAsync(TimeSpan patience)
         {
             _reading ??= stream.ReadAsync(_buffer).AsTask();
-            if (_writing.IsCompleted)
+            var timeout = Task.Delay(patience);
+            Task ended;
+            do
             {
                 // Apart: the server may write before it reads.
-                await _writing;
-                _writing = stream.WriteAsync(Connector.TakeOutput()).AsTask();
-            }
+                if (_writing.IsCompleted)
+                {
+                    await _writing;
+                    _writing = stream.WriteAsync(Connector.TakeOutput()).AsTask();
+                }
 
-            if (await Task.WhenAny(_reading, Task.Delay(patience)) != _reading)
+                // An answer can come before the write that it answers is seen to end: what waits for that write goes out then,
+                // or the server would wait for it, and this client for the server.
+                ended = Connector.HasOutput
+                    ? await Task.WhenAny(_reading, timeout, _writing)
+                    : await Task.WhenAny(_reading, timeout);
+            }
+            while (ended == _writing);
+
+            if (ended != _reading)
             {
                 return false;
             }
