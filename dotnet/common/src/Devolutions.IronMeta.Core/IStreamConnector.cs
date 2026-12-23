@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronMeta.Core;
 
@@ -66,7 +67,9 @@ public sealed class TcpStreamConnector : IStreamConnector
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         try
         {
-            await socket.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+            // Windows finds no host for a user whom the thread may only identify. Nothing of the connection is theirs.
+            await ProcessUser.RunAsync(() => socket.ConnectAsync(host, port, cancellationToken).AsTask())
+                .ConfigureAwait(false);
             return new ConnectedStream(new NetworkStream(socket, ownsSocket: true));
         }
         catch

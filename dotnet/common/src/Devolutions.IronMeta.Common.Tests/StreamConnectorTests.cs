@@ -29,6 +29,36 @@ public class StreamConnectorTests
         Assert.Equal([1, 2, 3], received);
     }
 
+    /// <summary>Windows finds no host for a user whom the thread may only identify, nor for the anonymous one.</summary>
+    [SkippableTheory]
+    [MemberData(nameof(ImpersonationTests.Users), MemberType = typeof(ImpersonationTests))]
+    public async Task FindsTheHostWhileTheCallerImpersonates(WindowsUserKind kind, bool flows)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new SkipException("only Windows has users to impersonate");
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Assert.Null(await ConnectAsAsync("localhost"));
+
+        // Nobody listens at the addresses of the machine, which takes a while to notice; an unknown name fails at once.
+        using var source = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var error = await ConnectAsAsync(Dns.GetHostName(), source.Token);
+        Assert.True(
+            error is OperationCanceledException or SocketException { SocketErrorCode: SocketError.ConnectionRefused },
+            error?.ToString());
+
+        Task<Exception?> ConnectAsAsync(string name, CancellationToken cancellationToken = default) =>
+            WindowsUser.RunAsync(kind, flows, () => Record.ExceptionAsync(async () =>
+            {
+                var connected = await TcpStreamConnector.Instance.ConnectAsync(name, port, cancellationToken);
+                await connected.Stream.DisposeAsync();
+            }))!;
+    }
+
     [Fact]
     public async Task ACancelledConnectionThrows()
     {
