@@ -123,7 +123,7 @@ public sealed class WindowsLoginTests
     public async Task A_blank_user_is_not_the_current_one(string user)
     {
         await using var server = Start();
-        foreach (var backend in Enum.GetValues<SspiBackend>())
+        foreach (var backend in Enum.GetValues<SecurityBackend>())
         {
             await Assert.ThrowsAsync<InvalidOperationException>(
                 () => ConnectAsync(server, new SspiCredentials { UserName = user, Backend = backend }));
@@ -141,7 +141,7 @@ public sealed class WindowsLoginTests
         await Assert.ThrowsAsync<NotSupportedException>(
             () => ConnectAsync(server, CurrentUser with { KdcUrl = "tcp://dc.example.com" }));
         await Assert.ThrowsAsync<NotSupportedException>(
-            () => ConnectAsync(server, CurrentUser with { Backend = SspiBackend.Portable }));
+            () => ConnectAsync(server, CurrentUser with { Backend = SecurityBackend.Portable }));
     }
 
     /// <summary>The shared library logs in as the current user, whom the server may go on as elsewhere.</summary>
@@ -210,6 +210,80 @@ public sealed class WindowsLoginTests
         Assert.Equal(("alice", "Secr3t", "EXAMPLE"), (asked!.Credential!.UserName, asked.Credential.Password, asked.Credential.Domain));
         Assert.Equal(new Uri("https://gateway.example.com/KdcProxy"), asked.KdcUrl);
         Assert.False(asked.UseCurrentUser);
+
+        // They are for the portable library: Windows would find the KDC itself.
+        var system = new SspiCredentials { UserName = "bob", Password = "other", Backend = SecurityBackend.System };
+        await Assert.ThrowsAsync<SqlException>(() => ConnectAsync(server, system, options));
+        Assert.Equal(("alice", SecurityBackend.Portable, false), (asked.Credential.UserName, asked.Backend, asked.Delegate));
+        await Assert.ThrowsAsync<SqlException>(
+            () => ConnectAsync(server, CurrentUser with { Backend = SecurityBackend.System }, options));
+        Assert.Equal(("alice", SecurityBackend.Portable), (asked.Credential.UserName, asked.Backend));
+    }
+
+    /// <summary>The library of the connection string is asked, with all that it needs and nothing that it cannot do.</summary>
+    [Fact]
+    public async Task An_account_can_use_the_library_of_the_system()
+    {
+        var credentials = new SspiCredentials
+        {
+            UserName = @"EXAMPLE\alice",
+            Password = "Secr3t",
+            Package = SspiPackage.Ntlm,
+            Backend = SecurityBackend.System,
+            ChannelBinding = true,
+        };
+        var asked = await AskedAsync(credentials);
+        Assert.Equal((SecurityBackend.System, SecurityPackage.Ntlm), (asked.Backend, asked.Package));
+        Assert.Equal((@"EXAMPLE\alice", "Secr3t"), (asked.Credential!.UserName, asked.Credential.Password));
+        Assert.True(asked.Delegate);
+        Assert.False(asked.UseCurrentUser || asked.Sign || asked.Encrypt);
+        Assert.NotNull(asked.ChannelBinding);
+
+        await using var server = Start();
+        await Assert.ThrowsAsync<NotSupportedException>(
+            () => ConnectAsync(server, credentials with { KdcUrl = "tcp://dc.example.com" }));
+        if (!OperatingSystem.IsWindows())
+        {
+            await Assert.ThrowsAsync<PlatformNotSupportedException>(() => ConnectAsync(server, credentials));
+        }
+    }
+
+    /// <summary>A connection that one library logged in is not for those who ask for another.</summary>
+    [Fact]
+    public async Task Pools_are_of_one_library()
+    {
+        await using var server = TestServer.Start(new DelegateHandler((session, _) => [Reply.Scalar("id", (int)session.Id)])
+        {
+            OnLogin = _ => new LoginDecision.Accept(),
+        });
+        var asked = new ConcurrentQueue<SecurityBackend>();
+        var options = new ClientOptions
+        {
+            StreamConnector = MemoryNetwork.Instance,
+            SecurityContextFactory = new Factory(security =>
+            {
+                asked.Enqueue(security.Backend);
+                return DispatchProxy.Create<ISecurityContext, Accepted>();
+            }),
+        };
+        var system = await Id("system");
+        var portable = await Id("sspi-rs");
+        Assert.NotEqual(system, portable);
+        Assert.Equal(system, await Id("system"));
+        Assert.Equal(portable, await Id("sspi-rs"));
+        Assert.Equal([SecurityBackend.System, SecurityBackend.Portable], asked);
+
+        async Task<object?> Id(string library)
+        {
+            await using var connection = new SqlConnection(
+                $"Server={server.DataSource};Authentication=Ntlm;User ID=alice;Password=Secr3t;Encrypt=Optional;SSPI Library={library}")
+            {
+                Options = options,
+            };
+            await connection.OpenAsync();
+            using var command = new SqlCommand("ID", connection);
+            return await command.ExecuteScalarAsync();
+        }
     }
 
     /// <summary>An application that impersonates its users: a connection of one is not for another.</summary>

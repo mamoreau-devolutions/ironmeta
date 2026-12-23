@@ -793,7 +793,7 @@ public class TerminateTests
             Credentials = new SqlCredentials.Integrated(new SspiCredentials
             {
                 Package = package,
-                Backend = SspiBackend.Portable,
+                Backend = SecurityBackend.Portable,
                 UserName = user,
                 Domain = "EXAMPLE",
                 Password = password,

@@ -162,7 +162,7 @@ public class InteropTests
             Credentials = windows
                 ? new SqlCredentials.Integrated(new SspiCredentials
                 {
-                    Backend = SspiBackend.Portable,
+                    Backend = SecurityBackend.Portable,
                     UserName = UserName,
                     Domain = "EXAMPLE",
                     Password = Password,

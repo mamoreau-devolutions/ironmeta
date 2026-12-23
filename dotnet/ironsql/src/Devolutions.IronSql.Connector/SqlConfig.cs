@@ -1,4 +1,5 @@
 using System.Globalization;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Pdu;
 using Microsoft.Win32.SafeHandles;
 
@@ -39,21 +40,6 @@ public enum SspiPackage
     Negotiate,
     Kerberos,
     Ntlm,
-}
-
-/// <summary>The security library that authenticates, chosen for each connection.</summary>
-public enum SspiBackend
-{
-    /// <summary>
-    /// The system's when no user name is given, to log in as the current user, where there is one; sspi-rs otherwise.
-    /// </summary>
-    Auto,
-
-    /// <summary>sspi-rs: portable, needs a user name and a password.</summary>
-    Portable,
-
-    /// <summary>The operating system's.</summary>
-    System,
 }
 
 /// <summary>How to reach the server.</summary>
@@ -116,7 +102,8 @@ public sealed record SspiCredentials
 {
     public SspiPackage Package { get; init; }
 
-    public SspiBackend Backend { get; init; }
+    /// <summary>The security library. An account and a KDC that come with a connection use the portable one.</summary>
+    public SecurityBackend Backend { get; init; }
 
     /// <summary>
     /// <c>user</c>, <c>DOMAIN\user</c> or <c>user@REALM</c>. Empty only with <see cref="UseCurrentUser"/>.
@@ -400,9 +387,9 @@ public sealed record SqlConfig
                     {
                         Backend = value.ToLowerInvariant() switch
                         {
-                            "auto" => SspiBackend.Auto,
-                            "sspi-rs" or "sspirs" or "portable" or "rust" => SspiBackend.Portable,
-                            "system" or "native" or "windows" or "sspi" or "gssapi" => SspiBackend.System,
+                            "auto" => SecurityBackend.Auto,
+                            "sspi-rs" or "sspirs" or "portable" or "rust" => SecurityBackend.Portable,
+                            "system" or "native" or "windows" or "sspi" or "gssapi" => SecurityBackend.System,
                             _ => throw Invalid(keyword),
                         },
                     };

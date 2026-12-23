@@ -53,7 +53,7 @@ public class ProxyLiveTests
                     {
                         Credentials = new SqlCredentials.Integrated(new SspiCredentials
                         {
-                            Backend = SspiBackend.Portable,
+                            Backend = SecurityBackend.Portable,
                             UserName = "bob",
                             Domain = "PROXY",
                             Password = "Bob-Passw0rd",

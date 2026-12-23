@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Xunit;
@@ -61,7 +62,7 @@ public class ConfigTests
         sspi = Sspi(SqlConfig.FromConnectionString("Server=db;Trusted_Connection=yes;SSPI Library=system"));
         Assert.Equal("", sspi.UserName);
         Assert.True(sspi.UseCurrentUser);
-        Assert.Equal(SspiBackend.System, sspi.Backend);
+        Assert.Equal(SecurityBackend.System, sspi.Backend);
         Assert.Throws<ArgumentException>(() => SqlConfig.FromConnectionString("SSPI Library=openssl"));
     }
 

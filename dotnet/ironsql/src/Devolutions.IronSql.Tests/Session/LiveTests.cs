@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Tests.Server;
@@ -31,7 +32,7 @@ public sealed class LiveTests
             Credentials = new SqlCredentials.Integrated(new SspiCredentials
             {
                 Package = package,
-                Backend = SspiBackend.Portable,
+                Backend = SecurityBackend.Portable,
                 UserName = name,
                 Domain = parts.Length == 2 && package == SspiPackage.Ntlm ? parts[0] : null,
                 Password = password!,
@@ -93,15 +94,31 @@ public sealed class LiveTests
     }
 
     [SkippableTheory]
-    [InlineData(SspiPackage.Ntlm)]
-    [InlineData(SspiPackage.Kerberos)]
-    [InlineData(SspiPackage.Negotiate)]
-    public async Task Logs_in_with_every_package(SspiPackage package)
+    [InlineData(SspiPackage.Ntlm, SecurityBackend.Portable)]
+    [InlineData(SspiPackage.Kerberos, SecurityBackend.Portable)]
+    [InlineData(SspiPackage.Negotiate, SecurityBackend.Portable)]
+    [InlineData(SspiPackage.Ntlm, SecurityBackend.System)]
+    [InlineData(SspiPackage.Kerberos, SecurityBackend.System)]
+    [InlineData(SspiPackage.Negotiate, SecurityBackend.System)]
+    public async Task Logs_in_with_every_package(SspiPackage package, SecurityBackend backend)
     {
-        await using var client = await Client.ConnectAsync(Lab(package: package));
-        var response = await client.QueryAsync("SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID");
-        var scheme = (await response.ToListAsync())[0][0].Get<string>(0);
-        Assert.Equal(package == SspiPackage.Ntlm ? "NTLM" : "KERBEROS", scheme);
+        var config = Lab(package: package);
+        Skip.If(backend == SecurityBackend.System && !OperatingSystem.IsWindows(), "Windows only");
+        var login = ((SqlCredentials.Integrated)config.Credentials).Options;
+        config = config with { Credentials = new SqlCredentials.Integrated(login with { Backend = backend }) };
+
+        // Several at once, as a pool does.
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+        {
+            await using var client = await Client.ConnectAsync(config);
+            var response = await client.QueryAsync(
+                "SELECT auth_scheme, SUSER_SNAME() FROM sys.dm_exec_connections WHERE session_id = @@SPID");
+            var row = (await response.ToListAsync())[0][0];
+            Assert.Equal(package == SspiPackage.Ntlm ? "NTLM" : "KERBEROS", row.Get<string>(0));
+            Assert.True(
+                row.Get<string>(1).EndsWith($@"\{login.UserName.Split('@')[0]}", StringComparison.OrdinalIgnoreCase),
+                "another account logged in");
+        }));
     }
 
     /// <summary>Kerberos through an HTTPS KDC proxy, whose certificate the system trusts: <c>IRONSQL_LAB_KDC_PROXY</c>.</summary>
@@ -150,16 +167,16 @@ public sealed class LiveTests
     /// connections bind to the TLS session, which .NET does not tell.
     /// </summary>
     [SkippableTheory]
-    [InlineData(SspiPackage.Ntlm, SspiBackend.Portable)]
-    [InlineData(SspiPackage.Kerberos, SspiBackend.Portable)]
-    [InlineData(SspiPackage.Ntlm, SspiBackend.System)]
-    [InlineData(SspiPackage.Negotiate, SspiBackend.System)]
-    public async Task Binds_the_login_to_the_certificate(SspiPackage package, SspiBackend backend)
+    [InlineData(SspiPackage.Ntlm, SecurityBackend.Portable)]
+    [InlineData(SspiPackage.Kerberos, SecurityBackend.Portable)]
+    [InlineData(SspiPackage.Ntlm, SecurityBackend.System)]
+    [InlineData(SspiPackage.Negotiate, SecurityBackend.System)]
+    public async Task Binds_the_login_to_the_certificate(SspiPackage package, SecurityBackend backend)
     {
         Skip.If(
             Environment.GetEnvironmentVariable("IRONSQL_LAB_EXTENDED_PROTECTION") != "required",
             "IRONSQL_LAB_EXTENDED_PROTECTION is not \"required\"");
-        Skip.If(backend == SspiBackend.System && !OperatingSystem.IsWindows(), "Windows only");
+        Skip.If(backend == SecurityBackend.System && !OperatingSystem.IsWindows(), "Windows only");
         foreach (var (strict, binds) in new[] { (true, true), (true, false), (false, true), (false, false) })
         {
             var config = Lab(strict ? "Encrypt=Strict" : "Encrypt=Mandatory", package);

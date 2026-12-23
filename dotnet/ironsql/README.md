@@ -68,6 +68,11 @@ one user, and a connection that was lost is not made again for another; here, a 
 system finds the KDC of the current user; `KDC Proxy` is for given accounts. As with SqlClient, a server that the domain
 trusts for delegation can go on as the current user, for its linked servers.
 
+`SSPI Library` chooses the security library, `SspiCredentials.Backend` in code: `sspi-rs`, `system` (that of Windows, also for
+an account with its password), or `auto`, which is Windows for the current user and sspi-rs for an account. The connections
+that log in with one account at the same time share its credentials in Windows. An account or a KDC that comes with a
+connection always uses sspi-rs, and the pools of the two are apart. Outside of Windows, `system` with an account is an error.
+
 That user is the current one when the connection opens. All its logins are theirs, whichever thread goes on with it:
 redirections, the failover partner, and session recovery later. A pool only gives the connection to that user.
 

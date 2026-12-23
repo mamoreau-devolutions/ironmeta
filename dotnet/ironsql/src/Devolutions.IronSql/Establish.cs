@@ -483,9 +483,21 @@ internal static class Establish
                 : new SqlCredentials.Login(account.UserName, account.Password);
         }
 
-        return connection.KdcUrl is { } kdc && credentials is SqlCredentials.Integrated integrated
-            ? new SqlCredentials.Integrated(integrated.Options with { KdcUrl = kdc.OriginalString })
-            : credentials;
+        if (credentials is not SqlCredentials.Integrated { Options: var login }
+            || (connection.Credential is null && connection.KdcUrl is null))
+        {
+            return credentials;
+        }
+
+        return new SqlCredentials.Integrated(login with
+        {
+            KdcUrl = connection.KdcUrl?.OriginalString ?? login.KdcUrl,
+
+            // As ClientSecurityOptions.For: the system's library finds the KDC itself. Only it has the current user.
+            Backend = login.Backend == SecurityBackend.System && !login.UseCurrentUser
+                ? SecurityBackend.Portable
+                : login.Backend,
+        });
     }
 
     /// <summary>Throws what the end of the connect timeout, or of the caller's patience, caused.</summary>
