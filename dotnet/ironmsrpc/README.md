@@ -63,8 +63,8 @@ Two things to know about Devolutions Gateway:
 
 - Its KDC proxy compares the realm of a request with that of the token, so give the account as `user@realm.example.com`. The
   first request for a `DOMAIN\user` names the short domain, which is refused.
-- Where it has the account and the client does not, it authenticates RPC over TCP and the SMB session of a named pipe, not RPC
-  inside the pipe: such a connection needs `AuthLevel.None`, which some interfaces refuse. It does not do RPC over HTTP.
+- Where it has the account and the client does not, it authenticates RPC over TCP, the SMB session of a named pipe and RPC
+  inside the pipe. It does not do RPC over HTTP.
 
 Some services answer on a named pipe only. `PipeConnection` opens the SMB session, or uses one that is open:
 

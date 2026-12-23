@@ -275,7 +275,7 @@ The repository's `docs/gateway-and-wasm.md` describes the routes of Devolutions 
   gateway WebSocket to port 445.
 - A gateway that injects the account wants an authenticated client on every connection, the endpoint mapper's too: bind it
   with the account of that connection and use `epm::map_tcp_with`, not `epm::map_tcp`, which does not authenticate. The
-  gateway authenticates the SMB session of a named pipe, but not RPC inside the pipe.
+  gateway authenticates the SMB session of a named pipe, and RPC inside the pipe.
 - The gateway's KDC proxy compares the realm of a request with that of its token: give accounts as `user@REALM`, since the
   first request for a `DOMAIN\user` names the short domain.
 

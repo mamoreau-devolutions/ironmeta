@@ -48,11 +48,6 @@ internal static class LiveServer
         SecurityPackage package = SecurityPackage.Ntlm,
         params SyntaxId[] others)
     {
-        if (level != AuthLevel.None)
-        {
-            TestGateway.SkipInjection("the gateway authenticates the SMB session, not RPC in its named pipes");
-        }
-
         return PipeConnection.ConnectAsync(
             Host, pipe, syntax, OptionsFor(package) with { Bind = new BindConfig(others) { AuthLevel = level } });
     }
