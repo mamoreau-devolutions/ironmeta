@@ -261,6 +261,7 @@ public sealed class KdcLocatorTests
     /// <summary>Listens on one port of both protocols, which Windows may have reserved for one of them alone.</summary>
     internal static UdpClient Listen(TcpListener tcp)
     {
+        // It reserves hundreds of ports in a row, and gives them out one after the other.
         for (var attempt = 0; ; attempt++)
         {
             tcp.Start();
@@ -268,7 +269,7 @@ public sealed class KdcLocatorTests
             {
                 return new UdpClient((IPEndPoint)tcp.LocalEndpoint);
             }
-            catch (SocketException) when (attempt < 20)
+            catch (SocketException) when (attempt < 1000)
             {
                 tcp.Stop();
             }
