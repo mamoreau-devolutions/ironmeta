@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Formats.Asn1;
 using System.Net;
 using System.Net.Security;
@@ -257,7 +258,14 @@ public sealed class KdcProxyTests
         if (await Task.WhenAny(proxy.Requested, step).WaitAsync(s_patience) == step)
         {
             await step;
-            Assert.Fail("the step ended without the proxy");
+            var error = step is Task<SecurityContextException> failed ? await failed : null;
+
+            // Then its side of the connections is complete.
+            await proxy.StopAsync();
+            Assert.Fail(
+                $"the step ended without a request to the proxy: {error?.ToString() ?? "it succeeded"}{Environment.NewLine}"
+                + $"The proxy had {proxy.Connections} connections, of which these failed: "
+                + string.Join(Environment.NewLine, proxy.Failures));
         }
     }
 
@@ -356,17 +364,27 @@ public sealed class KdcProxyTests
 
         internal bool HasReceivedACookie { get; private set; }
 
+        internal int Connections { get; private set; }
+
+        /// <summary>How its connections ended, but for those that got an answer.</summary>
+        internal ConcurrentQueue<Exception> Failures { get; } = new();
+
         internal int Requests => _requests;
 
         internal Task Requested => _requested.Task;
 
         internal Uri Url => new($"{(_certificate is null ? "http" : "https")}://localhost:{((IPEndPoint)_listener.LocalEndpoint).Port}/KdcProxy/{Token}");
 
-        public async ValueTask DisposeAsync()
+        internal async Task StopAsync()
         {
             await _stopping.CancelAsync();
             _listener.Stop();
             await _running;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
             _stopping.Dispose();
             _certificate?.Dispose();
         }
@@ -378,7 +396,9 @@ public sealed class KdcProxyTests
             {
                 while (true)
                 {
-                    serving.Add(ServeAsync(await _listener.AcceptTcpClientAsync(_stopping.Token)));
+                    var connection = await _listener.AcceptTcpClientAsync(_stopping.Token);
+                    Connections++;
+                    serving.Add(ServeAsync(connection));
                 }
             }
             catch (OperationCanceledException)
@@ -437,6 +457,7 @@ public sealed class KdcProxyTests
                     or AuthenticationException)
                 {
                     // The client refused the certificate or left, or the test is over.
+                    Failures.Enqueue(exception);
                 }
             }
         }
