@@ -39,8 +39,13 @@ public static class ManagedSecurityContext
             throw new NotSupportedException("this is the portable library, not the SSPI of Windows");
         }
 
-        var account = AccountName.Of(
-            options.Credential ?? throw new ArgumentException("there is no credential", nameof(options)));
+        var credential = options.Credential ?? throw new ArgumentException("there is no credential", nameof(options));
+        if (kerberos.Certificate is not null)
+        {
+            return CreateClient(options, credential, kerberos, createKdcClient);
+        }
+
+        var account = AccountName.Of(credential);
         if (account.User.Length == 0)
         {
             throw new ArgumentException("the credential has no user name", nameof(options));
@@ -56,6 +61,27 @@ public static class ManagedSecurityContext
                 SecurityPackage.Kerberos => CreateKerberos(options, kerberos, createKdcClient),
                 _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
             },
+            isClient: true);
+    }
+
+    /// <summary>With a certificate, there is only Kerberos.</summary>
+    private static SecurityExchangeContext CreateClient(
+        ClientSecurityOptions options,
+        NetworkCredential credential,
+        KerberosClientOptions kerberosOptions,
+        Func<IKdcClient> createKdcClient)
+    {
+        _ = KerberosClient.GetAccount(credential, kerberosOptions.Certificate);
+        if (options.Package is not (SecurityPackage.Kerberos or SecurityPackage.Negotiate))
+        {
+            throw new NotSupportedException("only Kerberos can log on with a certificate");
+        }
+
+        var kerberos = CreateKerberos(options, kerberosOptions, createKdcClient);
+        return new SecurityExchangeContext(
+            options.Package == SecurityPackage.Kerberos
+                ? kerberos
+                : new SpnegoClient([new(KerberosFraming.MicrosoftOid, kerberos), new(KerberosFraming.Oid, kerberos)]),
             isClient: true);
     }
 

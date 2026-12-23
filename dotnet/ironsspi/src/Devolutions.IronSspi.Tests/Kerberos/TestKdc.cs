@@ -77,6 +77,9 @@ internal sealed class TestKdc : IKdcClient
     /// <summary>For the client of sspi-rs, whose requests differ in their details.</summary>
     internal bool IsForAnyClient { get; init; }
 
+    /// <summary>Answers to logons with a certificate; null when there are none.</summary>
+    internal PkinitKdc? Pkinit { get; init; }
+
     internal string? Workstation { get; private set; }
 
     public string GetRealm(string domain) => domain.Equals("EXAMPLE", StringComparison.OrdinalIgnoreCase)
@@ -162,19 +165,31 @@ internal sealed class TestKdc : IKdcClient
         }
 
         return type == KdcRequest.Authentication
-            ? LogOn(realm, client!, data, nonce)
+            ? LogOn(realm, client!, data, encodedBody, nonce)
             : Grant(realm, service, data, encodedBody, nonce);
     }
 
     private DateTimeOffset Now => DateTimeOffset.UtcNow + ClockOffset;
 
-    private byte[] LogOn(string realm, PrincipalName client, Dictionary<int, byte[]> data, uint nonce)
+    private byte[] LogOn(
+        string realm, PrincipalName client, Dictionary<int, byte[]> data, ReadOnlyMemory<byte> body, uint nonce)
     {
         Authentications++;
         Assert.Contains(PreAuthenticationData.PacRequest, data.Keys);
         if (!client.Components[0].Split('@')[0].Equals("alice", StringComparison.OrdinalIgnoreCase))
         {
             return Error(KerberosErrorCode.ClientUnknown);
+        }
+
+        if (Pkinit is not null && data.TryGetValue(PreAuthenticationData.PublicKeyRequest, out var signed))
+        {
+            if (Pkinit.Accept(signed, body, nonce, Now) is { } refusal)
+            {
+                return Error(refusal);
+            }
+
+            using var agreed = Pkinit.Answer(nonce, AccountKeyType, out var answer);
+            return Grant(agreed, [new(PreAuthenticationData.PublicKeyReply, answer)]);
         }
 
         using var key = AccountKeyType.DeriveKey(Peers.Password, Salt, default);
@@ -202,10 +217,15 @@ internal sealed class TestKdc : IKdcClient
             }
         }
 
-        using var session = KerberosKey.Generate(SessionKeyType);
-        var ticketGranting = PrincipalName.OfTicketGranting(realm);
-        var ticket = WriteTicket(realm, ticketGranting, _ticketGrantingKey, session);
-        return Reply(KdcReply.Authentication, 25, realm, ticketGranting, nonce, ticket, session, key, 3);
+        return Grant(key, []);
+
+        byte[] Grant(KerberosKey key, PreAuthenticationData[] data)
+        {
+            using var session = KerberosKey.Generate(SessionKeyType);
+            var ticketGranting = PrincipalName.OfTicketGranting(realm);
+            var ticket = WriteTicket(realm, ticketGranting, _ticketGrantingKey, session);
+            return Reply(KdcReply.Authentication, 25, realm, ticketGranting, nonce, ticket, session, key, 3, data);
+        }
     }
 
     private byte[] Grant(
@@ -307,7 +327,8 @@ internal sealed class TestKdc : IKdcClient
         byte[] ticket,
         KerberosKey session,
         KerberosKey key,
-        int usage)
+        int usage,
+        params PreAuthenticationData[] data)
     {
         var part = KerberosAsn.Write(partType, writer =>
         {
@@ -331,6 +352,11 @@ internal sealed class TestKdc : IKdcClient
         {
             writer.WriteInteger(0, 5);
             writer.WriteInteger(1, type);
+            if (data.Length != 0)
+            {
+                PreAuthenticationData.Write(writer, 2, data);
+            }
+
             writer.WriteText(3, Realm);
             new PrincipalName(PrincipalName.Principal, ["alice"]).Write(writer, 4);
             writer.WriteField(5, () => writer.WriteEncodedValue(ticket));
@@ -383,7 +409,8 @@ internal sealed class TestKdc : IKdcClient
         var methods = new AsnWriter(AsnEncodingRules.DER);
         using (methods.PushSequence())
         {
-            foreach (var (type, value) in new[] { (2, []), (16, []), (19, info.Encode()) })
+            var freshness = Pkinit?.FreshnessToken is { } token ? new[] { (150, token) } : [];
+            foreach (var (type, value) in new[] { (2, []), (16, []), (19, info.Encode()) }.Concat(freshness))
             {
                 using (methods.PushSequence())
                 {

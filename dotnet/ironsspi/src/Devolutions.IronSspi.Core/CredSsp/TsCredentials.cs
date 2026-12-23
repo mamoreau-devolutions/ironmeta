@@ -7,7 +7,9 @@ using Devolutions.IronSspi.Kerberos;
 
 namespace Devolutions.IronSspi.CredSsp;
 
-/// <summary>What the client gives to the server at the end (MS-CSSP 2.2.1.2): an account with its password.</summary>
+/// <summary>
+/// What the client gives to the server at the end (MS-CSSP 2.2.1.2): an account with its password, or a smart card.
+/// </summary>
 internal static class TsCredentials
 {
     private const uint Password = 1;
@@ -43,6 +45,48 @@ internal static class TsCredentials
         CryptographicOperations.ZeroMemory(password);
         CryptographicOperations.ZeroMemory(fields);
         return encoded;
+    }
+
+    /// <summary>The caller clears the result (<c>TSSmartCardCreds</c>, MS-CSSP 2.2.1.2.2).</summary>
+    internal static byte[] EncodeSmartCard(SmartCardCredential card)
+    {
+        var pin = Utf16.GetBytes(card.Pin);
+        var names = new[] { card.CardName, card.ReaderName, card.ContainerName, card.ProviderName, card.UserName, card.Domain };
+        var fields = Write(
+            pin.Length + names.Sum(static name => ((name?.Length ?? 0) * sizeof(char)) + Overhead),
+            writer =>
+            {
+                writer.WriteOctets(0, pin);
+                writer.WriteField(1, () =>
+                {
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteInteger(0, card.KeySpec);
+                        WriteName(writer, 1, card.CardName);
+                        WriteName(writer, 2, card.ReaderName);
+                        WriteName(writer, 3, card.ContainerName);
+                        WriteName(writer, 4, card.ProviderName);
+                    }
+                });
+                WriteName(writer, 2, card.UserName);
+                WriteName(writer, 3, card.Domain);
+            });
+        var encoded = Write(fields.Length, writer =>
+        {
+            writer.WriteInteger(0, SmartCard);
+            writer.WriteOctets(1, fields);
+        });
+        CryptographicOperations.ZeroMemory(pin);
+        CryptographicOperations.ZeroMemory(fields);
+        return encoded;
+
+        static void WriteName(AsnWriter writer, int tag, string? name)
+        {
+            if (name is not null)
+            {
+                writer.WriteOctets(tag, Utf16.GetBytes(name));
+            }
+        }
     }
 
     /// <returns>The account; null when it has neither a name nor a password.</returns>

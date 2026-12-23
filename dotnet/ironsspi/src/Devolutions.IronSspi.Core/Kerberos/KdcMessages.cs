@@ -112,6 +112,9 @@ internal static class KdcRequest
     internal static PreAuthenticationData PacOptions { get; } = new(
         PreAuthenticationData.PacOptions, KerberosAsn.Write(static writer => writer.WriteFlags(0, 0x40000000)));
 
+    /// <summary>Asks for a <see cref="PreAuthenticationData.Freshness"/>.</summary>
+    internal static PreAuthenticationData FreshnessRequest { get; } = new(PreAuthenticationData.Freshness, []);
+
     /// <summary>The time, encrypted with the key of the password (RFC 4120 5.2.7.2).</summary>
     internal static PreAuthenticationData EncryptTimestamp(KerberosKey key, DateTimeOffset now)
     {
@@ -363,6 +366,7 @@ internal static class KerberosErrorCode
     internal const int Policy = 12;
     internal const int BadOption = 13;
     internal const int EncryptionTypeUnsupported = 14;
+    internal const int PreAuthenticationTypeUnsupported = 16;
     internal const int ClientRevoked = 18;
     internal const int ServiceRevoked = 19;
     internal const int KeyExpired = 23;
@@ -385,5 +389,23 @@ internal static class KerberosErrorCode
     internal const int ResponseTooBig = 52;
 
     internal const int Generic = 60;
+
+    // Those of PKINIT (RFC 4556 3.2.2), on the certificate of the client.
+    internal const int ClientNotTrusted = 62;
+    internal const int InvalidSignature = 64;
+
+    /// <summary>The KDC wants another curve, or a prime field, for the key agreement.</summary>
+    internal const int KeyParametersNotAccepted = 65;
+
     internal const int WrongRealm = 68;
+    internal const int CertificateNotVerified = 70;
+    internal const int CertificateInvalid = 71;
+    internal const int CertificateRevoked = 72;
+    internal const int RevocationUnknown = 73;
+    internal const int RevocationUnavailable = 74;
+    internal const int ClientNameMismatch = 75;
+    internal const int WrongKeyPurpose = 77;
+    internal const int CertificateDigestNotAccepted = 78;
+    internal const int ChecksumMissing = 79;
+    internal const int SignedDigestNotAccepted = 80;
 }

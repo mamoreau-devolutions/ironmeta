@@ -48,7 +48,7 @@ public sealed class IronSspiSecurityContextFactory : ISecurityContextFactory
         ManagedSecurityContext.CheckTargetName(options);
         if (options.ResolveBackend() == SecurityBackend.System)
         {
-            return kerberos.UserToUser || kerberos.Forwardable
+            return kerberos.UserToUser || kerberos.Forwardable || kerberos.Certificate is not null
                 ? throw new NotSupportedException("the SSPI of Windows does not take the options for Kerberos")
                 : CreateSystem(options);
         }

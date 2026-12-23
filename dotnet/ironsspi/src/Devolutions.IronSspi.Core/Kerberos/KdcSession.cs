@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos.Pkinit;
 using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Kerberos;
@@ -14,7 +15,9 @@ internal sealed record KerberosCredentials(
 }
 
 /// <summary>The exchanges of one account with the KDCs (RFC 4120 3.1 and 3.3), for its tickets.</summary>
-/// <param name="account">The account with its password, whose realm is its domain or what follows its <c>@</c>.</param>
+/// <param name="account">
+/// The account with its password, if it has one, whose realm is its domain or what follows its <c>@</c>.
+/// </param>
 /// <param name="kdc">Disposed with this.</param>
 internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : IDisposable
 {
@@ -39,12 +42,17 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     /// </summary>
     internal bool IsForwardable { get; init; }
 
+    /// <summary>What the account logs on with instead of the password; null for the password.</summary>
+    internal PkinitCredential? Certificate { get; init; }
+
     /// <summary>The time as the KDC has it.</summary>
     internal DateTimeOffset Now => Clock.GetUtcNow() + _clockOffset;
 
     public void Dispose() => kdc.Dispose();
 
-    /// <summary>The AS exchange: a ticket to ask the KDC of the user's realm for others, with the password.</summary>
+    /// <summary>
+    /// The AS exchange: a ticket to ask the KDC of the user's realm for others, with the password or the certificate.
+    /// </summary>
     internal async ValueTask<KerberosCredentials> LogOnAsync(CancellationToken cancellationToken)
     {
         var realm = _domain.Length == 0 ? string.Empty : kdc.GetRealm(_domain);
@@ -53,6 +61,13 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             throw SspiError.NoAuthority("the account has no domain, which Kerberos needs to find its KDC");
         }
 
+        return Certificate is null
+            ? await LogOnAsync(realm, cancellationToken).ConfigureAwait(false)
+            : await LogOnAsync(realm, Certificate, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<KerberosCredentials> LogOnAsync(string realm, CancellationToken cancellationToken)
+    {
         KerberosKey? key = null;
         try
         {
@@ -61,21 +76,10 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             while (true)
             {
                 var nonce = CreateNonce();
-                var body = new KdcRequestBody
-                {
-                    Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize | KdcRequestBody.RenewableOk
-                        | (IsForwardable ? KdcRequestBody.Forwardable : 0),
-                    Client = _client,
-                    Realm = realm,
-                    Service = PrincipalName.OfTicketGranting(realm),
-                    Till = Now + s_lifetime,
-                    Nonce = nonce,
-                    Workstation = Workstation,
-                };
                 var request = KdcRequest.Encode(
                     KdcRequest.Authentication,
                     key is null ? [KdcRequest.PacRequest] : [KdcRequest.EncryptTimestamp(key, Now), KdcRequest.PacRequest],
-                    body.Encode());
+                    CreateLogOnBody(realm, nonce));
                 var message = await kdc.SendAsync(realm, true, request, cancellationToken).ConfigureAwait(false);
                 if (KerberosAsn.GetMessageType(message.Span) != KerberosError.MessageType)
                 {
@@ -105,6 +109,72 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
         }
     }
 
+    /// <summary>The AS exchange with PKINIT (RFC 4556).</summary>
+    private async ValueTask<KerberosCredentials> LogOnAsync(
+        string realm, PkinitCredential certificate, CancellationToken cancellationToken)
+    {
+        using var exchange = new PkinitExchange(certificate);
+        byte[]? freshness = null;
+        var isSigned = false;
+        var isAdjusted = false;
+        while (true)
+        {
+            // The first request is only for what the KDC wants to be signed with the next one, if anything (RFC 8070).
+            var nonce = CreateNonce();
+            var body = CreateLogOnBody(realm, nonce);
+            var proof = isSigned ? exchange.CreateRequest(body, nonce, Now, freshness) : KdcRequest.FreshnessRequest;
+            var request = KdcRequest.Encode(KdcRequest.Authentication, [proof, KdcRequest.PacRequest], body);
+            var message = await kdc.SendAsync(realm, true, request, cancellationToken).ConfigureAwait(false);
+            if (KerberosAsn.GetMessageType(message.Span) != KerberosError.MessageType)
+            {
+                if (isSigned)
+                {
+                    return ReadLogOn(KdcReply.Decode(message, KdcReply.Authentication), exchange, realm, nonce);
+                }
+
+                // The KDC gives the ticket to anyone, encrypted with the key of a password.
+                isSigned = true;
+                continue;
+            }
+
+            var error = KerberosError.Decode(message);
+            switch (error.Code)
+            {
+                case KerberosErrorCode.TimeSkew when !isAdjusted:
+                    isAdjusted = true;
+                    _clockOffset = error.ServerTime - Clock.GetUtcNow();
+                    break;
+                case KerberosErrorCode.PreAuthenticationRequired when !isSigned:
+                    freshness = error.Data is null
+                        ? null
+                        : Find(PreAuthenticationData.Decode(error.Data), PreAuthenticationData.Freshness);
+                    isSigned = true;
+                    break;
+
+                // What Windows Server 2016 says to the first request.
+                case KerberosErrorCode.EncryptionTypeUnsupported when !isSigned:
+                    isSigned = true;
+                    break;
+                case KerberosErrorCode.KeyParametersNotAccepted when exchange.TryNextCurve():
+                    break;
+                default:
+                    throw SspiError.OfCertificateLogOn(error.Code);
+            }
+        }
+    }
+
+    private byte[] CreateLogOnBody(string realm, uint nonce) => new KdcRequestBody
+    {
+        Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize | KdcRequestBody.RenewableOk
+            | (IsForwardable ? KdcRequestBody.Forwardable : 0),
+        Client = _client,
+        Realm = realm,
+        Service = PrincipalName.OfTicketGranting(realm),
+        Till = Now + s_lifetime,
+        Nonce = nonce,
+        Workstation = Workstation,
+    }.Encode();
+
     /// <summary>The key of the password, of the first type in the KDC's list that is supported.</summary>
     private (KerberosKey Key, string Salt) ChooseKey(byte[]? data, string realm)
     {
@@ -127,13 +197,17 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
         throw SspiError.NoCommonEncryption("the account has no AES key, the only kind that is supported");
     }
 
-    private static List<EncryptionTypeInfo>? FindKeyInfo(List<PreAuthenticationData> data)
+    private static List<EncryptionTypeInfo>? FindKeyInfo(List<PreAuthenticationData> data) =>
+        Find(data, PreAuthenticationData.EncryptionTypeInfo) is { } value ? EncryptionTypeInfo.Decode(value) : null;
+
+    /// <summary>The first of the type; null when there is none.</summary>
+    private static byte[]? Find(List<PreAuthenticationData> data, int type)
     {
         foreach (var item in data)
         {
-            if (item.Type == PreAuthenticationData.EncryptionTypeInfo)
+            if (item.Type == type)
             {
-                return EncryptionTypeInfo.Decode(item.Value);
+                return item.Value;
             }
         }
 
@@ -166,19 +240,37 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                 throw SspiError.LogonDenied("the password is most likely wrong: it does not decrypt the ticket of the user");
             }
 
-            var credentials = ReadPart(reply, clear, nonce);
-            if (reply.Ticket.Service.TicketGrantingRealm is null)
-            {
-                credentials.Dispose();
-                throw SspiError.InvalidToken("the KDC sent a ticket for something else than was asked for");
-            }
-
-            return credentials;
+            return ReadGranting(reply, clear, nonce);
         }
         finally
         {
             other?.Dispose();
         }
+    }
+
+    /// <summary>Checks that the KDC is one, and reads its reply with the key that both agreed on.</summary>
+    private KerberosCredentials ReadLogOn(KdcReply reply, PkinitExchange exchange, string realm, uint nonce)
+    {
+        var type = EncryptionType.Find(reply.Part.EncryptionType)
+            ?? throw SspiError.NoCommonEncryption("the KDC answered with an encryption type that is not supported");
+        var answer = Find(reply.Data, PreAuthenticationData.PublicKeyReply)
+            ?? throw SspiError.UntrustedKdc("the KDC did not answer to the certificate");
+
+        // Not the time of the KDC, which anyone could have told: a certificate that has expired would be valid again.
+        using var key = exchange.ReadReply(answer, type, realm, nonce, Clock.GetUtcNow());
+        return ReadGranting(reply, reply.Part.Decrypt(key, KeyUsage.AuthenticationReply), nonce);
+    }
+
+    private static KerberosCredentials ReadGranting(KdcReply reply, byte[] clear, uint nonce)
+    {
+        var credentials = ReadPart(reply, clear, nonce);
+        if (reply.Ticket.Service.TicketGrantingRealm is null)
+        {
+            credentials.Dispose();
+            throw SspiError.InvalidToken("the KDC sent a ticket for something else than was asked for");
+        }
+
+        return credentials;
     }
 
     /// <summary>The TGS exchange: a ticket for the service, from the KDC of its realm.</summary>

@@ -1,6 +1,7 @@
 using System.Net;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.CredSsp;
 using Devolutions.IronSspi.Kerberos;
 using Devolutions.IronSspi.Tests.KdcServer;
 using Devolutions.IronSspi.Tests.Kerberos;
@@ -84,6 +85,32 @@ public sealed class CredSspStreamTests
 
         static ISecurityContextFactory Factory(bool isOurs) =>
             isOurs ? IronSspiSecurityContextFactory.Instance : SspiSecurityContextFactory.Instance;
+    }
+
+    /// <summary>The whole logon with a card. Our server has no use for it, and refuses it.</summary>
+    [Fact]
+    public async Task LogsOnWithACertificateAndGivesTheCard()
+    {
+        await using var listener = new KdcListener(new TestKdc { Pkinit = new PkinitKdc(TestPki.Kdc, TestPki.User) });
+        using var tls = await TlsPair.CreateAsync();
+        using var initiator = IronSspiSecurityContextFactory.Instance.CreateClient(
+            new ClientSecurityOptions
+            {
+                Credential = new NetworkCredential(string.Empty, string.Empty),
+                TargetName = TestKdc.ServiceName,
+                KdcUrl = listener.Url,
+            },
+            new KerberosClientOptions { Certificate = TestPki.User, KdcAuthorities = [TestPki.Authority] });
+        using var acceptor = IronSspiSecurityContextFactory.Instance.CreateServer(
+            new ServerSecurityOptions { Accounts = [], KerberosKey = TestKdc.Service });
+        var server = CredSspStream.AuthenticateAsServerAsync(tls.Server, acceptor);
+        await CredSspStream.AuthenticateAsClientWithSmartCardAsync(
+            tls.Client, initiator, new SmartCardCredential { Pin = "1234" }).WaitAsync(s_limit);
+
+        var refused = await Assert.ThrowsAsync<SecurityContextException>(() => server.WaitAsync(s_limit));
+
+        Assert.Equal(SecurityError.Other, refused.Error);
+        Assert.Equal("alice@EXAMPLE.COM", acceptor.ClientName);
     }
 
     /// <summary>As in the Restricted Admin mode.</summary>

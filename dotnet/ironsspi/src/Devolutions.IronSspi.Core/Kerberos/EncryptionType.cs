@@ -121,6 +121,24 @@ internal sealed class EncryptionType
         }
     }
 
+    /// <summary>The key of a secret that both sides agreed on (<c>octetstring2key</c>, RFC 4556 3.2.3.1).</summary>
+    internal KerberosKey DeriveAgreedKey(ReadOnlySpan<byte> secret)
+    {
+        var key = new byte[KeyLength];
+        Span<byte> block = stackalloc byte[SHA1.HashSizeInBytes];
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        for (var (offset, count) = (0, (byte)0); offset < key.Length; offset += block.Length, count++)
+        {
+            hash.AppendData([count]);
+            hash.AppendData(secret);
+            _ = hash.GetHashAndReset(block);
+            block[..Math.Min(block.Length, key.Length - offset)].CopyTo(key.AsSpan(offset));
+        }
+
+        CryptographicOperations.ZeroMemory(block);
+        return new KerberosKey(this, key);
+    }
+
     internal byte[] DeriveChecksumKey(ReadOnlySpan<byte> key, int usage) =>
         Derive(key, usage, ChecksumPurpose, _macKeyLength);
 

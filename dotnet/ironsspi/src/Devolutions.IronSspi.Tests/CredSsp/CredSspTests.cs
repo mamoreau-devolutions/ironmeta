@@ -41,6 +41,20 @@ public sealed class CredSspTests
         byte[] Hash(string magic) => SHA256.HashData([.. Encoding.ASCII.GetBytes(magic), .. nonce, .. s_publicKey]);
     }
 
+    [Fact]
+    public async Task GivesASmartCardInstead()
+    {
+        var card = new SmartCardCredential { Pin = "1234", ReaderName = "reader" };
+        var client = CredSspClient.ForSmartCard(new OpenContext(), s_publicKey, card);
+        var nonce = TsRequest.Decode((await client.StepAsync(default)).Token).Nonce!;
+        byte[] proof =
+            SHA256.HashData([.. Encoding.ASCII.GetBytes("CredSSP Server-To-Client Binding Hash\0"), .. nonce, .. s_publicKey]);
+        var last = await client.StepAsync(new TsRequest { PublicKeyProof = proof }.Encode());
+
+        Assert.True(last.IsComplete);
+        Assert.Equal(TsCredentials.EncodeSmartCard(card), TsRequest.Decode(last.Token).AuthInfo);
+    }
+
     /// <summary>Each side has a session of its own with someone in between, who passes everything on.</summary>
     [Theory]
     [InlineData(SecurityPackage.Ntlm)]

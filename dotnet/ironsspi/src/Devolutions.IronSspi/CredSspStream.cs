@@ -41,6 +41,25 @@ public static class CredSspStream
     {
         ArgumentNullException.ThrowIfNull(tls);
         var client = new CredSspClient(security, GetPublicKey(tls, isServer: false), delegated);
+        await RunAsync(tls, client, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The same with <see cref="CredSspClient.ForSmartCard"/>, which gives the server a smart card instead of an
+    /// account.
+    /// </summary>
+    /// <inheritdoc cref="AuthenticateAsClientAsync"/>
+    /// <param name="card">Where the server finds the key of the user.</param>
+    public static async Task AuthenticateAsClientWithSmartCardAsync(
+        SslStream tls, ISecurityContext security, SmartCardCredential card, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(tls);
+        var client = CredSspClient.ForSmartCard(security, GetPublicKey(tls, isServer: false), card);
+        await RunAsync(tls, client, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task RunAsync(SslStream tls, CredSspClient client, CancellationToken cancellationToken)
+    {
         var step = await client.StepAsync(default, cancellationToken).ConfigureAwait(false);
         await WriteAsync(tls, step.Token, cancellationToken).ConfigureAwait(false);
         while (!step.IsComplete)

@@ -19,13 +19,21 @@ internal static class SspiError
     private const uint KdcInvalidRequestStatus = 0x80090340;
     private const uint MutualAuthenticationFailedStatus = 0x80090363;
     private const uint BadBindingsStatus = 0x80090346;
+    private const uint CertificateRefusedStatus = 0x80090354;
+    private const uint CertificateRevokedStatus = 0x80090351;
+    private const uint CertificateNameMismatchStatus = 0x8009033D;
+    private const uint UntrustedKdcStatus = 0x80090359;
     private const uint DowngradeDetectedStatus = 0x80090350;
 
     internal static SecurityContextException InvalidToken(string message, Exception? innerException = null) =>
         new(SecurityError.InvalidToken, message, InvalidTokenStatus, innerException);
 
-    internal static SecurityContextException LogonDenied(string message) =>
-        new(SecurityError.LogonDenied, message, LogonDeniedStatus);
+    internal static SecurityContextException LogonDenied(string message, Exception? innerException = null) =>
+        new(SecurityError.LogonDenied, message, LogonDeniedStatus, innerException);
+
+    /// <summary>Whoever answered did not prove that it is the KDC.</summary>
+    internal static SecurityContextException UntrustedKdc(string message, Exception? innerException = null) =>
+        new(SecurityError.Other, message, UntrustedKdcStatus, innerException);
 
     internal static SecurityContextException MessageAltered(string message) =>
         new(SecurityError.MessageAltered, message, MessageAlteredStatus);
@@ -82,6 +90,16 @@ internal static class SspiError
         return new SecurityContextException(error, $"{message} (Kerberos error {code})", status);
     }
 
+    /// <summary>The same, when there was a certificate and no password.</summary>
+    internal static SecurityContextException OfCertificateLogOn(int code) => code switch
+    {
+        KerberosErrorCode.PreAuthenticationFailed or KerberosErrorCode.PreAuthenticationRequired => new(
+            SecurityError.LogonDenied,
+            $"the KDC does not accept the certificate (Kerberos error {code})",
+            CertificateRefusedStatus),
+        _ => OfKerberos(code),
+    };
+
     private static (SecurityError Error, string Message, uint Status) Describe(int code) => code switch
     {
         KerberosErrorCode.ClientExpired => Refuse(SecurityError.LogonDenied, "the account has expired"),
@@ -106,6 +124,24 @@ internal static class SspiError
             Refuse(SecurityError.UnknownTarget, "the server does not have the key of the service"),
         KerberosErrorCode.TimeSkew =>
             Refuse(SecurityError.TimeSkew, "the clocks of the two sides are too far apart", TimeSkewStatus),
+        KerberosErrorCode.PreAuthenticationTypeUnsupported =>
+            Refuse(SecurityError.Other, "the KDC has no way to log on with a certificate", UnsupportedStatus),
+        KerberosErrorCode.ClientNotTrusted or KerberosErrorCode.CertificateNotVerified => Refuse(
+            SecurityError.LogonDenied, "the KDC does not trust who issued the certificate", CertificateRefusedStatus),
+        KerberosErrorCode.CertificateRevoked =>
+            Refuse(SecurityError.LogonDenied, "the certificate was revoked", CertificateRevokedStatus),
+        KerberosErrorCode.RevocationUnknown or KerberosErrorCode.RevocationUnavailable => Refuse(
+            SecurityError.LogonDenied, "the KDC cannot tell whether the certificate was revoked", CertificateRefusedStatus),
+        KerberosErrorCode.ClientNameMismatch =>
+            Refuse(SecurityError.LogonDenied, "the certificate is not one of the account", CertificateNameMismatchStatus),
+        KerberosErrorCode.WrongKeyPurpose =>
+            Refuse(SecurityError.LogonDenied, "the certificate is not for logging on", CertificateRefusedStatus),
+        KerberosErrorCode.KeyParametersNotAccepted => Refuse(
+            SecurityError.Other, "the KDC accepts no key agreement on an elliptic curve", NoCommonEncryptionStatus),
+        KerberosErrorCode.CertificateInvalid or KerberosErrorCode.InvalidSignature
+            or KerberosErrorCode.CertificateDigestNotAccepted or KerberosErrorCode.SignedDigestNotAccepted
+            or KerberosErrorCode.ChecksumMissing =>
+            Refuse(SecurityError.LogonDenied, "the KDC does not accept the certificate or its signature", CertificateRefusedStatus),
         KerberosErrorCode.WrongRealm =>
             Refuse(SecurityError.NoAuthority, "the KDC is not one of the realm of the account", NoAuthorityStatus),
         _ => Refuse(SecurityError.Other, "the KDC or the server refused the request", InternalErrorStatus),

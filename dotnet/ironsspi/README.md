@@ -36,10 +36,11 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | --- | --- | --- |
 | NTLM: NTLMv2, MIC, channel binding, signing, encryption | done | done, for the accounts that it is given |
 | Negotiate (SPNEGO) with NTLM | done | done |
-| Kerberos, alone and in Negotiate | done, with a password | done, with the key of the service |
+| Kerberos, alone and in Negotiate | done, with a password or a certificate | done, with the key of the service |
 | User-to-user Kerberos | done | done, with the account of the service and its KDC |
 | CredSSP, with a password or no account | done | done |
-| PKINIT (smart cards), PKU2U | planned | planned |
+| CredSSP, with a smart card | done | refused |
+| PKU2U | planned | planned |
 
 What is not there is a `NotSupportedException` when the context is created, such as delegation with the port.
 
@@ -58,12 +59,12 @@ A login with NTLM through Windows may fail with `InvalidToken` when the same pro
 during its first step. The contexts here keep out of each other's way, but cannot do so for another library, such as
 `NegotiateAuthentication`, which has the same user at the same time.
 
-A login through Windows fails when it does not get what was asked for: signing, encryption, the order of the messages and, but for
-NTLM, the proof of the server's identity. Delegation is the domain's to give: `ISecurityContext.IsDelegated` tells whether the
-server got it.
+A login through Windows fails when it does not get what was asked for: signing, encryption, the order of the messages and, but
+for NTLM, the proof of the server's identity. Delegation is the domain's to give: `ISecurityContext.IsDelegated` tells whether
+the server got it.
 
-Neither ever takes over from the other. A server is always the port. Together with the DNS lookups on Windows (`dnsapi.dll`), this
-is all that calls native code directly.
+Neither ever takes over from the other. A server is always the port. Together with the DNS lookups on Windows (`dnsapi.dll`),
+this is all that calls native code directly.
 
 ## Kerberos
 
@@ -71,29 +72,29 @@ is all that calls native code directly.
   `https://` for a KDC proxy (MS-KKDCP). A reply that does not come over UDP is asked for again over TCP. The URL is for the
   user's own realm only. Without one, and for the realms of others, it is looked up as sspi-rs does: the variable
   `SSPI_KDC_URL_<REALM>`, then `SSPI_KDC_URL`; the KDCs that `ksetup` wrote to the registry on Windows, or `krb5.conf` elsewhere
-  (`KRB5_CONFIG` names other files); then the `_kerberos._tcp` and `_kerberos._udp` records of DNS. When one does not answer, the
-  next one is asked.
+  (`KRB5_CONFIG` names other files); then the `_kerberos._tcp` and `_kerberos._udp` records of DNS. When one does not answer,
+  the next one is asked.
 - **The realm** is the domain of the account, or what follows the `@` of its name, unless `[domain_realm]` of `krb5.conf` has
   another for it.
-- **Names** are in UTF-8 and have no case, as in Windows (MS-KILE 3.1.5.7). Their capitals, which the realm of an account gets, are
-  those of Windows on every machine.
+- **Names** are in UTF-8 and have no case, as in Windows (MS-KILE 3.1.5.7). Their capitals, which the realm of an account gets,
+  are those of Windows on every machine.
 - **Encryption**: AES-128 and AES-256, with HMAC-SHA-1 (RFC 3962), and with HMAC-SHA-2 (RFC 8009), which sspi-rs does not have.
   There is no RC4 and no DES: an account or a service that has nothing else is refused.
 - **Negotiate** offers Kerberos, then NTLM. It leaves Kerberos out for a target that is an address, for a password that is an NT
-  hash, and when there is no KDC, the KDC does not know the account or the service, or its clock is too far off. A wrong password is
-  final, so that one attempt does not count twice.
-- Each context gets its own tickets: there is no cache. The user's own realm must be the one that is given: a KDC that refers the
-  *user* to another realm is not followed, as in sspi-rs. Referrals to the realm of the *service* are, up to ten.
-- **A server** needs no KDC. It takes the tickets that `ServerSecurityOptions.KerberosKey` decrypts, for clocks that are at most five
-  minutes apart, each authenticator once: the whole process remembers them. The keys of the password are derived when the first
-  ticket needs one. `KerberosServerOptions.MaxClockSkew` allows more or less than the five minutes.
-- **User-to-user** (`KerberosClientOptions.UserToUser`, `KerberosServerOptions.AcceptUserToUser`) is for a service that runs as a
-  user, as Remote Desktop has it: the client asks for the ticket of the server's own account first, and gets one for its session
-  key. The server then does ask its KDC, with the account of its key, once for each such client. It works with Windows in both
-  directions. In the DCE style only the port and sspi-rs know it: Windows' client brings an ordinary ticket then, and its server
-  refuses the request.
-- **Delegation** is as far as in sspi-rs: `KerberosClientOptions.Forwardable` asks the KDC for tickets that could be forwarded, but
-  nothing forwards them. Only Windows' own SSPI delegates.
+  hash, and when there is no KDC, the KDC does not know the account or the service, or its clock is too far off. A wrong
+  password is final, so that one attempt does not count twice.
+- Each context gets its own tickets: there is no cache. The user's own realm must be the one that is given: a KDC that refers
+  the *user* to another realm is not followed, as in sspi-rs. Referrals to the realm of the *service* are, up to ten.
+- **A server** needs no KDC. It takes the tickets that `ServerSecurityOptions.KerberosKey` decrypts, for clocks that are at most
+  five minutes apart, each authenticator once: the whole process remembers them. The keys of the password are derived when the
+  first ticket needs one. `KerberosServerOptions.MaxClockSkew` allows more or less than the five minutes.
+- **User-to-user** (`KerberosClientOptions.UserToUser`, `KerberosServerOptions.AcceptUserToUser`) is for a service that runs as
+  a user, as Remote Desktop has it: the client asks for the ticket of the server's own account first, and gets one for its
+  session key. The server then does ask its KDC, with the account of its key, once for each such client. It works with Windows
+  in both directions. In the DCE style only the port and sspi-rs know it: Windows' client brings an ordinary ticket then, and
+  its server refuses the request.
+- **Delegation** is as far as in sspi-rs: `KerberosClientOptions.Forwardable` asks the KDC for tickets that could be forwarded,
+  but nothing forwards them. Only Windows' own SSPI delegates.
 
 These options are not in the shared `ISecurityContextFactory`, so they are arguments of `IronSspiSecurityContextFactory`'s own
 overloads:
@@ -102,6 +103,37 @@ overloads:
 using var client = IronSspiSecurityContextFactory.Instance.CreateClient(
     options, new KerberosClientOptions { UserToUser = true });
 ```
+
+## Certificates and smart cards
+
+`KerberosClientOptions.Certificate` logs the user on with a certificate instead of a password (PKINIT, RFC 4556 and MS-PKCA),
+alone or in Negotiate, which has no NTLM then:
+
+```csharp
+using var client = IronSspiSecurityContextFactory.Instance.CreateClient(
+    new ClientSecurityOptions
+    {
+        Package = SecurityPackage.Negotiate,
+        Credential = new NetworkCredential("", ""), // The account is that of the certificate.
+        TargetName = "ldap/dc.example.com",
+    },
+    new KerberosClientOptions { Certificate = certificate });
+```
+
+- **The key** only signs, and .NET does that: it may be in a file, or on a smart card, whose certificate is in the user's store
+  on Windows. Windows asks for the PIN then, unless the caller has set it on the key (`CngKey.SetProperty` with `SmartCardPin`).
+  Keys are for RSA or for ECDSA on P-256, P-384 and P-521.
+- **The account** is the user principal name of the certificate, unless `Credential` names one. A password beside a certificate
+  is an `ArgumentException`.
+- **The KDC** has to prove that it is one. Its certificate must lead to a root that the system trusts, or to one of
+  `KdcAuthorities` if there are any, and to nothing else then. It must be for a KDC and name the realm, as those of the
+  "Kerberos Authentication" template do. A certificate for any server, which older templates give to domain controllers, is
+  accepted when it has the name of the KDC: that is `KdcHostName`, or the host of a `KdcUrl` which is not a KDC proxy. Whether a
+  certificate was revoked is not checked, and nothing is downloaded: the client may have no network before it has logged on.
+- **The key agreement** is on an elliptic curve (RFC 5349): P-256, then P-384 and P-521 for a KDC that wants more, whichever key
+  the certificate has. A KDC without them, before Windows Server 2008 R2, cannot be used: .NET has no Diffie-Hellman in finite
+  fields. The signatures are with SHA-256, or longer for longer keys; SHA-1 is only accepted from the KDC. This was tried with
+  Windows Server 2025, with certificates for RSA and for P-256.
 
 ## CredSSP
 
@@ -117,22 +149,24 @@ await CredSspStream.AuthenticateAsClientAsync(tls, security, account, cancellati
 var authorization = await CredSspStream.ReadAuthorizationAsync(tls, cancellationToken);
 ```
 
-- `CredSspClient` and `CredSspServer` are the same without I/O, for a protocol that carries the messages in another way, as WinRM
-  does. `CredSspMessage` tells where a message ends.
-- The versions are 5 and 6, whose proof of the public key is a hash with a random number of the client (CVE-2018-0886). A peer with
-  an older one, a Windows without the updates of 2018, is refused.
+- `CredSspClient` and `CredSspServer` are the same without I/O, for a protocol that carries the messages in another way, as
+  WinRM does. `CredSspMessage` tells where a message ends.
+- The versions are 5 and 6, whose proof of the public key is a hash with a random number of the client (CVE-2018-0886). A peer
+  with an older one, a Windows without the updates of 2018, is refused.
 - The server gets the account that the client passes for that, which need not be that of the authentication, or none (Restricted
   Admin). An NT hash is refused there, as the server would take it for the password.
 - A server that refuses the client says why with an `NTSTATUS`, as Windows does; `SecurityContextException.Status` has it on the
   client's side. A wrong password and an unknown user look the same.
 - The limit for the time is the caller's, with the `CancellationToken`.
-- Smart cards as the credentials come with PKINIT. Those of Remote Credential Guard are refused.
+- `AuthenticateAsClientWithSmartCardAsync` gives the server a smart card instead (`SmartCardCredential`): its PIN, and the names
+  under which the server's Windows finds the key. The authentication before that is one with the certificate of the card. A
+  server of the port has no use for it, and refuses it, as it does the credentials of Remote Credential Guard.
 
 ## The KDC
 
-`KeyDistributionCenter` answers the requests of the users with their passwords, and gives them tickets for the services that it is
-configured with. It takes a message and returns the answer, also in the envelope of a KDC proxy: the caller brings the network. It
-is no domain controller: it has AES with HMAC-SHA-1 only, one realm, tickets of an hour, and no groups in them.
+`KeyDistributionCenter` answers the requests of the users with their passwords, and gives them tickets for the services that it
+is configured with. It takes a message and returns the answer, also in the envelope of a KDC proxy: the caller brings the
+network. It is no domain controller: it has AES with HMAC-SHA-1 only, one realm, tickets of an hour, and no groups in them.
 
 Not decided yet:
 
@@ -147,25 +181,29 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
 - The KDC knows a user by the whole name in the request, tells errors in words of its own instead of repeating the request, and
   says nothing of how to make the key of a user that it does not know. It checks its configuration when it is created.
 - A client names its computer only when `ClientSecurityOptions.Workstation` is set: sspi-rs has the name of this computer in
-  NEGOTIATE in any case. That message has the name only if it is in ASCII, as the server does not know the client's character set.
+  NEGOTIATE in any case. That message has the name only if it is in ASCII, as the server does not know the client's character
+  set.
 - A server's CHALLENGE repeats only the flags of the client that have a meaning.
-- A SPNEGO server always wants the client's `mechListMIC`, unless the client's first token was enough: that of Kerberos, as its first
-  choice. Between Kerberos and NTLM, the client chooses, where sspi-rs prefers Kerberos.
-- A Kerberos server refuses a GSS checksum that is malformed, and its own answer when it is sent back as the client's, in the DCE
-  style. It knows a used authenticator by the authenticator itself, where sspi-rs compares the names and the time in it.
-- `$NTLM$:` in front of a password announces its NT hash, as in sspi-rs. One that is malformed is an `ArgumentException` when the
-  context is created. The names of the options have at most 4096 characters.
+- A SPNEGO server always wants the client's `mechListMIC`, unless the client's first token was enough: that of Kerberos, as its
+  first choice. Between Kerberos and NTLM, the client chooses, where sspi-rs prefers Kerberos.
+- A Kerberos server refuses a GSS checksum that is malformed, and its own answer when it is sent back as the client's, in the
+  DCE style. It knows a used authenticator by the authenticator itself, where sspi-rs compares the names and the time in it.
+- `$NTLM$:` in front of a password announces its NT hash, as in sspi-rs. One that is malformed is an `ArgumentException` when
+  the context is created. The names of the options have at most 4096 characters.
 - The DCE style implies encryption, in NTLM.
-- A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with the
-  iterations that the KDC tells, from the usual number up to a million.
+- A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with
+  the iterations that the KDC tells, from the usual number up to a million.
+- A logon with a certificate always agrees on the key on an elliptic curve, and accepts what a KDC signs with RSA or ECDSA and
+  with SHA-1 or SHA-2. The certificate of the KDC must be trusted, and be that of a KDC of the realm. The request has a second
+  checksum, with SHA-256, for KDCs without SHA-1, and gives back the KDC's freshness token (RFC 8070).
 - CredSSP takes its messages apart strictly, except for fields of later versions. Its refusals have the codes of Windows, and it
   works with servers whose certificate has a key on an elliptic curve too.
-- The messages of its peer must follow one another without a gap, from the number that the peer announced: sspi-rs leaves that to
-  its caller.
+- The messages of its peer must follow one another without a gap, from the number that the peer announced: sspi-rs leaves that
+  to its caller.
 
 ## Limits
 
 - NTLMv1 is not supported, in either direction, as in sspi-rs. Neither are anonymous logons.
 - NTLM needs MD5, which .NET takes from the platform: an OpenSSL in FIPS mode refuses it.
-- NTLM and RC4 are weak. They are here for the servers that have nothing else: prefer Kerberos, or protect the connection with TLS
-  and bind the authentication to it.
+- NTLM and RC4 are weak. They are here for the servers that have nothing else: prefer Kerberos, or protect the connection with
+  TLS and bind the authentication to it.

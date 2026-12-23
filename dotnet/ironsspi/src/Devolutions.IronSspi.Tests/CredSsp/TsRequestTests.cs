@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSspi.CredSsp;
+using Devolutions.IronSspi.Tests.Kerberos;
 using Xunit;
 
 namespace Devolutions.IronSspi.Tests.CredSsp;
@@ -226,6 +227,52 @@ public sealed class TsRequestTests
 
         Assert.Equal("3017A003020101A110040E300CA0020400A1020400A2020400", Convert.ToHexString(encoded));
         Assert.Null(TsCredentials.Decode(encoded));
+    }
+
+    /// <summary>The example of MS-CSSP 4.</summary>
+    [Fact]
+    public void EncodesASmartCard()
+    {
+        const string expected = "3082010FA003020102A1820106048201023081FFA01A04186200620062006200620062006200620062006200"
+            + "62006200A181E03081DDA003020101A22E042C4F004D004E0049004B0045005900200043006100720064004D0061006E0020003300"
+            + "780032003100200030" + "00A350044E6C0065002D004D00530053006D00610072007400630061007200640055007300650072002D00"
+            + "380062006400610030003100390066002D0031003200360036002D002D0035003300320036003800A45404524D0069006300720"
+            + "06F0073006F006600740020004200610073006500200053006D00610072007400200043006100720064002000430072007900700"
+            + "074006F002000500072006F0076006900640065007200";
+        var encoded = TsCredentials.EncodeSmartCard(new SmartCardCredential
+        {
+            Pin = "bbbbbbbbbbbb",
+            ReaderName = "OMNIKEY CardMan 3x21 0",
+            ContainerName = "le-MSSmartcardUser-8bda019f-1266--53268",
+            ProviderName = "Microsoft Base Smart Card Crypto Provider",
+        });
+
+        Assert.Equal(expected, Convert.ToHexString(encoded));
+        Assert.Equal(SecurityError.Other, Assert.Throws<SecurityContextException>(() => TsCredentials.Decode(encoded)).Error);
+    }
+
+    [Fact]
+    public void EncodesEveryNameOfASmartCard()
+    {
+        var encoded = TsCredentials.EncodeSmartCard(new SmartCardCredential
+        {
+            Pin = "1",
+            KeySpec = SmartCardCredential.GetKeySpec(TestPki.User),
+            CardName = "c",
+            ReaderName = "r",
+            ContainerName = "k",
+            ProviderName = "p",
+            UserName = "u",
+            Domain = "d",
+        });
+
+        Assert.Equal(
+            "303EA003020102A13704353033A00404023100A11F301DA003020100A10404026300A20404027200A30404026B00A40404027000"
+            + "A20404027500A30404026400",
+            Convert.ToHexString(encoded));
+        using var rsa = TestPki.IssueUser("rsa");
+        Assert.Equal(1, SmartCardCredential.GetKeySpec(rsa));
+        Assert.DoesNotContain("1234", new SmartCardCredential { Pin = "1234" }.ToString(), StringComparison.Ordinal);
     }
 
     /// <summary>The domain is a field of its own, and nothing replaces half a surrogate.</summary>

@@ -246,8 +246,19 @@ internal readonly record struct PreAuthenticationData(int Type, byte[] Value)
 {
     internal const int TicketGrantingRequest = 1;
     internal const int EncryptedTimestamp = 2;
+
+    /// <summary>
+    /// <c>PA-PK-AS-REQ</c> and <c>PA-PK-AS-REP</c> (RFC 4556 3.1.3), for a certificate instead of a password.
+    /// </summary>
+    internal const int PublicKeyRequest = 16;
+    internal const int PublicKeyReply = 17;
+
     internal const int EncryptionTypeInfo = 19;
     internal const int PacRequest = 128;
+
+    /// <summary>What shows the KDC that a signature is a new one (RFC 8070), and asks it for that.</summary>
+    internal const int Freshness = 150;
+
     internal const int PacOptions = 167;
 
     internal static void Write(AsnWriter writer, int tag, IReadOnlyList<PreAuthenticationData> items) =>

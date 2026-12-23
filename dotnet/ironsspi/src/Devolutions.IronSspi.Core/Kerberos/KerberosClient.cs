@@ -1,6 +1,9 @@
 using System.Buffers.Binary;
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos.Pkinit;
 using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.Kerberos;
@@ -27,10 +30,14 @@ internal sealed class KerberosClient : KerberosMechanism
     /// <param name="kdc">Disposed with this.</param>
     internal KerberosClient(ClientSecurityOptions options, KerberosClientOptions kerberos, IKdcClient kdc)
     {
-        _kdc = new KdcSession(options.Credential!, kdc)
+        _kdc = new KdcSession(GetAccount(options.Credential!, kerberos.Certificate), kdc)
         {
             Workstation = options.Workstation,
             IsForwardable = kerberos.Forwardable,
+            Certificate = kerberos.Certificate is null
+                ? null
+                : new PkinitCredential(
+                    kerberos.Certificate, kerberos.KdcAuthorities, kerberos.KdcHostName ?? GetHostName(options.KdcUrl)),
         };
         _isUserToUser = kerberos.UserToUser;
         _service = ParseService(options.TargetName);
@@ -70,6 +77,42 @@ internal sealed class KerberosClient : KerberosMechanism
             ? new PrincipalName(PrincipalName.Service, parts)
             : throw new ArgumentException("the target name must be a service principal name, such as host/server.example.com");
     }
+
+    /// <summary>The account, which the certificate names when the caller does not.</summary>
+    /// <exception cref="ArgumentException">
+    /// The certificate cannot be used, does not name the account, or there is a password too.
+    /// </exception>
+    internal static NetworkCredential GetAccount(NetworkCredential account, X509Certificate2? certificate)
+    {
+        if (certificate is null)
+        {
+            return account;
+        }
+
+        if (!certificate.HasPrivateKey || !SignatureAlgorithm.Supports(certificate))
+        {
+            throw new ArgumentException("the certificate has no private key, or not one for RSA or an elliptic curve");
+        }
+
+        if (account.Password.Length != 0)
+        {
+            throw new ArgumentException("there is a password besides the certificate");
+        }
+
+        if (AccountName.Of(account).User.Length != 0)
+        {
+            return account;
+        }
+
+        var name = certificate.GetNameInfo(X509NameType.UpnName, forIssuer: false);
+        return string.IsNullOrEmpty(name)
+            ? throw new ArgumentException("the credential has no user name, and the certificate no user principal name")
+            : new NetworkCredential(name, string.Empty);
+    }
+
+    /// <summary>The name of the KDC, when the caller told it.</summary>
+    private static string? GetHostName(Uri? url) =>
+        url is { HostNameType: UriHostNameType.Dns } && url.Scheme != Uri.UriSchemeHttps ? url.IdnHost : null;
 
     internal override async ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
     {

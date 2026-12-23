@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos;
 using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi.CredSsp;
@@ -21,6 +22,7 @@ public sealed class CredSspClient
 {
     private readonly TlsBinding _binding;
     private readonly NetworkCredential? _delegated;
+    private readonly SmartCardCredential? _card;
     private State _state;
 
     /// <param name="security">
@@ -47,6 +49,8 @@ public sealed class CredSspClient
         _delegated = delegated;
     }
 
+    private CredSspClient(TlsBinding binding, SmartCardCredential card) => (_binding, _card) = (binding, card);
+
     private enum State
     {
         Initial,
@@ -66,6 +70,23 @@ public sealed class CredSspClient
 
     /// <summary>A random number, which only a test chooses.</summary>
     internal byte[] Nonce { get; init; } = RandomNumberGenerator.GetBytes(TsRequest.NonceLength);
+
+    /// <summary>
+    /// Creates one that gives the server a smart card and its PIN, instead of an account with its password.
+    /// </summary>
+    /// <param name="security">
+    /// As for an account. Its options have the certificate of the card
+    /// (<see cref="KerberosClientOptions.Certificate"/>).
+    /// </param>
+    /// <param name="publicKey">As for an account.</param>
+    /// <param name="card">Where the server finds the key of the user, on a card that it can reach.</param>
+    /// <exception cref="ArgumentException">The authentication has started, or there is no key.</exception>
+    public static CredSspClient ForSmartCard(
+        ISecurityContext security, ReadOnlySpan<byte> publicKey, SmartCardCredential card)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        return new CredSspClient(Bind(security, publicKey), card);
+    }
 
     /// <summary>
     /// Processes the message of the server, which is empty in the first step, and returns the next one to send. The
@@ -145,7 +166,7 @@ public sealed class CredSspClient
 
     private byte[] Delegate()
     {
-        var credentials = TsCredentials.Encode(_delegated);
+        var credentials = _card is null ? TsCredentials.Encode(_delegated) : TsCredentials.EncodeSmartCard(_card);
         try
         {
             return new TsRequest { AuthInfo = _binding.Security.Wrap(credentials) }.Encode();
