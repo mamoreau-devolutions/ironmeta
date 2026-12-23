@@ -7,16 +7,13 @@ using Devolutions.IronSspi.Ntlm;
 namespace Devolutions.IronSspi.Kerberos;
 
 /// <summary>
-/// The keys of a <see cref="KerberosServiceKey"/>. Each is derived when the first ticket needs it, which takes
-/// thousands of hashes, and kept for as long as the service lives.
+/// The keys of a <see cref="KerberosServiceKey"/>, which are kept for as long as it lives.
 /// </summary>
 internal sealed class ServiceKeys
 {
     private static readonly ConditionalWeakTable<KerberosServiceKey, ServiceKeys> s_keys = [];
 
-    private readonly string _password;
-    private readonly string _salt;
-    private readonly Dictionary<int, byte[]> _values = [];
+    private readonly PasswordKeys _values;
 
     private ServiceKeys(KerberosServiceKey service)
     {
@@ -40,19 +37,19 @@ internal sealed class ServiceKeys
         }
 
         // Anyone can derive the keys of an empty password, and so make tickets for any user.
-        _password = service.Account.Password;
-        if (_password.Length == 0)
+        var password = service.Account.Password;
+        if (password.Length == 0)
         {
             throw new ArgumentException("the service's account has no password", nameof(service));
         }
 
-        if (NtlmComputations.IsHash(_password))
+        if (NtlmComputations.IsHash(password))
         {
             throw new ArgumentException("Kerberos needs the password, not its NT hash", nameof(service));
         }
 
         Name = new PrincipalName(PrincipalName.Service, parts);
-        _salt = service.Salt ?? GetDefaultSalt(service);
+        _values = new PasswordKeys(password, service.Salt ?? GetDefaultSalt(service));
     }
 
     internal PrincipalName Name { get; }
@@ -73,19 +70,6 @@ internal sealed class ServiceKeys
             : realm + user;
     }
 
-    /// <summary>A copy of the key, as a <see cref="KerberosKey"/> is for one thread at a time.</summary>
-    internal KerberosKey CreateKey(EncryptionType type)
-    {
-        lock (_values)
-        {
-            if (_values.TryGetValue(type.Id, out var value))
-            {
-                return new KerberosKey(type, [.. value]);
-            }
-
-            var key = type.DeriveKey(_password, _salt, default);
-            _values.Add(type.Id, key.Value.ToArray());
-            return key;
-        }
-    }
+    /// <inheritdoc cref="PasswordKeys.CreateKey"/>
+    internal KerberosKey CreateKey(EncryptionType type) => _values.CreateKey(type);
 }

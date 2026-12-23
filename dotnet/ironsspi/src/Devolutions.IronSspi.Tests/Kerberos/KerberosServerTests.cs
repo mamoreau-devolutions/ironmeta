@@ -215,7 +215,7 @@ public sealed class KerberosServerTests
         var options = Options(SecurityPackage.Kerberos, dceStyle: dceStyle);
         var others = new SpnegoMechanism("1.3.6.1.4.1.311.2.2.30", new OtherMechanism());
         using var client = new SecurityExchangeContext(
-            new SpnegoClient([others, new(KerberosFraming.Oid, new KerberosClient(options, kdc))]), isClient: true);
+            new SpnegoClient([others, new(KerberosFraming.Oid, new KerberosClient(options, new(), kdc))]), isClient: true);
         using var server = Server(SecurityPackage.Negotiate, dceStyle: dceStyle);
         var token = (await client.StepAsync(default)).Token.ToArray();
         while (!server.IsComplete)

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>A small Kerberos KDC in managed code only, without I/O: for tests, and to give a client other credentials than those of the server behind a proxy.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSspi.Core\Devolutions.IronSspi.Core.csproj" />
+  </ItemGroup>
+
+</Project>

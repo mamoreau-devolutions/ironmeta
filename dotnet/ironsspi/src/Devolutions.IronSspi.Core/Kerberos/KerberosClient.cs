@@ -14,6 +14,7 @@ internal sealed class KerberosClient : KerberosMechanism
 {
     private readonly KdcSession _kdc;
     private readonly PrincipalName _service;
+    private readonly bool _isUserToUser;
     private readonly byte[]? _channelBinding;
     private readonly GssFlags _flags;
 
@@ -24,9 +25,14 @@ internal sealed class KerberosClient : KerberosMechanism
     private uint _sequenceNumber;
 
     /// <param name="kdc">Disposed with this.</param>
-    internal KerberosClient(ClientSecurityOptions options, IKdcClient kdc)
+    internal KerberosClient(ClientSecurityOptions options, KerberosClientOptions kerberos, IKdcClient kdc)
     {
-        _kdc = new KdcSession(options.Credential!, kdc) { Workstation = options.Workstation };
+        _kdc = new KdcSession(options.Credential!, kdc)
+        {
+            Workstation = options.Workstation,
+            IsForwardable = kerberos.Forwardable,
+        };
+        _isUserToUser = kerberos.UserToUser;
         _service = ParseService(options.TargetName);
         _channelBinding = options.ChannelBinding is { } binding ? ChannelBindingHash.Compute(binding) : null;
         IsConfidential = options.Encrypt;
@@ -39,6 +45,9 @@ internal sealed class KerberosClient : KerberosMechanism
     private enum State
     {
         Initial,
+
+        /// <summary>The client is waiting for the server's own ticket.</summary>
+        UserTicketReply,
 
         /// <summary>The client is waiting for the server's AP-REP.</summary>
         ApplicationReply,
@@ -66,8 +75,15 @@ internal sealed class KerberosClient : KerberosMechanism
     {
         switch (_state)
         {
+            case State.Initial when _isUserToUser:
+                _state = State.UserTicketReply;
+                return new SecurityStep(Frame(KerberosFraming.UserTicketRequest, UserTicketRequest.Encode(_service)), false);
             case State.Initial:
-                var request = await RequestAsync(cancellationToken).ConfigureAwait(false);
+            case State.UserTicketReply:
+                var user = _state == State.Initial
+                    ? null
+                    : UserTicketReply.Decode(Unframe(token, KerberosFraming.UserTicketReply));
+                var request = await RequestAsync(user, cancellationToken).ConfigureAwait(false);
                 _state = State.ApplicationReply;
                 return new SecurityStep(request, false);
             case State.ApplicationReply:
@@ -88,10 +104,12 @@ internal sealed class KerberosClient : KerberosMechanism
     }
 
     /// <summary>Gets the tickets, and makes the AP-REQ.</summary>
-    private async ValueTask<byte[]> RequestAsync(CancellationToken cancellationToken)
+    /// <param name="user">The ticket of the server, when it has no key at hand.</param>
+    /// <param name="cancellationToken">Ends the exchanges with the KDCs.</param>
+    private async ValueTask<byte[]> RequestAsync(Ticket? user, CancellationToken cancellationToken)
     {
         using var granting = await _kdc.LogOnAsync(cancellationToken).ConfigureAwait(false);
-        var service = await _kdc.GetServiceTicketAsync(granting, _service, cancellationToken).ConfigureAwait(false);
+        var service = await _kdc.GetServiceTicketAsync(granting, _service, user, cancellationToken).ConfigureAwait(false);
         _sessionKey = service.SessionKey;
         _subkey = KerberosKey.Generate(_sessionKey.Type);
         _sequenceNumber = CreateSequenceNumber();
@@ -112,33 +130,41 @@ internal sealed class KerberosClient : KerberosMechanism
             IsChannelBound = _channelBinding is not null,
         };
         var message = ApplicationRequest.Encode(
-            ApplicationRequest.MutualRequired,
+            ApplicationRequest.MutualRequired | (user is null ? 0 : ApplicationRequest.UseSessionKey),
             service.Ticket,
             EncryptedData.Encrypt(_sessionKey, KeyUsage.Authenticator, authenticator.Encode()));
-        return IsDceStyle ? message : KerberosFraming.Encode(KerberosFraming.ApplicationRequest, message);
+        return Frame(KerberosFraming.ApplicationRequest, message);
+    }
+
+    private byte[] Frame(ushort type, byte[] message) =>
+        IsDceStyle ? message : KerberosFraming.Encode(type, message, _isUserToUser);
+
+    /// <summary>The message of the server, unless it is an error.</summary>
+    private ReadOnlyMemory<byte> Unframe(ReadOnlyMemory<byte> token, ushort expectedType)
+    {
+        var message = token;
+        var type = expectedType;
+        var isError = KerberosAsn.GetMessageType(token.Span) == KerberosError.MessageType;
+        if (!IsDceStyle && !isError)
+        {
+            (type, message) = KerberosFraming.Decode(token);
+            isError = type == KerberosFraming.Error;
+        }
+
+        if (isError)
+        {
+            throw SspiError.OfKerberos(KerberosError.Decode(message).Code);
+        }
+
+        return type == expectedType
+            ? message
+            : throw new WireFormatException("the server's Kerberos token is not the expected one");
     }
 
     /// <summary>Checks the server's AP-REP, and answers it in the DCE style.</summary>
     private byte[] Accept(ReadOnlyMemory<byte> token)
     {
-        var message = token;
-        var type = KerberosAsn.GetMessageType(token.Span);
-        if (!IsDceStyle && type != KerberosError.MessageType)
-        {
-            (var tokenType, message) = KerberosFraming.Decode(token);
-            type = KerberosAsn.GetMessageType(message.Span);
-            if (tokenType != (type == KerberosError.MessageType ? KerberosFraming.Error : KerberosFraming.ApplicationReply))
-            {
-                throw new WireFormatException("the server's Kerberos token is not a reply");
-            }
-        }
-
-        if (type == KerberosError.MessageType)
-        {
-            throw SspiError.OfKerberos(KerberosError.Decode(message).Code);
-        }
-
-        var part = Open(ApplicationReply.Decode(message), _sessionKey!);
+        var part = Open(ApplicationReply.Decode(Unframe(token, KerberosFraming.ApplicationReply)), _sessionKey!);
 
         // Only who can read the ticket knows the time in the authenticator, which makes this the server's proof.
         if (part.Time.UtcTicks != _authenticatorTime.UtcTicks - (_authenticatorTime.UtcTicks % TimeSpan.TicksPerSecond)

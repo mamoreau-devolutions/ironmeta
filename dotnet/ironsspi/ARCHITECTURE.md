@@ -36,6 +36,12 @@ is the AS exchange, the TGS exchanges from realm to realm, which are in `KdcSess
 and answers it in the DCE style. `KerberosServer` checks the AP-REQ, answers it when the client asks for a proof of the server, and
 checks the client's third leg in the DCE style.
 
+For user-to-user authentication there is one more leg before that. The client's first token is a TGT-REQ
+(draft-swift-win2k-krb-user2user), which names the service; the server logs on with its own `KdcSession` and sends its ticket, but
+not the session key, in a TGT-REP. The client's TGS-REQ then has that ticket too (ENC-TKT-IN-SKEY), and the AP-REQ is as usual,
+but for the key of its ticket. The server only answers for the name that it is configured with, before it asks any KDC, and once it
+has answered it takes no ticket for the key of the service.
+
 | Class | What it has |
 | --- | --- |
 | `EncryptionType`, `KerberosKey` | RFC 3961, 3962 and 8009: the keys of a password and of each use, encryption and checksums |
@@ -54,6 +60,12 @@ In `Devolutions.IronSspi`:
 `KdcClient` keeps the KDCs of the user's realm apart from the others: a KDC may tell the true name of the realm in its first reply,
 and a configured URL is for that realm under either name. The I/O runs as the process when the caller impersonates another user.
 
+`Devolutions.IronSspi.KdcServer` is the other end of these exchanges, with the messages of `Devolutions.IronSspi.Core`:
+`KeyDistributionCenter` has the checks, in the order of sspi-rs, and `KdcRequestMessage` reads the requests. Whatever it is sent, it
+answers: with a `KRB-ERROR` when it cannot do better. Only the envelope of a KDC proxy is refused with an exception, as an answer
+would need it. The additional ticket of a user-to-user request must be that of the account that the services are said to run as:
+otherwise a client could choose the key of the ticket.
+
 DNS has no SRV records in .NET. On Windows, `dnsapi` is asked, as the system has rules of its own for names (NRPT, VPN); elsewhere
 a query goes to the servers of the system's interfaces, over UDP, and over TCP when the response is cut.
 
@@ -67,6 +79,7 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | `picky-krb` | the messages in `Kerberos/` |
 | `src/kerberos/client`, `src/kerberos/server` | `Kerberos/KerberosClient.cs`, `Kerberos/KdcSession.cs`, `Kerberos/KerberosServer.cs` |
 | `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosProtection.cs` |
+| `crates/kdc` | `Devolutions.IronSspi.KdcServer/` |
 | `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
 
 ## The current Windows user
@@ -113,5 +126,9 @@ send the same bytes, which `NativeInteropTests` checks. `ManagedSecurityContextT
 the contexts of sspi-rs.
 
 `TestKdc` is a KDC in memory, which checks the requests and answers wrongly on demand. `KerberosClientTests` has the client against
-it and against the server of sspi-rs, and `LiveTests` against Windows. The vectors are those of the RFCs, and a message of Windows
+it and against the server of sspi-rs, and `LiveTests` against Windows. `KdcServer/` has the tests of the KDC of sspi-rs, which
+build each request by hand, to be wrong in one place. `UserToUserTests` runs against that KDC, and against the clients of sspi-rs
+and of Windows through `SspiPeer`, which calls their functions with a flag that the shared options do not have. The server of
+sspi-rs cannot take part, as its C functions have no way to give it an account and a KDC, nor can that of Windows on a computer out
+of the domain. The vectors are those of the RFCs, and a message of Windows
 from the tests of sspi-rs.

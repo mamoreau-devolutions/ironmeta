@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Devolutions.IronSspi" />
+    <InternalsVisibleTo Include="Devolutions.IronSspi.KdcServer" />
     <InternalsVisibleTo Include="Devolutions.IronSspi.Tests" />
   </ItemGroup>
 

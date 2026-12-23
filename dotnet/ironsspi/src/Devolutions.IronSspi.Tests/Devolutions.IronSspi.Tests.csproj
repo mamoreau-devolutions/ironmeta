@@ -3,6 +3,8 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <IsTestProject>true</IsTestProject>
+    <!-- For the calls of SspiPeer. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,6 +23,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronSspi\Devolutions.IronSspi.csproj" />
+    <ProjectReference Include="..\Devolutions.IronSspi.KdcServer\Devolutions.IronSspi.KdcServer.csproj" />
     <!-- sspi-rs, only as the peer of the interoperability tests. -->
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
   </ItemGroup>

@@ -9,6 +9,7 @@ projects use: both implement `ISecurityContextFactory`, so either one can be giv
 | --- | --- |
 | `Devolutions.IronSspi.Core` | the messages, the state machines and `ManagedSecurityContext`, without I/O |
 | `Devolutions.IronSspi` | what applications use: `IronSspiSecurityContextFactory`, and the exchanges with the KDCs |
+| `Devolutions.IronSspi.KdcServer` | a small KDC for tests and for proxies, without I/O (`crates/kdc` of sspi-rs) |
 | `Devolutions.IronSspi.Tests` | the tests of sspi-rs with their vectors, and the port against sspi-rs and Windows |
 
 ```csharp
@@ -36,6 +37,7 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | NTLM: NTLMv2, MIC, channel binding, signing, encryption | done | done, for the accounts that it is given |
 | Negotiate (SPNEGO) with NTLM | done | done |
 | Kerberos, alone and in Negotiate | done, with a password | done, with the key of the service |
+| User-to-user Kerberos | done | done, with the account of the service and its KDC |
 | CredSSP, PKINIT, PKU2U | planned | planned |
 
 What is not there is a `NotSupportedException` when the context is created, such as the delegation of an account with a password.
@@ -64,10 +66,30 @@ directly.
   final, so that one attempt does not count twice.
 - Each context gets its own tickets: there is no cache. The user's own realm must be the one that is given: a KDC that refers the
   *user* to another realm is not followed, as in sspi-rs. Referrals to the realm of the *service* are, up to ten.
-
 - **A server** needs no KDC. It takes the tickets that `ServerSecurityOptions.KerberosKey` decrypts, for clocks that are at most five
   minutes apart, each authenticator once: the whole process remembers them. The keys of the password are derived when the first
-  ticket needs one.
+  ticket needs one. `KerberosServerOptions.MaxClockSkew` allows more or less than the five minutes.
+- **User-to-user** (`KerberosClientOptions.UserToUser`, `KerberosServerOptions.AcceptUserToUser`) is for a service that runs as a
+  user, as Remote Desktop has it: the client asks for the ticket of the server's own account first, and gets one for its session
+  key. The server then does ask its KDC, with the account of its key, once for each such client. It works with Windows in both
+  directions. In the DCE style only the port and sspi-rs know it: Windows' client brings an ordinary ticket then, and its server
+  refuses the request.
+- **Delegation** is as far as in sspi-rs: `KerberosClientOptions.Forwardable` asks the KDC for tickets that could be forwarded, but
+  nothing forwards them. Only the current Windows user can be delegated.
+
+These options are not in the shared `ISecurityContextFactory`, so they are arguments of `IronSspiSecurityContextFactory`'s own
+overloads:
+
+```csharp
+using var client = IronSspiSecurityContextFactory.Instance.CreateClient(
+    options, new KerberosClientOptions { UserToUser = true });
+```
+
+## The KDC
+
+`KeyDistributionCenter` answers the requests of the users with their passwords, and gives them tickets for the services that it is
+configured with. It takes a message and returns the answer, also in the envelope of a KDC proxy: the caller brings the network. It
+is no domain controller: it has AES with HMAC-SHA-1 only, one realm, tickets of an hour, and no groups in them.
 
 Not decided yet:
 
@@ -77,6 +99,8 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
 
 ## Differences from Rust
 
+- The KDC knows a user by the whole name in the request, tells errors in words of its own instead of repeating the request, and
+  says nothing of how to make the key of a user that it does not know. It checks its configuration when it is created.
 - A client names its computer only when `ClientSecurityOptions.Workstation` is set: sspi-rs has the name of this computer in
   NEGOTIATE in any case. That message has the name only if it is in ASCII, as the server does not know the client's character set.
 - A server's CHALLENGE repeats only the flags of the client that have a meaning.

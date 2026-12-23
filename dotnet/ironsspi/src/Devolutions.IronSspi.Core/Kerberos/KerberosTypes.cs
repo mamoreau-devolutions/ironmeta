@@ -88,9 +88,12 @@ internal sealed record EncryptedData(int EncryptionType, byte[] Cipher)
         }
     }
 
-    internal static EncryptedData Read(AsnReader fields, int tag)
+    internal static EncryptedData Decode(ReadOnlyMemory<byte> encoded) => Read(KerberosAsn.ReadSequence(encoded));
+
+    internal static EncryptedData Read(AsnReader fields, int tag) => Read(fields.EnterSequence(tag));
+
+    private static EncryptedData Read(AsnReader data)
     {
-        var data = fields.EnterSequence(tag);
         var type = data.ReadInt32(0);
 
         // The version of the key, which Windows also has as a negative number.
@@ -111,8 +114,13 @@ internal sealed record Ticket(string Realm, PrincipalName Service, EncryptedData
     internal static Ticket Read(AsnReader fields, int tag)
     {
         var field = fields.EnterRequired(tag);
-        var encoded = field.ReadEncodedValue();
+        var ticket = Decode(field.ReadEncodedValue());
         field.ThrowIfNotEmpty();
+        return ticket;
+    }
+
+    internal static Ticket Decode(ReadOnlyMemory<byte> encoded)
+    {
         var ticket = KerberosAsn.ReadMessage(encoded, Application);
         ticket.ReadExpected(0, KerberosAsn.Version);
         var realm = ticket.ReadText(1);
@@ -121,6 +129,10 @@ internal sealed record Ticket(string Realm, PrincipalName Service, EncryptedData
         ticket.ThrowIfNotEmpty();
         return new Ticket(realm, service, part, encoded);
     }
+
+    /// <summary>The version alone, for who has an error of its own for that.</summary>
+    internal static int ReadVersion(ReadOnlyMemory<byte> encoded) =>
+        KerberosAsn.ReadMessage(encoded, Application).ReadInt32(0);
 
     internal static Ticket Create(string realm, PrincipalName service, EncryptedData part) => new(
         realm,
@@ -142,6 +154,12 @@ internal sealed record TicketPart : IDisposable
 {
     /// <summary>The KDC must validate the ticket before it can be used.</summary>
     internal const uint Invalid = 0x01000000;
+
+    /// <summary>The ticket is from an AS exchange, not from another ticket.</summary>
+    internal const uint Initial = 0x00400000;
+
+    internal const uint PreAuthenticated = 0x00200000;
+    internal const uint HardwareAuthenticated = 0x00100000;
 
     private const int Application = 3;
     private const int NoTransitedRealms = 0;
@@ -232,20 +250,19 @@ internal readonly record struct PreAuthenticationData(int Type, byte[] Value)
     internal const int PacOptions = 167;
 
     internal static void Write(AsnWriter writer, int tag, IReadOnlyList<PreAuthenticationData> items) =>
-        writer.WriteField(tag, () =>
+        writer.WriteField(tag, () => writer.WriteEncodedValue(Encode(items)));
+
+    internal static byte[] Encode(IReadOnlyList<PreAuthenticationData> items) => KerberosAsn.Write(writer =>
+    {
+        foreach (var item in items)
         {
             using (writer.PushSequence())
             {
-                foreach (var item in items)
-                {
-                    using (writer.PushSequence())
-                    {
-                        writer.WriteInteger(1, item.Type);
-                        writer.WriteOctets(2, item.Value);
-                    }
-                }
+                writer.WriteInteger(1, item.Type);
+                writer.WriteOctets(2, item.Value);
             }
-        });
+        }
+    });
 
     internal static List<PreAuthenticationData> Read(AsnReader items) => KerberosAsn.ReadList(items, static items =>
     {
@@ -259,24 +276,34 @@ internal readonly record struct PreAuthenticationData(int Type, byte[] Value)
     /// <summary>
     /// What the KDC says about the keys of the account: <c>METHOD-DATA</c>, in an error that asks for more.
     /// </summary>
-    internal static List<PreAuthenticationData> Decode(ReadOnlyMemory<byte> data)
-    {
-        var outer = new AsnReader(data, AsnEncodingRules.BER);
-        var items = outer.ReadSequence();
-        outer.ThrowIfNotEmpty();
-        return Read(items);
-    }
+    internal static List<PreAuthenticationData> Decode(ReadOnlyMemory<byte> data) => Read(KerberosAsn.ReadSequence(data));
 }
 
 /// <summary>An encryption type that the account has a key of (<c>ETYPE-INFO2-ENTRY</c>, RFC 4120 5.2.7.5).</summary>
 internal sealed record EncryptionTypeInfo(int Type, string? Salt, byte[] Parameters)
 {
-    internal static List<EncryptionTypeInfo> Decode(ReadOnlyMemory<byte> data)
+    internal static byte[] Encode(IReadOnlyList<EncryptionTypeInfo> items) => KerberosAsn.Write(writer =>
     {
-        var outer = new AsnReader(data, AsnEncodingRules.BER);
-        var items = outer.ReadSequence();
-        outer.ThrowIfNotEmpty();
-        return KerberosAsn.ReadList(items, static items =>
+        foreach (var item in items)
+        {
+            using (writer.PushSequence())
+            {
+                writer.WriteInteger(0, item.Type);
+                if (item.Salt is not null)
+                {
+                    writer.WriteText(1, item.Salt);
+                }
+
+                if (item.Parameters.Length != 0)
+                {
+                    writer.WriteOctets(2, item.Parameters);
+                }
+            }
+        }
+    });
+
+    internal static List<EncryptionTypeInfo> Decode(ReadOnlyMemory<byte> data) =>
+        KerberosAsn.ReadList(KerberosAsn.ReadSequence(data), static items =>
         {
             var fields = items.ReadSequence();
             var info = new EncryptionTypeInfo(
@@ -284,5 +311,4 @@ internal sealed record EncryptionTypeInfo(int Type, string? Salt, byte[] Paramet
             fields.ThrowIfNotEmpty();
             return info;
         });
-    }
 }

@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="src/Devolutions.IronSspi.Core/Devolutions.IronSspi.Core.csproj" />
+  <Project Path="src/Devolutions.IronSspi.KdcServer/Devolutions.IronSspi.KdcServer.csproj" />
   <Project Path="src/Devolutions.IronSspi/Devolutions.IronSspi.csproj" />
   <Project Path="src/Devolutions.IronSspi.Tests/Devolutions.IronSspi.Tests.csproj" />
 </Solution>

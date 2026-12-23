@@ -101,13 +101,26 @@ internal static class KerberosAsn
         return fields;
     }
 
+    /// <summary>Enters the sequence that is all there is.</summary>
+    internal static AsnReader ReadSequence(ReadOnlyMemory<byte> message)
+    {
+        var outer = new AsnReader(message, AsnEncodingRules.BER);
+        var fields = outer.ReadSequence();
+        outer.ThrowIfNotEmpty();
+        return fields;
+    }
+
     /// <summary>The type of a message, by the tag of its application; null when it is none.</summary>
     internal static int? GetMessageType(ReadOnlySpan<byte> message) =>
         Asn1Tag.TryDecode(message, out var tag, out _) && tag.TagClass == TagClass.Application ? tag.TagValue : null;
 
+    /// <summary>Whether the tag is that of the next field.</summary>
+    internal static bool HasField(this AsnReader fields, int tag) =>
+        fields.HasData && fields.PeekTag().HasSameClassAndValue(Tag(tag));
+
     /// <summary>Enters the tag, when that is the next field.</summary>
     internal static AsnReader? Enter(this AsnReader fields, int tag) =>
-        fields.HasData && fields.PeekTag().HasSameClassAndValue(Tag(tag)) ? fields.ReadSequence(Tag(tag)) : null;
+        fields.HasField(tag) ? fields.ReadSequence(Tag(tag)) : null;
 
     internal static AsnReader EnterRequired(this AsnReader fields, int tag) =>
         fields.Enter(tag) ?? throw new WireFormatException($"field {tag} of a Kerberos message is missing");

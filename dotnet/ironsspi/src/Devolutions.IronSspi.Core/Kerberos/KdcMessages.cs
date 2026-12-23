@@ -14,6 +14,12 @@ internal sealed record KdcRequestBody
 
     internal const uint RenewableOk = 0x00000010;
 
+    /// <summary>
+    /// The ticket is for a user who has no key at hand but that of a ticket, which comes with the request (RFC 4120
+    /// 2.9.2).
+    /// </summary>
+    internal const uint EncryptInSessionKey = 0x00000008;
+
     private const int NetBiosAddress = 20;
 
     internal required uint Options { get; init; }
@@ -31,6 +37,9 @@ internal sealed record KdcRequestBody
 
     /// <summary>The name of this computer; null to leave it out.</summary>
     internal string? Workstation { get; init; }
+
+    /// <summary>The ticket that goes with <see cref="EncryptInSessionKey"/>; null to leave it out.</summary>
+    internal Ticket? AdditionalTicket { get; init; }
 
     internal byte[] Encode() => KerberosAsn.Write(writer =>
     {
@@ -60,6 +69,17 @@ internal sealed record KdcRequestBody
                 {
                     writer.WriteInteger(0, NetBiosAddress);
                     writer.WriteOctets(1, System.Text.Encoding.UTF8.GetBytes(Workstation));
+                }
+            });
+        }
+
+        if (AdditionalTicket is not null)
+        {
+            writer.WriteField(11, () =>
+            {
+                using (writer.PushSequence())
+                {
+                    writer.WriteEncodedValue(AdditionalTicket.Encoded.Span);
                 }
             });
         }
@@ -120,6 +140,7 @@ internal static class KeyUsage
     internal const int TicketGrantingRequestChecksum = 6;
     internal const int TicketGrantingRequestAuthenticator = 7;
     internal const int TicketGrantingReply = 8;
+    internal const int TicketGrantingReplyWithSubkey = 9;
     internal const int Authenticator = 11;
     internal const int ApplicationReply = 12;
     internal const int AcceptorSeal = 22;
@@ -134,6 +155,21 @@ internal sealed record KdcReply(
 {
     internal const int Authentication = 11;
     internal const int TicketGranting = 13;
+
+    internal byte[] Encode(int type) => KerberosAsn.Write(type, writer =>
+    {
+        writer.WriteInteger(0, KerberosAsn.Version);
+        writer.WriteInteger(1, type);
+        if (Data.Count != 0)
+        {
+            PreAuthenticationData.Write(writer, 2, Data);
+        }
+
+        writer.WriteText(3, ClientRealm);
+        Client.Write(writer, 4);
+        writer.WriteField(5, () => writer.WriteEncodedValue(Ticket.Encoded.Span));
+        writer.WriteField(6, () => Part.Write(writer));
+    });
 
     internal static KdcReply Decode(ReadOnlyMemory<byte> message, int type)
     {
@@ -154,6 +190,50 @@ internal sealed record KdcReplyPart(KerberosKey SessionKey, uint Nonce, string R
     /// <summary>KDCs use either type for both replies (RFC 4120 5.4.2).</summary>
     private const int Authentication = 25;
     private const int TicketGranting = 26;
+
+    /// <param name="type">That of the <see cref="KdcReply"/>.</param>
+    /// <param name="ticket">What is in the ticket, most of which the client is told.</param>
+    /// <param name="nonce">The number of the request, encoded as it was there.</param>
+    /// <param name="realm">That of the service.</param>
+    /// <param name="service">The name in the ticket.</param>
+    /// <param name="addresses">Those of the request, encoded; null when it had none.</param>
+    internal static byte[] Encode(
+        int type,
+        TicketPart ticket,
+        ReadOnlyMemory<byte> nonce,
+        string realm,
+        PrincipalName service,
+        ReadOnlyMemory<byte>? addresses) => KerberosAsn.Write(
+        type == KdcReply.Authentication ? Authentication : TicketGranting,
+        writer =>
+        {
+            SessionKeys.Write(writer, 0, ticket.SessionKey);
+            writer.WriteField(1, () =>
+            {
+                using (writer.PushSequence())
+                using (writer.PushSequence())
+                {
+                    // Nothing keeps when the client was here last.
+                    writer.WriteInteger(0, 0);
+                    writer.WriteTime(1, ticket.AuthenticationTime);
+                }
+            });
+            writer.WriteField(2, () => writer.WriteEncodedValue(nonce.Span));
+            writer.WriteFlags(4, ticket.Flags);
+            writer.WriteTime(5, ticket.AuthenticationTime);
+            if (ticket.StartTime is { } start)
+            {
+                writer.WriteTime(6, start);
+            }
+
+            writer.WriteTime(7, ticket.EndTime);
+            writer.WriteText(9, realm);
+            service.Write(writer, 10);
+            if (addresses is { } value)
+            {
+                writer.WriteField(11, () => writer.WriteEncodedValue(value.Span));
+            }
+        });
 
     internal static KdcReplyPart Decode(ReadOnlyMemory<byte> message)
     {
@@ -228,6 +308,25 @@ internal sealed record KerberosError(int Code, DateTimeOffset ServerTime, byte[]
 
     private const int MaxMicroseconds = 999_999;
 
+    /// <param name="realm">That of the service.</param>
+    /// <param name="service">Whom the client asked.</param>
+    /// <param name="text">For who looks at the message: nothing here reads it.</param>
+    internal byte[] Encode(string realm, PrincipalName service, string text) => KerberosAsn.Write(MessageType, writer =>
+    {
+        writer.WriteInteger(0, KerberosAsn.Version);
+        writer.WriteInteger(1, MessageType);
+        writer.WriteTime(4, ServerTime);
+        writer.WriteInteger(5, ServerTime.GetMicroseconds());
+        writer.WriteInteger(6, Code);
+        writer.WriteText(9, realm);
+        service.Write(writer, 10);
+        writer.WriteText(11, text);
+        if (Data is not null)
+        {
+            writer.WriteOctets(12, Data);
+        }
+    });
+
     internal static KerberosError Decode(ReadOnlyMemory<byte> message)
     {
         var fields = KerberosAsn.ReadMessage(message, MessageType);
@@ -252,27 +351,39 @@ internal sealed record KerberosError(int Code, DateTimeOffset ServerTime, byte[]
     }
 }
 
-/// <summary>The codes of a <see cref="KerberosError"/> that mean something to a client (RFC 4120 7.5.9).</summary>
+/// <summary>The codes of a <see cref="KerberosError"/> (RFC 4120 7.5.9).</summary>
 internal static class KerberosErrorCode
 {
     internal const int ClientExpired = 1;
+    internal const int BadProtocolVersion = 3;
     internal const int ClientUnknown = 6;
     internal const int ServiceUnknown = 7;
+    internal const int CannotPostdate = 10;
+    internal const int NeverValid = 11;
     internal const int Policy = 12;
+    internal const int BadOption = 13;
     internal const int EncryptionTypeUnsupported = 14;
     internal const int ClientRevoked = 18;
     internal const int ServiceRevoked = 19;
     internal const int KeyExpired = 23;
     internal const int PreAuthenticationFailed = 24;
     internal const int PreAuthenticationRequired = 25;
+    internal const int ServerNoMatch = 26;
     internal const int BadIntegrity = 31;
+    internal const int TicketExpired = 32;
+    internal const int TicketNotYetValid = 33;
     internal const int NotForServer = 35;
+    internal const int BadMatch = 36;
     internal const int TimeSkew = 37;
+    internal const int BadVersion = 39;
+    internal const int BadMessageType = 40;
     internal const int Modified = 41;
     internal const int NoKey = 45;
+    internal const int InappropriateChecksum = 50;
 
     /// <summary>The reply does not fit in a datagram: the client is to ask again over TCP.</summary>
     internal const int ResponseTooBig = 52;
 
+    internal const int Generic = 60;
     internal const int WrongRealm = 68;
 }

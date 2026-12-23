@@ -33,6 +33,11 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     /// <summary>The name of this computer for the KDC; null to leave it out.</summary>
     internal string? Workstation { get; init; }
 
+    /// <summary>
+    /// Asks for tickets that can be exchanged for others for another address, which delegating them to a server takes.
+    /// </summary>
+    internal bool IsForwardable { get; init; }
+
     /// <summary>The time as the KDC has it.</summary>
     internal DateTimeOffset Now => Clock.GetUtcNow() + _clockOffset;
 
@@ -57,7 +62,8 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
                 var nonce = CreateNonce();
                 var body = new KdcRequestBody
                 {
-                    Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize | KdcRequestBody.RenewableOk,
+                    Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize | KdcRequestBody.RenewableOk
+                        | (IsForwardable ? KdcRequestBody.Forwardable : 0),
                     Client = _client,
                     Realm = realm,
                     Service = PrincipalName.OfTicketGranting(realm),
@@ -175,8 +181,15 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
     }
 
     /// <summary>The TGS exchange: a ticket for the service, from the KDC of its realm.</summary>
+    /// <param name="granting">The ticket of <see cref="LogOnAsync"/>.</param>
+    /// <param name="service">The name of the service.</param>
+    /// <param name="user">
+    /// The ticket of the user who is the service, whose session key is to encrypt the new one; null for the key of the
+    /// service.
+    /// </param>
+    /// <param name="cancellationToken">Ends the exchange.</param>
     internal async ValueTask<KerberosCredentials> GetServiceTicketAsync(
-        KerberosCredentials granting, PrincipalName service, CancellationToken cancellationToken)
+        KerberosCredentials granting, PrincipalName service, Ticket? user, CancellationToken cancellationToken)
     {
         var home = granting.Realm;
         var realm = home;
@@ -213,11 +226,14 @@ internal sealed class KdcSession(NetworkCredential account, IKdcClient kdc) : ID
             var nonce = CreateNonce();
             var body = new KdcRequestBody
             {
-                Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize,
+                Options = KdcRequestBody.Renewable | KdcRequestBody.Canonicalize
+                    | (IsForwardable ? KdcRequestBody.Forwardable : 0)
+                    | (user is null ? 0 : KdcRequestBody.EncryptInSessionKey),
                 Realm = realm,
                 Service = service,
                 Till = Now + s_lifetime,
                 Nonce = nonce,
+                AdditionalTicket = user,
             }.Encode();
             var authenticator = new Authenticator
             {

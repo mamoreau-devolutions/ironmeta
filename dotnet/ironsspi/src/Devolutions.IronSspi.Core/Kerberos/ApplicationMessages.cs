@@ -177,9 +177,12 @@ internal sealed record ApplicationRequest(uint Options, Ticket Ticket, Encrypted
 {
     internal const uint MutualRequired = 0x20000000;
 
+    /// <summary>The ticket is encrypted with the session key of the server's own ticket.</summary>
+    internal const uint UseSessionKey = 0x40000000;
+
     internal const int MessageType = 14;
 
-    /// <summary>These, one that is reserved, and that of a ticket for a user's session key.</summary>
+    /// <summary>These, and one that is reserved.</summary>
     private const uint KnownOptions = 0xE0000000;
 
     internal static byte[] Encode(uint options, Ticket ticket, EncryptedData authenticator) =>
@@ -276,6 +279,59 @@ internal sealed record ApplicationReplyPart(
 }
 
 /// <summary>
+/// Asks a server that has no key at hand for its own ticket, to get one for its session key (<c>TGT-REQ</c>,
+/// draft-swift-win2k-krb-user2user-03).
+/// </summary>
+internal static class UserTicketRequest
+{
+    private const int MessageType = 16;
+
+    internal static byte[] Encode(PrincipalName service) => KerberosAsn.Write(writer =>
+    {
+        writer.WriteInteger(0, KerberosAsn.Version);
+        writer.WriteInteger(1, MessageType);
+        service.Write(writer, 2);
+    });
+
+    /// <summary>The name of the service, without which the server does not know who it is to be.</summary>
+    internal static PrincipalName Decode(ReadOnlyMemory<byte> message)
+    {
+        var fields = KerberosAsn.ReadSequence(message);
+        fields.ReadExpected(0, KerberosAsn.Version);
+        fields.ReadExpected(1, MessageType);
+        var service = PrincipalName.Read(fields, 2);
+
+        // Its realm, as the client believes.
+        fields.Skip(3);
+        fields.ThrowIfNotEmpty();
+        return service;
+    }
+}
+
+/// <summary>The ticket of the server (<c>TGT-REP</c>).</summary>
+internal static class UserTicketReply
+{
+    private const int MessageType = 17;
+
+    internal static byte[] Encode(Ticket ticket) => KerberosAsn.Write(writer =>
+    {
+        writer.WriteInteger(0, KerberosAsn.Version);
+        writer.WriteInteger(1, MessageType);
+        writer.WriteField(2, () => writer.WriteEncodedValue(ticket.Encoded.Span));
+    });
+
+    internal static Ticket Decode(ReadOnlyMemory<byte> message)
+    {
+        var fields = KerberosAsn.ReadSequence(message);
+        fields.ReadExpected(0, KerberosAsn.Version);
+        fields.ReadExpected(1, MessageType);
+        var ticket = Ticket.Read(fields, 2);
+        fields.ThrowIfNotEmpty();
+        return ticket;
+    }
+}
+
+/// <summary>
 /// The framing of the first tokens (RFC 4121 4.1): the mechanism, then two bytes that say which message follows, which
 /// is no ASN.1. The DCE style leaves it out.
 /// </summary>
@@ -286,19 +342,24 @@ internal static class KerberosFraming
     /// <summary>The object identifier that Windows used by mistake, and still offers first (MS-KILE 3.1.5.2).</summary>
     internal const string MicrosoftOid = "1.2.840.48018.1.2.2";
 
+    /// <summary>That of an exchange that starts with the ticket of the server.</summary>
+    internal const string UserToUserOid = "1.2.840.113554.1.2.2.3";
+
     internal const ushort ApplicationRequest = 0x0100;
     internal const ushort ApplicationReply = 0x0200;
     internal const ushort Error = 0x0300;
+    internal const ushort UserTicketRequest = 0x0400;
+    internal const ushort UserTicketReply = 0x0401;
 
     private const int MaxOidLength = 64;
 
     private static readonly Asn1Tag s_tag = KerberosAsn.Application(0);
 
-    internal static byte[] Encode(ushort type, byte[] message)
+    internal static byte[] Encode(ushort type, byte[] message, bool isUserToUser = false)
     {
         // The content is that of a sequence in all but its last part.
         var writer = new AsnWriter(AsnEncodingRules.DER);
-        writer.WriteObjectIdentifier(Oid);
+        writer.WriteObjectIdentifier(isUserToUser ? UserToUserOid : Oid);
         byte[] content = [.. writer.Encode(), (byte)(type >> 8), (byte)type, .. message];
         writer.Reset();
         writer.WriteOctetString(content, new Asn1Tag(TagClass.Application, 0));
@@ -319,7 +380,7 @@ internal static class KerberosFraming
         var content = token.Slice(contentOffset, contentLength);
         _ = AsnDecoder.ReadEncodedValue(content.Span, AsnEncodingRules.BER, out _, out _, out var oidLength);
         if (oidLength > MaxOidLength
-            || AsnDecoder.ReadObjectIdentifier(content.Span, AsnEncodingRules.BER, out _) is not (Oid or MicrosoftOid)
+            || AsnDecoder.ReadObjectIdentifier(content.Span, AsnEncodingRules.BER, out _) is not (Oid or MicrosoftOid or UserToUserOid)
             || content.Length < oidLength + sizeof(ushort))
         {
             throw new WireFormatException("a token is not one of Kerberos");
