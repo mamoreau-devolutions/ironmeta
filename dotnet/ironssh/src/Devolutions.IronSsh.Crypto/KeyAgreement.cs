@@ -55,6 +55,7 @@ public abstract class KeyAgreementKey : IDisposable
         byte[] secret;
         try
         {
+            using var process = ProcessUser.Enter();
             using var other = ECDiffieHellman.Create(peer);
             using var otherPublic = other.PublicKey;
             secret = key.DeriveRawSecretAgreement(otherPublic);
@@ -91,6 +92,7 @@ internal sealed class NistKeyAgreement(ECCurve curve, int fieldLength) : KeyAgre
         public Key(ECCurve curve, int fieldLength)
         {
             (_curve, _fieldLength) = (curve, fieldLength);
+            using var process = ProcessUser.Enter();
             _key = ECDiffieHellman.Create(curve);
             PublicKey = EcPoint.Encode(_key.ExportParameters(false).Q);
         }
@@ -107,7 +109,11 @@ internal sealed class NistKeyAgreement(ECCurve curve, int fieldLength) : KeyAgre
             return Derive(_key, new ECParameters { Curve = _curve, Q = point }, _fieldLength);
         }
 
-        public override void Dispose() => _key.Dispose();
+        public override void Dispose()
+        {
+            using var process = ProcessUser.Enter();
+            _key.Dispose();
+        }
     }
 }
 
@@ -149,6 +155,7 @@ internal sealed class SystemX25519KeyAgreement : KeyAgreement
 
         public Key()
         {
+            using var process = ProcessUser.Enter();
             _key = ECDiffieHellman.Create(Curve);
             PublicKey = _key.ExportParameters(false).Q.X!;
         }
@@ -170,7 +177,11 @@ internal sealed class SystemX25519KeyAgreement : KeyAgreement
                 : secret;
         }
 
-        public override void Dispose() => _key.Dispose();
+        public override void Dispose()
+        {
+            using var process = ProcessUser.Enter();
+            _key.Dispose();
+        }
     }
 }
 

@@ -120,7 +120,15 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
         return ReadPrivateKeyAfterPoint(ref reader);
     }
 
-    public override SigningKey Generate() => new Signer(this, ECDsa.Create(curve));
+    public override SigningKey Generate()
+    {
+        using var process = ProcessUser.Enter();
+        var key = ECDsa.Create(curve);
+
+        // It is only created once it is used.
+        key.ExportParameters(false);
+        return new Signer(this, key);
+    }
 
     public SigningKey Wrap(ECDsa key) => new Signer(this, key);
 
@@ -136,6 +144,7 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
         scalar.CopyTo(d.AsSpan(fieldLength - scalar.Length));
         try
         {
+            using var process = ProcessUser.Enter();
             return new Signer(this, ECDsa.Create(new ECParameters { Curve = curve, D = d }));
         }
         catch (Exception e) when (e is CryptographicException or PlatformNotSupportedException)
@@ -168,6 +177,7 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
             reader.EnsureEnd();
             try
             {
+                using var process = ProcessUser.Enter();
                 using var key = ECDsa.Create(new ECParameters { Curve = type.Curve, Q = point });
                 return key.VerifyData(data, fixedField, type.Hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             }
@@ -186,12 +196,14 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
         public override void WritePublicKey(WireWriter writer)
         {
             writer.WriteSshString(type.CurveName);
+            using var process = ProcessUser.Enter();
             writer.WriteSshBytes(EcPoint.Encode(key.ExportParameters(false).Q));
         }
 
         public override void WritePrivateKey(WireWriter writer)
         {
             WritePublicKey(writer);
+            using var process = ProcessUser.Enter();
             var parameters = key.ExportParameters(true);
             PrivateKeyFields.WriteSecretMpint(writer, parameters.D!);
         }
@@ -201,6 +213,7 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
             byte[] signature;
             lock (key)
             {
+                using var process = ProcessUser.Enter();
                 signature = key.SignData(data, type.Hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
             }
 
@@ -210,7 +223,11 @@ internal sealed class EcdsaKeyType(string curveName, ECCurve curve, int fieldLen
             return writer.ToArray();
         }
 
-        public override void Dispose() => key.Dispose();
+        public override void Dispose()
+        {
+            using var process = ProcessUser.Enter();
+            key.Dispose();
+        }
     }
 
     private string CurveName => curveName;

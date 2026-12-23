@@ -522,6 +522,7 @@ public sealed class UserKey : IDisposable
 
     private static UserKey ImportEcdsa(Action<ECDsa> import, SshAlgorithms algorithms)
     {
+        using var process = ProcessUser.Enter();
         var key = ECDsa.Create();
         try
         {

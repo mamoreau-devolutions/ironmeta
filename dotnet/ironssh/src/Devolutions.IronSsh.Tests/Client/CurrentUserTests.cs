@@ -1,14 +1,13 @@
-using System.ComponentModel;
-using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSsh.Connector;
-using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace Devolutions.IronSsh.Tests.Client;
 
 /// <summary>The Windows user of <see cref="SshKerberosOptions.UseCurrentUser"/>.</summary>
+[SupportedOSPlatform("windows")]
 public class CurrentUserTests
 {
     /// <summary>
@@ -48,7 +47,7 @@ public class CurrentUserTests
         {
             try
             {
-                Impersonate();
+                WindowsUser.Impersonate(WindowsUserKind.LoggedOn);
                 expected = CapturedUser.Capture();
                 connecting = ConnectAsync();
             }
@@ -71,34 +70,6 @@ public class CurrentUserTests
     }
 
     private static Stream Serve() => ClientFixture.Serve(ClientFixture.ServerConfig() with { AcceptGssapi = true });
-
-    /// <summary>A new logon session of the process's user, with other credentials for the network.</summary>
-    private static void Impersonate()
-    {
-        const int newCredentials = 9;
-        const int winNt50 = 3;
-        if (!LogonUserW("alice", "EXAMPLE", "password", newCredentials, winNt50, out var token))
-        {
-            throw new Win32Exception();
-        }
-
-        using (token)
-        {
-            if (!ImpersonateLoggedOnUser(token))
-            {
-                throw new Win32Exception();
-            }
-        }
-    }
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool LogonUserW(
-        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
-
-    [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true)]
-    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    private static extern bool ImpersonateLoggedOnUser(SafeAccessTokenHandle token);
 
     private sealed class Connector : IStreamConnector
     {

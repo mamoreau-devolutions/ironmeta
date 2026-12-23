@@ -124,8 +124,12 @@ The account may come with the connection instead (`ConnectedStream.Credential`),
 replaces the client's own password, keys, agent and prompts, for that connection only, and `ConnectedStream.KdcUrl` its KDC.
 
 `gssapi-with-mic` uses the account of `SshKerberosOptions`, or the current Windows user with `UseCurrentUser`
-(`--current-user` with the tool): the one of the thread that calls `ConnectAsync`, impersonated or not. A KDC proxy whose certificate comes from a private authority needs that one in
-`KdcCertificateAuthorities` (`--kdc-ca`).
+(`--current-user` with the tool): the one of the thread that calls `ConnectAsync`, impersonated or not. A KDC proxy whose
+certificate comes from a private authority needs that one in `KdcCertificateAuthorities` (`--kdc-ca`).
+
+Windows refuses elliptic curve keys, even temporary ones, to a thread that impersonates a user it may only identify (in a process
+without the privilege to impersonate) or the anonymous one. They are used as the process, so the caller may impersonate anyone
+to log in with a password or a key. The login of `UseCurrentUser` is that user's, and needs more than an identification.
 
 ## Limits against hostile clients
 

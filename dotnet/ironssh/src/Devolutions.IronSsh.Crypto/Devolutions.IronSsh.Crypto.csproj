@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <IsPackable>true</IsPackable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>SSH key exchange, host and user keys, certificates, and packet protection, on the .NET cryptography classes.</Description>
   </PropertyGroup>
 
