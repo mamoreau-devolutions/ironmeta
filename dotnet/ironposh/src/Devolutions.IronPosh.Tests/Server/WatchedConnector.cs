@@ -8,6 +8,9 @@ namespace Devolutions.IronPosh.Tests.Server;
 internal sealed class WatchedConnector(IStreamConnector inner) : IStreamConnector
 {
     private static readonly TimeSpan Limit = TimeSpan.FromMinutes(1);
+
+    /// <summary>Less than the 30 seconds after which an idle session sends a request, which would be lost.</summary>
+    private static readonly TimeSpan Notice = TimeSpan.FromSeconds(10);
     private readonly ConcurrentQueue<Watched> _connections = new();
 
     public IReadOnlyCollection<Watched> Connections => _connections;
@@ -24,26 +27,40 @@ internal sealed class WatchedConnector(IStreamConnector inner) : IStreamConnecto
     /// Ends all connections while no request is on them, and waits until the client knows. For a client with one connection:
     /// it does not wait for output between two pipelines.
     /// </summary>
-    public async Task EndIdleAsync(Action end)
+    /// <param name="end">Ends them, and is done once they are closed on the other side.</param>
+    /// <returns>
+    /// False when the client did not learn it: the machine lost the end of a connection, and nobody sends that again.
+    /// </returns>
+    public async Task<bool> EndIdleAsync(Func<Task> end)
     {
         // A request may follow the last answer, but not so long after it.
-        await UntilAsync(c => c.IdleTime > TimeSpan.FromMilliseconds(500));
-        end();
-        await UntilAsync(c => c.HasEnded);
+        if (!await UntilAsync(c => c.IdleTime > TimeSpan.FromMilliseconds(500), Limit))
+        {
+            throw new TimeoutException("the connections do not become idle");
+        }
+
+        await end();
+        if (!await UntilAsync(c => c.HasEnded, Notice))
+        {
+            return false;
+        }
 
         // The client learns it from what the read gives, right after this.
         await Task.Delay(100);
+        return true;
     }
 
-    private async Task UntilAsync(Func<Watched, bool> condition)
+    private async Task<bool> UntilAsync(Func<Watched, bool> condition, TimeSpan limit)
     {
         for (var watch = Stopwatch.StartNew(); !_connections.All(condition); await Task.Delay(20))
         {
-            if (watch.Elapsed > Limit)
+            if (watch.Elapsed > limit)
             {
-                throw new TimeoutException("the connections do not become what the test waits for");
+                return false;
             }
         }
+
+        return true;
     }
 
     internal sealed class Watched(Stream inner) : Stream

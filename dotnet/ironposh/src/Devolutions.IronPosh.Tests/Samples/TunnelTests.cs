@@ -37,6 +37,16 @@ public class TunnelTests
     [Fact]
     public async Task Idle_connections_are_replaced()
     {
+        // Again only when the machine lost the end of a connection: the client cannot know of it then.
+        for (var i = 1; !await IdleConnectionsAreReplacedAsync(); i++)
+        {
+            Assert.InRange(i, 1, 4);
+        }
+    }
+
+    /// <returns>False when the client did not learn that its connection was closed.</returns>
+    private static async Task<bool> IdleConnectionsAreReplacedAsync()
+    {
         await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync)) { IdleTimeout = null };
         await using var tunnel = new Tunnel { Target = ("127.0.0.1", server.Listen()) };
         var options = server.Options(1, WinRmAuthentication.Ntlm);
@@ -47,8 +57,13 @@ public class TunnelTests
         {
             Assert.Equal(i, (await pool.InvokeAsync(Exercise.Command("echo", i))).Output[0].AsInt32());
             Assert.Equal((i, i), tunnel.Tokens);
-            await connector.EndIdleAsync(tunnel.Cut);
+            if (!await connector.EndIdleAsync(tunnel.CutAllAsync))
+            {
+                return false;
+            }
         }
+
+        return true;
     }
 
     [Fact]

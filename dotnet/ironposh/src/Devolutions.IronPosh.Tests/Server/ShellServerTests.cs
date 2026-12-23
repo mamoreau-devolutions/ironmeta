@@ -71,7 +71,11 @@ public class ShellServerTests
 
         // A request that crosses the end of its connection is lost, as with any HTTP client: the server may have run it, or
         // taken the output away that it asks for.
-        await connector.EndIdleAsync(server.Cut);
+        Assert.True(await connector.EndIdleAsync(() =>
+        {
+            server.Cut();
+            return Task.CompletedTask;
+        }));
         Assert.Equal(2, (await pool.InvokeAsync(Exercise.Command("echo", 2))).Output[0].AsInt32());
         Assert.Equal(2, server.ConnectionCount);
     }

@@ -65,6 +65,13 @@ internal sealed class Tunnel : IAsyncDisposable
         }
     }
 
+    /// <summary>Drops the connections to the server, and waits until those of the client are closed too.</summary>
+    public async Task CutAllAsync()
+    {
+        Cut();
+        await Task.WhenAll(_connections).ContinueWith(_ => { }, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
     private async Task AcceptAsync()
     {
         while (true)
