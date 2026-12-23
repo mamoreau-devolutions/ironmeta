@@ -42,11 +42,17 @@ public static class ClientAccounts
     }
 
     /// <summary>
-    /// The account that the name a client gave to NTLM means. Several can match when one of them has no domain: the one that
-    /// says as much as the client does comes first. The server's context checks the password of the same one.
+    /// The account that the name a client gave to NTLM means, or null when it is none. Several can match when one of them has no
+    /// domain: the one that says as much as the client does comes first. A context of a server must check the password of this
+    /// one, and <see cref="Find"/> tells the same one afterwards.
     /// </summary>
-    internal static NetworkCredential? FindNtlm(string name, IReadOnlyList<NetworkCredential> accounts)
+    /// <remarks>That is no proof: the client has only said its name. See <see cref="IsNtlmClient"/>.</remarks>
+    /// <param name="name">The client's name, <c>DOMAIN\user</c>, <c>user@domain</c> or <c>user</c>.</param>
+    /// <param name="accounts">The accounts of the server.</param>
+    public static NetworkCredential? FindNtlm(string name, IReadOnlyList<NetworkCredential> accounts)
     {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(accounts);
         var hasDomain = HasDomain(Split(name));
         return accounts.FirstOrDefault(account => HasDomain(Split(account)) == hasDomain && IsNtlmClient(name, account))
             ?? accounts.FirstOrDefault(account => IsNtlmClient(name, account));

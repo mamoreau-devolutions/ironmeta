@@ -115,7 +115,7 @@ internal sealed class NtlmServer : NtlmMechanism
         CheckChannelBinding(response.Pairs);
 
         // An empty name is an anonymous logon, which no account stands for.
-        if (client.User.Length == 0 || FindAccount(client.ToString(), _accounts) is not { } account)
+        if (client.User.Length == 0 || ClientAccounts.FindNtlm(client.ToString(), _accounts) is not { } account)
         {
             throw SspiError.LogonDenied("the client's account is not accepted here");
         }
@@ -194,31 +194,6 @@ internal sealed class NtlmServer : NtlmMechanism
         if (!CryptographicOperations.FixedTimeEquals(expected, message.Slice(offset, AuthenticateMessage.MicLength)))
         {
             throw SspiError.LogonDenied("the NTLM messages were altered on the way");
-        }
-    }
-
-    /// <summary>
-    /// The account that the client's name means. Several can match when one of them has no domain: the one that says as
-    /// much as the client does comes first, as in <see cref="ClientAccounts.Find"/>, which names the same one.
-    /// </summary>
-    private static NetworkCredential? FindAccount(string name, IReadOnlyList<NetworkCredential> accounts)
-    {
-        var hasDomain = HasDomain(name);
-        return accounts.FirstOrDefault(
-                account => HasDomain(AccountName.Of(account).ToString()) == hasDomain
-                    && ClientAccounts.IsNtlmClient(name, account))
-            ?? accounts.FirstOrDefault(account => ClientAccounts.IsNtlmClient(name, account));
-
-        static bool HasDomain(string name)
-        {
-            var separator = name.IndexOf('\\', StringComparison.Ordinal);
-            if (separator > 0)
-            {
-                return true;
-            }
-
-            var principal = name.LastIndexOf('@');
-            return principal > separator + 1 && principal < name.Length - 1;
         }
     }
 }
