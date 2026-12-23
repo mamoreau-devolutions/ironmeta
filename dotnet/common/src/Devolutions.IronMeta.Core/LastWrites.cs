@@ -111,40 +111,31 @@ public static class LastWrites
         Action onReceived,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(onReceived);
         try
         {
             if (reading is not null)
             {
-                await reading.ConfigureAwait(false);
+                // It may have been cancelled, and the peer is there all the same.
+                await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
 
-            await ReadAllAsync(stream).ConfigureAwait(false);
-        }
-        catch (Exception) when (stream is TlsStream && !cancellationToken.IsCancellationRequested)
-        {
-            await DropRawAsync(stream, onReceived, cancellationToken).ConfigureAwait(false);
+            var buffer = new byte[16 * 1024];
+            while (await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) > 0)
+            {
+                onReceived();
+            }
         }
         catch (Exception)
         {
             // The peer is gone, or had its time.
         }
-
-        async Task ReadAllAsync(Stream from)
-        {
-            var buffer = new byte[16 * 1024];
-            while (await from.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) > 0)
-            {
-                onReceived();
-            }
-        }
     }
 
-    /// <summary>
-    /// The same, below TLS when there is any: TLS that ended its writing may read no more.
-    /// </summary>
+    /// <summary>The same as <see cref="DropAsync"/>, without a read in progress. To be removed.</summary>
     public static Task DropRawAsync(Stream stream, Action onReceived, CancellationToken cancellationToken) =>
-        DropAsync(stream is TlsStream tls ? tls.Transport : stream, null, onReceived, cancellationToken);
+        DropAsync(stream, null, onReceived, cancellationToken);
 
     /// <summary>
     /// Waits for the task that reads to end, as long as <paramref name="received"/> changes at least once in

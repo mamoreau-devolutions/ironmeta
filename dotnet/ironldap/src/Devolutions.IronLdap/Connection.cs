@@ -357,12 +357,8 @@ internal sealed class Connection : IAsyncDisposable
                 framer.Advance(count);
             }
         }
-        catch (Exception) when (_isEndingWriting && !_stop.IsCancellationRequested)
-        {
-            await LastWrites.DropRawAsync(_stream, () => Interlocked.Increment(ref _received), _stop.Token)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        catch (Exception e) when (
+            (_isEndingWriting || e is OperationCanceledException) && !_stop.IsCancellationRequested)
         {
             await LastWrites.DropAsync(_stream, null, () => Interlocked.Increment(ref _received), _stop.Token)
                 .ConfigureAwait(false);

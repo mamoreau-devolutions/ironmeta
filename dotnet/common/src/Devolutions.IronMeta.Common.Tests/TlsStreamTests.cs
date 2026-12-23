@@ -125,6 +125,45 @@ public sealed class TlsStreamTests : IDisposable
         }
     }
 
+    /// <summary>A side that ended its writing still gets everything, also in a read that began before.</summary>
+    [Theory]
+    [InlineData(SslProtocols.Tls12, false, false)]
+    [InlineData(SslProtocols.Tls12, false, true)]
+    [InlineData(SslProtocols.Tls12, true, false)]
+    [InlineData(SslProtocols.Tls12, true, true)]
+    [InlineData(SslProtocols.Tls13, false, false)]
+    [InlineData(SslProtocols.Tls13, false, true)]
+    [InlineData(SslProtocols.Tls13, true, false)]
+    [InlineData(SslProtocols.Tls13, true, true)]
+    public async Task ReadsAfterItsWritingEnded(SslProtocols version, bool isServer, bool isReading)
+    {
+        var (near, far) = Pipes.Create();
+        await using var tls = new TlsStream(near);
+        await using var peer = new SslStream(far);
+        await (isServer ? ShakeHandsAsync(peer, tls, version) : ShakeHandsAsync(tls, peer, version));
+        var sent = RandomNumberGenerator.GetBytes(300_000);
+        using var received = new MemoryStream();
+        Task? reading = null;
+        if (isReading)
+        {
+            var isWaiting = near.WaitForARead();
+            reading = tls.CopyToAsync(received);
+            await isWaiting.WaitAsync(s_patience);
+        }
+
+        var writing = Task.Run(async () =>
+        {
+            await peer.WriteAsync(sent.AsMemory(0, 100_000));
+            Assert.Equal(0, await peer.ReadAsync(new byte[1]));
+            await peer.WriteAsync(sent.AsMemory(100_000));
+            await peer.ShutdownAsync();
+        });
+        Assert.True(await LastWrites.EndWritingAsync(tls, CancellationToken.None));
+        await (reading ?? tls.CopyToAsync(received)).WaitAsync(s_patience);
+        await writing.WaitAsync(s_patience);
+        Assert.Equal(sent, received.ToArray());
+    }
+
     [Theory]
     [MemberData(nameof(Writes))]
     public async Task EndsItsWritingAfterAWrite(string write)
@@ -603,13 +642,15 @@ public sealed class TlsStreamTests : IDisposable
         return (tls, peer);
     }
 
-    private Task ShakeHandsAsync(SslStream tls, SslStream peer) =>
+    private Task ShakeHandsAsync(SslStream tls, SslStream peer, SslProtocols version = SslProtocols.None) =>
         Task.WhenAll(
-            peer.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _server }),
+            peer.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions { ServerCertificate = _server, EnabledSslProtocols = version }),
             tls.AuthenticateAsClientAsync(
                 new SslClientAuthenticationOptions
                 {
                     TargetHost = "localhost",
+                    EnabledSslProtocols = version,
                     RemoteCertificateValidationCallback = (_, _, _, _) => true,
                 })).WaitAsync(s_patience);
 

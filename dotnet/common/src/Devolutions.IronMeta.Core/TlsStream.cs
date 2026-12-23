@@ -13,8 +13,7 @@ namespace Devolutions.IronMeta.Core;
 /// <remarks>
 /// A write that the peer does not take holds up the shutdown, and so does a read that answers a message of TLS itself, such as a
 /// new key or another handshake. So whoever calls it gives it a time limit, then disposes the stream.
-/// Windows decrypts nothing more once this side ended its writing: what the peer still sends is to be read from
-/// <see cref="Transport"/>, and is of no use then but to see it end. <see cref="LastWrites"/> does both.
+/// What the peer still sends is read as before, until it ends its writing too. <see cref="LastWrites"/> does all of this.
 /// </remarks>
 public sealed class TlsStream : SslStream
 {
