@@ -1,5 +1,6 @@
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Connector;
+using Devolutions.IronSmb.Crypto;
 using Devolutions.IronSmb.Pdu;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -249,7 +250,33 @@ public class ConnectionTests
         var echo = peer.SendAsync(new EchoRequest());
         await peer.AnswerAsync(await peer.ReceiveAsync(), new EchoResponse(), credits: 0);
         await echo;
-        await Assert.ThrowsAsync<SmbProtocolException>(() => peer.SendAsync(new EchoRequest()));
+        await Assert.ThrowsAsync<SmbCreditsException>(() => peer.SendAsync(new EchoRequest()));
+    }
+
+    /// <summary>
+    /// A session ends with a request waiting in it: its caller hears of it, and an encrypted answer that comes all the
+    /// same does not end the connection, which has other sessions to serve.
+    /// </summary>
+    [Fact]
+    public async Task AnEncryptedAnswerAfterTheSession()
+    {
+        using var peer = new Peer();
+        using var key = new EncryptionKey(Cipher.Aes128Gcm, new byte[16]);
+        var crypto = new SessionCrypto { Encryption = key, Decryption = key };
+        peer.Connection.RegisterSession(5, crypto);
+        var waiting = peer.Connection.SendAsync(
+            new Request(new EchoRequest()) { SessionId = 5, Session = crypto, Encrypt = true }, default);
+        await SmbTransport.ReadFrameAsync(peer.Stream);
+        Assert.True(peer.Connection.UnregisterSession(5));
+        var error = await Assert.ThrowsAsync<SmbStatusException>(() => waiting.WaitAsync(TestServer.Patience / 6));
+        Assert.Equal(NtStatus.UserSessionDeleted, error.Status);
+
+        var header = new Header(Command.Echo) { SessionId = 5, Credits = 10, Flags = HeaderFlags.ServerToRedir };
+        var late = new ResponseMessage(header, new EchoResponse()).Encode();
+        await SmbTransport.WriteFrameAsync(peer.Stream, key.Encrypt(5, late));
+        var other = peer.SendAsync(new EchoRequest());
+        await peer.AnswerAsync(await peer.ReceiveAsync(), new EchoResponse());
+        await other;
     }
 
     [Fact]

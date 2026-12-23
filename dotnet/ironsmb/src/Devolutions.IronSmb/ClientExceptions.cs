@@ -9,6 +9,20 @@ public sealed class SmbConnectionClosedException : IOException
     public string Reason { get; }
 }
 
+/// <summary>The server lets the client hold fewer credits than a request costs (one per 64 KiB).</summary>
+public sealed class SmbCreditsException : IOException
+{
+    public SmbCreditsException(uint granted, ushort needed)
+        : base($"the server granted {granted} credits, a {needed}-credit request cannot be sent") =>
+        (Granted, Needed) = (granted, needed);
+
+    /// <summary>The credits the client holds.</summary>
+    public uint Granted { get; }
+
+    /// <summary>What the request costs.</summary>
+    public ushort Needed { get; }
+}
+
 /// <summary>A remote procedure call over a named pipe failed: an RPC fault or a non-zero Win32 result.</summary>
 public sealed class SmbRpcException : IOException
 {

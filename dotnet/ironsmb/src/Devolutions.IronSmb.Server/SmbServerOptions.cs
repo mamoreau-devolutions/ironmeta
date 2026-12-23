@@ -35,6 +35,11 @@ public sealed record SmbServerOptions
     /// <summary>Grants large MTU (requests of several credits) for 2.1 and later.</summary>
     public bool LargeMtu { get; init; } = true;
 
+    /// <summary>
+    /// The most credits a client may hold, one at least: with large MTU, each is worth 64 KiB of a read or a write.
+    /// </summary>
+    public uint MaxCredits { get; init; } = 512;
+
     /// <summary>The largest read, write and transaction, when large MTU is granted.</summary>
     public int MaxIOSize { get; init; } = 8 * 1024 * 1024;
 

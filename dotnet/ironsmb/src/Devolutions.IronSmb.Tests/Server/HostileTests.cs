@@ -187,6 +187,52 @@ public abstract class HostileTests
         Assert.Equal(NtStatus.NetworkNameDeleted, await client.RequestAsync(client.NextHeader(2), read));
     }
 
+    // [MS-SMB2] 3.3.5.2.7.2: a related request uses the handle that the one before it names, not only one it opened,
+    // and one without a handle before it fails.
+    [SkippableFact]
+    public async Task RelatedRequestsTakeTheHandleOfTheOneBefore()
+    {
+        await using var server = await StartAsync();
+        await (await server.ConnectTreeAsync()).WriteAllBytesAsync("a.txt", new byte[3]);
+        using var client = await RawClient.AuthenticateAsync(server);
+        await client.SendEncryptedAsync(
+            (client.NextHeader(), new TreeConnectRequest { Path = $@"\\localhost\{TestServer.Share}" }));
+        var treeId = (await client.ReceiveAsync())[0].Header.TreeId;
+        await client.SendEncryptedAsync((client.NextHeader() with { TreeId = treeId }, new CreateRequest
+        {
+            Name = "a.txt",
+            DesiredAccess = AccessMask.FileReadData,
+            CreateDisposition = CreateDisposition.Open,
+        }));
+        var fileId = Assert.IsType<CreateResponse>((await client.ReceiveAsync())[0].Body).FileId;
+
+        async Task<NtStatus[]> ChainAsync(params RequestBody[] bodies)
+        {
+            await client.SendEncryptedAsync([.. bodies.Select((body, index) => (
+                client.NextHeader() with
+                {
+                    TreeId = treeId,
+                    Flags = index == 0 ? 0 : HeaderFlags.RelatedOperations,
+                },
+                body))]);
+            return [.. (await client.ReceiveAsync()).Select(response => response.Header.Status)];
+        }
+
+        var related = new ReadRequest { Length = 3, FileId = FileId.Related };
+        var close = new CloseRequest { FileId = FileId.Related };
+        Assert.Equal(
+            [NtStatus.Success, NtStatus.Success], await ChainAsync(related with { FileId = fileId }, close));
+        Assert.Equal(
+            [NtStatus.Success, NtStatus.InvalidHandle, NtStatus.InvalidHandle],
+            await ChainAsync(new EchoRequest(), related, close));
+
+        // Related to nothing.
+        using var other = await NegotiatedAsync(server);
+        await other.SendAsync(new EchoRequest().EncodeRequest(
+            new Header { MessageId = 1, CreditCharge = 1, Credits = 1, Flags = HeaderFlags.RelatedOperations }));
+        Assert.Equal(NtStatus.InvalidParameter, (await other.ReceiveAsync())[0].Header.Status);
+    }
+
     // [MS-SMB2] 3.3.5.2.9: CLOSE, LOCK and LOGOFF go on while the session reauthenticates.
     [SkippableFact]
     public async Task ClosesGoOnDuringAReauthentication()

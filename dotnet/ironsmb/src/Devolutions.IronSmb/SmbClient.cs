@@ -21,6 +21,9 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
 
     private readonly Endpoint? _endpoint;
     private readonly NetworkCredential? _connectionCredential;
+    private readonly uint _maxRead;
+    private readonly uint _maxWrite;
+    private readonly uint _maxTransact;
     private readonly object _lock = new();
     private readonly List<SmbClient> _owned = [];
     private bool _disposed;
@@ -40,9 +43,9 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
         Options = options;
         _endpoint = endpoint;
         var cap = info.SupportsLargeMtu ? MaxIoSizeLimit : SmallMtu;
-        MaxReadSize = Math.Clamp(info.MaxReadSize, 1, cap);
-        MaxWriteSize = Math.Clamp(info.MaxWriteSize, 1, cap);
-        MaxTransactSize = Math.Clamp(info.MaxTransactSize, 1, cap);
+        _maxRead = Math.Clamp(info.MaxReadSize, 1, cap);
+        _maxWrite = Math.Clamp(info.MaxWriteSize, 1, cap);
+        _maxTransact = Math.Clamp(info.MaxTransactSize, 1, cap);
     }
 
     /// <summary>What was negotiated.</summary>
@@ -59,14 +62,14 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     /// <summary>The name of the server, for its service principal name and the share paths.</summary>
     public string ServerName => ConnectionInfo.ServerName;
 
-    /// <summary>The largest read in one request.</summary>
-    public uint MaxReadSize { get; }
+    /// <summary>The largest read in one request, which the credits that the server grants can pay for.</summary>
+    public uint MaxReadSize => Math.Min(_maxRead, Connection.AffordableSize);
 
-    /// <summary>The largest write in one request.</summary>
-    public uint MaxWriteSize { get; }
+    /// <summary>The largest write in one request, as for reads.</summary>
+    public uint MaxWriteSize => Math.Min(_maxWrite, Connection.AffordableSize);
 
-    /// <summary>The largest query, listing or control output in one request.</summary>
-    public uint MaxTransactSize { get; }
+    /// <summary>The largest query, listing or control output in one request, as for reads.</summary>
+    public uint MaxTransactSize => Math.Min(_maxTransact, Connection.AffordableSize);
 
     /// <summary>
     /// Timeout of each request of this connection, at first <see cref="SmbClientOptions.RequestTimeout"/>; the

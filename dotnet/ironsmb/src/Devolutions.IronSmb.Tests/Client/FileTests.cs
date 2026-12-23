@@ -239,6 +239,29 @@ public abstract class FileTests
         }
     }
 
+    /// <summary>
+    /// A server may never let the client hold what its largest reads and writes cost: they shrink. A request that waits
+    /// for something else (a watch here) gives no credits back, so nothing waits for its answer.
+    /// </summary>
+    [SkippableFact]
+    public async Task FewCreditsMakeSmallRequests()
+    {
+        await using var server = await StartAsync(new() { MaxCredits = 4 });
+        var tree = await server.ConnectTreeAsync();
+        var data = TestData.Pattern(3_000_000, 5);
+        async Task TransferAsync(string name)
+        {
+            await tree.WriteAllBytesAsync(name, data);
+            Same(data, await tree.ReadAllBytesAsync(name));
+            await using var file = await tree.OpenAsync(name, SmbOpenOptions.Read);
+            Assert.NotEqual(0, (await file.ReadBlockAsync(0, 1 << 20)).Length);
+        }
+
+        await TransferAsync("a.bin");
+        await using var watcher = await tree.WatchAsync("", CompletionFilter.Attributes, recursive: false);
+        await TransferAsync("b.bin").WaitAsync(TestServer.Patience / 3);
+    }
+
     [SkippableFact]
     public async Task LargeDirectoryListing()
     {

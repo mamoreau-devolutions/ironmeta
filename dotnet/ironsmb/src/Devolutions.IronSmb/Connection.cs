@@ -139,6 +139,9 @@ internal sealed class Connection
     private List<Pending> _cancels = [];
     private ulong _nextMessageId;
     private uint _credits = 1;
+
+    /// <summary>The most credits held at once, since they were last too few for a request.</summary>
+    private uint _mostCredits = 1;
     private SmbConnectionClosedException? _closed;
 
     /// <summary>Completed, and replaced, when credits, a CANCEL or the end of the connection come.</summary>
@@ -155,6 +158,18 @@ internal sealed class Connection
 
     /// <summary>The opens and break events: a channel of a session shares those of the first connection.</summary>
     public BreakRegistry Breaks { get; set; } = new();
+
+    /// <summary>The largest payload that the credits held allow in one request.</summary>
+    public uint AffordableSize
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return Math.Clamp(_mostCredits, 1, ushort.MaxValue) * 65536;
+            }
+        }
+    }
 
     /// <summary>Whether the connection is closed.</summary>
     public bool IsClosed
@@ -195,12 +210,25 @@ internal sealed class Connection
         }
     }
 
-    public void UnregisterSession(ulong sessionId)
+    /// <summary>
+    /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
+    /// Returns whether answers, which need the keys of the session, may still come.
+    /// </summary>
+    public bool UnregisterSession(ulong sessionId)
     {
+        Pending[] waiting;
         lock (_lock)
         {
             _sessions.Remove(sessionId);
+            waiting = [.. _pending.Values.Where(pending => pending.SessionId == sessionId)];
         }
+
+        foreach (var pending in waiting)
+        {
+            pending.Fail(new SmbStatusException(pending.Command, NtStatus.UserSessionDeleted));
+        }
+
+        return waiting.Length != 0;
     }
 
     /// <summary>
@@ -441,16 +469,22 @@ internal sealed class Connection
             change = _change.Task;
             if (_credits < charge)
             {
-                // Without a request in flight, no response is coming to grant more credits.
-                return _pending.Count == 0
-                    ? throw new SmbProtocolException(
-                        $"the server granted {_credits} credits, a {charge}-credit request cannot be sent")
-                    : false;
+                // Is a response coming to grant more? The interim one of a request that waits did, and its final one
+                // grants none ([MS-SMB2] 3.3.4.2).
+                if (_pending.Count != 0
+                    && (_credits == 0 || _pending.Values.Any(request => request.AsyncId is null)))
+                {
+                    return false;
+                }
+
+                _mostCredits = _credits;
+                throw new SmbCreditsException(_credits, charge);
             }
 
             _credits -= charge;
             pending = new Pending
             {
+                Command = request.Body.Command,
                 MessageId = _nextMessageId,
                 SessionId = request.SessionId,
                 Session = _sessions.GetValueOrDefault(request.SessionId),
@@ -662,7 +696,10 @@ internal sealed class Connection
             {
                 lock (_lock)
                 {
-                    return _sessions.GetValueOrDefault(id)?.Decryption;
+                    // A response may come after its session ended; the connection has others to serve.
+                    var session = _sessions.GetValueOrDefault(id)
+                        ?? _pending.Values.FirstOrDefault(request => request.SessionId == id)?.Session;
+                    return session?.Decryption;
                 }
             },
             Compression);
@@ -704,6 +741,7 @@ internal sealed class Connection
         lock (_lock)
         {
             _credits = uint.MaxValue - _credits < header.Credits ? uint.MaxValue : _credits + header.Credits;
+            _mostCredits = Math.Max(_mostCredits, _credits);
             if (_pending.TryGetValue(header.MessageId, out pending))
             {
                 if (interim)
@@ -811,6 +849,8 @@ internal sealed class Connection
 
     private sealed class Pending
     {
+        public required Command Command { get; init; }
+
         public required ulong MessageId { get; init; }
 
         /// <summary>

@@ -48,6 +48,8 @@ internal sealed record ServerSetup
 
     public bool LargeMtu { get; init; } = true;
 
+    public uint MaxCredits { get; init; } = 512;
+
     public bool Leasing { get; init; } = true;
 
     public bool Multichannel { get; init; } = true;
@@ -222,6 +224,7 @@ internal sealed class LocalServer : TestServer
             AllowAnonymous = setup.AllowAnonymous,
             UnknownUsersAreGuests = setup.UnknownUsersAreGuests,
             LargeMtu = setup.LargeMtu,
+            MaxCredits = setup.MaxCredits,
             Leasing = setup.Leasing,
             Multichannel = setup.Multichannel,
             Compression = setup.Compression ? CompressionContext.Supported : null,
@@ -358,6 +361,7 @@ internal sealed class RustServer : TestServer
         Flag("--no-leasing", !setup.Leasing);
         Flag("--no-multichannel", !setup.Multichannel);
         Flag("--no-compression", !setup.Compression);
+        arguments.AddRange(["--max-credits", $"{setup.MaxCredits}"]);
         Time("--session-lifetime", setup.SessionLifetime);
         Time("--break-timeout", setup.BreakTimeout);
         foreach (var cipher in setup.Ciphers)

@@ -359,8 +359,11 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         }
         finally
         {
-            Forget();
-            Info.Keys?.Dispose();
+            // Left to the garbage collector when an answer may still need them.
+            if (!Forget())
+            {
+                Info.Keys?.Dispose();
+            }
         }
     }
 
@@ -582,25 +585,34 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
         credential ??= CurrentCredential();
 
-        // The first channel may be lost.
-        var channel = NextChannel();
-        var client = channel.Client;
-        using var setup = SessionSetup.Reauthenticate(
-            client.ConnectionInfo, client.CredentialHere(credential), client.SecurityContextFactory, SessionId);
-        try
+        while (true)
         {
-            var step = await client.RunSessionSetupAsync(
-                setup, channel.Crypto, IsEncrypted, CancellationToken.None).ConfigureAwait(false);
-            if (step is not SessionStep.Reauthenticated)
+            // The first channel may be lost.
+            var channel = NextChannel();
+            var client = channel.Client;
+            using var setup = SessionSetup.Reauthenticate(
+                client.ConnectionInfo, client.CredentialHere(credential), client.SecurityContextFactory, SessionId);
+            try
             {
-                throw new SmbProtocolException("unexpected end of the reauthentication");
+                var step = await client.RunSessionSetupAsync(
+                    setup, channel.Crypto, IsEncrypted, CancellationToken.None).ConfigureAwait(false);
+                if (step is not SessionStep.Reauthenticated)
+                {
+                    throw new SmbProtocolException("unexpected end of the reauthentication");
+                }
+
+                break;
             }
-        }
-        catch
-        {
-            // The server removed the session.
-            Forget();
-            throw;
+            catch (SmbConnectionClosedException) when (!client.IsConnected && ChannelCount > 0)
+            {
+                // Lost meanwhile: the session goes on over its other channels ([MS-SMB2] 3.2.7.1).
+            }
+            catch
+            {
+                // The server removed the session.
+                Forget();
+                throw;
+            }
         }
 
         lock (_lock)
@@ -747,23 +759,32 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         }
     }
 
-    /// <summary>Forgets the session on each of its connections, and closes the channels it opened.</summary>
-    private void Forget()
+    /// <summary>
+    /// Forgets the session on each of its connections, and closes the channels it opened. Returns whether answers,
+    /// which need its keys, may still come.
+    /// </summary>
+    private bool Forget()
     {
+        var awaited = false;
         foreach (var channel in _channels)
         {
-            Drop(channel);
+            awaited |= Drop(channel);
         }
+
+        return awaited;
     }
 
-    private void Drop(Channel channel)
+    private bool Drop(Channel channel)
     {
-        channel.Client.Connection.UnregisterSession(SessionId);
+        var awaited = channel.Client.Connection.UnregisterSession(SessionId);
         if (channel.IsOwned)
         {
             channel.Client.Dispose();
             channel.Crypto.Signer?.Dispose();
+            return false;
         }
+
+        return awaited;
     }
 
     private async Task<ReadOnlyMemory<byte>> IpcControlAsync(

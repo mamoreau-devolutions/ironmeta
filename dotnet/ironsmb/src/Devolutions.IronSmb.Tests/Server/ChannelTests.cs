@@ -151,6 +151,23 @@ public abstract class ChannelTests
         Assert.Same(session, file.Tree.Session);
     }
 
+    // [MS-SMB2] 3.2.7.1: the session goes on over its other channels, also when the lost one was reauthenticating it.
+    [SkippableFact]
+    public async Task AChannelLostWhileReauthenticating()
+    {
+        await using var server = await StartAsync();
+        var toLose = 0;
+        var network = new RelayConnector { OnRequest = _ => Interlocked.Exchange(ref toLose, 0) == 0 };
+        var session = await server.AuthenticateAsync(options => options with { Connector = network });
+        await session.AddChannelAsync(server.Address);
+        var tree = await session.ConnectTreeAsync(TestServer.Share);
+        await server.ExpireSessionsAsync();
+        toLose = 1;
+        await session.ReauthenticateAsync();
+        Assert.Equal(1, session.ChannelCount);
+        await tree.WriteAllBytesAsync("after.txt", new byte[1]);
+    }
+
     /// <summary>Nothing fails with it, but the server counts the losses too.</summary>
     [SkippableFact]
     public async Task AnIdleChannelThatIsLostIsCounted()

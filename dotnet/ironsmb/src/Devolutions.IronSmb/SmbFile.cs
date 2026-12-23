@@ -177,15 +177,29 @@ public sealed class SmbFile : IAsyncDisposable
     {
         var tree = Tree;
         length = Math.Min(length, tree.Session.Client.MaxReadSize);
-        var response = await SendAsync(
-            id => new ReadRequest
+        Response response;
+        while (true)
+        {
+            try
             {
-                Length = length,
-                Offset = offset,
-                FileId = id,
-                Flags = tree.CompressesData ? ReadFlags.RequestCompressed : ReadFlags.None,
-            },
-            cancellationToken).ConfigureAwait(false);
+                response = await SendAsync(
+                    id => new ReadRequest
+                    {
+                        Length = length,
+                        Offset = offset,
+                        FileId = id,
+                        Flags = tree.CompressesData ? ReadFlags.RequestCompressed : ReadFlags.None,
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (SmbCreditsException e) when (e.Granted != 0 && e.Granted < e.Needed)
+            {
+                // The server took back the credits it costs.
+                length = Math.Min(length, e.Granted * 65536);
+            }
+        }
+
         return response.Body switch
         {
             ReadResponse { Data: var data } => data.Length <= length
@@ -223,7 +237,6 @@ public sealed class SmbFile : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(destination);
-        var chunk = Math.Min(Client.MaxReadSize, MaxChunk);
         var size = IsPipe
             ? 0
             : (await GetMetadataAsync(cancellationToken).ConfigureAwait(false)).Length;
@@ -232,6 +245,7 @@ public sealed class SmbFile : IAsyncDisposable
         // Known size: read chunks concurrently, in order.
         while (offset < size)
         {
+            var chunk = Math.Min(Client.MaxReadSize, MaxChunk);
             using var abort = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var window = new Queue<(uint Length, Task<ReadOnlyMemory<byte>> Data)>();
             var next = offset;
@@ -279,7 +293,7 @@ public sealed class SmbFile : IAsyncDisposable
         // The file may have grown since the size was queried.
         while (true)
         {
-            var data = await ReadBlockAsync(offset, chunk, cancellationToken).ConfigureAwait(false);
+            var data = await ReadBlockAsync(offset, MaxChunk, cancellationToken).ConfigureAwait(false);
             if (data.IsEmpty)
             {
                 return;
@@ -818,15 +832,28 @@ public sealed class SmbFile : IAsyncDisposable
 
     private async Task WriteChunkAsync(ulong offset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
+        var most = data.Length;
         do
         {
-            var response = await SendAsync(
-                id => new WriteRequest { Offset = offset, FileId = id, Data = data }, cancellationToken)
-                .ConfigureAwait(false);
-            var count = response.Expect<WriteResponse>(Command.Write).Count;
-            if (count > data.Length)
+            var piece = data[..Math.Min(data.Length, most)];
+            Response response;
+            try
             {
-                throw new SmbProtocolException($"a WRITE of {data.Length} bytes wrote {count}");
+                response = await SendAsync(
+                    id => new WriteRequest { Offset = offset, FileId = id, Data = piece }, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (SmbCreditsException e) when (e.Granted != 0 && e.Granted < e.Needed)
+            {
+                // The server took back the credits it costs.
+                most = (int)Math.Min(e.Granted * 65536, (uint)piece.Length);
+                continue;
+            }
+
+            var count = response.Expect<WriteResponse>(Command.Write).Count;
+            if (count > piece.Length)
+            {
+                throw new SmbProtocolException($"a WRITE of {piece.Length} bytes wrote {count}");
             }
 
             if (count == 0 && !data.IsEmpty)

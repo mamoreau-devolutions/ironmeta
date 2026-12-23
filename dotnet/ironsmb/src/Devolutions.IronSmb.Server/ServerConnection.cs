@@ -110,9 +110,6 @@ internal sealed record CountedRequest(Open Open, ushort Sequence);
 /// </summary>
 internal sealed partial class ServerConnection
 {
-    /// <summary>The credits the server lets a client hold.</summary>
-    private const uint MaxCredits = 512;
-
     /// <summary>
     /// The requests a connection may have waiting: their interim responses give their credits back, which limit nothing
     /// then.

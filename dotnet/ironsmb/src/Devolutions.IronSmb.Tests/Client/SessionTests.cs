@@ -536,6 +536,39 @@ public abstract class SessionTests
         Assert.InRange(tree.Session.Reauthentications, 1, long.MaxValue);
     }
 
+    /// <summary>
+    /// The server answers nothing more in a session that ended: what waits there (a watch, a lock) ends with it.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WaitingRequestsEndWithTheirSession(bool fails)
+    {
+        await using var server = await StartAsync();
+        await using var holder = await (await server.ConnectTreeAsync()).OpenAsync("locked.bin", ReadWrite);
+        await holder.LockAsync(0, 1, exclusive: true);
+        var tree = await server.ConnectTreeAsync();
+        var watcher = await tree.WatchAsync("", CompletionFilter.FileName, recursive: false);
+        var file = await tree.OpenAsync("locked.bin", ReadWrite);
+        var watching = watcher.ReadAsync();
+        var locking = file.LockAsync(0, 1, exclusive: true);
+        await Task.Delay(100);
+        if (fails)
+        {
+            await FailsAsync(
+                NtStatus.LogonFailure,
+                () => tree.Session.ReauthenticateAsync(TestServer.CredentialOf(TestServer.User, "not the password")));
+        }
+        else
+        {
+            await tree.Session.LogoffAsync();
+        }
+
+        var patience = TestServer.Patience / 3;
+        await FailsAsync(NtStatus.UserSessionDeleted, () => watching.WaitAsync(patience));
+        await FailsAsync(NtStatus.UserSessionDeleted, () => locking.WaitAsync(patience));
+    }
+
     [SkippableFact]
     public async Task ReauthenticationWithOtherCredentials()
     {

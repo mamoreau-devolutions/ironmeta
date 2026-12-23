@@ -198,10 +198,23 @@ internal sealed partial class ServerConnection
         {
             header.SessionId = state.SessionId;
             header.TreeId = state.TreeId;
+            if (!state.IsStarted)
+            {
+                // [MS-SMB2] 3.3.5.2.7.2: related to nothing.
+                state.Failed = NtStatus.InvalidParameter;
+            }
         }
         else
         {
-            state.Failed = null;
+            (state.Failed, state.FileId) = (null, null);
+        }
+
+        state.IsStarted = true;
+        state.Named = body is null ? null : FileOf(body);
+        if (header.IsRelated && state is { Failed: null, FileId: null } && state.Named == FileId.Related
+            && body is not IoctlRequest)
+        {
+            state.Failed = NtStatus.InvalidHandle;
         }
 
         if (header.Command == Command.Cancel)
@@ -346,10 +359,28 @@ internal sealed partial class ServerConnection
         }
     }
 
-    /// <summary>The request with the file its compound created, when it names that one.</summary>
-    private static RequestBody Resolve(RequestBody body, FileId? created)
+    /// <summary>The handle that a request names.</summary>
+    private static FileId? FileOf(RequestBody body) => body switch
     {
-        FileId Actual(FileId id) => id == FileId.Related && created is { } file ? file : id;
+        CloseRequest r => r.FileId,
+        FlushRequest r => r.FileId,
+        ReadRequest r => r.FileId,
+        WriteRequest r => r.FileId,
+        LockRequest r => r.FileId,
+        IoctlRequest r => r.FileId,
+        QueryDirectoryRequest r => r.FileId,
+        QueryInfoRequest r => r.FileId,
+        SetInfoRequest r => r.FileId,
+        ChangeNotifyRequest r => r.FileId,
+        _ => null,
+    };
+
+    /// <summary>
+    /// The request with the file that the one before it in its compound created or named, when it names that one.
+    /// </summary>
+    private static RequestBody Resolve(RequestBody body, FileId? previous)
+    {
+        FileId Actual(FileId id) => id == FileId.Related && previous is { } file ? file : id;
         return body switch
         {
             CloseRequest r => r with { FileId = Actual(r.FileId) },
@@ -515,7 +546,8 @@ internal sealed partial class ServerConnection
             SessionId = reply.SessionId ?? received.SessionId,
         };
         (state.SessionId, state.TreeId) = (header.SessionId, header.TreeId);
-        state.FileId = reply.FileId ?? state.FileId;
+        var named = state.Named == FileId.Related ? null : state.Named;
+        state.FileId = reply.FileId ?? named ?? state.FileId;
         if (reply.Pending is { } pending)
         {
             header.Flags |= HeaderFlags.AsyncCommand;
@@ -580,7 +612,8 @@ internal sealed partial class ServerConnection
     /// <summary>The credits granted with a response, whose charge its request already spent.</summary>
     private ushort GrantCredits(in Header header)
     {
-        var granted = Math.Min(Math.Max(header.Credits, (ushort)1), MaxCredits - Math.Min(_window.Credits, MaxCredits));
+        var most = _options.MaxCredits;
+        var granted = Math.Min(Math.Max(header.Credits, (ushort)1), most - Math.Min(_window.Credits, most));
         if (_window.Credits + granted == 0)
         {
             granted = 1;
@@ -667,9 +700,17 @@ internal sealed partial class ServerConnection
 
         public uint TreeId { get; set; }
 
+        /// <summary>The handle that the previous request opened or named.</summary>
         public FileId? FileId { get; set; }
 
-        /// <summary>The status of a failed CREATE, which fails the related requests that follow.</summary>
+        /// <summary>The handle that the request at hand names.</summary>
+        public FileId? Named { get; set; }
+
+        public bool IsStarted { get; set; }
+
+        /// <summary>
+        /// The status of a failed CREATE, or of a chain that cannot be, which fails the related requests that follow.
+        /// </summary>
         public NtStatus? Failed { get; set; }
     }
 }
