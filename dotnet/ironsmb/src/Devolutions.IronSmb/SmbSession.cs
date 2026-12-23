@@ -106,7 +106,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     /// Stops waiting. The reauthentication goes on: the other requests of the session need it.
     /// </param>
     public Task ReauthenticateAsync(SmbCredential? credential = null, CancellationToken cancellationToken = default) =>
-        ReauthenticateAfterAsync(null, credential).WaitAsync(cancellationToken);
+        ReauthenticateAfterAsync(null, credential).Observed().WaitAsync(cancellationToken);
 
     /// <summary>
     /// Sends any request of this session and returns its final response, even an error: what a proxy that terminated a
@@ -314,7 +314,14 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
         foreach (var channel in removed)
         {
-            Drop(channel);
+            // The session goes on: what waits there goes again on another channel, if it may.
+            Volatile.Write(ref channel.IsDropped, true);
+            channel.Client.Connection.UnregisterSession(SessionId, goesOn: true);
+            if (channel.IsOwned)
+            {
+                // Its keys are left to the garbage collector: a request may be about to be signed.
+                channel.Client.Dispose();
+            }
         }
 
         var added = await ConnectInterfacesAsync(interfaces, maxChannels, cancellationToken).ConfigureAwait(false);
@@ -457,7 +464,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
                     flags |= HeaderFlags.ReplayOperation;
                     continue;
                 case NtStatus.NetworkSessionExpired when replays.AfterExpiry():
-                    await ReauthenticateAfterAsync(generation, null).WaitAsync(cancellationToken)
+                    await ReauthenticateAfterAsync(generation, null).Observed().WaitAsync(cancellationToken)
                         .ConfigureAwait(false);
                     continue;
                 // The one that went before its channel was lost closed it.
@@ -515,7 +522,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     /// </summary>
     private bool CanReplay(Channel channel, RequestBody body, bool waits)
     {
-        if (channel.Client.IsConnected || !Client.Dialect.IsSmb3())
+        if ((channel.Client.IsConnected && !Volatile.Read(ref channel.IsDropped)) || !Client.Dialect.IsSmb3())
         {
             return false;
         }
@@ -889,6 +896,9 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
 
         /// <summary>Not 0 when the loss of the channel was counted in the session's sequence.</summary>
         public int Lost;
+
+        /// <summary>The session does without it, though its connection may be open.</summary>
+        public bool IsDropped;
 
         public SmbClient Client { get; } = client;
 

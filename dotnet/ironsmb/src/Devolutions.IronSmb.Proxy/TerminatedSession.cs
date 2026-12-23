@@ -474,7 +474,8 @@ internal sealed class TerminatedSession : IDisposable
 
         var call = flight.Call;
         RequestInfo info;
-        bool encrypt;
+        Tree? tree;
+        Open? open;
         lock (_gate)
         {
             if (CheckOwner(call) is { } status)
@@ -483,8 +484,11 @@ internal sealed class TerminatedSession : IDisposable
             }
 
             info = Describe(call);
-            encrypt = _trees.GetValueOrDefault(call.Header.TreeId)?.Encrypt ?? false;
+            tree = _trees.GetValueOrDefault(call.Header.TreeId);
+            open = info.FileId is { } file ? _opens.GetValueOrDefault(file) : null;
         }
+
+        var encrypt = tree?.Encrypt ?? false;
 
         Verdict verdict;
         lock (_filterGate)
@@ -536,9 +540,19 @@ internal sealed class TerminatedSession : IDisposable
             return Outcome.Error(NtStatus.UnexpectedNetworkError);
         }
 
+        (RequestBody Body, uint TreeId)? undo = null;
         lock (_gate)
         {
-            Learn(info, response, call.User);
+            // From here on it is too late to cancel the call. When it was, the client knows nothing of what it made.
+            if (!Commit(flight))
+            {
+                undo = Undo(body, call.Header.TreeId, response);
+            }
+
+            if (undo is null)
+            {
+                Learn(info, response, call.User, tree, open);
+            }
         }
 
         lock (_filterGate)
@@ -546,8 +560,28 @@ internal sealed class TerminatedSession : IDisposable
             _filter.OnResponse(info, response.Header.Status);
         }
 
+        if (undo is var (undoing, treeId))
+        {
+            await CleanUpAsync([(undoing, treeId, encrypt)]).ConfigureAwait(false);
+            return Outcome.Error(NtStatus.Cancelled);
+        }
+
         return new Outcome(response.Header.Status, response.Header.TreeId, response.Body);
     }
+
+    /// <summary>
+    /// The request that undoes what a cancelled one made, on its tree: nobody would close the handle, disconnect the
+    /// tree or unlock the range.
+    /// </summary>
+    private static (RequestBody Body, uint TreeId)? Undo(RequestBody request, uint treeId, RawResponse response) =>
+        (request, response.Body) switch
+        {
+            _ when !response.Header.Status.IsSuccess() => null,
+            (_, CreateResponse created) => (new CloseRequest { FileId = created.FileId }, treeId),
+            (_, TreeConnectResponse) => (new TreeDisconnectRequest(), response.Header.TreeId),
+            (LockRequest locking, LockResponse) when locking.Undo() is { } unlocking => (unlocking, treeId),
+            _ => null,
+        };
 
     /// <summary>Makes a request that the filter let through: on the server, or on the service of its pipe.</summary>
     private async Task<RawResponse> AnswerAsync(Flight flight, RequestBody body, bool encrypt)
@@ -693,7 +727,8 @@ internal sealed class TerminatedSession : IDisposable
         false);
 
     /// <summary>
-    /// The client can no longer cancel the call, whose answer takes a message out of a pipe; false when it did.
+    /// The client can no longer cancel the call, which was made, or whose answer takes a message out of a pipe; false
+    /// when it did.
     /// </summary>
     private bool Commit(Flight flight)
     {
@@ -789,11 +824,17 @@ internal sealed class TerminatedSession : IDisposable
     }
 
     /// <summary>Follows the trees and opens.</summary>
-    private void Learn(RequestInfo request, RawResponse response, string user)
+    /// <param name="request">The request.</param>
+    /// <param name="response">Its answer.</param>
+    /// <param name="user">Who made it.</param>
+    /// <param name="tree">Its tree, when it was made: the server may have given the id to another one since.</param>
+    /// <param name="open">Its open, likewise.</param>
+    private void Learn(RequestInfo request, RawResponse response, string user, Tree? tree, Open? open)
     {
         switch (request.Command, response.Body)
         {
             case (Command.TreeConnect, TreeConnectResponse connected):
+                ForgetTree(response.Header.TreeId);
                 _trees[response.Header.TreeId] = new Tree(
                     request.SessionId,
                     request.Share ?? "",
@@ -801,7 +842,8 @@ internal sealed class TerminatedSession : IDisposable
                     connected,
                     RequestInfo.SaysDfs(connected));
                 break;
-            case (Command.TreeDisconnect, _):
+            case (Command.TreeDisconnect, _)
+                when ReferenceEquals(_trees.GetValueOrDefault(request.TreeId), tree):
                 ForgetTree(request.TreeId);
                 break;
             case (Command.Create, CreateResponse created):
@@ -812,7 +854,8 @@ internal sealed class TerminatedSession : IDisposable
                     request.Path ?? "",
                     LearnPipe(request, created, user));
                 break;
-            case (Command.Close, _) when request.FileId is { } closed:
+            case (Command.Close, _) when request.FileId is { } closed
+                && ReferenceEquals(_opens.GetValueOrDefault(closed), open):
                 _opens.Remove(closed);
                 break;
         }
@@ -862,15 +905,19 @@ internal sealed class TerminatedSession : IDisposable
     }
 
     /// <summary>Disconnects trees on the server, which closes what is open on them.</summary>
-    private async Task DisconnectTreesAsync(List<(uint TreeId, bool Encrypt)> trees)
+    private Task DisconnectTreesAsync(List<(uint TreeId, bool Encrypt)> trees) => CleanUpAsync(
+        trees.ConvertAll(static tree => ((RequestBody)new TreeDisconnectRequest(), tree.TreeId, tree.Encrypt)));
+
+    /// <summary>Makes requests of the proxy itself, one after the other.</summary>
+    private async Task CleanUpAsync(List<(RequestBody Body, uint TreeId, bool Encrypt)> requests)
     {
         using var limit = new CancellationTokenSource(s_cleanupTimeout);
         try
         {
-            foreach (var (treeId, encrypt) in trees)
+            foreach (var (body, treeId, encrypt) in requests)
             {
                 await _upstream.RequestRawAsync(
-                    new TreeDisconnectRequest(), treeId, encrypt, cancellationToken: limit.Token).ConfigureAwait(false);
+                    body, treeId, encrypt, cancellationToken: limit.Token).ConfigureAwait(false);
             }
         }
         catch (Exception)

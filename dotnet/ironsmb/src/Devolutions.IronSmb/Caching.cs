@@ -125,7 +125,8 @@ internal sealed class BreakRegistry
 
     private readonly object _lock = new();
     private readonly Dictionary<FileId, OpenRecord> _opens = [];
-    private readonly Queue<(long Received, ResponseBody Notice)> _earlyBreaks = new();
+    private readonly Queue<EarlyBreak> _earlyBreaks = new();
+    private long _lastEarlyBreak;
     private readonly List<BreakSubscription> _subscriptions = [];
 
     /// <summary>How many opens hold an oplock or a lease.</summary>
@@ -160,9 +161,28 @@ internal sealed class BreakRegistry
     }
 
     /// <summary>
+    /// Where the breaks are, for <see cref="Register"/>: to take before the CREATE is sent.
+    /// </summary>
+    public long Position
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _lastEarlyBreak;
+            }
+        }
+    }
+
+    /// <summary>
     /// Registers an open, to process its breaks. Returns those that came too early, to process now.
     /// </summary>
-    public List<ResponseBody> Register(OpenRecord record)
+    /// <param name="record">The open.</param>
+    /// <param name="since">
+    /// The <see cref="Position"/> before its CREATE: an earlier break is one of another open, closed since, that had the
+    /// same lease key or the same id.
+    /// </param>
+    public List<ResponseBody> Register(OpenRecord record, long since = 0)
     {
         lock (_lock)
         {
@@ -190,8 +210,20 @@ internal sealed class BreakRegistry
             }
 
             _opens[record.FileId] = record;
-            var early = _earlyBreaks.Select(e => e.Notice).ToList();
-            _earlyBreaks.Clear();
+            var early = new List<ResponseBody>();
+            for (var left = _earlyBreaks.Count; left > 0; left--)
+            {
+                var kept = _earlyBreaks.Dequeue();
+                if (!IsFor(kept.Notice, record.FileId, granted))
+                {
+                    _earlyBreaks.Enqueue(kept);
+                }
+                else if (kept.Position > since)
+                {
+                    early.Add(kept.Notice);
+                }
+            }
+
             return early;
         }
     }
@@ -201,7 +233,11 @@ internal sealed class BreakRegistry
         record.IsClosed = true;
         lock (_lock)
         {
-            _opens.Remove(record.FileId);
+            // The server may have given its id to another one already.
+            if (_opens.GetValueOrDefault(record.FileId) == record)
+            {
+                _opens.Remove(record.FileId);
+            }
         }
     }
 
@@ -316,6 +352,15 @@ internal sealed class BreakRegistry
             _earlyBreaks.Dequeue();
         }
 
-        _earlyBreaks.Enqueue((now, notice));
+        _earlyBreaks.Enqueue(new EarlyBreak(++_lastEarlyBreak, now, notice));
     }
+
+    private static bool IsFor(ResponseBody notice, FileId fileId, Caching caching) => notice switch
+    {
+        OplockBreakResponse oplock => oplock.FileId == fileId,
+        LeaseBreakNotification lease => caching.IsLease && caching.LeaseKey == lease.LeaseKey,
+        _ => false,
+    };
+
+    private readonly record struct EarlyBreak(long Position, long Received, ResponseBody Notice);
 }

@@ -26,6 +26,7 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     private readonly uint _maxTransact;
     private readonly object _lock = new();
     private readonly List<SmbClient> _owned = [];
+    private Task? _closing;
     private bool _disposed;
 
     private SmbClient(
@@ -203,7 +204,27 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     /// </summary>
     public ValueTask DisposeAsync() => new(CloseAsync());
 
+    /// <summary>Closes it once: other calls wait for the first one, and do not cut it short.</summary>
     private Task CloseAsync()
+    {
+        Task<Task> first;
+        Task closing;
+        lock (_lock)
+        {
+            if (_closing is not null)
+            {
+                return _closing;
+            }
+
+            first = new Task<Task>(CloseOnceAsync);
+            _closing = closing = first.Unwrap();
+        }
+
+        first.RunSynchronously(TaskScheduler.Default);
+        return closing;
+    }
+
+    private Task CloseOnceAsync()
     {
         SmbClient[] owned;
         lock (_lock)

@@ -189,7 +189,7 @@ public sealed class SmbFileStream : Stream
         if (disposing && !_disposed)
         {
             _disposed = true;
-            _ = File.DisposeAsync().AsTask();
+            _ = File.DisposeAsync().AsTask().Observed();
         }
 
         base.Dispose(disposing);

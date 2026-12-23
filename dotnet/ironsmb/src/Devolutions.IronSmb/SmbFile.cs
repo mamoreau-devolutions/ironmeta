@@ -33,8 +33,14 @@ internal sealed record Binding(SmbTree Tree, FileId FileId, OpenRecord? Record, 
 internal sealed class OpenHandle(Binding binding, bool isLent = false)
 {
     private readonly object _lock = new();
+    private readonly TaskCompletionSource _whenClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Binding _binding = binding;
     private bool _closed;
+
+    /// <summary>
+    /// Completed once whoever closes it, for which <see cref="TryClose"/> returned true, has the answer of the server.
+    /// </summary>
+    public Task WhenClosed => isLent ? Task.CompletedTask : _whenClosed.Task;
 
     public Binding Binding
     {
@@ -70,6 +76,8 @@ internal sealed class OpenHandle(Binding binding, bool isLent = false)
             return open;
         }
     }
+
+    public void SetClosed() => _whenClosed.TrySetResult();
 
     /// <summary>Returns false when it is closed, or there is nothing to bind it to.</summary>
     public bool TryRebind(Binding binding)
@@ -733,11 +741,12 @@ public sealed class SmbFile : IAsyncDisposable
         }
     }
 
-    /// <summary>Closes the handle. Does nothing when it is closed already.</summary>
+    /// <summary>
+    /// Closes the handle. When it is closed already, waits until the server knows, and does not say how that went.
+    /// </summary>
     /// <param name="cancellationToken">Stops waiting; the server closes the handle all the same.</param>
-    public Task CloseAsync(CancellationToken cancellationToken = default) => _handle.TryClose()
-        ? CloseHandleAsync().WaitAsync(cancellationToken)
-        : Task.CompletedTask;
+    public Task CloseAsync(CancellationToken cancellationToken = default) =>
+        (_handle.TryClose() ? CloseHandleAsync().Observed() : _handle.WhenClosed).WaitAsync(cancellationToken);
 
     /// <summary>Closes the handle, unless its connection is lost.</summary>
     public async ValueTask DisposeAsync()
@@ -926,6 +935,7 @@ public sealed class SmbFile : IAsyncDisposable
         finally
         {
             binding.Tree.Unregister(_handle);
+            _handle.SetClosed();
         }
     }
 }

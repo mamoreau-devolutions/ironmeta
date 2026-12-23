@@ -30,6 +30,9 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// </summary>
     private readonly Dictionary<(string Server, int Port, CapturedUser? User, bool IsOnlyIdentified), SmbSession> _sessions = [];
 
+    /// <summary>Those whose connection was lost, protected as the others.</summary>
+    private readonly List<SmbSession> _lost = [];
+
     /// <summary>
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name, null for
     /// a component that is not one.
@@ -152,7 +155,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
             _sessions.Clear();
         }
 
-        foreach (var session in sessions)
+        foreach (var session in sessions.Concat(_lost))
         {
             session.Client.Dispose();
         }
@@ -210,7 +213,9 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
                     }
 
                     _sessions.Remove(key);
-                    known.Client.Dispose();
+
+                    // Not closed yet: the durable files opened there recover on connections that close with it.
+                    _lost.Add(known);
                 }
             }
 

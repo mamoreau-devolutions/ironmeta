@@ -149,6 +149,9 @@ internal sealed class Connection
 
     /// <summary>The sessions being logged off.</summary>
     private readonly HashSet<ulong> _ending = [];
+
+    /// <summary>The sessions that go on without this connection.</summary>
+    private readonly HashSet<ulong> _moved = [];
     private readonly HashSet<Deadline> _deadlines = [];
 
     /// <summary>CANCELs of abandoned requests, written before the next request.</summary>
@@ -216,9 +219,11 @@ internal sealed class Connection
     /// <summary>
     /// Registers an open that holds an oplock or a lease, and processes the breaks that came before.
     /// </summary>
-    public void RegisterOpen(OpenRecord record)
+    /// <param name="record">The open.</param>
+    /// <param name="since">The <see cref="BreakRegistry.Position"/> before its CREATE was sent.</param>
+    public void RegisterOpen(OpenRecord record, long since = 0)
     {
-        foreach (var notice in Breaks.Register(record))
+        foreach (var notice in Breaks.Register(record, since))
         {
             HandleBreak(notice);
         }
@@ -229,6 +234,7 @@ internal sealed class Connection
         lock (_lock)
         {
             _sessions[sessionId] = crypto;
+            _moved.Remove(sessionId);
         }
     }
 
@@ -245,19 +251,29 @@ internal sealed class Connection
     /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     /// Returns whether answers, which need the keys of the session, may still come.
     /// </summary>
-    public bool UnregisterSession(ulong sessionId)
+    /// <param name="sessionId">The session.</param>
+    /// <param name="goesOn">
+    /// The session does not end, but goes on over other connections: its requests fail as if this one was lost.
+    /// </param>
+    public bool UnregisterSession(ulong sessionId, bool goesOn = false)
     {
         Pending[] waiting;
         lock (_lock)
         {
             _sessions.Remove(sessionId);
             _ending.Remove(sessionId);
+            if (goesOn)
+            {
+                _moved.Add(sessionId);
+            }
+
             waiting = [.. _pending.Values.Where(pending => pending.SessionId == sessionId)];
         }
 
         foreach (var pending in waiting)
         {
-            pending.Fail(new SmbStatusException(pending.Command, NtStatus.UserSessionDeleted));
+            pending.Fail(
+                goesOn ? Moved() : new SmbStatusException(pending.Command, NtStatus.UserSessionDeleted));
         }
 
         return waiting.Length != 0;
@@ -366,6 +382,8 @@ internal sealed class Connection
         }
     }
 
+    private static SmbConnectionClosedException Moved() => new("the session left this connection", null);
+
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
@@ -386,21 +404,6 @@ internal sealed class Connection
             LockResponse when request.Unlock is { } unlock => (unlock, request.TreeId),
             _ => null,
         };
-    }
-
-    /// <summary>The request that gives back the ranges of a LOCK request.</summary>
-    private static LockRequest? UnlockOf(RequestBody body)
-    {
-        if (body is not LockRequest request)
-        {
-            return null;
-        }
-
-        var held = request.Locks
-            .Where(range => (range.Flags & LockFlags.Unlock) == 0)
-            .Select(range => range with { Flags = LockFlags.Unlock })
-            .ToArray();
-        return held.Length == 0 ? null : new LockRequest { FileId = request.FileId, Locks = held };
     }
 
     private TaskCompletionSource TakeChange()
@@ -546,7 +549,9 @@ internal sealed class Connection
             ThrowIfClosed();
             if (!Accepts(request.SessionId, request.Body.Command))
             {
-                throw new SmbStatusException(request.Body.Command, NtStatus.UserSessionDeleted);
+                throw _moved.Contains(request.SessionId)
+                    ? Moved()
+                    : new SmbStatusException(request.Body.Command, NtStatus.UserSessionDeleted);
             }
 
             pending = null;
@@ -575,7 +580,7 @@ internal sealed class Connection
                 Session = _sessions.GetValueOrDefault(request.SessionId),
                 TreeId = request.TreeId,
                 Encrypt = request.Encrypt,
-                Unlock = UnlockOf(request.Body),
+                Unlock = (request.Body as LockRequest)?.Undo(),
                 Accepted = request.Accepted,
             };
             _nextMessageId += charge;

@@ -228,6 +228,16 @@ public sealed record LockRequest : RequestBody
 
     public IReadOnlyList<LockElement> Locks { get; init; } = [];
 
+    /// <summary>The request that gives back the ranges that this one takes, if any.</summary>
+    public LockRequest? Undo()
+    {
+        var held = Locks
+            .Where(range => (range.Flags & LockFlags.Unlock) == 0)
+            .Select(range => range with { Flags = LockFlags.Unlock })
+            .ToArray();
+        return held.Length == 0 ? null : new LockRequest { FileId = FileId, Locks = held };
+    }
+
     internal override void EncodeBody(WireWriter writer)
     {
         if (Locks.Count == 0)

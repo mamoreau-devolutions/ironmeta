@@ -125,11 +125,12 @@ public sealed class SmbTree : IAsyncDisposable
             }
         }
 
+        var breaks = Session.Client.Connection.Breaks.Position;
         var body = await CreateAsync(name, options, level, contexts, cancellationToken).ConfigureAwait(false);
         var durable = GrantedDurability(body) is var (timeout, persistent)
             ? new DurableHandle(name, options, body.FileId, createGuid, timeout, persistent)
             : null;
-        return MakeFile(FinishOpen(name, body, durable), body);
+        return MakeFile(FinishOpen(name, body, durable, breaks), body);
     }
 
     /// <summary>Opens a file as a .NET stream.</summary>
@@ -183,7 +184,7 @@ public sealed class SmbTree : IAsyncDisposable
                 // One that failed is tried again.
                 if (tree._recovery is null || tree._recovery.IsFaulted || tree._recovery.IsCanceled)
                 {
-                    tree._recovery = Task.Run(tree.RecoverOnceAsync, CancellationToken.None);
+                    tree._recovery = Task.Run(tree.RecoverOnceAsync, CancellationToken.None).Observed();
                 }
 
                 recovery = tree._recovery;
@@ -636,11 +637,16 @@ public sealed class SmbTree : IAsyncDisposable
             }.Encode())
             : new CreateContext(
                 CreateContext.DurableHandleReconnect, DurableHandleV1.EncodeReconnect(handle.FileId)));
+        var breaks = Session.Client.Connection.Breaks.Position;
         var body = await CreateAsync(handle.Path, options, level, contexts, cancellationToken).ConfigureAwait(false);
-        return (FinishOpen(handle.Path, body, handle with { FileId = body.FileId }), body);
+        return (FinishOpen(handle.Path, body, handle with { FileId = body.FileId }, breaks), body);
     }
 
-    private Binding FinishOpen(string name, CreateResponse body, DurableHandle? durable)
+    /// <param name="name">The path.</param>
+    /// <param name="body">The answer to the CREATE.</param>
+    /// <param name="durable">What reopens it, if it is durable.</param>
+    /// <param name="breaks">The <see cref="BreakRegistry.Position"/> before the CREATE.</param>
+    private Binding FinishOpen(string name, CreateResponse body, DurableHandle? durable, long breaks)
     {
         var caching = GrantedCaching(body);
         OpenRecord? record = null;
@@ -648,7 +654,7 @@ public sealed class SmbTree : IAsyncDisposable
         {
             // Break acknowledgments go encrypted when the share or the session asks for it.
             record = new OpenRecord(body.FileId, Session.SessionId, TreeId, IsEncrypted, caching);
-            Session.Client.Connection.RegisterOpen(record);
+            Session.Client.Connection.RegisterOpen(record, breaks);
             if (caching.IsLease && (body.FileAttributes & FileAttributes.Directory) != 0)
             {
                 lock (_lock)
