@@ -9,6 +9,7 @@ internal sealed class Duplex : Stream
     private readonly Stream _output;
     private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile Duplex? _lost;
+    private volatile TaskCompletionSource? _held;
 
     private Duplex(PipeReader input, PipeWriter output)
     {
@@ -43,6 +44,14 @@ internal sealed class Duplex : Stream
     /// <summary>The peer is gone, but this end learns it only as it writes, and what it writes is lost.</summary>
     public void Lose(Duplex peer) => _lost = peer;
 
+    /// <summary>Nothing leaves this end any more: a write waits until it is cancelled. Done once one waits.</summary>
+    public Task HoldWrites()
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _held = held;
+        return held.Task;
+    }
+
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
         _input.ReadAsync(buffer, cancellationToken);
 
@@ -55,6 +64,12 @@ internal sealed class Duplex : Stream
         {
             peer.Dispose();
             return default;
+        }
+
+        if (_held is { } held)
+        {
+            held.TrySetResult();
+            return new ValueTask(Task.Delay(Timeout.Infinite, cancellationToken));
         }
 
         return _output.WriteAsync(buffer, cancellationToken);

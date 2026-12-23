@@ -272,27 +272,36 @@ public class ClientTests
 
     /// <summary>
     /// A bind given up before the server's answer closes the connection: nobody knows which identity, and which
-    /// security layer, it has.
+    /// security layer, it has. The bind may not even have left: then it never does.
     /// </summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task BindGivenUp(bool cancelled)
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task BindGivenUp(bool cancelled, bool isHeld)
     {
         var options = InClear with { OperationTimeout = TimeSpan.FromMilliseconds(cancelled ? 20_000 : 50) };
-        var (client, server) = await ScriptedServer.ConnectAsync(options);
-        await using var closing = client;
+        var (clientEnd, serverEnd) = Duplex.Create();
+        await using var client = await LdapClient.ConnectAsync(new ConnectedStream(clientEnd), options);
+        var server = new ScriptedServer(serverEnd);
+        var held = isHeld ? clientEnd.HoldWrites() : null;
         using var source = new CancellationTokenSource();
         var binding = client.BindAsync(Admin, source.Token);
-        await server.ReceiveAsync<BindRequest>();
         if (cancelled)
         {
+            await Soon(held ?? server.ReceiveAsync<BindRequest>());
             source.Cancel();
         }
 
+        // The time may be up before the bind leaves: the server cannot count on it.
         var error = await Assert.ThrowsAnyAsync<Exception>(() => Soon(binding));
         Assert.True(cancelled ? error is OperationCanceledException : error is TimeoutException, $"{error}");
         await Assert.ThrowsAsync<LdapConnectionClosedException>(() => client.WhoAmIAsync());
+        if (isHeld)
+        {
+            Assert.Equal(0, await Soon(serverEnd.ReadAsync(new byte[1]).AsTask()));
+        }
     }
 
     [Fact]
