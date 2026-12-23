@@ -375,29 +375,31 @@ public class SocketEndingTests
             return await OverQuicAsync(server!);
         }
 
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        var near = new TcpClient { ReceiveBufferSize = 8192, NoDelay = true };
-        await near.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
-        var far = await listener.AcceptTcpClientAsync();
-        far.ReceiveBufferSize = 8192;
-        far.NoDelay = true;
         if (transport == Transport.Tcp)
         {
+            var (near, far) = await TcpPair.ConnectAsync(receiveBufferSize: 8192);
             return new Pair(near.GetStream(), far.GetStream());
         }
 
         using var certificate = QuicTests.Certificate("localhost");
-        SslStream client = isShared ? new TlsStream(near.GetStream()) : new SslStream(near.GetStream());
-        var accepting = new TlsStream(far.GetStream());
-        await Task.WhenAll(
-            client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        return await TcpPair.ConnectAsync(
+            async (near, far, cancellationToken) =>
             {
-                TargetHost = "localhost",
-                RemoteCertificateValidationCallback = (_, _, _, _) => true,
-            }),
-            accepting.AuthenticateAsServerAsync(certificate));
-        return new Pair(client, accepting);
+                SslStream client = isShared ? new TlsStream(near.GetStream()) : new SslStream(near.GetStream());
+                var accepting = new TlsStream(far.GetStream());
+                await Task.WhenAll(
+                    client.AuthenticateAsClientAsync(
+                        new SslClientAuthenticationOptions
+                        {
+                            TargetHost = "localhost",
+                            RemoteCertificateValidationCallback = (_, _, _, _) => true,
+                        },
+                        cancellationToken),
+                    accepting.AuthenticateAsServerAsync(
+                        new SslServerAuthenticationOptions { ServerCertificate = certificate }, cancellationToken));
+                return new Pair(client, accepting);
+            },
+            receiveBufferSize: 8192);
     }
 
     /// <summary>

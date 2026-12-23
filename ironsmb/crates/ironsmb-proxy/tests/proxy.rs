@@ -2484,8 +2484,27 @@ enum Answering {
 const LAST_READS: usize = 14;
 const LAST_READ_LEN: usize = 65536;
 
+/// Makes a connection, again when the machine itself loses it: some do now and then, and then the side that accepts
+/// waits for ever, though the other may take itself for connected. Both ends must be the test's own, so that this never
+/// hides a proxy or a server that hangs.
+async fn connected<T>(connect: impl AsyncFn() -> std::io::Result<T>) -> T {
+    let mut failed = Vec::new();
+    while failed.len() < 4 {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), connect()).await {
+            Ok(Ok(connection)) => return connection,
+            Ok(Err(error)) => failed.push(error),
+            Err(elapsed) => failed.push(elapsed.into()),
+        }
+    }
+    panic!("no connection to this machine: {failed:?}");
+}
+
 /// Two ends of a TCP connection, of which the near one takes little before it is read.
-async fn tcp_pair() -> std::io::Result<(TcpStream, TcpStream)> {
+async fn tcp_pair() -> (TcpStream, TcpStream) {
+    connected(connect_tcp).await
+}
+
+async fn connect_tcp() -> std::io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let near = TcpSocket::new_v4()?;
     near.set_recv_buffer_size(8192)?;
@@ -2545,14 +2564,18 @@ impl Tls {
 }
 
 /// [`tcp_pair`], over TLS when there is some.
-async fn pair(tls: Option<&Tls>) -> std::io::Result<(Box<dyn raw::Stream>, Box<dyn raw::Stream>)> {
-    let (near, far) = tcp_pair().await?;
+async fn pair(tls: Option<&Tls>) -> (Box<dyn raw::Stream>, Box<dyn raw::Stream>) {
     let Some(tls) = tls else {
-        return Ok((Box::new(near), Box::new(far)));
+        let (near, far) = tcp_pair().await;
+        return (Box::new(near), Box::new(far));
     };
-    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let (near, far) = tokio::try_join!(tls.client.connect(name, near), tls.server.accept(far))?;
-    Ok((Box::new(near), Box::new(far)))
+    let (near, far) = connected(async || {
+        let (near, far) = connect_tcp().await?;
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        tokio::try_join!(tls.client.connect(name, near), tls.server.accept(far))
+    })
+    .await;
+    (Box::new(near), Box::new(far))
 }
 
 /// A client asks for much, and says at once that nothing more comes, or breaks the protocol and goes on sending; returns
@@ -2564,7 +2587,7 @@ async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>, p
         vec![7u8; LAST_READS * LAST_READ_LEN],
     )
     .unwrap();
-    let (near, far) = pair(tls).await.unwrap();
+    let (near, far) = pair(tls).await;
     let (user, password) = match answering {
         Answering::Termination => (PROXY_USER, PROXY_PASSWORD),
         _ => (SERVER_USER, SERVER_PASSWORD),
@@ -2573,7 +2596,7 @@ async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>, p
     match answering {
         Answering::Server => backend.handle.serve_stream(far, None),
         Answering::Relay => {
-            let (server, served) = pair(tls).await.unwrap();
+            let (server, served) = pair(tls).await;
             backend.handle.serve_stream(served, None);
             tokio::spawn(async move { relay_streams(far, server, Relay::new(policy)).await.is_ok() });
         }
@@ -2620,7 +2643,9 @@ async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>, p
         tokio::time::sleep(pause).await;
     }
     drop(client);
-    backend.handle.shutdown().await;
+    tokio::time::timeout(PATIENCE, backend.handle.shutdown())
+        .await
+        .expect("the server ends");
     received
 }
 
@@ -2681,9 +2706,9 @@ async fn the_last_answers_get_to_a_very_slow_client() {
 async fn the_last_requests_get_to_a_very_slow_server() {
     const LEN: usize = 60_000;
     const FRAMES: usize = 14;
-    let (mut client, near) = tcp_pair().await.unwrap();
+    let (mut client, near) = tcp_pair().await;
     // The far end of this pair takes little before it is read.
-    let (mut server, far) = tcp_pair().await.unwrap();
+    let (mut server, far) = tcp_pair().await;
     let relaying = tokio::spawn(async move {
         relay_streams(near, far, Relay::new(Policy::new().allow_opaque(true)))
             .await

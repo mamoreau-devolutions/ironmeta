@@ -133,17 +133,13 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         var timeToLogIn = TimeSpan.FromMilliseconds(500);
         var inbound = ProxyFixture.Inbound with { LoginTimeout = timeToLogIn };
         await using var upstream = await _fixture.Server.AuthenticateAsync();
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
         var sockets = new List<TcpClient>();
         try
         {
             for (var index = 0; index < 40; index++)
             {
-                var client = new TcpClient();
-                sockets.Add(client);
-                await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
-                sockets.Add(await listener.AcceptTcpClientAsync());
+                var (client, accepted) = await TcpPair.ConnectAsync();
+                sockets.AddRange([client, accepted]);
             }
 
             var clock = Stopwatch.StartNew();
