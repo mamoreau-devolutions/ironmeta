@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ironldap_connector::sspi::network_client::NetworkClient;
 use ironldap_connector::{
@@ -17,6 +18,7 @@ use ironldap_pdu::{
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 
 use crate::config::{Auth, ClientConfig, TlsMode};
 use crate::kdc_proxy::KdcNetworkClient;
@@ -24,6 +26,9 @@ use crate::{Error, Result, last_writes};
 
 /// The largest LDAP message accepted: 64 MiB.
 pub(crate) const MAX_MESSAGE_LEN: usize = 64 * 1024 * 1024;
+
+/// How long to go on reading once a write failed.
+const LAST_READ: Duration = Duration::from_secs(1);
 
 /// Turns messages into bytes and back, through the SASL security layer once there is one.
 #[derive(Debug, Default)]
@@ -461,14 +466,16 @@ impl Drop for Held {
 
 pub(crate) enum Command {
     /// Sends a request; its responses go to `route`, if any. With `bind`, the task stops reading after the
-    /// response, until [`Command::EndBind`].
+    /// response, until [`Command::EndBind`]; the other requests wait for the end of the bind (RFC 4511 4.2.1).
     Send {
         message: LdapMessage,
         route: Option<Route>,
         bind: bool,
     },
-    /// The bind response is handled: replaces the security layer with `Some(layer)`, keeps it with `None`, and
-    /// reads again.
+    /// The bind response is handled: the task reads again, and sends the next bind request.
+    ContinueBind,
+    /// The bind is over: replaces the security layer with `Some(layer)`, keeps it with `None`, then reads again and
+    /// sends the requests that waited.
     EndBind { layer: Option<Option<SaslLayer>> },
     /// Abandons request `id`: forgets its route and sends an abandon request with `message_id`.
     Abandon { id: u32, message_id: u32 },
@@ -484,10 +491,15 @@ struct Outgoing {
     bytes: Vec<u8>,
     written: usize,
     unflushed: bool,
+    /// Set once a write failed: the requests that still come are not sent.
+    is_broken: bool,
 }
 
 impl Outgoing {
     fn push(&mut self, framer: &mut Framer, message: &LdapMessage) -> Result<()> {
+        if self.is_broken {
+            return Ok(());
+        }
         let bytes = framer.encode(message)?;
         self.bytes.extend_from_slice(&bytes);
         self.unflushed = true;
@@ -538,6 +550,7 @@ pub(crate) async fn run<S>(
     mut framer: Framer,
     mut commands: mpsc::UnboundedReceiver<Command>,
     unread: UnreadLimit,
+    is_ended: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -548,6 +561,10 @@ pub(crate) async fn run<S>(
     // The message id of a bind in progress, and whether reading waits for the client to settle its result.
     let mut bind: Option<u32> = None;
     let mut paused = false;
+    // The requests sent during a bind, for the security layer it ends with.
+    let mut held: Option<Vec<LdapMessage>> = None;
+    // Why a write failed, and until when what the server sent before is read.
+    let mut broken: Option<(String, Instant)> = None;
     let reason = loop {
         enum Event {
             Command(Option<Command>),
@@ -559,7 +576,16 @@ pub(crate) async fn run<S>(
             read = reader.read_buf(framer.incoming()), if !paused && !unread.reached() => Event::Read(read),
             () = unread.count.freed.notified(), if unread.reached() => continue,
             written = outgoing.advance(&mut writer), if outgoing.unflushed => Event::Written(written),
+            () = until(broken.as_ref().map(|(_, end)| *end)) => Event::Read(Ok(0)),
         };
+        if let Some((reason, _)) = &broken
+            && matches!(
+                event,
+                Event::Command(None | Some(Command::Unbind { .. })) | Event::Read(Ok(0) | Err(_))
+            )
+        {
+            break reason.clone();
+        }
         match event {
             Event::Command(None) => {
                 // Every client handle is gone. A request's message ID is not zero (RFC 4511 4.1.1.1).
@@ -569,9 +595,15 @@ pub(crate) async fn run<S>(
                     .await;
                 break String::from("the client was dropped");
             }
-            Event::Command(Some(Command::EndBind { layer })) => {
-                if let Some(layer) = layer {
-                    framer.replace_layer(layer);
+            Event::Command(Some(command @ (Command::ContinueBind | Command::EndBind { .. }))) => {
+                if let Command::EndBind { layer } = command {
+                    if let Some(layer) = layer {
+                        framer.replace_layer(layer);
+                    }
+                    let requests = held.take().unwrap_or_default();
+                    if let Err(e) = requests.iter().try_for_each(|m| outgoing.push(&mut framer, m)) {
+                        break e.to_string();
+                    }
                 }
                 bind = None;
                 paused = false;
@@ -588,11 +620,15 @@ pub(crate) async fn run<S>(
             })) => {
                 let id = message.message_id;
                 last_id = last_id.max(id);
-                if is_bind {
-                    bind = Some(id);
-                }
                 if let Some(route) = route {
                     routes.insert(id, route);
+                }
+                if is_bind {
+                    bind = Some(id);
+                    held.get_or_insert_default();
+                } else if let Some(held) = &mut held {
+                    held.push(message);
+                    continue;
                 }
                 if let Err(e) = outgoing.push(&mut framer, &message) {
                     let reason = e.to_string();
@@ -604,25 +640,50 @@ pub(crate) async fn run<S>(
             }
             Event::Command(Some(Command::Abandon { id, message_id })) => {
                 // Answered or abandoned already: nothing to abandon.
-                if routes.remove(&id).is_none() {
+                let Some(route) = routes.remove(&id) else {
                     continue;
-                }
+                };
+                // Someone may still wait for it.
+                let _ = route.send(Err(Error::Protocol(String::from("the request was abandoned"))));
                 last_id = last_id.max(message_id);
                 let abandon = ProtocolOp::AbandonRequest(AbandonRequest { message_id: id });
-                if let Err(e) = outgoing.push(&mut framer, &LdapMessage::new(message_id, abandon)) {
+                let abandon = LdapMessage::new(message_id, abandon);
+                if let Some(held) = &mut held {
+                    let count = held.len();
+                    held.retain(|message| message.message_id != id);
+                    if held.len() == count {
+                        held.push(abandon);
+                    }
+                } else if let Err(e) = outgoing.push(&mut framer, &abandon) {
                     break e.to_string();
                 }
             }
             Event::Command(Some(Command::Unbind { message_id })) => {
-                outgoing
-                    .finish(&mut framer, &mut reader.unsplit(writer), message_id)
-                    .await;
-                break String::from("unbound");
+                let reason = String::from("unbound");
+                fail(&mut routes, &reason);
+                let mut stream = reader.unsplit(writer);
+                let mut finish = core::pin::pin!(outgoing.finish(&mut framer, &mut stream, message_id));
+                loop {
+                    tokio::select! {
+                        () = &mut finish => break,
+                        // A request sent just before the unbind was known: dropped, it fails.
+                        Some(command) = commands.recv() => drop(command),
+                    }
+                }
+                break reason;
             }
             Event::Command(Some(Command::Close { reason })) => break String::from(reason),
             Event::Read(Ok(0)) => break String::from("the server closed the connection"),
             Event::Read(Err(e)) => break format!("read failed: {e}"),
-            Event::Written(Err(e)) => break format!("write failed: {e}"),
+            Event::Written(Err(e)) => {
+                // The server may have answered, or said why it leaves, before it closed the connection.
+                is_ended.store(true, Ordering::Relaxed);
+                outgoing = Outgoing {
+                    is_broken: true,
+                    ..Outgoing::default()
+                };
+                broken = Some((format!("write failed: {e}"), Instant::now() + LAST_READ));
+            }
             Event::Written(Ok(())) => {}
             Event::Read(Ok(_)) => match dispatch(&mut framer, &mut routes, &mut bind, &unread) {
                 Dispatch::Close(reason) => break reason,
@@ -632,8 +693,20 @@ pub(crate) async fn run<S>(
         }
     };
     tracing::debug!(%reason, pending = routes.len(), "LDAP connection closed");
+    fail(&mut routes, &reason);
+}
+
+fn fail(routes: &mut HashMap<u32, Route>, reason: &str) {
     for (_, route) in routes.drain() {
-        let _ = route.send(Err(Error::Closed(reason.clone())));
+        let _ = route.send(Err(Error::Closed(reason.to_owned())));
+    }
+}
+
+/// Waits until `end`, or for ever.
+async fn until(end: Option<Instant>) {
+    match end {
+        Some(end) => tokio::time::sleep_until(end).await,
+        None => core::future::pending().await,
     }
 }
 

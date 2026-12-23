@@ -12,8 +12,8 @@ KDC reached through an `AsyncNetworkClient` (a KDC proxy) instead of blocking so
   operations. A request may hold `MAX_UNREAD_BYTES` (16 MiB, `set_max_unread`) of responses it has not read:
   past it, it is abandoned and its next read fails; the request reading the transport lets the others catch up
   before that. `set_result_limits` limits what a call that gathers results takes, none by default: see the
-  [project's README](../../README.md#servers-you-do-not-trust). The client is not `Send`. A bind changes the identity of every handle; `unbind` needs the last
-  handle, and `start_tls`, `map_stream` and `into_inner` panic when other handles exist.
+  [project's README](../../README.md#servers-you-do-not-trust). The client is not `Send`. A bind changes the identity of every handle, and
+  requests sent meanwhile go out once it is over; `unbind` needs the last handle, and `start_tls`, `map_stream` and `into_inner` panic when other handles exist.
 
 - `Client::new(stream)` on any `AsyncRead + AsyncWrite` stream: a TCP or TLS stream, or a WebSocket to Devolutions
   Gateway's `/jet/fwd/tcp/{id}` (LDAP) or `/jet/fwd/tls/{id}` (LDAPS, TLS done by the gateway).

@@ -186,20 +186,23 @@ and on the socket: a command (send, abandon, unbind) is encoded, wrapped and wri
 and decoded, and each message goes to the channel registered for its message id, which is dropped with the
 final message (anything but an entry, a reference or an intermediate response). Message ids come from an
 atomic counter in the handle; the command channel keeps them in order. An unsolicited notification, a decode
-error or the end of the stream closes the connection and fails every request in progress. A dropped `Search`
-sends an abandon request, and the task forgets its channel.
+error or the end of the stream closes the connection and fails every request in progress. After a failed write
+the task sends nothing more, and reads for up to a second what the server sent before it closed the connection:
+answers, or a notice that says why. A dropped `Search` sends an abandon request, and the task forgets its channel.
 
 ### Rebind
 
-`Client::rebind` binds again on the open connection, one rebind at a time. Its requests go through the I/O task like
-any other, marked as bind requests. When a response to one arrives, the task routes it and stops reading: if it ends
-the bind, the bytes after it may already use the new security layer, and only the client's bind state machine knows
-that (a Sicily negotiation is answered with success and goes on). The client handles the response and sends
-`EndBind`: without a layer for an intermediate step, with the new layer at the end; the task moves the bytes it has
-not unwrapped or decoded to the new layer's buffer and reads again. A drop guard sends `EndBind` too when the rebind
-fails or its future is dropped. When the server refused the bind the layer is removed, as Active Directory does (the
-next message is in clear and anonymous); when the client gave up before the server's final response, the layer
-stays.
+`Client::rebind` binds again on the open connection, one rebind at a time. The other requests sent meanwhile wait
+in the I/O task until the bind is over (RFC 4511 4.2.1), then go through the security layer it ended with: the
+server expects everything after a bind with a layer to use it. `ironldap-async` does the same. The rebind's own
+requests go through the I/O task like any other, marked as bind requests. When a response to one arrives, the task
+routes it and stops reading: if it ends the bind, the bytes after it may already use the new security layer, and
+only the client's bind state machine knows that (a Sicily negotiation is answered with success and goes on). The
+client handles the response and sends `ContinueBind` after an intermediate step, or `EndBind` with the new layer at
+the end; the task moves the bytes it has not unwrapped or decoded to the new layer's buffer and reads again. A drop
+guard sends `EndBind` too when the rebind fails or its future is dropped. When the server refused the bind the
+layer is removed, as Active Directory does (the next message is in clear and anonymous); when the client gave up
+before the server's final response, the layer stays.
 
 ### Referrals
 

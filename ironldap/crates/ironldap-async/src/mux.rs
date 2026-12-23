@@ -50,12 +50,21 @@ pub(crate) struct Mux<S> {
     next_id: u32,
     /// Set once the connection ended: every request fails with it.
     closed: Option<String>,
+    /// Set once a write failed: no more requests are sent, while what the server sent before is still read.
+    broken: Option<String>,
+    /// The message ID of the bind in progress, and whether its response came: what follows it may use another security
+    /// layer, and is not decoded before [`continue_bind`](Self::continue_bind) or [`end_bind`](Self::end_bind).
+    bind: Option<(u32, bool)>,
+    /// The requests sent during a bind, encoded, with their message IDs: they wait for the layer it ends with.
+    held: Vec<(u32, Vec<u8>)>,
     /// The requests whose responses are awaited, by message ID.
     routes: HashMap<u32, Route>,
     /// Messages queued for the transport, and how much of the front one was written.
     outgoing: VecDeque<Vec<u8>>,
     written: usize,
     unflushed: bool,
+    /// Who waits for [`poll_flush`](Self::poll_flush).
+    flushers: Vec<Waker>,
     /// The most a request may have received and not read.
     pub(crate) max_unread: usize,
     /// The most a call gathers.
@@ -71,10 +80,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             plain: ReceiveBuffer::default(),
             next_id: 1,
             closed: None,
+            broken: None,
+            bind: None,
+            held: Vec::new(),
             routes: HashMap::new(),
             outgoing: VecDeque::new(),
             written: 0,
             unflushed: false,
+            flushers: Vec::new(),
             max_unread: MAX_UNREAD_BYTES,
             result_limits: ResultLimits::default(),
         }
@@ -89,10 +102,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             plain: self.plain,
             next_id: self.next_id,
             closed: self.closed,
+            broken: self.broken,
+            bind: self.bind,
+            held: self.held,
             routes: self.routes,
             outgoing: self.outgoing,
             written: self.written,
             unflushed: self.unflushed,
+            flushers: self.flushers,
             max_unread: self.max_unread,
             result_limits: self.result_limits,
         }
@@ -116,22 +133,67 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     }
 
     /// Queues `op` for the transport under a new message ID, which it returns; with `route`, the responses to it
-    /// are kept for [`poll_next`](Self::poll_next) until [`finish`](Self::finish).
+    /// are kept for [`poll_next`](Self::poll_next) until [`finish`](Self::finish). During a bind, a request waits for
+    /// its end (RFC 4511 4.2.1).
     pub(crate) fn enqueue(&mut self, op: ProtocolOp, controls: Vec<ironldap_pdu::Control>, route: bool) -> Result<u32> {
-        if let Some(reason) = &self.closed {
+        if let Some(reason) = self.closed.as_ref().or(self.broken.as_ref()) {
             return Err(Error::Closed(reason.clone()));
         }
         let id = self.take_id();
+        let is_bind = matches!(op, ProtocolOp::BindRequest(_));
         let bytes = encode_vec(&LdapMessage::new(id, op).with_controls(controls))?;
-        let bytes = match &mut self.layer {
-            Some(layer) => layer.wrap(&bytes)?,
-            None => bytes,
-        };
-        self.outgoing.push_back(bytes);
+        if is_bind {
+            self.push(&bytes)?;
+            self.bind = Some((id, false));
+        } else if self.bind.is_some() {
+            self.held.push((id, bytes));
+        } else {
+            self.push(&bytes)?;
+        }
         if route {
             self.routes.insert(id, Route::default());
         }
         Ok(id)
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        let bytes = match &mut self.layer {
+            Some(layer) => layer.wrap(bytes)?,
+            None => bytes.to_vec(),
+        };
+        self.outgoing.push_back(bytes);
+        Ok(())
+    }
+
+    /// The bind goes on with another request.
+    pub(crate) fn continue_bind(&mut self) {
+        if let Some((_, answered)) = &mut self.bind {
+            *answered = false;
+        }
+        self.wake_all();
+    }
+
+    /// The bind is over, with this security layer (`None`: the one there was): the requests held go out.
+    pub(crate) fn end_bind(&mut self, layer: Option<Option<SaslLayer>>) {
+        if let Some(layer) = layer {
+            self.replace_layer(layer);
+        }
+        self.bind = None;
+        for (_, bytes) in core::mem::take(&mut self.held) {
+            if self.closed.is_none()
+                && let Err(error) = self.push(&bytes)
+            {
+                self.fail(error.to_string());
+            }
+        }
+        self.wake_all();
+    }
+
+    /// Drops the request `id` if it waits for the end of a bind: the server never learns of it.
+    pub(crate) fn drop_held(&mut self, id: u32) -> bool {
+        let count = self.held.len();
+        self.held.retain(|(held, _)| *held != id);
+        self.held.len() != count
     }
 
     /// Stops keeping the responses to `id`, and wakes the other requests: one of them watches the transport. A handle
@@ -146,7 +208,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     /// As [`finish`](Self::finish), for a request still in progress: asks the server to stop. The abandon request
     /// leaves with what the other requests, or the next one, write.
     pub(crate) fn abandon(&mut self, id: u32) {
-        if self.routes.contains_key(&id) {
+        if self.routes.contains_key(&id) && !self.drop_held(id) {
             let abandon = ProtocolOp::AbandonRequest(ironldap_pdu::AbandonRequest { message_id: id });
             if let Err(error) = self.enqueue(abandon, Vec::new(), false) {
                 tracing::debug!(%error, "abandoning a dropped request");
@@ -155,7 +217,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
         self.finish(id);
     }
 
+    /// Wakes everyone: one of them watches the transport from now on.
+    pub(crate) fn wake_all(&mut self) {
+        for route in self.routes.values_mut() {
+            if let Some(waker) = route.waker.take() {
+                waker.wake();
+            }
+        }
+        self.wake_flushers();
+    }
+
+    fn wake_flushers(&mut self) {
+        self.flushers.drain(..).for_each(Waker::wake);
+    }
+
     fn wake_others(&mut self, id: u32) {
+        self.wake_flushers();
         for (other, route) in &mut self.routes {
             if *other != id
                 && let Some(waker) = route.waker.take()
@@ -172,22 +249,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
 
     fn fail(&mut self, reason: String) -> Error {
         self.closed.get_or_insert_with(|| reason.clone());
-        for route in self.routes.values_mut() {
-            if let Some(waker) = route.waker.take() {
-                waker.wake();
-            }
-        }
+        self.wake_all();
         Error::Closed(reason)
+    }
+
+    /// Sends nothing more. The others may still find their responses, or why the server left, in what it sent before.
+    fn stop_writing(&mut self, reason: String) {
+        self.broken = Some(reason);
+        self.outgoing.clear();
+        self.written = 0;
+        self.unflushed = false;
+        self.wake_all();
+    }
+
+    /// As [`poll_write`](Self::poll_write), for a caller that waits for nothing else: woken too when another one writes
+    /// the rest.
+    pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        let written = self.poll_write(cx);
+        if written.is_pending() {
+            if !self.flushers.iter().any(|waker| waker.will_wake(cx.waker())) {
+                self.flushers.push(cx.waker().clone());
+            }
+        } else {
+            self.wake_flushers();
+        }
+        written
     }
 
     /// Writes and flushes what is queued.
     pub(crate) fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if let Some(reason) = &self.broken {
+            return Poll::Ready(Err(Error::Closed(reason.clone())));
+        }
         while let Some(front) = self.outgoing.front() {
             let Some(rest) = front.get(self.written..) else {
                 return Poll::Ready(Err(Error::Protocol(String::from("outgoing buffer overrun"))));
             };
             match Pin::new(&mut self.stream).poll_write(cx, rest) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(self.fail(String::from("the connection closed")))),
+                Poll::Ready(Ok(0)) => {
+                    let reason = String::from("the connection closed");
+                    self.stop_writing(reason.clone());
+                    return Poll::Ready(Err(Error::Closed(reason)));
+                }
                 Poll::Ready(Ok(n)) => {
                     self.written += n;
                     self.unflushed = true;
@@ -197,7 +300,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                     }
                 }
                 Poll::Ready(Err(error)) => {
-                    self.fail(format!("write failed: {error}"));
+                    self.stop_writing(format!("write failed: {error}"));
                     return Poll::Ready(Err(Error::Io(error)));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -207,7 +310,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             match Pin::new(&mut self.stream).poll_flush(cx) {
                 Poll::Ready(Ok(())) => self.unflushed = false,
                 Poll::Ready(Err(error)) => {
-                    self.fail(format!("write failed: {error}"));
+                    self.stop_writing(format!("write failed: {error}"));
                     return Poll::Ready(Err(Error::Io(error)));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -219,6 +322,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
     /// The next message answering `id` and its encoded size, moving the bytes of every request meanwhile.
     pub(crate) fn poll_next(&mut self, id: u32, cx: &mut Context<'_>) -> Poll<Result<(LdapMessage, usize)>> {
         let mut buffer = [0; 16 * 1024];
+        let mut write_error = None;
         loop {
             let Some(route) = self.routes.get_mut(&id) else {
                 return Poll::Ready(Err(Error::Protocol(format!("no request {id} is outstanding"))));
@@ -240,8 +344,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             if let Some(reason) = &self.closed {
                 return Poll::Ready(Err(Error::Closed(reason.clone())));
             }
-            if let Poll::Ready(Err(error)) = self.poll_write(cx) {
-                return Poll::Ready(Err(error));
+            match self.poll_write(cx) {
+                Poll::Ready(Ok(())) => self.wake_flushers(),
+                Poll::Ready(Err(error)) if self.broken.is_none() => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => {
+                    write_error.get_or_insert(error);
+                }
+                Poll::Pending => {}
+            }
+            if matches!(self.bind, Some((_, true))) {
+                if let Some(route) = self.routes.get_mut(&id) {
+                    route.waker = Some(cx.waker().clone());
+                }
+                return Poll::Pending;
             }
             match self.next_message() {
                 Ok(Some((message, len))) => {
@@ -265,7 +380,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
                     return Poll::Ready(Err(error));
                 }
             }
-            match Pin::new(&mut self.stream).poll_read(cx, &mut buffer) {
+            let read = Pin::new(&mut self.stream).poll_read(cx, &mut buffer);
+            if let Some(reason) = &self.broken
+                && !matches!(read, Poll::Ready(Ok(1..)))
+            {
+                let reason = reason.clone();
+                let closed = self.fail(reason);
+                return Poll::Ready(Err(write_error.unwrap_or(closed)));
+            }
+            match read {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(self.fail(String::from("the server closed the connection"))));
                 }
@@ -299,6 +422,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
             return;
         }
         let id = message.message_id;
+        if let Some((bind, answered)) = &mut self.bind
+            && *bind == id
+            && matches!(message.protocol_op, ProtocolOp::BindResponse(_))
+        {
+            *answered = true;
+        }
         match self.routes.get_mut(&id) {
             Some(route) if route.overflowed => {}
             Some(route) => {
@@ -326,7 +455,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mux<S> {
 
     /// Replaces the security layer after a bind: bytes received but not unwrapped or decoded yet came after the
     /// bind response, so they belong to the new layer.
-    pub(crate) fn replace_layer(&mut self, layer: Option<SaslLayer>) {
+    fn replace_layer(&mut self, layer: Option<SaslLayer>) {
         let leftover = if self.layer.is_some() {
             core::mem::take(&mut self.raw)
         } else {

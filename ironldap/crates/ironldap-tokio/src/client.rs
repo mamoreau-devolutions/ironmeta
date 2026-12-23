@@ -37,6 +37,8 @@ struct Inner {
     /// The host and port of the configuration.
     server: (String, u16),
     commands: mpsc::UnboundedSender<Command>,
+    /// Set once the connection takes no more requests, though it may not be closed yet.
+    is_ended: Arc<AtomicBool>,
     next_id: AtomicU32,
     operation_timeout: Option<Duration>,
     result_limits: ResultLimits,
@@ -157,11 +159,14 @@ impl Client {
         } = setup;
         let sasl_layer = framer.layer.is_some();
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(stream, framer, receiver, UnreadLimit::new(config.max_unread_bytes)));
+        let is_ended = Arc::new(AtomicBool::new(false));
+        let unread = UnreadLimit::new(config.max_unread_bytes);
+        tokio::spawn(run(stream, framer, receiver, unread, Arc::clone(&is_ended)));
         Ok(Self {
             inner: Arc::new(Inner {
                 server: (config.host.clone(), config.port()),
                 commands,
+                is_ended,
                 next_id: AtomicU32::new(next_id),
                 operation_timeout: config.operation_timeout,
                 result_limits: config.result_limits,
@@ -187,8 +192,8 @@ impl Client {
     }
 
     /// Binds again on this connection, as `auth` says, with the TLS and SASL settings of the connection's
-    /// configuration; a SASL bind replaces the security layer. The other operations should wait for the end of
-    /// the rebind ([RFC 4511] 4.2.1): those sent meanwhile run with either identity. When the server refuses the
+    /// configuration; a SASL bind replaces the security layer. The other operations started during the rebind are
+    /// sent once it is over ([RFC 4511] 4.2.1). When the server refuses the
     /// bind, the connection is anonymous and, as Active Directory does, without security layer. A rebind given up
     /// before the server's answer (the operation timeout, or this future dropped) closes the connection, whose
     /// identity nobody knows.
@@ -238,8 +243,7 @@ impl Client {
             bind = returned;
             match step? {
                 BindStep::Send(next) => {
-                    // Not the end: read again with the same layer.
-                    self.command(Command::EndBind { layer: None })?;
+                    self.command(Command::ContinueBind)?;
                     request = next;
                 }
                 BindStep::Done(bound) => {
@@ -274,9 +278,9 @@ impl Client {
         }
     }
 
-    /// `true` once the connection is closed.
+    /// `true` once the connection takes no more requests: it is closed, or about to be.
     pub fn is_closed(&self) -> bool {
-        self.inner.commands.is_closed()
+        self.inner.is_ended.load(Ordering::Relaxed) || self.inner.commands.is_closed()
     }
 
     /// Waits until the connection is closed. After [`Client::unbind`], the server then has the last requests: a program
@@ -285,7 +289,11 @@ impl Client {
         self.inner.commands.closed().await;
     }
 
+    /// The message id of the next request.
     fn next_id(&self) -> Result<u32> {
+        if self.is_closed() {
+            return Err(Error::Closed(String::from("the connection is closed")));
+        }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         if id == 0 || id > MAX_INT {
             return Err(Error::Closed(String::from("message ids are exhausted")));
@@ -812,9 +820,10 @@ impl Client {
         })
     }
 
-    /// Sends an unbind request and closes the connection, for every clone of this client.
+    /// Sends an unbind request and closes the connection, for every clone of this client. The requests in progress fail.
     pub fn unbind(&self) -> Result<()> {
         let id = self.next_id()?;
+        self.inner.is_ended.store(true, Ordering::Relaxed);
         self.command(Command::Unbind { message_id: id })
     }
 }

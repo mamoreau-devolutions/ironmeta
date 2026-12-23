@@ -698,8 +698,14 @@ struct InFlight {
     serial: u64,
     /// Its message id on the server connection.
     upstream: Option<u32>,
-    /// The task that relays its responses.
+    /// The task that relays its responses, and keeps the server connection open.
     task: tokio::task::AbortHandle,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct Terminated<'a, A, F> {

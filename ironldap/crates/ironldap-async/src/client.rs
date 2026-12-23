@@ -55,7 +55,7 @@ pub struct SearchResult {
 /// A handle runs one request at a time; [`new_handle`](Self::new_handle) gives another handle on the same
 /// connection, whose requests run at the same time (a change notification search on one, other operations on
 /// another). Whichever request is polled moves the bytes of all of them: no task runs in the background. A bind
-/// changes the identity (and security layer) of every handle: bind when no other request is outstanding.
+/// changes the identity (and security layer) of every handle: requests sent during a bind go out once it is over.
 #[derive(Debug)]
 pub struct Client<S> {
     mux: Rc<RefCell<Mux<S>>>,
@@ -92,6 +92,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Drop for RouteGuard<'_, S> {
                 OnDrop::Close => mux.close("a bind or StartTLS was given up before the server answered it"),
             }
             mux.finish(self.id);
+        }
+    }
+}
+
+/// Hands the transport over to the other handles when a wait is given up: the stream keeps one waker only.
+struct WaitGuard<'a, S: AsyncRead + AsyncWrite + Unpin> {
+    mux: &'a RefCell<Mux<S>>,
+    waits: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Drop for WaitGuard<'_, S> {
+    fn drop(&mut self) {
+        if self.waits
+            && let Ok(mut mux) = self.mux.try_borrow_mut()
+        {
+            mux.wake_all();
+        }
+    }
+}
+
+/// How far a bind went, for when it fails or is dropped.
+enum BindState {
+    /// Nothing was sent, or the server waits for the next step: the identity and the layer stay.
+    Between,
+    /// A request without its answer, or the server accepted a bind that the client did not: nobody knows the identity.
+    Unknown,
+    /// The server refused the bind: the connection is anonymous, without layer.
+    Refused,
+    Done,
+}
+
+struct BindGuard<'a, S: AsyncRead + AsyncWrite + Unpin> {
+    mux: &'a RefCell<Mux<S>>,
+    state: BindState,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Drop for BindGuard<'_, S> {
+    fn drop(&mut self) {
+        if let Ok(mut mux) = self.mux.try_borrow_mut() {
+            match self.state {
+                BindState::Between => mux.end_bind(None),
+                BindState::Unknown => {
+                    mux.close("a bind was given up before its end, or the client refused what the server accepted");
+                }
+                BindState::Refused => mux.end_bind(Some(None)),
+                BindState::Done => {}
+            }
         }
     }
 }
@@ -172,7 +219,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// for every handle: nobody knows the connection's identity.
     pub async fn bind(&mut self, mut bind: Bind, network: &dyn AsyncNetworkClient) -> Result<LdapResult> {
         let mut request = bind.start_async(network).await?;
+        let mux = Rc::clone(&self.mux);
+        let mut guard = BindGuard {
+            mux: &mux,
+            state: BindState::Between,
+        };
         loop {
+            guard.state = BindState::Unknown;
             let messages = self.exchange(ProtocolOp::BindRequest(request), Vec::new()).await?;
             let Some(LdapMessage {
                 protocol_op: ProtocolOp::BindResponse(response),
@@ -183,21 +236,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                     "a bind request answered without a BindResponse",
                 )));
             };
-            let ended = bind.is_final_response(&response);
-            let step = match bind.handle_response_async(response, network).await {
-                Ok(step) => step,
-                Err(error) => {
-                    if ended {
-                        // The server ended the bind: the old security layer is gone with the old identity.
-                        self.mux.borrow_mut().replace_layer(None);
-                    }
-                    return Err(error.into());
-                }
+            guard.state = match (bind.is_final_response(&response), response.result.result_code) {
+                (false, _) => BindState::Between,
+                (true, ResultCode::SUCCESS) => BindState::Unknown,
+                (true, _) => BindState::Refused,
             };
-            match step {
-                BindStep::Send(next) => request = next,
+            match bind.handle_response_async(response, network).await? {
+                BindStep::Send(next) => {
+                    mux.borrow_mut().continue_bind();
+                    request = next;
+                }
                 BindStep::Done(bound) => {
-                    self.mux.borrow_mut().replace_layer(bound.security_layer);
+                    guard.state = BindState::Done;
+                    mux.borrow_mut().end_bind(Some(bound.security_layer));
                     return Ok(bound.result);
                 }
             }
@@ -595,7 +646,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Writes what the handles queued.
     async fn flush(&self) -> Result<()> {
-        core::future::poll_fn(|cx| self.mux.borrow_mut().poll_write(cx)).await
+        let mut guard = WaitGuard {
+            mux: &self.mux,
+            waits: true,
+        };
+        let result = core::future::poll_fn(|cx| self.mux.borrow_mut().poll_flush(cx)).await;
+        guard.waits = false;
+        result
     }
 
     async fn simple_operation(
@@ -655,7 +712,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     }
 
     async fn receive(&self, id: u32) -> Result<(LdapMessage, usize)> {
-        core::future::poll_fn(|cx| self.mux.borrow_mut().poll_next(id, cx)).await
+        let mut guard = WaitGuard {
+            mux: &self.mux,
+            waits: true,
+        };
+        let result = core::future::poll_fn(|cx| self.mux.borrow_mut().poll_next(id, cx)).await;
+        guard.waits = false;
+        result
     }
 
     /// Asks the server to stop the request `id` (it sends no response to the abandon, and may send none more to
@@ -665,6 +728,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         {
             let mut mux = self.mux.borrow_mut();
             mux.finish(id);
+            if mux.drop_held(id) {
+                return Ok(());
+            }
             mux.enqueue(abandon, Vec::new(), false)?;
         }
         self.flush().await
