@@ -59,8 +59,11 @@ impl From<Error> for ProxyError {
     }
 }
 
-/// How long a side of an ended connection gets to take what is left for it and to close, from the last PDU that it took.
-const LAST_WRITES: Duration = Duration::from_secs(5);
+/// How long nothing may move at the end of a connection.
+const ENDING_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long the end of a connection may take, whatever moves.
+const LONGEST_ENDING: Duration = Duration::from_secs(30);
 
 /// The sending half of one side, until it is closed.
 struct Side<W>(Mutex<Option<W>>);
@@ -93,15 +96,17 @@ impl<W: TransportWriter> Side<W> {
 
 /// Reads what a side still sends, until it closes the connection too. A socket that is closed before it read everything
 /// resets the connection, and what was just written may not get there.
-async fn drain<R: TransportReader>(reader: &mut R) {
-    while reader.receive().await.is_ok() {}
+async fn drain<R: TransportReader>(reader: &mut R, ending: &Ending) {
+    while reader.receive().await.is_ok() {
+        ending.passed();
+    }
 }
 
 /// How a relayed connection ended.
 struct Ending {
     /// What the first direction to end gave.
     result: StdMutex<Option<Result<(), ProxyError>>>,
-    /// When a PDU last passed, once a direction has ended.
+    /// When something last came or passed, once a direction has ended.
     moved: watch::Sender<Option<Instant>>,
 }
 
@@ -127,24 +132,22 @@ impl Ending {
             .send_if_modified(|moved| moved.is_some() && moved.replace(Instant::now()).is_some());
     }
 
-    /// Waits until nothing passed for [`LAST_WRITES`] after the end of a direction.
+    /// Waits until the time of the end is over.
     async fn give_up(&self) {
         let mut moved = self.moved.subscribe();
+        let mut longest = None;
         loop {
             let last = *moved.borrow_and_update();
-            match last {
-                Some(last) => {
-                    if tokio::time::timeout_at(last + LAST_WRITES, moved.changed())
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                None => {
-                    let _ = moved.changed().await;
-                }
+            let Some(last) = last else {
+                let _ = moved.changed().await;
+                continue;
+            };
+            let deadline = (last + ENDING_PATIENCE).min(*longest.get_or_insert(last + LONGEST_ENDING));
+            // First, as something may always have moved.
+            if Instant::now() >= deadline {
+                return;
             }
+            let _ = tokio::time::timeout_at(deadline, moved.changed()).await;
         }
     }
 }
@@ -152,8 +155,8 @@ impl Ending {
 /// Relays one connection until either side closes it, or until a denied call on a protected association
 /// ([`Output::close`](crate::Output::close)); returns the relay, with its filter.
 ///
-/// What one side wrote last still goes to the other one, which then learns that nothing more comes. A side that neither
-/// takes anything nor closes the connection for 5 seconds is given up.
+/// What one side wrote last still goes to the other one, which then learns that nothing more comes. That lasts
+/// until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all.
 pub async fn relay<C, S, F>(client: C, server: S, relay: Relay<F>) -> Result<Relay<F>, ProxyError>
 where
     C: Transport,
@@ -191,7 +194,7 @@ where
             to_client.close().await;
         }
         to_server.close().await;
-        drain(&mut client_reader).await;
+        drain(&mut client_reader, &ending).await;
     };
     let downstream = async {
         let result: Result<(), ProxyError> = async {
@@ -207,7 +210,7 @@ where
         ending.begin(result);
         to_client.close().await;
         to_server.close().await;
-        drain(&mut server_reader).await;
+        drain(&mut server_reader, &ending).await;
     };
     tokio::select! {
         _ = async { tokio::join!(upstream, downstream) } => {}
@@ -490,11 +493,7 @@ where
     let result = serve_calls(&mut inbound, &mut writer, &mut outbound, filter).await;
     if !matches!(result, Ok(End::Client) | Err(ProxyError::Transport(_))) {
         // Closing at once could lose what was written last: see `drain`.
-        let _ = tokio::time::timeout(LAST_WRITES, async {
-            let _ = writer.close().await;
-            while let Some(Ok(_)) = inbound.reader.recv().await {}
-        })
-        .await;
+        ironmsrpc_server::end_connection(writer, &mut inbound.reader).await;
     }
     result.map(|_| ())
 }

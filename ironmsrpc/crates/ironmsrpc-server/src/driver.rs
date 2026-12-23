@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::connection::{ConnectionConfig, Event, IncomingCall, ServerConnection};
 use crate::service::{CallInfo, InputParts, OutputParts, Services, StubInput, StubOutput};
@@ -216,7 +217,8 @@ impl Server {
     /// Serves one connection on any transport, until the client closes it.
     ///
     /// When the server ends it, after it refused a bind for example, it goes on reading until the client closes the
-    /// connection too, for 5 seconds at most: closing at once could lose what it wrote last.
+    /// connection too: closing at once could lose what it wrote last. That takes 5 seconds at most without anything
+    /// from the client, 30 in all.
     ///
     /// Calls are served one at a time, in order. A streaming call ([`Service::streams`](crate::Service::streams))
     /// runs on a blocking thread while its request comes in and its response goes out; the PDUs of other calls
@@ -237,7 +239,7 @@ impl Server {
         match result {
             Ok(End::Client) => return Ok(()),
             Err(ServerError::Io(_)) => {}
-            Ok(End::Server) | Err(_) => end(writer, &mut incoming).await,
+            Ok(End::Server) | Err(_) => end_connection(writer, &mut incoming).await,
         }
         result.map(|_| ())
     }
@@ -487,17 +489,30 @@ enum End {
     Server,
 }
 
-/// How long a client gets to close a connection that the server ended.
-const LAST_READS: Duration = Duration::from_secs(5);
+/// How long a client may do nothing at the end of a connection.
+const ENDING_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long the end of a connection may take, whatever the client does.
+const LONGEST_ENDING: Duration = Duration::from_secs(30);
 
 /// Ends the sending half, then reads until the client closes the connection too. A socket that is closed before it read
 /// everything resets the connection, and what was just written may not get there.
-async fn end<W: TransportWriter>(writer: W, incoming: &mut mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>) {
-    let _ = tokio::time::timeout(LAST_READS, async {
-        let _ = writer.close().await;
-        while let Some(Ok(_)) = incoming.recv().await {}
-    })
-    .await;
+#[doc(hidden)]
+pub async fn end_connection<W: TransportWriter>(
+    writer: W,
+    incoming: &mut mpsc::Receiver<ironmsrpc_tokio::Result<Vec<u8>>>,
+) {
+    let longest = Instant::now() + LONGEST_ENDING;
+    let _ = tokio::time::timeout(ENDING_PATIENCE, writer.close()).await;
+    while Instant::now() < longest {
+        let deadline = longest.min(Instant::now() + ENDING_PATIENCE);
+        if !matches!(
+            tokio::time::timeout_at(deadline, incoming.recv()).await,
+            Ok(Some(Ok(_)))
+        ) {
+            break;
+        }
+    }
 }
 
 /// The next connection. Errors of one connection (reset before it was accepted, as Windows reports), or a passing

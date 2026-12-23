@@ -113,49 +113,50 @@ async fn a_server_that_is_behind_gets_all_of_a_client_that_leaves() {
     assert_eq!(lost(true, orphaned(), response()).await, 0);
 }
 
-/// The refusal of a server or of a terminating proxy, to a client that has sent more meanwhile.
+/// What a server or a terminating proxy answered last, before it ends the connection of a client that goes on sending and
+/// reads late: the refusal of a bind, or the answer to one before the client broke the protocol.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_gets_the_refusal_of_its_bind() {
-    let refused = Bind {
-        max_xmit_frag: 100,
-        max_recv_frag: 100,
-        assoc_group_id: 0,
-        contexts: Vec::new(),
+async fn a_client_gets_the_last_answer() {
+    let bind = |max: u16| {
+        let bind = Bind {
+            max_xmit_frag: max,
+            max_recv_frag: max,
+            assoc_group_id: 0,
+            contexts: Vec::new(),
+        };
+        encode_vec(&Pdu::new(1, PduBody::Bind(bind))).unwrap()
     };
-    let mut request = encode_vec(&Pdu::new(1, PduBody::Bind(refused))).unwrap();
-    request.extend(orphaned().repeat(2000));
-    for is_proxy in [false, true] {
-        for _ in 0..20 {
-            let (mut client, server) = sockets().await;
-            // All of it is there before the server reads.
-            client.write_all(&request).await.unwrap();
+    for (request, is_refused) in [(bind(100), true), (bind(5840).repeat(2), false)] {
+        for is_proxy in [false, true] {
+            let (client, server) = sockets().await;
             tokio::spawn(async move {
                 let config = ConnectionConfig::new(Vec::new());
                 if is_proxy {
                     let (upstream, _server) = tokio::io::duplex(1024);
-                    let client = StreamTransport::new(server);
                     let binder = |_: &[_]| Err(ironmsrpc_tokio::Error::Closed);
-                    let _ = ironmsrpc_proxy::reoriginate_streams(
-                        client.into_inner(),
-                        upstream,
-                        binder,
-                        config,
-                        &mut Everything,
-                    )
-                    .await;
+                    let filter = &mut Everything;
+                    let _ = ironmsrpc_proxy::reoriginate_streams(server, upstream, binder, config, filter).await;
                 } else {
                     let _ = Server::new(Services::new(Vec::new()), config)
                         .serve_stream(server)
                         .await;
                 }
             });
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (mut reading, mut writing) = client.into_split();
+            writing.write_all(&request).await.unwrap();
+            let talking = tokio::spawn(async move {
+                while writing.write_all(&orphaned()).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let mut answer = Vec::new();
-            let read = tokio::time::timeout(LIMIT, client.read_to_end(&mut answer)).await;
+            let read = tokio::time::timeout(LIMIT, reading.read_to_end(&mut answer)).await;
             read.expect("the connection ends")
                 .expect("a connection that is not reset");
+            talking.abort();
             let answer = Pdu::decode(&mut ReadCursor::new(&answer)).unwrap();
-            assert!(matches!(answer.body, PduBody::BindNak(_)), "{answer:?}");
+            assert_eq!(matches!(answer.body, PduBody::BindNak(_)), is_refused, "{answer:?}");
         }
     }
 }
@@ -204,7 +205,7 @@ async fn the_answers_to_a_client_that_sends_nothing_more() {
 /// A side that does not close does not hold the relay, nor one that goes on sending to nobody.
 #[tokio::test(start_paused = true)]
 async fn a_side_that_stays_is_given_up() {
-    for talks in [false, true] {
+    for (talks, longest) in [(false, 6), (true, 31)] {
         let (client, server, relaying) = in_memory();
         let start = tokio::time::Instant::now();
         drop(server);
@@ -216,7 +217,7 @@ async fn a_side_that_stays_is_given_up() {
         });
         assert!(relaying.await.unwrap());
         let taken = start.elapsed();
-        assert!(taken < Duration::from_secs(6), "{taken:?}");
+        assert!(taken < Duration::from_secs(longest), "{taken:?}");
         noise.abort();
     }
 }

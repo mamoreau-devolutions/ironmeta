@@ -29,7 +29,9 @@ use ironmsrpc_server::{
 };
 use ironmsrpc_tokio::http::{HttpChannels, HttpTransport};
 use ironmsrpc_tokio::kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
-use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, default_network_client, epm, sspi_binder, sspi_binder_with};
+use ironmsrpc_tokio::{
+    Error, RpcClient, StreamTransport, Transport, default_network_client, epm, sspi_binder, sspi_binder_with,
+};
 use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 
@@ -460,6 +462,135 @@ async fn reoriginate_with_injected_credentials() {
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+/// The relays of a client that opens its connections with it, on sockets as those of a gateway. The server is reached on
+/// the port that the client asks for.
+#[derive(Default)]
+struct Relays(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+
+impl Relays {
+    /// A connection of a client to a relay in front of `server`.
+    async fn start<T: Transport>(&self, server: T) -> TcpStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connecting = TcpStream::connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connecting, listener.accept());
+        let accepted = StreamTransport::new(accepted.unwrap().0);
+        self.0.lock().unwrap().push(tokio::spawn(async move {
+            relay(accepted, server, Relay::new(TestFilter::default()))
+                .await
+                .expect("a normal end");
+        }));
+        client.unwrap()
+    }
+
+    /// Less than what a relay gives a side that does nothing at the end of a connection.
+    async fn end_at_once(&self, what: &str) -> usize {
+        let relays = std::mem::take(&mut *self.0.lock().unwrap());
+        let count = relays.len();
+        for relay in relays {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(3), relay).await;
+            ended.unwrap_or_else(|_| panic!("{what}: the relay goes on")).unwrap();
+        }
+        count
+    }
+}
+
+impl ironmsrpc_tokio::Connector for Relays {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> ironmsrpc_tokio::Connecting<'a> {
+        Box::pin(async move {
+            let server = StreamTransport::new(TcpStream::connect((host, port)).await?);
+            Ok(Box::new(self.start(server).await) as Box<dyn ironmsrpc_tokio::ByteStream>)
+        })
+    }
+}
+
+/// A client that leaves ends its relay at once, and with it the connection to the server: over TCP, a named pipe and, with
+/// `IRONMSRPC_TEST_RPC_PROXY`, RPC over HTTP through that RPC proxy; then DCOM, which has several connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_relays_end_with_their_client() {
+    use ironmsrpc_tokio::PipeTransport;
+    use ironmsrpc_tokio::dcom::DcomClient;
+    use ironmsrpc_tokio::http::{ProxyAuth, ProxyOptions, TcpProxyConnector};
+    use ironmsrpc_tokio::smb;
+
+    // WbemLevel1Login.
+    const CLSID: Uuid = Uuid::new(
+        0x8BC3_F05E,
+        0xD86B,
+        0x11D0,
+        [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+    );
+    const IID: Uuid = Uuid::new(
+        0xF309_AD18,
+        0xD86A,
+        0x11D0,
+        [0xA0, 0x75, 0x00, 0xC0, 0x4F, 0xB6, 0x88, 0x20],
+    );
+
+    let Some(server) = env("IRONMSRPC_TEST_SERVER") else {
+        return;
+    };
+    let (Some(user), Some(password)) = (env("IRONMSRPC_TEST_USER"), env("IRONMSRPC_TEST_PASSWORD")) else {
+        return;
+    };
+    let relays = Arc::new(Relays::default());
+    let account = ntlm(&user, &password);
+    let smb = smb::Client::connect((server.as_str(), 445), &server, smb::ClientConfig::default())
+        .await
+        .expect("SMB to the server");
+    let session = smb
+        .authenticate(&smb::Credentials::new(user, password))
+        .await
+        .expect("SMB to the server");
+    let ipc = session.tree_connect("IPC$").await.expect("IPC$");
+    let rpc_proxy = env("IRONMSRPC_TEST_RPC_PROXY");
+    for way in ["TCP", "a named pipe", "an RPC proxy"] {
+        let client = match (way, &rpc_proxy) {
+            ("TCP", _) => {
+                let server = TcpStream::connect((server.as_str(), epm::EPM_PORT)).await.unwrap();
+                relays.start(StreamTransport::new(server)).await
+            }
+            ("a named pipe", _) => relays.start(PipeTransport::open(&ipc, "epmapper").await.unwrap()).await,
+            (_, Some(proxy)) => {
+                let mut options = ProxyOptions::new(proxy.clone(), server.clone(), 593);
+                options.auth = Some(ProxyAuth::with_credentials(
+                    account.clone(),
+                    format!("HTTP/{proxy}"),
+                    default_network_client(),
+                ));
+                let connector = Arc::new(TcpProxyConnector::new(proxy.clone(), 80));
+                relays
+                    .start(HttpTransport::connect_proxy(connector, &options).await.unwrap())
+                    .await
+            }
+            _ => continue,
+        };
+        let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
+        let binder = sspi_binder(config, &account, &format!("host/{server}")).unwrap();
+        let rpc = RpcClient::bind(StreamTransport::new(client), binder).await.expect(way);
+        for _ in 0..100 {
+            let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
+            assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
+        }
+        rpc.close().await.unwrap();
+        assert_eq!(relays.end_at_once(way).await, 1);
+    }
+
+    let dcom = DcomClient::new(&server, account)
+        .with_connector(Arc::clone(&relays) as Arc<dyn ironmsrpc_tokio::Connector>)
+        .with_ping_period(std::time::Duration::from_millis(500));
+    let login = dcom.activate(CLSID, IID).await.expect("activation");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while dcom.pings() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("two pings");
+    login.release().await.expect("release");
+    drop(dcom);
+    assert!(relays.end_at_once("DCOM").await >= 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

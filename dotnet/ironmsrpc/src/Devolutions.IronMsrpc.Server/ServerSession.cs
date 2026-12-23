@@ -14,9 +14,6 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>What an event takes, besides its data.</summary>
     private const int EventSize = 128;
 
-    /// <summary>How long a client gets to close a connection that the server ended.</summary>
-    private static readonly TimeSpan LastReads = TimeSpan.FromSeconds(5);
-
     private readonly Channel<byte[]> _incoming = Channel.CreateBounded<byte[]>(BufferLength);
 
     /// <summary>What came and is not handled yet, in order.</summary>
@@ -27,7 +24,7 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
 
     /// <summary>
     /// Serves the connection until its end, then closes the transport. When the server ends it, after it refused a bind for
-    /// example, that waits until the client closes it too: closing at once could lose what was sent last.
+    /// example, that waits until the client closes it too (see <see cref="Ending"/>): closing at once could lose what was sent last.
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -58,14 +55,15 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
     /// <summary>Ends the sending half, then drops what still comes until the client closes the connection. Does not fail.</summary>
     private async Task EndAsync(CancellationToken cancellationToken)
     {
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(LastReads);
+        using var ending = new Ending(cancellationToken);
+        ending.Begin();
         try
         {
-            if (await transport.EndSendingAsync(limit.Token).ConfigureAwait(false))
+            if (await transport.EndSendingAsync(ending.Token).ConfigureAwait(false))
             {
-                await foreach (var _ in _incoming.Reader.ReadAllAsync(limit.Token).ConfigureAwait(false))
+                await foreach (var _ in _incoming.Reader.ReadAllAsync(ending.Token).ConfigureAwait(false))
                 {
+                    ending.Progress();
                 }
             }
         }

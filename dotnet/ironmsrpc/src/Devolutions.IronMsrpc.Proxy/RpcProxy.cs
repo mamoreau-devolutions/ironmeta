@@ -23,17 +23,12 @@ public delegate Task<RpcClient> ConnectServerAsync(
 public static class RpcProxy
 {
     /// <summary>
-    /// How long a side of an ended connection gets to take what is left for it and to close, from the last PDU that it took.
-    /// </summary>
-    private static readonly TimeSpan LastWrites = TimeSpan.FromSeconds(5);
-
-    /// <summary>
     /// Relays a connection until either side closes it, then closes both. The client and the server authenticate each other:
     /// the filter of the relay sees every call, but not the stubs that are sealed.
     /// </summary>
     /// <remarks>
-    /// What one side wrote last still goes to the other one, which then learns that nothing more comes. A side that neither takes
-    /// anything nor closes the connection for 5 seconds is given up.
+    /// What one side wrote last still goes to the other one, which then learns that nothing more comes. That
+    /// lasts until both close the connection, as long as something moves: 5 seconds at most without anything, 30 in all.
     /// </remarks>
     /// <param name="client">The client's connection. Closed at the end.</param>
     /// <param name="server">The connection to the server. Closed at the end.</param>
@@ -45,22 +40,21 @@ public static class RpcProxy
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(relay);
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var ending = new Ending(cancellationToken);
+        var stop = ending.Token;
         using var toClient = new SemaphoreSlim(1);
-        var isEnding = 0;
         var upstream = PumpAsync(client, relay.FromClient);
         var downstream = PumpAsync(server, relay.FromServer);
         try
         {
             var first = await Task.WhenAny(upstream, downstream).ConfigureAwait(false);
-            Volatile.Write(ref isEnding, 1);
-            stop.CancelAfter(LastWrites);
+            ending.Begin();
             await Task.WhenAll(FinishUpstreamAsync(), FinishDownstreamAsync()).ConfigureAwait(false);
             await first.ConfigureAwait(false);
         }
         finally
         {
-            await stop.CancelAsync().ConfigureAwait(false);
+            await ending.CancelAsync().ConfigureAwait(false);
             await client.DisposeAsync().ConfigureAwait(false);
             await server.DisposeAsync().ConfigureAwait(false);
 
@@ -97,7 +91,7 @@ public static class RpcProxy
         {
             try
             {
-                await toClient.WaitAsync(stop.Token).ConfigureAwait(false);
+                await toClient.WaitAsync(stop).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -113,7 +107,7 @@ public static class RpcProxy
         {
             try
             {
-                if (!await to.EndSendingAsync(stop.Token).ConfigureAwait(false))
+                if (!await to.EndSendingAsync(stop).ConfigureAwait(false))
                 {
                     await to.DisposeAsync().ConfigureAwait(false);
                 }
@@ -130,8 +124,9 @@ public static class RpcProxy
         {
             try
             {
-                while (await from.ReceiveAsync(stop.Token).ConfigureAwait(false) is not null)
+                while (await from.ReceiveAsync(stop).ConfigureAwait(false) is not null)
                 {
+                    ending.Progress();
                 }
             }
             catch (Exception)
@@ -143,7 +138,7 @@ public static class RpcProxy
         // True when a denied call ends the connection; false when the side closed it.
         async Task<bool> PumpAsync(IRpcTransport from, Func<byte[], RelayOutput> handle)
         {
-            while (await from.ReceiveAsync(stop.Token).ConfigureAwait(false) is { } pdu)
+            while (await from.ReceiveAsync(stop).ConfigureAwait(false) is { } pdu)
             {
                 RelayOutput output;
                 lock (relay)
@@ -153,7 +148,7 @@ public static class RpcProxy
 
                 if (output.ToClient.Count > 0)
                 {
-                    await toClient.WaitAsync(stop.Token).ConfigureAwait(false);
+                    await toClient.WaitAsync(stop).ConfigureAwait(false);
                     try
                     {
                         await SendAsync(client, output.ToClient).ConfigureAwait(false);
@@ -166,11 +161,7 @@ public static class RpcProxy
 
                 // Only from what the client sends, so one at a time.
                 await SendAsync(server, output.ToServer).ConfigureAwait(false);
-                if (Volatile.Read(ref isEnding) != 0)
-                {
-                    stop.CancelAfter(LastWrites);
-                }
-
+                ending.Progress();
                 if (output.Close)
                 {
                     return true;
@@ -184,7 +175,7 @@ public static class RpcProxy
         {
             foreach (var pdu in pdus)
             {
-                await to.SendAsync(pdu, stop.Token).ConfigureAwait(false);
+                await to.SendAsync(pdu, stop).ConfigureAwait(false);
             }
         }
     }

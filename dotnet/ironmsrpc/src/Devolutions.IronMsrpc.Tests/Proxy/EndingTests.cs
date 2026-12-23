@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Proxy;
 using Devolutions.IronMsrpc.Server;
@@ -71,53 +73,99 @@ public sealed class EndingTests
         await relaying.WaitAsync(Limit);
     }
 
-    /// <summary>A side that does not close, and goes on sending, does not hold the relay.</summary>
+    /// <summary>A side that does not close does not hold the relay.</summary>
     [Fact]
     public async Task ASideThatStaysIsGivenUp()
     {
         var (client, near) = await ConnectAsync();
         var (far, server) = await ConnectAsync();
         await using var ofClient = client;
-        using var stop = new CancellationTokenSource();
         var start = Stopwatch.GetTimestamp();
         var relaying = RpcProxy.RelayAsync(new StreamTransport(near), new StreamTransport(far), new Relay(new RpcFilter()));
-        var talking = TalkAsync(client, Orphaned, stop.Token);
         await server.DisposeAsync();
         await relaying.WaitAsync(Limit).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
         Assert.True(relaying.IsCompleted);
-        Assert.InRange(Stopwatch.GetElapsedTime(start).TotalSeconds, 0, 40);
-        await stop.CancelAsync();
-        await talking;
+        Assert.InRange(Stopwatch.GetElapsedTime(start).TotalSeconds, 0, 20);
     }
 
-    /// <summary>The refusal of a server or of a terminating proxy, to a client that has sent more meanwhile.</summary>
+    /// <summary>
+    /// What a server or a terminating proxy answered last, before it ends the connection of a client that goes on sending and reads
+    /// late: the refusal of a bind, or the answer to one before the client broke the protocol.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task AClientGetsTheLastAnswer(bool isRefused, bool isProxy)
+    {
+        var bind = BindPdu(isRefused);
+        var (client, server) = await ConnectAsync();
+        await using var ofClient = client;
+        var serving = isProxy
+            ? RpcProxy.TerminateAsync(
+                new StreamTransport(server),
+                (_, _, _) => throw new UnreachableException("it made no call"),
+                new RpcServerOptions(),
+                new RpcFilter())
+            : new RpcServer([]).ServeAsync(new StreamTransport(server));
+
+        // The second bind of a connection is an error.
+        await client.WriteAsync(isRefused ? bind : [.. bind, .. bind]);
+        using var stop = new CancellationTokenSource();
+        var talking = TalkAsync(client, Orphaned, stop.Token);
+        await Task.Delay(500);
+        var answer = RpcPdu.Decode(await ReadToEndAsync(client));
+        Assert.Equal(isRefused, answer.Body is BindNak);
+        await stop.CancelAsync();
+        await talking;
+        await client.DisposeAsync();
+        await ((Task)serving.WaitAsync(Limit)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        Assert.True(serving.IsCompleted);
+    }
+
+    /// <summary>The same over HTTP, where a client goes on acknowledging what it received, on the channel of the answers.</summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task AClientGetsTheRefusalOfItsBind(bool isProxy)
+    public async Task AClientGetsTheLastAnswerOverHttp(bool isRefused)
     {
-        var bind = new RpcPdu(1, new Bind { MaxTransmitFragment = 100, MaxReceiveFragment = 100 }).Encode();
-        byte[] request = [.. bind, .. Enumerable.Repeat(Orphaned, 2000).SelectMany(pdu => pdu)];
-        for (var i = 0; i < 20; i++)
+        var channels = new HttpChannels();
+        var connector = new SocketConnector();
+        var connecting = HttpTransport.ConnectDirectAsync("server", 593, connector);
+        var offers = new List<Task<IRpcTransport?>>
         {
-            var (client, server) = await ConnectAsync();
-            await using var ofClient = client;
-
-            // All of it is there before the server reads.
-            await client.WriteAsync(request);
-            var serving = isProxy
-                ? RpcProxy.TerminateAsync(
-                    new StreamTransport(server),
-                    (_, _, _) => throw new UnreachableException("it made no call"),
-                    new RpcServerOptions(),
-                    new RpcFilter())
-                : new RpcServer([]).ServeAsync(new StreamTransport(server));
-            await Task.Delay(20);
-            var answer = RpcPdu.Decode(await ReadToEndAsync(client));
-            Assert.IsType<BindNak>(answer.Body);
-            await client.DisposeAsync();
-            await serving.WaitAsync(Limit);
+            channels.OfferAsync(await connector.Accepted.Reader.ReadAsync()),
+            channels.OfferAsync(await connector.Accepted.Reader.ReadAsync()),
+        };
+        await using var client = await connecting.WaitAsync(Limit);
+        var transport = Assert.Single((await Task.WhenAll(offers)).OfType<IRpcTransport>());
+        var serving = new RpcServer([]).ServeAsync(transport);
+        var bind = BindPdu(isRefused);
+        await client.SendAsync(bind);
+        if (!isRefused)
+        {
+            await client.SendAsync(bind);
         }
+
+        using var stop = new CancellationTokenSource();
+        var talking = TalkAsync(connector.Connected[0], new RtsPdu(RtsFlags.Ping).Encode(), stop.Token);
+        await Task.Delay(500);
+        var answer = await client.ReceiveAsync().AsTask().WaitAsync(Limit);
+        Assert.NotNull(answer);
+        Assert.Equal(isRefused, RpcPdu.Decode(answer).Body is BindNak);
+        Assert.Null(await client.ReceiveAsync().AsTask().WaitAsync(Limit));
+        await stop.CancelAsync();
+        await talking;
+        await client.DisposeAsync();
+        await ((Task)serving.WaitAsync(Limit)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        Assert.True(serving.IsCompleted);
+    }
+
+    private static byte[] BindPdu(bool isRefused)
+    {
+        var size = isRefused ? (ushort)100 : Bind.DefaultMaxFragment;
+        return new RpcPdu(1, new Bind { MaxTransmitFragment = size, MaxReceiveFragment = size }).Encode();
     }
 
     private static async Task<(NetworkStream Client, NetworkStream Server)> ConnectAsync()
@@ -128,6 +176,23 @@ public sealed class EndingTests
         await client.ConnectAsync(listener.LocalEndpoint);
         return (new NetworkStream(client, ownsSocket: true),
             new NetworkStream(await listener.AcceptSocketAsync(), ownsSocket: true));
+    }
+
+    /// <summary>Real sockets, whose other ends the test takes.</summary>
+    private sealed class SocketConnector : IStreamConnector
+    {
+        public List<NetworkStream> Connected { get; } = [];
+
+        public Channel<NetworkStream> Accepted { get; } = Channel.CreateUnbounded<NetworkStream>();
+
+        public async ValueTask<ConnectedStream> ConnectAsync(
+            string host, int port, CancellationToken cancellationToken = default)
+        {
+            var (client, server) = await EndingTests.ConnectAsync();
+            Connected.Add(client);
+            Accepted.Writer.TryWrite(server);
+            return new ConnectedStream(client);
+        }
     }
 
     private static async Task TalkAsync(Stream stream, byte[] pdu, CancellationToken cancellationToken)

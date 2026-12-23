@@ -588,7 +588,9 @@ async fn live_injection_to_windows() {
                 );
             }
             rpc.close().await.unwrap();
-            task.await.unwrap();
+            // At once: the proxy waits for nobody.
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
+            ended.unwrap_or_else(|_| panic!("{what}: the proxy goes on")).unwrap();
             let connected = seen.connected.lock().unwrap().clone();
             assert_eq!(connected.len(), 1, "{what}: one association to the server");
             let client = connected[0].0.clone().expect("the client is known");
