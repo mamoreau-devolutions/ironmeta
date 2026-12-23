@@ -230,7 +230,7 @@ internal static class Establish
         else
         {
             // Name resolution has no synchronous form that can be given up.
-            var resolving = Dns.GetHostAddressesAsync(config.Host, deadline.Token);
+            var resolving = HostNames.FindAddressesAsync(config.Host, deadline.Token);
             addresses = async ? await resolving.ConfigureAwait(false) : resolving.GetAwaiter().GetResult();
         }
 
@@ -644,8 +644,8 @@ internal static class Establish
 
             try
             {
-                var resolving = Dns.GetHostEntryAsync(config.Host, deadline.Token);
-                var name = (async ? await resolving.ConfigureAwait(false) : resolving.GetAwaiter().GetResult()).HostName;
+                var resolving = HostNames.FindCanonicalAsync(config.Host, deadline.Token);
+                var name = async ? await resolving.ConfigureAwait(false) : resolving.GetAwaiter().GetResult();
                 return name.Length == 0 || IPAddress.TryParse(name, out _) ? null : name;
             }
             catch (SocketException)

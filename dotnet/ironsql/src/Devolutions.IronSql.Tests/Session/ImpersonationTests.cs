@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Principal;
@@ -255,6 +256,48 @@ public sealed class ImpersonationTests
 
             await connection.CloseAsync();
             return true;
+        }
+    }
+
+    /// <summary>
+    /// The names of hosts are looked up as the process, with one of this computer: those of a server, of the SQL Server Browser
+    /// that knows its instances, and the full one of a server. Nothing answers at any of them.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified, false)]
+    [InlineData(WindowsUserKind.Identified, true)]
+    [InlineData(WindowsUserKind.Anonymous, false)]
+    [InlineData(WindowsUserKind.LoggedOn, false)]
+    [InlineData(WindowsUserKind.LoggedOn, true)]
+    public async Task Finds_hosts(WindowsUserKind kind, bool flows)
+    {
+        RequireWindows();
+        var host = Environment.MachineName;
+        Assert.Equal(
+            await HostNames.FindAddressesAsync(host, default),
+            await RunAsync(kind, flows, () => HostNames.FindAddressesAsync(host, default)));
+        Assert.Equal(
+            await HostNames.FindCanonicalAsync(host, default),
+            await RunAsync(kind, flows, () => HostNames.FindCanonicalAsync(host, default)));
+        foreach (var server in new[] { $"{host},1", $@"{host}\NONE" })
+        {
+            foreach (var async in new[] { true, false })
+            {
+                await RunAsync(kind, flows, async () =>
+                {
+                    var config = SqlConfig.FromConnectionString(
+                        $"Server=tcp:{server};User Id=a;Password=b;Connect Timeout=1;ConnectRetryCount=0");
+                    var error = await Assert.ThrowsAsync<SqlException>(
+                        () => Client.Connect(async, config, new ClientOptions(), default).AsTask());
+                    for (Exception? inner = error; inner is not null; inner = inner.InnerException)
+                    {
+                        Assert.NotEqual(
+                            SocketError.HostNotFound, (inner as SocketException)?.SocketErrorCode ?? SocketError.Success);
+                    }
+
+                    return true;
+                });
+            }
         }
     }
 

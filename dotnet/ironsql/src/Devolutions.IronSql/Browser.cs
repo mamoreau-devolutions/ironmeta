@@ -45,7 +45,7 @@ public static class SqlServerBrowser
         Exception? error = null;
         try
         {
-            var addresses = await Dns.GetHostAddressesAsync(host, limit.Token).ConfigureAwait(false);
+            var addresses = await HostNames.FindAddressesAsync(host, limit.Token).ConfigureAwait(false);
             var requests = addresses.Select(address => Ask(new IPEndPoint(address, Port), instance, limit.Token)).ToList();
             while (requests.Count != 0)
             {
