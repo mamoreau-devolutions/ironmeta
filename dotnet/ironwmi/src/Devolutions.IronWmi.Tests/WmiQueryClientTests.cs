@@ -13,8 +13,10 @@ using Xunit;
 
 namespace Devolutions.IronWmi.Tests;
 
-public class WmiQueryClientTests
+public partial class WmiQueryClientTests
 {
+    private const string Namespace = "root\\cimv2";
+
     private static readonly string[] Queries =
     [
         "SELECT * FROM Win32_Process",
@@ -385,16 +387,25 @@ public class WmiQueryClientTests
         await using (first)
         await using (second)
         {
-            // Some providers give another order each time.
-            List<WmiRow> expected = [.. (await second.QueryAsync(query).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
-            List<WmiRow> actual = [.. (await first.QueryAsync(query).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
-            AssertSame(expected, actual, changing);
-            foreach (var row in actual.Where(r => r.Path is not null).Take(2))
-            {
-                Assert.Equal(row.Path, (await first.GetAsync(row)).Path);
-                Assert.Equal(row.Path, (await second.GetAsync(row)).Path);
-            }
+            await SameRowsAsync(first, second, query, Namespace, changing);
         }
+    }
+
+    /// <summary>The rows of a query, which are the same over both transports but for the values of <paramref name="changing"/>.</summary>
+    private static async Task<List<WmiRow>> SameRowsAsync(
+        WmiQueryClient first, WmiQueryClient second, string query, string ns, params string[] changing)
+    {
+        // Some providers give another order each time.
+        List<WmiRow> expected = [.. (await second.QueryAsync(query, ns).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
+        List<WmiRow> actual = [.. (await first.QueryAsync(query, ns).ToListAsync()).OrderBy(r => r.Path, StringComparer.Ordinal)];
+        AssertSame(expected, actual, changing);
+        foreach (var row in actual.Where(r => r.Path is not null).Take(2))
+        {
+            Assert.Equal(row.Path, (await first.GetAsync(row)).Path);
+            Assert.Equal(row.Path, (await second.GetAsync(row)).Path);
+        }
+
+        return actual;
     }
 
     /// <summary>Against Windows: one object, a method, associations, and an environment variable made, changed and deleted.</summary>
@@ -555,9 +566,10 @@ public class WmiQueryClientTests
         return new WmiClientOptions { ServerName = server, Credential = credential };
     }
 
-    private static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync()
+    private static async Task<(WmiQueryClient WinRm, WmiQueryClient Dcom)> ConnectToWindowsAsync(string? server = null)
     {
         var dcom = LabOptions();
+        dcom = dcom with { ServerName = server ?? dcom.ServerName };
         var winRm = new WinRmOptions { ServerName = dcom.ServerName, Credential = dcom.Credential };
         var first = await WmiQueryClient.ConnectAsync(winRm, dcom);
         var second = await WmiQueryClient.ConnectAsync(winRm with { Connector = new Failing(new IOException()) }, dcom);

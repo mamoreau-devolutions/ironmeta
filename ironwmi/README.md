@@ -73,7 +73,9 @@ What `New-CimSessionOption` of PowerShell sets for a session is here:
 | `Encoding` | none: always UTF-8, which every server reads |
 
 Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TEST_USER` (`DOMAIN\user`) and
-`IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live`.
+`IRONWMI_TEST_PASSWORD` are set: `cargo test -p ironwmi-tokio --test live --test query_client`. The latter reads and calls what
+dbatools does, also on the SQL Server host of `IRONWMI_SQLSERVER_TEST_HOST` if `IRONWMI_SQLSERVER_TEST_DCOM` says that its
+firewall lets DCOM in.
 
 ## Planned scope
 

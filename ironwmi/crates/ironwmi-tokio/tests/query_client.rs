@@ -385,29 +385,65 @@ fn unavailable() {
     assert!(WmiQueryClient::is_unavailable(&Error::Timeout("late".into())));
 }
 
+fn variable(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 /// Clients of a Windows server over WinRM and over DCOM.
 async fn connect_to_windows() -> Option<[WmiQueryClient; 2]> {
-    let variable = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let (Some(server), Some(user), Some(password)) = (
-        variable("IRONWMI_TEST_SERVER"),
-        variable("IRONWMI_TEST_USER"),
-        variable("IRONWMI_TEST_PASSWORD"),
-    ) else {
-        return None;
-    };
+    connect_to(&variable("IRONWMI_TEST_SERVER")?).await
+}
+
+async fn connect_to(server: &str) -> Option<[WmiQueryClient; 2]> {
+    let (user, password) = (variable("IRONWMI_TEST_USER")?, variable("IRONWMI_TEST_PASSWORD")?);
     let credentials = || Credentials::new(user.as_str(), password.as_str()).with_package(AuthPackage::Ntlm);
     let connect = |host: String| {
         let winrm = WinRmConnector::http(&host, credentials());
-        let dcom = DcomClient::new(&server, credentials());
+        let dcom = DcomClient::new(server, credentials());
         async move { WmiQueryClient::connect(winrm, dcom, NAMESPACE).await.expect("connect") }
     };
-    let first = connect(server.clone()).await;
+    let first = connect(server.to_owned()).await;
     let second = connect(format!("127.0.0.1:{}", closed_port())).await;
     assert_eq!(
         (first.transport(), second.transport()),
         (WmiTransport::WinRm, WmiTransport::Dcom)
     );
     Some([first, second])
+}
+
+/// The rows of a query, which are the same over both transports but for the values of `changing`.
+async fn same_rows(
+    [first, second]: &mut [WmiQueryClient; 2],
+    (namespace, query): (&str, &str),
+    changing: &[&str],
+) -> Vec<Row> {
+    let mut expected = second.query_in(namespace, query).await.expect(query);
+    let mut actual = first.query_in(namespace, query).await.expect(query);
+    // Some providers give another order each time.
+    for rows in [&mut expected, &mut actual] {
+        rows.sort_by_cached_key(|row| row.path().map(str::to_owned));
+    }
+    assert_eq!(expected.len(), actual.len(), "{query}");
+    for (i, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+        assert_eq!(expected.class_name(), actual.class_name(), "{query}");
+        assert_eq!(expected.path(), actual.path(), "{query}");
+        assert_eq!(expected.server_name(), actual.server_name());
+        if let Some(path) = expected.path().filter(|_| i < 2) {
+            let again = first.get(path).await.expect(path);
+            assert_eq!(again.path(), Some(path), "{query}");
+            assert_eq!(second.get(path).await.expect(path).path(), Some(path), "{query}");
+        }
+        let values = |row| {
+            Row::properties(row)
+                .filter(|p| !changing.contains(&p.0))
+                .collect::<Vec<_>>()
+        };
+        for (expected, actual) in values(expected).iter().zip(&values(actual)) {
+            assert_eq!(expected, actual, "{query}");
+        }
+        assert_eq!(values(expected).len(), values(actual).len(), "{query}");
+    }
+    actual
 }
 
 /// Against Windows: one object, a method, associations, and an environment variable made, changed and deleted.
@@ -465,7 +501,7 @@ async fn windows_does_the_same() {
 /// Against Windows: what each transport leaves out or writes its own way.
 #[tokio::test(flavor = "multi_thread")]
 async fn windows_gives_the_same_rows() {
-    let Some([mut first, mut second]) = connect_to_windows().await else {
+    let Some(mut clients) = connect_to_windows().await else {
         return;
     };
     for (query, changing) in [
@@ -500,27 +536,299 @@ async fn windows_gives_the_same_rows() {
             "",
         ),
     ] {
-        let mut expected = second.query(query).await.expect(query);
-        let mut actual = first.query(query).await.expect(query);
-        // Some providers give another order each time.
-        for rows in [&mut expected, &mut actual] {
-            rows.sort_by_cached_key(|row| row.path().map(str::to_owned));
+        same_rows(&mut clients, (NAMESPACE, query), &[changing]).await;
+    }
+}
+
+/// What dbatools reads of a server, and of SQL Server when there is one: `IRONWMI_SQLSERVER_TEST_HOST`, whose firewall lets
+/// DCOM in if `IRONWMI_SQLSERVER_TEST_DCOM` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_dbatools_reads() {
+    const POWER: &str = r"root\cimv2\power";
+    const FIREWALL: &str = r"root\StandardCimv2";
+    const SQL_SERVER: &str = r"root\Microsoft\SQLServer";
+    let sql_server =
+        variable("IRONWMI_SQLSERVER_TEST_HOST").filter(|_| variable("IRONWMI_SQLSERVER_TEST_DCOM").is_some());
+    for server in [variable("IRONWMI_TEST_SERVER"), sql_server.clone()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(mut clients) = connect_to(&server).await else {
+            return;
+        };
+        for (namespace, query, changing) in [
+            (NAMESPACE, "SELECT * FROM Win32_ComputerSystem", &[][..]),
+            (NAMESPACE, "SELECT * FROM Win32_Processor", &["LoadPercentage"]),
+            (
+                NAMESPACE,
+                "SELECT Caption, Version, BuildNumber, OSArchitecture, InstallDate, LastBootUpTime, CurrentTimeZone, Locale, \
+                 TotalVisibleMemorySize FROM Win32_OperatingSystem",
+                &[],
+            ),
+            (NAMESPACE, "SELECT * FROM Win32_TimeZone", &[]),
+            (NAMESPACE, "SELECT * FROM Win32_PhysicalMemory", &[]),
+            (NAMESPACE, "SELECT * FROM Win32_SystemServices", &[]),
+            (
+                NAMESPACE,
+                "SELECT * FROM Win32_Volume WHERE FileSystem='NTFS'",
+                &["FreeSpace"],
+            ),
+            (
+                NAMESPACE,
+                "SELECT * FROM Win32_Volume WHERE DriveType = 2 OR DriveType = 3",
+                &["FreeSpace"],
+            ),
+            (NAMESPACE, "SELECT * FROM Win32_MountPoint", &[]),
+            (NAMESPACE, "SELECT * FROM Win32_DiskPartition", &[]),
+            (NAMESPACE, "SELECT * FROM Win32_PageFile", &[]),
+            (
+                NAMESPACE,
+                "SELECT * FROM Win32_PageFileUsage",
+                &["CurrentUsage", "PeakUsage"],
+            ),
+            (NAMESPACE, "SELECT * FROM Win32_PageFileSetting", &[]),
+            (
+                NAMESPACE,
+                "SELECT * FROM Win32_Service WHERE DisplayName LIKE '%SQL%'",
+                &[],
+            ),
+            (NAMESPACE, "SELECT State FROM Win32_Service WHERE Name = 'MSDTC'", &[]),
+            (POWER, "SELECT * FROM Win32_PowerPlan", &[]),
+            (r"root\Microsoft", "SELECT * FROM __NAMESPACE", &[]),
+            (
+                FIREWALL,
+                "SELECT * FROM MSFT_NetFirewallRule WHERE DisplayGroup LIKE 'Windows Management%'",
+                &[],
+            ),
+        ] {
+            let rows = same_rows(&mut clients, (namespace, query), changing).await;
+            let is_optional = ["PageFile", "PhysicalMemory", "MountPoint", "%SQL%"];
+            assert!(
+                !rows.is_empty() || is_optional.iter().any(|class| query.contains(class)),
+                "{query}"
+            );
         }
-        assert_eq!(expected.len(), actual.len(), "{query}");
-        for (i, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
-            assert_eq!(expected.class_name(), actual.class_name(), "{query}");
-            assert_eq!(expected.path(), actual.path(), "{query}");
-            assert_eq!(expected.server_name(), actual.server_name());
-            if let Some(path) = expected.path().filter(|_| i < 2) {
-                let again = first.get(path).await.expect(path);
-                assert_eq!(again.path(), Some(path), "{query}");
-                assert_eq!(second.get(path).await.expect(path).path(), Some(path), "{query}");
+        // These come and go between two queries.
+        for client in &mut clients {
+            for query in [
+                "SELECT * FROM Win32_Process",
+                "SELECT * FROM Win32_PerfFormattedData_PerfProc_Thread WHERE Name LIKE 'svchost%'",
+                "SELECT * FROM Win32_PerfFormattedData_Tcpip_NetworkInterface",
+            ] {
+                let rows = client.query(query).await.expect(query);
+                assert!(!rows.is_empty(), "{query}");
+                assert!(rows.iter().all(|row| row.path().is_some()), "{query}");
             }
-            let values = |row| Row::properties(row).filter(|p| p.0 != changing).collect::<Vec<_>>();
-            for (expected, actual) in values(expected).iter().zip(&values(actual)) {
-                assert_eq!(expected, actual, "{query}");
-            }
-            assert_eq!(values(expected).len(), values(actual).len(), "{query}");
         }
+
+        // From a partition to its volumes, and from a rule to its ports and its program.
+        for client in &mut clients {
+            let mut volumes = 0;
+            for partition in client
+                .query("SELECT Name FROM Win32_DiskPartition")
+                .await
+                .expect("partitions")
+            {
+                let path = partition.path().expect("a path");
+                let query = AssociationQuery::associators(path).association_class("Win32_LogicalDiskToPartition");
+                volumes += client.query_associations(&query).await.expect("volumes").len();
+            }
+            assert!(volumes > 0);
+            let query = "SELECT DisplayName FROM MSFT_NetFirewallRule WHERE InstanceID = 'WMI-RPCSS-In-TCP'";
+            let rules = client.query_in(FIREWALL, query).await.expect("rule");
+            let path = rules[0].path().expect("a path");
+            for (class, property, value) in [
+                ("MSFT_NetProtocolPortFilter", "Protocol", "TCP"),
+                (
+                    "MSFT_NetApplicationFilter",
+                    "AppPath",
+                    r"%SystemRoot%\system32\svchost.exe",
+                ),
+            ] {
+                let query = AssociationQuery::associators(path).result_class(class);
+                let filters = client.query_associations(&query).await.expect(class);
+                assert_eq!(filters.len(), 1);
+                let actual = filters[0].get(property).and_then(CimValue::as_str);
+                assert!(
+                    actual.is_some_and(|actual| actual.eq_ignore_ascii_case(value)),
+                    "{actual:?}"
+                );
+            }
+        }
+
+        if sql_server.as_ref() != Some(&server) {
+            continue;
+        }
+        let query = "SELECT Name FROM __NAMESPACE WHERE Name LIKE 'ComputerManagement%'";
+        let rows = same_rows(&mut clients, (SQL_SERVER, query), &[]).await;
+        let name = rows.last().and_then(|row| row.get("Name")?.as_str()).expect("a name");
+        let namespace = format!(r"{SQL_SERVER}\{name}");
+        for class in [
+            "SqlService",
+            "SqlServiceAdvancedProperty",
+            "ServerSettings",
+            "ServerNetworkProtocol",
+            "ServerNetworkProtocolProperty",
+            "ServerNetworkProtocolIPAddress",
+            "ClientNetworkProtocol",
+            "SqlServerAlias",
+            "FilestreamSettings",
+            "HADRServiceSettings",
+        ] {
+            let query = format!("SELECT * FROM {class}");
+            let rows = same_rows(&mut clients, (&namespace, &query), &[]).await;
+            let is_optional = ["ClientNetworkProtocol", "SqlServerAlias", "HADRServiceSettings"].contains(&class);
+            assert!(!rows.is_empty() || is_optional, "{class}");
+        }
+    }
+}
+
+/// The methods that dbatools calls, on what a query gave, with what the server already has.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_dbatools_calls() {
+    const LOCAL_MACHINE: (&str, CimValue) = ("hDefKey", CimValue::Uint32(0x8000_0002));
+    let Some(clients) = connect_to_windows().await else {
+        return;
+    };
+    let string = |value: &str| CimValue::String(value.to_owned());
+    for mut client in clients {
+        for (query, method, status) in [
+            // It runs already.
+            ("Name = 'LanmanWorkstation'", "StartService", 10),
+            // It does not run.
+            ("Name = 'RemoteAccess' AND State = 'Stopped'", "StopService", 5),
+        ] {
+            let query = format!("SELECT State FROM Win32_Service WHERE {query}");
+            let row = client.query(&query).await.expect("query").remove(0);
+            let path = row.path().expect("a path");
+            let service = client.get(path).await.expect("get");
+            let mode = match service.get("StartMode").and_then(CimValue::as_str) {
+                Some("Auto") => "Automatic",
+                Some(mode) => mode,
+                None => panic!("a start mode"),
+            };
+            let arguments = [("StartMode", string(mode))];
+            let output = client
+                .invoke(path, "ChangeStartMode", &arguments)
+                .await
+                .expect("start mode");
+            assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(0)));
+            let output = client.invoke(path, method, &[]).await.expect(method);
+            assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(status)), "{method}");
+            assert_eq!(client.get(path).await.expect("get"), service);
+        }
+
+        for namespace in [NAMESPACE, r"root\default"] {
+            let registry = format!("{namespace}:StdRegProv");
+            let key = ("sSubKeyName", string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"));
+            let output = client
+                .invoke(&registry, "EnumValues", &[LOCAL_MACHINE, key.clone()])
+                .await;
+            let output = output.expect("values");
+            let names = output.get("sNames");
+            assert!(matches!(names, Some(CimValue::Array(names)) if names.contains(&string("CurrentBuild"))));
+            let arguments = [LOCAL_MACHINE, key.clone(), ("sValueName", string("CurrentBuild"))];
+            let output = client
+                .invoke(&registry, "GetStringValue", &arguments)
+                .await
+                .expect("value");
+            let build = output.get("sValue").and_then(CimValue::as_str).expect("a value");
+            assert!(build.parse::<u32>().is_ok(), "{build}");
+            let arguments = [LOCAL_MACHINE, key, ("sValueName", string("IronWmi None"))];
+            let output = client
+                .invoke(&registry, "GetStringValue", &arguments)
+                .await
+                .expect("no value");
+            assert_eq!(output.get("ReturnValue"), Some(&CimValue::Uint32(1)));
+            assert_eq!(output.get("sValue").and_then(CimValue::as_str), None);
+        }
+    }
+}
+
+/// What dbatools does with a failover cluster and with Reporting Services: the lab of the live tests has neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn clusters_and_reporting_services() {
+    const CLUSTER: &str = r"root\MSCluster";
+    const REPORTS: &str = r"root\Microsoft\SQLServer\ReportServer\RS_SSRS\v15\Admin";
+    let repository = || {
+        let mut repository = Repository::new();
+        let class = |name: &str, key: &str| {
+            format!(
+                r#"<CLASS NAME="{name}"><PROPERTY NAME="{key}" TYPE="string"><QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER></PROPERTY>
+<PROPERTY NAME="Type" TYPE="string"></PROPERTY><PROPERTY NAME="State" TYPE="uint32"></PROPERTY><PROPERTY NAME="TotalSize" TYPE="uint64"></PROPERTY></CLASS>"#
+            )
+        };
+        let link = |name: &str, from: &str, to: &str| {
+            let key = r#"<QUALIFIER NAME="key" TYPE="boolean"><VALUE>true</VALUE></QUALIFIER>"#;
+            format!(
+                r#"<CLASS NAME="{name}"><PROPERTY.REFERENCE NAME="GroupComponent" REFERENCECLASS="{from}">{key}</PROPERTY.REFERENCE>
+<PROPERTY.REFERENCE NAME="PartComponent" REFERENCECLASS="{to}">{key}</PROPERTY.REFERENCE></CLASS>"#
+            )
+        };
+        for (name, key) in [
+            ("MSCluster_Resource", "Name"),
+            ("MSCluster_Disk", "ID"),
+            ("MSCluster_DiskPartition", "Path"),
+        ] {
+            repository.add_class(CLUSTER, &class(name, key)).expect("class");
+        }
+        let links = [
+            ("MSCluster_ResourceToDisk", "MSCluster_Resource", "MSCluster_Disk"),
+            (
+                "MSCluster_DiskToDiskPartition",
+                "MSCluster_Disk",
+                "MSCluster_DiskPartition",
+            ),
+        ];
+        for (name, from, to) in links {
+            repository.add_class(CLUSTER, &link(name, from, to)).expect("class");
+        }
+        let text = |value: &str| Value::Text(value.to_owned());
+        for (name, kind) in [("Cluster Disk 1", "Physical Disk"), ("Witness", "File Share Witness")] {
+            let resource = Instance::new("MSCluster_Resource", "").with("Name", text(name));
+            repository.add(CLUSTER, resource.with("Type", text(kind)).with("State", text("2")));
+        }
+        repository.add(CLUSTER, Instance::new("MSCluster_Disk", "").with("ID", text("1234")));
+        let partition = Instance::new("MSCluster_DiskPartition", "").with("Path", text("E:"));
+        repository.add(CLUSTER, partition.with("TotalSize", text("1048576")));
+        let ends = [
+            [("Name", "Cluster Disk 1"), ("ID", "1234")],
+            [("ID", "1234"), ("Path", "E:")],
+        ];
+        for ((name, from, to), [one, other]) in links.into_iter().zip(ends) {
+            let end = |class: &str, key: (&str, &str)| Value::Reference(Reference::new(CLUSTER, class, &[key]));
+            let link = Instance::new(name, "").with("GroupComponent", end(from, one));
+            repository.add(CLUSTER, link.with("PartComponent", end(to, other)));
+        }
+        let class = class("MSReportServer_ConfigurationSetting", "InstanceName");
+        repository.add_class(REPORTS, &class).expect("class");
+        let setting = Instance::new("MSReportServer_ConfigurationSetting", "");
+        repository.add(REPORTS, setting.with("InstanceName", text("SSRS")));
+        repository
+    };
+    for is_dcom in [false, true] {
+        let config = || ServerConfig::with_user("alice", "s3cret!");
+        let winrm = WinRmServer::start(config(), repository()).await.expect("WinRM server");
+        let dcom = WmiDcomServer::start(config(), repository()).await.expect("DCOM server");
+        let port = if is_dcom { closed_port() } else { winrm.address().port() };
+        let winrm = WinRmConnector::http(&format!("127.0.0.1:{port}"), credentials("s3cret!"));
+        let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_connector(dcom.connector());
+        let mut client = WmiQueryClient::connect(winrm, dcom, CLUSTER).await.expect("connect");
+
+        let query = r#"SELECT * FROM MSCluster_Resource WHERE Type = "File Share Witness""#;
+        assert_eq!(client.query(query).await.expect("query").len(), 1);
+        let query = "SELECT Name FROM MSCluster_Resource WHERE Type = 'Physical Disk'";
+        let mut row = client.query(query).await.expect("query").remove(0);
+        for class in ["MSCluster_Disk", "MSCluster_DiskPartition"] {
+            let query = AssociationQuery::associators(row.path().expect("a path")).result_class(class);
+            row = client.query_associations(&query).await.expect(class).remove(0);
+            assert_eq!(row.class_name(), class);
+        }
+        assert_eq!(row.get("TotalSize"), Some(&CimValue::Uint64(1_048_576)));
+
+        let query = "SELECT * FROM MSReportServer_ConfigurationSetting";
+        let settings = client.query_in(REPORTS, query).await.expect("settings");
+        assert_eq!(settings[0].get("InstanceName").and_then(CimValue::as_str), Some("SSRS"));
+        client.close().await.expect("close");
     }
 }
