@@ -202,7 +202,7 @@ public class OpenSshSuiteTests
     private sealed class Setup : IDisposable
     {
         private readonly string _programs;
-        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("ironssh-openssh-");
+        private readonly DirectoryInfo _directory;
         private readonly UserKey _authority = UserKey.Generate(NativeAlgorithms.Ed25519);
         private readonly UserKey _key = UserKey.Generate(NativeAlgorithms.Ed25519, "a comment");
         private readonly TcpServer _server;
@@ -211,6 +211,7 @@ public class OpenSshSuiteTests
         {
             var program = Live.Require("IRONSSH_TEST_OPENSSH");
             _programs = Path.GetDirectoryName(program)!;
+            _directory = Directory.CreateTempSubdirectory("ironssh-openssh-");
             Write("id", _key.ExportOpenSsh());
             Write("known", "");
             var front = ClientFixture.ServerConfig(_key) with
