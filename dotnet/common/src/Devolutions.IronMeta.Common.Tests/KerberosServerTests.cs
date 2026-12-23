@@ -356,7 +356,7 @@ public sealed class KerberosServerTests
             }));
         }
 
-        foreach (var name in new[] { "", "host/", "host/server@EXAMPLE.COM", "host/sérver", "host/server\0" })
+        foreach (var name in new[] { "", "host/", "host/server@EXAMPLE.COM", "host/s\uD800rver", "host/server\0" })
         {
             Assert.Throws<ArgumentException>(() => SecurityContext.CreateServer(new ServerSecurityOptions
             {
@@ -369,6 +369,35 @@ public sealed class KerberosServerTests
                 },
             }));
         }
+    }
+
+    /// <summary>Names are UTF-8 (MS-KILE), and have no case, also outside ASCII.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Kerberos, "host/sérver.example.com")]
+    [InlineData(SecurityPackage.Negotiate, "host/sérver.example.com")]
+    [InlineData(SecurityPackage.Kerberos, "HOST/SÉRVER.example.com")]
+    public async Task TakesAServiceNameOutsideAscii(SecurityPackage package, string target)
+    {
+        await using var kdc = new TestKdc
+        {
+            Service = new KerberosServiceKey
+            {
+                ServicePrincipalName = "host/sérver.example.com",
+                Realm = TestKdc.Realm,
+                Account = new NetworkCredential("svc-sérver", "Another 7 staple ü"),
+            },
+        };
+        using var client = SecurityContext.CreateClient(new ClientSecurityOptions
+        {
+            Package = package,
+            Credential = TestKdc.Client,
+            TargetName = target,
+            KdcUrl = kdc.MemoryUrl,
+        });
+        using var server = Server(kdc, package);
+        await SecurityContextTests.AuthenticateAsync(client, server);
+        Assert.Equal("Kerberos", server.PackageName);
+        Assert.Equal("alice@EXAMPLE.COM", server.ClientName);
     }
 
     /// <summary>What Active Directory salts the keys with, for a user and for a computer (MS-KILE 3.1.1.2).</summary>

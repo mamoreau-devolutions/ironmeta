@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Formats.Asn1;
+using System.Text.Unicode;
 
 namespace Devolutions.IronMeta.Security;
 
@@ -134,13 +135,13 @@ internal static class KerberosToken
         }
     }
 
-    /// <summary>A name in ASCII, as the library takes them.</summary>
+    /// <summary>A name in UTF-8, as the library takes them.</summary>
     private static void CheckString(AsnReader field, bool isLast = true)
     {
         if (!field.TryReadPrimitiveCharacterStringBytes(s_generalString, out var value)
-            || value.Span.ContainsAnyExceptInRange((byte)0, (byte)0x7F))
+            || !Utf8.IsValid(value.Span))
         {
-            throw new AsnContentException("a name is not in ASCII");
+            throw new AsnContentException("a name is not in UTF-8");
         }
 
         if (isLast)

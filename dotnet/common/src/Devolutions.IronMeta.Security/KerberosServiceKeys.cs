@@ -20,13 +20,13 @@ internal sealed class KerberosServiceKeys
     {
         ArgumentException.ThrowIfNullOrEmpty(service.Realm, nameof(service));
         if (service.ServicePrincipalName is not { } name
-            || !Ascii.IsValid(name)
+            || !IsUnicode(name)
             || name.Contains('\0', StringComparison.Ordinal)
             || name.Contains('@', StringComparison.Ordinal)
             || Array.Exists(name.Split('/'), static component => component.Length == 0))
         {
             throw new ArgumentException(
-                "the service principal name must be in ASCII, without a realm or an empty part", nameof(service));
+                "the service principal name must be without a realm, a null character or an empty part", nameof(service));
         }
 
         if (AccountName.Of(service.Account).User is not { Length: > 0 } user || user.Contains('@', StringComparison.Ordinal))
@@ -44,6 +44,20 @@ internal sealed class KerberosServiceKeys
         var salt = Encoding.UTF8.GetBytes(service.Salt ?? DefaultSalt(service));
         Aes256 = Derive(service.Account.Password, salt, 32);
         Aes128 = Derive(service.Account.Password, salt, 16);
+    }
+
+    /// <summary>Whether it has no half of a surrogate pair, which UTF-8 cannot have.</summary>
+    private static bool IsUnicode(string name)
+    {
+        foreach (var rune in name.EnumerateRunes())
+        {
+            if (rune == Rune.ReplacementChar)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     internal byte[] Aes256 { get; }

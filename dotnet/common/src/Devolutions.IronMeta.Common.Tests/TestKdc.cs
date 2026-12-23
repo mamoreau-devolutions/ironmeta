@@ -333,7 +333,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
     /// <summary>A short GeneralString, which <see cref="AsnWriter"/> does not write.</summary>
     private static void WriteString(AsnWriter writer, string value)
     {
-        var bytes = Encoding.ASCII.GetBytes(value);
+        var bytes = Encoding.UTF8.GetBytes(value);
         writer.WriteEncodedValue((byte[])[(byte)UniversalTagNumber.GeneralString, checked((byte)bytes.Length), .. bytes]);
     }
 
@@ -404,7 +404,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
         var read = new List<string>();
         while (components.HasData)
         {
-            read.Add(Encoding.ASCII.GetString(
+            read.Add(Encoding.UTF8.GetString(
                 components.TryReadPrimitiveCharacterStringBytes(components.PeekTag(), out var value) ? value.Span : default));
         }
 

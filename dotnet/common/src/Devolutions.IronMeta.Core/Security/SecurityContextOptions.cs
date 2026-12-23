@@ -337,6 +337,7 @@ public sealed class KerberosServiceKey
     /// The name clients ask for, without a realm, such as <c>ldap/server.example.com</c>. Its case does not matter. It is
     /// the <see cref="ClientSecurityOptions.TargetName"/> of the client, whose protocol decides on its first part and on
     /// whether it has a port.
+    /// Its accents do matter: Active Directory gives a ticket to a client that leaves them out, and the server refuses it.
     /// </summary>
     public required string ServicePrincipalName { get; init; }
 
