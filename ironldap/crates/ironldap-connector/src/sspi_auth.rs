@@ -49,7 +49,35 @@ enum Provider {
     Ntlm(Box<Ntlm>, <Ntlm as SspiImpl>::CredentialsHandle),
     /// The system SSPI library.
     #[cfg(windows)]
-    System(Box<system_sspi::Context>),
+    System(Box<dyn SystemContext + Send + Sync>),
+}
+
+/// What a login needs of the system library's context, so that a test can stand in for a domain.
+#[cfg(windows)]
+pub(crate) trait SystemContext {
+    fn step(&mut self, server_token: Option<&[u8]>) -> Result<system_sspi::Step, system_sspi::Error>;
+    fn wrap(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, system_sspi::Error>;
+    fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error>;
+    fn unwrap_signed(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error>;
+}
+
+#[cfg(windows)]
+impl SystemContext for system_sspi::Context {
+    fn step(&mut self, server_token: Option<&[u8]>) -> Result<system_sspi::Step, system_sspi::Error> {
+        self.step(server_token)
+    }
+
+    fn wrap(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+        self.wrap(plaintext)
+    }
+
+    fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+        self.unwrap(token)
+    }
+
+    fn unwrap_signed(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+        self.unwrap_signed(token)
+    }
 }
 
 /// Runs `$body` with `$p` bound to the provider and `$h` to its credentials handle, whichever it is.
@@ -235,8 +263,17 @@ impl SspiSession {
         let bindings = channel_bindings.map(sec_channel_bindings).transpose()?;
         let options = Options::new(protection).with_channel_bindings(bindings);
         let context = system_sspi::Context::new(identity, package, &target, options)?;
-        Ok(Self {
-            provider: Provider::System(Box::new(context)),
+        Ok(Self::from_system(Box::new(context), target, network))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_system(
+        context: Box<dyn SystemContext + Send + Sync>,
+        target: String,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+    ) -> Self {
+        Self {
+            provider: Provider::System(context),
             target,
             flags: ClientRequestFlags::empty(),
             channel_bindings: None,
@@ -244,7 +281,7 @@ impl SspiSession {
             complete: false,
             // It talks to the KDC itself, and its steps wait for one another, also those of NTLM.
             may_block: true,
-        })
+        }
     }
 
     fn from_provider(
@@ -374,6 +411,15 @@ impl SspiSession {
         token.extend_from_slice(trailer.data());
         token.extend_from_slice(data.data());
         Ok(token)
+    }
+
+    /// The same as [`SspiSession::unseal`] for a message that the server only signs: the offer of a `GSSAPI` bind.
+    pub(crate) fn unwrap_signed(&mut self, token: &[u8]) -> ConnectorResult<Vec<u8>> {
+        #[cfg(windows)]
+        if let Provider::System(system) = &mut self.provider {
+            return Ok(system.unwrap_signed(token)?);
+        }
+        self.unseal(token)
     }
 
     /// Verifies and decrypts the token of a SASL buffer (`DecryptMessage`).

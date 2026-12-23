@@ -442,7 +442,8 @@ async fn gssapi_continue(
             Ok(token)
         }
         GssapiPhase::AwaitingOffer => {
-            let offer = sspi.unseal(server_token)?;
+            // Signed, and not encrypted ([RFC 4752] 3.2).
+            let offer = sspi.unwrap_signed(server_token)?;
             let offer = <[u8; 4]>::try_from(offer.as_slice())
                 .map_err(|_| ConnectorError::protocol(format!("GSSAPI layer offer of {} bytes", offer.len())))?;
             let [offered, ..] = offer;
@@ -603,5 +604,79 @@ mod tests {
         let anonymous = Bind::anonymous();
         assert!(anonymous.is_final_response(&answer(ResultCode::SUCCESS)));
         assert!(!anonymous.is_final_response(&answer(ResultCode::SASL_BIND_IN_PROGRESS)));
+    }
+
+    /// As the system library does with Kerberos: a message says whether it is encrypted, and `unwrap` refuses it when it
+    /// is only signed.
+    #[cfg(windows)]
+    struct SystemKerberos;
+
+    #[cfg(windows)]
+    impl crate::sspi_auth::SystemContext for SystemKerberos {
+        fn step(&mut self, server_token: Option<&[u8]>) -> Result<system_sspi::Step, system_sspi::Error> {
+            Ok(system_sspi::Step {
+                token: Vec::new(),
+                complete: server_token.is_some(),
+            })
+        }
+
+        fn wrap(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+            Ok([b"sealed:", plaintext].concat())
+        }
+
+        fn unwrap(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+            let data = token.strip_prefix(b"sealed:");
+            data.map(<[u8]>::to_vec).ok_or(system_sspi::Error::NotEncrypted)
+        }
+
+        fn unwrap_signed(&mut self, token: &[u8]) -> Result<Vec<u8>, system_sspi::Error> {
+            let data = token.strip_prefix(b"signed:");
+            data.map_or_else(|| self.unwrap(token), |data| Ok(data.to_vec()))
+        }
+    }
+
+    /// The offer of a `GSSAPI` bind is only signed; the messages of the layer never are.
+    #[cfg(windows)]
+    #[test]
+    fn gssapi_offer_is_signed() {
+        for (security_layer, choice) in [(SecurityLayer::None, 1), (SecurityLayer::Seal, 4)] {
+            for offer in [b"signed:\x05\0\x40\0", b"sealed:\x05\0\x40\0"] {
+                let sspi = SspiSession::from_system(
+                    Box::new(SystemKerberos),
+                    String::from("ldap/dc.contoso.com"),
+                    Arc::new(KdcClient),
+                );
+                let mut bind = Bind {
+                    method: Method::Sasl {
+                        sspi: Box::new(sspi),
+                        security_layer,
+                        mechanism: SaslMechanism::Gssapi,
+                        phase: GssapiPhase::Context,
+                    },
+                    state: State::Initial,
+                };
+                bind.start().unwrap();
+                let in_progress = |token| response(ResultCode::SASL_BIND_IN_PROGRESS, Some(token));
+                bind.handle_response(in_progress(b"AP-REP")).unwrap();
+                let BindStep::Send(request) = bind.handle_response(in_progress(offer)).unwrap() else {
+                    panic!("expected the choice of a layer");
+                };
+                let Authentication::Sasl(sasl) = request.authentication else {
+                    panic!("expected a SASL bind");
+                };
+                let answer = sasl.credentials.unwrap();
+                assert_eq!(answer.strip_prefix(b"sealed:").unwrap()[0], choice);
+
+                let BindStep::Done(bound) = bind.handle_response(response(ResultCode::SUCCESS, None)).unwrap() else {
+                    panic!("expected the end of the bind");
+                };
+                assert_eq!(bound.security_layer.is_some(), security_layer == SecurityLayer::Seal);
+                if let Some(mut layer) = bound.security_layer {
+                    assert_eq!(layer.unwrap(b"\0\0\0\x0bsealed:data").unwrap(), b"data");
+                    let error = layer.unwrap(b"\0\0\0\x0bsigned:data").unwrap_err();
+                    assert!(error.to_string().contains("not encrypted"), "{error}");
+                }
+            }
+        }
     }
 }
