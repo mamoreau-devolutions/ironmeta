@@ -130,6 +130,7 @@ streams between Tokio and `futures`. `JetForwarder` stands in for Devolutions Ga
 a WebSocket server that checks the association token, dials the target and copies bytes both ways.
 `JmuxForwarder` (feature `dcom`) stands in for `/jet/jmux`: it serves the JMUX protocol on the WebSocket, with
 flow control both ways, and sends every channel to one host name, whatever the port, to a `WmiDcomServer`
-(which answers as both the object resolver and the object exporter). The `gateway_standin` example runs both
+(which answers as both the object resolver and the object exporter); `JmuxInMemory` is the same without a port, for
+tests. The `gateway_standin` example runs both
 servers behind both stand-ins for clients in other processes, such as ironwmi-web's tests in Node.js
 (`cargo run -p ironwmi-server --features dcom --example gateway_standin`).

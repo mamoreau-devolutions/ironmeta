@@ -138,6 +138,11 @@ impl WmiDcomServer {
         Arc::new(InMemory(self.server.clone()))
     }
 
+    /// A connection to this server in memory, as one to any of its ports.
+    pub fn connect_in_memory(&self) -> tokio::io::DuplexStream {
+        self.server.connect_in_memory().into_inner()
+    }
+
     /// The repository, to change while clients are connected (add instances, raise events).
     pub fn repository(&self) -> Arc<Mutex<Repository>> {
         Arc::clone(&self.repository)

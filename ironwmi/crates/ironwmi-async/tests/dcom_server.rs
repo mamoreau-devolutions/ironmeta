@@ -1,5 +1,6 @@
-//! The runtime-agnostic WMI client against ironwmi-server's DCOM side on a local port, directly and through
-//! ironmsrpc-proxy's relay with ironwmi-proxy's WMI filter, with no Windows machine.
+//! The runtime-agnostic WMI client against ironwmi-server's DCOM side, directly and through ironmsrpc-proxy's relay
+//! with ironwmi-proxy's WMI filter, with no Windows machine. In memory: the caller of the client connects, so none of
+//! it is about TCP, and the loopback interface of a busy Windows machine loses connections.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -21,10 +22,7 @@ use ironwmi_server::{Repository, ServerConfig, WmiDcomServer};
 
 const NAMESPACE: &str = "root\\cimv2";
 
-/// The port DCOM clients reach the object resolver on.
-const RESOLVER_PORT: u16 = 135;
-
-async fn server() -> WmiDcomServer {
+async fn server() -> Arc<WmiDcomServer> {
     let mut repository = Repository::new();
     repository.add(
         NAMESPACE,
@@ -40,9 +38,12 @@ async fn server() -> WmiDcomServer {
             Instance::new("Win32_Process", "").with("Name", Value::Text(format!("p{i}.exe"))),
         );
     }
-    WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
-        .await
-        .expect("server")
+    start(repository).await
+}
+
+async fn start(repository: Repository) -> Arc<WmiDcomServer> {
+    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository).await;
+    Arc::new(server.expect("server"))
 }
 
 fn make_binder(level: AuthLevel) -> MakeBinder {
@@ -55,34 +56,29 @@ fn make_binder(level: AuthLevel) -> MakeBinder {
     })
 }
 
-/// To the test server: the resolver's port is the server's, like every port its bindings name.
-async fn connect_local(server_port: u16, port: u16) -> io::Result<tokio::net::TcpStream> {
-    let port = if port == RESOLVER_PORT { server_port } else { port };
-    tokio::net::TcpStream::connect(("127.0.0.1", port)).await
-}
-
-struct LocalConnect(u16);
+/// To the test server, which has the resolver and the exporter on every port.
+struct LocalConnect(Arc<WmiDcomServer>);
 
 impl Connect for LocalConnect {
-    type Stream = TokioIo<tokio::net::TcpStream>;
+    type Stream = TokioIo<tokio::io::DuplexStream>;
 
-    fn connect(&self, port: u16) -> LocalBoxFuture<'_, io::Result<Self::Stream>> {
-        Box::pin(async move { Ok(TokioIo(connect_local(self.0, port).await?)) })
+    fn connect(&self, _port: u16) -> LocalBoxFuture<'_, io::Result<Self::Stream>> {
+        Box::pin(async move { Ok(TokioIo(self.0.connect_in_memory())) })
     }
 }
 
 /// Each port through the relay with a WMI filter that refuses queries on processes.
 struct FilteredConnect {
-    server_port: u16,
+    server: Arc<WmiDcomServer>,
     calls: Arc<Mutex<Vec<WmiCall>>>,
 }
 
 impl Connect for FilteredConnect {
     type Stream = TokioIo<tokio::io::DuplexStream>;
 
-    fn connect(&self, port: u16) -> LocalBoxFuture<'_, io::Result<Self::Stream>> {
+    fn connect(&self, _port: u16) -> LocalBoxFuture<'_, io::Result<Self::Stream>> {
         Box::pin(async move {
-            let server = connect_local(self.server_port, port).await?;
+            let server = self.server.connect_in_memory();
             let (client, gateway) = tokio::io::duplex(64 * 1024);
             let calls = Arc::clone(&self.calls);
             let filter = WmiFilter::new(move |call: &WmiCall| {
@@ -102,7 +98,7 @@ impl Connect for FilteredConnect {
 async fn runtime_agnostic_client() {
     let server = server().await;
     let dcom = DcomClient::new(
-        LocalConnect(server.address().port()),
+        LocalConnect(Arc::clone(&server)),
         make_binder(AuthLevel::PKT_PRIVACY),
         None,
     );
@@ -144,7 +140,7 @@ async fn wmi_filter_on_a_relay() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let dcom = DcomClient::new(
         FilteredConnect {
-            server_port: server.address().port(),
+            server: Arc::clone(&server),
             calls: Arc::clone(&calls),
         },
         make_binder(AuthLevel::PKT_INTEGRITY),
@@ -198,11 +194,9 @@ async fn refresher() {
         NAMESPACE,
         Instance::new("Win32_OperatingSystem", "").with("Caption", Value::Text("ironwmi test OS".into())),
     );
-    let server = WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository)
-        .await
-        .expect("server");
+    let server = start(repository).await;
     let dcom = DcomClient::new(
-        LocalConnect(server.address().port()),
+        LocalConnect(Arc::clone(&server)),
         make_binder(AuthLevel::PKT_PRIVACY),
         None,
     );
@@ -234,7 +228,7 @@ async fn client_info_and_backup() {
     let server = server().await;
     let dcom = || {
         DcomClient::new(
-            LocalConnect(server.address().port()),
+            LocalConnect(Arc::clone(&server)),
             make_binder(AuthLevel::PKT_PRIVACY),
             None,
         )
@@ -263,7 +257,7 @@ async fn semisynchronous_calls() {
 
     let server = server().await;
     let dcom = DcomClient::new(
-        LocalConnect(server.address().port()),
+        LocalConnect(Arc::clone(&server)),
         make_binder(AuthLevel::PKT_PRIVACY),
         None,
     );
@@ -325,18 +319,16 @@ async fn semisynchronous_calls() {
 async fn through_jmux() {
     use ironwmi_async::JmuxConnect;
     use ironwmi_async::ironmsrpc_async::jmux;
-    use ironwmi_server::JmuxForwarder;
+    use ironwmi_server::JmuxInMemory;
 
     let server = server().await;
-    let gateway = JmuxForwarder::start("dcomtest", server.address(), Some("token".to_owned()))
-        .await
-        .unwrap();
-    let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
-    let refused = ironwmi_winrm::websocket::connect(TokioIo(tcp), "gateway", "/jet/jmux?token=wrong").await;
+    let gateway = JmuxInMemory::new("dcomtest", &server, Some("token".to_owned()));
+    let stream = TokioIo(gateway.connect());
+    let refused = ironwmi_winrm::websocket::connect(stream, "gateway", "/jet/jmux?token=wrong").await;
     assert!(refused.is_err(), "a wrong token is refused");
 
-    let tcp = tokio::net::TcpStream::connect(gateway.address()).await.unwrap();
-    let socket = ironwmi_winrm::websocket::connect(TokioIo(tcp), "gateway", "/jet/jmux?token=token")
+    let stream = TokioIo(gateway.connect());
+    let socket = ironwmi_winrm::websocket::connect(stream, "gateway", "/jet/jmux?token=token")
         .await
         .unwrap();
     let (mux, driver) = jmux::connect(socket);

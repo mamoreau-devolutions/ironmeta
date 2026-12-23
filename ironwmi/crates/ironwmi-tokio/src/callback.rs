@@ -16,6 +16,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironmsrpc_server::dcom::{ComObject as HostedObject, DcomServer};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Services};
@@ -35,6 +36,9 @@ use tokio::task::JoinHandle;
 use crate::client::WmiClient;
 use crate::error::{Error, Result};
 use crate::object::Object;
+
+/// How often sinks that no server pings any more are looked for.
+const COLLECT_EVERY: Duration = Duration::from_secs(30);
 
 /// What the server delivers to a sink.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,18 +98,24 @@ impl HostedObject for Sink {
 pub(crate) struct CallbackServer {
     dcom: Arc<DcomServer>,
     address: SocketAddr,
-    task: JoinHandle<()>,
+    tasks: [JoinHandle<()>; 2],
 }
 
 impl Drop for CallbackServer {
     fn drop(&mut self) {
-        self.task.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
 impl CallbackServer {
     /// Listens on `address` (a free port when its port is 0).
     pub(crate) async fn start(address: SocketAddr) -> Result<Self> {
+        Self::start_collecting(address, COLLECT_EVERY).await
+    }
+
+    async fn start_collecting(address: SocketAddr, every: Duration) -> Result<Self> {
         let listener = TcpListener::bind(address).await.map_err(Error::Io)?;
         let address = listener.local_addr().map_err(Error::Io)?;
         let dcom = DcomServer::with_interfaces(Vec::new(), vec![IID_IWBEM_OBJECT_SINK]);
@@ -113,12 +123,26 @@ impl CallbackServer {
         // No authenticator: authenticated binds are refused, so Windows retries without authentication.
         let config = ConnectionConfig::new(Vec::new()).with_secondary_address(address.port().to_string());
         let server = Server::new(Services::new(dcom.services()), config);
-        let task = tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             if let Err(error) = server.serve_tcp(listener).await {
                 tracing::warn!(%error, "the callback server stopped accepting");
             }
         });
-        Ok(Self { dcom, address, task })
+        // Calls to the sinks do this too, but a server that is gone makes none: its operations would never end.
+        let collecting = tokio::spawn({
+            let dcom = Arc::clone(&dcom);
+            async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    dcom.collect_unpinged();
+                }
+            }
+        });
+        Ok(Self {
+            dcom,
+            address,
+            tasks: [serving, collecting],
+        })
     }
 
     /// The address it listens on.
@@ -185,7 +209,8 @@ pub struct AsyncOperation<'a> {
 }
 
 impl AsyncOperation<'_> {
-    /// The next delivery; `None` after [`SinkEvent::Done`].
+    /// The next delivery; `None` after [`SinkEvent::Done`], or once the server has not pinged the sink for 6 minutes:
+    /// it is gone.
     pub async fn next(&mut self) -> Option<SinkEvent> {
         if self.done {
             return None;
@@ -307,5 +332,23 @@ async fn next_async<'a>(enumerator: Option<&Object>, client: &'a WmiClient, coun
             events,
             done: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that went away calls nothing, which is when unpinged sinks used to be looked for.
+    #[tokio::test]
+    async fn an_operation_ends_when_its_server_is_gone() {
+        let every = Duration::from_millis(20);
+        let server = CallbackServer::start_collecting((std::net::Ipv4Addr::LOCALHOST, 0).into(), every)
+            .await
+            .expect("callback server");
+        server.dcom.set_ping_timeout(Duration::from_millis(100));
+        let (_sink, mut events) = server.sink().expect("sink");
+        let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await;
+        assert_eq!(event.expect("the sink is let go"), None);
     }
 }

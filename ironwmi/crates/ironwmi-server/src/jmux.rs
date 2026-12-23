@@ -16,18 +16,23 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf};
 use ironmsrpc_async::jmux::proto::{self, Message};
+use ironmsrpc_tokio::{ByteStream, Connector};
 use ironwmi_winrm::websocket::{self, WebSocketStream};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf as TargetReader, WriteHalf as TargetWriter,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+use crate::WmiDcomServer;
 use crate::compat::TokioIo;
 
 /// The stand-in's window and packet size per channel: small, so that flow control matters.
 const WINDOW: u32 = 64 * 1024;
 const MAX_PACKET: u16 = 4096;
 
-type Writer = Arc<Mutex<WriteHalf<WebSocketStream<TokioIo<TcpStream>>>>>;
+type Stream = Box<dyn ByteStream>;
+type Writer = Arc<Mutex<WriteHalf<WebSocketStream<TokioIo<Stream>>>>>;
 
 /// A `/jet/jmux` stand-in on a local port.
 #[derive(Debug)]
@@ -57,12 +62,12 @@ impl JmuxForwarder {
                 let (stream, _) = crate::accept(|| listener.accept()).await;
                 let route = Route {
                     host: host.clone(),
-                    target,
+                    target: Target::Address(target),
                 };
                 let token = token.clone();
                 let counter = Arc::clone(&counter);
                 tokio::spawn(async move {
-                    if let Err(error) = serve(stream, route, token.as_deref(), &counter).await {
+                    if let Err(error) = serve(Box::new(stream), route, token.as_deref(), &counter).await {
                         tracing::debug!(%error, "jmux stand-in: connection ended");
                     }
                 });
@@ -91,23 +96,86 @@ impl JmuxForwarder {
     }
 }
 
+/// A `/jet/jmux` stand-in without a port, before a [`WmiDcomServer`] in memory: for tests that are not about TCP.
+pub struct JmuxInMemory {
+    route: Route,
+    token: Option<String>,
+    channels: Arc<AtomicUsize>,
+}
+
+impl core::fmt::Debug for JmuxInMemory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("JmuxInMemory")
+            .field("host", &self.route.host)
+            .field("channels", &self.channels())
+            .finish_non_exhaustive()
+    }
+}
+
+impl JmuxInMemory {
+    /// Channels to `host` go to `server`; `token` is as for [`JmuxForwarder::start`].
+    pub fn new(host: &str, server: &WmiDcomServer, token: Option<String>) -> Self {
+        Self {
+            route: Route {
+                host: host.to_owned(),
+                target: Target::Memory(server.connector()),
+            },
+            token,
+            channels: Arc::default(),
+        }
+    }
+
+    /// A connection to the stand-in, for a WebSocket.
+    pub fn connect(&self) -> DuplexStream {
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let (route, token, channels) = (self.route.clone(), self.token.clone(), Arc::clone(&self.channels));
+        tokio::spawn(async move {
+            if let Err(error) = serve(Box::new(stream), route, token.as_deref(), &channels).await {
+                tracing::debug!(%error, "jmux stand-in: connection ended");
+            }
+        });
+        client
+    }
+
+    /// How many channels were opened.
+    pub fn channels(&self) -> usize {
+        self.channels.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+enum Target {
+    Address(SocketAddr),
+    Memory(Arc<dyn Connector>),
+}
+
 #[derive(Clone)]
 struct Route {
     host: String,
-    target: SocketAddr,
+    target: Target,
 }
 
 impl Route {
-    /// The address of a channel's `tcp://host:port`, if the stand-in opens it.
-    fn resolve(&self, url: &str) -> Option<SocketAddr> {
-        let (host, port) = url.strip_prefix("tcp://")?.rsplit_once(':')?;
-        let port: u16 = port.parse().ok()?;
-        if host.eq_ignore_ascii_case(&self.host) {
-            Some(self.target)
+    /// Connects to a channel's `tcp://host:port`, if the stand-in opens it; otherwise what the client is told.
+    async fn connect(&self, url: &str) -> Result<Stream, String> {
+        let (host, port) = url
+            .strip_prefix("tcp://")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+            .ok_or_else(|| format!("{url} is not allowed"))?;
+        let address = if host.eq_ignore_ascii_case(&self.host) {
+            match &self.target {
+                Target::Address(address) => *address,
+                Target::Memory(server) => return server.connect(host, port).await.map_err(|e| e.to_string()),
+            }
         } else if host == "127.0.0.1" {
-            Some(SocketAddr::from(([127, 0, 0, 1], port)))
+            SocketAddr::from(([127, 0, 0, 1], port))
         } else {
-            None
+            return Err(format!("{url} is not allowed"));
+        };
+        match TcpStream::connect(address).await {
+            Ok(stream) => Ok(Box::new(stream)),
+            Err(error) => Err(format!("{url} cannot be reached: {error}")),
         }
     }
 }
@@ -128,7 +196,7 @@ async fn send(writer: &Writer, message: Message) -> std::io::Result<()> {
     writer.flush().await
 }
 
-async fn serve(stream: TcpStream, route: Route, token: Option<&str>, counter: &AtomicUsize) -> std::io::Result<()> {
+async fn serve(stream: Stream, route: Route, token: Option<&str>, counter: &AtomicUsize) -> std::io::Result<()> {
     let refuse = |path: &str| {
         let given = path
             .split_once("token=")
@@ -157,18 +225,17 @@ async fn serve(stream: TcpStream, route: Route, token: Option<&str>, counter: &A
                 max_packet,
                 url,
             } => {
-                let connected = match route.resolve(&url) {
-                    Some(address) => TcpStream::connect(address).await.ok(),
-                    None => None,
-                };
-                let Some(target) = connected else {
-                    let failure = Message::OpenFailure {
-                        recipient: sender,
-                        reason: 2,
-                        description: format!("{url} is not allowed"),
-                    };
-                    send(&writer, failure).await?;
-                    continue;
+                let target = match route.connect(&url).await {
+                    Ok(target) => target,
+                    Err(description) => {
+                        let failure = Message::OpenFailure {
+                            recipient: sender,
+                            reason: 2,
+                            description,
+                        };
+                        send(&writer, failure).await?;
+                        continue;
+                    }
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
                 let id = next_id;
@@ -192,7 +259,7 @@ async fn serve(stream: TcpStream, route: Route, token: Option<&str>, counter: &A
                     max_packet: MAX_PACKET,
                 };
                 send(&writer, success).await?;
-                let (target_reader, target_writer) = target.into_split();
+                let (target_reader, target_writer) = tokio::io::split(target);
                 tokio::spawn(upstream(from_client, target_writer, Arc::clone(&writer), sender));
                 let downstream = Downstream {
                     writer: Arc::clone(&writer),
@@ -242,7 +309,7 @@ async fn serve(stream: TcpStream, route: Route, token: Option<&str>, counter: &A
 /// Client to target, granting the window back as it is written.
 async fn upstream(
     mut from_client: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
-    mut target: tokio::net::tcp::OwnedWriteHalf,
+    mut target: TargetWriter<Stream>,
     writer: Writer,
     recipient: u32,
 ) {
@@ -273,7 +340,7 @@ struct Downstream {
 }
 
 impl Downstream {
-    async fn run(self, mut target: tokio::net::tcp::OwnedReadHalf) {
+    async fn run(self, mut target: TargetReader<Stream>) {
         let mut buffer = vec![0; usize::from(self.max_packet.max(1))];
         loop {
             let n = match target.read(&mut buffer).await {
