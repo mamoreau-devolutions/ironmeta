@@ -318,6 +318,7 @@ public sealed class ColumnEncryption
         }
 
         var errors = new List<string>();
+        Exception? cause = null;
         foreach (var value in info.Values)
         {
             if (Find(_providers, value.KeyStoreName) is not { } provider)
@@ -334,14 +335,17 @@ public sealed class ColumnEncryption
                 _keys[CacheKey(value)] = key;
                 return key;
             }
-            catch (Exception e) when (e is ColumnEncryptionException or CryptographicException)
+            catch (Exception e)
             {
+                // A provider of the application, such as one of a remote vault, may throw anything.
+                cause ??= e;
                 errors.Add($"{value.KeyStoreName} {value.KeyPath}: {e.Message}");
             }
         }
 
         throw new ColumnEncryptionException(
-            $"cannot decrypt column encryption key {info.CekId} of database {info.DatabaseId}: {string.Join("; ", errors)}");
+            $"cannot decrypt column encryption key {info.CekId} of database {info.DatabaseId}: {string.Join("; ", errors)}",
+            cause);
     }
 
     /// <summary>

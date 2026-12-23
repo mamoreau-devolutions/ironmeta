@@ -332,6 +332,18 @@ public sealed class AdoLiveTests
                 }
             }
 
+            // Rows that cannot be decrypted do not keep the connection from the next command.
+            using var other = RSA.Create(2048);
+            var wrongKey = new ClientOptions
+            {
+                ColumnEncryption = new ColumnEncryption(new RsaKeyStoreProvider(Store).Add(Path, other)),
+            };
+            using (var stranger = Open($"Column Encryption Setting=Enabled;Pooling=False;Database={Database}", wrongKey))
+            {
+                Assert.Throws<ColumnEncryptionException>(() => Command(stranger, "SELECT * FROM dbo.People").ExecuteReader());
+                Assert.Equal(3, Command(stranger, "SELECT COUNT(*) FROM dbo.People").ExecuteScalar());
+            }
+
             // The server compares what is encrypted.
             using var find = Command(connection, "SELECT id FROM dbo.People WHERE ssn = @ssn");
             find.Parameters.Add("@ssn", SqlDbType.NVarChar, 11).Value = "987-65-4321";

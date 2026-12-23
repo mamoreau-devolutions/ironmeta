@@ -676,13 +676,13 @@ public sealed class Client : IAsyncDisposable, IDisposable
                 var established = await Establish
                     .Connect(async, _config, _options, _resetPending ? null : _recovery?.FeatureData(), deadline)
                     .ConfigureAwait(false);
-                if (established.Result.TdsVersion != Info.TdsVersion)
+                var recovered = !_resetPending;
+                if (FindDifference(established.Result, recovered) is { } difference)
                 {
                     await established.Transport.Close(async).ConfigureAwait(false);
-                    throw SqlErrors.Protocol(Server, new SqlProtocolException("the server changed its version of TDS"));
+                    throw SqlErrors.Protocol(Server, new SqlProtocolException(difference));
                 }
 
-                var recovered = !_resetPending;
                 (_channel, _decoder) = Adopt(established);
                 Certificate = established.Certificate;
                 Address = established.Address;
@@ -702,7 +702,8 @@ public sealed class Client : IAsyncDisposable, IDisposable
                 _prepared.Clear();
                 return;
             }
-            catch (SqlException e) when (e.IsConnectionError && attempt < _config.ConnectRetryCount)
+            // A server that starts, or takes over from another one, may refuse the login at first.
+            catch (SqlException e) when (attempt < _config.ConnectRetryCount && e.InnerException is not SqlProtocolException)
             {
                 if (async)
                 {
@@ -720,6 +721,23 @@ public sealed class Client : IAsyncDisposable, IDisposable
                 throw;
             }
         }
+    }
+
+    /// <summary>Why a new connection cannot take the place of this one without anyone noticing; null when it can.</summary>
+    private string? FindDifference(ConnectionResult found, bool recovered)
+    {
+        if (found.TdsVersion != Info.TdsVersion)
+        {
+            return "the server changed its version of TDS";
+        }
+
+        if (found.Encryption != Info.Encryption)
+        {
+            return "the server changed the encryption of the connection";
+        }
+
+        // It would have the database and the settings of a new session.
+        return recovered && found.Feature(FeatureId.SessionRecovery) is null ? "the server did not recover the session" : null;
     }
 
     private async ValueTask SendRequest(

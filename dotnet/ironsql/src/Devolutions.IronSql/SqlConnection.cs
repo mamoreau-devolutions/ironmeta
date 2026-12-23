@@ -334,7 +334,17 @@ public sealed class SqlConnection : DbConnection, ICloneable
         }
     }
 
-    internal void OnMessage(ServerMessage message) => InfoMessage?.Invoke(this, new SqlInfoMessageEventArgs(message));
+    internal void OnMessage(ServerMessage message)
+    {
+        try
+        {
+            InfoMessage?.Invoke(this, new SqlInfoMessageEventArgs(message));
+        }
+        catch (Exception)
+        {
+            // As SqlClient: the response goes on, whatever becomes of its messages.
+        }
+    }
 
     protected override DbCommand CreateDbCommand() => CreateCommand();
 

@@ -14,6 +14,14 @@ namespace Devolutions.IronSql.Tests.Server;
 
 public class SqlServerTests
 {
+    [Theory]
+    [InlineData(0u, 51)]
+    [InlineData(65484u, 65535)]
+    [InlineData(65485u, 51)]
+    [InlineData(uint.MaxValue, 51 + (uint.MaxValue % 65485))]
+    public void Session_ids_start_again_from_the_first(uint number, uint id) =>
+        Assert.Equal(id, SqlServer.SessionId(number));
+
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(20);
 
     [Theory]

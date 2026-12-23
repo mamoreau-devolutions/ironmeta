@@ -27,6 +27,7 @@ public sealed class AdoTests
             "endless" => [new Reply.Rows([Int("n")], Endless(TimeSpan.Zero))],
             "slow" => [new Reply.Rows([Int("n")], Endless(TimeSpan.FromSeconds(2)))],
             "info" => [new Reply.Info(5, "hello"), new Reply.Count(4), new Reply.Count(3)],
+            "messages" => [new Reply.Info(5, "a"), new Reply.Info(5, "b"), Reply.Scalar("n", 1), new Reply.Info(5, "c")],
             "close" => [new Reply.Close()],
             "xml" => [Reply.Scalar("x", SqlValue.Xml("hello"))],
             "commit, begin" => [session.BeginTransaction()],
@@ -176,6 +177,27 @@ public sealed class AdoTests
         Assert.Equal(["hello"], messages);
         Assert.Equal(-1, Command(connection, "rows").ExecuteNonQuery());
         Assert.Null(Command(connection, "none").ExecuteScalar());
+    }
+
+    /// <summary>What a handler of messages throws is its own, as with SqlClient.</summary>
+    [Fact]
+    public void A_handler_of_messages_that_throws_changes_nothing()
+    {
+        using var connection = Open();
+        var messages = 0;
+        connection.InfoMessage += (_, _) =>
+        {
+            messages++;
+            throw new InvalidOperationException("a handler");
+        };
+        using (var reader = Command(connection, "messages").ExecuteReader())
+        {
+            Assert.True(reader.Read());
+            Assert.Equal(1, reader.GetInt32(0));
+        }
+
+        Assert.Equal(3, messages);
+        Assert.Equal("ok", Command(connection, "ok").ExecuteScalar());
     }
 
     [Fact]

@@ -255,6 +255,21 @@ public class ColumnEncryptionTests
         ]);
     }
 
+    /// <summary>A key store of the application that fails in its own way does not hide the next one.</summary>
+    [Fact]
+    public void Another_key_store_when_one_fails()
+    {
+        using var master = RSA.Create(2048);
+        var encryption = new ColumnEncryption(new BrokenVault(), new RsaKeyStoreProvider(Store).Add(Path, master));
+        var broken = new EncryptionKeyValue([1], BrokenVault.StoreName, "key", "RSA_OAEP");
+        var good = new EncryptionKeyValue(RsaColumnMasterKey.Encrypt(Path, Repeat(3), master), Store, Path, "RSA_OAEP");
+        Assert.NotNull(encryption.GetCellKey(new EncryptionKeyInfo(5, 1, 1, 42, [broken, good])));
+
+        var error = Assert.Throws<ColumnEncryptionException>(
+            () => encryption.GetCellKey(new EncryptionKeyInfo(5, 2, 1, 42, [broken])));
+        Assert.IsType<TimeoutException>(error.InnerException);
+    }
+
     [Fact]
     public void InteroperatesWithSqlClient()
     {
@@ -278,4 +293,14 @@ public class ColumnEncryptionTests
     }
 
     private static byte[] Repeat(byte value) => Enumerable.Repeat(value, 32).ToArray();
+
+    private sealed class BrokenVault : IKeyStoreProvider
+    {
+        public const string StoreName = "BROKEN_VAULT";
+
+        public string Name => StoreName;
+
+        public byte[] DecryptColumnEncryptionKey(string keyPath, string algorithm, ReadOnlySpan<byte> encryptedKey) =>
+            throw new TimeoutException("the vault does not answer");
+    }
 }

@@ -188,7 +188,7 @@ which is only verified for a user that was given with a domain.
 
 - `Encrypt=Optional` does not check the certificate, as SqlClient; the Rust client does.
 - A cancelled `CancellationToken` gives an `OperationCanceledException`; `Cancel()` gives SqlClient's `SqlException`.
-- `InfoMessage` is raised once for each message.
+- `InfoMessage` is raised once for each message. As with SqlClient, what its handlers throw is lost.
 - `TransactionScope` is not supported: `Open` throws inside one, unless `Enlist=False`.
 - `Min Pool Size` keeps connections, but does not open them ahead. The first login is not retried.
 - `CommandBehavior.SequentialAccess` changes nothing: a row is in memory as a whole.

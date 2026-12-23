@@ -268,7 +268,7 @@ public sealed class AdoMisuseTests
     [InlineData("MultipleActiveResultSets=True", false)]
     public async Task The_pool_finds_out_what_the_server_closed(string settings, bool encrypted)
     {
-        await using var listener = new LocalSocketListener();
+        await using var listener = new LocalSocketListener(Server.ServeAsync);
         settings = Settings($"Connect Retry Count=0;Encrypt={(encrypted ? "Mandatory" : "Optional")};{settings}");
         for (var i = 1; i <= 3; i++)
         {
@@ -290,6 +290,57 @@ public sealed class AdoMisuseTests
                 await listener.DropConnectionsAsync();
             }
         }
+    }
+
+    /// <summary>
+    /// A server that takes over from another one and refuses the login at first, does not know how to recover a session, or
+    /// does not encrypt.
+    /// </summary>
+    [Theory]
+    [InlineData("refuses", 3, true)]
+    [InlineData("refuses", 2, false)]
+    [InlineData("does not recover", 3, false)]
+    [InlineData("does not encrypt", 3, false)]
+    public async Task Recovers_a_session_or_fails(string other, int retries, bool recovers)
+    {
+        var logins = 0;
+        static Reply[] Answer(ServerSession session, Query query) => [Reply.Scalar("r", session.Recovered is null ? 0 : 1)];
+        var options = new SqlServerOptions { Certificate = TestTdsClient.Certificate };
+        await using var first = new SqlServer(new DelegateHandler(Answer), options);
+        var handler = new DelegateHandler(Answer)
+        {
+            OnLogin = _ => Interlocked.Increment(ref logins) <= 2 && other == "refuses"
+                ? new LoginDecision.Reject(4060, "Cannot open database.")
+                : new LoginDecision.Accept(),
+        };
+        await using var second = new SqlServer(handler, other switch
+        {
+            "does not recover" => options with { Acceptor = new() { SessionRecovery = false } },
+            "does not encrypt" => options with { Certificate = null },
+            _ => options,
+        });
+        var servers = new Queue<SqlServer>([first]);
+        await using var listener = new LocalSocketListener(
+            (stream, stop) => (servers.TryDequeue(out var server) ? server : second).ServeAsync(stream, stop));
+        var config = SqlConfig.FromConnectionString(
+            $"{Settings()}Encrypt=Optional;Connect Retry Count={retries};Connect Retry Interval=1");
+        await using var client = await Client.ConnectAsync(config, new() { StreamConnector = listener });
+        await listener.DropConnectionsAsync();
+        await ProxyFixture.UntilClosedAsync(client);
+        var asking = client.QueryAsync("RECOVERED");
+        if (recovers)
+        {
+            Assert.Equal(1, (await (await asking).ToListAsync())[0][0][0].AsInt());
+            Assert.Equal(1, client.Reconnections);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<SqlException>(() => asking);
+            Assert.True(client.IsBroken);
+            Assert.Equal(0, client.Reconnections);
+        }
+
+        Assert.Equal(other == "refuses" ? retries : 1, logins);
     }
 
     private static DataTable Table(int rows)
@@ -339,10 +390,12 @@ public sealed class AdoMisuseTests
         private readonly string _path = Path.Combine(Path.GetTempPath(), $"ironsql-{Guid.NewGuid():N}");
         private readonly Socket _listener = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         private readonly List<Task> _connections = [];
+        private readonly Func<Stream, CancellationToken, Task> _serve;
         private CancellationTokenSource _drop = new();
 
-        public LocalSocketListener()
+        public LocalSocketListener(Func<Stream, CancellationToken, Task> serve)
         {
+            _serve = serve;
             _listener.Bind(new UnixDomainSocketEndPoint(_path));
             _listener.Listen();
         }
@@ -374,11 +427,11 @@ public sealed class AdoMisuseTests
             File.Delete(_path);
         }
 
-        private static async Task ServeAsync(Stream stream, CancellationToken stop)
+        private async Task ServeAsync(Stream stream, CancellationToken stop)
         {
             await using (stream)
             {
-                await Server.ServeAsync(stream, stop);
+                await _serve(stream, stop);
             }
         }
     }

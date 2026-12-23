@@ -7,6 +7,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Xml;
+using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 
 namespace Devolutions.IronSql;
@@ -440,7 +441,7 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
                 {
                 }
             }
-            catch (SqlException)
+            catch (Exception e) when (e is SqlException or ColumnEncryptionException)
             {
                 // Results that nobody wants to see have errors that nobody wants to see.
             }

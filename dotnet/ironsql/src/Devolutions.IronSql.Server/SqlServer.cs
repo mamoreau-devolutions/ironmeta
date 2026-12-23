@@ -71,7 +71,7 @@ public sealed class SqlServer : IAsyncDisposable
     private CancellationTokenSource _drop = new();
     private Socket? _listener;
     private Task _accepting = Task.CompletedTask;
-    private int _lastSessionId = FirstSessionId - 1;
+    private int _sessions = -1;
 
     public SqlServer(SqlHandler handler, SqlServerOptions? options = null)
     {
@@ -121,6 +121,12 @@ public sealed class SqlServer : IAsyncDisposable
     }
 
     /// <summary>
+    /// The id of a connection by its number. After the last id, the first one comes again, not those below, which SQL Server
+    /// keeps for itself.
+    /// </summary>
+    internal static ushort SessionId(uint number) => (ushort)(FirstSessionId + (number % (ushort.MaxValue - FirstSessionId + 1)));
+
+    /// <summary>
     /// Serves one connection until it ends, then disposes of <paramref name="stream"/>. Throws when the connection
     /// fails, or when the client breaks the protocol.
     /// </summary>
@@ -150,7 +156,7 @@ public sealed class SqlServer : IAsyncDisposable
         }
 
         writer.PacketSize = info.PacketSize;
-        var id = unchecked((ushort)Interlocked.Increment(ref _lastSessionId));
+        var id = SessionId(unchecked((uint)Interlocked.Increment(ref _sessions)));
         var session = new ServerSession(id, info, _options.Acceptor.InitialSessionState, authenticator?.Identity);
         if (info.Mars)
         {
