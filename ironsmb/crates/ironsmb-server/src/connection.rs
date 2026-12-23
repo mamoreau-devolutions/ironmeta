@@ -398,8 +398,10 @@ pub(crate) struct Connection {
     pub(crate) logged_in: Arc<AtomicBool>,
 }
 
-/// How long the end of a connection waits for the client, once the last answer is written.
-const ENDING_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the client may send nothing at the end of a connection, once the last answer is written.
+const ENDING_PATIENCE: Duration = Duration::from_secs(5);
+/// How long that end may take whatever the client sends.
+const LONGEST_ENDING: Duration = Duration::from_secs(30);
 
 /// Serves one connection: a TCP stream, or the bidirectional stream of a QUIC connection. `local_addr` is the
 /// address the client reached (reported as the server's interface). `peer_closed` completes when the client closed
@@ -421,6 +423,8 @@ where
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Reading in its own task keeps `select!` from dropping a half-read frame.
     let (tx, frames) = mpsc::channel(4);
+    let dropped = Arc::new(Notify::new());
+    let drops = Arc::clone(&dropped);
     let mut reading = AbortOnDrop(tokio::spawn(async move {
         loop {
             let frame = read_frame(&mut reader).await;
@@ -430,7 +434,10 @@ where
             }
         }
         // Nobody wants the rest.
-        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+        let mut buf = vec![0u8; 16 * 1024];
+        while matches!(reader.read(&mut buf).await, Ok(1..)) {
+            drops.notify_one();
+        }
     }));
     let notices = shared.oplocks.add_connection(id);
     let locks = Arc::clone(&shared.locks);
@@ -462,7 +469,12 @@ where
             peer_closed.await;
         }
     };
-    let _ = tokio::time::timeout(ENDING_TIMEOUT, ending).await;
+    let idle = async { while tokio::time::timeout(ENDING_PATIENCE, dropped.notified()).await.is_ok() {} };
+    tokio::select! {
+        () = ending => {}
+        () = idle => {}
+        () = tokio::time::sleep(LONGEST_ENDING) => {}
+    }
     result
 }
 

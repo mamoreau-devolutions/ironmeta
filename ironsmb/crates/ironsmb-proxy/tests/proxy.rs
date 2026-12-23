@@ -2557,7 +2557,7 @@ async fn pair(tls: Option<&Tls>) -> std::io::Result<(Box<dyn raw::Stream>, Box<d
 
 /// A client asks for much, and says at once that nothing more comes, or breaks the protocol and goes on sending; returns
 /// how many answers it gets, reading slowly.
-async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>) -> usize {
+async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>, pause: std::time::Duration) -> usize {
     let backend = backend(|c| c).await;
     std::fs::write(
         backend.data.path().join("large.bin"),
@@ -2617,7 +2617,7 @@ async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>) -
             .iter()
             .filter(|m| matches!(&m.body, ResponseBody::Read(read) if read.data.len() == LAST_READ_LEN))
             .count();
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        tokio::time::sleep(pause).await;
     }
     drop(client);
     backend.handle.shutdown().await;
@@ -2629,6 +2629,58 @@ async fn last_answers(answering: Answering, violates: bool, tls: Option<&Tls>) -
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_answers_get_to_a_slow_client() {
     expect_the_last_answers(None).await;
+}
+
+/// A client that takes longer for its answers than a peer may do nothing (five seconds), but goes on reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_answers_get_to_a_very_slow_client() {
+    let pause = std::time::Duration::from_millis(500);
+    let received = tokio::join!(
+        last_answers(Answering::Server, false, None, pause),
+        last_answers(Answering::Relay, false, None, pause),
+        last_answers(Answering::Termination, false, None, pause),
+    );
+    assert_eq!(received, (LAST_READS, LAST_READS, LAST_READS));
+}
+
+/// What a client wrote gets through the relay to a server that takes longer than a peer may do nothing, though the client
+/// said that nothing more comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_requests_get_to_a_very_slow_server() {
+    const LEN: usize = 60_000;
+    const FRAMES: usize = 14;
+    let (mut client, near) = tcp_pair().await.unwrap();
+    // The far end of this pair takes little before it is read.
+    let (mut server, far) = tcp_pair().await.unwrap();
+    let relaying = tokio::spawn(async move {
+        relay_streams(near, far, Relay::new(Policy::new().allow_opaque(true)))
+            .await
+            .is_ok()
+    });
+    let mut frame = (LEN as u32).to_be_bytes().to_vec();
+    frame.extend(b"\xFDSMB");
+    frame.resize(4 + LEN, 1);
+    let sending = tokio::spawn(async move {
+        for _ in 0..FRAMES {
+            client.write_all(&frame).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        client
+    });
+    let mut received = 0;
+    let mut buf = vec![0; 4 + LEN];
+    // It answers what it gets, as servers do, which would reset a connection that was closed.
+    while let Ok(1..) = server.read_exact(&mut buf).await {
+        received += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if server.write_all(b"\0\0\0\x04\xFDSMB").await.is_err() {
+            break;
+        }
+    }
+    drop(server);
+    assert_eq!(received, FRAMES);
+    drop(sending.await.unwrap());
+    relaying.await.unwrap();
 }
 
 /// The same over TLS, where the `close_notify` alert ends the sending half.
@@ -2644,7 +2696,7 @@ async fn expect_the_last_answers(tls: Option<&Tls>) {
             // Again when the machine itself drops a connection, which some do now and then.
             let mut received = Vec::new();
             while received.len() < 4 && received.last() != Some(&LAST_READS) {
-                received.push(last_answers(answering, violates, tls).await);
+                received.push(last_answers(answering, violates, tls, std::time::Duration::from_millis(10)).await);
             }
             if received.last() != Some(&LAST_READS) {
                 failed.push((answering, violates, received));

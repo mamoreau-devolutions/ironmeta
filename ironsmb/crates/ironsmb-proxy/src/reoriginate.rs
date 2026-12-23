@@ -18,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::driver::{self, ProxyError, write_frames};
+use crate::ending::{Watched, while_moving};
 use crate::filter::{Filter, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id, set_request_file_id};
 use crate::pipe::{self, Opened, Pipe, PipeInterceptor, Reader, Taken};
 use crate::relay::FrameReader;
@@ -141,11 +142,14 @@ struct Answers {
     queued: Arc<AtomicUsize>,
     /// Some were written.
     written: Arc<Notify>,
+    /// Some came.
+    came: Arc<Notify>,
 }
 
 impl Answers {
     fn send(&self, frame: Vec<u8>) {
         self.queued.fetch_add(frame.len(), Ordering::Relaxed);
+        self.came.notify_one();
         // The connection is ending when nobody writes any more.
         let _ = self.tx.send(frame);
     }
@@ -213,12 +217,14 @@ where
     C: AsyncRead + AsyncWrite + Send + 'static,
     F: Filter + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(client);
+    let moves = Arc::new(Notify::new());
+    let (mut reader, mut writer) = tokio::io::split(Watched::new(Box::pin(client), &moves));
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let tx = Answers {
         tx,
         queued: Arc::default(),
         written: Arc::default(),
+        came: Arc::default(),
     };
     let (queued, written) = (Arc::clone(&tx.queued), Arc::clone(&tx.written));
     // Gives whether the client got everything, and may still have something to read.
@@ -411,7 +417,7 @@ where
             () = tx.tx.closed() => {}
         }
     };
-    let _ = tokio::time::timeout(CLEANUP_TIMEOUT, settled).await;
+    let _ = while_moving(&tx.came, settled).await;
     // The calls hold the filter: they must be gone, not only told to stop.
     tasks.shutdown().await;
     let services = lock(&tracker).services(|_| true);
@@ -425,11 +431,8 @@ where
             draining.join_next().await;
         }
     };
-    let ((), ended) = tokio::join!(
-        disconnect_trees(&outbound, trees),
-        tokio::time::timeout(CLEANUP_TIMEOUT, ending)
-    );
-    if ended.is_err() {
+    let ((), ended) = tokio::join!(disconnect_trees(&outbound, trees), while_moving(&moves, ending));
+    if ended.is_none() {
         writer_task.abort();
     }
     let filter = Arc::try_unwrap(filter)

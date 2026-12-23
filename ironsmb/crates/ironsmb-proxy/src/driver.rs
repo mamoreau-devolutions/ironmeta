@@ -1,16 +1,14 @@
 //! The Tokio driver of the relay.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
 
+use crate::ending::{Watched, while_moving};
 use crate::filter::Filter;
 use crate::relay::{FrameReader, Output, Relay, RelayError, RelayResult};
-
-/// How long the end of a connection waits for the sides, once one left: to answer, to read, and to close.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a proxied connection ended, other than by a side that left. That is no error however it does, a stream that fails
 /// included: whether a read or a write finds out first, and how, is chance.
@@ -79,7 +77,8 @@ pub(crate) async fn write_frames<W: AsyncWrite + Unpin>(
 
 /// Relays one connection between two byte streams until either side leaves, or until the relay asks to
 /// close both ([`Output::close`]); returns the relay, with its filter. Once one direction ends, the side it goes to is
-/// told by the end of its stream, and has five seconds to give its last answers, or to read those, and to close too.
+/// told by the end of its stream, and may give its last answers, or read those, and close too: for thirty seconds at
+/// most, five without anything.
 ///
 /// `client` is what a gateway accepted (a TCP stream, or its WebSocket as a Tokio stream) and `server` the
 /// connection it opened to the SMB server (port 445).
@@ -89,8 +88,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Filter,
 {
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-    let (mut server_read, mut server_write) = tokio::io::split(server);
+    let moves = Arc::new(Notify::new());
+    let (mut client_read, mut client_write) = tokio::io::split(Watched::new(client, &moves));
+    let (mut server_read, mut server_write) = tokio::io::split(Watched::new(server, &moves));
     let shared = Mutex::new(&mut relay);
     let with_relay = |step: &dyn Fn(&mut Relay<F>) -> RelayResult<Output>| {
         step(&mut shared.lock().unwrap_or_else(PoisonError::into_inner))
@@ -116,12 +116,15 @@ where
         let _ = client_write.shutdown().await;
         drain(&mut server_read).await;
     };
-    tokio::select! {
-        _ = async { tokio::join!(requests, responses) } => {}
-        () = async {
-            ended.notified().await;
-            tokio::time::sleep(SHUTDOWN_TIMEOUT).await;
-        } => {}
+    {
+        let mut both = pin!(async { tokio::join!(requests, responses) });
+        let is_one_left = tokio::select! {
+            _ = &mut both => false,
+            () = ended.notified() => true,
+        };
+        if is_one_left {
+            while_moving(&moves, both).await;
+        }
     }
     first.into_inner().unwrap_or(Ok(())).map(|()| relay)
 }

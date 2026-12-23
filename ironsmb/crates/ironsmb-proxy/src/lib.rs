@@ -2,6 +2,8 @@
 
 #[cfg(feature = "tokio")]
 mod driver;
+#[cfg(feature = "tokio")]
+mod ending;
 mod filter;
 #[cfg(feature = "tokio")]
 mod ntlm;
