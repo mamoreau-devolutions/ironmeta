@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
     <ProjectReference Include="..\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />
   </ItemGroup>

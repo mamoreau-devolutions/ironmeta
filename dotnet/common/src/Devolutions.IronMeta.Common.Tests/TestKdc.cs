@@ -28,7 +28,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
     private readonly byte[] _ticketGrantingKey = RandomNumberGenerator.GetBytes(32);
     private readonly byte[] _sessionKey = RandomNumberGenerator.GetBytes(32);
     private readonly Task _serving;
-    private volatile bool _isStopping;
+    private readonly CancellationTokenSource _stopping = new();
 
     internal TestKdc()
     {
@@ -68,9 +68,10 @@ internal sealed partial class TestKdc : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Forget();
-        _isStopping = true;
+        await _stopping.CancelAsync();
         _listener.Stop();
         await _serving;
+        _stopping.Dispose();
     }
 
     private async Task ServeAsync()
@@ -82,7 +83,7 @@ internal sealed partial class TestKdc : IAsyncDisposable
             {
                 client = await _listener.AcceptTcpClientAsync();
             }
-            catch (Exception) when (_isStopping)
+            catch (Exception) when (_stopping.IsCancellationRequested)
             {
                 return;
             }
@@ -92,14 +93,15 @@ internal sealed partial class TestKdc : IAsyncDisposable
             {
                 var stream = client.GetStream();
                 var length = new byte[4];
-                await stream.ReadExactlyAsync(length);
+                await stream.ReadExactlyAsync(length, _stopping.Token);
                 var request = new byte[BinaryPrimitives.ReadInt32BigEndian(length)];
-                await stream.ReadExactlyAsync(request);
+                await stream.ReadExactlyAsync(request, _stopping.Token);
                 var reply = Answer(request);
-                await stream.WriteAsync(Frame(reply));
+                await stream.WriteAsync(Frame(reply), _stopping.Token);
             }
-            catch (IOException)
+            catch (Exception exception) when (exception is IOException or OperationCanceledException)
             {
+                // The client left, or the test did while a client was connected.
             }
         }
     }

@@ -674,8 +674,9 @@ public sealed class WebSocketTests
                     serving.Add(ServeAsync(await _listener.AcceptTcpClientAsync(_stopping.Token)));
                 }
             }
-            catch (OperationCanceledException)
+            catch (Exception) when (_stopping.IsCancellationRequested)
             {
+                // Cancelled, or stopped between two connections.
                 await Task.WhenAll(serving);
             }
         }

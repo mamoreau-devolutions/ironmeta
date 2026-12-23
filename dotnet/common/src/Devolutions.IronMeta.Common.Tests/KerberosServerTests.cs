@@ -424,10 +424,17 @@ public sealed class KerberosServerTests
             using var source = new CancellationTokenSource();
             using var client = Client(kdc, SecurityPackage.Kerberos);
             var step = client.StepAsync(default, source.Token).AsTask();
-            await asked.Task;
-            await source.CancelAsync();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step);
-            answer.Set();
+            try
+            {
+                // The step ends first when it fails before it asks.
+                await (await Task.WhenAny(asked.Task, step).WaitAsync(TimeSpan.FromSeconds(60)));
+                await source.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => step.WaitAsync(TimeSpan.FromSeconds(60)));
+            }
+            finally
+            {
+                answer.Set();
+            }
         }
     }
 

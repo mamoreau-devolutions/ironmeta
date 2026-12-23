@@ -457,7 +457,7 @@ public sealed class SecurityContextTests
         {
             using var client = Client(SecurityPackage.Ntlm);
             using var together = new Barrier(2);
-            var errors = await Task.WhenAll(Task.Run(StepAsync), Task.Run(StepAsync));
+            var errors = await Task.WhenAll(OnItsThread(), OnItsThread());
             var error = Assert.Single(errors, static error => error is not null);
 
             // Refused, without harm to the other one; or a step of its own when it came later, which needs a token then.
@@ -467,6 +467,10 @@ public sealed class SecurityContextTests
             }
 
             Assert.Equal(SecurityError.InvalidToken, Assert.IsType<SecurityContextException>(error).Error);
+
+            // They wait for each other: two threads of the pool could be all that a small machine has.
+            Task<Exception?> OnItsThread() => Task.Factory.StartNew(
+                StepAsync, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
 
             async Task<Exception?> StepAsync()
             {

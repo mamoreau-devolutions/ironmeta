@@ -419,8 +419,9 @@ public sealed class KdcProxyTests
                     serving.Add(ServeAsync(connection));
                 }
             }
-            catch (OperationCanceledException)
+            catch (Exception) when (_stopping.IsCancellationRequested)
             {
+                // Cancelled, or stopped between two connections.
                 await Task.WhenAll(serving);
             }
         }
