@@ -48,6 +48,9 @@ public sealed class WebSocketConnectorOptions
 
     /// <summary>The HTTP proxy to go through; null for that of the system.</summary>
     public IWebProxy? Proxy { get; init; }
+
+    /// <summary>What measures <see cref="ConnectTimeout"/>.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 
 /// <summary>
@@ -86,7 +89,9 @@ public sealed class WebSocketConnector : IStreamConnector
             throw new ArgumentException("the URL of a tunnel must be wss://");
         }
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var timeout = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _options.Clock);
+        await using var cancelling = cancellationToken.UnsafeRegister(
+            static timeout => ((CancellationTokenSource)timeout!).Cancel(), timeout).ConfigureAwait(false);
         var client = new HttpMessageInvoker(CreateHandler(timeout));
         var webSocket = new ClientWebSocket();
         try
@@ -140,7 +145,7 @@ public sealed class WebSocketConnector : IStreamConnector
         {
             // An HTTPS proxy has a certificate too: the time of each decision is left out.
             var left = _options.ConnectTimeout;
-            var started = Environment.TickCount64;
+            var started = _options.Clock.GetTimestamp();
             handler.SslOptions.RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
             {
                 if (_options.ConnectTimeout == Timeout.InfiniteTimeSpan)
@@ -148,7 +153,7 @@ public sealed class WebSocketConnector : IStreamConnector
                     return callback(sender, certificate, chain, errors);
                 }
 
-                left -= TimeSpan.FromMilliseconds(Environment.TickCount64 - started);
+                left -= _options.Clock.GetElapsedTime(started);
                 timeout.CancelAfter(Timeout.InfiniteTimeSpan);
                 try
                 {
@@ -156,7 +161,7 @@ public sealed class WebSocketConnector : IStreamConnector
                 }
                 finally
                 {
-                    started = Environment.TickCount64;
+                    started = _options.Clock.GetTimestamp();
                     timeout.CancelAfter(left > TimeSpan.Zero ? left : TimeSpan.Zero);
                 }
             };

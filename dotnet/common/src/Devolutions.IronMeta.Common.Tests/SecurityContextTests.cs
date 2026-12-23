@@ -377,9 +377,14 @@ public sealed class SecurityContextTests
     public async Task AnNtlmClientDecidesOnItsOwnPairs(SecurityPackage package, bool isBound)
     {
         var expected = await AnswerAsync([]);
+        var alone = expected.Where(static pair => pair.Item1 is 6 or 9 or 10);
         foreach (var (id, length) in new (ushort, int)[] { (6, 4), (8, 48), (9, 16), (10, 16), (11, 1), (0x7777, 0) })
         {
-            Assert.Equal(expected, await AnswerAsync([(id, Enumerable.Repeat((byte)0xEE, length).ToArray())]));
+            var value = Enumerable.Repeat((byte)0xEE, length).ToArray();
+            Assert.Equal(expected, await AnswerAsync([(id, value)]));
+
+            // The list ends before it, and before the names.
+            Assert.Equal(alone, await AnswerAsync([(0, []), (id, value)]));
         }
 
         async Task<List<(ushort, string)>> AnswerAsync((ushort, byte[])[] added)

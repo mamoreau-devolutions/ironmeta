@@ -43,8 +43,16 @@ internal static class NtlmChallenge
         var kept = new List<byte>();
         var hasOthers = false;
         var pairs = challenge.Slice((int)offset, length);
-        while (pairs.Length >= 4 && BinaryPrimitives.ReadUInt16LittleEndian(pairs) is var id && id != EndOfList)
+        while (pairs.Length >= 4)
         {
+            var id = BinaryPrimitives.ReadUInt16LittleEndian(pairs);
+            if (id == EndOfList)
+            {
+                // Nothing after the end is for the library, which may read on.
+                hasOthers |= pairs[2..].ContainsAnyExcept((byte)0);
+                break;
+            }
+
             var size = 4 + BinaryPrimitives.ReadUInt16LittleEndian(pairs[2..]);
             if (size > pairs.Length
                 || (id <= LastName && size % 2 != 0)
@@ -70,7 +78,7 @@ internal static class NtlmChallenge
             return null;
         }
 
-        // Shorter than it was, even with an end that the server may have left out: a pair takes at least as much.
+        // No longer than it was, even with an end that the server may have left out: what was left out took at least as much.
         kept.AddRange([0, 0, 0, 0]);
         byte[] changed = [.. challenge, .. kept];
         BinaryPrimitives.WriteUInt16LittleEndian(changed.AsSpan(TargetInfoField), (ushort)kept.Count);

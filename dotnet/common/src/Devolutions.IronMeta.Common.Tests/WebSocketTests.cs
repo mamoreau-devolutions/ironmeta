@@ -288,13 +288,15 @@ public sealed class WebSocketTests
         Assert.IsType<AuthenticationException>(error.GetBaseException());
 
         var errors = SslPolicyErrors.None;
+        var clock = new Clock();
         var stream = await ConnectAsync(gateway.Url, new WebSocketConnectorOptions
         {
+            Clock = clock,
             ConnectTimeout = TimeSpan.FromSeconds(8),
             CertificateValidationCallback = (_, _, _, found) =>
             {
                 errors = found;
-                Thread.Sleep(TimeSpan.FromSeconds(9));
+                clock.Advance(TimeSpan.FromSeconds(9));
                 return true;
             },
         });
@@ -310,19 +312,47 @@ public sealed class WebSocketTests
         using var certificate = Certificate("localhost");
         await using var gateway = new Gateway { Certificate = certificate };
         var asked = 0;
+        var clock = new Clock();
         var stream = await ConnectAsync(new Uri("wss://gateway.example.com/"), new WebSocketConnectorOptions
         {
             Proxy = new WebProxy(new Uri(gateway.Url.AbsoluteUri.Replace("wss:", "https:", StringComparison.Ordinal))),
+            Clock = clock,
             ConnectTimeout = TimeSpan.FromSeconds(8),
             CertificateValidationCallback = (_, _, _, _) =>
             {
                 asked++;
-                Thread.Sleep(TimeSpan.FromSeconds(9));
+                clock.Advance(TimeSpan.FromSeconds(9));
                 return true;
             },
         });
         await stream.DisposeAsync();
         Assert.Equal(2, asked);
+    }
+
+    /// <summary>The time before the question counts, and so does the time after it.</summary>
+    [Fact]
+    public async Task TheTimeoutGoesOnAfterTheCertificate()
+    {
+        using var certificate = Certificate("localhost");
+        await using var gateway = new Gateway { Certificate = certificate, Answer = string.Empty };
+        var clock = new Clock();
+        var connecting = ConnectAsync(gateway.Url, new WebSocketConnectorOptions
+        {
+            Clock = clock,
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+            CertificateValidationCallback = (_, _, _, _) =>
+            {
+                clock.Advance(TimeSpan.FromSeconds(9));
+                return true;
+            },
+        });
+
+        // The server has the request, so the certificate was accepted, and does not answer.
+        await gateway.Requested.WaitAsync(s_patience);
+        clock.Advance(TimeSpan.FromSeconds(7));
+        Assert.False(connecting.IsCompleted);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await Assert.ThrowsAsync<TimeoutException>(() => connecting);
     }
 
     /// <summary>A write that starts while the stream is disposed fails instead of waiting forever.</summary>
@@ -477,6 +507,7 @@ public sealed class WebSocketTests
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stopping = new();
+        private readonly TaskCompletionSource _requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _running;
 
         internal Gateway()
@@ -491,6 +522,9 @@ public sealed class WebSocketTests
         internal X509Certificate2? Certificate { get; init; }
 
         internal string LastRequest { get; private set; } = "";
+
+        /// <summary>Ends once a request came.</summary>
+        internal Task Requested => _requested.Task;
 
         internal SslProtocols LastProtocol { get; private set; }
 
@@ -564,6 +598,7 @@ public sealed class WebSocketTests
                         (stream, LastRequest) = await ReceiveRequestAsync(stream);
                     }
 
+                    _requested.TrySetResult();
                     if (Answer is not null)
                     {
                         await stream.WriteAsync(Encoding.ASCII.GetBytes(Answer), _stopping.Token);
@@ -605,6 +640,74 @@ public sealed class WebSocketTests
                 {
                     // The client left, or the test is over.
                 }
+            }
+        }
+    }
+
+    /// <summary>A time that only the test moves.</summary>
+    private sealed class Clock : TimeProvider
+    {
+        private readonly List<Timer> _timers = [];
+        private long _now;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref _now);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new Timer(this, () => callback(state));
+            timer.Change(dueTime, period);
+            lock (_timers)
+            {
+                _timers.Add(timer);
+            }
+
+            return timer;
+        }
+
+        internal void Advance(TimeSpan time)
+        {
+            var now = Interlocked.Add(ref _now, time.Ticks);
+            Timer[] timers;
+            lock (_timers)
+            {
+                timers = [.. _timers];
+            }
+
+            foreach (var timer in timers)
+            {
+                timer.RunIfDue(now);
+            }
+        }
+
+        /// <summary>A timer that runs once.</summary>
+        private sealed class Timer(Clock clock, Action callback) : ITimer
+        {
+            private long _due = long.MaxValue;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Volatile.Write(
+                    ref _due, dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : clock.GetTimestamp() + dueTime.Ticks);
+                return true;
+            }
+
+            internal void RunIfDue(long now)
+            {
+                if (Volatile.Read(ref _due) <= now)
+                {
+                    _due = long.MaxValue;
+                    callback();
+                }
+            }
+
+            public void Dispose() => Volatile.Write(ref _due, long.MaxValue);
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return default;
             }
         }
     }
