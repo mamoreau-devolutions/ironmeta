@@ -53,6 +53,14 @@ public sealed class SmbTree : IAsyncDisposable
             && (info.CompressData || (response.ShareFlags & ShareFlags.CompressData) != 0);
     }
 
+    /// <summary>A file of this tree that someone else opened, and closes, like the tree.</summary>
+    internal static SmbFile Borrow(SmbSession session, LentOpen open)
+    {
+        var tree = new SmbTree(session, open.TreeId, open.IsEncrypted, open.Tree, open.Share) { _disconnected = 1 };
+        var binding = new Binding(tree, open.Created.FileId, null, null);
+        return new SmbFile(new OpenHandle(binding, true), new SmbMetadata(open.Created));
+    }
+
     public SmbSession Session { get; }
 
     public uint TreeId { get; }

@@ -132,6 +132,17 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
         return new RawResponse(response.Header, response.Body, response.Encrypted);
     }
 
+    /// <summary>
+    /// A file of what someone else opened on this session with <see cref="RequestRawAsync"/>, as a proxy does for its
+    /// client. Closing or disposing the file only ends its use here, and its tree is not disconnected either: whoever
+    /// opened them does that.
+    /// </summary>
+    public SmbFile Borrow(LentOpen open)
+    {
+        ArgumentNullException.ThrowIfNull(open);
+        return SmbTree.Borrow(this, open);
+    }
+
     /// <summary>Connects to a share, by name (<c>data</c>) or path (<c>\\server\data</c>).</summary>
     public async Task<SmbTree> ConnectTreeAsync(string share, CancellationToken cancellationToken = default)
     {

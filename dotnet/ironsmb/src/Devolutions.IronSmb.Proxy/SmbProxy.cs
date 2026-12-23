@@ -86,12 +86,50 @@ public static class SmbProxy
     /// <param name="cancellationToken">Ends the connection.</param>
     /// <exception cref="WireFormatException">The client broke the protocol.</exception>
     /// <exception cref="IOException">The stream of the client failed.</exception>
-    public static async Task TerminateAsync(
+    public static Task TerminateAsync(
         Stream client,
         IRequestSession upstream,
         InboundOptions options,
         IRequestFilter filter,
+        CancellationToken cancellationToken = default) =>
+        RunAsync(client, upstream, options, filter, null, cancellationToken);
+
+    /// <summary>
+    /// Like the other, but <paramref name="pipes"/> may take over the named pipes the client opens (those of
+    /// <c>IPC$</c>), each at its first write: what the client writes to the pipe and reads from it then goes to the
+    /// service it returns, not to the server. No service goes on after this ends, unless it ignores its cancellation.
+    /// </summary>
+    /// <remarks>
+    /// The filter still sees every request, before <paramref name="pipes"/> does. A pipe that is not taken is relayed
+    /// as it would be without this.
+    /// </remarks>
+    /// <param name="client">The connection of the client, with the framing of direct TCP.</param>
+    /// <param name="upstream">The session to the server, an <c>SmbSession</c>.</param>
+    /// <param name="options">How the proxy presents itself to the client, and whom it accepts.</param>
+    /// <param name="filter">Decides on each request.</param>
+    /// <param name="pipes">Decides on each pipe.</param>
+    /// <param name="cancellationToken">Ends the connection, and cancels the services at once.</param>
+    /// <exception cref="WireFormatException">The client broke the protocol.</exception>
+    /// <exception cref="IOException">The stream of the client failed.</exception>
+    public static Task TerminateAsync(
+        Stream client,
+        IRequestSession upstream,
+        InboundOptions options,
+        IRequestFilter filter,
+        IPipeInterceptor pipes,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(pipes);
+        return RunAsync(client, upstream, options, filter, pipes, cancellationToken);
+    }
+
+    private static async Task RunAsync(
+        Stream client,
+        IRequestSession upstream,
+        InboundOptions options,
+        IRequestFilter filter,
+        IPipeInterceptor? pipes,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(upstream);
@@ -99,7 +137,7 @@ public static class SmbProxy
         ArgumentNullException.ThrowIfNull(filter);
         await using (client.ConfigureAwait(false))
         {
-            using var session = new TerminatedSession(client, upstream, options, filter, cancellationToken);
+            using var session = new TerminatedSession(client, upstream, options, filter, pipes, cancellationToken);
             await session.RunAsync().ConfigureAwait(false);
         }
     }

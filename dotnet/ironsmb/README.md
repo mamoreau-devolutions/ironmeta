@@ -106,6 +106,25 @@ await SmbProxy.TerminateAsync(
     new SmbPolicy { Shares = ["data"], ReadOnly = true });
 ```
 
+The other overload of `TerminateAsync` takes an `IPipeInterceptor`, asked at the client's first write on each named pipe. It
+declines, and the pipe is relayed, or returns a `PipeService` that gets both ends: the client's as messages with backpressure
+(`ClientPipe`), and the server's pipe that the client's CREATE opened, of which `SmbSession.Borrow` makes an `SmbFile`. That is
+how a proxy ends an RPC association whose own authentication the server would refuse. The filter still sees every request. A
+service ends with its client: it must obey its cancellation token.
+
+```csharp
+sealed class Interceptor(SmbSession session) : IPipeInterceptor
+{
+    public PipeService? Intercept(PipeOpen open, ReadOnlySpan<byte> first) => !HasAuthentication(first)
+        ? null
+        : async (client, server, cancellationToken) =>
+        {
+            await using var pipe = session.Borrow(server);
+            await ServeAsync(client, pipe, cancellationToken);
+        };
+}
+```
+
 ## Command-line tool
 
 `dotnet run --project ironsmb/src/Devolutions.IronSmb.Cli -- --help` prints the commands, which are those of the Rust tool. The

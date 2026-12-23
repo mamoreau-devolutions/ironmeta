@@ -20,7 +20,8 @@ namespace Devolutions.IronSmb.Proxy;
 /// is then the one the previous call opened.
 /// </param>
 /// <param name="IsEncrypted">Whether the client encrypted it: its answer is encrypted too.</param>
-internal sealed record Call(Header Header, RequestBody Body, bool IsRelated, bool IsEncrypted);
+/// <param name="User">Whom the client authenticated as.</param>
+internal sealed record Call(Header Header, RequestBody Body, bool IsRelated, bool IsEncrypted, string User);
 
 /// <summary>What to do after a frame from the client.</summary>
 internal abstract record ClientEvent
@@ -133,12 +134,14 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
                     events.Add(answer);
                     break;
                 default:
+                    string user;
                     lock (_gate)
                     {
                         _inFlight += CostOf(header);
+                        user = _sessions.GetValueOrDefault(header.SessionId)?.User ?? "";
                     }
 
-                    calls.Add(new Call(request.Header, body!, header.IsRelated, request.IsEncrypted));
+                    calls.Add(new Call(request.Header, body!, header.IsRelated, request.IsEncrypted, user));
                     break;
             }
         }
@@ -592,6 +595,7 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         session.Keys = SessionKeys.Derive(
             negotiated.Dialect, sessionKey, session.Preauth, negotiated.Cipher, negotiated.Signing);
         CryptographicOperations.ZeroMemory(sessionKey);
+        session.User = identity.User;
         session.SigningRequired =
             options.RequireSigning || (setup.SecurityMode & SecurityMode.SigningRequired) != 0;
         session.EncryptData = options.EncryptSessions;
@@ -671,6 +675,9 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
         public PreauthHash Preauth { get; set; } = new();
 
         public SessionKeys? Keys { get; set; }
+
+        /// <summary>Set with the keys.</summary>
+        public string User { get; set; } = "";
 
         public bool SigningRequired { get; set; }
 

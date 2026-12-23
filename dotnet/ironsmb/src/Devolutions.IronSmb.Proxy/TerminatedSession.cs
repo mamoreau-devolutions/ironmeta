@@ -34,6 +34,8 @@ internal sealed class TerminatedSession : IDisposable
     private readonly Stream _client;
     private readonly IRequestSession _upstream;
     private readonly IRequestFilter _filter;
+    private readonly IPipeInterceptor? _interceptor;
+    private readonly CancellationToken _cancellationToken;
     private readonly Terminator _terminator;
     private readonly CancellationTokenSource _stop;
     private readonly Channel<byte[]> _answers = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
@@ -44,6 +46,10 @@ internal sealed class TerminatedSession : IDisposable
     private readonly object _filterGate = new();
     private readonly Dictionary<uint, Tree> _trees = [];
     private readonly Dictionary<FileId, Open> _opens = [];
+
+    /// <summary>The open pipes that the interceptor may have; those of a tree that went too, until they
+    /// ended.</summary>
+    private readonly HashSet<InterceptedPipe> _pipes = [];
 
     /// <summary>
     /// The calls without a final answer, by message id. Whoever takes one out of here answers it, or drops it.
@@ -60,11 +66,14 @@ internal sealed class TerminatedSession : IDisposable
         IRequestSession upstream,
         InboundOptions options,
         IRequestFilter filter,
+        IPipeInterceptor? interceptor,
         CancellationToken cancellationToken)
     {
         _client = client;
         _upstream = upstream;
         _filter = filter;
+        _interceptor = interceptor;
+        _cancellationToken = cancellationToken;
 
         // The server would refuse a larger request.
         var maxIO = (int)Math.Min((uint)options.MaxIOSize, upstream.MaxIOSize);
@@ -113,6 +122,7 @@ internal sealed class TerminatedSession : IDisposable
         }
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
+        await EndPipesAsync(static _ => true).ConfigureAwait(false);
         _answers.Writer.TryComplete();
         await writing.ConfigureAwait(false);
 
@@ -189,6 +199,7 @@ internal sealed class TerminatedSession : IDisposable
                 var trees = TakeTrees(sessionId);
                 Start(async () =>
                 {
+                    await EndPipesAsync(pipe => pipe.SessionId == sessionId).ConfigureAwait(false);
                     await DisconnectTreesAsync(trees).ConfigureAwait(false);
                     Send(answer);
                 });
@@ -249,7 +260,7 @@ internal sealed class TerminatedSession : IDisposable
                 && (cancel.AsyncId is { } asyncId
                     ? flight.AsyncId == asyncId
                     : flight.Call.Header.MessageId == cancel.MessageId));
-            if (flight is not null && _flights.Remove(flight.Call.Header.MessageId))
+            if (flight is { IsCommitted: false } && _flights.Remove(flight.Call.Header.MessageId))
             {
                 flight.Cancel();
                 Send(_terminator.RespondError(flight.Call, NtStatus.Cancelled, flight.AsyncId));
@@ -396,8 +407,7 @@ internal sealed class TerminatedSession : IDisposable
         RawResponse response;
         try
         {
-            var responding = _upstream.RequestRawAsync(
-                body, call.Header.TreeId, encrypt, call.Header.Flags & HeaderFlags.DfsOperations, flight.Cancellation);
+            var responding = AnswerAsync(flight, body, encrypt);
             using (var responded = new CancellationTokenSource())
             {
                 await Task.WhenAny(responding, Task.Delay(s_interimDelay, responded.Token)).ConfigureAwait(false);
@@ -424,7 +434,7 @@ internal sealed class TerminatedSession : IDisposable
 
         lock (_gate)
         {
-            Learn(info, response);
+            Learn(info, response, call.User);
         }
 
         lock (_filterGate)
@@ -433,6 +443,178 @@ internal sealed class TerminatedSession : IDisposable
         }
 
         return new Outcome(response.Header.Status, response.Header.TreeId, response.Body);
+    }
+
+    /// <summary>Makes a request that the filter let through: on the server, or on the service of its pipe.</summary>
+    private async Task<RawResponse> AnswerAsync(Flight flight, RequestBody body, bool encrypt)
+    {
+        if (_interceptor is null)
+        {
+            return await ForwardAsync(flight, body, encrypt, flight.Cancellation).ConfigureAwait(false);
+        }
+
+        if (body is TreeDisconnectRequest)
+        {
+            var treeId = flight.Call.Header.TreeId;
+            await EndPipesAsync(pipe => pipe.TreeId == treeId).ConfigureAwait(false);
+        }
+
+        InterceptedPipe? pipe;
+        lock (_gate)
+        {
+            pipe = RequestHandles.HandleOf(body) is { } file ? _opens.GetValueOrDefault(file)?.Pipe : null;
+        }
+
+        switch (pipe is null ? null : body)
+        {
+            case CloseRequest:
+                await EndPipesAsync(other => other == pipe).ConfigureAwait(false);
+                break;
+            case WriteRequest write:
+                if (await WritePipeAsync(flight, pipe!, write.Data).ConfigureAwait(false) is { } written)
+                {
+                    return Local(flight, written, new WriteResponse { Count = (uint)write.Data.Length });
+                }
+
+                break;
+            case ReadRequest read:
+                return await ReadPipeAsync(
+                    flight,
+                    pipe!,
+                    body,
+                    encrypt,
+                    read.Length,
+                    static data => new ReadResponse { Data = data }).ConfigureAwait(false);
+            case IoctlRequest { ControlCode: ControlCode.PipeTransceive } ioctl:
+                switch (await WritePipeAsync(flight, pipe!, ioctl.Input).ConfigureAwait(false))
+                {
+                    case { } status when status != NtStatus.Success:
+                        return Local(flight, status, new ErrorResponse());
+
+                    // Without input it only reads, also while nobody has the pipe.
+                    case null when !ioctl.Input.IsEmpty:
+                        break;
+                    default:
+                        return await ReadPipeAsync(
+                            flight,
+                            pipe!,
+                            body,
+                            encrypt,
+                            ioctl.MaxOutputResponse,
+                            data => ResponseTo(ioctl, data)).ConfigureAwait(false);
+                }
+
+                break;
+            case IoctlRequest { ControlCode: ControlCode.PipePeek } ioctl when pipe!.Service is { } service:
+                var (peeked, output) = service.Peek(ioctl.MaxOutputResponse);
+                return Local(flight, peeked, ResponseTo(ioctl, output));
+        }
+
+        return await ForwardAsync(flight, body, encrypt, flight.Cancellation).ConfigureAwait(false);
+
+        static IoctlResponse ResponseTo(IoctlRequest request, ReadOnlyMemory<byte> output) =>
+            new() { ControlCode = request.ControlCode, FileId = request.FileId, Output = output };
+    }
+
+    /// <summary>
+    /// Gives what the client writes to the service of a pipe; null when it is for the server. The first bytes decide.
+    /// </summary>
+    private static async Task<NtStatus?> WritePipeAsync(
+        Flight flight, InterceptedPipe pipe, ReadOnlyMemory<byte> data) => pipe.Decide(data.Span) switch
+        {
+            (PipeState.Broken, _) => NtStatus.PipeBroken,
+            (PipeState.Served, true) => NtStatus.Success,
+            (PipeState.Served, false) =>
+                await pipe.Service!.WriteAsync(data, flight.Cancellation).ConfigureAwait(false),
+            _ => null,
+        };
+
+    /// <summary>
+    /// Reads a message from whoever has the pipe. A read that waits at the server when the pipe is taken is cancelled
+    /// there, and goes to the service.
+    /// </summary>
+    private async Task<RawResponse> ReadPipeAsync(
+        Flight flight,
+        InterceptedPipe pipe,
+        RequestBody body,
+        bool encrypt,
+        uint max,
+        Func<ReadOnlyMemory<byte>, ResponseBody> respond)
+    {
+        switch (pipe.StartRead())
+        {
+            case PipeState.Relayed:
+                return await ForwardAsync(flight, body, encrypt, flight.Cancellation).ConfigureAwait(false);
+            case PipeState.Undecided:
+                try
+                {
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(flight.Cancellation, pipe.Taken);
+                    return await ForwardAsync(flight, body, encrypt, stop.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!flight.IsCancelled && pipe.Taken.IsCancellationRequested)
+                {
+                }
+                finally
+                {
+                    pipe.EndRead();
+                }
+
+                break;
+        }
+
+        if (pipe.Service is not { } service)
+        {
+            return Local(flight, NtStatus.PipeBroken, new ErrorResponse());
+        }
+
+        var (status, data) = await service.ReadAsync(max, () => Commit(flight), flight.Cancellation)
+            .ConfigureAwait(false);
+        return Local(flight, status, respond(data));
+    }
+
+    /// <summary>Makes a request on the server.</summary>
+    private Task<RawResponse> ForwardAsync(
+        Flight flight, RequestBody body, bool encrypt, CancellationToken cancellationToken) =>
+        _upstream.RequestRawAsync(
+            body,
+            flight.Call.Header.TreeId,
+            encrypt,
+            flight.Call.Header.Flags & HeaderFlags.DfsOperations,
+            cancellationToken);
+
+    /// <summary>An answer that is not the server's. Only a success, or a part of a message, has a body.</summary>
+    private static RawResponse Local(Flight flight, NtStatus status, ResponseBody body) => new(
+        new Header { Status = status, TreeId = flight.Call.Header.TreeId },
+        status is NtStatus.Success or NtStatus.BufferOverflow ? body : new ErrorResponse(),
+        false);
+
+    /// <summary>
+    /// The client can no longer cancel the call, whose answer takes a message out of a pipe; false when it did.
+    /// </summary>
+    private bool Commit(Flight flight)
+    {
+        lock (_gate)
+        {
+            flight.IsCommitted = _flights.GetValueOrDefault(flight.Call.Header.MessageId) == flight;
+            return flight.IsCommitted;
+        }
+    }
+
+    /// <summary>Ends the services of pipes, all at once.</summary>
+    private async Task EndPipesAsync(Func<InterceptedPipe, bool> which)
+    {
+        InterceptedPipe[] pipes;
+        lock (_gate)
+        {
+            pipes = [.. _pipes.Where(which)];
+        }
+
+        var grace = _cancellationToken.IsCancellationRequested ? TimeSpan.Zero : ServedPipe.Grace;
+        await Task.WhenAll(pipes.Select(pipe => pipe.EndAsync(grace))).ConfigureAwait(false);
+        lock (_gate)
+        {
+            _pipes.ExceptWith(pipes);
+        }
     }
 
     private void SendInterim(Flight flight)
@@ -503,7 +685,7 @@ internal sealed class TerminatedSession : IDisposable
     }
 
     /// <summary>Follows the trees and opens.</summary>
-    private void Learn(RequestInfo request, RawResponse response)
+    private void Learn(RequestInfo request, RawResponse response, string user)
     {
         switch (request.Command, response.Body)
         {
@@ -512,18 +694,42 @@ internal sealed class TerminatedSession : IDisposable
                     request.SessionId,
                     request.Share ?? "",
                     (connected.ShareFlags & ShareFlags.EncryptData) != 0,
+                    connected,
                     RequestInfo.SaysDfs(connected));
                 break;
             case (Command.TreeDisconnect, _):
                 ForgetTree(request.TreeId);
                 break;
             case (Command.Create, CreateResponse created):
-                _opens[created.FileId] = new Open(request.SessionId, request.TreeId, request.Share, request.Path ?? "");
+                _opens[created.FileId] = new Open(
+                    request.SessionId,
+                    request.TreeId,
+                    request.Share,
+                    request.Path ?? "",
+                    LearnPipe(request, created, user));
                 break;
             case (Command.Close, _) when request.FileId is { } closed:
                 _opens.Remove(closed);
                 break;
         }
+    }
+
+    /// <summary>What was opened, if it is a pipe that the interceptor may take.</summary>
+    private InterceptedPipe? LearnPipe(RequestInfo request, CreateResponse created, string user)
+    {
+        if (_interceptor is null
+            || _trees.GetValueOrDefault(request.TreeId) is not { Response.ShareType: ShareType.Pipe } tree)
+        {
+            return null;
+        }
+
+        var pipe = new InterceptedPipe(
+            request.SessionId,
+            new PipeOpen(request.Path ?? "", user),
+            new LentOpen(request.TreeId, tree.Share, tree.Encrypt, tree.Response, created),
+            _interceptor);
+        _pipes.Add(pipe);
+        return pipe;
     }
 
     /// <summary>Forgets a tree and its opens, which the server closes with it.</summary>
@@ -574,10 +780,12 @@ internal sealed class TerminatedSession : IDisposable
     /// </param>
     /// <param name="Share">The path of the share, as the client gave it.</param>
     /// <param name="Encrypt">Whether the server wants its requests encrypted.</param>
+    /// <param name="Response">What the server answered.</param>
     /// <param name="IsDfs">Whether the server said that the share is a DFS one.</param>
-    private sealed record Tree(ulong SessionId, string Share, bool Encrypt, bool IsDfs);
+    private sealed record Tree(
+        ulong SessionId, string Share, bool Encrypt, TreeConnectResponse Response, bool IsDfs);
 
-    private sealed record Open(ulong SessionId, uint TreeId, string? Share, string Path);
+    private sealed record Open(ulong SessionId, uint TreeId, string? Share, string Path, InterceptedPipe? Pipe);
 
     /// <summary>The final response to a call.</summary>
     private sealed record Outcome(NtStatus Status, uint? TreeId, ResponseBody Body)
@@ -598,6 +806,11 @@ internal sealed class TerminatedSession : IDisposable
 
         /// <summary>That of the interim response, once it was sent.</summary>
         public ulong? AsyncId { get; set; }
+
+        /// <summary>
+        /// It has a message of a pipe that nobody else gets: too late for the client to cancel it.
+        /// </summary>
+        public bool IsCommitted { get; set; }
 
         public CancellationToken Cancellation => _cancellation.Token;
 

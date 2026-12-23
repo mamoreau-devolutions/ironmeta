@@ -254,7 +254,7 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         await FinishAsync(client);
     }
 
-    private static async Task<RawClient> ConnectAsync(
+    internal static async Task<RawClient> ConnectAsync(
         ProxyFixture fixture, Func<SmbClientOptions, SmbClientOptions>? customize = null)
     {
         var options = fixture.Server.Options;
@@ -265,16 +265,16 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
     }
 
     /// <summary>Connects to the share <c>data</c>; returns the tree id.</summary>
-    private static async Task<uint> ConnectTreeAsync(RawClient client)
+    internal static async Task<uint> ConnectTreeAsync(RawClient client, string share = "data")
     {
-        var body = new TreeConnectRequest { Path = @"\\localhost\data" };
+        var body = new TreeConnectRequest { Path = $@"\\localhost\{share}" };
         await client.SendEncryptedAsync((client.NextHeader(), body));
         var response = (await FinalsAsync(client, 1))[0];
         Assert.Equal(NtStatus.Success, response.Header.Status);
         return response.Header.TreeId;
     }
 
-    private static (Header Header, RequestBody Body) On(
+    internal static (Header Header, RequestBody Body) On(
         RawClient client, uint tree, RequestBody body, bool related = false)
     {
         var header = client.NextHeader();
@@ -283,7 +283,7 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         return (header, body);
     }
 
-    private static ReadRequest Read(FileId file, ulong offset) =>
+    internal static ReadRequest Read(FileId file, ulong offset) =>
         new() { FileId = file, Offset = offset, Length = 100 };
 
     /// <summary>
@@ -316,7 +316,7 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
     }
 
     /// <summary>The next final responses, by message id.</summary>
-    private static async Task<List<ResponseMessage>> FinalsAsync(RawClient client, int count)
+    internal static async Task<List<ResponseMessage>> FinalsAsync(RawClient client, int count)
     {
         var responses = new List<ResponseMessage>();
         while (responses.Count < count)

@@ -63,20 +63,28 @@ internal sealed class ProxyFixture : IAsyncDisposable
     }
 
     /// <summary>
-    /// A proxy that terminates: clients authenticate as its user, and it as that of the server, encrypting.
+    /// A proxy that terminates: clients authenticate as its user, and it as that of the server, encrypting unless
+    /// <paramref name="customize"/> says otherwise.
     /// </summary>
     public static ProxyFixture Terminate(
         IRequestFilter filter,
         InboundOptions? inbound = null,
         TestServer? server = null,
-        Func<IRequestSession, IRequestSession>? wrap = null)
+        Func<IRequestSession, IRequestSession>? wrap = null,
+        Func<SmbSession, IPipeInterceptor>? pipes = null,
+        Func<SmbClientOptions, SmbClientOptions>? customize = null,
+        CancellationToken cancellationToken = default)
     {
         var fixture = Start(null, server);
         fixture.Proxying = fixture.AcceptAsync(async client =>
         {
             var upstream = await fixture.Server.AuthenticateAsync(
-                options => options with { Encryption = EncryptionMode.Required });
-            await SmbProxy.TerminateAsync(client, wrap?.Invoke(upstream) ?? upstream, inbound ?? Inbound, filter);
+                customize ?? (options => options with { Encryption = EncryptionMode.Required }));
+            var session = wrap?.Invoke(upstream) ?? upstream;
+            await (pipes is null
+                ? SmbProxy.TerminateAsync(client, session, inbound ?? Inbound, filter, cancellationToken)
+                : SmbProxy.TerminateAsync(
+                    client, session, inbound ?? Inbound, filter, pipes(upstream), cancellationToken));
         });
         return fixture;
     }

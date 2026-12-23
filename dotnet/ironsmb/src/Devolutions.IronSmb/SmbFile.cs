@@ -30,7 +30,7 @@ internal sealed record Binding(SmbTree Tree, FileId FileId, OpenRecord? Record, 
 }
 
 /// <summary>The state of an open, shared by its <see cref="SmbFile"/> and the tree that may reclaim it.</summary>
-internal sealed class OpenHandle(Binding binding)
+internal sealed class OpenHandle(Binding binding, bool isLent = false)
 {
     private readonly object _lock = new();
     private Binding _binding = binding;
@@ -58,12 +58,14 @@ internal sealed class OpenHandle(Binding binding)
         }
     }
 
-    /// <summary>Returns false when it was closed before.</summary>
+    /// <summary>
+    /// Returns false when it was closed before, or is lent: then someone else closes it on the server.
+    /// </summary>
     public bool TryClose()
     {
         lock (_lock)
         {
-            var open = !_closed;
+            var open = !_closed && !isLent;
             _closed = true;
             return open;
         }
