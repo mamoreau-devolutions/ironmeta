@@ -35,6 +35,7 @@ use ironmsrpc_ndr::{ConformantVaryingArray, NdrDecoder, NdrEncoder, WideString};
 use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, DcomStats};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, SspiAuthenticator};
+use ironmsrpc_tokio::{ByteStream, Connecting, Connector};
 use ironwmi_pdu::{
     Bstr, CLSID_WBEM_BACKUP_RESTORE, CLSID_WBEM_LEVEL1_LOGIN, IID_IENUM_WBEM_CLASS_OBJECT, IID_IWBEM_BACKUP_RESTORE,
     IID_IWBEM_BACKUP_RESTORE_EX, IID_IWBEM_CALL_RESULT, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN,
@@ -81,6 +82,7 @@ fn bad<E>(_: E) -> u32 {
 /// port instead of 135.
 pub struct WmiDcomServer {
     address: SocketAddr,
+    server: Server,
     dcom: Arc<DcomServer>,
     repository: Arc<Mutex<Repository>>,
     admin: Arc<Mutex<Admin>>,
@@ -112,12 +114,12 @@ impl WmiDcomServer {
             .collect();
         let authenticator = SspiAuthenticator::new(config.computer_name.clone(), users);
         let connection = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-        let (address, task) = Server::new(ironmsrpc_server::Services::new(dcom.services()), connection)
-            .spawn_local()
-            .await?;
+        let server = Server::new(ironmsrpc_server::Services::new(dcom.services()), connection);
+        let (address, task) = server.clone().spawn_local().await?;
         dcom.set_endpoint("127.0.0.1", address.port());
         Ok(Self {
             address,
+            server,
             dcom,
             repository,
             admin,
@@ -128,6 +130,12 @@ impl WmiDcomServer {
     /// The address of the resolver and of the object exporter.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Connects clients to this server in memory, whatever the host and the port, with
+    /// [`DcomClient::with_connector`](ironmsrpc_tokio::dcom::DcomClient::with_connector).
+    pub fn connector(&self) -> Arc<dyn Connector> {
+        Arc::new(InMemory(self.server.clone()))
     }
 
     /// The repository, to change while clients are connected (add instances, raise events).
@@ -161,6 +169,27 @@ impl WmiDcomServer {
         let mut files: Vec<String> = lock_admin(&self.admin).backups.keys().cloned().collect();
         files.sort();
         files
+    }
+}
+
+/// What fits in an in-memory connection that is not read, in octets.
+const IN_MEMORY_BUFFER: usize = 64 * 1024;
+
+/// See [`WmiDcomServer::connector`].
+struct InMemory(Server);
+
+impl Connector for InMemory {
+    fn connect<'a>(&'a self, _host: &'a str, _port: u16) -> Connecting<'a> {
+        let (client, stream) = tokio::io::duplex(IN_MEMORY_BUFFER);
+        let server = self.0.clone();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                if let Err(error) = server.serve_stream(stream).await {
+                    tracing::debug!(%error, "in-memory connection failed");
+                }
+            });
+            Ok(Box::new(client) as Box<dyn ByteStream>)
+        })
     }
 }
 

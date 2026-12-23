@@ -108,7 +108,7 @@ fn credentials(password: &str) -> Credentials {
 async fn connect(server: &WmiDcomServer, namespace: &str) -> ironwmi_tokio::Result<WmiClient> {
     let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!"))
         .with_spn("host/testserver")
-        .with_resolver_port(server.address().port());
+        .with_connector(server.connector());
     WmiClient::connect_with(dcom, Login::new(namespace)).await
 }
 
@@ -116,6 +116,20 @@ async fn server() -> WmiDcomServer {
     WmiDcomServer::start(ServerConfig::with_user("alice", "s3cret!"), repository())
         .await
         .expect("server")
+}
+
+/// The other tests are in memory, but for the connections to sinks, which the server opens.
+#[tokio::test]
+async fn over_tcp() {
+    let server = server().await;
+    let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!"))
+        .with_spn("host/testserver")
+        .with_resolver_port(server.address().port());
+    let client = WmiClient::connect_with(dcom, Login::new(NAMESPACE))
+        .await
+        .expect("login");
+    assert_eq!(client.instances("Win32_Process").await.expect("instances").len(), 25);
+    client.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -206,6 +220,17 @@ async fn methods_instances_and_namespaces() {
         .expect("Create")
         .expect("output");
     assert_eq!(output.get("ProcessId"), Some(&CimValue::Uint32(4242)));
+    // Full paths, whose server can have dots.
+    for server in [".", "server.example.com", "192.0.2.1"] {
+        let path = format!("\\\\{server}\\{NAMESPACE}:Win32_Process.Handle=\"1003\"");
+        let output = client
+            .call_method(&path, "GetOwner", [])
+            .await
+            .unwrap_or_else(|error| panic!("{path}: {error}"))
+            .expect("output");
+        assert_eq!(output.get("User"), Some(&CimValue::String("owner-of-p3.exe".into())));
+    }
+    client.call_method(" ", "GetOwner", []).await.expect_err("no class");
     let error = client
         .exec_method("Win32_Process", "Terminate", None)
         .await
@@ -402,7 +427,7 @@ async fn wrong_password() {
     let server = server().await;
     let dcom = DcomClient::new("127.0.0.1", credentials("wrong"))
         .with_spn("host/testserver")
-        .with_resolver_port(server.address().port());
+        .with_connector(server.connector());
     WmiClient::connect_with(dcom, Login::new(NAMESPACE))
         .await
         .expect_err("refused");
@@ -1002,7 +1027,7 @@ async fn client_info_backup_and_restore() {
     let dcom = || {
         DcomClient::new("127.0.0.1", credentials("s3cret!"))
             .with_spn("host/testserver")
-            .with_resolver_port(server.address().port())
+            .with_connector(server.connector())
     };
     let client = WmiClient::connect_with(dcom(), Login::new(NAMESPACE).with_client_info("WORKSTATION", 4242))
         .await
@@ -1093,7 +1118,7 @@ async fn level1_login_reserved_methods() {
     let server = server().await;
     let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!"))
         .with_spn("host/testserver")
-        .with_resolver_port(server.address().port());
+        .with_connector(server.connector());
     let login = dcom
         .activate(CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_LEVEL1_LOGIN)
         .await
@@ -1248,7 +1273,7 @@ async fn backups_are_bounded() {
     let admin = WmiBackupRestore::connect_with(
         DcomClient::new("127.0.0.1", credentials("s3cret!"))
             .with_spn("host/testserver")
-            .with_resolver_port(server.address().port()),
+            .with_connector(server.connector()),
     )
     .await
     .expect("WbemBackupRestore");

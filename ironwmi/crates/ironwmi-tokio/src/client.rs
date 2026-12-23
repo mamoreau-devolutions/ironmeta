@@ -11,7 +11,7 @@ use ironwmi_connector::{ClassEnum, DeleteClass, EnumeratorControl, NotificationQ
 use ironwmi_pdu::{
     CLSID_WBEM_LEVEL1_LOGIN, IID_IWBEM_FETCH_SMART_ENUM, IID_IWBEM_LEVEL1_LOGIN, WbemContext, WbemStatus,
 };
-use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType};
+use ironwmi_wmio::{CimValue, ClassType, Encoding, EncodingUnit, InstanceType, path_class};
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -439,13 +439,8 @@ impl WmiClient {
         method: &str,
         args: impl IntoIterator<Item = (&'a str, CimValue)>,
     ) -> Result<Option<InstanceType>> {
-        let class_name = path
-            .split(['.', '='])
-            .next()
-            .unwrap_or(path)
-            .rsplit(':')
-            .next()
-            .unwrap_or(path);
+        let class_name = path_class(path)
+            .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol(format!("{path} names no class"))))?;
         let key = class_name.to_lowercase();
         let cached = self.classes.lock().ok().and_then(|classes| classes.get(&key).cloned());
         let class = match cached {

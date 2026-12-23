@@ -57,8 +57,8 @@ ironmsrpc-dcom = { workspace = true, optional = true }
 ironmsrpc-ndr = { workspace = true, optional = true }
 ironmsrpc-pdu = { workspace = true, optional = true }
 ironmsrpc-server = { workspace = true, optional = true, features = ["tokio"] } # public
-# Calls back the sinks of asynchronous calls (feature `dcom`).
-ironmsrpc-tokio = { workspace = true, optional = true }
+# Calls back the sinks of asynchronous calls, and connects clients in memory (feature `dcom`).
+ironmsrpc-tokio = { workspace = true, optional = true } # public
 ironwmi-pdu = { workspace = true, optional = true }
 ironwmi-wmio = { workspace = true, optional = true } # public
 

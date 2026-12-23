@@ -121,6 +121,18 @@ async fn runtime_agnostic_client() {
         .await
         .expect_err("missing");
     assert_eq!(error.status(), Some(WbemStatus::WBEM_E_NOT_FOUND));
+    // The class of a full path, whose server can have dots.
+    for server in [".", "server.example.com", "192.0.2.1"] {
+        let path = format!("\\\\{server}\\{NAMESPACE}:Win32_OperatingSystem=@");
+        let error = client
+            .call_method(&path, "Reboot", [])
+            .await
+            .expect_err("no such method");
+        assert!(
+            error.to_string().contains("Win32_OperatingSystem has no method Reboot"),
+            "{path}: {error}"
+        );
+    }
     client.close().await.expect("close");
 }
 
