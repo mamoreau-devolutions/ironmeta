@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
@@ -365,7 +366,9 @@ public partial class LiveTests
 
     private static LdapAuthentication Ntlm() => LdapAuthentication.Sasl(Credentials(User, Password));
 
-    private static async Task<LdapAuthentication> KerberosAsync(string kdc)
+    private static async Task<LdapAuthentication> KerberosAsync(
+        string kdc,
+        X509Certificate2Collection? authorities = null)
     {
         await using var client = await LdapClient.ConnectAsync(Options);
         var realm = (await client.ReadRootDseAsync()).KerberosRealm;
@@ -374,6 +377,7 @@ public partial class LiveTests
             Credential = new NetworkCredential(Account, Password, realm),
             Package = SecurityPackage.Kerberos,
             KdcUrl = new Uri(kdc),
+            KdcCertificateAuthorities = authorities,
         });
     }
 

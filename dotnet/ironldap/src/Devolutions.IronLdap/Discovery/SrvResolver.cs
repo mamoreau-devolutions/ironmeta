@@ -4,6 +4,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronLdap;
 
@@ -112,6 +113,8 @@ public sealed class DnsSrvResolver : ISrvResolver
 
     private static IEnumerable<IPEndPoint> SystemServers()
     {
+        // Windows does not tell a user who is only identified.
+        using var process = ProcessUser.Enter();
         var servers = new HashSet<IPEndPoint>();
         foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
         {

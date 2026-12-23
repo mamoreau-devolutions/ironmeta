@@ -100,6 +100,22 @@ public sealed class ImpersonationTests : IDisposable
         Assert.True(user == caller || (!flows && user == process), $"{user} was asked");
     }
 
+    /// <summary>The DNS servers of the system are known to every user; none is asked here, for the time is up.</summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified, false)]
+    [InlineData(WindowsUserKind.Identified, true)]
+    [InlineData(WindowsUserKind.Anonymous, false)]
+    public async Task FindsTheDnsServers(WindowsUserKind kind, bool flows)
+    {
+        RequireWindows();
+        var token = new CancellationToken(canceled: true);
+        var error = await Record.ExceptionAsync(() => RunAsync(
+            kind, flows, () => new DnsSrvResolver().ResolveAsync("_ldap._tcp.example.com", token).AsTask()));
+
+        // The other one is for a machine without any.
+        Assert.True(error is OperationCanceledException or IOException, $"{error}");
+    }
+
     /// <summary>TLS is the process's, but the bind after it is that of the current user, who is the caller.</summary>
     [SkippableTheory]
     [InlineData(WindowsUserKind.Identified, false)]

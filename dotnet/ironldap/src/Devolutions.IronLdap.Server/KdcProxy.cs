@@ -165,7 +165,10 @@ public sealed class KdcProxy(string kdcHost, int kdcPort = 88, SslStreamCertific
     private async Task<byte[]> ForwardAsync(byte[] request, CancellationToken cancellationToken)
     {
         using var client = new TcpClient();
-        await client.ConnectAsync(kdcHost, kdcPort, cancellationToken).ConfigureAwait(false);
+
+        // Windows finds no name for a user who is only identified.
+        await ProcessUser.RunAsync(() => client.ConnectAsync(kdcHost, kdcPort, cancellationToken).AsTask())
+            .ConfigureAwait(false);
         var kdc = client.GetStream();
         await kdc.WriteAsync(request, cancellationToken).ConfigureAwait(false);
         var length = new byte[4];
