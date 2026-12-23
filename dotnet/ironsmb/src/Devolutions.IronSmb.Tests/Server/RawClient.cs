@@ -258,6 +258,19 @@ internal static class Forger
         return frame[..^(count - half)];
     }
 
+    /// <summary>
+    /// A QUERY_INFO response (<c>FileNetworkOpenInformation</c>) whose file is as long as can be.
+    /// </summary>
+    public static byte[] EndlessFile(byte[] frame)
+    {
+        if (IsSuccess(frame, Command.QueryInfo))
+        {
+            frame.AsSpan(Header.Size + 8 + 40, 8).Fill(0xFF);
+        }
+
+        return frame;
+    }
+
     private static bool IsOf(byte[] frame, Command command) =>
         FrameKinds.Detect(frame) == FrameKind.Smb2 && Header.Decode(frame).Command == command;
 

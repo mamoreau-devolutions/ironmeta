@@ -537,6 +537,32 @@ public abstract class SessionTests
     }
 
     /// <summary>
+    /// Nothing is sent in a session once its logoff is: a server ends a connection with an encrypted message for a
+    /// session it does not know, and the other sessions go on.
+    /// </summary>
+    [SkippableFact]
+    public async Task NothingGoesAfterTheLogoff()
+    {
+        await using var server = await StartAsync();
+        var tree = await server.ConnectTreeAsync(o => o with { Encryption = EncryptionMode.Required });
+        await using var held = await tree.OpenAsync("held.bin", ReadWrite);
+        await held.LockAsync(0, 1, exclusive: true);
+        var ending = await tree.Session.Client.AuthenticateAsync(TestServer.Credential);
+        var other = await ending.ConnectTreeAsync(TestServer.Share);
+        var file = await other.OpenAsync("held.bin", ReadWrite);
+        using var givenUp = new CancellationTokenSource();
+        var locking = file.LockAsync(0, 1, exclusive: true, cancellationToken: givenUp.Token);
+        await Task.Delay(100);
+        await ending.LogoffAsync();
+        await givenUp.CancelAsync();
+        await Assert.ThrowsAnyAsync<Exception>(() => locking.WaitAsync(TestServer.Patience));
+        await FailsAsync(NtStatus.UserSessionDeleted, () => file.ReadBlockAsync(0, 1));
+        await file.DisposeAsync();
+        await Task.Delay(100);
+        await held.WriteAsync(0, "still here"u8.ToArray());
+    }
+
+    /// <summary>
     /// The server answers nothing more in a session that ended: what waits there (a watch, a lock) ends with it.
     /// </summary>
     [SkippableTheory]

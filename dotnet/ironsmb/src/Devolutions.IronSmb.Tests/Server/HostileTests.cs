@@ -380,6 +380,29 @@ public abstract class HostileTests
         FileTests.Same(data, await tree.ReadAllBytesAsync("short.bin"));
     }
 
+    // The chunks of a file said to end at the largest offset do not go beyond it.
+    [SkippableFact]
+    public async Task ReadsNearTheLargestOffset()
+    {
+        await using var server = await StartAsync();
+        await File.WriteAllBytesAsync(server.PathOf("small.bin"), new byte[10]);
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
+        await using var file = await tree.OpenAsync("small.bin", SmbOpenOptions.Read);
+        relay.OnResponse = Forger.EndlessFile;
+        Assert.Equal(ulong.MaxValue, (await file.GetMetadataAsync()).Length);
+        try
+        {
+            Assert.Empty(await file.ReadToEndAsync(ulong.MaxValue - 100).WaitAsync(TestServer.Patience));
+        }
+        catch (SmbStatusException)
+        {
+            // The server has nothing there, or refuses the offset.
+        }
+
+        Assert.Equal(10, (await file.ReadBlockAsync(0, 100)).Length);
+    }
+
     // Data that would end beyond the largest offset does not go on at the start of the file.
     [SkippableFact]
     public async Task WritesDoNotWrapAround()

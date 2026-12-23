@@ -233,7 +233,20 @@ public sealed class SmbTree : IAsyncDisposable
 
     /// <summary>Deletes an empty directory.</summary>
     public Task DeleteDirectoryAsync(string path, CancellationToken cancellationToken = default) =>
-        DeleteAsync(path, CreateOptions.DirectoryFile, cancellationToken);
+        WithOpenAsync(
+            path,
+            new SmbOpenOptions
+            {
+                Access = new SmbOpenOptions().Access | AccessMask.Delete,
+                Options = CreateOptions.DirectoryFile,
+            },
+            async file =>
+            {
+                // With the delete-on-close option, Windows says nothing of a directory that is not empty, and keeps it.
+                await file.SetDeleteOnCloseAsync(true, cancellationToken).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken);
 
     /// <summary>Renames or moves a file or directory within the share.</summary>
     public Task RenameAsync(

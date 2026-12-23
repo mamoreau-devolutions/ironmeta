@@ -349,6 +349,11 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
             return;
         }
 
+        foreach (var channel in _channels)
+        {
+            channel.Client.Connection.BeginLogoff(SessionId);
+        }
+
         try
         {
             var channel = NextChannel();

@@ -4,6 +4,7 @@ using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Proxy;
 using Devolutions.IronSmb.Tests.Proxy;
+using Devolutions.IronSmb.Tests.Server;
 using static Devolutions.IronSmb.Tests.Client.FileTests;
 
 namespace Devolutions.IronSmb.Tests.Client;
@@ -45,6 +46,8 @@ public class LiveTests
                         await tree.RenameAsync($"{directory}/a.bin", $"{directory}/c.bin");
                         var names = await ToListAsync(tree.ListAsync(directory));
                         Assert.Equal(["b.bin", "c.bin"], names.Select(e => e.FileName).Order());
+                        await FailsAsync(
+                            NtStatus.DirectoryNotEmpty, () => tree.DeleteDirectoryAsync(directory));
                         await tree.Session.ReauthenticateAsync();
                         Assert.True((await tree.GetVolumeSizeAsync()).TotalBytes > 0);
                     });
@@ -120,6 +123,101 @@ public class LiveTests
                 .WaitAsync(TimeSpan.FromSeconds(20));
             Assert.IsType<CachingBreak.Lease>(
                 await breaks.ReadAsync().AsTask().WaitAsync(TestServer.Patience));
+        });
+
+    /// <summary>Large transfers while requests wait at the server, which grants credits as it likes.</summary>
+    [SkippableFact]
+    public async Task TransfersWhileWatching()
+    {
+        var all = Environment.GetEnvironmentVariable("IRONSMB_TEST_ALL_DIALECTS") == "1";
+        foreach (var dialect in all ? Dialects.All : [Dialect.Smb311])
+        {
+            await WithDirectoryAsync(o => o.WithDialectRange(dialect, dialect), async (tree, directory) =>
+            {
+                await using var first = await tree.WatchAsync(directory, CompletionFilter.Security, recursive: false);
+                await using var second = await tree.WatchAsync(directory, CompletionFilter.Security, recursive: false);
+                await using var third = await tree.WatchAsync(directory, CompletionFilter.Security, recursive: false);
+                var data = TestData.Pattern(20_000_000, 3);
+                async Task TransferAsync(string name)
+                {
+                    await tree.WriteAllBytesAsync($"{directory}/{name}", data);
+                    Same(data, await tree.ReadAllBytesAsync($"{directory}/{name}"));
+                }
+
+                await Task.WhenAll(TransferAsync("a.bin"), TransferAsync("b.bin")).WaitAsync(TestServer.Patience);
+            });
+        }
+    }
+
+    /// <summary>
+    /// Reauthentications over two channels, one of which is then lost with the reauthentication on it.
+    /// </summary>
+    [SkippableFact]
+    public async Task ReauthenticationOverChannels()
+    {
+        var losing = 0;
+        var network = new RelayConnector
+        {
+            OnRequest = frame => Header.Decode(frame).Command != Command.SessionSetup
+                || Interlocked.Exchange(ref losing, 0) == 0,
+        };
+        await WithDirectoryAsync(o => o, async (_, directory) =>
+        {
+            await using var tree = await ConnectAsync(
+                o => o with { Connector = network, Encryption = EncryptionMode.Disabled });
+            var session = tree.Session;
+            Skip.IfNot(session.Client.ConnectionInfo.SupportsMultichannel, "the server does not offer multichannel");
+            var address = (await Dns.GetHostAddressesAsync(Settings().Server, AddressFamily.InterNetwork))[0];
+            await session.AddChannelAsync(new IPEndPoint(address, Settings().Options.Port));
+            var data = TestData.Pattern(3_000_000, 4);
+            foreach (var lost in new[] { false, true })
+            {
+                Volatile.Write(ref losing, lost ? 1 : 0);
+                await session.ReauthenticateAsync();
+                await session.ReauthenticateAsync();
+                Assert.Equal(lost ? 1 : 2, session.ChannelCount);
+                await tree.WriteAllBytesAsync($"{directory}/file.bin", data);
+                Same(data, await tree.ReadAllBytesAsync($"{directory}/file.bin"));
+            }
+
+            await session.LogoffAsync();
+        });
+    }
+
+    /// <summary>
+    /// A watch and a lock that wait in a session end with it, and the other session of the connection goes on.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(EncryptionMode.Disabled)]
+    [InlineData(EncryptionMode.Required)]
+    public async Task LogoffWhileRequestsWait(EncryptionMode encryption) => await WithDirectoryAsync(
+        o => o with { Encryption = encryption },
+        async (tree, directory) =>
+        {
+            var (_, _, share, user, password) = Settings();
+            var path = $"{directory}/locked.bin";
+            var options = SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite);
+            await using var held = await tree.OpenAsync(path, options);
+            await held.LockAsync(0, 1, exclusive: true);
+
+            var ending = await tree.Session.Client.AuthenticateAsync(new SmbCredential(user, password));
+            var other = await ending.ConnectTreeAsync(share);
+            var watcher = await other.WatchAsync(directory, CompletionFilter.FileName, recursive: false);
+            var file = await other.OpenAsync(path, options);
+            var watching = watcher.ReadAsync();
+            var locking = file.LockAsync(0, 1, exclusive: true);
+            await Task.Delay(500);
+            Assert.False(watching.IsCompleted || locking.IsCompleted);
+            await ending.LogoffAsync();
+            await Assert.ThrowsAsync<SmbStatusException>(() => watching.WaitAsync(TestServer.Patience));
+            await Assert.ThrowsAsync<SmbStatusException>(() => locking.WaitAsync(TestServer.Patience));
+
+            await file.DisposeAsync();
+            await watcher.DisposeAsync();
+
+            // Whatever the server still sends for them comes by now.
+            await Task.Delay(500);
+            await held.WriteAsync(0, "still here"u8.ToArray());
         });
 
     [SkippableFact]

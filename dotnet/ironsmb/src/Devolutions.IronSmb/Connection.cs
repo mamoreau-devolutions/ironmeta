@@ -133,6 +133,9 @@ internal sealed class Connection
     private readonly object _lock = new();
     private readonly Dictionary<ulong, Pending> _pending = [];
     private readonly Dictionary<ulong, SessionCrypto> _sessions = [];
+
+    /// <summary>The sessions being logged off.</summary>
+    private readonly HashSet<ulong> _ending = [];
     private readonly HashSet<Deadline> _deadlines = [];
 
     /// <summary>CANCELs of abandoned requests, written before the next request.</summary>
@@ -210,6 +213,15 @@ internal sealed class Connection
         }
     }
 
+    /// <summary>Tells that a LOGOFF is about to be sent: nothing more goes in the session.</summary>
+    public void BeginLogoff(ulong sessionId)
+    {
+        lock (_lock)
+        {
+            _ending.Add(sessionId);
+        }
+    }
+
     /// <summary>
     /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     /// Returns whether answers, which need the keys of the session, may still come.
@@ -220,6 +232,7 @@ internal sealed class Connection
         lock (_lock)
         {
             _sessions.Remove(sessionId);
+            _ending.Remove(sessionId);
             waiting = [.. _pending.Values.Where(pending => pending.SessionId == sessionId)];
         }
 
@@ -451,6 +464,15 @@ internal sealed class Connection
     }
 
     /// <summary>
+    /// Whether a request may still go in a session. After its logoff, or its failed reauthentication, a server ends the
+    /// connection, which has other sessions to serve, with an encrypted message for a session it does not know. The
+    /// caller holds the lock.
+    /// </summary>
+    private bool Accepts(ulong sessionId, Command command) => sessionId == 0
+        || command is Command.SessionSetup or Command.Logoff
+        || (_sessions.ContainsKey(sessionId) && !_ending.Contains(sessionId));
+
+    /// <summary>
     /// Takes the credits and the message ids of a request, when there are enough. The caller holds the writer lock.
     /// Otherwise, <paramref name="change"/> completes when there may be.
     /// </summary>
@@ -464,6 +486,11 @@ internal sealed class Connection
         lock (_lock)
         {
             ThrowIfClosed();
+            if (!Accepts(request.SessionId, request.Body.Command))
+            {
+                throw new SmbStatusException(request.Body.Command, NtStatus.UserSessionDeleted);
+            }
+
             pending = null;
             creditRequest = 0;
             change = _change.Task;
@@ -628,7 +655,9 @@ internal sealed class Connection
             {
                 foreach (var pending in _cancels)
                 {
-                    if (pending.Answered)
+                    // One that waited in a session that ended, ended with it.
+                    if (pending.Answered || pending.Command == Command.Logoff
+                        || !Accepts(pending.SessionId, pending.Command))
                     {
                         continue;
                     }
