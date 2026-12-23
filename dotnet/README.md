@@ -45,6 +45,18 @@ dotnet format ironsql/Devolutions.IronSql.slnx --verify-no-changes
 There is no solution of everything, because several sessions work here at once: CI builds and tests each
 `*/*.slnx` in turn.
 
+## Certificates of TLS servers on Windows
+
+The TLS of Windows cannot use a private key that is only in memory, so servers and proxies get their certificate from a
+PKCS#12 file (PFX) that .NET imports. By default the key then goes to a file that Windows protects with what the user
+logged on with. While a program imports one, nothing else should log the same account on with other credentials for the
+network (`runas /netonly`, or `LogonUser` with `LOGON32_LOGON_NEW_CREDENTIALS`): the new key may become unreadable, often
+for good, and the handshakes of the server then fail with "The credentials supplied to the package were not recognized".
+Importing the file again gives a new key. Import certificates once, as the program starts, rather than for each connection.
+In our tests, keys that were there before such a logon stayed usable. A service that cannot rule this out can use a
+certificate from the store of the machine, or import with `X509KeyStorageFlags.MachineKeySet`, which takes an
+administrator: such keys do not depend on the logon of a user.
+
 [PORTING.md](PORTING.md) has the rules of the port.
 
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
