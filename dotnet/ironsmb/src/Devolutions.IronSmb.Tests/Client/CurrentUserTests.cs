@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
@@ -17,11 +18,13 @@ namespace Devolutions.IronSmb.Tests.Client;
 [SupportedOSPlatform("windows")]
 public class CurrentUserTests
 {
+    static CurrentUserTests() => LoadAssemblies();
+
     /// <summary>
     /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
     /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
     /// </summary>
-    static CurrentUserTests()
+    internal static void LoadAssemblies()
     {
         var names = new HashSet<string>();
         var assemblies = new Stack<Assembly>([typeof(CurrentUserTests).Assembly]);
@@ -77,6 +80,26 @@ public class CurrentUserTests
         Assert.NotSame(own.Tree.Session, theirs.Tree.Session);
         Assert.Same(own.Tree.Session, (await resolver.ResolveAsync(path)).Tree.Session);
         Assert.Equal([Users.Own, Users.Anonymous], users.Seen);
+    }
+
+    /// <summary>Whom the thread may only identify gets no session that the same user opened with all their rights.</summary>
+    [SkippableFact]
+    public async Task AResolverTellsWhoIsOnlyIdentified()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has a current user");
+        await using var server = LocalServer.Start();
+        var users = new Users();
+        await using var resolver = new DfsResolver(
+            SmbCredential.CurrentUser, users.Record(server.Options with { Host = null }));
+        var path = $@"\\localhost\{TestServer.Share}\a.txt";
+        var own = await resolver.ResolveAsync(path);
+        async Task<SmbSession> ResolveAsync() => (await resolver.ResolveAsync(path)).Tree.Session;
+        var identified = await WindowsUser.RunAsync(WindowsUserKind.Identified, true, ResolveAsync);
+        Assert.NotSame(own.Tree.Session, identified);
+        Assert.Same(identified, await WindowsUser.RunAsync(WindowsUserKind.Identified, true, ResolveAsync));
+        Assert.Same(own.Tree.Session, await ResolveAsync());
+        Assert.Equal(
+            [false, true], users.Identities.Select(i => i.Level == TokenImpersonationLevel.Identification));
     }
 
     [SkippableFact]
@@ -152,12 +175,14 @@ public class CurrentUserTests
     private static extern bool OpenThreadToken(nint thread, uint access, bool asSelf, out SafeAccessTokenHandle token);
 
     /// <summary>Remembers who asks for the credentials of the current user, and authenticates with others.</summary>
-    private sealed class Users : ISecurityContextFactory
+    internal sealed class Users : ISecurityContextFactory
     {
         public const string Own = "own";
         public const string Anonymous = "anonymous";
 
         public List<string> Seen { get; } = [];
+
+        public List<(string? User, TokenImpersonationLevel Level)> Identities { get; } = [];
 
         public SmbClientOptions Record(SmbClientOptions options) =>
             options with { SecurityContextFactory = this };
@@ -167,6 +192,7 @@ public class CurrentUserTests
             Assert.True(options.UseCurrentUser);
             using var identity = WindowsIdentity.GetCurrent();
             Seen.Add(identity.IsAnonymous ? Anonymous : Own);
+            Identities.Add(WindowsUser.Current);
             return new AsProcess(new ClientSecurityOptions
             {
                 Package = SecurityPackage.Ntlm,

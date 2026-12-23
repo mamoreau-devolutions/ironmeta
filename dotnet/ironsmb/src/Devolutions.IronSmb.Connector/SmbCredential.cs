@@ -1,5 +1,7 @@
 using System.Net;
+using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronSmb.Connector;
@@ -87,13 +89,26 @@ public sealed record SmbCredential
     public CapturedUser? CapturedUser { get; private init; }
 
     /// <summary>
+    /// Whether <see cref="WithCapturedUser"/> captured a user whom the thread could only identify: they may do less than
+    /// the same user otherwise, and <see cref="CapturedUser"/> does not tell the two apart.
+    /// </summary>
+    public bool IsOnlyIdentified { get; private init; }
+
+    /// <summary>
     /// When this is <see cref="CurrentUser"/>, the same for the user of the calling thread from now on, on any thread;
     /// itself otherwise, or when this was done already. The clients do this for a session.
     /// </summary>
     public SmbCredential WithCapturedUser() =>
         OperatingSystem.IsWindows() && Credential is null && !IsAnonymous && CapturedUser is null
-            ? this with { CapturedUser = CapturedUser.Capture() }
+            ? this with { CapturedUser = CapturedUser.Capture(), IsOnlyIdentified = IsThreadOnlyIdentified() }
             : this;
+
+    [SupportedOSPlatform("windows")]
+    private static bool IsThreadOnlyIdentified()
+    {
+        using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+        return identity.ImpersonationLevel == TokenImpersonationLevel.Identification;
+    }
 
     /// <summary>The security context of a new authentication to <paramref name="serverName"/>.</summary>
     internal ISecurityContext CreateContext(string serverName, ISecurityContextFactory factory)

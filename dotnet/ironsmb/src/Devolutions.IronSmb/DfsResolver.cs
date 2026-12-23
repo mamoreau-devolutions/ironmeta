@@ -28,7 +28,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
     /// <summary>
     /// Two servers may have the same name and different ports, and the current user may not always be the same.
     /// </summary>
-    private readonly Dictionary<(string Server, int Port, CapturedUser? User), SmbSession> _sessions = [];
+    private readonly Dictionary<(string Server, int Port, CapturedUser? User, bool IsOnlyIdentified), SmbSession> _sessions = [];
 
     /// <summary>
     /// DomainCache ([MS-DFSC] 3.1.1): the domain controllers of a first path component that is a domain name, null for
@@ -195,7 +195,7 @@ public sealed class DfsResolver : IAsyncDisposable, IDisposable
         string server, int? port, SmbCredential credential, CancellationToken cancellationToken)
     {
         var options = port is { } value ? _options with { Port = value } : _options;
-        var key = (server.ToUpperInvariant(), options.Port, credential.CapturedUser);
+        var key = (server.ToUpperInvariant(), options.Port, credential.CapturedUser, credential.IsOnlyIdentified);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

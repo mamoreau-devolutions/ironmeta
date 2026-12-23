@@ -4,6 +4,8 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Server;
@@ -18,6 +20,8 @@ namespace Devolutions.IronSmb.Tests.Client;
 public sealed class QuicTests : IDisposable
 {
     private readonly X509Certificate2 _certificate = Certificate("localhost");
+
+    static QuicTests() => CurrentUserTests.LoadAssemblies();
 
     public void Dispose() => _certificate.Dispose();
 
@@ -144,6 +148,74 @@ public sealed class QuicTests : IDisposable
             () => stream.ReadAsync(new byte[1]).AsTask().WaitAsync(TestServer.Patience));
     }
 
+    /// <summary>
+    /// An application that impersonates a Windows user, on its thread only or wherever it goes on, to whom Windows
+    /// refuses TLS. The application's callback has never been theirs.
+    /// </summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified, false)]
+    [InlineData(WindowsUserKind.Identified, true)]
+    [InlineData(WindowsUserKind.Anonymous, false)]
+    [InlineData(WindowsUserKind.LoggedOn, false)]
+    [InlineData(WindowsUserKind.LoggedOn, true)]
+    public async Task ConnectsWhileImpersonating(WindowsUserKind kind, bool flows)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows impersonates");
+        await using var server = await StartAsync();
+        var process = WindowsUser.Current;
+        var asked = new List<(string?, TokenImpersonationLevel)>();
+        var connector = Trusting((_, _, _, errors) =>
+        {
+            asked.Add(WindowsUser.Current);
+            return errors == SslPolicyErrors.None;
+        });
+        var tree = await WindowsUser.RunAsync(kind, flows, () => server.ConnectTreeAsync(connector));
+        await tree.WriteAllBytesAsync("over.txt", "over QUIC"u8.ToArray());
+        Assert.Equal([process], asked);
+
+        // The certificate is checked for them too.
+        using var other = Certificate("localhost");
+        await Assert.ThrowsAsync<AuthenticationException>(
+            () => WindowsUser.RunAsync(kind, flows, () => server.ConnectAsync(Trusting(other))));
+    }
+
+    /// <summary>The connection is the process's, the session is not.</summary>
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified)]
+    [InlineData(WindowsUserKind.LoggedOn)]
+    public async Task SessionsAreOfTheUserWhoConnects(WindowsUserKind kind)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows impersonates");
+        await using var server = await StartAsync();
+        var users = new CurrentUserTests.Users();
+        (string?, TokenImpersonationLevel) caller = default;
+        var session = await WindowsUser.RunAsync(kind, true, async () =>
+        {
+            caller = WindowsUser.Current;
+            var client = await server.ConnectAsync(Trusting(), users.Record);
+            return await client.AuthenticateAsync(SmbCredential.CurrentUser);
+        });
+        await session.ReauthenticateAsync();
+        await session.AddChannelAsync(new IPEndPoint(IPAddress.Loopback, server.Port));
+        Assert.Equal([caller, caller, caller], users.Identities);
+    }
+
+    [SkippableTheory]
+    [InlineData(WindowsUserKind.Identified, false)]
+    [InlineData(WindowsUserKind.Identified, true)]
+    [InlineData(WindowsUserKind.Anonymous, false)]
+    [InlineData(WindowsUserKind.LoggedOn, true)]
+    public async Task ListensWhileImpersonating(WindowsUserKind kind, bool flows)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows impersonates");
+        Skip.IfNot(SmbQuicConnector.IsSupported, "no QUIC here");
+        var tls = new SslServerAuthenticationOptions { ServerCertificate = _certificate };
+        var listener = await WindowsUser.RunAsync(
+            kind, flows, () => SmbServer.ListenQuicAsync(new IPEndPoint(IPAddress.Loopback, 0), tls).AsTask());
+        await using var server = new QuicServer(LocalServer.Start(), listener);
+        await server.ConnectTreeAsync(Trusting());
+    }
+
     /// <summary>With the Rust server, whose TLS and QUIC are others.</summary>
     [SkippableTheory]
     [InlineData(false)]
@@ -202,6 +274,12 @@ public sealed class QuicTests : IDisposable
         return X509CertificateLoader.LoadPkcs12(
             certificate.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable);
     }
+
+    private SmbQuicConnector Trusting(RemoteCertificateValidationCallback callback) => new()
+    {
+        CertificateChainPolicy = Trusting().CertificateChainPolicy,
+        CertificateValidationCallback = callback,
+    };
 
     /// <summary>A connector that trusts one certificate, that of the server unless told otherwise.</summary>
     private SmbQuicConnector Trusting(

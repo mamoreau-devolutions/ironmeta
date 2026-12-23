@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 
 namespace Devolutions.IronSmb;
@@ -30,7 +31,10 @@ public sealed class SmbQuicConnector : IStreamConnector
     /// <summary>Whether this system has QUIC (MsQuic, with TLS 1.3).</summary>
     public static bool IsSupported => QuicConnection.IsSupported;
 
-    /// <summary>Decides on the server's certificate; the system does when null.</summary>
+    /// <summary>
+    /// Decides on the server's certificate; the system does when null. It runs on another thread, as the process:
+    /// whoever the thread that connects impersonates.
+    /// </summary>
     public RemoteCertificateValidationCallback? CertificateValidationCallback { get; init; }
 
     /// <summary>How the system checks the server's certificate: its own trusted roots, for instance.</summary>
@@ -38,7 +42,7 @@ public sealed class SmbQuicConnector : IStreamConnector
 
     /// <summary>
     /// The certificate to present, with its chain and private key, to a server that asks for one (client access
-    /// control).
+    /// control). The Windows user of the thread that connects must be able to use its key.
     /// </summary>
     public SslStreamCertificateContext? ClientCertificate { get; init; }
 
@@ -66,25 +70,28 @@ public sealed class SmbQuicConnector : IStreamConnector
             throw new PlatformNotSupportedException("this system has no QUIC: MsQuic is missing or too old");
         }
 
-        var connection = await QuicConnection.ConnectAsync(
-            new QuicClientConnectionOptions
+        var options = new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = IPAddress.TryParse(host, out var address)
+                ? new IPEndPoint(address, port)
+                : new DnsEndPoint(host, port),
+            DefaultCloseErrorCode = 0,
+            DefaultStreamErrorCode = 0,
+            KeepAliveInterval = s_keepAlive,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
             {
-                RemoteEndPoint = IPAddress.TryParse(host, out var address)
-                    ? new IPEndPoint(address, port)
-                    : new DnsEndPoint(host, port),
-                DefaultCloseErrorCode = 0,
-                DefaultStreamErrorCode = 0,
-                KeepAliveInterval = s_keepAlive,
-                ClientAuthenticationOptions = new SslClientAuthenticationOptions
-                {
-                    ApplicationProtocols = [SmbQuic.ApplicationProtocol],
-                    TargetHost = serverName,
-                    RemoteCertificateValidationCallback = CertificateValidationCallback,
-                    CertificateChainPolicy = CertificateChainPolicy,
-                    ClientCertificateContext = ClientCertificate,
-                },
+                ApplicationProtocols = [SmbQuic.ApplicationProtocol],
+                TargetHost = serverName,
+                RemoteCertificateValidationCallback = CertificateValidationCallback,
+                CertificateChainPolicy = CertificateChainPolicy,
+                ClientCertificateContext = ClientCertificate,
             },
-            cancellationToken).ConfigureAwait(false);
+        };
+
+        // Windows refuses TLS to a user whom the thread may only identify. Only they may have the key of a certificate.
+        var connection = await (ClientCertificate is null
+            ? ProcessUser.RunAsync(() => QuicConnection.ConnectAsync(options, cancellationToken).AsTask())
+            : QuicConnection.ConnectAsync(options, cancellationToken).AsTask()).ConfigureAwait(false);
         try
         {
             var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken)

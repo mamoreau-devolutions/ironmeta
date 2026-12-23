@@ -4,6 +4,7 @@ using System.Net.Quic;
 using System.Net.Security;
 using System.Runtime.Versioning;
 using System.Security.Authentication;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 
 namespace Devolutions.IronSmb.Server;
@@ -34,14 +35,16 @@ public sealed partial class SmbServer
             MaxInboundUnidirectionalStreams = 0,
             ServerAuthenticationOptions = tls,
         };
-        return QuicListener.ListenAsync(
-            new QuicListenerOptions
-            {
-                ListenEndPoint = address,
-                ApplicationProtocols = [SmbQuic.ApplicationProtocol],
-                ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(options),
-            },
-            cancellationToken);
+        var listening = new QuicListenerOptions
+        {
+            ListenEndPoint = address,
+            ApplicationProtocols = [SmbQuic.ApplicationProtocol],
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(options),
+        };
+
+        // Windows may refuse it to a user whom the thread impersonates.
+        return new ValueTask<QuicListener>(
+            ProcessUser.RunAsync(() => QuicListener.ListenAsync(listening, cancellationToken).AsTask()));
     }
 
     /// <summary>

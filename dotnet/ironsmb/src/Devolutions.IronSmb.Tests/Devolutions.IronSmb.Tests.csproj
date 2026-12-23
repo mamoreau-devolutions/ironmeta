@@ -20,6 +20,13 @@
     <Compile Include="../../../common/src/Devolutions.IronMeta.Security/KerberosSignature.cs" LinkBase="Server" />
     <Compile Include="../../../common/src/Devolutions.IronMeta.Security/AccountName.cs" LinkBase="Server" />
   </ItemGroup>
+  <!-- Each QUIC connection loads its credentials: otherwise, only the first one of the process tells whose they are. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Net.Quic.DisableConfigurationCache" Value="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../../common/src/Devolutions.IronMeta.Common.Tests/WindowsUser.cs" LinkBase="Client" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Devolutions.IronSmb/Devolutions.IronSmb.csproj" />
     <ProjectReference Include="../Devolutions.IronSmb.Cli/Devolutions.IronSmb.Cli.csproj" />
