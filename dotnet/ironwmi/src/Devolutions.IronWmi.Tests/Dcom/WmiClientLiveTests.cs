@@ -62,6 +62,35 @@ public class WmiClientLiveTests
         Assert.Equal("Win32_OperatingSystem=@", os.RelativePath());
     }
 
+    /// <summary>Reads only: a test does not restart a server that others use.</summary>
+    [SkippableFact]
+    public async Task Registry()
+    {
+        const RegistryHive Hive = RegistryHive.LocalMachine;
+        const string Windows = @"SOFTWARE\Microsoft\Windows\CurrentVersion";
+        await using var client = await WmiClient.ConnectAsync(Options());
+        var registry = client.OpenRegistry();
+        Assert.Contains("Windows NT", await registry.GetKeysAsync(Hive, @"SOFTWARE\Microsoft"));
+        var values = (await registry.GetValuesAsync(Hive, @"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+            .ToDictionary(v => v.Name, v => v.Value);
+        Assert.StartsWith("Windows", Assert.IsType<string>(values["ProductName"]));
+        Assert.Equal(10u, values["CurrentMajorVersionNumber"]);
+        Assert.NotEmpty(Assert.IsType<byte[]>(values["DigitalProductId"]));
+        Assert.NotEqual(0ul, Assert.IsType<ulong>(values["InstallTime"]));
+        var temp = await registry.GetValueAsync(
+            Hive, @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "TEMP", RegistryValueType.ExpandedText);
+        Assert.Contains(@":\", Assert.IsType<string>(temp));
+        Assert.IsType<string[]>(await registry.GetValueAsync(
+            Hive, @"SYSTEM\CurrentControlSet\Control\Lsa", "Security Packages", RegistryValueType.MultiText));
+
+        // The two views of a 64-bit server.
+        Assert.NotEqual(
+            await registry.GetValueAsync(Hive, Windows, "ProgramFilesDir", RegistryValueType.Text),
+            await client.OpenRegistry(32).GetValueAsync(Hive, Windows, "ProgramFilesDir", RegistryValueType.Text));
+        var error = await Assert.ThrowsAsync<WmiMethodException>(() => registry.GetKeysAsync(Hive, @"IronWmi\Nowhere"));
+        Assert.Equal(unchecked((int)0x8007_0002), WmiError.HResultOf(error));
+    }
+
     [SkippableTheory]
     [InlineData(SecurityPackage.Ntlm)]
     [InlineData(SecurityPackage.Negotiate)]

@@ -14,6 +14,8 @@ pub enum Error {
     Wmi(ironwmi_connector::Error),
     /// A property of an object to send could not be set.
     Property(ironwmi_wmio::PropertyError),
+    /// A method ran and returned an error: `code` is its `ReturnValue`.
+    Method { method: String, code: u32 },
     /// A socket failed (WinRM).
     Io(std::io::Error),
     /// The server did not answer a request in time.
@@ -43,6 +45,7 @@ impl Error {
             Self::Wmi(ironwmi_connector::Error::Wbem { status, .. }) => status.0,
             Self::Wmi(_) => hresult::INVALID_DATA,
             Self::Property(_) => hresult::INVALID_ARGUMENT,
+            Self::Method { code, .. } => hresult::from_win32(*code),
             Self::Io(e) => io_hresult(e),
             Self::Timeout(_) => hresult::TIMEOUT,
             #[cfg(feature = "winrm")]
@@ -96,6 +99,7 @@ impl fmt::Display for Error {
             Self::Rpc(e) => write!(f, "DCOM: {e}"),
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
+            Self::Method { method, code } => write!(f, "{method} returned {code}"),
             Self::Io(e) => write!(f, "I/O: {e}"),
             Self::Timeout(e) => write!(f, "I/O: {e}"),
             #[cfg(feature = "winrm")]
@@ -112,6 +116,7 @@ impl std::error::Error for Error {
             Self::Rpc(e) => Some(e),
             Self::Wmi(e) => Some(e),
             Self::Property(e) => Some(e),
+            Self::Method { .. } => None,
             Self::Io(e) => Some(e),
             Self::Timeout(_) => None,
             #[cfg(feature = "winrm")]

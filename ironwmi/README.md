@@ -36,6 +36,7 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 - Objects: classes and instances in the [MS-WMIO] encoding, CIM types, qualifiers, embedded objects
 - Operations: connect to a namespace, WQL queries, get and enumerate objects, put and delete instances,
   execute methods, follow associations, semisynchronous calls and enumerator paging
+- Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
@@ -46,7 +47,6 @@ Next:
 - Signing in as the current Windows user
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
-- Restart and shutdown, and the registry in its 64-bit view
 - HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
@@ -64,7 +64,7 @@ Next:
 | `ironwmi-server` | in-memory WMI server for tests, over WinRM (NTLM with message encryption, transfer, enumeration with WQL, methods, events) and, with `dcom`, over DCOM (implemented) |
 | `ironwmi-proxy` | WinRM proxy building blocks: terminate, inspect and filter each request (`Policy`), forward with injected credentials (implemented, NTLM on the client side) |
 | `ironwmi-winrm` | runtime-agnostic WinRM client over any `futures` stream (no spawning, timers or blocking), a WebSocket transport as Devolutions Gateway's `/jet/fwd` routes carry it (implemented; builds for wasm32) |
-| `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient` (implemented; builds for wasm32) |
+| `ironwmi-async` | runtime-agnostic WMI client over DCOM on `ironmsrpc-async` (JMUX through the gateway, or any `Connect`); the same API as `ironwmi-tokio`'s `WmiClient`, without rows, shutdown and registry (implemented; builds for wasm32) |
 | `ironwmi-web` | WMI from the browser (wasm-bindgen) through the gateway: WinRM over `/jet/fwd/tcp` or `/jet/fwd/tls`, DCOM over `/jet/jmux`; Kerberos through a KDC proxy with `fetch` (implemented) |
 | `ironwmi-tokio` | Tokio client over DCOM (implemented) and over WinRM (feature `winrm`: NTLM, Kerberos, Negotiate or CredSSP with `winrm-credssp`; HTTP with message encryption or HTTPS with `winrm-tls`;
 queries, `Get` / `Put` / `Create` / `Delete`, methods) |

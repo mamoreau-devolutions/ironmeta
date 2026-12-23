@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod admin;
 mod backup;
 #[cfg(feature = "async-calls")]
 mod callback;
@@ -9,6 +10,7 @@ mod object;
 mod refresher;
 mod row;
 
+pub use admin::{Hive, Registry, RegistryValue, Shutdown};
 pub use backup::WmiBackupRestore;
 #[cfg(feature = "async-calls")]
 pub use callback::{AsyncOperation, SinkEvent};

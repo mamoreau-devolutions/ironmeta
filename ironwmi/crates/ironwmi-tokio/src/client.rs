@@ -461,6 +461,17 @@ impl WmiClient {
         method: &str,
         args: impl IntoIterator<Item = (&'a str, CimValue)>,
     ) -> Result<Option<InstanceType>> {
+        let input = self.method_input(path, method, args).await?;
+        self.exec_method(path, method, input).await
+    }
+
+    /// The input parameters of a method, for [`ExecMethod`].
+    pub(crate) async fn method_input<'a>(
+        &self,
+        path: &str,
+        method: &str,
+        args: impl IntoIterator<Item = (&'a str, CimValue)>,
+    ) -> Result<Option<InstanceType>> {
         let class_name = path_class(path)
             .ok_or_else(|| Error::Wmi(ironwmi_connector::Error::Protocol(format!("{path} names no class"))))?;
         let key = class_name.to_lowercase();
@@ -481,21 +492,18 @@ impl WmiClient {
             )))
         })?;
         let mut args = args.into_iter().peekable();
-        let input = match signature.input_parameters() {
+        match signature.input_parameters() {
             Some(mut input) => {
                 for (name, value) in args {
                     input.set(name, value)?;
                 }
-                Some(input)
+                Ok(Some(input))
             }
-            None if args.peek().is_some() => {
-                return Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
-                    "{class_name}.{method} takes no input parameters"
-                ))));
-            }
-            None => None,
-        };
-        self.exec_method(path, method, input).await
+            None if args.peek().is_some() => Err(Error::Wmi(ironwmi_connector::Error::Protocol(format!(
+                "{class_name}.{method} takes no input parameters"
+            )))),
+            None => Ok(None),
+        }
     }
 
     /// Calls `method` on the class or instance at `path` and returns its output parameters (`ExecMethod`).
@@ -510,10 +518,13 @@ impl WmiClient {
     ) -> Result<Option<InstanceType>> {
         let mut request = ExecMethod::new(path, method, input);
         request.context = self.context.clone();
-        let response = self
-            .services
-            .call(ExecMethod::OPNUM, &request.request(&orpc_this())?)
-            .await?;
+        self.execute(&request).await
+    }
+
+    /// `ExecMethod`, with the context of `request`.
+    pub(crate) async fn execute(&self, request: &ExecMethod) -> Result<Option<InstanceType>> {
+        let stub = request.request(&orpc_this())?;
+        let response = self.services.call(ExecMethod::OPNUM, &stub).await?;
         Ok(ExecMethod::response(&response)?)
     }
 

@@ -341,6 +341,37 @@ public sealed class WmiClient : IAsyncDisposable, IDisposable
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// <c>Win32_OperatingSystem.Win32Shutdown</c>, in the namespace <c>root\cimv2</c>: restarts the server, for instance. It
+    /// returns when the shutdown has begun.
+    /// </summary>
+    /// <param name="action">What to do.</param>
+    /// <param name="isForced">Ends the programs that do not agree, whose users lose their work.</param>
+    /// <param name="cancellationToken">Cancels the wait; the server may still shut down.</param>
+    /// <exception cref="WmiMethodException">Windows refused.</exception>
+    public async Task ShutDownAsync(WmiShutdown action, bool isForced = false, CancellationToken cancellationToken = default)
+    {
+        string? path = null;
+        await foreach (var system in QueryAsync("SELECT * FROM Win32_OperatingSystem", cancellationToken).ConfigureAwait(false))
+        {
+            path ??= system.RelativePath();
+        }
+
+        const string Method = "Win32Shutdown";
+        var output = await InvokeAsync(
+            path ?? throw new WireFormatException("the server has no Win32_OperatingSystem"),
+            Method,
+            [("Flags", new CimValue.Sint32((int)action | (isForced ? 4 : 0))), ("Reserved", new CimValue.Sint32(0))],
+            cancellationToken).ConfigureAwait(false);
+        WmiMethodException.Check(Method, output);
+    }
+
+    /// <summary>
+    /// The registry of the server, in the view of 64-bit programs or, with 32, in that of the others. A 32-bit server has no
+    /// 64-bit view: the calls fail. The client is on the namespace <c>root\cimv2</c> or <c>root\default</c>.
+    /// </summary>
+    public WmiRegistry OpenRegistry(int bits = 64) => new(this, bits);
+
     private async Task<InstanceType?> InputAsync(
         string path,
         string method,

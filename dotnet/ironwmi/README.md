@@ -18,7 +18,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 - Methods that return a job: wait for it, with its progress, its error and cancellation
 - Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
-- Restart and shutdown, and the registry in its 64-bit view
 - HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
 - Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
 
@@ -78,6 +77,18 @@ values as CIM has them.
 `WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the
 `IStreamConnector` of a tunnel or of Devolutions Gateway and timeouts; over WinRM, HTTPS with its certificate callback, and
 the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32))` asks for the 32-bit providers.
+
+`ShutDownAsync` restarts the server or shuts it down, and `OpenRegistry` reads its registry, over DCOM:
+
+```csharp
+var registry = client.OpenRegistry();
+foreach (var name in await registry.GetKeysAsync(RegistryHive.LocalMachine, @"SOFTWARE\Microsoft"))
+{
+    Console.WriteLine(name);
+}
+
+await client.ShutDownAsync(WmiShutdown.Restart);
+```
 
 With `UseCurrentUser`, a client is of the user of the thread that makes it, also on the connections it opens later.
 
