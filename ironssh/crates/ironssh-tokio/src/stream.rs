@@ -238,3 +238,48 @@ where
     let _ = tokio::time::timeout(LINGER, tokio::io::copy(&mut local_reader, &mut nowhere)).await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+    use super::join;
+
+    /// The end of each direction goes on, and the other one still carries data after it.
+    #[tokio::test]
+    async fn joins_until_both_ends() {
+        let (mut program, mut local) = duplex(1000);
+        let (mut channel, mut server) = duplex(1000);
+        let joined = tokio::spawn(async move { join(&mut local, &mut channel).await });
+        let served = tokio::spawn(async move {
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.expect("read");
+            server.write_all(&received).await.expect("write");
+        });
+        let (mut reader, mut writer) = tokio::io::split(&mut program);
+        let data = vec![7u8; 100_000];
+        let mut echoed = Vec::new();
+        writer.write_all(&data).await.expect("write");
+        writer.shutdown().await.expect("shutdown");
+        reader.read_to_end(&mut echoed).await.expect("read");
+        assert!(echoed == data);
+        served.await.expect("server");
+        joined.await.expect("task").expect("join");
+    }
+
+    /// The server closes its channel while the program still sends: the last output gets through whole.
+    #[tokio::test]
+    async fn keeps_the_last_output_of_a_closed_channel() {
+        let (mut program, mut local) = duplex(1000);
+        let (mut channel, mut server) = duplex(300_000);
+        server.write_all(&[7; 200_000]).await.expect("write");
+        drop(server);
+        program.write_all(b"more").await.expect("write");
+        let joined = tokio::spawn(async move { join(&mut local, &mut channel).await });
+        let mut output = Vec::new();
+        program.read_to_end(&mut output).await.expect("read");
+        assert_eq!(output.len(), 200_000);
+        drop(program);
+        joined.await.expect("task").expect("join");
+    }
+}

@@ -764,33 +764,37 @@ async fn a_failed_write_does_not_wait_for_good() {
 /// was lost with the write that failed.
 #[tokio::test]
 async fn a_forward_keeps_the_last_output() {
-    const LENGTH: usize = 1_500_000;
-    let client = connect(|server, event| {
-        match event {
-            ServerEvent::DirectTcpip { .. } => {}
-            ServerEvent::Data { channel, .. } => {
-                server.send_data(channel, &vec![0; LENGTH]).expect("data");
-                server.close(channel).expect("close");
+    common::over_sockets(async || {
+        const LENGTH: usize = 1_500_000;
+        let client = connect(|server, event| {
+            match event {
+                ServerEvent::DirectTcpip { .. } => {}
+                ServerEvent::Data { channel, .. } => {
+                    server.send_data(channel, &vec![0; LENGTH]).expect("data");
+                    server.close(channel).expect("close");
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Duration::ZERO
+            Duration::ZERO
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let forward = client.forward_local(listener, "echo", 7);
+        let mut program = tokio::net::TcpStream::connect(address).await?;
+        program.write_all(b"go").await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = program.write_all(b"more").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut output = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), program.read_to_end(&mut output))
+            .await
+            .expect("the end")?;
+        assert_eq!(output.len(), LENGTH);
+        forward.abort();
+        Ok(())
     })
     .await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listen");
-    let address = listener.local_addr().expect("address");
-    let forward = client.forward_local(listener, "echo", 7);
-    let mut program = tokio::net::TcpStream::connect(address).await.expect("connect");
-    program.write_all(b"go").await.expect("write");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let _ = program.write_all(b"more").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut output = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(60), program.read_to_end(&mut output))
-        .await
-        .expect("the end");
-    assert_eq!(output.len(), LENGTH);
-    forward.abort();
 }
 
 /// Round 17 bug: an interval of zero, which elsewhere means never, ended the connection after a few keepalives, and

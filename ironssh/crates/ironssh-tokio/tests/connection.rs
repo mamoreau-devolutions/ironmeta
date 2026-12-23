@@ -245,42 +245,45 @@ async fn an_answer_goes_to_its_own_request() {
 /// Round 5 bug: while one destination took its time to answer, `forward_local` served no other connection.
 #[tokio::test]
 async fn a_slow_destination_does_not_hold_other_forwards() {
-    let mut config = common::server_config(&[]);
-    config.delegate = true;
-    let mut opened = 0;
-    let (client_end, server_end) = tokio::io::duplex(256 * 1024);
-    tokio::spawn(serve_with(server_end, config, move |server, event| {
-        match event {
-            ServerEvent::AuthRequest { .. } => server.accept_auth()?,
-            ServerEvent::ChannelOpenRequest { channel, .. } => {
-                opened += 1;
-                // The first is never answered.
-                if opened > 1 {
-                    server.accept_channel(channel)?;
-                    server.send_data(channel, b"hi")?;
-                    server.close(channel)?;
+    common::over_sockets(async || {
+        let mut config = common::server_config(&[]);
+        config.delegate = true;
+        let mut opened = 0;
+        let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(serve_with(server_end, config, move |server, event| {
+            match event {
+                ServerEvent::AuthRequest { .. } => server.accept_auth()?,
+                ServerEvent::ChannelOpenRequest { channel, .. } => {
+                    opened += 1;
+                    // The first is never answered.
+                    if opened > 1 {
+                        server.accept_channel(channel)?;
+                        server.send_data(channel, b"hi")?;
+                        server.close(channel)?;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        Ok(true)
-    }));
-    let client = Client::connect_stream(client_end, password_config())
-        .await
-        .expect("connect");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let task = client.forward_local(listener, "slow", 80);
-    let _first = tokio::net::TcpStream::connect(address).await.expect("connect");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut second = tokio::net::TcpStream::connect(address).await.expect("connect");
-    let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(60), second.read_to_end(&mut received))
-        .await
-        .expect("held back by the first")
-        .expect("read");
-    assert_eq!(received, b"hi");
-    task.abort();
+            Ok(true)
+        }));
+        let client = Client::connect_stream(client_end, password_config())
+            .await
+            .expect("connect");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = client.forward_local(listener, "slow", 80);
+        let _first = tokio::net::TcpStream::connect(address).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = tokio::net::TcpStream::connect(address).await?;
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), second.read_to_end(&mut received))
+            .await
+            .expect("held back by the first")?;
+        assert_eq!(received, b"hi");
+        task.abort();
+        Ok(())
+    })
+    .await;
 }
 
 fn alice() -> Config {

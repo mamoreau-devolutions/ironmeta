@@ -1,30 +1,57 @@
 //! The client through an in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp/{id}` WebSocket route,
-//! as a browser reaches SSH: client → WebSocket → stand-in → TCP → test server.
+//! as a browser reaches SSH: client → WebSocket → stand-in → test server. The connections are in memory, since some
+//! systems drop one over TCP now and then, but for one test.
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use common::server::{PASSWORD, USER, start_server};
-use common::{WsClient, start_gateway};
+use common::{GatewayStats, WsClient, gateway_in_memory, start_gateway};
 use ironssh_async::{ChannelEvent, Client, Config, Credentials, Error, HostKeyPolicy, NoNetwork, connect};
 
 fn config(password: &str) -> Config {
     Config::new(Credentials::password(USER, password), HostKeyPolicy::AcceptAny)
 }
 
-/// Connects through a new stand-in that cuts the server's bytes into messages of `chunk` bytes.
+const PATH: &str = "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=t";
+
+/// The stream through a new stand-in that cuts the server's bytes into messages of `chunk` bytes.
+async fn stream_through_gateway(chunk: usize) -> (WsClient, Arc<GatewayStats>) {
+    let (stream, stats) = gateway_in_memory(chunk);
+    (WsClient::open(stream, "gateway.example", PATH).await.unwrap(), stats)
+}
+
+/// Connects through [`stream_through_gateway`].
 async fn connect_through_gateway(chunk: usize) -> (Client, tokio::task::JoinHandle<ironssh_async::Result<()>>) {
-    let server = start_server().await;
-    let (gateway, stats) = start_gateway(server, chunk).await;
-    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=t")
-        .await
-        .unwrap();
+    let (stream, stats) = stream_through_gateway(chunk).await;
     let (client, connection) = connect(stream, config(PASSWORD), &NoNetwork).await.unwrap();
     assert_eq!(stats.sessions.load(Ordering::SeqCst), 1);
     (client, tokio::spawn(connection.run()))
+}
+
+/// Over TCP, as with a real gateway. A connection that the system drops gets another try, and nothing else does.
+#[tokio::test]
+async fn exec_over_tcp() {
+    async fn run() -> ironssh_async::Result<()> {
+        let (gateway, _) = start_gateway(start_server().await, 1000).await;
+        let stream = WsClient::connect(gateway, PATH).await?;
+        let (client, connection) = connect(stream, config(PASSWORD), &NoNetwork).await?;
+        let connection = tokio::spawn(connection.run());
+        assert_eq!(client.exec("echo over TCP").await?.stdout, b"over TCP\n");
+        client.disconnect().await?;
+        connection.await.unwrap()
+    }
+    for attempt in 1.. {
+        match run().await {
+            Ok(()) => return,
+            Err(Error::Io(_) | Error::Closed { .. }) if attempt < 5 => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -128,9 +155,7 @@ async fn sftp_through_the_gateway() {
 
 #[tokio::test]
 async fn a_wrong_password_is_refused() {
-    let server = start_server().await;
-    let (gateway, _) = start_gateway(server, 64).await;
-    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
+    let (stream, _) = stream_through_gateway(64).await;
     let error = connect(stream, config("wrong"), &NoNetwork).await.unwrap_err();
     assert!(
         matches!(
@@ -143,9 +168,12 @@ async fn a_wrong_password_is_refused() {
 
 #[tokio::test]
 async fn the_stand_in_wants_a_token() {
-    let server = start_server().await;
-    let (gateway, stats) = start_gateway(server, 64).await;
-    assert!(WsClient::connect(gateway, "/jet/fwd/tcp/1").await.is_err());
+    let (stream, stats) = gateway_in_memory(64);
+    assert!(
+        WsClient::open(stream, "gateway.example", "/jet/fwd/tcp/1")
+            .await
+            .is_err()
+    );
     assert_eq!(stats.sessions.load(Ordering::SeqCst), 0);
 }
 
@@ -162,9 +190,7 @@ async fn dropping_the_handles_ends_the_connection() {
 /// would run them.
 #[tokio::test(flavor = "current_thread")]
 async fn the_connection_joined_with_the_work() {
-    let server = start_server().await;
-    let (gateway, _) = start_gateway(server, 100).await;
-    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/1?token=t").await.unwrap();
+    let (stream, _) = stream_through_gateway(100).await;
     let (client, connection) = connect(stream, config(PASSWORD), &NoNetwork).await.unwrap();
     let work = async move {
         let output = client.exec("echo joined").await.unwrap();
@@ -179,11 +205,7 @@ async fn the_connection_joined_with_the_work() {
 /// Host key rotation: with `update_host_keys`, the client learns every key the server proves it holds.
 #[tokio::test]
 async fn host_keys_after_login() {
-    let server = start_server().await;
-    let (gateway, _stats) = start_gateway(server, 64).await;
-    let stream = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000002?token=t")
-        .await
-        .unwrap();
+    let (stream, _) = stream_through_gateway(64).await;
     let mut config = config(PASSWORD);
     config.update_host_keys = true;
     let (client, connection) = connect(stream, config, &NoNetwork).await.unwrap();

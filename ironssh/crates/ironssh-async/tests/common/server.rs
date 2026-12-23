@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use ironssh_connector::{ChannelId, ConnectorError, ServerConfig, ServerConnector, ServerEvent, UserKey};
 use ironssh_sftp::memory::MemoryFs;
 use ironssh_sftp::server::SftpServer;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 
 pub(crate) const USER: &str = "user";
 pub(crate) const PASSWORD: &str = "secret";
@@ -56,7 +56,8 @@ struct State {
     forwarded: HashSet<ChannelId>,
 }
 
-async fn serve(mut stream: TcpStream) {
+/// Serves one connection until its client goes away.
+pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     let Ok(mut server) = ServerConnector::new(config()) else {
         return;
     };

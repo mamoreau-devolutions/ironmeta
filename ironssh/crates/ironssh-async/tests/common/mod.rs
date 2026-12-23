@@ -149,14 +149,21 @@ pub(crate) struct WsClient {
 impl WsClient {
     /// Opens `ws://{address}{path}`.
     pub(crate) async fn connect(address: std::net::SocketAddr, path: &str) -> io::Result<Self> {
-        let stream = TcpStream::connect(address).await?;
-        let (reader, mut writer) = stream.into_split();
+        Self::open(TcpStream::connect(address).await?, &address.to_string(), path).await
+    }
+
+    /// Opens `ws://{host}{path}` over a stream.
+    pub(crate) async fn open<S>(stream: S, host: &str, path: &str) -> io::Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let (reader, mut writer) = tokio::io::split(stream);
         let mut reader = BufReader::new(reader);
         let key = "dGhlIHNhbXBsZSBub25jZQ==";
         writer
             .write_all(
                 format!(
-                    "GET {path} HTTP/1.1\r\nHost: {address}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                    "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
                      Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 )
                 .as_bytes(),
@@ -286,15 +293,41 @@ pub(crate) async fn start_gateway(
             let (stream, _) = listener.accept().await.unwrap();
             let stats = Arc::clone(&shared);
             tokio::spawn(async move {
-                let _ = serve(stream, target, chunk, &stats).await;
+                let _ = serve(stream, TcpStream::connect(target), chunk, &stats).await;
             });
         }
     });
     (address, stats)
 }
 
-async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, stats: &GatewayStats) -> io::Result<()> {
-    let (reader, mut writer) = stream.into_split();
+/// The stand-in in memory, in front of a test server of its own: the client's end of the connection to it. Tests use this
+/// one, since they are not about the network.
+pub(crate) fn gateway_in_memory(chunk: usize) -> (tokio::io::DuplexStream, Arc<GatewayStats>) {
+    let (client, stream) = tokio::io::duplex(64 * 1024);
+    let stats = Arc::new(GatewayStats::default());
+    let shared = Arc::clone(&stats);
+    tokio::spawn(async move {
+        let dial = async {
+            let (target, server) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(server::serve(server));
+            Ok(target)
+        };
+        let _ = serve(stream, dial, chunk, &shared).await;
+    });
+    (client, stats)
+}
+
+async fn serve<S, T>(
+    stream: S,
+    dial: impl Future<Output = io::Result<T>>,
+    chunk: usize,
+    stats: &GatewayStats,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite,
+    T: AsyncRead + AsyncWrite,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     let head = read_head(&mut reader).await?;
     let request = head.first().cloned().unwrap_or_default();
@@ -308,7 +341,7 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
         return Ok(());
     };
     stats.sessions.fetch_add(1, Ordering::SeqCst);
-    let upstream = TcpStream::connect(target).await?;
+    let upstream = dial.await?;
     writer
         .write_all(
             format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
@@ -316,7 +349,7 @@ async fn serve(stream: TcpStream, target: std::net::SocketAddr, chunk: usize, st
         )
         .await?;
     writer.write_all(&frame(true, OP_PING, b"gw", None)).await?;
-    let (mut up_reader, mut up_writer) = upstream.into_split();
+    let (mut up_reader, mut up_writer) = tokio::io::split(upstream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let down_writer = Arc::clone(&writer);
     let downstream = async move {

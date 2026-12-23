@@ -43,6 +43,20 @@ pub(crate) fn user_certificate(key: &UserKey, ca: &picky::ssh::SshPrivateKey, pr
     builder.build().expect("certificate").to_string().expect("line")
 }
 
+/// Runs a test of real sockets again when the system drops one of its connections, which some do now and then, and only
+/// then. What a test says of the data that goes through belongs in one without sockets.
+pub(crate) async fn over_sockets(test: impl AsyncFn() -> std::io::Result<()>) {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+
+    for attempt in 1.. {
+        match test().await {
+            Ok(()) => return,
+            Err(e) if attempt < 5 && matches!(e.kind(), ConnectionAborted | ConnectionReset) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

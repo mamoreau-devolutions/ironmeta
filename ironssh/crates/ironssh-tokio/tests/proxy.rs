@@ -140,17 +140,14 @@ async fn port_forwarding_through_the_proxy() {
         matches!(refused, Err(TokioError::ChannelOpenFailed { reason: 1, .. })),
         "{refused:?}"
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("address");
-    let forwarding = client.forward_local(listener, "echo", 7);
-    let mut socket = tokio::net::TcpStream::connect(address).await.expect("connect");
+    let channel = client.open_direct_tcpip("echo", 7, originator).await.expect("open");
+    let mut stream = channel.into_stream();
     let data = vec![7u8; 300_000];
-    socket.write_all(&data).await.expect("write");
+    stream.write_all(&data).await.expect("write");
     let mut echoed = vec![0; data.len()];
-    socket.read_exact(&mut echoed).await.expect("read");
+    stream.read_exact(&mut echoed).await.expect("read");
     assert!(echoed == data);
-    drop(socket);
-    forwarding.abort();
+    drop(stream);
 
     // Remote forwarding: the server's connection back comes through the proxy as a forwarded channel.
     let mut listener = client.forward_remote("127.0.0.1", 0).await.expect("tcpip-forward");
