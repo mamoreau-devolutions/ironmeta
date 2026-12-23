@@ -249,10 +249,14 @@ async fn serve_quic(incoming: QuicIncoming, shared: Shared, id: u64) {
             return;
         }
     };
-    let (send, recv) = match connection.accept_bi().await {
-        Ok(stream) => stream,
-        Err(error) => {
+    let (send, recv) = match tokio::time::timeout(shared.config.login_timeout, connection.accept_bi()).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => {
             debug!(%peer, %error, "QUIC connection without a stream");
+            return;
+        }
+        Err(_) => {
+            debug!(%peer, "QUIC connection whose client opens no stream");
             return;
         }
     };

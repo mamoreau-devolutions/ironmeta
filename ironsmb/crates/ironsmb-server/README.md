@@ -13,6 +13,7 @@ implements the commands a file client needs.
   `FSCTL_PIPE_TRANSCEIVE`), ECHO, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, and compound requests.
 - Session expiry (`ServerConfig::session_lifetime`): requests on an expired session get
   `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates.
+- Connections on which nobody logs in end after 45 seconds (`ServerConfig::login_timeout`).
 - Byte-range locks shared by every connection: a blocked LOCK gets an interim response and completes when the
   range is released, or with `STATUS_CANCELLED` on CANCEL; reads and writes respect the locks.
 - DFS roots (`Share::with_dfs_link`): paths under a link get `STATUS_PATH_NOT_COVERED`, and referrals point to

@@ -39,6 +39,13 @@ pub struct Output {
     pub close: bool,
 }
 
+/// The bytes of the requests without an answer that a relay keeps: 8192 credits, the most a Windows server grants, of
+/// 64 KiB each.
+const MAX_PENDING: usize = 8192 * 65536;
+
+/// What a request without an answer costs on top of its bytes.
+const PENDING_COST: usize = 1024;
+
 /// Cuts Direct TCP frames ([MS-SMB2] 2.1) out of a byte stream.
 #[derive(Debug, Default)]
 pub struct FrameReader {
@@ -91,6 +98,45 @@ enum Pending {
     Denied { header: Header, status: NtStatus },
 }
 
+/// The requests without an answer, by message ID, with their sizes.
+#[derive(Debug)]
+struct PendingRequests {
+    requests: HashMap<u64, (Pending, usize)>,
+    size: usize,
+    limit: usize,
+}
+
+impl PendingRequests {
+    fn new(limit: usize) -> Self {
+        Self {
+            requests: HashMap::new(),
+            size: 0,
+            limit,
+        }
+    }
+
+    /// Fails when they would be too many: a server that answers nothing has no say in what the relay holds.
+    fn insert(&mut self, message_id: u64, request: Pending, size: usize) -> RelayResult<()> {
+        self.remove(message_id);
+        self.size += size + PENDING_COST;
+        if self.size > self.limit {
+            return Err(RelayError("too many requests without an answer".to_owned()));
+        }
+        self.requests.insert(message_id, (request, size));
+        Ok(())
+    }
+
+    fn remove(&mut self, message_id: u64) -> Option<(Pending, usize)> {
+        let removed = self.requests.remove(&message_id)?;
+        self.size -= removed.1 + PENDING_COST;
+        Some(removed)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Pending> {
+        self.requests.values_mut().map(|(request, _)| request)
+    }
+}
+
 /// The relay of one client connection to one server connection.
 ///
 /// It forwards every frame byte for byte unless the filter denies or rewrites a request. A denied request that
@@ -103,7 +149,7 @@ pub struct Relay<F> {
     /// The path of each tree, and whether its share is a DFS one.
     trees: HashMap<(u64, u32), (String, bool)>,
     opens: HashMap<FileId, OpenInfo>,
-    pending: HashMap<u64, Pending>,
+    pending: PendingRequests,
     encrypted_sessions: HashSet<u64>,
 }
 
@@ -113,7 +159,7 @@ impl<F: Filter> Relay<F> {
             filter,
             trees: HashMap::new(),
             opens: HashMap::new(),
-            pending: HashMap::new(),
+            pending: PendingRequests::new(MAX_PENDING),
             encrypted_sessions: HashSet::new(),
         }
     }
@@ -253,8 +299,8 @@ impl<F: Filter> Relay<F> {
         }
         if unchanged {
             output.to_server.push(original.to_vec());
-            for d in decided {
-                self.remember(d.header.message_id, d.info, d.opener);
+            for (d, raw) in decided.into_iter().zip(&messages) {
+                self.remember(d.header.message_id, d.info, d.opener, raw.len())?;
             }
             return Ok(());
         }
@@ -265,7 +311,7 @@ impl<F: Filter> Relay<F> {
             match d.verdict {
                 Verdict::Allow => {
                     rebuilt.push(trim_padding(raw)?);
-                    self.remember(message_id, d.info, d.opener);
+                    self.remember(message_id, d.info, d.opener, raw.len())?;
                 }
                 Verdict::Rewrite(body) => {
                     let mut header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
@@ -278,7 +324,7 @@ impl<F: Filter> Relay<F> {
                         body: Some(body),
                         ..d.info
                     };
-                    self.remember(message_id, info, d.opener);
+                    self.remember(message_id, info, d.opener, raw.len())?;
                 }
                 Verdict::Deny(status) => {
                     let original = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
@@ -290,13 +336,11 @@ impl<F: Filter> Relay<F> {
                     };
                     rebuilt.push(RequestBody::Echo.encode_request(&echo).map_err(error)?);
                     tracing::debug!(command = ?d.info.command, %status, "request denied");
-                    self.pending.insert(
-                        message_id,
-                        Pending::Denied {
-                            header: original,
-                            status,
-                        },
-                    );
+                    let denied = Pending::Denied {
+                        header: original,
+                        status,
+                    };
+                    self.pending.insert(message_id, denied, 0)?;
                 }
             }
         }
@@ -341,11 +385,13 @@ impl<F: Filter> Relay<F> {
         }
     }
 
-    fn remember(&mut self, message_id: u64, info: RequestInfo, opener: Option<u64>) {
+    fn remember(&mut self, message_id: u64, info: RequestInfo, opener: Option<u64>, size: usize) -> RelayResult<()> {
         if info.command != Command::Cancel {
             let info = Box::new(info);
-            self.pending.insert(message_id, Pending::Forwarded { info, opener });
+            self.pending
+                .insert(message_id, Pending::Forwarded { info, opener }, size)?;
         }
+        Ok(())
     }
 
     /// A frame from the server (without its 4-byte header).
@@ -375,11 +421,14 @@ impl<F: Filter> Relay<F> {
         for raw in messages {
             let header = Header::decode(&mut ReadCursor::new(raw)).map_err(error)?;
             let interim = header.status == NtStatus::PENDING && header.is_async();
-            match self.pending.remove(&header.message_id) {
-                Some(Pending::Denied {
-                    header: request,
-                    status,
-                }) => {
+            match self.pending.remove(header.message_id) {
+                Some((
+                    Pending::Denied {
+                        header: request,
+                        status,
+                    },
+                    _,
+                )) => {
                     changed = true;
                     let reply = Header {
                         credit_charge: request.credit_charge,
@@ -397,11 +446,11 @@ impl<F: Filter> Relay<F> {
                     let error = Message::response(reply, ResponseBody::Error(ErrorResponse::default()));
                     rebuilt.push(error.encode().map_err(self::error)?);
                 }
-                Some(forwarded @ Pending::Forwarded { .. }) if interim => {
-                    self.pending.insert(header.message_id, forwarded);
+                Some((forwarded @ Pending::Forwarded { .. }, size)) if interim => {
+                    self.pending.insert(header.message_id, forwarded, size)?;
                     rebuilt.push(trim_padding(raw)?);
                 }
-                Some(Pending::Forwarded { info, .. }) => {
+                Some((Pending::Forwarded { info, .. }, _)) => {
                     self.learn(&info, &header, raw);
                     self.filter.on_response(&info, header.status);
                     rebuilt.push(trim_padding(raw)?);
@@ -508,4 +557,37 @@ fn decompress(frame: &[u8]) -> Option<Vec<u8>> {
     };
     let plain = decompress_message(frame, &any, MAX_TRANSPORT_FRAME).ok()?;
     (FrameKind::detect(&plain).ok() == Some(FrameKind::Smb2)).then_some(plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filter::AllowAll;
+
+    fn echo(message_id: u64) -> Header {
+        Header {
+            message_id,
+            ..Header::new(Command::Echo)
+        }
+    }
+
+    /// The relay does not hold any amount of requests that the server leaves unanswered; those answered cost nothing.
+    #[test]
+    fn requests_without_an_answer_are_limited() {
+        let mut relay = Relay::new(AllowAll);
+        relay.pending.limit = 10 * PENDING_COST;
+        let request = |id| RequestBody::Echo.encode_request(&echo(id)).unwrap();
+        for id in 0..100 {
+            relay.from_client(&request(id)).unwrap();
+            let mut header = echo(id);
+            header.flags = HeaderFlags::SERVER_TO_REDIR;
+            let answer = Message::response(header, ResponseBody::Echo).encode().unwrap();
+            relay.from_server(&answer).unwrap();
+        }
+        assert_eq!(relay.pending.size, 0);
+        let taken = (100..200)
+            .take_while(|id| relay.from_client(&request(*id)).is_ok())
+            .count();
+        assert_eq!(taken, 9);
+    }
 }

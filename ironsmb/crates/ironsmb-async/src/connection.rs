@@ -276,6 +276,7 @@ impl Shared {
         }
         let Some(Pending {
             tx,
+            command,
             session_id,
             session,
             tree_id,
@@ -292,6 +293,12 @@ impl Shared {
         let result = verify_response(message, &header, session.as_deref(), encrypted)
             .map_err(Error::from)
             .and_then(|()| {
+                if header.command != command as u16 {
+                    return Err(Error::protocol(format!(
+                        "the response to a {command:?} is for command 0x{:04X}",
+                        header.command
+                    )));
+                }
                 Message::decode_response(message)
                     .map(|m| Response {
                         header: m.header,
@@ -840,6 +847,23 @@ mod tests {
         let state = connection.shared.lock();
         let undoing: Vec<_> = state.pending.iter().map(|(id, p)| (*id, p.tree_id)).collect();
         assert_eq!(undoing, [(1, 5)], "a CLOSE on the tree of the CREATE");
+    }
+
+    /// A server that answers with another command has not done what it was asked.
+    #[test]
+    fn a_response_to_another_command_is_refused() {
+        let (connection, _driver) = Connection::new(Cursor::new(Vec::new()));
+        let body = RequestBody::Flush(ironsmb_pdu::FlushRequest {
+            file_id: FileId::default(),
+        });
+        let mut sending = Box::pin(connection.send(Request::new(&body)));
+        assert!((&mut sending).now_or_never().is_none());
+        let mut header = Header::new(Command::Echo);
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        let echo = Message::response(header, ResponseBody::Echo).encode().expect("encode");
+        connection.shared.dispatch(echo).expect("dispatch");
+        let result = sending.now_or_never().expect("answered");
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
     }
 
     /// The same for a lock granted before its CANCEL came.

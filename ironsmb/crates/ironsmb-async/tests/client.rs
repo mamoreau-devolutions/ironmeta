@@ -357,6 +357,39 @@ async fn counts_beyond_the_request_are_refused() {
     fixture.shutdown().await;
 }
 
+/// Nor can it return more than the client has room for.
+#[tokio::test]
+async fn outputs_beyond_the_request_are_refused() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let (stream, altering) = forger::altering_relay(fixture.connect(), forger::longer_outputs);
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("output.txt", &options).await.unwrap();
+    altering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let metadata = file.metadata().await;
+    assert!(
+        matches!(metadata, Err(ironsmb_async::Error::Protocol(_))),
+        "{metadata:?}"
+    );
+    let entries = tree.list_directory("").await;
+    assert!(matches!(entries, Err(ironsmb_async::Error::Protocol(_))), "{entries:?}");
+    fixture.shutdown().await;
+}
+
 /// Requests end with the driver, also when it is dropped before the connection ends.
 #[tokio::test]
 async fn dropping_the_driver_fails_requests() {

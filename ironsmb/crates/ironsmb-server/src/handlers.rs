@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ironsmb_core::{ReadCursor, WriteBuf};
@@ -430,6 +431,9 @@ impl Connection {
                 return Err(NtStatus::LOGON_FAILURE.into());
             }
         };
+        if reply.status == NtStatus::SUCCESS {
+            self.logged_in.store(true, Ordering::Relaxed);
+        }
         if reply.status == NtStatus::SUCCESS
             && request.previous_session_id != 0
             && request.previous_session_id != session_id
@@ -547,6 +551,7 @@ impl Connection {
                     .get_mut(&session_id)
                     .ok_or(NtStatus::USER_SESSION_DELETED)?;
                 session.channels.insert(connection, Some(signer.clone()));
+                self.logged_in.store(true, Ordering::Relaxed);
                 info!(
                     user,
                     session_id,

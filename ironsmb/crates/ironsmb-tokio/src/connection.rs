@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,8 @@ const TARGET_CREDITS: u32 = 512;
 const BREAK_CHANNEL_CAPACITY: usize = 256;
 /// Breaks kept for opens whose CREATE response is still on its way.
 const MAX_EARLY_BREAKS: usize = 32;
+/// Break acknowledgments that may wait for their answers, on top of one for each open that has something to break.
+const EXTRA_BREAK_ACKS: usize = 64;
 const EARLY_BREAK_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Keys of a session, shared with the reader task.
@@ -287,6 +289,8 @@ pub(crate) struct Inner {
     compression: Mutex<Option<Arc<CompressionContext>>>,
     request_timeout: Mutex<Option<Duration>>,
     breaks: Mutex<Arc<BreakRegistry>>,
+    /// The break acknowledgments without an answer.
+    break_acks: AtomicUsize,
 }
 
 impl Drop for Inner {
@@ -336,6 +340,7 @@ impl Connection {
             compression: Mutex::new(None),
             request_timeout: Mutex::new(None),
             breaks: Mutex::new(Arc::new(BreakRegistry::new())),
+            break_acks: AtomicUsize::new(0),
         });
         let weak = Arc::downgrade(&inner);
         let task = tokio::spawn(async move {
@@ -581,6 +586,12 @@ impl Connection {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // A server that breaks the same lease again and again, and answers none of the acknowledgments.
+        let limit = self.registry().lock().opens.len() + EXTRA_BREAK_ACKS;
+        if self.inner.break_acks.fetch_add(1, Ordering::Relaxed) >= limit {
+            self.end("the server leaves too many break acknowledgments unanswered".to_owned());
+            return;
+        }
         let connection = self.clone();
         runtime.spawn(async move {
             let session = connection.inner.lock_state().sessions.get(&record.session_id).cloned();
@@ -600,6 +611,7 @@ impl Connection {
                 }
                 Err(error) => tracing::debug!(%error, "break acknowledgment failed"),
             }
+            connection.inner.break_acks.fetch_sub(1, Ordering::Relaxed);
         });
     }
 
@@ -1175,6 +1187,10 @@ impl Inner {
             });
         let result = match signature_error {
             Some(e) => Err(Error::Protocol(e)),
+            None if header.command != pending.command as u16 => Err(Error::protocol(format!(
+                "the response to a {:?} is for command 0x{:04X}",
+                pending.command, header.command
+            ))),
             None => Message::decode_response(message)
                 .map(|m| Response {
                     header: m.header,
@@ -1203,6 +1219,7 @@ fn newer_epoch(new: u16, old: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use ironsmb_pdu::oplock::{LeaseBreakNotification, LeaseState};
     use ironsmb_pdu::{
         CreateRequest, CreateResponse, ErrorResponse, IoctlResponse, LockElement, LockFlags, LockRequest, Message,
     };
@@ -1453,6 +1470,83 @@ mod tests {
             Message::decode_request(&frame).unwrap().body,
             RequestBody::Cancel
         ));
+    }
+
+    /// A server that answers with another command has not done what it was asked.
+    #[tokio::test]
+    async fn a_response_to_another_command_is_refused() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let flush = RequestBody::Flush(ironsmb_pdu::FlushRequest {
+            file_id: FileId::default(),
+        });
+        let (result, ()) = tokio::join!(connection.send(Request::new(flush)), async {
+            let mut request = next_request(&mut peer).await;
+            request.header.command = Command::Echo as u16;
+            answer(&mut peer, &request, ResponseBody::Echo).await;
+        });
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    }
+
+    /// A server that breaks a lease for ever, and answers no acknowledgment, does not get as many tasks as it likes.
+    #[tokio::test]
+    async fn unanswered_break_acknowledgments_are_limited() {
+        let (client, peer) = tokio::io::duplex(1 << 20);
+        let connection = Connection::start(client);
+        let file_id = FileId {
+            persistent: 1,
+            volatile: 2,
+        };
+        let key = [7; 16];
+        let record = OpenRecord::new(
+            file_id,
+            1,
+            1,
+            false,
+            Caching::Lease {
+                key,
+                state: LeaseState::RW,
+                epoch: 0,
+            },
+        );
+        connection.register_open(&record);
+        connection.register_session(
+            1,
+            Arc::new(SessionCrypto {
+                signer: None,
+                encryption: None,
+                decryption: None,
+                signing_required: false,
+                sign_requests: false,
+                sign_tree_connects: false,
+            }),
+        );
+        let mut header = Header::new(Command::OplockBreak);
+        header.flags |= HeaderFlags::SERVER_TO_REDIR;
+        header.message_id = UNSOLICITED_MESSAGE_ID;
+        let notice = OplockBreakResponse::LeaseNotification(LeaseBreakNotification {
+            new_epoch: 0,
+            ack_required: true,
+            lease_key: key,
+            current_state: LeaseState::RW,
+            new_state: LeaseState::READ,
+        });
+        let notice = Message::response(header, ResponseBody::OplockBreak(notice))
+            .encode()
+            .unwrap();
+        let (mut requests, mut responses) = tokio::io::split(peer);
+        // It reads what the client sends, and says nothing of it.
+        let reading = tokio::spawn(async move { while let Ok(Some(_)) = read_frame(&mut requests).await {} });
+        for _ in 0..200 {
+            if write_frame(&mut responses, &notice).await.is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), reading)
+            .await
+            .expect("the client closes the connection")
+            .unwrap();
+        assert!(connection.is_closed());
     }
 
     /// The request timeout covers the wait for credits.

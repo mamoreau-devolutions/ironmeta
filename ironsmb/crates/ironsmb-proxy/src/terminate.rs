@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironsmb_crypto::{Cipher, EncryptionKey, PreauthHash, SessionKeys, SigningAlgorithm};
 use ironsmb_pdu::fscc::fsctl;
@@ -57,6 +58,9 @@ pub struct InboundConfig {
     /// Largest read, write and transaction (with `LARGE_MTU`), at most what the proxy's own session allows
     /// ([`reoriginate`](crate::reoriginate) lowers it to that).
     pub max_io_size: u32,
+    /// How long a client may take to log in, 45 seconds by default as on Windows: [`reoriginate`](crate::reoriginate)
+    /// closes a connection on which nobody has by then ([MS-SMB2] 3.3.6.3).
+    pub login_timeout: Duration,
     pub authenticator: AuthenticatorFactory,
 }
 
@@ -96,6 +100,7 @@ impl InboundConfig {
             require_signing: true,
             encrypt_sessions: false,
             max_io_size: 1024 * 1024,
+            login_timeout: Duration::from_secs(45),
             authenticator,
         }
     }
@@ -209,6 +214,11 @@ impl Terminator {
     /// The negotiated dialect, once the client negotiated.
     pub fn dialect(&self) -> Option<Dialect> {
         self.negotiated.as_ref().map(|n| n.dialect)
+    }
+
+    /// Whether somebody is logged in.
+    pub fn has_session(&self) -> bool {
+        self.sessions.values().any(|session| session.keys.is_some())
     }
 
     /// Largest read and write the client was offered.

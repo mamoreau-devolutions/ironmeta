@@ -100,6 +100,16 @@ impl Fixture {
         self.handle.as_ref().expect("server running").expire_sessions();
     }
 
+    /// Closes the connections of the server (see `ServerHandle::close_connections`).
+    pub(crate) fn close_connections(&self) {
+        self.handle.as_ref().expect("server running").close_connections();
+    }
+
+    /// Serves another connection in memory.
+    pub(crate) fn serve(&self, stream: DuplexStream) {
+        self.handle.as_ref().expect("server running").serve_stream(stream, None);
+    }
+
     pub(crate) fn set_network_interfaces(&self, interfaces: Vec<ironsmb_tokio::NetworkInterfaceInfo>) {
         self.handle
             .as_ref()

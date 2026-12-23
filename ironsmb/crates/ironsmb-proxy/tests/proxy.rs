@@ -1023,6 +1023,37 @@ fn policy_refuses_odd_share_paths() {
     }
 }
 
+/// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends; one with a session stays, however quiet.
+#[tokio::test]
+async fn reoriginate_ends_connections_without_a_login() {
+    let backend = backend(|c| c).await;
+    let inbound = || {
+        let mut inbound = inbound();
+        inbound.login_timeout = std::time::Duration::from_secs(3);
+        inbound
+    };
+    let policy = Policy::new().allow_any_share();
+    let (proxy, serving) = terminating_proxy(backend.connect(), inbound(), policy.clone());
+    let (mut logged_in, _) = raw_client(proxy).await;
+
+    let (_silent, task) = terminating_proxy(backend.connect(), inbound(), policy.clone());
+    finish(task).await;
+    let (proxy, task) = terminating_proxy(backend.connect(), inbound(), policy);
+    let mut half_way = RawClient::connect(proxy, patient(ClientConfig::default())).await;
+    let started = half_way
+        .start_sessions(&credentials(PROXY_USER, PROXY_PASSWORD), 1)
+        .await;
+    assert_eq!(started, 1);
+    finish(task).await;
+
+    let header = logged_in.header(Command::Echo);
+    logged_in.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert_eq!(statuses(&finals(&mut logged_in, 1).await), [NtStatus::SUCCESS]);
+    drop(logged_in);
+    finish(serving).await;
+    backend.handle.shutdown().await;
+}
+
 /// [MS-SMB2] 3.3.5.2.3: a message id is good for one request.
 #[tokio::test]
 async fn reoriginate_ends_clients_that_replay_a_message() {

@@ -15,6 +15,7 @@ use ironsmb_tokio::Session;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::driver::{ProxyError, write_frames};
 use crate::filter::{Filter, RequestInfo, Verdict, Visibility, is_dfs_share, request_file_id, set_request_file_id};
@@ -236,6 +237,7 @@ where
     // A larger request would be one the server refuses.
     let mut inbound = Arc::unwrap_or_clone(inbound);
     inbound.max_io_size = inbound.max_io_size.min(outbound.client().max_io_size());
+    let login_timeout = inbound.login_timeout;
     let terminator = Arc::new(Mutex::new(Terminator::new(Arc::new(inbound))));
     let filter = Arc::new(Mutex::new(filter));
     let tracker: Shared<Tracker> = Arc::default();
@@ -243,6 +245,8 @@ where
     let mut tasks = JoinSet::new();
     let mut frames = FrameReader::new();
     let mut buf = vec![0u8; 64 * 1024];
+
+    let mut login_deadline = Instant::now().checked_add(login_timeout);
 
     let result = 'outer: loop {
         // Reap finished calls.
@@ -253,11 +257,27 @@ where
                 break 'outer Err(ProxyError::Protocol("a call panicked".to_owned()));
             }
         }
-        // A client that does not read its answers gets no more of them.
-        if !tx.room().await {
-            break Ok(());
+        if lock(&terminator).has_session() {
+            login_deadline = None;
         }
-        let n = match reader.read(&mut buf).await {
+        let read = async {
+            // A client that does not read its answers gets no more of them.
+            if !tx.room().await {
+                return Ok(0);
+            }
+            reader.read(&mut buf).await
+        };
+        let read = match login_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, read).await {
+                Ok(read) => read,
+                Err(_) => {
+                    tracing::debug!("closing the client connection: nobody logged in in time");
+                    break Ok(());
+                }
+            },
+            None => read.await,
+        };
+        let n = match read {
             Ok(0) => break Ok(()),
             Ok(n) => n,
             Err(e) => break Err(e.into()),

@@ -34,6 +34,8 @@ const PIPELINE_DEPTH: usize = 4;
 const DIRECTORY_BUFFER: u32 = 65536;
 /// Output buffer of CHANGE_NOTIFY requests.
 const NOTIFY_BUFFER: u32 = 65536;
+/// The most entries [`File::list`] returns.
+const LONGEST_LISTING: usize = 1 << 22;
 
 /// An open file, directory or named pipe.
 ///
@@ -290,7 +292,7 @@ impl File {
         });
         let response = self.tree.send(&request, output_buffer_length as usize).await?;
         match response.body {
-            ResponseBody::QueryInfo(body) => Ok(body.buffer),
+            ResponseBody::QueryInfo(body) => limited_output(Command::QueryInfo, body.buffer, output_buffer_length),
             _ => Err(Error::Status {
                 command: Command::QueryInfo,
                 status: response.header.status,
@@ -383,7 +385,7 @@ impl File {
         let response = self.tree.send(&request, size).await?.check(Command::Ioctl)?;
         match response.body {
             ResponseBody::Ioctl(body) => Ok(ReadResult {
-                data: body.output,
+                data: limited_output(Command::Ioctl, body.output, max_output)?,
                 more: response.header.status == NtStatus::BUFFER_OVERFLOW,
             }),
             _ => Err(Error::Status {
@@ -414,7 +416,11 @@ impl File {
                 overflow: true,
             }),
             (NtStatus::SUCCESS, ResponseBody::ChangeNotify(body)) => Ok(DirectoryChanges {
-                changes: FileNotifyInformation::decode_list(&body.buffer)?,
+                changes: FileNotifyInformation::decode_list(&limited_output(
+                    Command::ChangeNotify,
+                    body.buffer,
+                    output,
+                )?)?,
                 overflow: false,
             }),
             (status, _) => Err(Error::Status {
@@ -445,7 +451,8 @@ impl File {
                     if body.buffer.is_empty() {
                         return Ok(entries);
                     }
-                    entries.extend(DirectoryEntry::decode_list(class, &body.buffer)?);
+                    let part = limited_output(Command::QueryDirectory, body.buffer, output)?;
+                    add_entries(&mut entries, class, &part, LONGEST_LISTING)?;
                 }
                 ResponseBody::Error(_)
                     if matches!(response.header.status, NtStatus::NO_MORE_FILES | NtStatus::NO_SUCH_FILE) =>
@@ -500,5 +507,51 @@ fn smaller(result: &Result<crate::connection::Response>, len: usize) -> Option<u
             Some((*granted as usize).saturating_mul(65536)).filter(|size| (1..len).contains(size))
         }
         _ => None,
+    }
+}
+
+/// The output of a response, which must not be longer than what was asked for: a caller counts on that.
+fn limited_output(command: Command, output: Vec<u8>, limit: u32) -> Result<Vec<u8>> {
+    if output.len() > limit as usize {
+        let length = output.len();
+        return Err(Error::protocol(format!(
+            "a {command:?} for at most {limit} bytes returned {length}"
+        )));
+    }
+    Ok(output)
+}
+
+/// Adds a part of a listing, unless that makes more than `limit` entries: a server could go on for ever.
+fn add_entries(
+    entries: &mut Vec<DirectoryEntry>,
+    class: FileInformationClass,
+    part: &[u8],
+    limit: usize,
+) -> Result<()> {
+    entries.extend(DirectoryEntry::decode_list(class, part)?);
+    if entries.len() > limit {
+        return Err(Error::protocol(format!("a directory of more than {limit} entries")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that never says that a listing is over does not make the client hold any amount of it.
+    #[test]
+    fn a_listing_has_an_end() {
+        let class = FileInformationClass::ID_BOTH_DIRECTORY;
+        // One entry without a name: nothing but its fixed part.
+        let part = [0u8; 104];
+        let mut entries = Vec::new();
+        for _ in 0..3 {
+            add_entries(&mut entries, class, &part, 3).expect("within the limit");
+        }
+        assert!(matches!(
+            add_entries(&mut entries, class, &part, 3),
+            Err(Error::Protocol(_))
+        ));
     }
 }

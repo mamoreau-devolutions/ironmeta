@@ -5,6 +5,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironsmb_tokio::connector::{KdcClient, SessionSetup};
+use ironsmb_tokio::pdu::CompletionFilter;
+use ironsmb_tokio::pdu::fscc::fsctl;
 use ironsmb_tokio::pdu::{
     Capabilities, CloseFlags, CloseRequest, Command, CreateRequest, Dialect, FLAGS_OFFSET, FileId, HEADER_SIZE, Header,
     HeaderFlags, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, Message, NegotiateRequest, NtStatus,
@@ -17,8 +19,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
 use crate::forger::{
-    altering_relay, create_options_relay, forging_relay, half_the_data, one_byte_more, separators_in_names,
-    unsigned_ioctls, without_last_token,
+    altering_relay, create_options_relay, forging_relay, half_the_data, longer_outputs, one_byte_more,
+    separators_in_names, unsigned_ioctls, without_last_token,
 };
 use crate::raw::RawClient;
 
@@ -89,6 +91,60 @@ async fn requests_beyond_the_credits_granted_end_the_connection() {
     chain_compound(&mut chain);
     send(&mut stream, &chain.concat()).await;
     assert!(receive(&mut stream).await.is_none(), "two requests on one credit");
+}
+
+/// A connection whose client reads nothing: the server is held up writing the NEGOTIATE response.
+async fn held_up(fixture: &Fixture) -> DuplexStream {
+    let (mut client, server) = tokio::io::duplex(16);
+    fixture.serve(server);
+    send(&mut client, &request(0, 1, negotiate())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client
+}
+
+/// Checks that the server closed the connection, without reading what it had to say.
+async fn closed(stream: &mut DuplexStream) {
+    tokio::time::timeout(PATIENCE, async {
+        while stream.write_all(&[0; 4]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the server closes the connection");
+}
+
+/// A client that does not read its answers does not keep its connection when the server closes it.
+#[tokio::test]
+async fn connections_close_while_the_client_does_not_read() {
+    let fixture = Fixture::start().await;
+    let mut client = held_up(&fixture).await;
+    fixture.close_connections();
+    closed(&mut client).await;
+}
+
+/// [MS-SMB2] 3.3.6.3: connections on which nobody logs in end, wherever they stopped; the others stay.
+#[tokio::test]
+async fn connections_without_a_login_end() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.login_timeout = Duration::from_secs(3);
+        config
+    })
+    .await;
+    let config = || patient(ClientConfig::default());
+    let mut logged_in = RawClient::connect(fixture.connect(), config()).await;
+    logged_in.authenticate(&credentials()).await;
+
+    let mut silent = fixture.connect();
+    let mut half_way = RawClient::connect(fixture.connect(), config()).await;
+    assert_eq!(half_way.start_sessions(&credentials(), 1).await, 1);
+    let mut held_up = held_up(&fixture).await;
+    assert!(receive(&mut silent).await.is_none());
+    assert!(half_way.receive().await.is_none());
+    closed(&mut held_up).await;
+
+    let header = logged_in.header(Command::Echo);
+    logged_in.send_encrypted(vec![(header, RequestBody::Echo)]).await;
+    assert!(logged_in.receive().await.is_some());
 }
 
 /// A transport header announcing 16 MiB, then nothing: the server neither waits forever for the rest nor holds
@@ -336,6 +392,48 @@ async fn counts_beyond_the_request_are_refused() {
     assert!(matches!(read, Err(Error::Protocol(_))), "{read:?}");
 }
 
+/// Nor can it return more than the client has room for.
+#[tokio::test]
+async fn outputs_beyond_the_request_are_refused() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    let (relay, altering) = altering_relay(fixture.connect(), longer_outputs);
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let file = tree.open("output.txt", &options).await.expect("open");
+    let root = tree
+        .open("", &OpenOptions::new().read(true).directory(true))
+        .await
+        .expect("open the root");
+    file.metadata().await.expect("metadata");
+    root.list("*").await.expect("a listing");
+    altering.store(true, Ordering::SeqCst);
+    let metadata = file.metadata().await;
+    assert!(matches!(metadata, Err(Error::Protocol(_))), "{metadata:?}");
+    let interfaces = session.network_interfaces().await;
+    assert!(matches!(interfaces, Err(Error::Protocol(_))), "{interfaces:?}");
+    let entries = root.list("*").await;
+    assert!(matches!(entries, Err(Error::Protocol(_))), "{entries:?}");
+    let (changes, ()) = tokio::join!(root.change_notify(CompletionFilter::FILE_NAME, false), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::write(fixture.path("new.txt"), b"x").expect("write");
+        drop(tree.open("another.txt", &options).await);
+    });
+    assert!(matches!(changes, Err(Error::Protocol(_))), "{changes:?}");
+}
+
 /// Nothing signs the guest flag of a SESSION_SETUP response: a client that requires encryption must not take it as
 /// a reason to go on in clear.
 #[tokio::test]
@@ -576,7 +674,7 @@ async fn malformed_ioctls_are_refused() {
     let ipc = session.tree_connect("IPC$").await.expect("IPC$");
     let ioctl = async |flags: IoctlFlags, file_id: FileId| {
         let request = RequestBody::Ioctl(IoctlRequest {
-            ctl_code: ironsmb_tokio::pdu::fscc::fsctl::QUERY_NETWORK_INTERFACE_INFO,
+            ctl_code: fsctl::QUERY_NETWORK_INTERFACE_INFO,
             file_id,
             input: Vec::new(),
             max_input_response: 0,
@@ -683,7 +781,7 @@ async fn a_validation_without_room_for_its_answer_ends_the_connection() {
     .encode()
     .expect("encode");
     let request = RequestBody::Ioctl(IoctlRequest {
-        ctl_code: ironsmb_tokio::pdu::fscc::fsctl::VALIDATE_NEGOTIATE_INFO,
+        ctl_code: fsctl::VALIDATE_NEGOTIATE_INFO,
         file_id: FileId::RELATED,
         input,
         max_input_response: 0,

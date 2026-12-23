@@ -33,6 +33,23 @@ pub(crate) fn one_byte_more(frame: &mut Vec<u8>) {
     }
 }
 
+/// Makes the output of an IOCTL, QUERY_DIRECTORY, CHANGE_NOTIFY or QUERY_INFO response 65537 bytes long.
+pub(crate) fn longer_outputs(frame: &mut Vec<u8>) {
+    const LONGER: usize = 65537;
+    // OutputOffset and OutputCount of an IOCTL, OutputBufferOffset and OutputBufferLength of the others ([MS-SMB2]
+    // 2.2.32, 2.2.34, 2.2.36, 2.2.38).
+    let (offset, count) = match u16::from_le_bytes([frame[12], frame[13]]) {
+        11 => (HEADER_SIZE + 32, HEADER_SIZE + 36),
+        14..=16 => (HEADER_SIZE + 2, HEADER_SIZE + 4),
+        _ => return,
+    };
+    if frame[8..12] == [0; 4] {
+        let start = usize::from(u16::from_le_bytes([frame[offset], frame[offset + 1]]));
+        frame.resize(start + LONGER, 0);
+        frame[count..count + 4].copy_from_slice(&(LONGER as u32).to_le_bytes());
+    }
+}
+
 /// A READ response that carries half of the data it had.
 pub(crate) fn half_the_data(frame: &mut Vec<u8>) {
     const COUNT: usize = HEADER_SIZE + 4;

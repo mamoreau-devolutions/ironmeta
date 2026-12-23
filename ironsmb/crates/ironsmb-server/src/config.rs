@@ -266,6 +266,9 @@ pub struct ServerConfig {
     /// `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates ([MS-SMB2] 3.3.5.2.9). `None` (the
     /// default) never expires sessions.
     pub session_lifetime: Option<Duration>,
+    /// How long a client may take to log in, 45 seconds by default as on Windows: a connection on which nobody has
+    /// by then is closed ([MS-SMB2] 3.3.6.3).
+    pub login_timeout: Duration,
     /// Grants leases (`SMB2_GLOBAL_CAP_LEASING`) for 2.1 and later.
     pub leasing: bool,
     /// Grants leases on directories (`SMB2_GLOBAL_CAP_DIRECTORY_LEASING`) for 3.x, when `leasing` is set: read or
@@ -350,6 +353,7 @@ impl Default for ServerConfig {
             max_credits: 512,
             max_io_size: 8 * 1024 * 1024,
             session_lifetime: None,
+            login_timeout: Duration::from_secs(45),
             leasing: true,
             directory_leasing: true,
             oplock_break_timeout: Duration::from_secs(35),

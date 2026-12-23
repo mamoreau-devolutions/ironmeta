@@ -6,9 +6,9 @@ use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, Signer, SigningAlgorithm, transform_session_id};
 use ironsmb_pdu::compression::{CompressionContext, compress_message, decompress_message};
@@ -394,6 +394,8 @@ pub(crate) struct Connection {
     pub(crate) in_compound: bool,
     /// The connection runs over QUIC.
     pub(crate) over_quic: bool,
+    /// Somebody authenticated on this connection.
+    pub(crate) logged_in: Arc<AtomicBool>,
 }
 
 /// Serves one connection: a TCP stream, or the bidirectional stream of a QUIC connection. `local_addr` is the
@@ -415,7 +417,20 @@ where
     connection.over_quic = over_quic;
     let closer = Arc::new(Notify::new());
     connection.shared_sessions.closers().insert(id, Arc::clone(&closer));
-    let result = run(stream, &mut connection, &locks, notices, &closer).await;
+    let login_timeout = connection.config.login_timeout;
+    let logged_in = Arc::clone(&connection.logged_in);
+    // Whatever the connection is doing: a client that does not read holds up the writes.
+    let result = tokio::select! {
+        result = run(stream, &mut connection, &locks, notices) => result,
+        () = closer.notified() => {
+            debug!("closing connection: its session was replaced, or the server closes it");
+            Ok(())
+        }
+        () = nobody_logs_in(login_timeout, &logged_in) => {
+            debug!("closing connection: nobody logged in in time");
+            Ok(())
+        }
+    };
     connection.shared_sessions.closers().remove(&id);
     connection.with_sessions(Connection::disconnect);
     result
@@ -426,7 +441,6 @@ async fn run<S>(
     connection: &mut Connection,
     locks: &LockTable,
     mut notices: mpsc::UnboundedReceiver<Notice>,
-    closer: &Notify,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -483,10 +497,6 @@ where
                 }
             }
             () = pipe_wake.notified(), if !connection.pending_pipe_reads.is_empty() => {}
-            () = closer.notified() => {
-                debug!("closing connection: its session was replaced, or the server closes it");
-                return Ok(());
-            }
             () = &mut released, if !connection.pending_locks.is_empty() => {}
             () = &mut oplocks_changed, if create_deadline.is_some() => {}
             () = sleep_until_or_never(create_deadline) => {}
@@ -508,6 +518,14 @@ where
                 Err(broadcast::error::RecvError::Closed) => {}
             },
         }
+    }
+}
+
+/// Ends once a connection has been without a login for too long ([MS-SMB2] 3.3.6.3).
+async fn nobody_logs_in(timeout: Duration, logged_in: &AtomicBool) {
+    tokio::time::sleep(timeout).await;
+    if logged_in.load(Ordering::Relaxed) {
+        std::future::pending().await
     }
 }
 
@@ -578,6 +596,7 @@ impl Connection {
             next_async_id: 1,
             in_compound: false,
             over_quic: false,
+            logged_in: Arc::default(),
             config,
             negotiated: None,
             preauth: PreauthHash::default(),

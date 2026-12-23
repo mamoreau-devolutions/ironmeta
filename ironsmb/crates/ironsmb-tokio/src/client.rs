@@ -25,6 +25,7 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::Notify;
 
 use crate::connection::{Connection, Request, Response, SessionCrypto};
+use crate::file::limited_output;
 use crate::tree::Tree;
 use crate::{Error, Result};
 
@@ -1270,7 +1271,8 @@ impl Session {
             return Err(Error::protocol("unexpected IOCTL response"));
         };
         let port = self.client.peer.map_or(445, |peer| peer.port());
-        let mut interfaces = NetworkInterfaceInfo::decode_list(&body.output)?;
+        let mut interfaces =
+            NetworkInterfaceInfo::decode_list(&limited_output(Command::Ioctl, body.output, max_output)?)?;
         for interface in &mut interfaces {
             if interface.address.port() == 0 {
                 interface.address.set_port(port);
@@ -1319,7 +1321,10 @@ impl Session {
             tracing::debug!(%error, "IPC$ disconnect failed");
         }
         match result?.body {
-            ResponseBody::Ioctl(body) => Ok(DfsReferralResponse::decode(&body.output)?),
+            ResponseBody::Ioctl(body) => {
+                let output = limited_output(Command::Ioctl, body.output, max_output)?;
+                Ok(DfsReferralResponse::decode(&output)?)
+            }
             _ => Err(Error::protocol("unexpected IOCTL response")),
         }
     }
