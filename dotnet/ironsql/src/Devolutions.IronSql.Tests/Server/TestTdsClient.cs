@@ -1,5 +1,4 @@
 using System.Net.Security;
-using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -16,6 +15,9 @@ namespace Devolutions.IronSql.Tests.Server;
 /// <summary>The least of a client: a <see cref="ClientConnector"/> and the messages the tests hand it.</summary>
 internal sealed class TestTdsClient : IDisposable
 {
+    /// <summary>How long any one step may take: a connection that is lost fails its test, and not the whole run.</summary>
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(60);
+
     private readonly ServerPreLoginStream _raw;
     private readonly Stream _stream;
     private SslStream? _tls;
@@ -50,16 +52,12 @@ internal sealed class TestTdsClient : IDisposable
         Credentials = new SqlCredentials.Login("sa", "secret"),
     };
 
-    public static async Task<TestTdsClient> ConnectAsync(
-        SqlServer server,
+    public static Task<TestTdsClient> ConnectAsync(
+        TestServer server,
         SqlConfig? config = null,
         ISecurityContext? security = null,
-        SessionRecovery? recovery = null)
-    {
-        var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(server.LocalEndPoint);
-        return await ConnectAsync(tcp.GetStream(), config, security, recovery);
-    }
+        SessionRecovery? recovery = null) =>
+        ConnectAsync(server.Connect(), config, security, recovery);
 
     public static async Task<TestTdsClient> ConnectAsync(
         Stream stream,
@@ -99,20 +97,15 @@ internal sealed class TestTdsClient : IDisposable
             options.ApplicationProtocols = [new SslApplicationProtocol("tds/8.0")];
         }
 
-        await _tls.AuthenticateAsClientAsync(options);
-        await _raw.EndHandshakeAsync(default);
+        await _tls.AuthenticateAsClientAsync(options).WaitAsync(Limit);
+        await _raw.EndHandshakeAsync(default).AsTask().WaitAsync(Limit);
         if (!inPreLogin)
         {
             Assert.Equal("tds/8.0", _tls.NegotiatedApplicationProtocol.ToString());
         }
     }
 
-    public static async Task<TestTdsClient> OpenAsync(SqlServer server)
-    {
-        var tcp = new TcpClient { NoDelay = true };
-        await tcp.ConnectAsync(server.LocalEndPoint);
-        return new TestTdsClient(tcp.GetStream());
-    }
+    public static TestTdsClient Open(TestServer server) => new(server.Connect());
 
     public async Task SendAsync(
         PacketType type,
@@ -125,8 +118,8 @@ internal sealed class TestTdsClient : IDisposable
         for (var packets = writer.WrittenMemory; !packets.IsEmpty;)
         {
             var length = PacketHeader.Decode(packets.Span).Length;
-            await Current.WriteAsync(packets[..length]);
-            await Current.FlushAsync();
+            await Current.WriteAsync(packets[..length]).AsTask().WaitAsync(Limit);
+            await Current.FlushAsync().WaitAsync(Limit);
             packets = packets[length..];
             if (thenDisableTls)
             {
@@ -191,10 +184,10 @@ internal sealed class TestTdsClient : IDisposable
     public async Task<(PacketHeader Header, byte[] Payload)> ReadPacketAsync()
     {
         var header = new byte[PacketHeader.Size];
-        await Current.ReadExactlyAsync(header);
+        await Current.ReadExactlyAsync(header).AsTask().WaitAsync(Limit);
         var decoded = PacketHeader.Decode(header);
         var payload = new byte[decoded.PayloadLength];
-        await Current.ReadExactlyAsync(payload);
+        await Current.ReadExactlyAsync(payload).AsTask().WaitAsync(Limit);
         return (decoded, payload);
     }
 
@@ -210,17 +203,17 @@ internal sealed class TestTdsClient : IDisposable
             header.Encode(writer, packet);
         }
 
-        await Current.WriteAsync(writer.WrittenMemory);
-        await Current.FlushAsync();
+        await Current.WriteAsync(writer.WrittenMemory).AsTask().WaitAsync(Limit);
+        await Current.FlushAsync().WaitAsync(Limit);
     }
 
     public async Task<(SmpHeader Header, byte[] Data)> ReadSmpAsync()
     {
         var header = new byte[SmpHeader.Size];
-        await Current.ReadExactlyAsync(header);
+        await Current.ReadExactlyAsync(header).AsTask().WaitAsync(Limit);
         var decoded = SmpHeader.Decode(header);
         var data = new byte[decoded.DataLength];
-        await Current.ReadExactlyAsync(data);
+        await Current.ReadExactlyAsync(data).AsTask().WaitAsync(Limit);
         return (decoded, data);
     }
 

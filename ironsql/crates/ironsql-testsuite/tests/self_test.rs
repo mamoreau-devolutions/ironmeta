@@ -1486,6 +1486,61 @@ async fn endless_login_response_is_refused() {
     assert!(matches!(error, Error::Protocol(_)), "{error:?}");
 }
 
+/// A server that goes silent at any point of the login, between answers or inside of one: connecting ends at its timeout.
+#[tokio::test]
+async fn a_server_that_goes_silent_in_the_login_is_given_up() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // PRELOGIN: version 16.0, and whether the server encrypts (1 is always, 2 is never).
+    const ALWAYS: u8 = 1;
+    const NEVER: u8 = 2;
+    let answer = |encryption: u8| {
+        let mut answer = vec![
+            4, 1, 0, 26, 0, 0, 1, 0, 0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF, 16, 0, 0, 0, 0, 0,
+        ];
+        answer.push(encryption);
+        answer
+    };
+    // The start of a packet of 256 bytes, and of a TLS record in it.
+    let start = vec![4, 1, 1, 0, 0, 0, 1, 0, 0x16, 3, 3, 1, 0];
+    for (when, encryption, answers) in [
+        ("at PRELOGIN", NEVER, vec![]),
+        ("in PRELOGIN", NEVER, vec![answer(NEVER)[..12].to_vec()]),
+        ("at the TLS handshake", ALWAYS, vec![answer(ALWAYS)]),
+        ("in the TLS handshake", ALWAYS, vec![answer(ALWAYS), start.clone()]),
+        ("at the login", NEVER, vec![answer(NEVER)]),
+        ("in the login", NEVER, vec![answer(NEVER), start.clone()]),
+    ] {
+        let mut config = Config::new();
+        config.credentials = Credentials::SqlServer {
+            username: String::from("app"),
+            password: String::from(PASSWORD),
+        };
+        config.encryption = if encryption == ALWAYS {
+            EncryptionMode::On
+        } else {
+            EncryptionMode::NotSupported
+        };
+        config.trust_server_certificate = true;
+        config.connect_timeout = Duration::from_millis(500);
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let silent = tokio::spawn(async move {
+            let mut request = [0u8; 4096];
+            for answer in answers {
+                assert_ne!(server.read(&mut request).await.unwrap(), 0);
+                server.write_all(&answer).await.unwrap();
+            }
+            // Open, and silent.
+            core::future::pending::<()>().await;
+            drop(server);
+        });
+        let connected = tokio::time::timeout(Duration::from_secs(20), Client::connect_over(client, config)).await;
+        let error = connected.unwrap_or_else(|_| panic!("{when}: no limit")).unwrap_err();
+        assert!(matches!(error, Error::Timeout), "{when}: {error:?}");
+        silent.abort();
+    }
+}
+
 /// Logs in without encryption with a LOGIN7 larger than [MS-TDS] 2.2.6.4 allows (128K-1 bytes), sent in packets
 /// without END_OF_MESSAGE: `true` when the peer closes the connection instead of buffering the message.
 async fn refuses_oversized_login(port: u16) -> bool {

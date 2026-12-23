@@ -1,6 +1,7 @@
 using Devolutions.IronSql.Cli;
 using Devolutions.IronSql.Pdu;
 using Devolutions.IronSql.Server;
+using Devolutions.IronSql.Tests.Proxy;
 using Devolutions.IronSql.Tests.Server;
 using Xunit;
 
@@ -78,7 +79,7 @@ public class ToolTests
         Assert.Contains("error: A transport-level error", error);
     }
 
-    private static SqlServer Start() => SqlServer.Start(
+    private static TestServer Start() => TestServer.Start(
         new DelegateHandler((_, query) => query.Sql.Trim() switch
         {
             "ROWS" =>
@@ -97,7 +98,7 @@ public class ToolTests
         }),
         new SqlServerOptions { Certificate = TestTdsClient.Certificate });
 
-    private static string Connection(SqlServer server) =>
+    private static string Connection(TestServer server) =>
         $"Server={server.DataSource};User Id=sa;Password=secret;TrustServerCertificate=True";
 
     private static async Task<(int Code, string Output, string Error)> RunAsync(
@@ -112,6 +113,7 @@ public class ToolTests
             Input = new StringReader(input),
             Output = output,
             Error = error,
+            Options = new() { StreamConnector = MemoryNetwork.Instance },
             Variable = name => name == "IRONSQL_CONNECTION" ? variable : null,
         };
         var code = await tool.RunAsync(args).WaitAsync(TimeSpan.FromSeconds(30));

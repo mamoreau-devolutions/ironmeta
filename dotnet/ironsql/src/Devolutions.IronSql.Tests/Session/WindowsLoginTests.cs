@@ -224,13 +224,14 @@ public sealed class WindowsLoginTests
             throw new SkipException("only Windows impersonates");
         }
 
-        await using var server = SqlServer.Start(new DelegateHandler((session, _) => [Reply.Scalar("id", (int)session.Id)])
+        await using var server = TestServer.Start(new DelegateHandler((session, _) => [Reply.Scalar("id", (int)session.Id)])
         {
             OnLogin = _ => new LoginDecision.Accept(),
         });
         var users = new ConcurrentQueue<string>();
         var options = new ClientOptions
         {
+            StreamConnector = MemoryNetwork.Instance,
             SecurityContextFactory = new Factory(_ =>
             {
                 users.Enqueue(OperatingSystem.IsWindows() ? CurrentSid() : "");
@@ -252,7 +253,7 @@ public sealed class WindowsLoginTests
 
         await AsAnonymous(() => Open());
         Assert.Equal([self, "S-1-5-7"], users);
-        server.DropConnections();
+        await server.DropConnectionsAsync();
         await ProxyFixture.UntilClosedAsync(connection.CurrentClient!);
         var id = async ? await command.ExecuteScalarAsync() : command.ExecuteScalar();
         Assert.NotEqual(own, id);
@@ -354,7 +355,7 @@ public sealed class WindowsLoginTests
         return (string)command.ExecuteScalar()!;
     }
 
-    private static SqlServer Start() => SqlServer.Start(
+    private static TestServer Start() => TestServer.Start(
         ClientTests.Lengths(), new SqlServerOptions { Certificate = TestTdsClient.Certificate });
 
     /// <summary>What a login asks the security library for.</summary>
@@ -378,7 +379,7 @@ public sealed class WindowsLoginTests
     }
 
     private static async Task ConnectAsync(
-        SqlServer server,
+        TestServer server,
         SspiCredentials credentials,
         ClientOptions? options = null,
         bool async = true)

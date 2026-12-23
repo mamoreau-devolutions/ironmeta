@@ -61,7 +61,7 @@ public class SqlServerTests
                 return new LoginDecision.Accept();
             },
         });
-        using var client = await TestTdsClient.OpenAsync(server);
+        using var client = TestTdsClient.Open(server);
         await client.SendAsync(PacketType.PreLogin, new PreLogin { Encryption = PreLoginEncryption.Off }.Encode());
         Assert.Equal(PreLoginEncryption.Off, PreLogin.Decode(await client.ReadMessageAsync()).Encryption);
         await client.StartTlsAsync(inPreLogin: true);
@@ -80,7 +80,7 @@ public class SqlServerTests
         await using var serverPipe = new NamedPipeServerStream(
             name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
         var clientPipe = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
-        await Task.WhenAll(serverPipe.WaitForConnectionAsync(), clientPipe.ConnectAsync());
+        await Task.WhenAll(serverPipe.WaitForConnectionAsync(), clientPipe.ConnectAsync()).WaitAsync(Timeout);
         var serving = server.ServeAsync(serverPipe);
         using (var client = await TestTdsClient.ConnectAsync(clientPipe).WaitAsync(Timeout))
         {
@@ -110,7 +110,7 @@ public class SqlServerTests
             [[.. preLogin, .. preLogin]],
         })
         {
-            using var client = await TestTdsClient.OpenAsync(server);
+            using var client = TestTdsClient.Open(server);
             await client.StartTlsAsync(inPreLogin: false);
             foreach (var record in records)
             {
@@ -340,7 +340,7 @@ public class SqlServerTests
             new SqlServerOptions { OnConnectionError = errors.Add, MaxMessageLength = 10_000 });
 
         // During the login, 128 KiB at most, however many packets.
-        using var early = await TestTdsClient.OpenAsync(server);
+        using var early = TestTdsClient.Open(server);
         await Assert.ThrowsAnyAsync<IOException>(async () =>
         {
             await early.SendAsync(PacketType.PreLogin, new byte[200_000]);
@@ -390,7 +390,7 @@ public class SqlServerTests
         using (var client = await TestTdsClient.ConnectAsync(server))
         {
             await client.BatchAsync("x");
-            server.DropConnections();
+            await server.DropConnectionsAsync().WaitAsync(Timeout);
             await Assert.ThrowsAnyAsync<IOException>(() => client.ReadPacketAsync().WaitAsync(Timeout));
         }
 
@@ -570,8 +570,8 @@ public class SqlServerTests
         Assert.Equal("connection", accepted);
     }
 
-    internal static SqlServer Start(SqlHandler handler, SqlServerOptions? options = null) =>
-        SqlServer.Start(handler, (options ?? new SqlServerOptions()) with { Certificate = TestTdsClient.Certificate });
+    internal static TestServer Start(SqlHandler handler, SqlServerOptions? options = null) =>
+        TestServer.Start(handler, (options ?? new SqlServerOptions()) with { Certificate = TestTdsClient.Certificate });
 
     internal static SqlValue Scalar(List<Token> tokens) => tokens.OfType<RowToken>().First().Values[0];
 

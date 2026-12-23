@@ -16,6 +16,9 @@ internal sealed class Tool
     /// <summary>Reads an environment variable.</summary>
     public required Func<string, string?> Variable { get; init; }
 
+    /// <summary>How to connect, besides the connection string.</summary>
+    public ClientOptions? Options { get; init; }
+
     /// <summary>Runs a command line; returns the exit code.</summary>
     public async Task<int> RunAsync(IReadOnlyList<string> args, CancellationToken cancellationToken = default)
     {
@@ -84,7 +87,7 @@ internal sealed class Tool
     private async Task RunAsync(string connection, string? query, CancellationToken cancellationToken)
     {
         var config = SqlConfig.FromConnectionString(connection);
-        await using var client = await Client.ConnectAsync(config, cancellationToken: cancellationToken);
+        await using var client = await Client.ConnectAsync(config, Options, cancellationToken);
         var info = client.Info;
         await Error.WriteLineAsync(
             $"connected to {info.LoginAck.ProgramName.Trim()} {info.LoginAck.ServerVersion} (TDS {info.TdsVersion}, "

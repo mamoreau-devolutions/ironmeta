@@ -163,14 +163,14 @@ public class MarsServerTests
         Assert.IsType<SqlProtocolException>(error);
     }
 
-    private static SqlServer Start(SqlHandler handler, Action<Exception>? onError = null) =>
+    private static TestServer Start(SqlHandler handler, Action<Exception>? onError = null) =>
         SqlServerTests.Start(handler, new SqlServerOptions
         {
             Acceptor = new AcceptorOptions { Mars = true },
             OnConnectionError = onError,
         });
 
-    private static async Task<TestTdsClient> ConnectAsync(SqlServer server, EncryptionMode encryption)
+    private static async Task<TestTdsClient> ConnectAsync(TestServer server, EncryptionMode encryption)
     {
         var client = await TestTdsClient.ConnectAsync(
             server,

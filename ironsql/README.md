@@ -194,6 +194,9 @@ server responses on the stable toolchain, and [`fuzz/`](fuzz) has coverage-guide
   SQL Server 2025 accepts both.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
+- On Windows, the last message of a server that ends a session (error 596 for a `KILL`) is often lost: the server resets
+  the connection right after, Windows drops what was not read yet, and Tokio reads only once it is told that there is
+  something. The error is then one of I/O (10054). The C# client has a read waiting, and gets the message.
 
 ## License
 

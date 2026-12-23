@@ -21,9 +21,15 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
     public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
         new(new ConnectedStream(Connect()));
 
+    /// <summary>
+    /// Whether the stream of a client tells that its other side closed, by <see cref="Stream.CanRead"/>. A stream in general
+    /// does not, short of reading it.
+    /// </summary>
+    public bool TellsEnd { get; init; }
+
     public Stream Connect()
     {
-        var (server, client) = CreatePair();
+        var (server, client) = CreatePair(TellsEnd);
         Serve(server);
         return client;
     }
@@ -55,19 +61,21 @@ internal sealed class MemoryListener(Func<Stream, CancellationToken, Task> serve
     }
 
     /// <summary>The two ends of a connection.</summary>
-    public static (Stream Server, Stream Client) CreatePair()
+    /// <param name="tellsEnd">See <see cref="TellsEnd"/>.</param>
+    public static (Stream Server, Stream Client) CreatePair(bool tellsEnd = false)
     {
         var up = new Pipe();
         var down = new Pipe();
-        return (new End(up.Reader, down.Writer), new End(down.Reader, up.Writer));
+        var server = new End(up.Reader, down.Writer, null);
+        return (server, new End(down.Reader, up.Writer, tellsEnd ? server : null));
     }
 
-    private sealed class End(PipeReader reader, PipeWriter writer) : Stream
+    private sealed class End(PipeReader reader, PipeWriter writer, End? watched) : Stream
     {
         private readonly Stream _input = reader.AsStream();
         private int _closed;
 
-        public override bool CanRead => _closed == 0;
+        public override bool CanRead => _closed == 0 && watched is not { _closed: not 0 };
 
         public override bool CanSeek => false;
 
