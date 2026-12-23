@@ -58,7 +58,7 @@ internal sealed class SmpMux(Transport transport)
     }
 
     private static bool HasData(Endpoint endpoint) =>
-        endpoint.Received.Count != 0 || endpoint.Session.State is SmpState.FinReceived or SmpState.Closed;
+        endpoint.IsClosed || endpoint.Received.Count != 0 || endpoint.Session.State is SmpState.FinReceived or SmpState.Closed;
 
     private static bool CanSend(Endpoint endpoint) =>
         endpoint.Session.CanSend || endpoint.Session.State != SmpState.Established;
@@ -343,6 +343,9 @@ internal sealed class SmpMux(Transport transport)
             {
                 Fail(new IOException("the connection was closed"));
             }
+
+            // One of them may wait for this session, whose server owes it no answer.
+            Wake();
         }
 
         if (last)
@@ -355,7 +358,7 @@ internal sealed class SmpMux(Transport transport)
         {
             await SendQueued(async).ConfigureAwait(false);
         }
-        catch (IOException)
+        catch (Exception e) when (Client.IsTransportError(e))
         {
             // The other sessions find out.
         }
@@ -439,7 +442,19 @@ internal sealed class SmpMux(Transport transport)
 
         public override bool IsAlive() => mux.IsAlive(endpoint);
 
-        public override void Abort() => mux.Abort();
+        /// <summary>A session that is closed has nothing to end: what it was doing fails, and the others go on.</summary>
+        public override void Abort()
+        {
+            lock (mux._gate)
+            {
+                if (endpoint.IsClosed)
+                {
+                    return;
+                }
+            }
+
+            mux.Abort();
+        }
 
         public override ValueTask Close(bool async) => mux.Close(async, endpoint);
     }

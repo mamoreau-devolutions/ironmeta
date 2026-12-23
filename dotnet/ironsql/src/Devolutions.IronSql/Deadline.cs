@@ -29,6 +29,9 @@ internal sealed class Deadline : IDisposable
 
     public CancellationToken Token => _source.Token;
 
+    /// <summary>The token of the caller, who gave up when it is cancelled.</summary>
+    public CancellationToken Caller => _whole?.Caller ?? _caller;
+
     public bool IsExpired => _source.IsCancellationRequested && !_caller.IsCancellationRequested;
 
     /// <summary>What is left; null without a limit.</summary>

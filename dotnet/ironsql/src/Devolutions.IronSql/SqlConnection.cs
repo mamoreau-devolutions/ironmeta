@@ -259,6 +259,7 @@ public sealed class SqlConnection : DbConnection, ICloneable
         var client = OpenClient;
         lock (_gate)
         {
+            ThrowIfNotCurrent(client);
             foreach (var session in _sessions.Prepend(client))
             {
                 if (!session.IsBroken && _readers.TryAdd(session, reader))
@@ -274,10 +275,19 @@ public sealed class SqlConnection : DbConnection, ICloneable
         }
 
         var added = await client.OpenSession(async).ConfigureAwait(false);
-        lock (_gate)
+        try
         {
-            _sessions.Add(added);
-            _readers.Add(added, reader);
+            lock (_gate)
+            {
+                ThrowIfNotCurrent(client);
+                _sessions.Add(added);
+                _readers.Add(added, reader);
+            }
+        }
+        catch
+        {
+            await added.Close(async).ConfigureAwait(false);
+            throw;
         }
 
         return added;
@@ -435,9 +445,9 @@ public sealed class SqlConnection : DbConnection, ICloneable
             lock (_gate)
             {
                 closed = opening.IsCancellationRequested;
-                _opening = null;
                 if (!closed)
                 {
+                    _opening = null;
                     _pooled = pooled;
                     _hidePassword = true;
                 }
@@ -453,11 +463,19 @@ public sealed class SqlConnection : DbConnection, ICloneable
         {
             throw new InvalidOperationException("the connection was closed while it was opening", e);
         }
+        catch (OperationCanceledException e) when (e.CancellationToken != cancellationToken)
+        {
+            throw new OperationCanceledException(e.Message, e, cancellationToken);
+        }
         finally
         {
             lock (_gate)
             {
-                _opening = null;
+                if (ReferenceEquals(_opening, opening))
+                {
+                    _opening = null;
+                }
+
                 opening.Dispose();
             }
         }
@@ -472,7 +490,10 @@ public sealed class SqlConnection : DbConnection, ICloneable
         List<SqlDataReader?> readers;
         lock (_gate)
         {
-            _opening?.Cancel();
+            // Not in this thread: what goes on because of it may need the gate. The connection is closed from now on,
+            // however long that takes.
+            _ = _opening?.CancelAsync();
+            _opening = null;
             pooled = _pooled;
             _pooled = null;
             sessions = [.. _sessions];
@@ -489,7 +510,12 @@ public sealed class SqlConnection : DbConnection, ICloneable
         }
 
         // What is left of the responses is of no use to anyone.
-        readers.ForEach(reader => reader?.Detach());
+        foreach (var reader in readers.OfType<SqlDataReader>())
+        {
+            await reader.EndReading(async).ConfigureAwait(false);
+            reader.Detach();
+        }
+
         foreach (var session in sessions)
         {
             await session.Close(async).ConfigureAwait(false);
@@ -540,6 +566,15 @@ public sealed class SqlConnection : DbConnection, ICloneable
         };
         await client.Manage(async, new TmRequest.Begin(level, ""), cancellationToken).ConfigureAwait(false);
         return _transaction = new SqlTransaction(this, client, isolationLevel);
+    }
+
+    /// <summary>Holds the gate. The connection may have closed meanwhile, and <paramref name="client"/> be somebody else's.</summary>
+    private void ThrowIfNotCurrent(Client client)
+    {
+        if (!ReferenceEquals(_pooled?.Client, client))
+        {
+            throw new InvalidOperationException("Invalid operation. The connection is closed.");
+        }
     }
 
     private void ThrowIfOpen()

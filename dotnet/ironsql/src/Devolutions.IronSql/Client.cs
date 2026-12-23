@@ -58,6 +58,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
     private PacketType? _unfinished;
     private bool _closed;
 
+    /// <summary>1 while something is sent or read: see <see cref="Enter"/>.</summary>
+    private int _busy;
+
     private Client(SqlConfig config, ClientOptions options, Established established, SharedState shared)
     {
         _config = config.ColumnEncryption is not null && options.ColumnEncryption is { } keyStores
@@ -269,7 +272,14 @@ public sealed class Client : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Closes the connection from another thread: what is in progress fails.</summary>
-    internal void Abort() => _channel.Transport.Abort();
+    internal void Abort()
+    {
+        IsBroken = true;
+        _channel.Transport.Abort();
+    }
+
+    /// <summary>Whether an operation is in progress, which only its own caller knows the end of.</summary>
+    internal bool IsBusy => Volatile.Read(ref _busy) != 0;
 
     /// <summary>Whether the connection looks open. Only for a session without a pending response.</summary>
     internal bool IsAlive() => !IsBroken && (HasPendingResponse || _channel.Transport.IsAlive());
@@ -278,8 +288,13 @@ public sealed class Client : IAsyncDisposable, IDisposable
     /// Makes the session as new for somebody else: the next request resets it on the server. A transaction in progress is
     /// rolled back now, for its locks would last until then.
     /// </summary>
+    /// <exception cref="InvalidOperationException">An operation is in progress: it would get the answers of the next user.</exception>
     internal async ValueTask Recycle(bool async)
     {
+        using (Enter())
+        {
+        }
+
         await FinishResponse(async, default).ConfigureAwait(false);
         if (InTransaction)
         {
@@ -527,13 +542,16 @@ public sealed class Client : IAsyncDisposable, IDisposable
     internal async ValueTask SendBulk(bool async, ReadOnlyMemory<byte> packets, CancellationToken cancellationToken)
     {
         using var watching = _watch.Start(CommandTimeout, cancellationToken);
-        try
+        using (Enter())
         {
-            await _channel.SendPart(async, PacketType.BulkLoad, packets).ConfigureAwait(false);
-        }
-        catch (Exception e) when (IsTransportError(e))
-        {
-            throw Break(e, sending: true, cancellationToken);
+            try
+            {
+                await _channel.SendPart(async, PacketType.BulkLoad, packets).ConfigureAwait(false);
+            }
+            catch (Exception e) when (IsTransportError(e))
+            {
+                throw Break(e, sending: true, cancellationToken);
+            }
         }
 
         var reason = _watch.Reason;
@@ -580,7 +598,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         ClearErrors();
     }
 
-    private static bool IsTransportError(Exception e) =>
+    internal static bool IsTransportError(Exception e) =>
         e is IOException or SocketException or ObjectDisposedException or WireFormatException or InvalidOperationException;
 
     private static (PacketChannel Channel, TokenDecoder Decoder) Adopt(Established established)
@@ -769,6 +787,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
         CancellationToken cancellationToken,
         PacketStatus status = PacketStatus.None)
     {
+        using var turn = Enter();
         ClearErrors();
         _buffer.Clear();
         _decoder.Reset();
@@ -801,6 +820,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
             return null;
         }
 
+        using var turn = Enter();
         try
         {
             while (true)
@@ -847,6 +867,13 @@ public sealed class Client : IAsyncDisposable, IDisposable
             throw Break(e, sending: false, cancellationToken);
         }
     }
+
+    /// <summary>
+    /// Starts to send or to read, until the result is disposed. Two operations at once would each get a part of the answer.
+    /// </summary>
+    private Turn Enter() => Interlocked.Exchange(ref _busy, 1) == 0
+        ? new Turn(this)
+        : throw new InvalidOperationException("another operation of the connection is in progress");
 
     private bool TryDecode([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Token? token)
     {
@@ -966,6 +993,11 @@ public sealed class Client : IAsyncDisposable, IDisposable
         }
     }
 
+    private readonly struct Turn(Client client) : IDisposable
+    {
+        public void Dispose() => Volatile.Write(ref client._busy, 0);
+    }
+
     private enum Interruption
     {
         None,
@@ -1008,6 +1040,9 @@ public sealed class Client : IAsyncDisposable, IDisposable
         /// <summary>When the timer fires; 0 when it does not.</summary>
         private long _scheduled;
         private bool _operating;
+
+        /// <summary>The token of the operation in progress.</summary>
+        private CancellationToken _token;
         private bool _attention;
         private bool _acknowledged;
 
@@ -1033,12 +1068,13 @@ public sealed class Client : IAsyncDisposable, IDisposable
             lock (_gate)
             {
                 _operating = true;
+                _token = cancellationToken;
                 _due = timeout > TimeSpan.Zero ? Environment.TickCount64 + (long)timeout.TotalMilliseconds : 0;
                 SetTimer();
             }
 
             var registration = cancellationToken.CanBeCanceled
-                ? cancellationToken.UnsafeRegister(static state => ((Watch)state!).Interrupt(Interruption.Cancelled), this)
+                ? cancellationToken.UnsafeRegister(static (state, token) => ((Watch)state!).OnCancelled(token), this)
                 : default;
             return new Operation(this, registration);
         }
@@ -1047,24 +1083,46 @@ public sealed class Client : IAsyncDisposable, IDisposable
         {
             lock (_gate)
             {
-                if (Reason != Interruption.None || !(IsActive || _operating))
+                if (!TryInterrupt(reason))
                 {
                     return;
                 }
-
-                Reason = reason;
-                _closing = Environment.TickCount64 + (long)_client._options.CancelTimeout.TotalMilliseconds;
-                SetTimer();
-                if (!IsActive)
-                {
-                    // The request is not all sent. ResponseStarts goes on from here.
-                    return;
-                }
-
-                _attention = true;
             }
 
             _ = _client.SendAttention();
+        }
+
+        /// <summary>
+        /// The caller gives up an operation. It may be over when this thread gets here, and the next one is not concerned.
+        /// </summary>
+        private void OnCancelled(CancellationToken token)
+        {
+            lock (_gate)
+            {
+                if (!_operating || _token != token || !TryInterrupt(Interruption.Cancelled))
+                {
+                    return;
+                }
+            }
+
+            _ = _client.SendAttention();
+        }
+
+        /// <summary>Holds the gate. Returns whether an ATTENTION is to be sent now.</summary>
+        private bool TryInterrupt(Interruption reason)
+        {
+            if (Reason != Interruption.None || !(IsActive || _operating))
+            {
+                return false;
+            }
+
+            Reason = reason;
+            _closing = Environment.TickCount64 + (long)_client._options.CancelTimeout.TotalMilliseconds;
+            SetTimer();
+
+            // A request that is not all sent goes on, and ResponseStarts from here.
+            _attention = IsActive;
+            return _attention;
         }
 
         /// <summary>The request is sent.</summary>
@@ -1127,6 +1185,7 @@ public sealed class Client : IAsyncDisposable, IDisposable
             lock (_gate)
             {
                 _operating = false;
+                _token = default;
                 _due = 0;
             }
         }
@@ -1162,7 +1221,6 @@ public sealed class Client : IAsyncDisposable, IDisposable
 
         private void OnTimer()
         {
-            bool timedOut;
             lock (_gate)
             {
                 _scheduled = 0;
@@ -1174,19 +1232,20 @@ public sealed class Client : IAsyncDisposable, IDisposable
                     return;
                 }
 
-                timedOut = _due != 0 && _due <= now;
+                var timedOut = _due != 0 && _due <= now;
                 if (timedOut)
                 {
                     _due = 0;
                 }
 
                 SetTimer();
+                if (!timedOut || !TryInterrupt(Interruption.TimedOut))
+                {
+                    return;
+                }
             }
 
-            if (timedOut)
-            {
-                Interrupt(Interruption.TimedOut);
-            }
+            _ = _client.SendAttention();
         }
 
         public readonly struct Operation(Watch watch, CancellationTokenRegistration registration) : IDisposable

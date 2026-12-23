@@ -46,10 +46,43 @@ public sealed class QueryStream : IAsyncEnumerable<QueryItem>
 
     public async IAsyncEnumerator<QueryItem> GetAsyncEnumerator(CancellationToken cancellationToken = default)
     {
-        while (await NextAsync().ConfigureAwait(false) is { } item)
+        if (!cancellationToken.CanBeCanceled)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            while (await NextAsync().ConfigureAwait(false) is { } item)
+            {
+                yield return item;
+            }
+
+            yield break;
+        }
+
+        using var either = CancellationTokenSource.CreateLinkedTokenSource(_cancellationToken, cancellationToken);
+        while (await NextAsync(cancellationToken, either.Token).ConfigureAwait(false) is { } item)
+        {
             yield return item;
+        }
+    }
+
+    /// <summary>Reads the next part, and tells with the token of the caller who gave up.</summary>
+    private async ValueTask<QueryItem?> NextAsync(CancellationToken cancellationToken, CancellationToken either)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // What was read ahead needs no wait that would be cancelled.
+            _client.Cancel();
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        try
+        {
+            return await _client.Next(async: true, either).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException e) when (e.CancellationToken == either)
+        {
+            throw new OperationCanceledException(
+                e.Message,
+                e,
+                cancellationToken.IsCancellationRequested ? cancellationToken : _cancellationToken);
         }
     }
 }

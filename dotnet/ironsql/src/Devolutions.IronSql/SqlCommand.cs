@@ -159,8 +159,8 @@ public sealed class SqlCommand : DbCommand, ICloneable
         return clone;
     }
 
-    /// <summary>The reader is done with the session.</summary>
-    internal void Finished() => _running = null;
+    /// <summary>A reader is done with its session. Another one of the command may run on another session since.</summary>
+    internal void Finished(Client? session) => Interlocked.CompareExchange(ref _running, null, session);
 
     /// <summary>What a procedure returned, or an output parameter.</summary>
     internal void SetOutput(QueryItem item)

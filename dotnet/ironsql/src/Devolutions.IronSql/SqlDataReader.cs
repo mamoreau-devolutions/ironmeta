@@ -39,6 +39,9 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     private bool _hasRead;
     private bool _hasOptions;
     private bool _closed;
+
+    /// <summary>The last asynchronous read, which may still be in progress.</summary>
+    private Task? _reading;
     private int _recordsAffected = -1;
 
     internal SqlDataReader(SqlCommand command, SqlConnection connection, CommandBehavior behavior)
@@ -68,14 +71,16 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     public override bool Read() => Read(async: false, default).GetAwaiter().GetResult();
 
     public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
-        IsGivenUp(cancellationToken) ? Task.FromCanceled<bool>(cancellationToken) : Read(async: true, cancellationToken).AsTask();
+        IsGivenUp(cancellationToken)
+            ? Task.FromCanceled<bool>(cancellationToken)
+            : Watched(Read(async: true, cancellationToken).AsTask());
 
     public override bool NextResult() => NextResult(async: false, default).GetAwaiter().GetResult();
 
     public override Task<bool> NextResultAsync(CancellationToken cancellationToken) =>
         IsGivenUp(cancellationToken)
             ? Task.FromCanceled<bool>(cancellationToken)
-            : NextResult(async: true, cancellationToken).AsTask();
+            : Watched(NextResult(async: true, cancellationToken).AsTask());
 
     /// <summary>
     /// Reads the rest of the results, for the statements behind them to run and the output parameters to get their values.
@@ -299,9 +304,31 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
     internal void Detach()
     {
         _closed = true;
+        _command.Finished(_client);
         _client = null;
         _row = null;
-        _command.Finished();
+    }
+
+    /// <summary>
+    /// Stops the read that the caller left in progress, which fails, and waits for its end: only one may use the session. An
+    /// event handler may close the reader too, inside a read that waits for nothing then.
+    /// </summary>
+    internal async ValueTask EndReading(bool async)
+    {
+        if (_reading is not { IsCompleted: false } reading || _client is not { IsBusy: true } client)
+        {
+            return;
+        }
+
+        client.Cancel();
+        if (async)
+        {
+            await reading.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+        else
+        {
+            ((IAsyncResult)reading).AsyncWaitHandle.WaitOne();
+        }
     }
 
     /// <summary>
@@ -438,6 +465,7 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
             return;
         }
 
+        await EndReading(async).ConfigureAwait(false);
         var client = _client;
         while (client is { HasPendingResponse: true, IsBroken: false })
         {
@@ -450,6 +478,11 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
             catch (Exception e) when (e is SqlException or ColumnEncryptionException)
             {
                 // Results that nobody wants to see have errors that nobody wants to see.
+            }
+            catch (InvalidOperationException)
+            {
+                // Another thread reads.
+                client.Abort();
             }
         }
 
@@ -492,6 +525,12 @@ public sealed class SqlDataReader : DbDataReader, IDbColumnSchemaGenerator
         }
 
         base.Dispose(disposing);
+    }
+
+    private Task<bool> Watched(Task<bool> reading)
+    {
+        _reading = reading;
+        return reading;
     }
 
     private static bool IsHidden(ColumnOrigin origin) => (origin.Status & SqlColumn.HiddenStatus) != 0;

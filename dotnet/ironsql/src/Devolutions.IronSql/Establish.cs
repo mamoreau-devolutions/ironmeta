@@ -498,7 +498,7 @@ internal static class Establish
 
         if (deadline.Token.IsCancellationRequested)
         {
-            throw new OperationCanceledException("the connection was given up", cause, deadline.Token);
+            throw new OperationCanceledException("the connection was given up", cause, deadline.Caller);
         }
     }
 
