@@ -16,8 +16,8 @@ namespace Devolutions.IronPosh.WinRm;
 /// connections, one is always left for requests that send. With only one, the client waits for output for a second at a
 /// time, and for that of the session only when it expects an answer.</para>
 /// <para>A request that waits for output is never canceled: that would lose its connection, and maybe the output.</para>
-/// <para>For the same reason the session ends when a connection is lost with a request on it. One that is lost while
-/// nothing uses it is replaced.</para>
+/// <para>For the same reason the session ends when a connection is lost with such a request on it, unless
+/// <see cref="WinRmShellOptions.RobustConnections"/> is set. One that is lost while nothing uses it is replaced.</para>
 /// </remarks>
 public sealed class WinRmShellTransport : IPsrpTransport
 {
@@ -103,7 +103,8 @@ public sealed class WinRmShellTransport : IPsrpTransport
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
         _options = options;
-        _connections = new WinRmTransport(options.Connection);
+        _connections = new WinRmTransport(
+            options.RobustConnections ? options.Connection with { RobustConnections = true } : options.Connection);
         _isSingle = options.Connection.MaxConnections == 1;
         _pollsSession = options.Connection.MaxConnections > 2;
         _maxPolls = Math.Max(1, options.Connection.MaxConnections - 1);
@@ -137,7 +138,21 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
     private async Task CreateShellAsync(Request request)
     {
-        var body = await ExchangeAsync(request, _options.OpenTimeout, CancellationToken.None).ConfigureAwait(false);
+        // First, to tell a server that is not there from one that may have created the shell.
+        await _connections.ConnectAsync(CancellationToken.None).ConfigureAwait(false);
+        Element body;
+        try
+        {
+            body = await ExchangeAsync(request, _options.OpenTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (IOException e)
+        {
+            throw new IOException(
+                "the connection was lost while the server created the session. If there is one, the server ends it when it has been " +
+                $"idle for long enough: {e.Message}",
+                e);
+        }
+
         var selectors = body.Path("ResourceCreated", "ReferenceParameters", "SelectorSet")?.ChildrenNamed("Selector")
             .Select(s => (Name: s.Attribute("Name") ?? "", Value: s.Text.Trim())).ToList() ?? [];
         if (selectors.Count == 0)
@@ -208,10 +223,24 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
     }
 
-    public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
-        _pipelines.TryGetValue(pipelineId, out var pipeline)
-            ? SignalAsync(pipeline, Shell.StopCode, cancellationToken)
-            : Task.CompletedTask;
+    /// <exception cref="WinRmRequestLostException">The connection was lost: the pipeline may still run.</exception>
+    public async Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken)
+    {
+        if (!_pipelines.TryGetValue(pipelineId, out var pipeline))
+        {
+            return;
+        }
+
+        try
+        {
+            await SignalAsync(pipeline, Shell.StopCode, cancellationToken).ConfigureAwait(false);
+        }
+        catch (IOException e)
+        {
+            throw new WinRmRequestLostException(
+                $"the connection was lost while the server was told to stop the pipeline, which may still run: {e.Message}", e);
+        }
+    }
 
     public Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
     {
@@ -268,8 +297,20 @@ public sealed class WinRmShellTransport : IPsrpTransport
     {
         if (_shell.Count > 0 && !_isShellGone)
         {
-            await IgnoreGoneAsync(RequestAsync(new Request("", Actions.Delete), cancellationToken)).ConfigureAwait(false);
-            _isShellGone = true;
+            try
+            {
+                await IgnoreGoneAsync(RequestAsync(new Request("", Actions.Delete), cancellationToken)).ConfigureAwait(false);
+                _isShellGone = true;
+            }
+            catch (IOException e)
+            {
+                // Not again: the server may have done it.
+                _isShellGone = true;
+                throw new IOException(
+                    "the connection was lost while the server closed the session. If it did not, it ends the session when it has " +
+                    $"been idle for long enough: {e.Message}",
+                    e);
+            }
         }
     }
 

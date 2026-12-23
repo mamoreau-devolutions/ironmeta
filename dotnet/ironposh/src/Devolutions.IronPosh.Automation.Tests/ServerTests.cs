@@ -284,4 +284,68 @@ public class ServerTests
             Assert.Equal(i, (await shell.InvokeAsync().WaitAsync(TimeSpan.FromSeconds(20)))[0].BaseObject);
         }
     }
+
+    /// <summary>Commands, their input and their output, whose connections are lost.</summary>
+    [Fact]
+    public async Task Robust_connections_lose_nothing()
+    {
+        var (isOpen, requests, cuts) = (false, 0, 0);
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            RobustConnections = true,
+            OnConnect = TestShellServer.CutDuring(r => Volatile.Read(ref isOpen)
+                && (r.Contains("shell/Command<", StringComparison.Ordinal) || r.Contains("shell/Send<", StringComparison.Ordinal)
+                    || r.Contains("shell/Receive<", StringComparison.Ordinal))
+                && Interlocked.Increment(ref requests) % 3 == 0 && Interlocked.Increment(ref cuts) > 0),
+        };
+        var info = new WinRmConnectionInfo(server.Options(3) with { RobustConnections = true });
+        using var pool = RunspaceFactory.CreateRunspacePool(1, 1, info);
+        await pool.OpenAsync();
+        Volatile.Write(ref isOpen, true);
+        for (var i = 0; i < 5; i++)
+        {
+            using var shell = PowerShell.Create();
+            shell.RunspacePool = pool;
+            using var input = new PSDataCollection<int>(Enumerable.Range(1, 20));
+            input.Complete();
+            shell.AddCommand("sum");
+            Assert.Equal(210, Assert.Single(await shell.InvokeAsync(input).WaitAsync(Limit)).BaseObject);
+            Assert.Equal(100, (await InvokeAsync(pool, p => p.AddCommand("large"))).Count);
+        }
+
+        Assert.NotEqual(0, cuts);
+    }
+
+    /// <summary>As with PowerShell's own client, the pipeline fails, and says why: nobody knows whether it still runs.</summary>
+    [Fact]
+    public async Task Lost_stop_is_an_error()
+    {
+        var stops = 0;
+        await using var server = new TestShellServer(() => new SimulatedPowerShell(Exercise.RunAsync))
+        {
+            RobustConnections = true,
+            OnConnect = connected => connected with
+            {
+                Stream = new CutStream(
+                    new LosingStream(connected.Stream, IsStop), r => IsStop(r) && Interlocked.Increment(ref stops) > 0, isAnswered: false),
+            },
+        };
+        static bool IsStop(string request) => request.Contains("signal/crtl_c", StringComparison.Ordinal);
+        using var pool = RunspaceFactory.CreateRunspacePool(
+            1, 1, new WinRmConnectionInfo(server.Options() with { RobustConnections = true }));
+        await pool.OpenAsync();
+        using var shell = PowerShell.Create();
+        shell.RunspacePool = pool;
+        shell.AddCommand("sleep");
+        using var output = new PSDataCollection<PSObject>();
+        var written = new TaskCompletionSource();
+        output.DataAdded += (_, _) => written.TrySetResult();
+        var running = shell.InvokeAsync<PSObject, PSObject>(null, output);
+        await written.Task.WaitAsync(Limit);
+        await Task.Run(shell.Stop).WaitAsync(Limit);
+        await Assert.ThrowsAnyAsync<Exception>(() => running.WaitAsync(Limit));
+        Assert.Equal(1, stops);
+        Assert.Contains("which may still run", $"{shell.InvocationStateInfo.Reason}", StringComparison.Ordinal);
+        Assert.Equal("text", (await InvokeAsync(pool, p => p.AddCommand("echo").AddArgument("text")))[0].BaseObject);
+    }
 }

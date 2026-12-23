@@ -54,6 +54,9 @@ internal sealed class ServerShell : IAsyncDisposable
 
     public string Owner { get; }
 
+    /// <summary>Whether the data of the streams is compressed, both ways; see <see cref="ShellCompression"/>.</summary>
+    public bool IsCompressed { get; init; }
+
     /// <summary>The output of a command, or of the shell, that no request took yet.</summary>
     private sealed class Output
     {
@@ -347,7 +350,7 @@ internal sealed class ServerShell : IAsyncDisposable
         foreach (var block in blocks)
         {
             result.Append("<rsp:Stream Name=\"stdout\"").Append(command).Append('>')
-                .Append(Convert.ToBase64String(block.Span)).Append("</rsp:Stream>");
+                .Append(Convert.ToBase64String(IsCompressed ? ShellCompression.Wrap(block.Span) : block.Span)).Append("</rsp:Stream>");
         }
 
         if (id != Guid.Empty)

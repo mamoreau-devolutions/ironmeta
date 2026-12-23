@@ -45,6 +45,7 @@ internal sealed class Arguments
               --insecure                HTTPS: accept any certificate
               --allow-cleartext         basic: send the password without TLS
               --connections <n>         the most connections (default 3)
+              --robust                  go on when a connection is lost
               --secret <name>=<var>     a SecureString parameter with the value of an environment variable
               --raw                     print objects as text instead of formatting them
 
@@ -73,7 +74,7 @@ internal sealed class Arguments
         var result = new Arguments();
         var positional = new List<string>();
         string? computer = null, user = null, password = null, program = null, configuration = null, kdc = null, ca = null;
-        var (isCurrentUser, isHttps, isInsecure, allowsCleartext, noProfile) = (false, false, false, false, false);
+        var (isCurrentUser, isHttps, isInsecure, allowsCleartext, noProfile, isRobust) = (false, false, false, false, false, false);
         var connections = 3;
         var authentication = WinRmAuthentication.Negotiate;
         for (var i = 0; i < args.Count; i++)
@@ -134,6 +135,9 @@ internal sealed class Arguments
                         ? n
                         : throw new UsageException("--connections takes a number");
                     break;
+                case "--robust":
+                    isRobust = true;
+                    break;
                 case "--secret":
                     var (name, from) = Split(Value());
                     var secret = variable(from) ?? throw new UsageException($"the environment has no {from}");
@@ -183,6 +187,7 @@ internal sealed class Arguments
         {
             Connection = Connection(),
             NoProfile = noProfile,
+            RobustConnections = isRobust,
         };
         if (configuration is not null)
         {

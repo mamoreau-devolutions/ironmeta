@@ -72,6 +72,10 @@ await using var pool = await RunspacePool.OpenAsync(transport);
 - The host is called at once, even when earlier output has not been read yet. A console sets `CallHostInOrder`.
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
   wants; opening, closing, starting a pipeline and requests to the pool have time limits.
+- With `WinRmShellOptions.RobustConnections`, a pipeline outlives a lost connection to Windows, or to a server that keeps
+  its answers: all output comes once, and nothing runs twice. What Windows would run again is not repeated: opening the
+  session, stopping a pipeline and closing the session fail with the connection. `WinRmRequestLostException` tells of a
+  pipeline that may still run.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.
 
 What went wrong when a session does not open over WinRM:
@@ -151,6 +155,10 @@ whose client reads nothing is held up, not lost, and a client that goes on sendi
 `SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network. A client waits
 while its handler leaves much input unread.
 
+Set `WinRmServerOptions.RobustConnections` for clients that want to outlive a lost connection. Windows' own client,
+`Enter-PSSession` and `Invoke-Command`, always does; it needs HTTPS, unless its settings allow more. It also has the streams
+compressed: the server reads that, and sends its own data as it is in the same form.
+
 `OutOfProcessServer` offers a session over a stream instead, as `pwsh -s` does: for the `powershell` subsystem of an SSH
 server, or a named pipe.
 
@@ -202,6 +210,9 @@ where there is none. The package for PowerShell itself has a test project of its
 
 `IRONPOSH_TEST_RUST_CLIENT` names the Rust client, `cargo build -p ironposh-client-tokio` in the submodule: the tests run
 it against the C# server and proxy. There is no Rust server to test the C# client with.
+
+`IRONPOSH_TEST_WINDOWS_CLIENT` is `powershell` or `pwsh` on Windows, whose own WinRM client then connects to the C# server on
+this computer, over HTTPS. That changes no settings.
 
 ## Differences from the Rust crates
 

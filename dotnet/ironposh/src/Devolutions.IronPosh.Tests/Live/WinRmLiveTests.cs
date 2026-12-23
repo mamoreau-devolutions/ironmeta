@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Common.Tests;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronPosh.Psrp;
+using Devolutions.IronPosh.Tests.Server;
 using Devolutions.IronPosh.WinRm;
 using Devolutions.IronWmi.WinRm;
 using Xunit;
@@ -103,6 +105,49 @@ public class WinRmLiveTests
         var seconds = Environment.GetEnvironmentVariable("IRONPOSH_TEST_SILENCE") is { Length: > 0 } text ? int.Parse(text) : 25;
         var result = await pool.InvokeAsync($"Start-Sleep {seconds}; 'awake'");
         Assert.Equal("awake", result.EnsureNoErrors().Output[0].AsString());
+    }
+
+    /// <summary>Windows keeps the answers of a client that loses its connections: the output comes once, and nothing runs twice.</summary>
+    [SkippableTheory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(5, false)]
+    [InlineData(5, true)]
+    public async Task Robust_connections_lose_nothing(int connections, bool isAnswered)
+    {
+        var (isOpen, requests, cuts) = (false, 0, 0);
+
+        // The messages of the authentication are smaller.
+        bool IsCut(string request) => Volatile.Read(ref isOpen) && request.Length > 2000
+            && Interlocked.Increment(ref requests) % 4 == 0 && Interlocked.Increment(ref cuts) > 0;
+        var connector = new CutConnector(TestShellServer.CutDuring(IsCut, isAnswered));
+        await using var pool = await RunspacePool.OpenAsync(new WinRmShellTransport(new()
+        {
+            Connection = Connection(connections) with { Connector = connector },
+            RobustConnections = true,
+        }));
+        await pool.InvokeAsync("$runs = 0");
+        Volatile.Write(ref isOpen, true);
+        for (var i = 1; i <= 3; i++)
+        {
+            var result = await pool.InvokeAsync(
+                PsPipeline.Script("$global:runs++; 1..30 | ForEach-Object { $_; Start-Sleep -Milliseconds 100 }; $input | ForEach-Object { $_ }; 'x' * 100kb"),
+                Enumerable.Range(31, 20).Cast<object?>());
+            var output = result.EnsureNoErrors().Output;
+            Assert.Equal(Enumerable.Range(1, 50).Cast<int?>(), output.Take(50).Select(o => o.AsInt32()));
+            Assert.Equal(100 * 1024, Assert.Single(output.Skip(50)).AsString()!.Length);
+        }
+
+        Volatile.Write(ref isOpen, false);
+        Assert.InRange(cuts, 3, int.MaxValue);
+        Assert.Equal(3, (await pool.InvokeAsync("$runs")).Output[0].AsInt32());
+        await pool.CloseAsync();
+    }
+
+    private sealed class CutConnector(Func<ConnectedStream, ConnectedStream> onConnect) : IStreamConnector
+    {
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
+            onConnect(await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken));
     }
 
     [SkippableFact]

@@ -188,6 +188,13 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
         var noProfile = header.Child("OptionSet")?.ChildrenNamed("Option")
             .Any(o => o.Attribute("Name") == "WINRS_NOPROFILE" && bool.TryParse(o.Text, out var isSet) && isSet) == true;
 
+        // Windows' client asks for it unless it is told not to, and does not take data that is not in this form then.
+        var compression = header.Child("CompressionType")?.Text.Trim();
+        if (compression is not (null or ShellCompression.Name))
+        {
+            throw Refuse("w:UnsupportedFeature", $"{compression} is not a compression that the server has");
+        }
+
         // The factory may take a while, in which others ask as well.
         lock (_shells)
         {
@@ -206,7 +213,7 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
             var transport = await _factory(
                 new ShellRequest(client, resource[Prefix.Length..], request.Attribute("Name"), noProfile), cancellationToken)
                 .ConfigureAwait(false) ?? throw new WsManFaultException(Inspect.AccessDenied("access is denied"));
-            shell = new ServerShell(Shell.Format(poolId), client.Name, transport, this);
+            shell = new ServerShell(Shell.Format(poolId), client.Name, transport, this) { IsCompressed = compression is not null };
         }
         finally
         {
@@ -233,12 +240,15 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
             throw;
         }
 
-        return $"<rsp:Shell><rsp:ShellId>{shell.Id}</rsp:ShellId><rsp:ResourceUri>{Xml.Escape(resource)}</rsp:ResourceUri>" +
-            $"<rsp:Owner>{Xml.Escape(client.Name)}</rsp:Owner><rsp:InputStreams>stdin pr</rsp:InputStreams>" +
-            "<rsp:OutputStreams>stdout</rsp:OutputStreams></rsp:Shell>" +
-            $"<x:ResourceCreated xmlns:x=\"{Ns.Transfer}\"><a:Address>{Ns.Anonymous}</a:Address><a:ReferenceParameters>" +
+        // The client of Windows wants them in this order, and an address that it can use.
+        var address = header.Child("To")?.Text.Trim() is { Length: > 0 } to ? to : Ns.Anonymous;
+        return $"<x:ResourceCreated xmlns:x=\"{Ns.Transfer}\"><a:Address>{Xml.Escape(address)}</a:Address><a:ReferenceParameters>" +
             $"<w:ResourceURI>{Xml.Escape(resource)}</w:ResourceURI><w:SelectorSet><w:Selector Name=\"ShellId\">{shell.Id}" +
-            "</w:Selector></w:SelectorSet></a:ReferenceParameters></x:ResourceCreated>";
+            "</w:Selector></w:SelectorSet></a:ReferenceParameters></x:ResourceCreated>" +
+            $"<rsp:Shell><rsp:ShellId>{shell.Id}</rsp:ShellId><rsp:ResourceUri>{Xml.Escape(resource)}</rsp:ResourceUri>" +
+            $"<rsp:Owner>{Xml.Escape(client.Name)}</rsp:Owner><rsp:InputStreams>stdin pr</rsp:InputStreams>" +
+            "<rsp:OutputStreams>stdout</rsp:OutputStreams>" +
+            $"<rsp:CompressionMode>{(shell.IsCompressed ? "XpressCompression" : "NoCompression")}</rsp:CompressionMode></rsp:Shell>";
     }
 
     private async Task<string> RespondAsync(
@@ -259,7 +269,7 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
                     await shell.SendAsync(
                         CommandOf(stream),
                         stream.Attribute("Name") == "pr" ? PsrpStream.PromptResponse : PsrpStream.Default,
-                        Convert.FromBase64String(stream.Text),
+                        DataOf(stream),
                         cancellationToken).ConfigureAwait(false);
                 }
 
@@ -283,6 +293,19 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
         TimeSpan Timeout() => header.Child("OperationTimeout") is { } element && Request.ParseDuration(element.Text) is { } ms
             ? TimeSpan.FromMilliseconds(Math.Min(ms, 3_600_000))
             : TimeSpan.FromMinutes(1);
+
+        byte[] DataOf(Element stream)
+        {
+            var data = Convert.FromBase64String(stream.Text);
+            try
+            {
+                return shell.IsCompressed ? ShellCompression.Unwrap(data) : data;
+            }
+            catch (PsrpException e)
+            {
+                throw Refuse("w:SchemaValidationError", e.Message);
+            }
+        }
 
         static Element Required(Element parent, string name) =>
             parent.Child(name) ?? throw Refuse("w:SchemaValidationError", $"expected rsp:{name}");

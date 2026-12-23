@@ -45,6 +45,18 @@ public sealed record WinRmShellOptions
     /// <summary>The time the server has for any other request. A pipeline may run for as long as it wants.</summary>
     public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromMinutes(1);
 
+    /// <summary>
+    /// Goes on when a connection is lost with a request on it: the client asks for the answer over another connection, for up to
+    /// three minutes, and nothing runs twice. Otherwise the session ends then. <see cref="WinRmOptions.RobustConnections"/> of
+    /// <see cref="Connection"/> does the same.
+    /// </summary>
+    /// <remarks>
+    /// The server must keep its answers for that, as Windows does since 2012. It keeps none for the requests that open the
+    /// session, stop a pipeline or close the session: when the connection is lost during one of those, it fails, with an exception
+    /// that says what may have become of it. It is not sent again.
+    /// </remarks>
+    public bool RobustConnections { get; init; }
+
     internal string ResourceUri => ConfigurationName.Contains("://", StringComparison.Ordinal)
         ? ConfigurationName
         : $"{Shell.PowerShellNamespace}/{ConfigurationName}";

@@ -41,6 +41,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
                 AllowUnencrypted = true,
                 OnFailure = Failures.Add,
                 IdleTimeout = IdleTimeout,
+                RobustConnections = RobustConnections,
             },
             service));
     }
@@ -67,6 +68,9 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     /// <summary>When the server closes a connection that nothing uses; null for never.</summary>
     public TimeSpan? IdleTimeout { get; init; } = WinRmServerOptions.DefaultIdleTimeout;
 
+    /// <summary>Keeps the answers of a client whose connection is lost.</summary>
+    public bool RobustConnections { get; init; }
+
     /// <summary>What a gateway gives with each connection: an account, or a KDC.</summary>
     public Func<ConnectedStream, ConnectedStream> OnConnect { get; init; } = stream => stream;
 
@@ -81,6 +85,15 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
                 text => text.Contains("shell/signal/terminate", StringComparison.Ordinal) && Interlocked.Increment(ref count) == 1),
         };
     }
+
+    /// <summary>
+    /// For <see cref="OnConnect"/>: the server gets the requests that <paramref name="isCut"/> chooses, and the client loses the
+    /// connection before the answer.
+    /// </summary>
+    /// <param name="isCut">Chooses by the request, which has to be in clear.</param>
+    /// <param name="isAnswered">Whether the server answers first; otherwise the connection is lost at once.</param>
+    public static Func<ConnectedStream, ConnectedStream> CutDuring(Func<string, bool> isCut, bool isAnswered = false) =>
+        connected => connected with { Stream = new CutStream(connected.Stream, isCut, isAnswered) };
 
     public int ConnectionCount => _connections.Count;
 
@@ -109,7 +122,7 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        _connections.Add(_server.Value.ListenAsync(listener, useTls: false, _stop.Token));
+        _connections.Add(_server.Value.ListenAsync(listener, useTls: Certificate is not null, _stop.Token));
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
@@ -145,6 +158,75 @@ internal sealed class TestShellServer : IStreamConnector, IAsyncDisposable
         {
             await disposable.DisposeAsync();
         }
+    }
+}
+
+/// <summary>A connection that is lost once the server has a request.</summary>
+internal sealed class CutStream(Stream inner, Func<string, bool> isCut, bool isAnswered) : Stream
+{
+    private readonly TaskCompletionSource _cut = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _isLast;
+
+    public override bool CanRead => true;
+
+    public override bool CanSeek => false;
+
+    public override bool CanWrite => true;
+
+    public override long Length => throw new NotSupportedException();
+
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() => inner.Flush();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        var reading = inner.ReadAsync(buffer, cancellationToken).AsTask();
+        if (await Task.WhenAny(reading, _cut.Task) == reading)
+        {
+            var count = await reading;
+            if (!_isLast)
+            {
+                return count;
+            }
+        }
+
+        inner.Dispose();
+        return 0;
+    }
+
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        _isLast |= isCut(Encoding.UTF8.GetString(buffer.Span));
+        await inner.WriteAsync(buffer, cancellationToken);
+        if (_isLast && !isAnswered)
+        {
+            _cut.TrySetResult();
+        }
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            inner.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 }
 

@@ -93,15 +93,12 @@ internal sealed class CommandTransportManager : BaseClientCommandTransportManage
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(_session.Ending);
             limit.CancelAfter(_session.CloseLimit);
             await _session.Transport.SignalAsync(PowerShellInstanceId, limit.Token).ConfigureAwait(false);
+            CompleteSignal();
         }
         catch (Exception e)
         {
-            // Without the signal the server never says that it stopped.
+            // Without the signal the server never says that it stopped, and nor may PowerShell: it is not told of an end.
             Report(e, TransportMethodEnum.Unknown);
-        }
-        finally
-        {
-            CompleteSignal();
         }
     });
 
