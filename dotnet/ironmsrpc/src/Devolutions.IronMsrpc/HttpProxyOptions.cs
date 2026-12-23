@@ -143,16 +143,22 @@ public sealed record HttpProxyOptions
             {
                 var tls = new SslStream(stream);
                 stream = tls;
-                await tls.AuthenticateAsClientAsync(
-                    new SslClientAuthenticationOptions
-                    {
-                        TargetHost = Proxy.IdnHost,
-                        RemoteCertificateValidationCallback = CertificateValidationCallback,
+                var callback = CertificateValidationCallback;
+                var tlsOptions = new SslClientAuthenticationOptions
+                {
+                    TargetHost = Proxy.IdnHost,
+                    RemoteCertificateValidationCallback = callback is null
+                        ? null
+                        : (sender, certificate, chain, errors) =>
+                            ProcessUser.RunAsCaller(() => callback(sender, certificate, chain, errors)),
 
-                        // Neither HTTP/2 nor renegotiation: two half-duplex HTTP/1.1 requests carry the channels.
-                        ApplicationProtocols = [SslApplicationProtocol.Http11],
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                    // Neither HTTP/2 nor renegotiation: two half-duplex HTTP/1.1 requests carry the channels.
+                    ApplicationProtocols = [SslApplicationProtocol.Http11],
+                };
+
+                // Windows may refuse TLS to a user whom the caller impersonates; the login below is still theirs.
+                await ProcessUser.RunAsync(() => tls.AuthenticateAsClientAsync(tlsOptions, cancellationToken))
+                    .ConfigureAwait(false);
                 binding = ChannelBindings.TlsServerEndPoint(
                     tls.RemoteCertificate?.GetRawCertData() ?? throw new IOException("the RPC proxy sent no certificate"));
             }

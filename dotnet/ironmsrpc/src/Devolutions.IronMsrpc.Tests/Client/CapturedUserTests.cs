@@ -23,11 +23,13 @@ public class CapturedUserTests
 {
     private static readonly SyntaxId Interface = Epm.Interface;
 
+    static CapturedUserTests() => LoadAssemblies();
+
     /// <summary>
     /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
     /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
     /// </summary>
-    static CapturedUserTests()
+    internal static void LoadAssemblies()
     {
         var names = new HashSet<string>();
         var assemblies = new Stack<Assembly>([typeof(CapturedUserTests).Assembly]);
@@ -132,7 +134,7 @@ public class CapturedUserTests
     private static Task EndsAsync(Func<Task> connect) =>
         Assert.ThrowsAsync<ContextException>(() => connect().WaitAsync(Server.EchoService.Limit));
 
-    private static SafeAccessTokenHandle GetAnonymousToken()
+    internal static SafeAccessTokenHandle GetAnonymousToken()
     {
         // On a thread of its own, which ends with the impersonation.
         SafeAccessTokenHandle? token = null;

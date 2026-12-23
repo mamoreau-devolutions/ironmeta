@@ -22,6 +22,11 @@
     <ProjectReference Include="..\Devolutions.IronMsrpc.Server\Devolutions.IronMsrpc.Server.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Whom a test impersonates. -->
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Client" />
+  </ItemGroup>
+
   <!-- The KDC of the shared tests, and what it derives keys with. -->
   <ItemGroup>
     <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\KerberosContextFactory.cs" LinkBase="Server" />
