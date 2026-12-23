@@ -116,14 +116,28 @@ public sealed class NativeInteropTests
         var characters = Enumerable.Range(0x20, 0xD800 - 0x20).Concat(Enumerable.Range(0xE000, 0x2000))
             .Select(static value => (char)value)
             .Where(static value => value is not ('\\' or '@' or '/'));
-        foreach (var name in characters.Chunk(1024))
+        foreach (var chunk in characters.Chunk(1024))
+        {
+            // When it fails, half of the characters fail too, down to the one that does.
+            var (name, error) = (chunk, await LogOnAsync(chunk));
+            while (error is not null && name.Length > 1)
+            {
+                var half = name[..(name.Length / 2)];
+                (name, error) = await LogOnAsync(half) is { } first
+                    ? (half, first)
+                    : (name[half.Length..], error);
+            }
+
+            Assert.True(error is null, $"U+{(int)name[0]:X4}: {error?.Message}");
+        }
+
+        static async Task<Exception?> LogOnAsync(char[] name)
         {
             var credential = new NetworkCredential("a" + new string(name) + "a", Peers.Password, "EXAMPLE");
             using var client = Client(true, Peers.ClientOptions(SecurityPackage.Ntlm, credential));
             using var server = Server(
                 false, new ServerSecurityOptions { Package = SecurityPackage.Ntlm, Accounts = [credential] });
-            var error = await Record.ExceptionAsync(() => Peers.AuthenticateAsync(client, server));
-            Assert.True(error is null, $"from U+{(int)name[0]:X4} to U+{(int)name[^1]:X4}: {error?.Message}");
+            return await Record.ExceptionAsync(() => Peers.AuthenticateAsync(client, server));
         }
     }
 

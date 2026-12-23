@@ -72,19 +72,7 @@ internal static class NtlmComputations
 
     /// <summary><c>NTOWFv2</c>. The names are those of the message, exactly.</summary>
     internal static byte[] ResponseKey(ReadOnlySpan<byte> ntHash, string user, string domain) =>
-        HMACMD5.HashData(ntHash, Utf16.GetBytes(ToUpper(user) + domain));
-
-    /// <summary>
-    /// The capitals of Windows (<c>RtlUpcaseUnicodeChar</c>): one for each UTF-16 unit. Those of .NET are of a later
-    /// Unicode, which has some that Windows leaves as they are, and other keys come from them.
-    /// </summary>
-    internal static string ToUpper(string name) => string.Create(name.Length, name, static (result, name) =>
-    {
-        for (var i = 0; i < result.Length; i++)
-        {
-            result[i] = IsWithoutCapital(name[i]) ? name[i] : char.ToUpperInvariant(name[i]);
-        }
-    });
+        HMACMD5.HashData(ntHash, Utf16.GetBytes(WindowsCapitals.ToUpper(user) + domain));
 
     /// <summary>The <c>LMv2_RESPONSE</c>.</summary>
     internal static byte[] LmResponse(
@@ -124,23 +112,6 @@ internal static class NtlmComputations
         hmac.AppendData(authenticate[(micOffset + zeros.Length)..]);
         return hmac.GetHashAndReset();
     }
-
-    /// <summary>
-    /// Whether .NET has a capital for this character while Windows leaves it as it is. The others in these ranges have
-    /// none in either.
-    /// </summary>
-    private static bool IsWithoutCapital(char value) => value
-        is '\u00B5' or '\u017F' or '\u01C5' or '\u01C8' or '\u01CB' or '\u01F2'
-        or '\u023F' or '\u0240' or '\u0252' or '\u025C' or '\u0261' or '\u0265' or '\u0266' or '\u026A' or '\u026C'
-        or '\u0282' or '\u0287' or '\u029D' or '\u029E' or '\u0345'
-        or '\u03C2' or '\u03D0' or '\u03D1' or '\u03D5' or '\u03D6' or '\u03F0' or '\u03F1' or '\u03F3' or '\u03F5'
-        or (>= '\u0525' and <= '\u052F')
-        or (>= '\u10D0' and <= '\u10FF')
-        or (>= '\u13F8' and <= '\u13FD')
-        or (>= '\u1C80' and <= '\u1C88')
-        or '\u1D8E' or '\u1E9B' or '\u1FBE'
-        or '\u2C5F' or (>= '\u2CEC' and <= '\u2CF3') or (>= '\u2D27' and <= '\u2D2D')
-        or '\uA661' or (>= '\uA699' and <= '\uA69B') or (>= '\uA791' and <= '\uA7F6') or (>= '\uAB53' and <= '\uABBF');
 
     internal static byte[] Hmac(ReadOnlySpan<byte> key, ReadOnlySpan<byte> first, ReadOnlySpan<byte> second)
     {

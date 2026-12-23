@@ -128,15 +128,11 @@ public sealed class WindowsInteropTests
     public void EveryCharacterHasTheCapitalOfWindows()
     {
         Skip.IfNot(OperatingSystem.IsWindows());
-        var all = string.Create(char.MaxValue + 1, 0, static (text, _) =>
+        for (var value = 0; value <= char.MaxValue; value++)
         {
-            for (var i = 0; i < text.Length; i++)
-            {
-                text[i] = (char)i;
-            }
-        });
-        var capitals = NtlmComputations.ToUpper(all);
-        Assert.All(all, value => Assert.Equal(RtlUpcaseUnicodeChar(value), capitals[value]));
+            var (expected, capital) = (RtlUpcaseUnicodeChar((ushort)value), WindowsCapitals.ToUpper((char)value));
+            Assert.True(expected == capital, $"U+{value:X4} has U+{(int)capital:X4}, and U+{expected:X4} in Windows");
+        }
     }
 
     [DllImport("ntdll.dll")]

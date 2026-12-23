@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSspi.Ntlm;
@@ -143,8 +144,21 @@ public sealed class NtlmComputationsTests
     [InlineData("\u10D2\u10D0", "\u10D2\u10D0")]
     [InlineData("\u0438\u0432\u0430\u043D", "\u0418\u0412\u0410\u041D")]
     [InlineData("\U00010428", "\U00010428")]
+    [InlineData("\u019B\u0264\u1C8A", "\u019B\u0264\u1C8A")]
     public void MakesTheCapitalsOfWindows(string name, string capitals, bool same = true) =>
-        Assert.Equal(same, NtlmComputations.ToUpper(name) == capitals);
+        Assert.Equal(same, WindowsCapitals.ToUpper(name) == capitals);
+
+    /// <summary>
+    /// The hash of all of them, as sspi-rs has it from <c>RtlUpcaseUnicodeChar</c>. They are the same on every machine.
+    /// </summary>
+    [Fact]
+    public void EveryCharacterHasTheCapitalOfWindows()
+    {
+        var capitals = string.Concat(Enumerable.Range(0, char.MaxValue + 1)
+            .Select(static value => WindowsCapitals.ToUpper((char)value)));
+
+        Assert.Equal("7FF498A44E45E77374CC7C962B1B92F2", Convert.ToHexString(MD5.HashData(Utf16.GetBytes(capitals))));
+    }
 
     [Fact]
     public void KeepsUnpairedSurrogates()

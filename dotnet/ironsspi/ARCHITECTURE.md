@@ -73,6 +73,7 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | --- | --- |
 | `src/crypto`, `md4` | `Crypto/LegacyCrypto.cs` |
 | `src/ntlm/messages` | `Ntlm/NtlmMessages.cs`, `Ntlm/TargetInfo.cs`, `Ntlm/NtlmComputations.cs` |
+| `src/ntlm/uppercase.rs` | `Ntlm/WindowsCapitals.cs` |
 | `src/ntlm/mod.rs` | `Ntlm/NtlmClient.cs`, `Ntlm/NtlmServer.cs`, `Ntlm/NtlmProtection.cs` |
 | `src/channel_bindings.rs` | `Ntlm/ChannelBindingHash.cs` |
 | `src/negotiate` | `Negotiate/` |
