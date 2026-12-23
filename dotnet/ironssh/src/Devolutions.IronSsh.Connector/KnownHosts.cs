@@ -55,7 +55,7 @@ public sealed class KnownHosts
     public static KnownHosts Parse(string text, SshAlgorithms? algorithms = null)
     {
         var knownHosts = new KnownHosts();
-        foreach (var line in text.Split('\n').Select(line => line.Trim()))
+        foreach (var line in WithoutMark(text).Split('\n').Select(line => line.Trim()))
         {
             if (line.Length == 0 || line[0] == '#')
             {
@@ -108,7 +108,7 @@ public sealed class KnownHosts
         var newLine = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var lines = new List<string>();
         var isListed = false;
-        foreach (var line in text.Split('\n').Select(line => line.TrimEnd('\r')))
+        foreach (var line in WithoutMark(text).Split('\n').Select(line => line.TrimEnd('\r')))
         {
             var isKey = line.AsSpan().Trim() is not ([] or ['#', ..]);
             if (!isKey || ParseLine(line.Trim(), null) is not { Marker: Marker.None } entry || entry.KeyType != key.KeyType.Name
@@ -146,6 +146,12 @@ public sealed class KnownHosts
 
         return string.Join(newLine, lines) + newLine;
     }
+
+    /// <summary>
+    /// The text without the byte order mark that some Windows programs write at the start of a file in UTF-8. As part of the
+    /// first line, it would hide the host there: a changed key would pass for that of a new host.
+    /// </summary>
+    internal static string WithoutMark(string text) => text.StartsWith('\uFEFF') ? text[1..] : text;
 
     /// <summary>Adds the entries of another file.</summary>
     public void Add(KnownHosts other)

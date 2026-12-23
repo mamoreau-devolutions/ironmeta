@@ -60,6 +60,12 @@ fn bare_host(name: &str) -> &str {
         .map_or(name, |(host, _)| host)
 }
 
+/// The text without the byte order mark that some Windows programs write at the start of a file in UTF-8. As part of the first
+/// line, it would hide the host there: a changed key would pass for that of a new host.
+pub(crate) fn without_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 impl KnownHostStatus {
     /// A revoked key stays revoked even with a valid certificate; anything else a valid certificate trusts.
     fn max_trusted(self) -> Self {
@@ -97,7 +103,7 @@ impl KnownHosts {
     pub fn parse(text: &str) -> (Self, usize) {
         let mut known_hosts = Self::new();
         let mut skipped = 0;
-        for line in text.lines() {
+        for line in without_mark(text).lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -249,7 +255,7 @@ impl KnownHosts {
         let key_blob = key.public_key_blob();
         let mut lines = Vec::new();
         let mut listed = false;
-        for line in text.split('\n').map(|line| line.trim_end_matches('\r')) {
+        for line in without_mark(text).split('\n').map(|line| line.trim_end_matches('\r')) {
             let trimmed = line.trim();
             let entry = (!trimmed.is_empty() && !trimmed.starts_with('#'))
                 .then(|| parse_line(trimmed))
@@ -496,6 +502,24 @@ mod tests {
             let text = format!("server {algorithm} {}\n", BASE64.encode(ed25519(5).blob()));
             assert_eq!(KnownHosts::parse(&text).1, 1);
         }
+    }
+
+    /// Some Windows programs write a byte order mark at the start of a file in UTF-8. The host of the first line was unknown
+    /// then, and a changed key passed for that of a new host.
+    #[test]
+    fn a_byte_order_mark_hides_no_host() {
+        let (key, other) = (ed25519(1), ed25519(2));
+        let text = format!("\u{feff}{}\n", KnownHosts::line("server", &key));
+        let (known, _) = KnownHosts::parse(&text);
+        assert_eq!(known.check("server", &key), KnownHostStatus::Trusted);
+        assert_eq!(known.check("server", &other), KnownHostStatus::Changed);
+        assert_eq!(
+            KnownHosts::remember(&text, "server", &other).unwrap(),
+            format!("{}\n", KnownHosts::line("server", &other))
+        );
+        let revoked = format!("\u{feff}@revoked {}", KnownHosts::line("*", &key));
+        let (known, _) = KnownHosts::parse(&revoked);
+        assert_eq!(known.check("server", &key), KnownHostStatus::Revoked);
     }
 
     #[test]

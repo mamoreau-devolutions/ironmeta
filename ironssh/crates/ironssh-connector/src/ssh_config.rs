@@ -258,7 +258,7 @@ impl Parser {
     ) {
         // Inside a `Match` section, whose lines are skipped.
         let mut in_match = false;
-        for (index, raw) in text.lines().enumerate() {
+        for (index, raw) in crate::known_hosts::without_mark(text).lines().enumerate() {
             let line = index + 1;
             let warnings = &mut self.warnings;
             let mut warn = |message: String| {
@@ -905,6 +905,15 @@ Host *
     Include other.conf
     VisualHostKey yes
 "#;
+
+    /// A byte order mark made the first line an unknown one: what is for one host then applied to all.
+    #[test]
+    fn a_byte_order_mark_hides_no_line() {
+        let (config, warnings) = SshConfig::parse("\u{feff}Host one\n  User root\n  StrictHostKeyChecking no\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(config.resolve("one").user.as_deref(), Some("root"));
+        assert_eq!(config.resolve("two").user, None);
+    }
 
     #[test]
     fn parses_and_resolves() {

@@ -487,7 +487,7 @@ public sealed class SshConfig
     {
         var number = 0;
         var isSkipped = false;
-        foreach (var raw in text.Split('\n'))
+        foreach (var raw in KnownHosts.WithoutMark(text).Split('\n'))
         {
             number++;
             var line = raw.AsSpan().Trim();

@@ -109,6 +109,22 @@ public class KnownHostsTests
         Assert.Equal(1, Parse($"server {type} {Convert.ToBase64String(Ed25519(5).Blob)}").SkippedLines);
     }
 
+    /// <summary>
+    /// Some Windows programs write a byte order mark at the start of a file in UTF-8. The host of the first line was unknown
+    /// then, and a changed key passed for that of a new host.
+    /// </summary>
+    [Fact]
+    public void AByteOrderMarkHidesNoHost()
+    {
+        var (key, other) = (Ed25519(1), Ed25519(2));
+        var text = "\uFEFF" + FormatLine("server", key) + "\n";
+        var known = Parse(text);
+        Assert.Equal(Trusted, known.Check("server", key));
+        Assert.Equal(Changed, known.Check("server", other));
+        Assert.Equal(FormatLine("server", other) + "\n", Remember(text, "server", other));
+        Assert.Equal(Revoked, Parse("\uFEFF@revoked " + FormatLine("*", key)).Check("server", key));
+    }
+
     [Theory]
     [InlineData("server ssh-rsa KEY")]
     [InlineData("server ssh-ed25519 !!!!")]

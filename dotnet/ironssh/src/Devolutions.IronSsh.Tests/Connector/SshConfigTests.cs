@@ -85,6 +85,17 @@ public class SshConfigTests
         Assert.Empty(none.IdentityFiles);
     }
 
+    /// <summary>A byte order mark made the first line an unknown one: what is for one host then applied to all.</summary>
+    [Fact]
+    public void AByteOrderMarkHidesNoLine()
+    {
+        var config = SshConfig.Parse("\uFEFFHost one\n  User root\n  StrictHostKeyChecking no\n", out var warnings);
+        Assert.Empty(warnings);
+        Assert.Equal("root", config.Resolve("one").User);
+        Assert.Null(config.Resolve("two").User);
+        Assert.Null(config.Resolve("two").StrictHostKeyChecking);
+    }
+
     [Fact]
     public void AppliesToAConfiguration()
     {
