@@ -81,6 +81,12 @@ async fn cuttable(server: SocketAddr) -> (UpstreamStream, JoinHandle<()>) {
     (UpstreamStream::plain(far), bridge)
 }
 
+/// Cuts a connection of [`cuttable`]. It is closed when this returns: a request sent before would fail without an answer.
+async fn cut(bridge: JoinHandle<()>) {
+    bridge.abort();
+    let _ = bridge.await;
+}
+
 /// Plain HTTP over the gateway's TCP connection: the connector only names the server and holds its credentials.
 #[tokio::test(flavor = "multi_thread")]
 async fn plain_stream() {
@@ -121,7 +127,7 @@ async fn lost_stream_without_dialer() {
     let mut cut_rx = cut_rx;
     let mut client = client(address).await;
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
-    cut_rx.recv().await.unwrap().abort();
+    cut(cut_rx.recv().await.unwrap()).await;
     let error = client
         .query("SELECT * FROM Win32_Process")
         .await
@@ -164,7 +170,7 @@ async fn dialer() {
         assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     }
     assert_eq!(dials.load(Ordering::SeqCst), 1);
-    cut_rx.recv().await.unwrap().abort();
+    cut(cut_rx.recv().await.unwrap()).await;
     // The proxy finds the connection closed before any reply, and dials again.
     assert_eq!(client.query("SELECT * FROM Win32_Process").await.unwrap().len(), 2);
     assert_eq!(dials.load(Ordering::SeqCst), 2);
