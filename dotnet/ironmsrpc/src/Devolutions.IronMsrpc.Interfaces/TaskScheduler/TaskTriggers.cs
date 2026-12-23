@@ -370,18 +370,18 @@ public sealed class SessionStateChangeTrigger : TaskTrigger
     private protected override IReadOnlyList<string> ChildOrder => Order;
 }
 
-/// <summary>Days of the week.</summary>
+/// <summary>Days of the week, with the values that they have in Windows.</summary>
 [Flags]
 public enum TaskDaysOfWeek
 {
     None = 0,
-    Monday = 1,
-    Tuesday = 1 << 1,
-    Wednesday = 1 << 2,
-    Thursday = 1 << 3,
-    Friday = 1 << 4,
-    Saturday = 1 << 5,
-    Sunday = 1 << 6,
+    Sunday = 1,
+    Monday = 1 << 1,
+    Tuesday = 1 << 2,
+    Wednesday = 1 << 3,
+    Thursday = 1 << 4,
+    Friday = 1 << 5,
+    Saturday = 1 << 6,
     All = (1 << 7) - 1,
 }
 
@@ -405,7 +405,9 @@ public enum TaskMonths
     All = (1 << 12) - 1,
 }
 
-/// <summary>Weeks of a month.</summary>
+/// <summary>
+/// Weeks of a month. Windows has a property of its own for the last one, where it is not a value of the others.
+/// </summary>
 [Flags]
 public enum TaskWeeks
 {
@@ -467,7 +469,7 @@ public sealed class CalendarTrigger : TaskTrigger
 public abstract class TaskSchedule : TaskSection
 {
     private static readonly string[] DayNames =
-        ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+        ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
     private static readonly string[] MonthNames =
     [

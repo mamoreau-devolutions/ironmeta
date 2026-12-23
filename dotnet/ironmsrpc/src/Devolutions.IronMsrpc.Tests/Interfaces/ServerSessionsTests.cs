@@ -66,6 +66,20 @@ public class ServerSessionsTests
         Assert.Null(sessions[2].RemoteAddress);
     }
 
+    /// <summary>A client that shows the logon screen is known, though nobody is logged on.</summary>
+    [Fact]
+    public async Task ReadsTheClientBeforeTheLogon()
+    {
+        _server.Session(2).State = SessionState.Connected;
+        _server.Session(2).UserName = "";
+        var (sessions, failures) = await ServerSessions.ReadAsync(ConnectAsync);
+        Assert.Empty(failures);
+        Assert.Equal((null, SessionState.Connected), (sessions[2].UserName, sessions[2].State));
+        Assert.Null(sessions[2].LastInputTime);
+        Assert.Equal("LAPTOP", sessions[2].Client?.ComputerName);
+        Assert.Equal(_server.Session(2).RemoteAddress, sessions[2].RemoteAddress);
+    }
+
     /// <summary>An account that may only list sees the list, and why there is not more.</summary>
     [Theory]
     [InlineData(RemoteConnectionManager.Pipe, "connections")]

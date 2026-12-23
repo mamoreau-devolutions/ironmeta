@@ -18,7 +18,7 @@ internal sealed class ServedSession
 
     public SessionState State { get; set; }
 
-    public string UserName { get; init; } = "";
+    public string UserName { get; set; } = "";
 
     public string Domain { get; init; } = "";
 

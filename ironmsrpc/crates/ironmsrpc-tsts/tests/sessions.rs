@@ -41,6 +41,8 @@ struct Case {
     closed_pipe: Option<&'static str>,
     refuses_information_of: Option<i32>,
     disconnected: bool,
+    /// The remote session shows the logon screen.
+    at_logon: bool,
 }
 
 struct Fake(SyntaxId, Case);
@@ -48,15 +50,15 @@ struct Fake(SyntaxId, Case);
 impl Fake {
     /// The state, the name and the user; session 9 is listed and then gone.
     fn sessions(&self) -> [(i32, i32, &'static str, &'static str); 5] {
-        let remote = if self.1.disconnected {
-            state::DISCONNECTED
-        } else {
-            state::ACTIVE
+        let (remote, user) = match self.1 {
+            Case { disconnected: true, .. } => (state::DISCONNECTED, "bob"),
+            Case { at_logon: true, .. } => (state::CONNECTED, ""),
+            _ => (state::ACTIVE, "bob"),
         };
         [
             (0, state::DISCONNECTED, "Services", ""),
             (1, state::ACTIVE, "Console", "alice"),
-            (2, remote, "RDP-Tcp#2", "bob"),
+            (2, remote, "RDP-Tcp#2", user),
             (9, state::ACTIVE, "RDP-Tcp#9", "carol"),
             (65536, state::LISTEN, "RDP-Tcp", ""),
         ]
@@ -152,6 +154,10 @@ impl Service for Fake {
             // ERROR_NOT_CONNECTED, as Windows has it for a disconnected session.
             (RCM_PUBLIC, OPNUM_GET_LAST_INPUT_TIME) if self.1.disconnected && id() == 2 => {
                 both(&mut e, &0i64, 0x8007_08CA);
+            }
+            // E_NOINTERFACE, as Windows has it while nobody is logged on.
+            (RCM_PUBLIC, OPNUM_GET_LAST_INPUT_TIME) if self.1.at_logon && id() == 2 => {
+                both(&mut e, &0i64, 0x8000_4002);
             }
             (RCM_PUBLIC, OPNUM_GET_LAST_INPUT_TIME) => both(&mut e, &INPUT_TIME, 0),
             // nca_s_fault_invalid_tag, for the console.
@@ -312,6 +318,22 @@ async fn reads_disconnected_sessions() {
     assert_eq!(session.last_input_time, None);
     assert_eq!(session.logon_time, Some(FileTime(LOGON_TIME)));
     assert_eq!((&session.client, session.remote_address), (&None, None));
+}
+
+/// A client that shows the logon screen is known, though nobody is logged on.
+#[tokio::test]
+async fn reads_the_client_before_the_logon() {
+    let read = read(Case {
+        at_logon: true,
+        ..Case::default()
+    })
+    .await;
+    assert_eq!(failures(&read), []);
+    let session = &read.sessions[2];
+    assert_eq!((&session.user_name, session.state), (&None, state::CONNECTED));
+    assert_eq!(session.last_input_time, None);
+    assert_eq!(session.client.as_ref().unwrap().computer_name, "LAPTOP");
+    assert_eq!(session.remote_address, Some(address()));
 }
 
 /// An account that may only list sees the list, and why there is not more.

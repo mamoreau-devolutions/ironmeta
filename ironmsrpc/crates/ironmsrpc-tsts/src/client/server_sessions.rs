@@ -191,22 +191,24 @@ async fn read_connection<T: Transport>(
     session: &mut ServerSession,
     failures: &mut Failures,
 ) {
-    if session.user_name.is_none() {
-        // The session of the services, or a console or connection where nobody is logged on yet.
-        return;
-    }
     let id = session.session_id;
-    session.last_input_time = match client.last_input_time(id).await {
-        Err(Error::Status {
-            status: NOT_CONNECTED, ..
-        }) => None,
-        result => failures
-            .check(Some(id), "last input", result)
-            .map(FileTime)
-            .filter(|t| t.0 > 0),
-    };
-    if session.state != state::ACTIVE {
-        // A session keeps nothing of a client that left.
+    if session.user_name.is_some() {
+        // Windows has none for the services, or while nobody is logged on.
+        session.last_input_time = match client.last_input_time(id).await {
+            Err(Error::Status {
+                status: NOT_CONNECTED, ..
+            }) => None,
+            result => failures
+                .check(Some(id), "last input", result)
+                .map(FileTime)
+                .filter(|t| t.0 > 0),
+        };
+    }
+    if !matches!(
+        session.state,
+        state::ACTIVE | state::CONNECTED | state::CONNECT_QUERY | state::SHADOW
+    ) {
+        // A session keeps nothing of a client that left. One with a client may have no user yet.
         return;
     }
     session.client = failures.check(Some(id), "client", client.session_client(id).await);

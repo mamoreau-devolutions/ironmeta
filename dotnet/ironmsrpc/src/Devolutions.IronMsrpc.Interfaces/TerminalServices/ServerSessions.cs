@@ -178,27 +178,27 @@ public sealed record ServerSessions(IReadOnlyList<ServerSession> Sessions, IRead
         List<SessionFailure> failures,
         CancellationToken cancellationToken)
     {
-        if (session.UserName is null)
+        if (session.UserName is not null)
         {
-            // The session of the services, or a console or connection where nobody is logged on yet.
-            return session;
+            // Windows has none for the services, or while nobody is logged on.
+            var time = await TryAsync(failures, session.Id, "last input", async () =>
+            {
+                try
+                {
+                    return await client.GetLastInputTimeAsync(session.Id, cancellationToken).ConfigureAwait(false);
+                }
+                catch (RpcException e) when (e is { Error: RpcError.Status, Status: NotConnected })
+                {
+                    return null;
+                }
+            }).ConfigureAwait(false);
+            session = session with { LastInputTime = time };
         }
 
-        var time = await TryAsync(failures, session.Id, "last input", async () =>
+        if (session.State is not (SessionState.Active or SessionState.Connected or SessionState.ConnectQuery
+            or SessionState.Shadow))
         {
-            try
-            {
-                return await client.GetLastInputTimeAsync(session.Id, cancellationToken).ConfigureAwait(false);
-            }
-            catch (RpcException e) when (e is { Error: RpcError.Status, Status: NotConnected })
-            {
-                return null;
-            }
-        }).ConfigureAwait(false);
-        session = session with { LastInputTime = time };
-        if (session.State != SessionState.Active)
-        {
-            // A session keeps nothing of a client that left.
+            // A session keeps nothing of a client that left. One with a client may have no user yet.
             return session;
         }
 

@@ -358,6 +358,20 @@ public class TaskSchedulerXmlTests
         Assert.False(trigger.ByWeek.Exists);
     }
 
+    /// <summary>A mask of a program that used the objects of Windows means the same days, months and weeks.</summary>
+    [Fact]
+    public void MasksAreThoseOfWindows()
+    {
+        var trigger = new CalendarTrigger();
+        trigger.ByMonthDayOfWeek.DaysOfWeek = (TaskDaysOfWeek)0x41;
+        trigger.ByMonthDayOfWeek.Months = (TaskMonths)0x801;
+        trigger.ByMonthDayOfWeek.Weeks = (TaskWeeks)0x9;
+        Assert.Equal(
+            ["1", "4", "Sunday", "Saturday", "January", "December"],
+            trigger.ByMonthDayOfWeek.Xml!.Elements().SelectMany(e => e.Elements())
+                .Select(e => e.Value.Length > 0 ? e.Value : e.Name.LocalName));
+    }
+
     [Fact]
     public void TextComesBack()
     {
