@@ -80,8 +80,14 @@ impl Client {
         &self.connection
     }
 
+    /// The limits the server announced, lowered to what the credits it grants can pay for.
     pub(crate) fn limits(&self) -> Limits {
-        self.limits
+        let affordable = self.connection.affordable();
+        Limits {
+            max_read: self.limits.max_read.min(affordable),
+            max_write: self.limits.max_write.min(affordable),
+            max_transact: self.limits.max_transact.min(affordable),
+        }
     }
 
     /// Sends an ECHO request.

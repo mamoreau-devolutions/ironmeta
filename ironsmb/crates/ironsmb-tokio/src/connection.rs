@@ -143,7 +143,9 @@ impl Deadline {
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct Pending {
-    tx: oneshot::Sender<Result<Response>>,
+    /// `None` once the session ended, which the caller was told.
+    tx: Option<oneshot::Sender<Result<Response>>>,
+    command: Command,
     /// `AsyncId` from an interim response, which a CANCEL must use.
     async_id: Option<u64>,
     /// Told about the interim response ([`Request::waits`]).
@@ -216,6 +218,8 @@ struct Dispatched {
 struct State {
     next_message_id: u64,
     credits: u32,
+    /// The most credits held at once, since they were last too few for a request.
+    most_credits: u32,
     pending: HashMap<u64, Pending>,
     sessions: HashMap<u64, Arc<SessionCrypto>>,
     closed: Option<String>,
@@ -305,6 +309,7 @@ impl Connection {
             state: Mutex::new(State {
                 next_message_id: 0,
                 credits: 1,
+                most_credits: 1,
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
                 closed: None,
@@ -356,6 +361,12 @@ impl Connection {
 
     pub(crate) fn set_compression(&self, compression: Option<CompressionContext>) {
         *self.inner.compression.lock().unwrap_or_else(PoisonError::into_inner) = compression.map(Arc::new);
+    }
+
+    /// The largest payload that the credits held allow in one request.
+    pub(crate) fn affordable(&self) -> u32 {
+        let credits = self.inner.lock_state().most_credits;
+        credits.max(1).saturating_mul(CREDIT_UNIT as u32)
     }
 
     pub(crate) fn request_timeout(&self) -> Option<Duration> {
@@ -609,8 +620,23 @@ impl Connection {
         self.inner.lock_state().sessions.insert(session_id, crypto);
     }
 
+    /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     pub(crate) fn unregister_session(&self, session_id: u64) {
-        self.inner.lock_state().sessions.remove(&session_id);
+        let waiting: Vec<_> = {
+            let mut state = self.inner.lock_state();
+            state.sessions.remove(&session_id);
+            // They stay pending, with their keys, for the responses that may still come.
+            state
+                .pending
+                .values_mut()
+                .filter(|pending| pending.session_id == session_id)
+                .filter_map(|pending| Some((pending.tx.take()?, pending.command)))
+                .collect()
+        };
+        for (tx, command) in waiting {
+            let status = NtStatus::USER_SESSION_DELETED;
+            let _ = tx.send(Err(Error::Status { command, status }));
+        }
     }
 
     /// Sends a request and waits for its final response (interim `STATUS_PENDING` responses are skipped).
@@ -689,7 +715,8 @@ impl Connection {
                     state.pending.insert(
                         message_id,
                         Pending {
-                            tx,
+                            tx: Some(tx),
+                            command: request.body.command(),
                             async_id: None,
                             accepted: request.waits.clone(),
                             session_id: request.session_id,
@@ -715,12 +742,16 @@ impl Connection {
                     let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
                     break (guard, u16::try_from(wanted).unwrap_or(u16::MAX));
                 }
-                if state.pending.is_empty() {
-                    // No response is coming to grant more credits.
-                    return Err(Error::protocol(format!(
-                        "the server granted {} credits, a {charge}-credit request cannot be sent",
-                        state.credits
-                    )));
+                // No response is coming to grant more credits: the interim one of a request that waits did, and its
+                // final one grants none ([MS-SMB2] 3.3.4.2).
+                if state.pending.is_empty()
+                    || (state.credits > 0 && state.pending.values().all(|pending| pending.async_id.is_some()))
+                {
+                    state.most_credits = state.credits;
+                    return Err(Error::Credits {
+                        granted: state.credits,
+                        needed: charge,
+                    });
                 }
                 tracing::trace!(credits = state.credits, charge, "waiting for credits");
             }
@@ -1000,7 +1031,9 @@ impl Inner {
             core::mem::take(&mut state.pending)
         };
         for (_, p) in pending {
-            let _ = p.tx.send(Err(Error::Closed(reason.clone())));
+            if let Some(tx) = p.tx {
+                let _ = tx.send(Err(Error::Closed(reason.clone())));
+            }
         }
         self.credits_available.notify_waiters();
     }
@@ -1013,9 +1046,16 @@ impl Inner {
             frame,
             |session_id| {
                 encrypted_by = Some(session_id);
-                self.lock_state()
+                let state = self.lock_state();
+                // A response may come after its session ended; the connection has others to serve.
+                let of_pending = || {
+                    let mut pending = state.pending.values().filter(|p| p.session_id == session_id);
+                    pending.find_map(|p| p.session.as_ref())
+                };
+                state
                     .sessions
                     .get(&session_id)
+                    .or_else(of_pending)
                     .and_then(|s| s.decryption.clone())
             },
             compression.as_deref(),
@@ -1055,6 +1095,7 @@ impl Inner {
         let pending = {
             let mut state = self.lock_state();
             state.credits = state.credits.saturating_add(u32::from(header.credits));
+            state.most_credits = state.most_credits.max(state.credits);
             if interim {
                 if let Some(pending) = state.pending.get_mut(&header.message_id) {
                     pending.async_id = Some(header.async_id);
@@ -1087,6 +1128,10 @@ impl Inner {
             return;
         };
 
+        let Some(tx) = pending.tx else {
+            return;
+        };
+
         let session = self
             .lock_state()
             .sessions
@@ -1111,7 +1156,7 @@ impl Inner {
                 })
                 .map_err(Error::from),
         };
-        if let Err(Ok(abandoned)) = pending.tx.send(result) {
+        if let Err(Ok(abandoned)) = tx.send(result) {
             dispatched.undo.extend(Undo::of(
                 &abandoned,
                 pending.session_id,
@@ -1201,6 +1246,56 @@ mod tests {
         waiting.await.unwrap().unwrap();
         assert_eq!(next_request(&mut peer).await.header.status, NtStatus(1));
         second.abort();
+    }
+
+    /// A session ends with a request waiting in it: its caller hears of it, and an encrypted answer that comes all
+    /// the same does not end the connection, which has other sessions to serve.
+    #[tokio::test]
+    async fn an_encrypted_answer_after_the_session() {
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let connection = Connection::start(client);
+        let key = ironsmb_crypto::EncryptionKey::new(ironsmb_crypto::Cipher::Aes128Gcm, vec![7; 16]).unwrap();
+        let crypto = Arc::new(SessionCrypto {
+            signer: None,
+            encryption: Some(key.clone()),
+            decryption: Some(key.clone()),
+            signing_required: false,
+            sign_requests: false,
+            sign_tree_connects: false,
+        });
+        connection.register_session(5, Arc::clone(&crypto));
+        let waiting = tokio::spawn({
+            let (connection, crypto) = (connection.clone(), Arc::clone(&crypto));
+            async move {
+                let request = Request {
+                    session_id: 5,
+                    session: Some(&crypto),
+                    encrypt: true,
+                    ..Request::new(RequestBody::Echo)
+                };
+                connection.send(request).await
+            }
+        });
+        read_frame(&mut peer).await.unwrap().unwrap();
+        connection.unregister_session(5);
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        let error = ended.expect("it ends").unwrap().unwrap_err();
+        assert_eq!(error.status(), Some(NtStatus::USER_SESSION_DELETED));
+
+        let answer = |message_id, session_id| {
+            let mut header = Header::new(Command::Echo);
+            header.flags |= HeaderFlags::SERVER_TO_REDIR;
+            header.credits = 10;
+            header.message_id = message_id;
+            header.session_id = session_id;
+            Message::response(header, ResponseBody::Echo).encode().unwrap()
+        };
+        let late = key.encrypt(5, &answer(0, 5)).unwrap();
+        write_frame(&mut peer, &late).await.unwrap();
+        let other = tokio::spawn(async move { connection.send(Request::new(RequestBody::Echo)).await });
+        assert_eq!(next_request(&mut peer).await.header.message_id, 1);
+        write_frame(&mut peer, &answer(1, 0)).await.unwrap();
+        other.await.unwrap().expect("the connection goes on");
     }
 
     /// The next request the client sent, CANCELs aside.

@@ -28,6 +28,8 @@ pub enum Error {
     Protocol(String),
     /// The connection is closed.
     Closed(String),
+    /// The server lets the client hold fewer credits than the request costs (one per 64 KiB).
+    Credits { granted: u32, needed: u16 },
     /// The caller passed an invalid argument.
     InvalidInput(String),
     /// A remote procedure call over a named pipe failed: an RPC fault or a non-zero Win32 result.
@@ -73,6 +75,10 @@ impl fmt::Display for Error {
             Self::Crypto(e) => write!(f, "cryptographic error: {e}"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
+            Self::Credits { granted, needed } => write!(
+                f,
+                "the server granted {granted} credits, a {needed}-credit request cannot be sent"
+            ),
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
             Self::Rpc { operation, code } => write!(f, "{operation} failed: 0x{code:08X}"),
         }

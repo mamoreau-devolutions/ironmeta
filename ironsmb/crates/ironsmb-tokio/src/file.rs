@@ -158,23 +158,29 @@ impl Handle {
 
     async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
         let tree = self.binding().tree;
-        let len = len.min(tree.session().client().limits().max_read);
+        let mut len = len.min(tree.session().client().limits().max_read);
         let flags = if tree.compresses_data() {
             ReadRequest::FLAG_REQUEST_COMPRESSED
         } else {
             0
         };
-        let response = self
-            .send(len as usize, |file_id| {
-                RequestBody::Read(ReadRequest {
-                    length: len,
-                    offset,
-                    file_id,
-                    flags,
-                    ..ReadRequest::default()
+        let response = loop {
+            let result = self
+                .send(len as usize, |file_id| {
+                    RequestBody::Read(ReadRequest {
+                        length: len,
+                        offset,
+                        file_id,
+                        flags,
+                        ..ReadRequest::default()
+                    })
                 })
-            })
-            .await?;
+                .await;
+            match smaller(&result, len as usize) {
+                Some(size) => len = size as u32,
+                None => break result?,
+            }
+        };
         match response.body {
             ResponseBody::Read(body) if body.data.len() > len as usize => Err(Error::Protocol(format!(
                 "a READ of {len} bytes returned {}",
@@ -191,19 +197,24 @@ impl Handle {
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let max = self.binding().tree.session().client().limits().max_write as usize;
-        let data = &data[..data.len().min(max)];
-        let response = self
-            .send(data.len(), |file_id| {
-                RequestBody::Write(WriteRequest {
-                    offset,
-                    file_id,
-                    remaining_bytes: 0,
-                    flags: WriteFlags::empty(),
-                    data: data.to_vec(),
+        let mut data = &data[..data.len().min(max)];
+        let response = loop {
+            let result = self
+                .send(data.len(), |file_id| {
+                    RequestBody::Write(WriteRequest {
+                        offset,
+                        file_id,
+                        remaining_bytes: 0,
+                        flags: WriteFlags::empty(),
+                        data: data.to_vec(),
+                    })
                 })
-            })
-            .await?
-            .check(Command::Write)?;
+                .await;
+            match smaller(&result, data.len()) {
+                Some(size) => data = &data[..size],
+                None => break result?.check(Command::Write)?,
+            }
+        };
         match response.body {
             ResponseBody::Write(body) if body.count as usize > data.len() => Err(Error::Protocol(format!(
                 "a WRITE of {} bytes wrote {}",
@@ -314,7 +325,6 @@ impl File {
 
     /// Reads the file from `offset` to its end, with several requests in flight.
     pub async fn read_to_end_from(&self, mut offset: u64) -> Result<Vec<u8>> {
-        let chunk = u64::from(self.tree().session().client().limits().max_read);
         let size = self.metadata().await?.end_of_file;
         // The size comes from the server: reserve what is likely, let the vector grow beyond.
         let mut out =
@@ -322,10 +332,11 @@ impl File {
 
         // Known size: read chunks concurrently, in order.
         while offset < size {
+            let chunk = u64::from(self.tree().session().client().limits().max_read);
             let mut tasks = JoinSet::new();
             let mut starts = Vec::new();
             for i in 0..PIPELINE_DEPTH as u64 {
-                let start = offset + i * chunk;
+                let start = offset.saturating_add(i * chunk);
                 if start >= size {
                     break;
                 }
@@ -354,7 +365,7 @@ impl File {
         }
         // The file may have grown since the size was queried.
         loop {
-            let data = self.handle.read_at(offset, chunk as u32).await?;
+            let data = self.handle.read_at(offset, u32::MAX).await?;
             if data.is_empty() {
                 return Ok(out);
             }
@@ -733,5 +744,15 @@ impl Drop for File {
                 }
             });
         }
+    }
+}
+
+/// The size that a read or a write of `len` bytes goes again with, when the server took back the credits it costs.
+fn smaller(result: &Result<crate::connection::Response>, len: usize) -> Option<usize> {
+    match result {
+        Err(Error::Credits { granted, .. }) => {
+            Some((*granted as usize).saturating_mul(65536)).filter(|size| (1..len).contains(size))
+        }
+        _ => None,
     }
 }

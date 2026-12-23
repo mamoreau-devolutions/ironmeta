@@ -175,3 +175,35 @@ async fn a_waiting_request_does_not_block_reauthentication() {
     let changes = waiting.await.expect("task").expect("changes");
     assert!(!changes.changes.is_empty());
 }
+
+/// The server answers nothing more in a session that ended: what waits there (a watch, a lock) ends with it.
+#[tokio::test]
+async fn waiting_requests_end_with_their_session() {
+    let fixture = expiring().await;
+    let holder = fixture.tree(ClientConfig::default()).await;
+    let options = OpenOptions::new().read(true).write(true).create(true);
+    let held = holder.open("locked.txt", &options).await.expect("open");
+    held.lock(0, 1, true).await.expect("lock");
+    for failed in [false, true] {
+        let tree = fixture.tree(ClientConfig::default()).await;
+        let watcher = tree
+            .watch("", ironsmb_tokio::pdu::CompletionFilter::FILE_NAME, false)
+            .await
+            .expect("watch");
+        let file = tree.open("locked.txt", &options).await.expect("open");
+        let watching = tokio::spawn(async move { watcher.next().await });
+        let locking = tokio::spawn(async move { file.lock(0, 1, true).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let session = tree.session().clone();
+        if failed {
+            let wrong = credentials_for(USER, "wrong");
+            session.reauthenticate_with(&wrong).await.expect_err("refused");
+        } else {
+            session.logoff().await.expect("logoff");
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(20), async { (watching.await, locking.await) });
+        let (watching, locking) = ended.await.expect("they end");
+        assert!(watching.expect("task").is_err(), "failed: {failed}");
+        assert!(locking.expect("task").is_err(), "failed: {failed}");
+    }
+}

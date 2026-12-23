@@ -78,19 +78,25 @@ impl File {
     }
 
     pub(crate) async fn read_raw(&self, offset: u64, len: u32) -> Result<ReadResult> {
-        let len = len.clamp(1, self.tree.session().client().limits().max_read);
-        let request = RequestBody::Read(ReadRequest {
-            length: len,
-            offset,
-            file_id: self.file_id,
-            flags: if self.tree.compresses_data() {
-                ReadRequest::FLAG_REQUEST_COMPRESSED
-            } else {
-                0
-            },
-            ..ReadRequest::default()
-        });
-        let response = self.tree.send(&request, len as usize).await?;
+        let mut len = len.clamp(1, self.tree.session().client().limits().max_read);
+        let response = loop {
+            let request = RequestBody::Read(ReadRequest {
+                length: len,
+                offset,
+                file_id: self.file_id,
+                flags: if self.tree.compresses_data() {
+                    ReadRequest::FLAG_REQUEST_COMPRESSED
+                } else {
+                    0
+                },
+                ..ReadRequest::default()
+            });
+            let result = self.tree.send(&request, len as usize).await;
+            match smaller(&result, len as usize) {
+                Some(size) => len = size as u32,
+                None => break result?,
+            }
+        };
         match response.body {
             ResponseBody::Read(body) if body.data.len() > len as usize => Err(Error::protocol(format!(
                 "a READ of {len} bytes returned {}",
@@ -123,14 +129,14 @@ impl File {
 
     /// Reads the file from `offset` to its end, with several requests in flight.
     pub async fn read_to_end_from(&self, mut offset: u64) -> Result<Vec<u8>> {
-        let chunk = u64::from(self.tree.session().client().limits().max_read);
         let size = self.metadata().await?.end_of_file;
         // The size comes from the server: reserve what is likely, let the vector grow beyond.
         let mut out =
             Vec::with_capacity(usize::try_from(size.saturating_sub(offset)).map_or(0, |n| n.min(PREALLOCATED)));
         while offset < size {
+            let chunk = u64::from(self.tree.session().client().limits().max_read);
             let starts: Vec<u64> = (0..PIPELINE_DEPTH as u64)
-                .map(|i| offset + i * chunk)
+                .map(|i| offset.saturating_add(i * chunk))
                 .take_while(|start| *start < size)
                 .collect();
             let reads = starts.iter().map(|&start| {
@@ -151,7 +157,7 @@ impl File {
         }
         // The file may have grown since the size was queried.
         loop {
-            let data = self.read_at(offset, u32::try_from(chunk).unwrap_or(u32::MAX)).await?;
+            let data = self.read_at(offset, u32::MAX).await?;
             if data.is_empty() {
                 return Ok(out);
             }
@@ -168,15 +174,21 @@ impl File {
     /// Writes up to the negotiated write size at `offset` in one request; returns the bytes written.
     pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let max = self.tree.session().client().limits().max_write as usize;
-        let data = data.get(..data.len().min(max)).unwrap_or(data);
-        let request = RequestBody::Write(WriteRequest {
-            offset,
-            file_id: self.file_id,
-            remaining_bytes: 0,
-            flags: WriteFlags::empty(),
-            data: data.to_vec(),
-        });
-        let response = self.tree.send(&request, data.len()).await?.check(Command::Write)?;
+        let mut data = data.get(..data.len().min(max)).unwrap_or(data);
+        let response = loop {
+            let request = RequestBody::Write(WriteRequest {
+                offset,
+                file_id: self.file_id,
+                remaining_bytes: 0,
+                flags: WriteFlags::empty(),
+                data: data.to_vec(),
+            });
+            let result = self.tree.send(&request, data.len()).await;
+            match smaller(&result, data.len()).and_then(|size| data.get(..size)) {
+                Some(less) => data = less,
+                None => break result?.check(Command::Write)?,
+            }
+        };
         match response.body {
             ResponseBody::Write(body) if body.count as usize > data.len() => Err(Error::protocol(format!(
                 "a WRITE of {} bytes wrote {}",
@@ -478,5 +490,15 @@ impl Drop for File {
         if !self.closed.swap(true, Ordering::SeqCst) {
             self.tree.send_detached(&self.close_request());
         }
+    }
+}
+
+/// The size that a read or a write of `len` bytes goes again with, when the server took back the credits it costs.
+fn smaller(result: &Result<crate::connection::Response>, len: usize) -> Option<usize> {
+    match result {
+        Err(Error::Credits { granted, .. }) => {
+            Some((*granted as usize).saturating_mul(65536)).filter(|size| (1..len).contains(size))
+        }
+        _ => None,
     }
 }

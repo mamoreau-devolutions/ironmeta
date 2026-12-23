@@ -390,8 +390,14 @@ impl Client {
         max_read.min(max_write).min(max_transact)
     }
 
+    /// The limits the server announced, lowered to what the credits it grants can pay for.
     pub(crate) fn limits(&self) -> Limits {
-        self.limits
+        let affordable = self.connection.affordable();
+        Limits {
+            max_read: self.limits.max_read.min(affordable),
+            max_write: self.limits.max_write.min(affordable),
+            max_transact: self.limits.max_transact.min(affordable),
+        }
     }
 }
 
@@ -653,18 +659,26 @@ impl Session {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         };
-        // The first channel may be lost.
-        let channel = self.next_channel();
-        let setup = SessionSetup::reauthenticate(
-            &channel.client.info,
-            &credentials,
-            Arc::clone(&channel.client.network),
-            self.info.session_id,
-        )?;
-        let result = channel
-            .client
-            .run_session_setup(setup, Some(&channel.crypto), self.info.encrypt_data)
-            .await;
+        let result = loop {
+            // The first channel may be lost.
+            let channel = self.next_channel();
+            let setup = SessionSetup::reauthenticate(
+                &channel.client.info,
+                &credentials,
+                Arc::clone(&channel.client.network),
+                self.info.session_id,
+            )?;
+            let result = channel
+                .client
+                .run_session_setup(setup, Some(&channel.crypto), self.info.encrypt_data)
+                .await;
+            match result {
+                // Lost meanwhile: the session goes on over its other channels ([MS-SMB2] 3.2.7.1).
+                Err(Error::Closed(_) | Error::Io(_))
+                    if channel.client.connection.is_closed() && self.channel_count() > 0 => {}
+                result => break result,
+            }
+        };
         match result {
             Ok(SessionStep::Reauthenticated) => {
                 *self.shared.credentials.lock().unwrap_or_else(PoisonError::into_inner) = credentials;

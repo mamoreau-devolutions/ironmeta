@@ -31,6 +31,8 @@ pub enum Error {
     Protocol(String),
     /// The connection is closed.
     Closed(String),
+    /// The server lets the client hold fewer credits than the request costs (one per 64 KiB).
+    Credits { granted: u32, needed: u16 },
     /// A request did not complete in time.
     Timeout,
     /// The caller passed an invalid argument.
@@ -89,6 +91,10 @@ impl fmt::Display for Error {
             Self::Crypto(e) => write!(f, "cryptographic error: {e}"),
             Self::Protocol(reason) => write!(f, "protocol violation: {reason}"),
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
+            Self::Credits { granted, needed } => write!(
+                f,
+                "the server granted {granted} credits, a {needed}-credit request cannot be sent"
+            ),
             Self::Timeout => f.write_str("request timed out"),
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
             Self::Rpc {

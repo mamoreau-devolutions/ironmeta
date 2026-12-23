@@ -35,8 +35,6 @@ use crate::oplocks::{Notice, OplockTable};
 use crate::pipe::OpenPipe;
 use crate::security::SecurityTable;
 
-/// Credits the server lets a client hold.
-const MAX_CREDITS: u32 = 512;
 /// Requests a connection may have waiting: their interim responses give their credits back, which limit nothing then.
 const MAX_PENDING: usize = 512;
 
@@ -344,9 +342,11 @@ pub(crate) struct Search {
 struct CompoundState {
     session_id: u64,
     tree_id: u32,
+    /// The handle the previous request opened or named.
     file_id: Option<FileId>,
-    /// Status of a failed CREATE, which fails the related requests that follow.
+    /// Status of a failed CREATE or of a chain that cannot be, which fails the related requests that follow.
     failed: Option<NtStatus>,
+    started: bool,
 }
 
 struct Outgoing {
@@ -1103,7 +1103,7 @@ impl Connection {
     /// The credits granted with the response to `header`, whose charge its request already spent.
     fn grant_credits(&mut self, header: &Header) -> u16 {
         let requested = u32::from(header.credits.max(1));
-        let mut grant = requested.min(MAX_CREDITS.saturating_sub(self.window.credits()));
+        let mut grant = requested.min(self.config.max_credits.saturating_sub(self.window.credits()));
         if self.window.credits() + grant == 0 {
             grant = 1;
         }
@@ -1134,8 +1134,18 @@ impl Connection {
         if related {
             header.session_id = state.session_id;
             header.tree_id = state.tree_id;
+            if !state.started {
+                // [MS-SMB2] 3.3.5.2.7.2: related to nothing.
+                state.failed = Some(NtStatus::INVALID_PARAMETER);
+            }
         } else {
             state.failed = None;
+            state.file_id = None;
+        }
+        state.started = true;
+        let named = body.as_ref().and_then(named_file_id);
+        if related && named == Some(FileId::RELATED) && state.file_id.is_none() && state.failed.is_none() {
+            state.failed = Some(NtStatus::INVALID_HANDLE);
         }
         let command = header.command();
         let signed = header.flags.contains(HeaderFlags::SIGNED);
@@ -1228,7 +1238,7 @@ impl Connection {
         }
         state.session_id = response_header.session_id;
         state.tree_id = response_header.tree_id;
-        if let Some(file_id) = reply.file_id {
+        if let Some(file_id) = reply.file_id.or(named).filter(|&id| id != FileId::RELATED) {
             state.file_id = Some(file_id);
         }
 
@@ -1406,10 +1416,9 @@ impl Connection {
         };
         // An open that was used is no longer one whose CREATE went unanswered: that CREATE is not replayed any more.
         let used = match &body {
-            RequestBody::QueryDirectory(request) => Some(request.file_id),
-            RequestBody::ChangeNotify(request) => Some(request.file_id),
+            RequestBody::Close(_) => None,
             RequestBody::OplockBreak(OplockBreakRequest::Oplock(ack)) => Some(ack.file_id),
-            body => request_file_id(body),
+            body => named_file_id(body),
         };
         if let Some(used) = used
             && let Ok(session) = self.session(sid)
@@ -1602,6 +1611,16 @@ impl Connection {
     /// ([MS-SMB2] 3.3.4.6).
     pub(crate) fn close_lost_durable(&self, path: &Path) {
         close_lost_durable(&self.durable, &self.locks, &self.changes, &self.oplocks, path);
+    }
+}
+
+/// The handle that a request names.
+fn named_file_id(body: &RequestBody) -> Option<FileId> {
+    match body {
+        RequestBody::QueryDirectory(request) => Some(request.file_id),
+        RequestBody::ChangeNotify(request) => Some(request.file_id),
+        RequestBody::Close(request) => Some(request.file_id),
+        body => request_file_id(body),
     }
 }
 

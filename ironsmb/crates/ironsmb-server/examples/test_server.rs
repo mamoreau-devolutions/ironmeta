@@ -18,6 +18,7 @@ const USAGE: &str = "options:
   --link SHARE:PATH=TARGET[;TARGET...]
   --dialects MIN-MAX           hexadecimal, 0202-0311
   --cipher ID, --signing ID    may be repeated, most preferred first
+  --max-credits COUNT
   --session-lifetime MILLISECONDS
   --break-timeout MILLISECONDS
   --quic CERTIFICATE,KEY       DER files; also listens on QUIC, and prints `QUIC on <address>` (`quic` feature)
@@ -116,6 +117,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                         "2" => SigningAlgorithm::AesGmac,
                         _ => return Err("unknown signing algorithm".into()),
                     }),
+                    "--max-credits" => config.max_credits = value.parse()?,
                     "--session-lifetime" => {
                         config.session_lifetime = Some(Duration::from_millis(value.parse()?));
                     }

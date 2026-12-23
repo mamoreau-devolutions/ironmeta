@@ -1187,3 +1187,34 @@ async fn patterns_are_names() {
         );
     }
 }
+
+/// A server may never let the client hold what its largest reads and writes cost: they shrink. A request that waits for
+/// something else (a watch here) gives no credits back, so nothing waits for its answer.
+#[tokio::test]
+async fn few_credits_make_small_requests() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.max_credits = 4;
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let data = pattern(3_000_000, 5);
+    let transfers = async |name: &str| {
+        tree.write_file(name, &data).await.expect("write");
+        assert!(tree.read_file(name).await.expect("read") == data);
+        let file = tree.open(name, &OpenOptions::new().read(true)).await.expect("open");
+        let read = file.read_at(0, 1 << 20).await.expect("read once");
+        assert!(!read.is_empty() && data.starts_with(&read));
+        file.close().await.expect("close");
+    };
+    transfers("a.bin").await;
+
+    let watcher = tree
+        .watch("", CompletionFilter::ATTRIBUTES, false)
+        .await
+        .expect("watch");
+    tokio::time::timeout(Duration::from_secs(20), transfers("b.bin"))
+        .await
+        .expect("no wait for the watch");
+    watcher.close().await.expect("close the watch");
+}

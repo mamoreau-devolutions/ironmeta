@@ -257,6 +257,9 @@ pub struct ServerConfig {
     pub signing_algorithms: Vec<SigningAlgorithm>,
     /// Grants large MTU (multi-credit requests) for 2.1 and later.
     pub large_mtu: bool,
+    /// The most credits a client may hold (512 by default, one at least): with large MTU, each is worth 64 KiB of a
+    /// read or a write.
+    pub max_credits: u32,
     /// Largest read, write and transaction, when large MTU is granted.
     pub max_io_size: u32,
     /// How long a session stays valid after it authenticates. Requests on an expired session fail with
@@ -344,6 +347,7 @@ impl Default for ServerConfig {
                 SigningAlgorithm::HmacSha256,
             ],
             large_mtu: true,
+            max_credits: 512,
             max_io_size: 8 * 1024 * 1024,
             session_lifetime: None,
             leasing: true,

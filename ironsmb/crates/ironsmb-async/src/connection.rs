@@ -84,7 +84,9 @@ impl<'a> Request<'a> {
 }
 
 struct Pending {
+    /// `None` when nobody waits for the response (any more).
     tx: Option<oneshot::Sender<Result<Response>>>,
+    command: Command,
     /// `AsyncId` from an interim response, which a CANCEL must use.
     async_id: Option<u64>,
     /// The session of the request, whatever session its response names ([MS-SMB2] 3.2.5.1.3).
@@ -112,6 +114,8 @@ enum Outgoing {
 struct State {
     next_message_id: u64,
     credits: u32,
+    /// The most credits held at once, since they were last too few for a request.
+    most_credits: u32,
     large_mtu: bool,
     /// What NEGOTIATE agreed on for compression.
     compression: Option<Arc<CompressionContext>>,
@@ -154,7 +158,9 @@ impl Shared {
             _ => return,
         };
         let mut state = self.lock();
-        if state.closed.is_some() || state.credits == 0 {
+        // Nothing is left of a session that ended.
+        let ended = session_id != 0 && !state.sessions.contains_key(&session_id);
+        if state.closed.is_some() || state.credits == 0 || ended {
             tracing::debug!("an abandoned request cannot be undone");
             return;
         }
@@ -198,7 +204,17 @@ impl Shared {
             frame,
             |session_id| {
                 encrypted_by = Some(session_id);
-                self.lock().sessions.get(&session_id).and_then(|s| s.decryption.clone())
+                let state = self.lock();
+                // A response may come after its session ended; the connection has others to serve.
+                let of_pending = || {
+                    let mut pending = state.pending.values().filter(|p| p.session_id == session_id);
+                    pending.find_map(|p| p.session.as_ref())
+                };
+                state
+                    .sessions
+                    .get(&session_id)
+                    .or_else(of_pending)
+                    .and_then(|s| s.decryption.clone())
             },
             compression.as_deref(),
         )
@@ -228,6 +244,7 @@ impl Shared {
         let (pending, waiters) = {
             let mut state = self.lock();
             state.credits = state.credits.saturating_add(u32::from(header.credits));
+            state.most_credits = state.most_credits.max(state.credits);
             let pending = if interim {
                 if let Some(pending) = state.pending.get_mut(&header.message_id) {
                     pending.async_id = Some(header.async_id);
@@ -425,6 +442,7 @@ impl Connection {
             state: Mutex::new(State {
                 next_message_id: 0,
                 credits: 1,
+                most_credits: 1,
                 large_mtu: false,
                 compression: None,
                 pending: HashMap::new(),
@@ -508,8 +526,29 @@ impl Connection {
         self.shared.lock().sessions.insert(session_id, crypto);
     }
 
+    /// Forgets a session that ended. The server may never answer what waits in it (a watch, a lock): that ends too.
     pub(crate) fn unregister_session(&self, session_id: u64) {
-        self.shared.lock().sessions.remove(&session_id);
+        let waiting: Vec<_> = {
+            let mut state = self.shared.lock();
+            state.sessions.remove(&session_id);
+            // They stay pending, with their keys, for the responses that may still come.
+            state
+                .pending
+                .values_mut()
+                .filter(|pending| pending.session_id == session_id)
+                .filter_map(|pending| Some((pending.tx.take()?, pending.command)))
+                .collect()
+        };
+        for (tx, command) in waiting {
+            let status = NtStatus::USER_SESSION_DELETED;
+            let _ = tx.send(Err(Error::Status { command, status }));
+        }
+    }
+
+    /// The largest payload that the credits held allow in one request.
+    pub(crate) fn affordable(&self) -> u32 {
+        let credits = self.shared.lock().most_credits;
+        credits.max(1).saturating_mul(CREDIT_UNIT as u32)
     }
 
     fn closed_error(&self) -> Error {
@@ -585,12 +624,16 @@ impl Connection {
                 if state.credits >= u32::from(charge) {
                     return Self::encode_locked(&mut state, request, charge, sent, wait);
                 }
-                if state.pending.is_empty() {
-                    // No response is coming to grant more credits.
-                    return Err(Error::protocol(format!(
-                        "the server granted {} credits, a {charge}-credit request cannot be sent",
-                        state.credits
-                    )));
+                // No response is coming to grant more credits: the interim one of a request that waits did, and its
+                // final one grants none ([MS-SMB2] 3.3.4.2).
+                if state.pending.is_empty()
+                    || (state.credits > 0 && state.pending.values().all(|pending| pending.async_id.is_some()))
+                {
+                    state.most_credits = state.credits;
+                    return Err(Error::Credits {
+                        granted: state.credits,
+                        needed: charge,
+                    });
                 }
                 let (tx, rx) = oneshot::channel();
                 state.credit_waiters.push(tx);
@@ -655,6 +698,7 @@ impl Connection {
             message_id,
             Pending {
                 tx,
+                command: request.body.command(),
                 async_id: None,
                 session_id: request.session_id,
                 session: registered,

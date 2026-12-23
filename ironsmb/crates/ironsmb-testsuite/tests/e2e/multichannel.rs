@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ironsmb_server::{Dialect, ServerConfig};
 use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::pdu::oplock::LeaseState;
-use ironsmb_tokio::{Caching, ClientConfig, EncryptionMode, Error, OpenOptions, Session};
+use ironsmb_tokio::{Caching, Client, ClientConfig, EncryptionMode, Error, OpenOptions, Session};
 
 use crate::common::{Fixture, SHARE, credentials, pattern};
 
@@ -528,10 +528,9 @@ async fn refused_replays_go_again() {
             }
         }
     });
-    let client =
-        ironsmb_tokio::Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
-            .await
-            .expect("connect");
+    let client = Client::connect_stream(client_end, "localhost", crate::common::patient(ClientConfig::default()))
+        .await
+        .expect("connect");
     let session = client.authenticate(&credentials()).await.expect("authenticate");
     let tree = session.tree_connect(SHARE).await.expect("tree connect");
 
@@ -568,4 +567,46 @@ async fn refused_replays_go_again() {
     holder.unlock(0, 4).await.expect("unlock");
     writing.await.expect("task").expect("write");
     waiting.await.expect("task").expect("lock granted");
+}
+
+/// A connection that is lost with the next request on it, once `lose` is notified.
+fn fragile(mut server: tokio::io::DuplexStream, lose: std::sync::Arc<tokio::sync::Notify>) -> tokio::io::DuplexStream {
+    use tokio::io::AsyncReadExt as _;
+    let (client, mut relay) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut relay, &mut server) => {}
+            () = lose.notified() => {
+                let _ = relay.read(&mut [0; 64]).await;
+            }
+        }
+    });
+    client
+}
+
+/// [MS-SMB2] 3.2.7.1: the session goes on over its other channels, also when the lost one was reauthenticating it.
+#[tokio::test]
+async fn a_channel_lost_while_reauthenticating() {
+    let fixture = Fixture::start().await;
+    let lose = std::sync::Arc::new(tokio::sync::Notify::new());
+    let config = crate::common::patient(ClientConfig::default());
+    let primary = Client::connect_stream(
+        fragile(fixture.connect(), std::sync::Arc::clone(&lose)),
+        "localhost",
+        config,
+    )
+    .await
+    .expect("connect");
+    let session = primary.authenticate(&credentials()).await.expect("authenticate");
+    session.add_channel(fixture.addr()).await.expect("add a channel");
+    let tree = session.tree_connect(SHARE).await.expect("tree connect");
+    lose.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fixture.expire_sessions();
+    // The channels take turns: one of the two meets the loss.
+    for _ in 0..2 {
+        session.reauthenticate().await.expect("reauthenticate");
+    }
+    wait_for_channels(&session, 1).await;
+    tree.write_file("after.txt", b"still here").await.expect("write");
 }

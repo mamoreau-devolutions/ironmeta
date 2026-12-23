@@ -669,3 +669,89 @@ async fn a_failed_reauthentication_is_answered_encrypted() {
         .await;
     assert!(client.receive().await.is_none(), "the session is gone");
 }
+
+/// [MS-SMB2] 3.3.5.2.7.2: a related request uses the handle that the one before it names, not only one it opened, and
+/// one without a handle before it fails.
+#[tokio::test]
+async fn related_requests_take_the_handle_of_the_one_before() {
+    let fixture = Fixture::start().await;
+    std::fs::write(fixture.path("a.txt"), b"abc").expect("write");
+    let mut client = RawClient::connect(fixture.connect(), ClientConfig::default()).await;
+    client.authenticate(&credentials()).await;
+    let header = client.header(Command::TreeConnect);
+    let connect = RequestBody::TreeConnect(TreeConnectRequest {
+        path: format!("\\\\localhost\\{SHARE}"),
+        ..TreeConnectRequest::default()
+    });
+    client.send_encrypted(vec![(header, connect)]).await;
+    let tree_id = client.receive().await.expect("a response")[0].header.tree_id;
+    let mut next = |command, related: bool| {
+        let mut header = client.header(command);
+        header.tree_id = tree_id;
+        if related {
+            header.flags |= HeaderFlags::RELATED_OPERATIONS;
+        }
+        header
+    };
+    let read = |file_id| {
+        RequestBody::Read(ReadRequest {
+            length: 3,
+            file_id,
+            ..ReadRequest::default()
+        })
+    };
+    let close = || {
+        RequestBody::Close(CloseRequest {
+            flags: CloseFlags::empty(),
+            file_id: FileId::RELATED,
+        })
+    };
+    let open = RequestBody::Create(CreateRequest {
+        desired_access: OpenOptions::new().read(true).access,
+        create_disposition: ironsmb_tokio::pdu::fscc::CreateDisposition::OPEN,
+        name: "a.txt".to_owned(),
+        ..CreateRequest::default()
+    });
+    let header = next(Command::Create, false);
+    let chains = [
+        vec![next(Command::Read, false), next(Command::Close, true)],
+        vec![
+            next(Command::Echo, false),
+            next(Command::Read, true),
+            next(Command::Close, true),
+        ],
+    ];
+    client.send_encrypted(vec![(header, open)]).await;
+    let Some(ironsmb_tokio::pdu::ResponseBody::Create(created)) =
+        client.receive().await.map(|mut messages| messages.remove(0).body)
+    else {
+        panic!("not opened");
+    };
+    let [named, without] = chains;
+    let mut statuses = Vec::new();
+    for (headers, first) in [(named, read(created.file_id)), (without, RequestBody::Echo)] {
+        let bodies = match headers.len() {
+            3 => vec![first, read(FileId::RELATED), close()],
+            _ => vec![first, close()],
+        };
+        client.send_encrypted(headers.into_iter().zip(bodies).collect()).await;
+        let responses = client.receive().await.expect("responses");
+        statuses.push(responses.iter().map(|r| r.header.status).collect::<Vec<_>>());
+    }
+    assert_eq!(
+        statuses,
+        [
+            vec![NtStatus::SUCCESS, NtStatus::SUCCESS],
+            vec![NtStatus::SUCCESS, NtStatus::INVALID_HANDLE, NtStatus::INVALID_HANDLE],
+        ]
+    );
+
+    // Related to nothing.
+    let mut stream = negotiated(&fixture).await;
+    let mut alone = request(1, 1, RequestBody::Echo);
+    alone[FLAGS_OFFSET] |= HeaderFlags::RELATED_OPERATIONS.bits() as u8;
+    send(&mut stream, &alone).await;
+    let answer = receive(&mut stream).await.expect("a response");
+    let answer = Message::decode_response(&answer).expect("decode");
+    assert_eq!(answer.header.status, NtStatus::INVALID_PARAMETER);
+}

@@ -512,3 +512,38 @@ async fn an_endless_pipe_message_is_refused() {
     let error = read.expect("an answer").unwrap_err();
     assert!(matches!(error, ironsmb_async::Error::Protocol(_)), "{error}");
 }
+
+/// A server may never let the client hold what its largest reads and writes cost: they shrink. A request that waits for
+/// something else (a watch here) gives no credits back, so nothing waits for its answer, and it ends with its session.
+#[tokio::test]
+async fn few_credits_make_small_requests() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.max_credits = 4;
+        config
+    })
+    .await;
+    let tree = fixture.tree(ClientConfig::default()).await;
+    let data = pattern(3_000_000, 5);
+    tree.write_file("a.bin", &data).await.unwrap();
+    assert!(tree.read_file("a.bin").await.unwrap() == data);
+
+    let directory = tree.open("", &OpenOptions::new().read(true)).await.unwrap();
+    let filter = ironsmb_async::pdu::CompletionFilter::ATTRIBUTES;
+    let watching = tokio::spawn(async move { directory.change_notify(filter, false).await.map(drop) });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let patience = std::time::Duration::from_secs(20);
+    let transfers = async {
+        tree.write_file("b.bin", &data).await.unwrap();
+        assert!(tree.read_file("b.bin").await.unwrap() == data);
+    };
+    tokio::time::timeout(patience, transfers)
+        .await
+        .expect("no wait for the watch");
+    tree.session().clone().logoff().await.unwrap();
+    let ended = tokio::time::timeout(patience, watching)
+        .await
+        .expect("it ends")
+        .unwrap();
+    assert_eq!(ended.unwrap_err().status(), Some(NtStatus::USER_SESSION_DELETED));
+    fixture.shutdown().await;
+}
