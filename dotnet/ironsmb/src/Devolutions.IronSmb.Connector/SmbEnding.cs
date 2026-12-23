@@ -1,10 +1,11 @@
 using System.Diagnostics;
+using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronSmb.Connector;
 
 /// <summary>
 /// How long the end of a connection may take (see <see cref="SmbTransport.EndWritingAsync"/>): as long as the peer goes on,
-/// so that one that is only slow loses nothing, though not for ever.
+/// so that one that is only slow loses nothing, though not for ever. The times are those of <see cref="LastWrites"/>.
 /// </summary>
 public sealed class SmbEnding : IDisposable
 {
@@ -20,12 +21,6 @@ public sealed class SmbEnding : IDisposable
         _source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Token = _source.Token;
     }
-
-    /// <summary>How long the peer may do nothing.</summary>
-    public static TimeSpan Patience { get; } = TimeSpan.FromSeconds(5);
-
-    /// <summary>How long it may take whatever it does.</summary>
-    public static TimeSpan Longest { get; } = TimeSpan.FromSeconds(30);
 
     /// <summary>Canceled when the time is over.</summary>
     public CancellationToken Token { get; }
@@ -51,8 +46,9 @@ public sealed class SmbEnding : IDisposable
                 return;
             }
 
-            var left = Longest - Stopwatch.GetElapsedTime(start);
-            _source.CancelAfter(left < Patience ? TimeSpan.FromTicks(Math.Max(left.Ticks, 0)) : Patience);
+            var left = LastWrites.Longest - Stopwatch.GetElapsedTime(start);
+            _source.CancelAfter(
+                left < LastWrites.Patience ? TimeSpan.FromTicks(Math.Max(left.Ticks, 0)) : LastWrites.Patience);
         }
     }
 

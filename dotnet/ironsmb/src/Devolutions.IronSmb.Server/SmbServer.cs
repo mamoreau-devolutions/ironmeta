@@ -40,7 +40,10 @@ public sealed partial class SmbServer : IDisposable
     /// Serves a connection until the client ends it, then closes it. Throws when it ends otherwise: the client broke
     /// the protocol (<see cref="SmbDisconnectException"/>), or the connection.
     /// </summary>
-    /// <param name="stream">The connection, which carries the framing of direct TCP.</param>
+    /// <param name="stream">
+    /// The connection, which carries the framing of direct TCP. For TLS, pass a <see cref="TlsStream"/>: any other
+    /// <see cref="System.Net.Security.SslStream"/> cannot tell the client that nothing more comes.
+    /// </param>
     /// <param name="localEndPoint">
     /// The address the client reached, which the server reports as its network interface, unless
     /// <see cref="SmbServerOptions.NetworkInterfaces"/> has others.

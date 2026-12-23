@@ -36,8 +36,8 @@ half, and waits for the server to close the connection, as long as something mov
 thirty in all (`Dispose` does that in the background).
 Closing a socket at once would reset the connection, and lose them. The proxies and the test server end their connections in
 the same way, unless they are cancelled; the relay does not wait for a server that answered every request, which it cannot
-tell once the client sent anything encrypted. That needs a `NetworkStream`, an `SslStream` or a stream of `SmbQuic`: any other
-stream is closed at once.
+tell once the client sent anything encrypted. That needs a `NetworkStream`, a `TlsStream` or a stream of `SmbQuic`: any other
+stream is closed at once, but for an `SslStream`, whose peer only gets the time to close the connection by itself.
 
 `SmbCredential.CurrentUser` authenticates as the current Windows user (`new SmbCredential(capturedUser)` as one captured
 earlier, which the caller disposes once the sessions are closed), and `SmbCredential.Anonymous` as nobody, on every platform.
@@ -114,6 +114,9 @@ await SmbProxy.TerminateAsync(
     new SmbPolicy { Shares = ["data"], ReadOnly = true });
 ```
 
+Over TLS, the streams of a client or a server, here and for `SmbClient.ConnectAsync`, are to be a `TlsStream` of
+`Devolutions.IronMeta.Core`, which is made and used like an `SslStream`.
+
 The other overload of `TerminateAsync` takes an `IPipeInterceptor`, asked at the client's first write on each named pipe. It
 declines, and the pipe is relayed, or returns a `PipeService` that gets both ends: the client's as messages with backpressure
 (`ClientPipe`), and the server's pipe that the client's CREATE opened, of which `SmbSession.Borrow` makes an `SmbFile`. That is
@@ -155,7 +158,15 @@ using var server = new SmbServer(new SmbServerOptions
 await server.ListenAsync(listener, cancellationToken);
 ```
 
-`SmbServer.ServeAsync` serves one connection over any `Stream`. A named pipe is an `IPipeHandler`, which `AsyncPipe.Create`
+`SmbServer.ServeAsync` serves one connection over any `Stream`; for TLS, a `TlsStream`:
+
+```csharp
+await using var tls = new TlsStream(connection.GetStream());
+await tls.AuthenticateAsServerAsync(tlsOptions, cancellationToken);
+await server.ServeAsync(tls, cancellationToken: cancellationToken);
+```
+
+A named pipe is an `IPipeHandler`, which `AsyncPipe.Create`
 makes from an asynchronous method. For QUIC, `SmbServer.ListenQuicAsync` makes the listener.
 
 ## Tests

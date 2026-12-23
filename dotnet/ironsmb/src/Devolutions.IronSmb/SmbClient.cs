@@ -116,7 +116,10 @@ public sealed class SmbClient : IAsyncDisposable, IDisposable
     /// <summary>
     /// Negotiates over a connection (Direct TCP framing), which the client owns from now on, even when this fails.
     /// </summary>
-    /// <param name="stream">The connection.</param>
+    /// <param name="stream">
+    /// The connection. For TLS, pass a <see cref="TlsStream"/>: any other <see cref="System.Net.Security.SslStream"/> cannot
+    /// tell the server that nothing more comes when the client is closed.
+    /// </param>
     /// <param name="serverName">The name of the server, for its service principal name and the share paths.</param>
     /// <param name="options">Settings; the default ones when null.</param>
     /// <param name="cancellationToken">Gives up.</param>

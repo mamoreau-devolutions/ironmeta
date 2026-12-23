@@ -18,7 +18,10 @@ public static class SmbProxy
     /// The client authenticates to the server itself. The filter sees requests that are signed, though it cannot answer
     /// or change them, and not those that are encrypted. A side whose stream fails has left, like one that closes it.
     /// </remarks>
-    /// <param name="client">The connection of the client, with the framing of direct TCP.</param>
+    /// <param name="client">
+    /// The connection of the client, with the framing of direct TCP. For TLS, pass a <see cref="TlsStream"/>, here and for the
+    /// server: any other <see cref="System.Net.Security.SslStream"/> cannot tell its peer that nothing more comes.
+    /// </param>
     /// <param name="server">The connection to the server.</param>
     /// <param name="filter">Decides on each request.</param>
     /// <param name="cancellationToken">Ends the connection.</param>
@@ -131,7 +134,10 @@ public static class SmbProxy
     /// oplocks, leases or durable handles, which belong to a connection the client does not have. Multichannel,
     /// reauthentication and compression are not offered.
     /// </remarks>
-    /// <param name="client">The connection of the client, with the framing of direct TCP.</param>
+    /// <param name="client">
+    /// The connection of the client, with the framing of direct TCP. For TLS, pass a <see cref="TlsStream"/>: any other
+    /// <see cref="System.Net.Security.SslStream"/> cannot tell the client that nothing more comes.
+    /// </param>
     /// <param name="upstream">The session to the server, an <c>SmbSession</c>.</param>
     /// <param name="options">How the proxy presents itself to the client, and whom it accepts.</param>
     /// <param name="filter">Decides on each request.</param>
@@ -155,7 +161,10 @@ public static class SmbProxy
     /// The filter still sees every request, before <paramref name="pipes"/> does. A pipe that is not taken is relayed
     /// as it would be without this.
     /// </remarks>
-    /// <param name="client">The connection of the client, with the framing of direct TCP.</param>
+    /// <param name="client">
+    /// The connection of the client, with the framing of direct TCP. For TLS, pass a <see cref="TlsStream"/>: any other
+    /// <see cref="System.Net.Security.SslStream"/> cannot tell the client that nothing more comes.
+    /// </param>
     /// <param name="upstream">The session to the server, an <c>SmbSession</c>.</param>
     /// <param name="options">How the proxy presents itself to the client, and whom it accepts.</param>
     /// <param name="filter">Decides on each request.</param>

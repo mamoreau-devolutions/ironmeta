@@ -774,6 +774,13 @@ internal sealed class Connection
         }
         catch (Exception e)
         {
+            if (IsClosed)
+            {
+                // TLS may read no more once it ended its writing, but the server still has to be heard out.
+                await SmbTransport.DrainAsync(_stream, _limit, _limit.Token)
+                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+
             Close($"read failed: {e.Message}", e);
         }
     }

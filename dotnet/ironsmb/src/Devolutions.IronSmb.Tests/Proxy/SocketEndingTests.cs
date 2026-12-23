@@ -133,7 +133,7 @@ public class SocketEndingTests
         Assert.Null(await SmbTransport.ReadFrameAsync(client.Near));
         await client.Near.DisposeAsync();
         await relaying.WaitAsync(TestServer.Patience);
-        Assert.InRange(clock.Elapsed, TimeSpan.Zero, SmbEnding.Patience - TimeSpan.FromMilliseconds(500));
+        Assert.InRange(clock.Elapsed, TimeSpan.Zero, LastWrites.Patience - TimeSpan.FromMilliseconds(500));
     }
 
     /// <summary>
@@ -142,7 +142,7 @@ public class SocketEndingTests
     [Fact]
     public async Task TheLastAnswersGetToAVerySlowClient()
     {
-        var pause = SmbEnding.Patience * 1.4 / Reads;
+        var pause = LastWrites.Patience * 1.4 / Reads;
         await Task.WhenAll(Enum.GetValues<Answering>().Select(
             answering => LastAnswersAsync(answering, Transport.Tcp, false, pause)));
     }
@@ -173,7 +173,7 @@ public class SocketEndingTests
                     if (received > 100_000)
                     {
                         // Some systems are slow enough by themselves with such a buffer.
-                        var due = SmbEnding.Patience * 1.4 * received / (Reads * ReadLength);
+                        var due = LastWrites.Patience * 1.4 * received / (Reads * ReadLength);
                         await Task.Delay(due > clock.Elapsed ? due - clock.Elapsed : TimeSpan.FromMilliseconds(1));
                     }
                 }
@@ -196,6 +196,50 @@ public class SocketEndingTests
             Assert.InRange(near.Written, 200_000, long.MaxValue);
             return (int)(near.Written - received);
         });
+    }
+
+    /// <summary>
+    /// A client over TLS that is closed without waiting for its answers tells the server that nothing more comes, when its
+    /// stream can do that while it reads: any other is only closed after a time.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AClientOverTlsEndsItsWriting(bool isShared)
+    {
+        await using var server = LocalServer.Start();
+        await using var connection = await PairAsync(Transport.Tls, isShared: isShared);
+        var serving = Task.Run(async () =>
+        {
+            // Then the server falls silent, so that the client has a request without an answer.
+            await using var upstream = await TestNetwork.Instance.ConnectAsync(server.Address);
+            using var silence = new CancellationTokenSource();
+            var answers = upstream.CopyToAsync(connection.Far, silence.Token);
+            var buffer = new byte[16384];
+            while (await connection.Far.ReadAsync(buffer) is var count and not 0)
+            {
+                if (count > 10_000)
+                {
+                    await silence.CancelAsync();
+                }
+
+                await upstream.WriteAsync(buffer.AsMemory(0, count));
+            }
+
+            await answers.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        });
+        var client = await SmbClient.ConnectAsync(connection.Near, "localhost", server.Options);
+        var tree = await (await client.AuthenticateAsync(TestServer.Credential)).ConnectTreeAsync(TestServer.Share);
+        var file = await tree.OpenAsync("written.bin", SmbOpenOptions.Create(FileMode.OpenOrCreate, FileAccess.ReadWrite));
+        var writing = file.WriteAsync(0, new byte[60_000]);
+        await Task.Delay(200);
+        var closing = client.DisposeAsync().AsTask();
+        var isTold = await Task.WhenAny(serving, Task.Delay(LastWrites.Patience / 2)) == serving;
+        Assert.Equal(isShared, isTold);
+        await connection.Far.DisposeAsync();
+        await closing.WaitAsync(TestServer.Patience);
+        await serving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
     }
 
     /// <summary>
@@ -292,7 +336,7 @@ public class SocketEndingTests
             case NetworkStream network:
                 network.Socket.Shutdown(SocketShutdown.Send);
                 break;
-            case SslStream tls:
+            case TlsStream tls:
                 await tls.ShutdownAsync();
                 break;
             case QuicStream quic:
@@ -302,7 +346,8 @@ public class SocketEndingTests
     }
 
     /// <summary>Two ends of a connection, of which the near one takes little before it is read.</summary>
-    private static async Task<Pair> PairAsync(Transport transport, LocalServer? server = null)
+    private static async Task<Pair> PairAsync(
+        Transport transport, LocalServer? server = null, bool isShared = true)
     {
         if (transport == Transport.Quic)
         {
@@ -322,10 +367,15 @@ public class SocketEndingTests
         }
 
         using var certificate = QuicTests.Certificate("localhost");
-        var client = new SslStream(near.GetStream(), false, (_, _, _, _) => true);
-        var accepting = new SslStream(far.GetStream());
+        SslStream client = isShared ? new TlsStream(near.GetStream()) : new SslStream(near.GetStream());
+        var accepting = new TlsStream(far.GetStream());
         await Task.WhenAll(
-            client.AuthenticateAsClientAsync("localhost"), accepting.AuthenticateAsServerAsync(certificate));
+            client.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                RemoteCertificateValidationCallback = (_, _, _, _) => true,
+            }),
+            accepting.AuthenticateAsServerAsync(certificate));
         return new Pair(client, accepting);
     }
 

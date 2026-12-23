@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Security;
 using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronSmb.Pdu;
 
 namespace Devolutions.IronSmb.Connector;
@@ -52,14 +53,16 @@ public static class SmbTransport
     }
 
     /// <summary>
-    /// Tells the peer that nothing more comes, and returns whether the stream can: one of TCP, of TLS, or of
-    /// <c>SmbQuic</c>. The peer can still send. Does not fail when the peer is gone.
+    /// Tells the peer that nothing more comes, and returns whether it is worth waiting for the peer to close the connection:
+    /// for a stream of TCP, of TLS, or of <c>SmbQuic</c>. The peer can still send, and a read may be in progress. Does not
+    /// fail when the peer is gone.
     /// </summary>
     /// <remarks>
     /// A socket that is closed before everything was read, or that gets something afterwards, resets the connection, and
     /// what was just written may not get there. So whoever wrote something that nobody answers calls this, then
     /// <see cref="DrainAsync(Stream, SmbEnding, CancellationToken)"/>, before closing the stream, for as long as a
-    /// <see cref="SmbEnding"/> gives.
+    /// <see cref="SmbEnding"/> gives. For TLS, pass a <see cref="TlsStream"/>: any other <see cref="SslStream"/> cannot end
+    /// its writing while it reads, so its peer is not told, and only gets the same time to close the connection.
     /// </remarks>
     public static async Task<bool> EndWritingAsync(Stream stream, CancellationToken cancellationToken = default)
     {
@@ -68,11 +71,10 @@ public static class SmbTransport
         {
             switch (stream)
             {
-                case NetworkStream network:
-                    network.Socket.Shutdown(SocketShutdown.Send);
-                    return true;
-                case SslStream tls:
-                    await tls.ShutdownAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                case NetworkStream or SslStream:
+                    // When the peer is gone, or does not read, reading finds out.
+                    await LastWrites.EndWritingAsync(stream, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
                     return true;
                 case IEndingStream other:
                     await other.EndWritingAsync(cancellationToken).ConfigureAwait(false);
@@ -98,25 +100,17 @@ public static class SmbTransport
         Stream stream, SmbEnding? ending, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        var buffer = ArrayPool<byte>.Shared.Rent(CoalescedFrame);
-        try
+        await LastWrites.DropAsync(stream, null, () => ending?.Progress(), cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (stream is IEndingStream other)
         {
-            while (await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false) != 0)
-            {
-                ending?.Progress();
-            }
-
-            if (stream is IEndingStream other)
+            try
             {
                 await other.WaitForPeerAsync(cancellationToken).ConfigureAwait(false);
             }
-        }
-        catch (Exception e) when (IsClosed(e))
-        {
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
+            catch (Exception e) when (IsClosed(e))
+            {
+            }
         }
     }
 
