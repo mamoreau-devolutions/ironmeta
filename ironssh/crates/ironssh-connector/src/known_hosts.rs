@@ -322,7 +322,13 @@ fn parse_line(line: &str) -> Option<Entry> {
     } else {
         Hosts::Patterns(first.split(',').map(str::to_ascii_lowercase).collect())
     };
-    let key_type = fields.next()?.to_owned();
+    // Some clients write the signature algorithm of an RSA key instead of its type: without their lines, a changed key
+    // would pass for that of a new host.
+    let key_type = match fields.next()? {
+        "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+        key_type => key_type,
+    }
+    .to_owned();
     let blob = BASE64.decode(fields.next()?).ok()?;
     // The blob must name the same type as the line, and parse when it is a type we know.
     let parsed = HostKey::parse(&blob);
@@ -402,6 +408,8 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use ironssh_crypto::user_key::UserKey;
+
     use super::*;
 
     fn ed25519(byte: u8) -> HostKey {
@@ -464,6 +472,30 @@ mod tests {
         let key = ed25519(5);
         let text = format!("server ssh-rsa {}\n", BASE64.encode(key.blob()));
         assert_eq!(KnownHosts::parse(&text).1, 1);
+    }
+
+    #[test]
+    fn signature_algorithms_for_key_types() {
+        let rsa = || {
+            let key = picky::ssh::SshPrivateKey::generate_rsa(2048, None, None).unwrap();
+            HostKey::parse(UserKey::from_picky(key).unwrap().public_key_blob()).unwrap()
+        };
+        let (key, other) = (rsa(), rsa());
+        for algorithm in ["rsa-sha2-256", "rsa-sha2-512"] {
+            let text = format!("server {algorithm} {}\n", BASE64.encode(key.blob()));
+            let (known, skipped) = KnownHosts::parse(&text);
+            assert_eq!(skipped, 0);
+            assert_eq!(known.check("server", &key), KnownHostStatus::Trusted);
+            assert_eq!(known.check("server", &other), KnownHostStatus::Changed);
+            assert_eq!(known.key_types("server"), ["ssh-rsa"]);
+            assert_eq!(KnownHosts::remember(&text, "server", &key).unwrap(), text);
+            assert_eq!(
+                KnownHosts::remember(&text, "server", &other).unwrap(),
+                format!("{}\n", KnownHosts::line("server", &other))
+            );
+            let text = format!("server {algorithm} {}\n", BASE64.encode(ed25519(5).blob()));
+            assert_eq!(KnownHosts::parse(&text).1, 1);
+        }
     }
 
     #[test]

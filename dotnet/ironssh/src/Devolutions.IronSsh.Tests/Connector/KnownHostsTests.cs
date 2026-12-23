@@ -89,6 +89,26 @@ public class KnownHostsTests
         Assert.Equal(Revoked, known.Check("anything", revoked));
     }
 
+    /// <summary>Some clients list an RSA key under the algorithm of its signatures.</summary>
+    [Theory]
+    [InlineData("rsa-sha2-256")]
+    [InlineData("rsa-sha2-512")]
+    public void SignatureAlgorithmsForKeyTypes(string type)
+    {
+        using var rsa = UserKey.Generate(KeyType.Rsa);
+        using var otherRsa = UserKey.Generate(KeyType.Rsa);
+        var (key, other) = (HostKey.Parse(rsa.PublicKeyBlob), HostKey.Parse(otherRsa.PublicKeyBlob));
+        var text = $"server {type} {Convert.ToBase64String(key.Blob)}\n";
+        var known = Parse(text);
+        Assert.Equal(0, known.SkippedLines);
+        Assert.Equal(Trusted, known.Check("server", key));
+        Assert.Equal(Changed, known.Check("server", other));
+        Assert.Equal(["ssh-rsa"], known.KeyTypes("server"));
+        Assert.Equal(text, Remember(text, "server", key));
+        Assert.Equal(FormatLine("server", other) + "\n", Remember(text, "server", other));
+        Assert.Equal(1, Parse($"server {type} {Convert.ToBase64String(Ed25519(5).Blob)}").SkippedLines);
+    }
+
     [Theory]
     [InlineData("server ssh-rsa KEY")]
     [InlineData("server ssh-ed25519 !!!!")]

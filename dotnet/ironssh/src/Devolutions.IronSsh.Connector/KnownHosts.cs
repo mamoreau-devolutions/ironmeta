@@ -269,8 +269,9 @@ public sealed class KnownHosts
             patterns = fields[0].ToLowerInvariant().Split(',');
         }
 
-        // The blob must name the same type as the line, and parse when it is a type we know.
-        var type = fields[1];
+        // The blob must name the same type as the line, and parse when it is a type we know. Some clients write the signature
+        // algorithm of an RSA key instead of its type: without their lines, a changed key would pass for that of a new host.
+        var type = fields[1] is "rsa-sha2-256" or "rsa-sha2-512" ? KeyType.Rsa.Name : fields[1];
         try
         {
             if (HostKey.Parse(blob, algorithms).KeyType.Name != type)
