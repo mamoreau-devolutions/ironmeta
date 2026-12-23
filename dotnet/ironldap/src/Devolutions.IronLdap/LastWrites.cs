@@ -56,7 +56,9 @@ internal static class LastWrites
         }
     }
 
-    /// <summary>Tells the peer that nothing more follows; false when that is not possible. Does not fail.</summary>
+    /// <summary>
+    /// Tells the peer that nothing more follows; false when it is not worth waiting for it to close. Does not fail.
+    /// </summary>
     public static async Task<bool> EndWritingAsync(Stream stream, CancellationToken cancellationToken)
     {
         try
@@ -66,13 +68,17 @@ internal static class LastWrites
                 case NetworkStream network:
                     network.Socket.Shutdown(SocketShutdown.Send);
                     return true;
-                case SslStream tls:
+                case TlsStream tls:
                     await tls.ShutdownAsync().WaitAsync(Patience, cancellationToken).ConfigureAwait(false);
-                    if (tls is TlsStream { Transport: NetworkStream transport })
+                    if (tls.Transport is NetworkStream transport)
                     {
                         transport.Socket.Shutdown(SocketShutdown.Send);
                     }
 
+                    return true;
+                case SslStream:
+                    // TLS that the caller set up. A read is or may be in progress, and it must not end its writing at the
+                    // same time (see TlsStream): the peer is not told, but gets the same time.
                     return true;
                 default:
                     return false;
