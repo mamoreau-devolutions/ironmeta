@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::jmux_server::start_jmux_server_routing;
-use common::start_gateway;
+use common::start_tcp_gateway;
 use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::{SyntaxId, status};
@@ -142,7 +142,7 @@ async fn main() {
         .spawn_local_http()
         .await
         .unwrap();
-    let (fwd, _) = start_gateway(server, 1000).await;
+    let fwd = start_tcp_gateway(server, 1000).await;
     let dcom = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let (dcom_server, _task) = Server::new(Services::new(dcom.services()), config())
         .spawn_local()
@@ -165,9 +165,8 @@ async fn main() {
     let (jmux, _) = start_jmux_server_routing(
         Some(real_hosts.join(",")).filter(|hosts| !hosts.is_empty()),
         Some((DCOM_HOST.to_owned(), dcom_server)),
-    )
-    .await;
-    let (jmux_gateway, _) = start_gateway(jmux, 1000).await;
+    );
+    let jmux_gateway = start_tcp_gateway(jmux, 1000).await;
     let endpoint = PipeEndpoint::new(Services::new(vec![Arc::new(Echo)]), config());
     let factory: PipeFactory = Arc::new(move || Box::new(RpcPipe(endpoint.open())));
     let smb_config = ironsmb_server::ServerConfig::default()
@@ -177,7 +176,7 @@ async fn main() {
         .await
         .unwrap()
         .spawn();
-    let (smb_fwd, _) = start_gateway(smb.local_addr(), 1000).await;
+    let smb_fwd = start_tcp_gateway(smb.local_addr(), 1000).await;
     println!("IRONMSRPC_WEB_TEST_FWD=ws://{fwd}/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test");
     println!("IRONMSRPC_WEB_TEST_JMUX=ws://{jmux_gateway}/jet/jmux?token=test");
     println!("IRONMSRPC_WEB_TEST_SERVER=tcp://127.0.0.1:{}", server.port());

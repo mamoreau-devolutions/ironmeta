@@ -63,7 +63,7 @@ async fn live_through_a_gateway_websocket() {
         .unwrap()
         .find(std::net::SocketAddr::is_ipv4)
         .expect("the server resolves");
-    let (gateway, _) = start_gateway(target, 1400).await;
+    let (gateway, _) = start_gateway(target, 1400);
     let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
 
     let mut ntlm = Credentials::new(user.clone(), password.clone());
@@ -229,8 +229,8 @@ async fn live_dcom_over_jmux() {
         return;
     };
     let spn = env("IRONMSRPC_TEST_SPN").unwrap_or_else(|| format!("host/{server}"));
-    let (jmux_server, stats) = common::jmux_server::start_jmux_server_allowing(Some(server.clone())).await;
-    let (stand_in, gateway_stats) = start_gateway(jmux_server, 1400).await;
+    let (jmux_server, stats) = common::jmux_server::start_jmux_server_allowing(Some(server.clone()));
+    let (stand_in, gateway_stats) = start_gateway(jmux_server, 1400);
     let real = env("IRONMSRPC_TEST_GATEWAY").map(|url| {
         let address = url.strip_prefix("ws://").expect("a ws:// URL");
         address.parse().expect("an address and a port")
@@ -472,7 +472,7 @@ async fn live_named_pipe_through_a_gateway() {
         .unwrap()
         .find(std::net::SocketAddr::is_ipv4)
         .expect("the server resolves");
-    let (gateway, _) = start_gateway(target, 1400).await;
+    let (gateway, _) = start_gateway(target, 1400);
 
     let mut variants: Vec<(Credentials, Option<Arc<dyn AsyncNetworkClient>>)> = Vec::new();
     let mut ntlm = Credentials::new(user.clone(), password.clone());

@@ -30,7 +30,7 @@ public class PipeTransportTests
 
     private static RpcConnectionOptions Options => new() { Credential = EchoService.Alice, Package = SecurityPackage.Ntlm };
 
-    /// <summary>A pipe of this machine, as the user who runs the tests.</summary>
+    /// <summary>A pipe of this machine, as the user who runs the tests: over TCP, since it is a service of Windows.</summary>
     [SkippableFact]
     public async Task TheCurrentUser()
     {
@@ -98,7 +98,7 @@ public class PipeTransportTests
         var options = Options with
         {
             Credential = new NetworkCredential("nobody", "wrong"),
-            Connector = new CredentialConnector(smb.Port, EchoService.Alice),
+            Connector = new CredentialConnector(smb.Connector, EchoService.Alice),
         };
         await using var client = await PipeConnection
             .ConnectAsync(Host, SmbPipes.Name, EchoService.First, options).WaitAsync(EchoService.Limit);
@@ -186,10 +186,10 @@ public class PipeTransportTests
 
     private static byte[] Pattern(int length) => [.. Enumerable.Range(0, length).Select(i => (byte)(i % 251))];
 
-    private sealed class CredentialConnector(int port, NetworkCredential credential) : IStreamConnector
+    private sealed class CredentialConnector(IStreamConnector inner, NetworkCredential credential) : IStreamConnector
     {
-        public async ValueTask<ConnectedStream> ConnectAsync(string host, int _, CancellationToken cancellationToken) =>
-            await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", port, cancellationToken) with
+        public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
+            await inner.ConnectAsync(host, port, cancellationToken) with
             {
                 Credential = credential,
             };

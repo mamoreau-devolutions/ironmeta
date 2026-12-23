@@ -149,7 +149,7 @@ public class ServerSessionsTests
 
     /// <summary>
     /// The Rust client <c>cargo build -p ironmsrpc-tsts --example sessions</c>, whose program is in
-    /// <c>IRONMSRPC_TEST_RUST_SESSIONS</c>: the test is skipped without it.
+    /// <c>IRONMSRPC_TEST_RUST_SESSIONS</c>: the test is skipped without it. Over TCP, since it is another process.
     /// </summary>
     [SkippableFact]
     public async Task TheRustClient()

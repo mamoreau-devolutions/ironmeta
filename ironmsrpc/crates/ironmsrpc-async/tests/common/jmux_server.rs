@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use ironmsrpc_async::jmux::proto::{self, Message};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, WriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc};
 
-use super::Compat;
+use super::{Compat, Connection, connect, memory};
 
 /// The server's window and packet size: small, so that flow control matters.
 const SERVER_WINDOW: u32 = 64 * 1024;
@@ -22,37 +22,28 @@ pub(crate) struct JmuxStats {
     pub(crate) refused: AtomicUsize,
 }
 
-/// A JMUX server, as the gateway: opens `tcp://127.0.0.1:port` channels only, respects the client's window and
+/// A JMUX server, as the gateway: opens channels to the addresses of [`memory`] and to 127.0.0.1 only, respects the client's window and
 /// packet size, grants its own as it writes to the target.
-pub(crate) async fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
-    start_jmux_server_allowing(None).await
+pub(crate) fn start_jmux_server() -> (SocketAddr, Arc<JmuxStats>) {
+    start_jmux_server_allowing(None)
 }
 
 /// [`start_jmux_server`] that also opens channels to `host` (as a token's `dst_hst` would allow; several hosts are
 /// separated by commas).
-pub(crate) async fn start_jmux_server_allowing(host: Option<String>) -> (SocketAddr, Arc<JmuxStats>) {
-    start_jmux_server_routing(host, None).await
+pub(crate) fn start_jmux_server_allowing(host: Option<String>) -> (SocketAddr, Arc<JmuxStats>) {
+    start_jmux_server_routing(host, None)
 }
 
 /// [`start_jmux_server_allowing`] that also sends every channel to `alias` (`tcp://<name>:<any port>`) to one
 /// address, as a gateway resolving a name: a DCOM test server answers as both the object resolver (135) and the
 /// object exporter.
-pub(crate) async fn start_jmux_server_routing(
+pub(crate) fn start_jmux_server_routing(
     host: Option<String>,
     alias: Option<(String, SocketAddr)>,
 ) -> (SocketAddr, Arc<JmuxStats>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let stats = Arc::new(JmuxStats::default());
     let shared = Arc::clone(&stats);
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            tokio::spawn(serve_jmux(stream, Arc::clone(&shared), host.clone(), alias.clone()));
-        }
-    });
+    let address = memory::serve(move |stream| serve_jmux(stream, Arc::clone(&shared), host.clone(), alias.clone()));
     (address, stats)
 }
 
@@ -65,15 +56,15 @@ struct ServerChannel {
 }
 
 async fn serve_jmux(
-    stream: TcpStream,
+    stream: DuplexStream,
     stats: Arc<JmuxStats>,
     allowed: Option<String>,
     alias: Option<(String, SocketAddr)>,
 ) {
-    let (reader, writer) = stream.into_split();
+    let (reader, writer) = tokio::io::split(stream);
     let mut reader = Compat(reader);
     let writer = Arc::new(Mutex::new(writer));
-    let send = |writer: Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>, message: Message| async move {
+    let send = |writer: Arc<Mutex<WriteHalf<DuplexStream>>>, message: Message| async move {
         let bytes = message.encode().unwrap();
         writer.lock().await.write_all(&bytes).await
     };
@@ -99,13 +90,20 @@ async fn serve_jmux(
                 });
                 let target = target.filter(|(host, _)| {
                     host == "127.0.0.1"
+                        || *host == memory::HOST.to_string()
                         || allowed
                             .as_deref()
                             .is_some_and(|a| a.split(',').any(|a| a.trim().eq_ignore_ascii_case(host)))
                 });
                 let connected = match (routed, target) {
-                    (Some(address), _) => TcpStream::connect(address).await.ok(),
-                    (None, Some((host, port))) => TcpStream::connect((host.as_str(), port)).await.ok(),
+                    (Some(address), _) => connect(address).await.ok(),
+                    (None, Some((host, port))) => match host.parse() {
+                        Ok(ip) => connect(SocketAddr::new(ip, port)).await.ok(),
+                        Err(_) => TcpStream::connect((host, port))
+                            .await
+                            .ok()
+                            .map(|stream| Box::new(stream) as Box<dyn Connection>),
+                    },
                     (None, None) => None,
                 };
                 let Some(target) = connected else {
@@ -121,7 +119,7 @@ async fn serve_jmux(
                 stats.opened.fetch_add(1, Ordering::SeqCst);
                 let id = next_id;
                 next_id += 1;
-                let (mut target_reader, mut target_writer) = target.into_split();
+                let (mut target_reader, mut target_writer) = tokio::io::split(target);
                 let client_window = Arc::new(AtomicU32::new(window));
                 let window_changed = Arc::new(Notify::new());
                 let (to_target, mut from_client) = mpsc::unbounded_channel::<Option<Vec<u8>>>();

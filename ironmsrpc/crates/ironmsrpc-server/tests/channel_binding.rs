@@ -1,9 +1,8 @@
 //! RPC over HTTPS through an RPC proxy with Extended Protection: the HTTP authentication of each channel bound to
 //! the proxy's TLS certificate (`tls-server-end-point`), and the proxy's channel binding policy.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use ironmsrpc_connector::{AuthPackage, BindConfig, Binder, Credentials, SecurityProvider, SspiProvider};
@@ -12,8 +11,10 @@ use ironmsrpc_pdu::SyntaxId;
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
 use ironmsrpc_tokio::RpcClient;
 use ironmsrpc_tokio::http::{
-    ChannelBinding, HttpTransport, ProxyAuth, ProxyOptions, RpcProxyChannels, TlsProxyConnector, tls_server_end_point,
+    ChannelBinding, HttpTransport, ProxyAuth, ProxyConnecting, ProxyConnection, ProxyConnector, ProxyOptions,
+    RpcProxyChannels, TlsProxyConnector, tls_server_end_point,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
@@ -103,44 +104,87 @@ fn classical() -> rustls::crypto::CryptoProvider {
 }
 
 /// An RPC proxy on a TLS endpoint, with the server behind it.
-async fn spawn_https_proxy(tls: Arc<rustls::ServerConfig>, policy: ChannelBinding, certificate: &[u8]) -> SocketAddr {
-    spawn_recording_https_proxy(tls, policy, certificate, Handshakes::default()).await
+#[derive(Clone)]
+struct HttpsProxy {
+    tls: Arc<rustls::ServerConfig>,
+    channels: RpcProxyChannels,
+    server: Server,
+    handshakes: Handshakes,
 }
 
-/// [`spawn_https_proxy`] that records its TLS handshakes.
-async fn spawn_recording_https_proxy(
-    tls: Arc<rustls::ServerConfig>,
-    policy: ChannelBinding,
-    certificate: &[u8],
-    handshakes: Handshakes,
-) -> SocketAddr {
-    let authenticator = Arc::new(SspiAuthenticator::new(
-        "TESTSERVER",
-        vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
-    ));
-    let channels = RpcProxyChannels::with_authenticator(authenticator).with_channel_binding(policy, certificate);
-    let server = Server::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((tcp, _)) = listener.accept().await else {
-                continue;
-            };
-            let (tls, channels, server) = (Arc::clone(&tls), channels.clone(), server.clone());
-            let handshakes = Arc::clone(&handshakes);
-            tokio::spawn(async move {
-                let Ok(stream) = tokio_rustls::TlsAcceptor::from(tls).accept(tcp).await else {
-                    return;
-                };
-                record(&handshakes, stream.get_ref().1);
-                if let Ok(Some(connection)) = channels.offer(stream).await {
-                    let _ = server.serve(connection.transport).await;
-                }
-            });
+impl HttpsProxy {
+    fn new(tls: Arc<rustls::ServerConfig>, policy: ChannelBinding, certificate: &[u8]) -> Self {
+        let authenticator = Arc::new(SspiAuthenticator::new(
+            "TESTSERVER",
+            vec![User::new("alice", "EXAMPLE", "Passw0rd!")],
+        ));
+        Self {
+            tls,
+            channels: RpcProxyChannels::with_authenticator(authenticator).with_channel_binding(policy, certificate),
+            server: Server::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new())),
+            handshakes: Handshakes::default(),
         }
-    });
-    address
+    }
+
+    async fn serve(self, stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) {
+        let Ok(stream) = tokio_rustls::TlsAcceptor::from(self.tls).accept(stream).await else {
+            return;
+        };
+        record(&self.handshakes, stream.get_ref().1);
+        if let Ok(Some(connection)) = self.channels.offer(stream).await {
+            let _ = self.server.serve(connection.transport).await;
+        }
+    }
+
+    /// The port that it listens at.
+    async fn listen(self) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(self.clone().serve(stream));
+                }
+            }
+        });
+        port
+    }
+}
+
+/// TLS connections in memory to a proxy, whose authentication is bound to its certificate.
+struct InMemory {
+    proxy: HttpsProxy,
+    client: Arc<rustls::ClientConfig>,
+}
+
+impl InMemory {
+    fn new(proxy: HttpsProxy, ca: &[u8]) -> Self {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.to_vec().into()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            proxy,
+            client: Arc::new(client),
+        }
+    }
+}
+
+impl ProxyConnector for InMemory {
+    fn connect(&self) -> ProxyConnecting<'_> {
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(self.proxy.clone().serve(stream));
+        let connector = tokio_rustls::TlsConnector::from(Arc::clone(&self.client));
+        Box::pin(async move {
+            let stream = connector.connect("127.0.0.1".try_into().unwrap(), client).await?;
+            let certificate = stream.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+            Ok(ProxyConnection::tls(stream, certificate))
+        })
+    }
 }
 
 fn credentials(package: AuthPackage) -> Credentials {
@@ -181,11 +225,10 @@ fn proxy_auth(package: AuthPackage, client: Client, other_certificate: &[u8]) ->
     )
 }
 
-async fn call(address: SocketAddr, ca: &[u8], auth: ProxyAuth) -> Result<Vec<u8>, ironmsrpc_tokio::Error> {
-    let connector = TlsProxyConnector::new("127.0.0.1", address.port()).with_ca_certificate(ca.to_vec(), true);
+async fn call(connector: Arc<dyn ProxyConnector>, auth: ProxyAuth) -> Result<Vec<u8>, ironmsrpc_tokio::Error> {
     let mut options = ProxyOptions::new("127.0.0.1", "server.example.com", 593);
     options.auth = Some(auth);
-    let transport = HttpTransport::connect_proxy(Arc::new(connector), &options).await?;
+    let transport = HttpTransport::connect_proxy(connector, &options).await?;
     let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO]))?).await?;
     let answer = rpc.call(&ECHO, 0, None, b"!").await?;
     let _ = rpc.close().await;
@@ -193,7 +236,7 @@ async fn call(address: SocketAddr, ca: &[u8], auth: ProxyAuth) -> Result<Vec<u8>
 }
 
 /// `TlsProxyConnector`'s key exchange is post-quantum on both channels when the proxy knows `X25519MLKEM768`,
-/// classical otherwise.
+/// classical otherwise. On TCP, as the connector opens its connections itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn https_key_exchange_is_post_quantum_when_available() {
     for (provider, group) in [
@@ -204,11 +247,11 @@ async fn https_key_exchange_is_post_quantum_when_available() {
         (classical(), rustls::NamedGroup::secp256r1),
     ] {
         let (ca, certificate, tls) = test_pki_with(provider);
-        let handshakes = Handshakes::default();
-        let address =
-            spawn_recording_https_proxy(tls, ChannelBinding::Required, &certificate, Arc::clone(&handshakes)).await;
+        let proxy = HttpsProxy::new(tls, ChannelBinding::Required, &certificate);
+        let handshakes = Arc::clone(&proxy.handshakes);
+        let connector = TlsProxyConnector::new("127.0.0.1", proxy.listen().await).with_ca_certificate(ca, true);
         let auth = proxy_auth(AuthPackage::Ntlm, Client::Bound, &certificate);
-        call(address, &ca, auth).await.expect("RPC over HTTPS");
+        call(Arc::new(connector), auth).await.expect("RPC over HTTPS");
         let handshakes = handshakes.lock().unwrap();
         // The IN and OUT channels.
         assert!(handshakes.len() >= 2, "{handshakes:?}");
@@ -230,10 +273,15 @@ async fn channel_binding_policies() {
         ChannelBinding::WhenSupported,
         ChannelBinding::Required,
     ] {
-        let address = spawn_https_proxy(Arc::clone(&tls), policy, &certificate).await;
+        let proxy = HttpsProxy::new(Arc::clone(&tls), policy, &certificate);
+        let connector = Arc::new(InMemory::new(proxy, &ca));
         for package in [AuthPackage::Ntlm, AuthPackage::Negotiate] {
             for client in [Client::Bound, Client::Unbound, Client::OtherChannel] {
-                let result = call(address, &ca, proxy_auth(package, client, &other_certificate)).await;
+                let result = call(
+                    Arc::clone(&connector) as Arc<dyn ProxyConnector>,
+                    proxy_auth(package, client, &other_certificate),
+                )
+                .await;
                 let admitted = match (policy, client) {
                     (_, Client::Bound) | (ChannelBinding::None, _) => true,
                     (ChannelBinding::WhenSupported, Client::Unbound) => true,

@@ -103,7 +103,7 @@ public class CapturedUserTests
             Proxy = new Uri("http://proxy.example.com"),
             Server = "server",
             UseCurrentUser = true,
-            Connector = new MemoryConnector(),
+            Connector = Silent,
             SecurityContextFactory = users,
         };
         var captured = options.WithCapturedUser();
@@ -128,8 +128,11 @@ public class CapturedUserTests
         Assert.Same(account, account.WithCapturedUser());
     }
 
+    /// <summary>Servers that never answer.</summary>
+    private static MemoryConnector Silent => new(_ => Task.CompletedTask);
+
     private static RpcConnectionOptions Options(Users users) =>
-        new() { UseCurrentUser = true, Connector = new MemoryConnector(), Contexts = users };
+        new() { UseCurrentUser = true, Connector = Silent, Contexts = users };
 
     private static Task EndsAsync(Func<Task> connect) =>
         Assert.ThrowsAsync<ContextException>(() => connect().WaitAsync(Server.EchoService.Limit));
@@ -184,11 +187,5 @@ public class CapturedUserTests
         }
 
         public ISecurityContext CreateServer(ServerSecurityOptions options) => throw new NotSupportedException();
-    }
-
-    private sealed class MemoryConnector : IStreamConnector
-    {
-        public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
-            new(new ConnectedStream(DuplexStream.Create().Item1));
     }
 }

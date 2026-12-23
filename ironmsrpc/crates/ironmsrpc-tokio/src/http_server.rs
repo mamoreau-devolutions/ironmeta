@@ -330,29 +330,24 @@ impl TransportWriter for HttpServerWriter {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use tokio::net::TcpListener;
-
     use super::*;
-    use crate::http::{HttpTransport, connect_v1};
+    use crate::http::{HttpTransport, open_v1};
 
     #[tokio::test]
     async fn direct_virtual_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let channels = HttpChannels::new();
         let (found, mut transports) = tokio::sync::mpsc::channel(1);
-        tokio::spawn(async move {
-            loop {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let (channels, found) = (channels.clone(), found.clone());
-                tokio::spawn(async move {
-                    if let Some(transport) = channels.offer(tcp).await.unwrap() {
-                        let _ = found.send(transport).await;
-                    }
-                });
-            }
-        });
-        let client = HttpTransport::direct("127.0.0.1", port).await.unwrap();
+        let connect = || {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (channels, found) = (channels.clone(), found.clone());
+            tokio::spawn(async move {
+                if let Some(transport) = channels.offer(server).await.unwrap() {
+                    let _ = found.send(transport).await;
+                }
+            });
+            client
+        };
+        let client = HttpTransport::direct_on(connect(), connect()).await.unwrap();
         let server = transports.recv().await.unwrap();
         let (mut client_reader, mut client_writer) = client.split();
         let (mut server_reader, mut server_writer) = server.split();
@@ -382,13 +377,9 @@ mod tests {
 
     #[tokio::test]
     async fn version_1() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            accept_v1(tcp).await.unwrap()
-        });
-        let client = connect_v1("127.0.0.1", port).await.unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move { accept_v1(server).await.unwrap() });
+        let client = open_v1(client).await.unwrap();
         let server = server.await.unwrap();
         let (_, mut writer) = client.split();
         let (mut reader, _) = server.split();

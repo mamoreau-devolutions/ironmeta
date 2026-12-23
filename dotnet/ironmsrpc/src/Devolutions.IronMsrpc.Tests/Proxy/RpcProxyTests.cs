@@ -378,9 +378,8 @@ public class RpcProxyTests
     [Fact]
     public async Task OverRpcOverHttp()
     {
-        using var stop = new CancellationTokenSource();
         var fixture = new ProxyFixture();
-        var target = TestServer.Listen(listener => fixture.Server.ListenHttpAsync(listener, stop.Token));
+        var target = MemoryConnector.ToHttp(fixture.Server);
         var channels = new HttpChannels();
         var users = new List<string?>();
         var proxies = new HttpProxyChannels(new HttpProxyChannelsOptions
@@ -390,14 +389,14 @@ public class RpcProxyTests
         });
 
         // Straight to the proxy, terminated; then through it as an RPC proxy, relayed.
-        var direct = Listen(async stream =>
+        var direct = new MemoryConnector(async stream =>
         {
             if (await channels.OfferAsync(stream) is { } client)
             {
                 await fixture.TerminateAsync(client);
             }
         });
-        var relayed = Listen(async stream =>
+        var relayed = new MemoryConnector(async stream =>
         {
             if (await proxies.OfferAsync(stream) is { } connection)
             {
@@ -405,13 +404,13 @@ public class RpcProxyTests
                 users.Add($"{connection.User}@{connection.Server}:{connection.Port}");
                 await RpcProxy.RelayAsync(
                     connection.Transport,
-                    await HttpTransport.ConnectDirectAsync("127.0.0.1", target),
+                    await HttpTransport.ConnectDirectAsync(connection.Server, connection.Port, target),
                     new Relay(fixture.Filter));
             }
         });
         var big = Pattern(200_000);
         await using (var rpc = await RpcClient.BindAsync(
-            await HttpTransport.ConnectDirectAsync("127.0.0.1", direct),
+            await HttpTransport.ConnectDirectAsync("server.example.com", 593, direct),
             ProxyFixture.BinderFor(ProxyFixture.Bob, AuthLevel.PacketIntegrity, First)))
         {
             Assert.Equal(@"example\alice", await WhoAmIAsync(rpc), ignoreCase: true);
@@ -420,8 +419,9 @@ public class RpcProxyTests
 
         var options = new HttpProxyOptions
         {
-            Proxy = new Uri($"http://127.0.0.1:{relayed}"),
+            Proxy = new Uri("http://proxy.example.com"),
             Server = "server.example.com",
+            Connector = relayed,
             Credential = ProxyFixture.Bob,
         };
         await using (var rpc = await RpcClient.BindAsync(
@@ -434,16 +434,6 @@ public class RpcProxyTests
         }
 
         Assert.Equal(@"gateway\bob@server.example.com:593", Assert.Single(users), ignoreCase: true);
-        await stop.CancelAsync();
-
-        int Listen(Func<Stream, Task> serve) => TestServer.Listen(async listener =>
-        {
-            while (true)
-            {
-                var tcp = await listener.AcceptTcpClientAsync(stop.Token);
-                _ = serve(tcp.GetStream());
-            }
-        });
     }
 
     /// <summary>A named pipe of an SMB server that hands its bytes to the proxy.</summary>

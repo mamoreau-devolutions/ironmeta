@@ -44,8 +44,15 @@ public sealed class HttpTransport : IRpcTransport
     /// <summary>Guards the connections, which <see cref="DisposeAsync"/> closes: those of the channels and older ones.</summary>
     private readonly HashSet<Stream> _connections;
 
-    /// <summary>Held to send an RPC PDU, and for the whole recycling of the IN channel. Guards its cookie.</summary>
+    /// <summary>Held to send an RPC PDU, also while it waits for room in the window, so that they go in order.</summary>
     private readonly SemaphoreSlim _sending = new(1, 1);
+
+    /// <summary>
+    /// Held for the whole recycling of the IN channel, and from the room that a PDU takes in the window of the channel to its
+    /// writing. Not while a PDU waits for room: the proxy may be waiting itself for an acknowledgment that only the successor
+    /// of a channel that is used up can carry. Guards the cookie of the channel. Taken after <see cref="_sending"/>.
+    /// </summary>
+    private readonly SemaphoreSlim _recycling = new(1, 1);
 
     /// <summary>Held to write on the IN channel. Guards the four fields after it.</summary>
     private readonly SemaphoreSlim _writingIn = new(1, 1);
@@ -63,6 +70,9 @@ public sealed class HttpTransport : IRpcTransport
 
     /// <summary>Completes with the receive window of the successor of the IN channel, when the proxy took it.</summary>
     private TaskCompletionSource<uint?>? _inAnswer;
+
+    /// <summary>Since when the receiver waits for a PDU, in milliseconds; 0 while nobody receives.</summary>
+    private long _receivingSince;
 
     // Of the receiver only.
     private Stream _out;
@@ -188,6 +198,7 @@ public sealed class HttpTransport : IRpcTransport
     public async ValueTask<byte[]?> ReceiveAsync(CancellationToken cancellationToken = default)
     {
         byte[]? pdu = null;
+        Volatile.Write(ref _receivingSince, Math.Max(1, Environment.TickCount64));
         try
         {
             pdu = await ReceivePduAsync(cancellationToken).ConfigureAwait(false);
@@ -199,12 +210,10 @@ public sealed class HttpTransport : IRpcTransport
         }
         finally
         {
+            Volatile.Write(ref _receivingSince, 0);
             if (pdu is null)
             {
-                // The acknowledgments for the IN channel come on the OUT channel, which nobody reads any more.
-                _inWindow.Close();
-                Volatile.Read(ref _inAnswer)?.TrySetException(
-                    new IOException("the OUT channel ended during the recycling of the IN channel"));
+                EndReceiving();
             }
         }
     }
@@ -215,13 +224,31 @@ public sealed class HttpTransport : IRpcTransport
         await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (await IsInUsedUpAsync(pdu.Length + InReserve, cancellationToken).ConfigureAwait(false))
+            var deadline = _inWindow.Deadline();
+            while (true)
             {
-                await RecycleInAsync(cancellationToken).ConfigureAwait(false);
-            }
+                Task changed;
+                await _recycling.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (await IsInUsedUpAsync(pdu.Length + InReserve, cancellationToken).ConfigureAwait(false))
+                    {
+                        await RecycleInAsync(cancellationToken).ConfigureAwait(false);
+                    }
 
-            await _inWindow.ReserveAsync(pdu.Length, cancellationToken).ConfigureAwait(false);
-            await SendInAsync(pdu, cancellationToken).ConfigureAwait(false);
+                    if (_inWindow.TryReserve(pdu.Length, deadline, out changed))
+                    {
+                        await SendInAsync(pdu, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                finally
+                {
+                    _recycling.Release();
+                }
+
+                await SendWindow.WaitAsync(changed, deadline, cancellationToken).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -244,11 +271,22 @@ public sealed class HttpTransport : IRpcTransport
             _connections.Clear();
         }
 
-        _inWindow.Close();
+        EndReceiving();
         foreach (var connection in connections)
         {
             await CloseAsync(connection).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Nobody reads the OUT channel any more, on which the acknowledgments for the IN channel and the answers to its recycling
+    /// come: who waits for one fails.
+    /// </summary>
+    private void EndReceiving()
+    {
+        _inWindow.Close();
+        Volatile.Read(ref _inAnswer)?.TrySetException(
+            new IOException("the OUT channel ended during the recycling of the IN channel"));
     }
 
     private static async Task<HttpTransport> OpenAsync(HttpProxyOptions options, CancellationToken cancellationToken)
@@ -563,7 +601,7 @@ public sealed class HttpTransport : IRpcTransport
     {
         try
         {
-            await _sending.WaitAsync(_closing.Token).ConfigureAwait(false);
+            await _recycling.WaitAsync(_closing.Token).ConfigureAwait(false);
             try
             {
                 // From here on, a new demand waits for this one and looks again.
@@ -575,7 +613,7 @@ public sealed class HttpTransport : IRpcTransport
             }
             finally
             {
-                _sending.Release();
+                _recycling.Release();
             }
         }
         catch (Exception e)
@@ -614,7 +652,7 @@ public sealed class HttpTransport : IRpcTransport
 
     /// <summary>
     /// Replaces the IN channel (MS-RPCH 3.2.2.5.12): IN_R1/A1 on the successor, then, once the proxy answers IN_R1/A4 on the
-    /// OUT channel, IN_R1/A5 as the last PDU of the predecessor. The caller holds <see cref="_sending"/>.
+    /// OUT channel, IN_R1/A5 as the last PDU of the predecessor. The caller holds <see cref="_recycling"/>.
     /// </summary>
     private async Task RecycleInAsync(CancellationToken cancellationToken)
     {
@@ -633,11 +671,7 @@ public sealed class HttpTransport : IRpcTransport
         await SendAsync(stream, (byte[])[.. options.Request("RPC_IN_DATA", proxy.ChannelLifetime), .. a1], cancellationToken)
             .ConfigureAwait(false);
         _ = DrainAsync(stream);
-        var window = await WithTimeoutAsync(
-            token => answer.Task.WaitAsync(token),
-            proxy.RecycleTimeout,
-            "the RPC proxy did not answer the recycling of the IN channel",
-            cancellationToken).ConfigureAwait(false);
+        var window = await AnswerAsync(answer.Task, proxy.RecycleTimeout, cancellationToken).ConfigureAwait(false);
 
         Stream? older;
         await _writingIn.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -665,6 +699,34 @@ public sealed class HttpTransport : IRpcTransport
         if (older is not null)
         {
             await ForgetAsync(older).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Waits for IN_R1/A4, which the receiver takes from the OUT channel. The time during which nobody receives does not count:
+    /// the answer may have come, behind a response that its caller takes its time with.
+    /// </summary>
+    private async Task<uint?> AnswerAsync(Task<uint?> answer, TimeSpan limit, CancellationToken cancellationToken)
+    {
+        var start = Environment.TickCount64;
+        var left = limit;
+        while (true)
+        {
+            try
+            {
+                return await answer.WaitAsync(left, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                var since = Volatile.Read(ref _receivingSince);
+                left = since == 0
+                    ? limit
+                    : limit - TimeSpan.FromMilliseconds(Environment.TickCount64 - Math.Max(start, since));
+                if (left <= TimeSpan.Zero)
+                {
+                    throw new TimeoutException("the RPC proxy did not answer the recycling of the IN channel");
+                }
+            }
         }
     }
 

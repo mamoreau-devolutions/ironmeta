@@ -35,7 +35,8 @@ An MS-RPC server for testing clients without a Windows machine ([C706], [MS-RPCE
   virtual connections (`spawn_local_http`, `serve_http`), RPC over HTTP through itself as the RPC proxy
   (`spawn_local_rpc_proxy`, `serve_rpc_proxy`, authenticating the HTTP connections with an `RpcProxyChannels`
   that `SspiAuthenticator` can back: it offers `Negotiate` and `NTLM`), any byte stream or any ironmsrpc-tokio
-  transport.
+  transport; or a test's own connections in memory (`connect_in_memory`, `connect_http_in_memory`,
+  `connect_rpc_proxy_in_memory`).
 
 ```rust,ignore
 let services = Services::new(vec![Arc::new(EndpointMapper::new()), Arc::new(MyService)]);

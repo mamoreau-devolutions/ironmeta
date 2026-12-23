@@ -5,10 +5,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
+use ironmsrpc_tokio::connector::sspi::{self, NetworkRequest};
 use picky_krb::crypto::CipherSuite;
 use picky_krb::crypto::aes::{AesSize, derive_key_from_password};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Correct horse 9 battery é";
@@ -36,26 +36,6 @@ impl TestKdc {
     /// What the service's tickets are encrypted with.
     pub(crate) fn service_key(&self) -> Vec<u8> {
         key_of(SERVICE_PASSWORD, &format!("{}svc", self.realm))
-    }
-
-    /// Serves until the runtime of the test ends; its URL.
-    pub(crate) async fn start(self) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                self.serve(stream).await.expect("the KDC's client");
-            }
-        });
-        format!("tcp://127.0.0.1:{port}")
-    }
-
-    async fn serve(&self, mut stream: TcpStream) -> std::io::Result<()> {
-        let mut request = vec![0; usize::try_from(stream.read_u32().await?).expect("length")];
-        stream.read_exact(&mut request).await?;
-        let reply = self.answer(&request);
-        stream.write_u32(u32::try_from(reply.len()).expect("length")).await?;
-        stream.write_all(&reply).await
     }
 
     fn answer(&self, request: &[u8]) -> Vec<u8> {
@@ -171,6 +151,17 @@ impl TestKdc {
                 field(6, &encrypt(key, usage, &part)),
             ],
         )
+    }
+}
+
+/// Reached without a connection, whatever the URL.
+impl NetworkClient for TestKdc {
+    fn send(&self, request: &NetworkRequest) -> sspi::Result<Vec<u8>> {
+        // Each message after its length, as over TCP.
+        let reply = self.answer(&request.data[4..]);
+        let mut framed = u32::try_from(reply.len()).expect("length").to_be_bytes().to_vec();
+        framed.extend_from_slice(&reply);
+        Ok(framed)
     }
 }
 

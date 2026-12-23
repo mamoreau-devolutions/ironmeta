@@ -49,6 +49,7 @@ public class RpcServerTests
             () => new HttpProxyChannels(new HttpProxyChannelsOptions { Accounts = [EchoService.Alice] }));
     }
 
+    /// <summary>Over TCP, to test the listener of the server: what it does with a port, and how it stops.</summary>
     [Fact]
     public async Task TheEndpointMapperAnswersOverTcp()
     {
@@ -292,14 +293,36 @@ public class RpcServerTests
         Assert.Equal([1, 2, 3, 4], await CallAsync(sealing, EchoService.Echo, [1, 2, 3, 4]));
     }
 
+    /// <summary>Over TCP, to test the two listeners for RPC over HTTP. The other tests of it run in memory.</summary>
+    [Fact]
+    public async Task TheListenersOfRpcOverHttp()
+    {
+        using var stop = new CancellationTokenSource();
+        var server = new RpcServer([_echo]);
+        var direct = TestServer.Listen(listener => server.ListenHttpAsync(listener, stop.Token));
+        var proxy = TestServer.Listen(
+            listener => server.ListenHttpProxyAsync(listener, new HttpProxyChannels(), stop.Token));
+        var options = new HttpProxyOptions { Proxy = new Uri($"http://127.0.0.1:{proxy}"), Server = "server.example.com" };
+        foreach (var connect in new[]
+        {
+            () => HttpTransport.ConnectDirectAsync("127.0.0.1", direct),
+            () => HttpTransport.ConnectProxyAsync(options),
+        })
+        {
+            await using var rpc = await RpcClient.BindAsync(
+                await connect(), new Binder(new BindConfig(EchoService.First)));
+            Assert.Equal([1], await CallAsync(rpc, EchoService.Echo, [1]));
+        }
+
+        await stop.CancelAsync();
+    }
+
     [Theory]
     [InlineData(AuthLevel.None)]
     [InlineData(AuthLevel.PacketPrivacy)]
     public async Task RpcOverHttp(AuthLevel level)
     {
-        using var stop = new CancellationTokenSource();
         var server = new RpcServer([_echo, new EchoService(EchoService.Second)], Authenticating);
-        var port = TestServer.Listen(listener => server.ListenHttpAsync(listener, stop.Token));
         var config = new BindConfig(EchoService.First, EchoService.Second)
         {
             AuthLevel = level,
@@ -307,7 +330,7 @@ public class RpcServerTests
             MaxReceiveFragment = Bind.MinMaxFragment,
         };
         await using var rpc = await RpcClient.BindAsync(
-            await HttpTransport.ConnectDirectAsync("127.0.0.1", port),
+            await HttpTransport.ConnectDirectAsync("server", 593, MemoryConnector.ToHttp(server)),
             level == AuthLevel.None ? new Binder(config) : TestServer.Authenticated(config));
 
         // Enough for the client to acknowledge the OUT channel several times.
@@ -326,7 +349,6 @@ public class RpcServerTests
     [InlineData(HttpChannelRecycling.OtherProxy, HttpProxyAuthentication.Negotiate)]
     public async Task RpcOverHttpThroughAProxy(HttpChannelRecycling recycling, HttpProxyAuthentication authentication)
     {
-        using var stop = new CancellationTokenSource();
         var channels = new HttpProxyChannels(new HttpProxyChannelsOptions
         {
             Accounts = [EchoService.Alice],
@@ -334,12 +356,11 @@ public class RpcServerTests
             OutChannelLifetime = 100_000,
             Recycling = recycling,
         });
-        var server = new RpcServer([_echo], Authenticating);
-        var port = TestServer.Listen(listener => server.ListenHttpProxyAsync(listener, channels, stop.Token));
         var options = new HttpProxyOptions
         {
-            Proxy = new Uri($"http://127.0.0.1:{port}"),
+            Proxy = new Uri("http://proxy.example.com"),
             Server = "server.example.com",
+            Connector = MemoryConnector.ToHttpProxy(new RpcServer([_echo], Authenticating), channels),
             Credential = EchoService.Alice,
             Authentication = authentication,
             KdcUrl = TestServer.AbsentKdc,
@@ -379,15 +400,13 @@ public class RpcServerTests
     [Fact]
     public async Task DownloadsRecycleTheInChannel()
     {
-        using var stop = new CancellationTokenSource();
         var channels = new HttpProxyChannels();
-        var server = new RpcServer([_echo]);
-        var port = TestServer.Listen(listener => server.ListenHttpProxyAsync(listener, channels, stop.Token));
         await using var rpc = await RpcClient.BindAsync(
             await HttpTransport.ConnectProxyAsync(new HttpProxyOptions
             {
-                Proxy = new Uri($"http://127.0.0.1:{port}"),
+                Proxy = new Uri("http://proxy.example.com"),
                 Server = "server.example.com",
+                Connector = MemoryConnector.ToHttpProxy(new RpcServer([_echo]), channels),
                 ChannelLifetime = 128 * 1024,
             }),
             new Binder(new BindConfig(EchoService.First)));

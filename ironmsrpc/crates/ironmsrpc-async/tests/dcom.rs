@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::Compat;
+use common::{Compat, memory};
 use ironmsrpc_async::Error;
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, LocalBoxFuture, SspiProvider};
 use ironmsrpc_async::dcom::{Connect, DcomClient, orpc_this};
@@ -22,7 +22,6 @@ use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, REGDB_E_CLASSNOTREG};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Services, SspiAuthenticator, User};
-use tokio::net::TcpStream;
 
 const CLSID_ADDER: Uuid = Uuid::new(0xADD0_0001, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IADDER: Uuid = Uuid::new(0xADD0_0002, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
@@ -65,16 +64,13 @@ impl ComObject for Adder {
     }
 }
 
-async fn start_server() -> (SocketAddr, Arc<DcomServer>) {
+fn start_server() -> (SocketAddr, Arc<DcomServer>) {
     let dcom = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER, IID_INAME], || {
         Arc::new(Adder::default())
     })]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(Services::new(dcom.services()), config)
-        .spawn_local()
-        .await
-        .unwrap();
+    let address = memory::start(Server::new(Services::new(dcom.services()), config));
     // The bindings name the exporter "testserver[port]"; the connector maps every port to the test server.
     dcom.set_endpoint("testserver", address.port());
     (address, dcom)
@@ -99,7 +95,7 @@ impl Connect for TestConnect {
     fn connect(&self, port: u16) -> LocalBoxFuture<'_, std::io::Result<Self::Stream>> {
         Box::pin(async move {
             self.ports.lock().unwrap().push(port);
-            let server = TcpStream::connect(self.address).await?;
+            let server = memory::connect(self.address)?;
             let (client, gateway) = tokio::io::duplex(64 * 1024);
             match self.policy.clone() {
                 Some(policy) => {
@@ -174,7 +170,7 @@ fn client_with_end(
 /// failing, and a new object does not get the connection of one that is gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_closed_while_idle() {
-    let (address, _server) = start_server().await;
+    let (address, _server) = start_server();
     let (dcom, ports, _, end) = client_with_end(address, AuthLevel::PKT_PRIVACY, None);
     let first = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
     assert_eq!(ports.lock().unwrap().len(), 2);
@@ -208,7 +204,7 @@ fn read_u32_and_hresult(stub: &[u8]) -> (u32, u32) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dcom_against_the_test_server() {
-    let (address, server) = start_server().await;
+    let (address, server) = start_server();
     let (dcom, ports, _) = client(address, AuthLevel::PKT_PRIVACY, None);
 
     let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
@@ -276,7 +272,7 @@ async fn dcom_against_the_test_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dcom_through_a_policy() {
-    let (address, server) = start_server().await;
+    let (address, server) = start_server();
     let policy = ironmsrpc_proxy::Policy::new()
         .allow_dcom_runtime()
         .allow_interface(SyntaxId::new(IID_IADDER, 0, 0))
@@ -319,7 +315,7 @@ async fn dcom_through_a_policy() {
 /// An object that is gone does not cost the others a ping.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_that_is_gone_costs_no_ping() {
-    let (address, server) = start_server().await;
+    let (address, server) = start_server();
     let (dcom, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
     let kept = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
     assert!(dcom.ping().await.unwrap());
@@ -356,7 +352,7 @@ fn objref_of(object: &ironmsrpc_async::dcom::ComObject<TestConnect>, flags: u32)
 /// An object marked `SORF_NOPING` is not pinged.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_may_ask_for_no_ping() {
-    let (address, _server) = start_server().await;
+    let (address, _server) = start_server();
     let (dcom, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
     let object = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
     let (quiet, ..) = client(address, AuthLevel::PKT_PRIVACY, None);
@@ -381,7 +377,7 @@ impl Connect for Cuttable {
 
     fn connect(&self, _port: u16) -> LocalBoxFuture<'_, std::io::Result<Self::Stream>> {
         Box::pin(async move {
-            let mut server = TcpStream::connect(self.address).await?;
+            let mut server = memory::connect(self.address)?;
             let (client, mut gateway) = tokio::io::duplex(64 * 1024);
             let forward = tokio::spawn(async move {
                 let _ = tokio::io::copy_bidirectional(&mut gateway, &mut server).await;
@@ -395,7 +391,7 @@ impl Connect for Cuttable {
 /// An object of an exporter whose connection failed gets a new one, though older objects still hold the failed one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_exporter_connection_is_not_reused() {
-    let (address, _server) = start_server().await;
+    let (address, _server) = start_server();
     let forwards = Arc::default();
     let connect = Cuttable {
         address,
@@ -424,7 +420,7 @@ async fn a_failed_exporter_connection_is_not_reused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_are_shared() {
-    let (address, server) = start_server().await;
+    let (address, server) = start_server();
     let (dcom, ports, _) = client(address, AuthLevel::PKT_PRIVACY, None);
 
     let mut adders = Vec::new();

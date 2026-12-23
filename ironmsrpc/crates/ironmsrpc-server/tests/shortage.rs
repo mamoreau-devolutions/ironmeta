@@ -1,5 +1,5 @@
 //! A server without a file handle left for a connection goes on once it has some again: it ended for good. Alone in its
-//! process, whose handles it takes.
+//! process, whose handles it takes, and on TCP: only a listener needs a handle for each connection.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

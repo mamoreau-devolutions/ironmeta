@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod memory;
+
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,17 +67,12 @@ async fn dcom_against_the_test_server() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(Services::new(server.services()), config)
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, config);
 
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
-    let dcom = DcomClient::new("127.0.0.1", credentials)
+    let dcom = in_memory(DcomClient::new(HOST, credentials), address.port())
         .with_spn("host/testserver")
-        .with_resolver_port(address.port())
         .with_ping_period(Duration::from_millis(50));
 
     let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
@@ -127,6 +125,30 @@ async fn dcom_against_the_test_server() {
     })
     .await
     .expect("the OID leaves the ping set");
+}
+
+/// Serves `server` in memory at the address that its objects are said to be exported at.
+fn export(server: &Arc<DcomServer>, config: ConnectionConfig) -> SocketAddr {
+    let address = memory::start(Server::new(Services::new(server.services()), config));
+    server.set_endpoint("testserver", address.port());
+    address
+}
+
+/// The connections of [`memory`], to `HOST`.
+struct InMemoryPorts;
+
+impl Connector for InMemoryPorts {
+    fn connect<'a>(&'a self, _host: &'a str, port: u16) -> Connecting<'a> {
+        let stream = memory::connect(SocketAddr::new(memory::HOST, port));
+        Box::pin(async move { Ok(Box::new(stream?) as Box<dyn ByteStream>) })
+    }
+}
+
+const HOST: &str = "testserver.invalid";
+
+/// The object resolver at `port`, in memory.
+fn in_memory(dcom: DcomClient, port: u16) -> DcomClient {
+    dcom.with_connector(Arc::new(InMemoryPorts)).with_resolver_port(port)
 }
 
 /// A server in memory, and the ports that its client asked for.
@@ -196,16 +218,8 @@ async fn unpinged_objects_are_reclaimed() {
     // A hundred ping periods of the pinging client: a loaded machine delays its pings, not by that much (pings
     // held up for the whole time-out expire its ping set, and the pinged object is reclaimed).
     server.set_ping_timeout(PING_TIMEOUT);
-    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
-    let client = |period| {
-        DcomClient::unauthenticated("127.0.0.1")
-            .with_resolver_port(address.port())
-            .with_ping_period(period)
-    };
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
+    let client = |period| in_memory(DcomClient::unauthenticated(HOST), address.port()).with_ping_period(period);
     let pinging = client(Duration::from_millis(50));
     let silent = client(Duration::from_secs(3600));
     let kept = pinging.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
@@ -323,16 +337,10 @@ async fn objects_that_return_objects() {
     });
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(Services::new(server.services()), config)
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, config);
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
-    let dcom = DcomClient::new("127.0.0.1", credentials)
-        .with_spn("host/testserver")
-        .with_resolver_port(address.port());
+    let dcom = in_memory(DcomClient::new(HOST, credentials), address.port()).with_spn("host/testserver");
 
     let login = dcom.activate(CLSID_LOGIN, IID_ILOGIN).await.expect("activation");
     let mut counters = Vec::new();
@@ -402,18 +410,14 @@ async fn unauthenticated_client() {
             Arc::new(Login(std::sync::Weak::clone(&server)))
         })]
     });
-    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
     let clients = [
-        DcomClient::unauthenticated("127.0.0.1"),
-        DcomClient::new("127.0.0.1", Credentials::new("EXAMPLE\\alice", "unused"))
+        DcomClient::unauthenticated(HOST),
+        DcomClient::new(HOST, Credentials::new("EXAMPLE\\alice", "unused"))
             .with_auth_level(ironmsrpc_pdu::AuthLevel::NONE),
     ];
     for dcom in clients {
-        let dcom = dcom.with_resolver_port(address.port());
+        let dcom = in_memory(dcom, address.port());
         let login = dcom.activate(CLSID_LOGIN, IID_ILOGIN).await.expect("activation");
         let stub = login.call(OPNUM_LOGIN, &login_stub(7)).await.unwrap();
         let mut response = OrpcResponse::decode(&stub).unwrap();
@@ -439,16 +443,10 @@ async fn connections_are_shared() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (address, _task) = Server::new(Services::new(server.services()), config)
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, config);
     let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
     credentials.package = AuthPackage::Ntlm;
-    let dcom = DcomClient::new("127.0.0.1", credentials)
-        .with_spn("host/testserver")
-        .with_resolver_port(address.port());
+    let dcom = in_memory(DcomClient::new(HOST, credentials), address.port()).with_spn("host/testserver");
 
     let mut adders = Vec::new();
     for i in 0..4 {
@@ -475,31 +473,24 @@ async fn connections_are_shared() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_exporter_connection_is_not_reused() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
-    let (address, _task) = Server::new(Services::new(server.services()), ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
     // The exporter is behind a forwarder that the test can cut.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    server.set_endpoint("testserver", listener.local_addr().unwrap().port());
     let (cut, _) = tokio::sync::broadcast::channel::<()>(1);
-    let forwarder = tokio::spawn({
+    let exporter = memory::serve({
         let cut = cut.clone();
-        async move {
-            loop {
-                let (mut client, _) = listener.accept().await.unwrap();
-                let mut cut = cut.subscribe();
-                tokio::spawn(async move {
-                    let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
-                    tokio::select! {
-                        _ = cut.recv() => {}
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                    }
-                });
+        move |mut client| {
+            let mut cut = cut.subscribe();
+            async move {
+                let mut server = memory::connect(address).unwrap();
+                tokio::select! {
+                    _ = cut.recv() => {}
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                }
             }
         }
     });
-    let dcom = DcomClient::unauthenticated("127.0.0.1").with_resolver_port(address.port());
+    server.set_endpoint("testserver", exporter.port());
+    let dcom = in_memory(DcomClient::unauthenticated(HOST), address.port());
     let old = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
     assert_eq!(add(&old.call(OPNUM_ADD, &add_stub(1, 1)).await.unwrap()), 2);
     cut.send(()).unwrap();
@@ -507,36 +498,31 @@ async fn a_failed_exporter_connection_is_not_reused() {
     let new = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
     assert_eq!(add(&new.call(OPNUM_ADD, &add_stub(1, 2)).await.unwrap()), 3);
     drop(old);
-    forwarder.abort();
 }
 
 /// The object resolver closes a connection that is idle: the next activation opens another one, instead of failing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resolver_connection_closed_while_idle() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
-    let services = Services::new(server.services());
-    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
     // The resolver behind a relay that ends its first connection when told.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (end, mut ended) = tokio::sync::mpsc::channel::<()>(1);
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
-            tokio::select! {
-                _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
-                _ = ended.recv() => {}
+    let end = Arc::new(tokio::sync::Notify::new());
+    let resolver = memory::serve({
+        let end = Arc::clone(&end);
+        move |mut client| {
+            let end = Arc::clone(&end);
+            async move {
+                let mut server = memory::connect(address).unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    () = end.notified() => {}
+                }
             }
         }
     });
-    let dcom = DcomClient::unauthenticated("127.0.0.1").with_resolver_port(port);
+    let dcom = in_memory(DcomClient::unauthenticated(HOST), resolver.port());
     let first = dcom.activate(CLSID_ADDER, IID_IADDER).await.unwrap();
-    end.send(()).await.unwrap();
+    end.notify_one();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let second = dcom
         .activate(CLSID_ADDER, IID_IADDER)
@@ -551,32 +537,20 @@ async fn a_resolver_connection_closed_while_idle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_ping_set() {
     let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
-    let services = Services::new(server.services());
-    let (address, _task) = Server::new(services, ConnectionConfig::new(Vec::new()))
-        .spawn_local()
-        .await
-        .unwrap();
-    server.set_endpoint("testserver", address.port());
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
     // The resolver behind a forwarder that counts its connections.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let forwarder = tokio::spawn({
+    let resolver = memory::serve({
         let accepted = Arc::clone(&accepted);
-        async move {
-            loop {
-                let (mut client, _) = listener.accept().await.unwrap();
-                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut server = tokio::net::TcpStream::connect(address).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                });
+        move |mut client| {
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let mut server = memory::connect(address).unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
             }
         }
     });
-    let dcom = DcomClient::unauthenticated("127.0.0.1")
-        .with_resolver_port(port)
-        .with_ping_period(Duration::from_secs(2));
+    let dcom = in_memory(DcomClient::unauthenticated(HOST), resolver.port()).with_ping_period(Duration::from_secs(2));
     let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
     let pinged = async || {
         while !server.pinged_oids().contains(&adder.oid()) {
@@ -596,5 +570,4 @@ async fn a_forgotten_ping_set() {
     server.set_ping_timeout(Duration::from_secs(600));
     tokio::time::timeout(limit, pinged()).await.expect("the second set");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), connections);
-    forwarder.abort();
 }

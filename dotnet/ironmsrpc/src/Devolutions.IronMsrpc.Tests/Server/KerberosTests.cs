@@ -286,7 +286,7 @@ public class KerberosTests
 
     /// <summary>
     /// The Rust client <c>cargo build -p ironmsrpc-tokio --example echo</c>, whose program is in
-    /// <c>IRONMSRPC_TEST_RUST_CLIENT</c>: the test is skipped without it.
+    /// <c>IRONMSRPC_TEST_RUST_CLIENT</c>: the test is skipped without it. Over TCP, since it is another process.
     /// </summary>
     [SkippableTheory]
     [InlineData("tcp", "kerberos", "alice", true)]
@@ -309,7 +309,7 @@ public class KerberosTests
         using var smb = new SmbPipes((pipe, token) => server.ServeAsync(pipe, token), SmbPipes.Account);
         var port = transport switch
         {
-            "pipe" => smb.Port,
+            "pipe" => smb.Listen(),
             "tcp" => TestServer.Listen(listener => server.ListenAsync(listener, stop.Token)),
             _ => TestServer.Listen(async listener =>
             {

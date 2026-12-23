@@ -12,7 +12,7 @@ use ironmsrpc_server::{
     CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
 };
 use ironmsrpc_tokio::connector::{AuthPackage, BindConfig, Credentials};
-use ironmsrpc_tokio::{RpcClient, sspi_binder};
+use ironmsrpc_tokio::{RpcClient, sspi_binder_with};
 
 const INTERFACE: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 
@@ -39,15 +39,21 @@ async fn whoami(realm: &str, package: AuthPackage, (domain, user): (&str, &str))
     let authenticator = SspiAuthenticator::new("SERVER", users).with_kerberos(service);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let services = Services::new(vec![Arc::new(WhoAmI)]);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let server = Server::new(services, config);
 
     let credentials = Credentials::new(format!("{}@{realm}", kdc::USER), kdc::PASSWORD)
         .with_package(package)
-        .with_kdc_url(kdc.start().await);
+        .with_kdc_url("tcp://kdc.example.com");
     let config = BindConfig::new(vec![INTERFACE]).with_auth_level(AuthLevel::PKT_PRIVACY);
-    let binder = sspi_binder(config, &credentials, &format!("host/{}", kdc::SERVICE_HOST)).unwrap();
+    let binder = sspi_binder_with(
+        config,
+        &credentials,
+        &format!("host/{}", kdc::SERVICE_HOST),
+        Arc::new(kdc),
+    )
+    .unwrap();
     // SPNEGO may only learn of the refusal with its first call.
-    let rpc = RpcClient::connect_tcp("127.0.0.1", address.port(), binder).await.ok()?;
+    let rpc = RpcClient::bind(server.connect_in_memory(), binder).await.ok()?;
     let name = rpc.call(&INTERFACE, 0, None, b"").await.ok()?;
     Some(String::from_utf8(name).unwrap())
 }

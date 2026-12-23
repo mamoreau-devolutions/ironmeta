@@ -267,6 +267,121 @@ public class HttpTransportTests
         await Assert.ThrowsAsync<IOException>(() => transport.SendAsync(DataPdu(100)).AsTask().WaitAsync(Limit));
     }
 
+    /// <summary>
+    /// The acknowledgments use the IN channel up while a sender waits for room in the window of the proxy, which takes nothing
+    /// before the client acknowledged the response: the recycling does not wait for the sender.
+    /// </summary>
+    [Fact]
+    public async Task ASenderThatWaitsForRoomLetsTheInChannelRecycle()
+    {
+        var connector = new ProxyConnector();
+        var connecting = HttpTransport.ConnectProxyAsync(connector.Options with { ChannelLifetime = 128 * 1024 });
+        var (inProxy, outProxy, _) = await connector.AcceptAsync();
+        await using var transport = await connecting.WaitAsync(Limit);
+        var receiving = transport.ReceiveAsync().AsTask();
+        for (var i = 1; i <= 25; i++)
+        {
+            await transport.SendAsync(DataPdu(5000)).AsTask().WaitAsync(Limit);
+            await ReadAsync(inProxy);
+            if (i == 12)
+            {
+                await outProxy.WriteAsync(RtsPdu.Acknowledge(new(60_000, 0x1_0000, connector.InCookie)).Encode());
+            }
+        }
+
+        // The window has room for 536 bytes, and the channel for this PDU and its reserve.
+        var sending = transport.SendAsync(DataPdu(1000)).AsTask();
+        var successor = connector.NextAsync();
+        while (!successor.IsCompleted)
+        {
+            for (var i = 0; i < 7; i++)
+            {
+                await outProxy.WriteAsync(DataPdu(5000));
+                await receiving.WaitAsync(Limit);
+                receiving = transport.ReceiveAsync().AsTask();
+            }
+
+            var acknowledgment = ReadAsync(inProxy);
+            await await Task.WhenAny(acknowledgment, successor);
+        }
+
+        Assert.False(sending.IsCompleted);
+        await TakeInSuccessorAsync(await successor, outProxy);
+        Assert.True(IsAcknowledgment(await ReadAsync(await successor)));
+        Assert.Equal(DataPdu(1000), await ReadAsync(await successor));
+        await sending.WaitAsync(Limit);
+    }
+
+    /// <summary>
+    /// A caller that takes its time with a response stops receiving, also while the IN channel recycles: the answer of the
+    /// proxy waits for it, not the other way around.
+    /// </summary>
+    [Fact]
+    public async Task ARecyclingWaitsForACallerThatDoesNotReceive()
+    {
+        var connector = new ProxyConnector();
+        var limit = TimeSpan.FromMilliseconds(200);
+        var (transport, inProxy, outProxy) = await NearlyUsedUpAsync(connector, limit);
+        await using var _ = transport;
+
+        var successor = connector.NextAsync();
+        while (!successor.IsCompleted)
+        {
+            for (var i = 0; i < 7; i++)
+            {
+                await outProxy.WriteAsync(DataPdu(5000));
+                await transport.ReceiveAsync().AsTask().WaitAsync(Limit);
+            }
+
+            var acknowledgment = ReadAsync(inProxy);
+            await await Task.WhenAny(acknowledgment, successor);
+        }
+
+        await TakeInSuccessorAsync(await successor, outProxy);
+        await outProxy.WriteAsync(DataPdu(100));
+        await Task.Delay(3 * limit);
+        Assert.Equal(DataPdu(100), await transport.ReceiveAsync().AsTask().WaitAsync(Limit));
+        Assert.True(IsAcknowledgment(await ReadAsync(await successor)));
+        await transport.SendAsync(DataPdu(24)).AsTask().WaitAsync(Limit);
+        Assert.Equal(DataPdu(24), await ReadAsync(await successor));
+    }
+
+    /// <summary>Nobody will take the answer of the proxy once the transport is disposed of.</summary>
+    [Fact]
+    public async Task ARecyclingEndsWithTheTransport()
+    {
+        var connector = new ProxyConnector();
+        var limit = TimeSpan.FromMilliseconds(200);
+        var (transport, _, _) = await NearlyUsedUpAsync(connector, limit);
+        var successor = connector.NextAsync();
+        var sending = transport.SendAsync(DataPdu(5000)).AsTask();
+        await successor.WaitAsync(Limit);
+        await Task.Delay(3 * limit);
+        Assert.False(sending.IsCompleted);
+        await transport.DisposeAsync();
+        await Assert.ThrowsAnyAsync<IOException>(() => sending.WaitAsync(Limit));
+    }
+
+    /// <summary>A virtual connection whose IN channel, of 128 KiB, has carried 125,000 bytes, all acknowledged.</summary>
+    private static async Task<(HttpTransport Transport, Stream InProxy, Stream OutProxy)> NearlyUsedUpAsync(
+        ProxyConnector connector, TimeSpan recycleTimeout)
+    {
+        var connecting = HttpTransport.ConnectProxyAsync(
+            connector.Options with { ChannelLifetime = 128 * 1024, RecycleTimeout = recycleTimeout });
+        var (inProxy, outProxy, _) = await connector.AcceptAsync();
+        var transport = await connecting.WaitAsync(Limit);
+        for (var i = 0; i < 25; i++)
+        {
+            await transport.SendAsync(DataPdu(5000)).AsTask().WaitAsync(Limit);
+            await ReadAsync(inProxy);
+            await outProxy.WriteAsync(RtsPdu.Acknowledge(new((uint)(i + 1) * 5000, 0x1_0000, connector.InCookie)).Encode());
+            await outProxy.WriteAsync(DataPdu(24));
+            await transport.ReceiveAsync().AsTask().WaitAsync(Limit);
+        }
+
+        return (transport, inProxy, outProxy);
+    }
+
     [Fact]
     public async Task RefusalsOfTheProxy()
     {
@@ -480,6 +595,17 @@ public class HttpTransportTests
         new byte[] { 5, 0, 2, 3, 0x10 }.CopyTo(pdu, 0);
         BitConverter.GetBytes((ushort)length).CopyTo(pdu, 8);
         return pdu;
+    }
+
+    private static bool IsAcknowledgment(byte[] pdu) =>
+        RtsPdu.IsRts(pdu) && RtsPdu.Decode(pdu).Find<RtsCommand.FlowControlAck>() is not null;
+
+    /// <summary>Takes a channel that replaces the IN channel: IN_R1/A1 on it, then IN_R1/A4 on the OUT channel.</summary>
+    private static async Task TakeInSuccessorAsync(Stream successor, Stream outProxy)
+    {
+        await HttpHead.ReadAsync(successor, default).AsTask().WaitAsync(Limit);
+        Assert.Equal(RtsFlags.RecycleChannel, RtsPdu.Decode(await ReadAsync(successor)).Flags & RtsFlags.RecycleChannel);
+        await outProxy.WriteAsync(RtsPdu.InR1A4(1, 0x1_0000, 120_000).Encode());
     }
 
     private static async Task<byte[]> ReadAsync(Stream stream) =>

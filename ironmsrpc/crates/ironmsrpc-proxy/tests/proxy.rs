@@ -9,6 +9,9 @@
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../../ironmsrpc-tokio/tests/memory/mod.rs"]
+mod memory;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,11 +27,11 @@ use ironmsrpc_proxy::{
 use ironmsrpc_server::{
     CallInfo, ConnectionConfig, KerberosService, Server, Service, Services, SspiAuthenticator, User,
 };
+use ironmsrpc_tokio::http::{HttpChannels, HttpTransport};
 use ironmsrpc_tokio::kdc_proxy::{KdcNetworkClient, KdcProxyOptions};
-use ironmsrpc_tokio::{
-    Error, RpcClient, StreamTransport, TcpTransport, default_network_client, epm, sspi_binder, sspi_binder_with,
-};
-use tokio::net::TcpListener;
+use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, default_network_client, epm, sspi_binder, sspi_binder_with};
+use tokio::io::DuplexStream;
+use tokio::net::TcpStream;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 const FORBIDDEN: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
@@ -148,11 +151,11 @@ fn authenticator() -> Arc<SspiAuthenticator> {
 }
 
 /// The test server, and the number of calls it served.
-async fn start_server() -> (SocketAddr, Arc<AtomicUsize>) {
-    start_server_with(authenticator()).await
+fn start_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    start_server_with(authenticator())
 }
 
-async fn start_server_with(authenticator: Arc<SspiAuthenticator>) -> (SocketAddr, Arc<AtomicUsize>) {
+fn start_server_with(authenticator: Arc<SspiAuthenticator>) -> (SocketAddr, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let services = Services::new(vec![
         Arc::new(Echo {
@@ -165,34 +168,40 @@ async fn start_server_with(authenticator: Arc<SspiAuthenticator>) -> (SocketAddr
         }),
     ]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator);
-    let (address, _task) = Server::new(services, config).spawn_local().await.unwrap();
+    let address = memory::start(Server::new(services, config));
     (address, calls)
 }
 
-/// A relaying proxy to `server` (`host:port`) with `filter`: one outbound TCP connection per client connection.
-async fn start_relay<F: Filter + Clone + Send + 'static>(server: String, filter: F) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (server, filter) = (server.clone(), filter.clone());
-            tokio::spawn(async move {
-                let (host, port) = server.rsplit_once(':').unwrap();
-                let outbound = TcpTransport::connect(host, port.parse().unwrap()).await.unwrap();
-                let result = relay(
-                    StreamTransport::new(tcp),
-                    outbound,
-                    Relay::new(filter).with_response_stubs(),
-                )
-                .await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "relay ended");
-                }
-            });
+/// Connects to the test server, or to a live one.
+async fn connect_to(server: &str) -> DuplexStream {
+    if let Ok(address) = server.parse::<SocketAddr>()
+        && address.ip() == memory::HOST
+    {
+        return memory::connect(address).unwrap();
+    }
+    let mut live = TcpStream::connect(server).await.unwrap();
+    let (stream, mut copied) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move { tokio::io::copy_bidirectional(&mut copied, &mut live).await });
+    stream
+}
+
+/// A relaying proxy to `server` (`host:port`) with `filter`: one outbound connection per client connection.
+fn start_relay<F: Filter + Clone + Send + 'static>(server: String, filter: F) -> SocketAddr {
+    memory::serve(move |client| {
+        let (server, filter) = (server.clone(), filter.clone());
+        async move {
+            let outbound = StreamTransport::new(connect_to(&server).await);
+            let result = relay(
+                StreamTransport::new(client),
+                outbound,
+                Relay::new(filter).with_response_stubs(),
+            )
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "relay ended");
+            }
         }
-    });
-    address
+    })
 }
 
 fn ntlm(user: &str, password: &str) -> Credentials {
@@ -205,7 +214,7 @@ async fn client(
     proxy: SocketAddr,
     level: AuthLevel,
     interfaces: Vec<SyntaxId>,
-) -> Result<RpcClient<TcpTransport>, Error> {
+) -> Result<RpcClient<StreamTransport<DuplexStream>>, Error> {
     let mut config = BindConfig::new(interfaces).with_auth_level(level);
     config.max_xmit_frag = MIN_MAX_FRAG;
     config.max_recv_frag = MIN_MAX_FRAG;
@@ -214,7 +223,11 @@ async fn client(
     } else {
         sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap()
     };
-    RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await
+    connect(proxy, binder).await
+}
+
+async fn connect(address: SocketAddr, binder: Binder) -> Result<RpcClient<StreamTransport<DuplexStream>>, Error> {
+    RpcClient::bind(StreamTransport::new(memory::connect(address)?), binder).await
 }
 
 fn is_denied<T: core::fmt::Debug>(result: &Result<T, Error>) -> bool {
@@ -229,7 +242,7 @@ fn is_denied<T: core::fmt::Debug>(result: &Result<T, Error>) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_at_each_level() {
-    let (server, served) = start_server().await;
+    let (server, served) = start_server();
     for level in [
         AuthLevel::NONE,
         AuthLevel::CONNECT,
@@ -237,7 +250,7 @@ async fn relay_at_each_level() {
         AuthLevel::PKT_PRIVACY,
     ] {
         let filter = TestFilter::default();
-        let proxy = start_relay(server.to_string(), filter.clone()).await;
+        let proxy = start_relay(server.to_string(), filter.clone());
         let rpc = client(proxy, level, vec![ECHO]).await.unwrap();
         let visibility = StubVisibility::of(level);
 
@@ -316,8 +329,8 @@ async fn relay_at_each_level() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bind_filtering() {
-    let (server, _) = start_server().await;
-    let proxy = start_relay(server.to_string(), TestFilter::default()).await;
+    let (server, _) = start_server();
+    let proxy = start_relay(server.to_string(), TestFilter::default());
     // A bind with a forbidden interface gets a bind_nak.
     assert!(matches!(
         client(proxy, AuthLevel::NONE, vec![FORBIDDEN]).await,
@@ -331,7 +344,7 @@ async fn bind_filtering() {
 
 /// A proxy that terminates clients (unauthenticated, or authenticated by `clients`) and calls `server` with
 /// `credentials` at `PKT_PRIVACY`, reaching the KDC with `network`.
-async fn start_reoriginating(
+fn start_reoriginating(
     server: String,
     spn: String,
     credentials: Credentials,
@@ -339,41 +352,35 @@ async fn start_reoriginating(
     network: Arc<dyn NetworkClient + Send + Sync>,
     clients: Option<Arc<SspiAuthenticator>>,
 ) -> (SocketAddr, TestFilter) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let filter = TestFilter::default();
     let shared = filter.clone();
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (server, spn, credentials, interfaces, mut filter, network, clients) = (
-                server.clone(),
-                spn.clone(),
-                credentials.clone(),
-                interfaces.clone(),
-                shared.clone(),
-                Arc::clone(&network),
-                clients.clone(),
-            );
-            tokio::spawn(async move {
-                let (host, port) = server.rsplit_once(':').unwrap();
-                let config = BindConfig::new(interfaces.clone())
-                    .with_ndr64(false)
-                    .with_auth_level(AuthLevel::PKT_PRIVACY);
-                let binder = sspi_binder_with(config, &credentials, &spn, network).unwrap();
-                let outbound = RpcClient::connect_tcp(host, port.parse().unwrap(), binder)
-                    .await
-                    .unwrap();
-                let mut inbound = ConnectionConfig::new(interfaces);
-                if let Some(clients) = clients {
-                    inbound = inbound.with_authenticator(clients);
-                }
-                let result = reoriginate(StreamTransport::new(tcp), &outbound, inbound, &mut filter).await;
-                if let Err(error) = result {
-                    tracing::debug!(%error, "reoriginating proxy ended");
-                }
-                let _ = outbound.close().await;
-            });
+    let address = memory::serve(move |client| {
+        let (server, spn, credentials, interfaces, mut filter, network, clients) = (
+            server.clone(),
+            spn.clone(),
+            credentials.clone(),
+            interfaces.clone(),
+            shared.clone(),
+            Arc::clone(&network),
+            clients.clone(),
+        );
+
+        async move {
+            let config = BindConfig::new(interfaces.clone())
+                .with_ndr64(false)
+                .with_auth_level(AuthLevel::PKT_PRIVACY);
+            let binder = sspi_binder_with(config, &credentials, &spn, network).unwrap();
+            let outbound = StreamTransport::new(connect_to(&server).await);
+            let outbound = RpcClient::bind(outbound, binder).await.unwrap();
+            let mut inbound = ConnectionConfig::new(interfaces);
+            if let Some(clients) = clients {
+                inbound = inbound.with_authenticator(clients);
+            }
+            let result = reoriginate(StreamTransport::new(client), &outbound, inbound, &mut filter).await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "reoriginating proxy ended");
+            }
+            let _ = outbound.close().await;
         }
     });
     (address, filter)
@@ -381,7 +388,7 @@ async fn start_reoriginating(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reoriginate_with_injected_credentials() {
-    let (server, served) = start_server().await;
+    let (server, served) = start_server();
     let (proxy, filter) = start_reoriginating(
         server.to_string(),
         String::from("host/testserver"),
@@ -389,8 +396,7 @@ async fn reoriginate_with_injected_credentials() {
         vec![ECHO],
         default_network_client(),
         None,
-    )
-    .await;
+    );
     // The client does not authenticate; the server sees the proxy's identity.
     let rpc = client(proxy, AuthLevel::NONE, vec![ECHO]).await.unwrap();
     let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
@@ -468,10 +474,10 @@ async fn live_through_the_proxy() {
 
     // A transparent relay, the client authenticating end to end with packet privacy.
     let filter = TestFilter::default();
-    let proxy = start_relay(target.clone(), filter.clone()).await;
+    let proxy = start_relay(target.clone(), filter.clone());
     let config = BindConfig::new(vec![epm::EPM]).with_auth_level(AuthLevel::PKT_PRIVACY);
     let binder = sspi_binder(config, &ntlm(&user, &password), &format!("host/{server}")).unwrap();
-    let rpc = RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap();
+    let rpc = connect(proxy, binder).await.unwrap();
     let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
     assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
     rpc.close().await.unwrap();
@@ -491,11 +497,9 @@ async fn live_through_the_proxy() {
         vec![epm::EPM],
         default_network_client(),
         None,
-    )
-    .await;
-    let rpc = RpcClient::connect_tcp(
-        "127.0.0.1",
-        proxy.port(),
+    );
+    let rpc = connect(
+        proxy,
         Binder::new(BindConfig::new(vec![epm::EPM]).with_ndr64(false)).unwrap(),
     )
     .await
@@ -530,15 +534,14 @@ async fn live_through_the_proxy() {
         vec![epm::EPM],
         Arc::new(KdcNetworkClient::new(options)),
         Some(authenticator()),
-    )
-    .await;
+    );
     // A wrong password for the proxy's user: NTLM's third leg has no answer, so the proxy refuses the first call,
     // which never reaches the filter or the server.
     let config = BindConfig::new(vec![epm::EPM])
         .with_ndr64(false)
         .with_auth_level(AuthLevel::PKT_PRIVACY);
     let binder = sspi_binder(config.clone(), &ntlm("EXAMPLE\\alice", "wrong"), "host/testserver").unwrap();
-    let refused = match RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await {
+    let refused = match connect(proxy, binder).await {
         Err(_) => true,
         Ok(rpc) => !matches!(
             epm::map_tcp_with(&rpc, epm::EPM).await,
@@ -548,7 +551,7 @@ async fn live_through_the_proxy() {
     assert!(refused, "a bad password for the proxy's user");
     assert!(filter.0.lock().unwrap().requests.is_empty());
     let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
-    let rpc = RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap();
+    let rpc = connect(proxy, binder).await.unwrap();
     for _ in 0..5 {
         let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
         assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
@@ -559,36 +562,36 @@ async fn live_through_the_proxy() {
     assert!(seen.requests.iter().all(|(r, stub)| r.opnum == 3 && stub.is_some()));
 }
 
+/// A virtual connection to the `ncacn_http` endpoint of `server`.
+async fn direct(server: &Server) -> HttpTransport {
+    let channels = HttpChannels::new();
+    let connect = || server.connect_http_in_memory(&channels);
+    HttpTransport::direct_on(connect(), connect()).await.unwrap()
+}
+
 /// RPC over HTTP on both sides: the proxy accepts virtual connections and opens one to the server's
 /// `ncacn_http` endpoint for each.
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_over_http() {
-    use ironmsrpc_tokio::http::{HttpChannels, HttpTransport};
-
     let calls = Arc::new(AtomicUsize::new(0));
     let services = Services::new(vec![Arc::new(Echo {
         interface: ECHO,
         calls: Arc::clone(&calls),
     })]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
-    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+    let server = Server::new(services, config);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
     let filter = TestFilter::default();
     let shared = filter.clone();
-    tokio::spawn(async move {
-        let channels = HttpChannels::new();
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (channels, filter) = (channels.clone(), shared.clone());
-            tokio::spawn(async move {
-                let Some(inbound) = channels.offer(tcp).await.unwrap() else {
-                    return;
-                };
-                let outbound = HttpTransport::direct("127.0.0.1", server.port()).await.unwrap();
-                let _ = relay(inbound, outbound, Relay::new(filter)).await;
-            });
+    let channels = HttpChannels::new();
+    let proxy = memory::serve(move |client| {
+        let (channels, filter, server) = (channels.clone(), shared.clone(), server.clone());
+        async move {
+            let Some(inbound) = channels.offer(client).await.unwrap() else {
+                return;
+            };
+            let outbound = direct(&server).await;
+            let _ = relay(inbound, outbound, Relay::new(filter)).await;
         }
     });
 
@@ -596,7 +599,8 @@ async fn relay_over_http() {
     config.max_xmit_frag = MIN_MAX_FRAG;
     config.max_recv_frag = MIN_MAX_FRAG;
     let binder = sspi_binder(config, &ntlm("EXAMPLE\\alice", "Passw0rd!"), "host/testserver").unwrap();
-    let transport = HttpTransport::direct("127.0.0.1", proxy.port()).await.unwrap();
+    let connect = || memory::connect(proxy).unwrap();
+    let transport = HttpTransport::direct_on(connect(), connect()).await.unwrap();
     let rpc = RpcClient::bind(transport, binder).await.unwrap();
     let big: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
     assert_eq!(rpc.call(&ECHO, OP_ECHO, None, &big).await.unwrap(), big);
@@ -617,7 +621,7 @@ async fn relay_over_http() {
 /// `ncacn_http` endpoint.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_http_proxy() {
-    use ironmsrpc_tokio::http::{HttpTransport, ProxyAuth, ProxyOptions, RpcProxyChannels};
+    use ironmsrpc_tokio::http::{ProxyAuth, ProxyOptions, RpcProxyChannels};
 
     let calls = Arc::new(AtomicUsize::new(0));
     let services = Services::new(vec![Arc::new(Echo {
@@ -625,33 +629,29 @@ async fn rpc_over_http_proxy() {
         calls: Arc::clone(&calls),
     })]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
-    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+    let server = Server::new(services, config);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
     let filter = TestFilter::default();
     let shared = filter.clone();
     let users = Arc::new(Mutex::new(Vec::new()));
     let seen_users = Arc::clone(&users);
-    tokio::spawn(async move {
-        // The proxy's own users, not the server's.
-        let channels = RpcProxyChannels::with_authenticator(Arc::new(SspiAuthenticator::new(
-            "PROXY",
-            vec![User::new("bob", "EXAMPLE", "S3cret!")],
-        )));
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (channels, filter, users) = (channels.clone(), shared.clone(), Arc::clone(&seen_users));
-            tokio::spawn(async move {
-                let Ok(Some(inbound)) = channels.offer(tcp).await else {
-                    return;
-                };
-                // The proxy decides where the client may go: here only to the one server it knows.
-                assert_eq!((inbound.server.as_str(), inbound.port), ("server.example.com", 593));
-                users.lock().unwrap().push(inbound.user.clone());
-                let outbound = HttpTransport::direct("127.0.0.1", server.port()).await.unwrap();
-                let _ = relay(inbound.transport, outbound, Relay::new(filter)).await;
-            });
+    // The proxy's own users, not the server's.
+    let channels = RpcProxyChannels::with_authenticator(Arc::new(SspiAuthenticator::new(
+        "PROXY",
+        vec![User::new("bob", "EXAMPLE", "S3cret!")],
+    )));
+    let proxy = memory::serve(move |client| {
+        let (channels, filter, server) = (channels.clone(), shared.clone(), server.clone());
+        let users = Arc::clone(&seen_users);
+        async move {
+            let Ok(Some(inbound)) = channels.offer(client).await else {
+                return;
+            };
+            // The proxy decides where the client may go: here only to the one server it knows.
+            assert_eq!((inbound.server.as_str(), inbound.port), ("server.example.com", 593));
+            users.lock().unwrap().push(inbound.user.clone());
+            let outbound = direct(&server).await;
+            let _ = relay(inbound.transport, outbound, Relay::new(filter)).await;
         }
     });
 
@@ -665,8 +665,8 @@ async fn rpc_over_http_proxy() {
     let open = async |auth: ProxyAuth| {
         let mut options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
         options.auth = Some(auth);
-        let in_channel = tokio::net::TcpStream::connect(proxy).await.unwrap();
-        let out_channel = tokio::net::TcpStream::connect(proxy).await.unwrap();
+        let in_channel = memory::connect(proxy).unwrap();
+        let out_channel = memory::connect(proxy).unwrap();
         HttpTransport::through_proxy(in_channel, out_channel, &options).await
     };
 
@@ -709,15 +709,15 @@ async fn rpc_over_http_proxy() {
 }
 
 /// A gateway's case: the client side is a byte stream handed over (here one end of an in-memory pipe, for the
-/// gateway's WebSocket), the server side the TCP connection the gateway opened.
+/// gateway's WebSocket), the server side the connection that the gateway opened.
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_between_streams() {
-    let (server, _) = start_server().await;
+    let (server, _) = start_server();
     let (client_end, gateway_end) = tokio::io::duplex(4096);
     let filter = TestFilter::default();
     let shared = filter.clone();
     let task = tokio::spawn(async move {
-        let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
+        let upstream = memory::connect(server).unwrap();
         ironmsrpc_proxy::relay_streams(gateway_end, upstream, Relay::new(shared)).await
     });
     let mut config = BindConfig::new(vec![ECHO]).with_auth_level(AuthLevel::PKT_PRIVACY);
@@ -809,13 +809,11 @@ impl KerberosLab {
 async fn live_kerberos_acceptance() {
     let Some(lab) = kerberos_lab() else { return };
     let with_kerberos = lab.authenticator(&lab.service_password);
-    let (server, _) = start_server_with(with_kerberos).await;
+    let (server, _) = start_server_with(with_kerberos);
     let expected = format!("{}@{}", lab.user_name(), lab.realm.to_ascii_lowercase());
     for package in [AuthPackage::Kerberos, AuthPackage::Negotiate] {
         let binder = lab.binder(package, vec![ECHO]);
-        let rpc = RpcClient::connect_tcp("127.0.0.1", server.port(), binder)
-            .await
-            .expect("Kerberos bind");
+        let rpc = connect(server, binder).await.expect("Kerberos bind");
         let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
         assert_eq!(
             String::from_utf8_lossy(&whoami).to_ascii_lowercase(),
@@ -838,13 +836,8 @@ async fn live_kerberos_acceptance() {
     rpc.close().await.unwrap();
 
     let wrong = lab.authenticator("not the password");
-    let (server, served) = start_server_with(wrong).await;
-    let bound = RpcClient::connect_tcp(
-        "127.0.0.1",
-        server.port(),
-        lab.binder(AuthPackage::Kerberos, vec![ECHO]),
-    )
-    .await;
+    let (server, served) = start_server_with(wrong);
+    let bound = connect(server, lab.binder(AuthPackage::Kerberos, vec![ECHO])).await;
     if let Ok(rpc) = bound {
         assert!(
             rpc.call(&ECHO, OP_ECHO, None, b"x").await.is_err(),
@@ -872,15 +865,10 @@ async fn live_kerberos_into_and_out_of_the_proxy() {
         vec![epm::EPM],
         Arc::clone(&lab.network) as _,
         Some(clients),
-    )
-    .await;
-    let rpc = RpcClient::connect_tcp(
-        "127.0.0.1",
-        proxy.port(),
-        lab.binder(AuthPackage::Negotiate, vec![epm::EPM]),
-    )
-    .await
-    .expect("Kerberos bind to the proxy");
+    );
+    let rpc = connect(proxy, lab.binder(AuthPackage::Negotiate, vec![epm::EPM]))
+        .await
+        .expect("Kerberos bind to the proxy");
     let mapped = epm::map_tcp_with(&rpc, epm::EPM).await;
     assert!(matches!(mapped, Ok(_) | Err(Error::EndpointNotFound)), "{mapped:?}");
     rpc.close().await.unwrap();
@@ -904,42 +892,37 @@ type BoundWith = Arc<Mutex<Vec<Vec<SyntaxId>>>>;
 
 /// A gateway-like proxy: it knows no interface, authenticates its clients as `bob` (at packet privacy), opens its
 /// own stream to `server` for each client, and binds it as `outbound` only when the client first calls.
-async fn start_lazy(server: SocketAddr, outbound: Credentials) -> (SocketAddr, BoundWith) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+fn start_lazy(server: SocketAddr, outbound: Credentials) -> (SocketAddr, BoundWith) {
     let bound_with = BoundWith::default();
     let shared = Arc::clone(&bound_with);
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (outbound, bound_with) = (outbound.clone(), Arc::clone(&shared));
-            tokio::spawn(async move {
-                let upstream = tokio::net::TcpStream::connect(server).await.unwrap();
-                let binder_for = move |interfaces: &[SyntaxId]| {
-                    bound_with.lock().unwrap().push(interfaces.to_vec());
-                    let config = BindConfig::new(interfaces.to_vec())
-                        .with_ndr64(false)
-                        .with_auth_level(AuthLevel::PKT_PRIVACY);
-                    sspi_binder(config, &outbound, "host/testserver")
-                };
-                let clients = SspiAuthenticator::new("PROXY", vec![User::new("bob", "GATEWAY", "pr0xy!")]);
-                let inbound = ConnectionConfig::new(Vec::new())
-                    .with_authenticator(Arc::new(clients))
-                    .with_min_auth_level(AuthLevel::PKT_PRIVACY);
-                let mut filter = TestFilter::default();
-                if let Err(error) = reoriginate_streams(tcp, upstream, binder_for, inbound, &mut filter).await {
-                    tracing::debug!(%error, "lazy proxy ended");
-                }
-            });
+    let address = memory::serve(move |client| {
+        let (outbound, bound_with) = (outbound.clone(), Arc::clone(&shared));
+        async move {
+            let upstream = memory::connect(server).unwrap();
+            let binder_for = move |interfaces: &[SyntaxId]| {
+                bound_with.lock().unwrap().push(interfaces.to_vec());
+                let config = BindConfig::new(interfaces.to_vec())
+                    .with_ndr64(false)
+                    .with_auth_level(AuthLevel::PKT_PRIVACY);
+                sspi_binder(config, &outbound, "host/testserver")
+            };
+            let clients = SspiAuthenticator::new("PROXY", vec![User::new("bob", "GATEWAY", "pr0xy!")]);
+            let inbound = ConnectionConfig::new(Vec::new())
+                .with_authenticator(Arc::new(clients))
+                .with_min_auth_level(AuthLevel::PKT_PRIVACY);
+            let mut filter = TestFilter::default();
+            if let Err(error) = reoriginate_streams(client, upstream, binder_for, inbound, &mut filter).await {
+                tracing::debug!(%error, "lazy proxy ended");
+            }
         }
     });
     (address, bound_with)
 }
 
-async fn bob(proxy: SocketAddr, interfaces: Vec<SyntaxId>) -> RpcClient<TcpTransport> {
+async fn bob(proxy: SocketAddr, interfaces: Vec<SyntaxId>) -> RpcClient<StreamTransport<DuplexStream>> {
     let config = BindConfig::new(interfaces).with_auth_level(AuthLevel::PKT_PRIVACY);
     let binder = sspi_binder(config, &ntlm("GATEWAY\\bob", "pr0xy!"), "host/proxy").unwrap();
-    RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder).await.unwrap()
+    connect(proxy, binder).await.unwrap()
 }
 
 /// An echoed stub without the 0 to 3 bytes of padding that aligned a verification trailer after it (the first
@@ -963,8 +946,8 @@ fn fault_of<T: core::fmt::Debug>(result: Result<T, Error>) -> u32 {
 /// not offer.
 #[tokio::test(flavor = "multi_thread")]
 async fn reoriginate_streams_binds_lazily() {
-    let (server, _) = start_server().await;
-    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!")).await;
+    let (server, _) = start_server();
+    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!"));
 
     let rpc = bob(proxy, vec![ECHO, UNOFFERED]).await;
     // Bound and authenticated to the proxy, but no call yet: the proxy has not bound to the server.
@@ -1000,10 +983,10 @@ async fn reoriginate_streams_binds_lazily() {
 /// auth3 the server does not answer, so the server's own refusal reaches the client at its first call.
 #[tokio::test(flavor = "multi_thread")]
 async fn reoriginate_streams_outbound_failure() {
-    let (server, _) = start_server().await;
+    let (server, _) = start_server();
     let mut kerberos = Credentials::new("alice@EXAMPLE.COM", "Passw0rd!").with_kdc_url("tcp://127.0.0.1:9");
     kerberos.package = AuthPackage::Kerberos;
-    let (proxy, bound_with) = start_lazy(server, kerberos).await;
+    let (proxy, bound_with) = start_lazy(server, kerberos);
     let rpc = bob(proxy, vec![ECHO]).await;
     assert_eq!(fault_of(rpc.call(&ECHO, OP_WHOAMI, None, b"").await), 1722);
     assert_eq!(fault_of(rpc.call(&ECHO, OP_ECHO, None, b"x").await), 1722);
@@ -1011,7 +994,7 @@ async fn reoriginate_streams_outbound_failure() {
     assert_eq!(bound_with.lock().unwrap().len(), 1);
     rpc.close().await.unwrap();
 
-    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!")).await;
+    let (proxy, bound_with) = start_lazy(server, ntlm("EXAMPLE\\alice", "Passw0rd!"));
     let rpc = bob(proxy, vec![UNOFFERED]).await;
     for _ in 0..2 {
         let result = rpc.call(&UNOFFERED, OP_ECHO, None, b"x").await;
@@ -1021,7 +1004,7 @@ async fn reoriginate_streams_outbound_failure() {
     rpc.close().await.unwrap();
 
     for package in [AuthPackage::Ntlm, AuthPackage::Negotiate] {
-        let (proxy, _) = start_lazy(server, ntlm("EXAMPLE\\alice", "wrong").with_package(package)).await;
+        let (proxy, _) = start_lazy(server, ntlm("EXAMPLE\\alice", "wrong").with_package(package));
         let rpc = bob(proxy, vec![ECHO]).await;
         for _ in 0..2 {
             let result = rpc.call(&ECHO, OP_WHOAMI, None, b"").await;
@@ -1056,14 +1039,10 @@ async fn live_read_only_samr_and_drsuapi() {
             Err(Error::EndpointNotFound) => return None,
             Err(error) => panic!("ept_map: {error}"),
         };
-        let proxy = start_relay(format!("{server}:{port}"), policy.clone()).await;
+        let proxy = start_relay(format!("{server}:{port}"), policy.clone());
         let config = BindConfig::new(vec![interface]).with_auth_level(AuthLevel::PKT_PRIVACY);
         let binder = sspi_binder(config, &ntlm(&user, &password), &format!("host/{server}")).unwrap();
-        Some(
-            RpcClient::connect_tcp("127.0.0.1", proxy.port(), binder)
-                .await
-                .expect("bind through the proxy"),
-        )
+        Some(connect(proxy, binder).await.expect("bind through the proxy"))
     };
 
     if let Some(rpc) = connect(SAMR).await {

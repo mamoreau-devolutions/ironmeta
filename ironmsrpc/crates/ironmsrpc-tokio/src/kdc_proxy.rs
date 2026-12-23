@@ -215,6 +215,18 @@ impl Post {
     pub(crate) async fn send(self) -> io::Result<Vec<u8>> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         tcp.set_nodelay(true)?;
+        let request = self.request();
+        let max = self.options.max_response;
+        if self.tls {
+            let mut stream = tls::connect(tcp, &self.host, &self.options).await?;
+            exchange(&mut stream, &request, max).await
+        } else {
+            let mut tcp = tcp;
+            exchange(&mut tcp, &request, max).await
+        }
+    }
+
+    fn request(&self) -> Vec<u8> {
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -229,14 +241,7 @@ impl Post {
         )
         .into_bytes();
         request.extend_from_slice(&self.body);
-        let max = self.options.max_response;
-        if self.tls {
-            let mut stream = tls::connect(tcp, &self.host, &self.options).await?;
-            exchange(&mut stream, &request, max).await
-        } else {
-            let mut tcp = tcp;
-            exchange(&mut tcp, &request, max).await
-        }
+        request
     }
 }
 
@@ -443,37 +448,26 @@ mod tests {
 
     use super::*;
 
-    /// Serves one request with `response`, and returns the request received.
-    async fn serve_once(response: &'static [u8]) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !request.ends_with(b"hello") {
-                let n = tcp.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-            }
-            tcp.write_all(response).await.unwrap();
-            tcp.shutdown().await.unwrap();
-            request
-        });
-        (port, task)
-    }
-
-    fn post(port: u16, options: KdcProxyOptions) -> Post {
-        Post {
-            host: String::from("127.0.0.1"),
-            port,
+    /// Posts a message to a proxy in memory that answers with `response`: the body of the answer, and the request.
+    async fn post(response: &[u8], max_response: usize) -> (io::Result<Vec<u8>>, String) {
+        let post = Post {
+            host: String::from("proxy.example.com"),
+            port: 88,
             target: String::from("/KdcProxy?realm=x"),
             body: b"hello".to_vec(),
             tls: false,
-            options: Arc::new(options),
-        }
+            options: Arc::default(),
+        };
+        let request = post.request();
+        let (mut client, mut proxy) = tokio::io::duplex(4096);
+        let serve = async {
+            let mut received = vec![0; request.len()];
+            proxy.read_exact(&mut received).await.unwrap();
+            proxy.write_all(response).await.unwrap();
+            drop(proxy);
+            String::from_utf8(received).unwrap()
+        };
+        tokio::join!(exchange(&mut client, &request, max_response), serve)
     }
 
     #[tokio::test]
@@ -483,10 +477,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nwor\r\n2;x=y\r\nld\r\n0\r\n\r\n",
             b"HTTP/1.0 200 OK\r\n\r\nworld",
         ] {
-            let (port, server) = serve_once(response).await;
-            assert_eq!(post(port, KdcProxyOptions::default()).send().await.unwrap(), b"world");
-            let request = String::from_utf8(server.await.unwrap()).unwrap();
+            let (body, request) = post(response, 1024).await;
+            assert_eq!(body.unwrap(), b"world");
             assert!(request.starts_with("POST /KdcProxy?realm=x HTTP/1.1\r\n"), "{request}");
+            assert!(request.contains("Host: proxy.example.com:88\r\n") && request.ends_with("\r\n\r\nhello"));
             assert!(request.contains("Content-Type: application/kerberos\r\n"));
             assert!(request.contains("Content-Length: 5\r\n"));
         }
@@ -504,10 +498,8 @@ mod tests {
             (b"garbage", 1024),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld", 20),
         ] {
-            let (port, _server) = serve_once(response).await;
-            let options = KdcProxyOptions::default().with_max_response(max);
             assert!(
-                post(port, options).send().await.is_err(),
+                post(response, max).await.0.is_err(),
                 "{}",
                 String::from_utf8_lossy(response)
             );
@@ -516,6 +508,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn times_out() {
+        // On TCP: the client opens the connection itself, which is part of what has a time limit.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // Accepts and never answers.

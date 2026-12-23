@@ -1,10 +1,11 @@
 //! Kerberos through a KDC proxy ([MS-KKDCP]), with an in-test proxy that forwards `KDC-PROXY-MESSAGE`s to a KDC
 //! over TCP.
 //!
-//! The HTTPS round trip runs everywhere against a fake KDC. The live test binds to a Windows server with
-//! Kerberos through the proxy, over HTTP and HTTPS; it needs `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and
-//! `IRONMSRPC_TEST_PASSWORD`, and takes the KDC from `IRONMSRPC_TEST_KDC` (`tcp://dc:88`, by default the server
-//! on port 88) and the SPN from `IRONMSRPC_TEST_SPN` (by default `host/<server>`).
+//! The HTTPS round trip runs everywhere against a fake KDC, over TCP: [`KdcNetworkClient`] opens its connections
+//! itself. The live test binds to a Windows server with Kerberos through the proxy, over HTTP and HTTPS; it needs
+//! `IRONMSRPC_TEST_SERVER`, `IRONMSRPC_TEST_USER` and `IRONMSRPC_TEST_PASSWORD`, and takes the KDC from
+//! `IRONMSRPC_TEST_KDC` (`tcp://dc:88`, by default the server on port 88) and the SPN from `IRONMSRPC_TEST_SPN` (by
+//! default `host/<server>`).
 //!
 //! [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 

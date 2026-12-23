@@ -12,6 +12,7 @@ use ironmsrpc_pdu::rts::FlowControlAck;
 use ironmsrpc_pdu::rts::{RtsCommand, RtsPdu};
 use tokio::io::AsyncRead;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::transport::read_pdu;
 
@@ -78,38 +79,55 @@ impl SendWindow {
         self.changed.notify_waiters();
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     /// Waits until the recipient has room for `len` bytes (or has nothing unacknowledged, for a PDU larger than its
     /// window), and counts them as sent. Fails once the acknowledgments ended ([`close`](Self::close)).
     pub(crate) async fn reserve(&self, len: usize) -> crate::Result<()> {
-        let len = u32::try_from(len).unwrap_or(u32::MAX);
-        let deadline = tokio::time::Instant::now() + ACK_TIMEOUT;
-        loop {
-            let changed = self.changed.notified();
-            {
-                let mut window = self.lock();
-                if window.closed {
-                    return Err(crate::Error::protocol(
-                        "the flow control acknowledgments of the channel ended",
-                    ));
-                }
-                let idle = window.available >= i64::from(window.size);
-                if window.available >= i64::from(len) || idle {
-                    window.sent = window.sent.wrapping_add(len);
-                    window.available -= i64::from(len);
-                    return Ok(());
-                }
-            }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                let mut window = self.lock();
-                tracing::warn!(
-                    sent = window.sent,
-                    "no flow control acknowledgment from the recipient: sending beyond its window"
-                );
-                window.sent = window.sent.wrapping_add(len);
-                window.available = i64::from(window.size) - i64::from(len);
-                return Ok(());
-            }
+        let deadline = Self::deadline();
+        while let Some(changed) = self.try_reserve(len, deadline)? {
+            changed.await;
         }
+        Ok(())
+    }
+
+    /// When a sender that starts to wait now sends beyond the window.
+    pub(crate) fn deadline() -> Instant {
+        Instant::now() + ACK_TIMEOUT
+    }
+
+    /// [`reserve`](Self::reserve) without the wait: when there is no room, what to wait for before trying again.
+    pub(crate) fn try_reserve(
+        &self,
+        len: usize,
+        deadline: Instant,
+    ) -> crate::Result<Option<impl Future<Output = ()> + Send + '_>> {
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        let changed = self.changed.notified();
+        let mut window = self.lock();
+        if window.closed {
+            return Err(crate::Error::protocol(
+                "the flow control acknowledgments of the channel ended",
+            ));
+        }
+        let idle = window.available >= i64::from(window.size);
+        if window.available < i64::from(len) && !idle {
+            if Instant::now() < deadline {
+                return Ok(Some(async move {
+                    let _ = tokio::time::timeout_at(deadline, changed).await;
+                }));
+            }
+            tracing::warn!(
+                sent = window.sent,
+                "no flow control acknowledgment from the recipient: sending beyond its window"
+            );
+            window.available = i64::from(window.size);
+        }
+        window.sent = window.sent.wrapping_add(len);
+        window.available -= i64::from(len);
+        Ok(None)
     }
 
     /// Takes an acknowledgment: `false` if it is for another channel.

@@ -75,36 +75,53 @@ internal sealed class SendWindow(Guid cookie, uint size)
     /// </summary>
     public async ValueTask ReserveAsync(int length, CancellationToken cancellationToken)
     {
-        var deadline = Environment.TickCount64 + (long)AcknowledgmentTimeout.TotalMilliseconds;
-        while (true)
+        var deadline = Deadline();
+        while (!TryReserve(length, deadline, out var changed))
         {
-            Task changed;
-            var left = deadline - Environment.TickCount64;
-            lock (_lock)
+            await WaitAsync(changed, deadline, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>When a sender that starts to wait now sends beyond the window.</summary>
+    public long Deadline() => Environment.TickCount64 + (long)AcknowledgmentTimeout.TotalMilliseconds;
+
+    /// <summary>
+    /// <see cref="ReserveAsync"/> without the wait: false when there is no room, and then <paramref name="changed"/> completes
+    /// when it is time to try again.
+    /// </summary>
+    public bool TryReserve(int length, long deadline, out Task changed)
+    {
+        var isLate = Environment.TickCount64 >= deadline;
+        lock (_lock)
+        {
+            if (_closed)
             {
-                if (_closed)
-                {
-                    throw new IOException("the flow control acknowledgments of the HTTP channel ended");
-                }
-
-                if (_available >= length || _available >= _size || left <= 0)
-                {
-                    _available = (left <= 0 && _available < length ? _size : _available) - length;
-                    _sent = unchecked(_sent + (uint)length);
-                    return;
-                }
-
-                changed = _changed.Task;
+                throw new IOException("the flow control acknowledgments of the HTTP channel ended");
             }
 
-            try
+            changed = _changed.Task;
+            if (_available < length && _available < _size && !isLate)
             {
-                await changed.WaitAsync(TimeSpan.FromMilliseconds(left), cancellationToken).ConfigureAwait(false);
+                return false;
             }
-            catch (TimeoutException)
-            {
-                // The deadline passed: the next turn sends beyond the window.
-            }
+
+            _available = (isLate && _available < length ? _size : _available) - length;
+            _sent = unchecked(_sent + (uint)length);
+            return true;
+        }
+    }
+
+    /// <summary>Waits for a change of the window, or for the deadline.</summary>
+    public static async Task WaitAsync(Task changed, long deadline, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var left = Math.Max(0, deadline - Environment.TickCount64);
+            await changed.WaitAsync(TimeSpan.FromMilliseconds(left), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // The next try sends beyond the window.
         }
     }
 

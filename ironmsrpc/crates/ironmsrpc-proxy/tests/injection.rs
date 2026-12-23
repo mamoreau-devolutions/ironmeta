@@ -2,12 +2,15 @@
 //! proxy credential (`EXAMPLE\alice`), the proxy terminates that authentication, tells who the client is, then
 //! binds to the server with the target credential (`EXAMPLE\bob`) and makes each call again there. Each side has
 //! its own security context: the proxy checks and removes the client's signature or sealing, then signs or seals
-//! again for the server. With NTLM and SPNEGO at the connect, integrity and privacy levels, over TCP, RPC over
-//! HTTP and SMB named pipes on both sides, against ironmsrpc-server. (Kerberos acceptance, which needs a KDC, is
+//! again for the server. With NTLM and SPNEGO at the connect, integrity and privacy levels, over a byte
+//! stream, RPC over HTTP and SMB named pipes on both sides, against ironmsrpc-server. (Kerberos acceptance, which needs a KDC, is
 //! in `proxy.rs`'s live tests.)
 
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+#[path = "../../ironmsrpc-tokio/tests/memory/mod.rs"]
+mod memory;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,8 +26,7 @@ use ironmsrpc_server::{
 use ironmsrpc_tokio::http::{HttpChannels, HttpTransport};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, Transport, smb, sspi_binder};
 use ironsmb_server::{PipeFactory, PipeHandler};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 const OP_ECHO: u16 = 0;
@@ -187,36 +189,33 @@ async fn inject<C, S, Fut>(
     }
 }
 
-/// A proxy on TCP towards the server's TCP port.
-async fn start_tcp_proxy(server: SocketAddr, seen: Seen, refuse: bool) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let seen = seen.clone();
-            let level = *OUTBOUND.lock().unwrap();
-            tokio::spawn(async move {
-                proxy_one(StreamTransport::new(tcp), seen.clone(), refuse, level, |binder| {
-                    RpcClient::connect_tcp("127.0.0.1", server.port(), binder)
-                })
-                .await;
-            });
+/// A proxy towards the server at an address.
+fn start_proxy(server: SocketAddr, seen: Seen, refuse: bool) -> SocketAddr {
+    memory::serve(move |client| {
+        let seen = seen.clone();
+        let level = *OUTBOUND.lock().unwrap();
+        async move {
+            proxy_one(StreamTransport::new(client), seen, refuse, level, |binder| {
+                connect(server, binder)
+            })
+            .await;
         }
-    });
-    address
+    })
 }
 
-/// The level the TCP proxy binds to the server with, set by each case of the matrix.
+async fn connect(
+    address: SocketAddr,
+    binder: Binder,
+) -> ironmsrpc_tokio::Result<RpcClient<StreamTransport<DuplexStream>>> {
+    RpcClient::bind(StreamTransport::new(memory::connect(address)?), binder).await
+}
+
+/// The level that [`start_proxy`] binds to the server with, set by each case of the matrix.
 static OUTBOUND: Mutex<AuthLevel> = Mutex::new(AuthLevel::PKT_PRIVACY);
 
-async fn start_server() -> SocketAddr {
+fn start_server() -> SocketAddr {
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(target_users());
-    let (address, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), config)
-        .spawn_local()
-        .await
-        .unwrap();
-    address
+    memory::start(Server::new(Services::new(vec![Arc::new(Echo)]), config))
 }
 
 fn pattern(len: usize) -> Vec<u8> {
@@ -231,20 +230,16 @@ fn is_denied<T: core::fmt::Debug>(result: &ironmsrpc_tokio::Result<T>) -> bool {
 /// own context: the server sees bob, the filter and the connector see alice, the stubs come back whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_package_and_level() {
-    let server = start_server().await;
+    let server = start_server();
     for package in [AuthPackage::Ntlm, AuthPackage::Negotiate] {
         for level in [AuthLevel::CONNECT, AuthLevel::PKT_INTEGRITY, AuthLevel::PKT_PRIVACY] {
             let what = format!("{package:?} at {level:?}");
             *OUTBOUND.lock().unwrap() = level;
             let seen = Seen::default();
-            let proxy = start_tcp_proxy(server, seen.clone(), false).await;
-            let rpc = RpcClient::connect_tcp(
-                "127.0.0.1",
-                proxy.port(),
-                binder("EXAMPLE\\alice", "Proxy1!", package, level, vec![ECHO]),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{what}: bind to the proxy: {e}"));
+            let proxy = start_proxy(server, seen.clone(), false);
+            let rpc = connect(proxy, binder("EXAMPLE\\alice", "Proxy1!", package, level, vec![ECHO]))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: bind to the proxy: {e}"));
             assert_eq!(rpc.association().auth_level(), level, "{what}");
             let whoami = rpc.call(&ECHO, OP_WHOAMI, None, b"").await.unwrap();
             assert_eq!(
@@ -278,9 +273,9 @@ async fn each_package_and_level() {
 /// in both cases the proxy never connects to the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_password_and_refused_client() {
-    let server = start_server().await;
+    let server = start_server();
     let seen = Seen::default();
-    let proxy = start_tcp_proxy(server, seen.clone(), false).await;
+    let proxy = start_proxy(server, seen.clone(), false);
     let wrong = binder(
         "EXAMPLE\\alice",
         "wrong",
@@ -288,7 +283,7 @@ async fn wrong_password_and_refused_client() {
         AuthLevel::PKT_PRIVACY,
         vec![ECHO],
     );
-    if let Ok(rpc) = RpcClient::connect_tcp("127.0.0.1", proxy.port(), wrong).await {
+    if let Ok(rpc) = connect(proxy, wrong).await {
         // NTLM's last leg is not answered: the first call shows the failure.
         assert!(rpc.call(&ECHO, OP_ECHO, None, b"x").await.is_err());
     }
@@ -300,16 +295,15 @@ async fn wrong_password_and_refused_client() {
         AuthLevel::PKT_PRIVACY,
         vec![ECHO],
     );
-    if let Ok(rpc) = RpcClient::connect_tcp("127.0.0.1", proxy.port(), target).await {
+    if let Ok(rpc) = connect(proxy, target).await {
         assert!(rpc.call(&ECHO, OP_ECHO, None, b"x").await.is_err());
     }
     assert_eq!(seen.connections.load(Ordering::SeqCst), 0);
 
     let refused = Seen::default();
-    let proxy = start_tcp_proxy(server, refused.clone(), true).await;
-    let rpc = RpcClient::connect_tcp(
-        "127.0.0.1",
-        proxy.port(),
+    let proxy = start_proxy(server, refused.clone(), true);
+    let rpc = connect(
+        proxy,
         binder(
             "EXAMPLE\\alice",
             "Proxy1!",
@@ -331,32 +325,27 @@ async fn wrong_password_and_refused_client() {
 #[tokio::test(flavor = "multi_thread")]
 async fn over_rpc_over_http() {
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(target_users());
-    let (server, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), config)
-        .spawn_local_http()
-        .await
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
+    let server = Server::new(Services::new(vec![Arc::new(Echo)]), config);
     let seen = Seen::default();
     let shared = seen.clone();
-    tokio::spawn(async move {
-        let channels = HttpChannels::new();
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let (channels, seen) = (channels.clone(), shared.clone());
-            tokio::spawn(async move {
-                let Some(inbound) = channels.offer(tcp).await.unwrap() else {
-                    return;
-                };
-                proxy_one(inbound, seen, false, AuthLevel::PKT_PRIVACY, |binder| async move {
-                    RpcClient::bind(HttpTransport::direct("127.0.0.1", server.port()).await?, binder).await
-                })
-                .await;
-            });
+    let channels = HttpChannels::new();
+    let proxy = memory::serve(move |client| {
+        let (channels, seen, server) = (channels.clone(), shared.clone(), server.clone());
+        async move {
+            let Some(inbound) = channels.offer(client).await.unwrap() else {
+                return;
+            };
+            proxy_one(inbound, seen, false, AuthLevel::PKT_PRIVACY, |binder| async move {
+                let channels = HttpChannels::new();
+                let connect = || server.connect_http_in_memory(&channels);
+                RpcClient::bind(HttpTransport::direct_on(connect(), connect()).await?, binder).await
+            })
+            .await;
         }
     });
 
-    let transport = HttpTransport::direct("127.0.0.1", proxy.port()).await.unwrap();
+    let connect = || memory::connect(proxy).unwrap();
+    let transport = HttpTransport::direct_on(connect(), connect()).await.unwrap();
     let rpc = RpcClient::bind(
         transport,
         binder(
@@ -395,8 +384,11 @@ impl PipeHandler for RpcPipe {
     }
 }
 
-async fn smb_ipc(server: SocketAddr, user: &str, password: &str) -> smb::Tree {
-    let client = smb::Client::connect(server, "localhost", smb::ClientConfig::default())
+/// An SMB session in memory with `server`, whose own listener nobody connects to.
+async fn smb_ipc(server: &ironsmb_server::ServerHandle, user: &str, password: &str) -> smb::Tree {
+    let (stream, served) = tokio::io::duplex(64 * 1024);
+    server.serve_stream(served, None);
+    let client = smb::Client::connect_stream(stream, "localhost", smb::ClientConfig::default())
         .await
         .unwrap();
     let mut credentials = smb::Credentials::new(user, password).with_package(smb::connector::SspiPackage::Ntlm);
@@ -424,14 +416,14 @@ async fn over_named_pipes() {
     .await
     .unwrap()
     .spawn();
-    let target_address = target.local_addr();
+    let target = Arc::new(target);
 
     let seen = Seen::default();
-    let shared = seen.clone();
+    let shared = (seen.clone(), Arc::clone(&target));
     // The proxy's pipe: what the client writes goes to an injecting proxy, and each PDU it answers is one pipe
     // message, sent when it comes (an async pipe of ironsmb-server).
     let factory = ironsmb_server::async_pipe(move |mut end: ironsmb_server::PipeEnd| {
-        let seen = shared.clone();
+        let (seen, target) = shared.clone();
         async move {
             let (mut pipe, proxy_side) = tokio::io::duplex(64 * 1024);
             tokio::spawn(proxy_one(
@@ -440,7 +432,7 @@ async fn over_named_pipes() {
                 false,
                 AuthLevel::PKT_PRIVACY,
                 move |binder| async move {
-                    let ipc = smb_ipc(target_address, "smbtarget", "Smb1!").await;
+                    let ipc = smb_ipc(&target, "smbtarget", "Smb1!").await;
                     RpcClient::connect_pipe(&ipc, PIPE, binder).await
                 },
             ));
@@ -472,7 +464,7 @@ async fn over_named_pipes() {
     .unwrap()
     .spawn();
 
-    let ipc = smb_ipc(proxy.local_addr(), "smbclient", "Smb2!").await;
+    let ipc = smb_ipc(&proxy, "smbclient", "Smb2!").await;
     let rpc = RpcClient::connect_pipe(
         &ipc,
         PIPE,
@@ -498,7 +490,6 @@ async fn over_named_pipes() {
     rpc.close().await.unwrap();
     assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
     proxy.shutdown().await;
-    target.shutdown().await;
 }
 
 fn env(name: &str) -> Option<String> {
@@ -538,14 +529,12 @@ async fn live_injection_to_windows() {
             (AuthPackage::Ntlm, AuthLevel::PKT_PRIVACY),
         ] {
             let what = format!("{way}, {package:?} at {level:?}");
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let proxy = listener.local_addr().unwrap();
+            let (rpc, client) = tokio::io::duplex(64 * 1024);
             let seen = Seen::default();
             let (shared, target, server, rpc_proxy) = (seen.clone(), target.clone(), server.clone(), rpc_proxy.clone());
             let (user, password) = (user.clone(), password.clone());
             let task = tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let client = StreamTransport::new(tcp);
+                let client = StreamTransport::new(client);
                 let privacy = AuthLevel::PKT_PRIVACY;
                 match way {
                     "tcp" => {
@@ -585,9 +574,8 @@ async fn live_injection_to_windows() {
                     }
                 }
             });
-            let rpc = RpcClient::connect_tcp(
-                "127.0.0.1",
-                proxy.port(),
+            let rpc = RpcClient::bind(
+                StreamTransport::new(rpc),
                 binder("EXAMPLE\\alice", "Proxy1!", package, level, vec![epm::EPM]),
             )
             .await

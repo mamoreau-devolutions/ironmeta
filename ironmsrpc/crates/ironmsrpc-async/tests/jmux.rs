@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::jmux_server::start_jmux_server;
-use common::{Compat, WsClient, start_gateway};
+use common::{Compat, WsClient, memory, start_gateway};
 use futures_util::AsyncWriteExt as _;
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
 use ironmsrpc_async::{AsyncRpcClient, epm, jmux};
@@ -19,7 +19,8 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, SyntaxId, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use tokio::net::{TcpListener, TcpStream};
+use ironmsrpc_tokio::http::HttpChannels;
+use tokio::io::DuplexStream;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 
@@ -39,15 +40,25 @@ impl Service for Echo {
 }
 
 /// The test server on one port, whose endpoint mapper names that same port for `ECHO`.
-async fn start_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+fn start_server() -> SocketAddr {
+    let address = memory::address();
     let mapper = EndpointMapper::new().with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, address.port()));
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
     let server = Server::new(Services::new(vec![Arc::new(mapper), Arc::new(Echo)]), config);
-    tokio::spawn(async move { server.serve_tcp(listener).await });
+    memory::start_at(address, server);
     address
+}
+
+/// Copies the bytes both ways, until one side ends.
+async fn forward(mut client: DuplexStream, mut server: DuplexStream) {
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+}
+
+/// The `ncacn_http` endpoint of `server`.
+fn start_http(server: Server) -> SocketAddr {
+    let channels = HttpChannels::new();
+    memory::serve(move |stream| forward(stream, server.connect_http_in_memory(&channels)))
 }
 
 fn ntlm_binder(interfaces: Vec<SyntaxId>) -> Binder {
@@ -170,10 +181,10 @@ async fn abandoned_opens_and_dropped_handles() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn endpoint_mapper_then_dynamic_port_over_one_websocket() {
-    let server = start_server().await;
-    let (jmux_server, stats) = start_jmux_server().await;
+    let server = start_server();
+    let (jmux_server, stats) = start_jmux_server();
     // The WebSocket stand-in carries the JMUX byte stream, cut into 1000-byte messages.
-    let (gateway, gateway_stats) = start_gateway(jmux_server, 1000).await;
+    let (gateway, gateway_stats) = start_gateway(jmux_server, 1000);
     let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000003?token=jmux")
         .await
         .unwrap();
@@ -181,7 +192,7 @@ async fn endpoint_mapper_then_dynamic_port_over_one_websocket() {
     let driver = tokio::spawn(driver);
 
     // The endpoint mapper, as a browser would reach port 135.
-    let channel = mux.open(&format!("tcp://127.0.0.1:{}", server.port())).await.unwrap();
+    let channel = mux.open(&format!("tcp://{server}")).await.unwrap();
     let mut mapper = AsyncRpcClient::bind(channel, Binder::new(BindConfig::new(vec![epm::EPM])).unwrap(), None)
         .await
         .unwrap();
@@ -189,7 +200,7 @@ async fn endpoint_mapper_then_dynamic_port_over_one_websocket() {
     assert_eq!(port, server.port());
 
     // The dynamic port, on a second channel of the same WebSocket, while the first is still open.
-    let channel = mux.open(&format!("tcp://127.0.0.1:{port}")).await.unwrap();
+    let channel = mux.open(&format!("tcp://{}:{port}", memory::HOST)).await.unwrap();
     let mut rpc = AsyncRpcClient::bind(channel, ntlm_binder(vec![ECHO]), None)
         .await
         .unwrap();
@@ -222,15 +233,15 @@ async fn rpc_over_http_on_two_channels() {
     let services = Services::new(vec![Arc::new(Echo)]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    let (server, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
-    let (jmux_server, stats) = start_jmux_server().await;
-    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let server = start_http(Server::new(services, config));
+    let (jmux_server, stats) = start_jmux_server();
+    let (gateway, _) = start_gateway(jmux_server, 1000);
     let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000004?token=http")
         .await
         .unwrap();
     let (mux, driver) = jmux::connect(socket);
     let driver = tokio::spawn(driver);
-    let destination = format!("tcp://127.0.0.1:{}", server.port());
+    let destination = format!("tcp://{server}");
     let out_channel = mux.open(&destination).await.unwrap();
     let in_channel = mux.open(&destination).await.unwrap();
     let stream = ironmsrpc_async::http::HttpStream::direct(out_channel, in_channel)
@@ -248,15 +259,15 @@ async fn rpc_over_http_on_two_channels() {
     driver.abort();
 }
 
-/// The same over two plain TCP connections, as a native client would.
+/// The same over two plain connections, as a native client would.
 #[tokio::test(flavor = "multi_thread")]
-async fn rpc_over_http_on_tcp() {
-    let (server, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), ConnectionConfig::new(Vec::new()))
-        .spawn_local_http()
-        .await
-        .unwrap();
-    let out_channel = Compat(TcpStream::connect(server).await.unwrap());
-    let in_channel = Compat(TcpStream::connect(server).await.unwrap());
+async fn rpc_over_http_on_two_connections() {
+    let server = start_http(Server::new(
+        Services::new(vec![Arc::new(Echo)]),
+        ConnectionConfig::new(Vec::new()),
+    ));
+    let out_channel = Compat(memory::connect(server).unwrap());
+    let in_channel = Compat(memory::connect(server).unwrap());
     let stream = ironmsrpc_async::http::HttpStream::direct(out_channel, in_channel)
         .await
         .unwrap();
@@ -269,7 +280,7 @@ async fn rpc_over_http_on_tcp() {
 }
 
 /// RPC over HTTP through an RPC proxy (the test server's), NTLM to the proxy on each connection, then a sealed
-/// bind: over two TCP connections and over two JMUX channels of one gateway WebSocket. Enough data both ways for
+/// bind: over two plain connections and over two JMUX channels of one gateway WebSocket. Enough data both ways for
 /// flow control acknowledgments, and a refused password.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_http_through_a_proxy() {
@@ -280,10 +291,8 @@ async fn rpc_over_http_through_a_proxy() {
     let config =
         ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(SspiAuthenticator::new("TESTSERVER", user())));
     let channels = RpcProxyChannels::with_authenticator(Arc::new(SspiAuthenticator::new("PROXY", user())));
-    let (proxy, _task) = Server::new(Services::new(vec![Arc::new(Echo)]), config)
-        .spawn_local_rpc_proxy(channels)
-        .await
-        .unwrap();
+    let server = Server::new(Services::new(vec![Arc::new(Echo)]), config);
+    let proxy = memory::serve(move |stream| forward(stream, server.connect_rpc_proxy_in_memory(&channels)));
     let auth = |password: &'static str| ProxyAuth {
         scheme: String::from("NTLM"),
         make: Box::new(move || {
@@ -297,8 +306,8 @@ async fn rpc_over_http_through_a_proxy() {
     let options = ProxyOptions::new("proxy.example.com", "server.example.com", 593);
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 247) as u8).collect();
 
-    let out_channel = Compat(TcpStream::connect(proxy).await.unwrap());
-    let in_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let out_channel = Compat(memory::connect(proxy).unwrap());
+    let in_channel = Compat(memory::connect(proxy).unwrap());
     let stream = HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("Passw0rd!")))
         .await
         .expect("virtual connection through the proxy");
@@ -310,14 +319,14 @@ async fn rpc_over_http_through_a_proxy() {
     }
     rpc.close().await.unwrap();
 
-    let (jmux_server, stats) = start_jmux_server().await;
-    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let (jmux_server, stats) = start_jmux_server();
+    let (gateway, _) = start_gateway(jmux_server, 1000);
     let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000005?token=proxy")
         .await
         .unwrap();
     let (mux, driver) = jmux::connect(socket);
     let driver = tokio::spawn(driver);
-    let destination = format!("tcp://127.0.0.1:{}", proxy.port());
+    let destination = format!("tcp://{proxy}");
     let out_channel = mux.open(&destination).await.unwrap();
     let in_channel = mux.open(&destination).await.unwrap();
     let stream = HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("Passw0rd!")))
@@ -332,8 +341,8 @@ async fn rpc_over_http_through_a_proxy() {
     driver.abort();
 
     // A wrong password: the proxy refuses the connection.
-    let out_channel = Compat(TcpStream::connect(proxy).await.unwrap());
-    let in_channel = Compat(TcpStream::connect(proxy).await.unwrap());
+    let out_channel = Compat(memory::connect(proxy).unwrap());
+    let in_channel = Compat(memory::connect(proxy).unwrap());
     let error = match HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth("wrong"))).await {
         Ok(_) => panic!("the proxy took a wrong password"),
         Err(error) => error,
@@ -341,7 +350,7 @@ async fn rpc_over_http_through_a_proxy() {
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
 }
 
-/// Sealed calls whose stubs need padding, over a TCP stream and over a JMUX channel, as Devolutions Gateway's
+/// Sealed calls whose stubs need padding, over a plain stream and over a JMUX channel, as Devolutions Gateway's
 /// `msrpc_calls_over_a_jmux_channel` makes them ("over JMUX", 9 octets, as the first call of the association).
 /// The auth padding to 16 octets never reaches the service. The first request carries a verification trailer
 /// (header signing offer, presentation context), aligned to 4 octets ([MS-RPCE] 2.2.2.13): the service sees the
@@ -375,20 +384,20 @@ async fn sealed_calls_and_their_padding() {
         rpc.close().await.unwrap();
     }
 
-    let address = start_server().await;
+    let address = start_server();
     for trailer in [true, false] {
-        check(Compat(TcpStream::connect(address).await.unwrap()), trailer, "tcp").await;
+        check(Compat(memory::connect(address).unwrap()), trailer, "stream").await;
     }
 
-    let (jmux_server, _) = start_jmux_server().await;
-    let (gateway, _) = start_gateway(jmux_server, 1000).await;
+    let (jmux_server, _) = start_jmux_server();
+    let (gateway, _) = start_gateway(jmux_server, 1000);
     let socket = WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000006?token=pad")
         .await
         .unwrap();
     let (mux, driver) = jmux::connect(socket);
     let driver = tokio::spawn(driver);
     for trailer in [true, false] {
-        let channel = mux.open(&format!("tcp://127.0.0.1:{}", address.port())).await.unwrap();
+        let channel = mux.open(&format!("tcp://{address}")).await.unwrap();
         check(channel, trailer, "jmux").await;
     }
     driver.abort();

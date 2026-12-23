@@ -31,12 +31,16 @@ internal sealed class SmbPipes : IDisposable
                 [Name] = AsyncPipe.Create((end, token) => ServeAsync(serve, end, token)),
             },
         });
-        Port = TestServer.Listen(listener => _server.ListenAsync(listener, _stop.Token));
+        Connector = new MemoryConnector(stream => _server.ServeAsync(stream, cancellationToken: _stop.Token));
     }
 
-    public int Port { get; }
+    /// <summary>Connects in memory.</summary>
+    public MemoryConnector Connector { get; }
 
-    public SmbClientOptions ClientOptions => new() { Host = "127.0.0.1", Port = Port };
+    public SmbClientOptions ClientOptions => new() { Connector = Connector };
+
+    /// <summary>Starts to listen on a TCP port of this machine, for a client in another process.</summary>
+    public int Listen() => TestServer.Listen(listener => _server.ListenAsync(listener, _stop.Token));
 
     /// <summary>Opens a session and connects to the share of the pipes.</summary>
     public async Task<SmbTree> ConnectAsync(NetworkCredential account)

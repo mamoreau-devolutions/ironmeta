@@ -163,7 +163,10 @@ async fn member_server_over_a_named_pipe() {
         .unwrap()
         .spawn();
 
-    let client = smb::Client::connect(server.local_addr(), "localhost", smb::ClientConfig::default())
+    // In memory: nobody connects to the listener of the server.
+    let (stream, served) = tokio::io::duplex(64 * 1024);
+    server.serve_stream(served, None);
+    let client = smb::Client::connect_stream(stream, "localhost", smb::ClientConfig::default())
         .await
         .unwrap();
     let mut credentials = smb::Credentials::new("alice", "Passw0rd!").with_package(smb::connector::SspiPackage::Ntlm);

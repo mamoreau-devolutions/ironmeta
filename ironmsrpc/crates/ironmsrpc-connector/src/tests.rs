@@ -994,6 +994,7 @@ fn abandoned_calls() {
 }
 
 /// The length of a KDC's reply comes before anything is authenticated: 4 GiB used to be allocated for it.
+/// On TCP, as `KdcClient` opens its connections itself.
 #[test]
 fn a_kdc_reply_has_a_limit() {
     use std::io::{Read as _, Write as _};

@@ -93,8 +93,10 @@ async fn start_server() -> ironsmb_server::ServerHandle {
     server.spawn()
 }
 
-async fn ipc(address: std::net::SocketAddr) -> smb::Tree {
-    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+/// An SMB session in memory with `server`, whose own listener nobody connects to.
+async fn ipc(server: &ironsmb_server::ServerHandle) -> smb::Tree {
+    let (stream, served) = tokio::io::duplex(64 * 1024);
+    server.serve_stream(served, None);
     let (client, driver) = smb::Client::connect(Compat(stream), "localhost", smb::ClientConfig::default())
         .await
         .unwrap();
@@ -142,7 +144,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_a_named_pipe() {
     let server = start_server().await;
-    let ipc = ipc(server.local_addr()).await;
+    let ipc = ipc(&server).await;
 
     // No RPC security: the SMB session authenticated the client.
     let binder = Binder::new(BindConfig::new(vec![ECHO]).with_ndr64(false)).unwrap();

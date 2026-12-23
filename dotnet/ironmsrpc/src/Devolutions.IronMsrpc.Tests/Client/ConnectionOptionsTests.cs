@@ -51,7 +51,7 @@ public class ConnectionOptionsTests
         Assert.DoesNotContain(Secret, http.ToString());
     }
 
-    /// <summary>Over TCP, with the credential of each connection.</summary>
+    /// <summary>With the credential of each connection.</summary>
     [Fact]
     public async Task ACredentialForEachConnection()
     {
@@ -62,13 +62,12 @@ public class ConnectionOptionsTests
                 Accounts = [EchoService.Alice, bob],
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
             });
-        var port = TestServer.Listen(listener => server.ListenAsync(listener));
-        var connector = new QueueConnector([EchoService.Alice, bob]);
+        var connector = new QueueConnector(MemoryConnector.To(server), [EchoService.Alice, bob]);
         var options = new RpcConnectionOptions { Package = SecurityPackage.Ntlm, Connector = connector };
         foreach (var name in new[] { @"EXAMPLE\alice", @"EXAMPLE\bob", "" })
         {
             await using var client = await RpcConnection
-                .ConnectAsync("127.0.0.1", port, EchoService.First, options).WaitAsync(EchoService.Limit);
+                .ConnectAsync("server", 49999, EchoService.First, options).WaitAsync(EchoService.Limit);
             var answer = await client.CallAsync(EchoService.First, EchoService.WhoAmI, default);
             Assert.Equal(name, Encoding.UTF8.GetString(answer.ToArray()), ignoreCase: true);
         }
@@ -84,19 +83,19 @@ public class ConnectionOptionsTests
     public async Task TheEndpointMapperGetsTheCredentialOfTheConnection(bool hasCredential)
     {
         var mapped = new IPEndPoint(IPAddress.Loopback, 49999);
-        var mapper = TestServer.Listen(listener => new RpcServer(
+        var mapper = MemoryConnector.To(new RpcServer(
             [new EndpointMapper().Add(EchoService.First, mapped)], new RpcServerOptions
             {
                 Accounts = [EchoService.Alice],
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
                 MinimumAuthLevel = hasCredential ? AuthLevel.Connect : AuthLevel.None,
-            }).ListenAsync(listener));
+            }));
         var ports = new List<int>();
         var connector = new RedirectingConnector(async (port, token) =>
         {
             ports.Add(port);
             return port == Epm.Port
-                ? await TcpStreamConnector.Instance.ConnectAsync("127.0.0.1", mapper, token) with
+                ? await mapper.ConnectAsync("server", port, token) with
                 {
                     Credential = hasCredential ? EchoService.Alice : null,
                 }
@@ -109,11 +108,13 @@ public class ConnectionOptionsTests
             Connector = connector,
         };
         await Assert.ThrowsAsync<IOException>(
-            () => RpcConnection.ConnectAsync("127.0.0.1", EchoService.First, options).WaitAsync(EchoService.Limit));
+            () => RpcConnection.ConnectAsync("server", EchoService.First, options).WaitAsync(EchoService.Limit));
         Assert.Equal([Epm.Port, mapped.Port], ports);
     }
 
-    /// <summary>The endpoint mapper of this machine, as the user who runs the tests.</summary>
+    /// <summary>
+    /// The endpoint mapper of this machine, as the user who runs the tests: over TCP, since it is a service of Windows.
+    /// </summary>
     [SkippableFact]
     public async Task TheCurrentUser()
     {
@@ -132,12 +133,13 @@ public class ConnectionOptionsTests
             await connect(port, cancellationToken);
     }
 
-    private sealed class QueueConnector(IEnumerable<NetworkCredential> credentials) : IStreamConnector
+    private sealed class QueueConnector(IStreamConnector inner, IEnumerable<NetworkCredential> credentials)
+        : IStreamConnector
     {
         private readonly Queue<NetworkCredential> _credentials = new(credentials);
 
         public async ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken) =>
-            await TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken) with
+            await inner.ConnectAsync(host, port, cancellationToken) with
             {
                 Credential = _credentials.TryDequeue(out var credential) ? credential : null,
             };

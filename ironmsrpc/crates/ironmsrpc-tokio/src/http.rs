@@ -37,6 +37,7 @@ use crate::flow::{SendWindow, acknowledge_sent, read_acks, receive_window};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::dcom::new_cid;
 pub use crate::http_auth::{
@@ -254,9 +255,53 @@ struct Recycler {
     /// The writer's IN channel recycling, waiting for IN_R1/A4 or IN_R2/A4 on the OUT channel.
     /// The IN channel's new receive window goes with it.
     in_a4: StdMutex<Option<oneshot::Sender<Option<u32>>>>,
+    /// Since when the reader waits for a PDU; `None` while nobody receives.
+    receiving_since: StdMutex<Option<Instant>>,
+}
+
+/// The reader waits for a PDU until this is dropped.
+struct Receiving(Option<Arc<Recycler>>);
+
+impl Receiving {
+    fn new(recycler: Option<Arc<Recycler>>) -> Self {
+        if let Some(recycler) = &recycler {
+            recycler.set_receiving(Some(Instant::now()));
+        }
+        Self(recycler)
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        if let Some(recycler) = &self.0 {
+            recycler.set_receiving(None);
+        }
+    }
 }
 
 impl Recycler {
+    fn set_receiving(&self, since: Option<Instant>) {
+        *self.receiving_since.lock().unwrap_or_else(PoisonError::into_inner) = since;
+    }
+
+    /// Waits for IN_R1/A4, which the reader takes from the OUT channel. The time during which nobody receives does not
+    /// count: the answer may have come, behind a response that its caller takes its time with.
+    async fn in_answer(&self, mut answer: oneshot::Receiver<Option<u32>>) -> Result<Option<u32>> {
+        let limit = self.options.recycle_timeout;
+        let start = Instant::now();
+        let mut deadline = start + limit;
+        loop {
+            if let Ok(answer) = tokio::time::timeout_at(deadline, &mut answer).await {
+                return answer.map_err(|_| Error::protocol("the OUT channel ended during the IN channel recycling"));
+            }
+            let since = *self.receiving_since.lock().unwrap_or_else(PoisonError::into_inner);
+            deadline = since.map_or_else(Instant::now, |since| since.max(start)) + limit;
+            if deadline <= Instant::now() {
+                return Err(Error::protocol("the proxy did not answer the IN channel recycling"));
+            }
+        }
+    }
+
     /// Opens a connection to the proxy and authenticates it, within the recycling time-out: a connection that
     /// never completes (a dropped SYN, a proxy that does not answer the authentication) fails the recycling.
     async fn open(&self, method: &str) -> Result<Box<dyn ProxyStream>> {
@@ -521,6 +566,7 @@ impl HttpTransport {
                 options: options.clone(),
                 connection,
                 in_a4: StdMutex::new(None),
+                receiving_since: StdMutex::new(None),
             })
         });
         let in_recycling = recycler.clone().map(|recycler| {
@@ -555,18 +601,36 @@ impl HttpTransport {
 
     /// RPC over HTTP v2 directly to the server's `ncacn_http` endpoint, such as port 593.
     pub async fn direct(host: &str, port: u16) -> Result<Self> {
+        let out_channel = TcpStream::connect((host, port)).await?;
+        out_channel.set_nodelay(true)?;
+        let in_channel = TcpStream::connect((host, port)).await?;
+        in_channel.set_nodelay(true)?;
+        let client = in_channel.local_addr().ok().map(|a| a.ip());
+        Self::open_direct(in_channel, out_channel, client).await
+    }
+
+    /// Like [`direct`](Self::direct), on two connections to that endpoint that the caller opened: through a tunnel or,
+    /// in tests, in memory.
+    pub async fn direct_on<I, O>(in_channel: I, out_channel: O) -> Result<Self>
+    where
+        I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        O: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::open_direct(in_channel, out_channel, None).await
+    }
+
+    /// `client` is the address that the server is told, if it is known.
+    async fn open_direct<I, O>(in_channel: I, out_channel: O, client: Option<IpAddr>) -> Result<Self>
+    where
+        I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        O: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         let connection = new_cid();
         let in_cookie = new_cid();
         let out_cookie = new_cid();
-        let out_stream = TcpStream::connect((host, port)).await?;
-        out_stream.set_nodelay(true)?;
-        let in_stream = TcpStream::connect((host, port)).await?;
-        in_stream.set_nodelay(true)?;
-        let client = in_stream
-            .local_addr()
-            .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
-        let (mut out_read, mut out_write) = out_stream.into_split();
-        let (mut in_read, mut in_write) = in_stream.into_split();
+        let client = client.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let (mut out_read, mut out_write) = tokio::io::split(out_channel);
+        let (mut in_read, mut in_write) = tokio::io::split(in_channel);
         read_legacy_response(&mut out_read).await?;
         read_legacy_response(&mut in_read).await?;
 
@@ -599,7 +663,7 @@ impl HttpTransport {
             in_cookie,
             receive_window(&b3).unwrap_or(RECEIVE_WINDOW),
         ));
-        tokio::spawn(read_acks(Box::new(in_read), Arc::clone(&in_window)));
+        let reading = AbortOnDrop(tokio::spawn(read_acks(Box::new(in_read), Arc::clone(&in_window))));
         Ok(Self {
             reader: HttpReader {
                 out: Box::new(out_read),
@@ -617,7 +681,7 @@ impl HttpTransport {
                     writer: Box::new(in_write),
                     remaining: None,
                     deferred_ack: None,
-                    readings: Vec::new(),
+                    readings: vec![reading],
                 })),
                 in_window,
                 in_recycling: None,
@@ -664,7 +728,9 @@ struct InRecycling {
     recycler: Arc<Recycler>,
     in_channel: SharedIn,
     in_window: Arc<SendWindow>,
-    /// The channel's cookie. Locked for a whole recycling, and while the writer sends an RPC PDU.
+    /// The channel's cookie. Locked for a whole recycling, and from the room that an RPC PDU takes in the window to its
+    /// writing. Not while the writer waits for room: the proxy may be waiting itself for an acknowledgment that only the
+    /// successor of a channel that is used up can carry.
     in_cookie: Mutex<Uuid>,
     /// The reader asked for a recycling that has not begun.
     started: AtomicBool,
@@ -871,6 +937,7 @@ impl HttpReader {
 
 impl TransportReader for HttpReader {
     async fn receive(&mut self) -> Result<Vec<u8>> {
+        let _receiving = Receiving::new(self.recycler.clone());
         let recycling = self.in_recycling.clone();
         let failure = async {
             match recycling {
@@ -884,14 +951,31 @@ impl TransportReader for HttpReader {
             error = failure => Err(error),
         };
         if received.is_err() {
-            // The acknowledgments of the IN channel come on the OUT channel, which this reader no longer reads.
-            self.in_window.close();
+            self.end();
         }
         received
     }
 }
 
+/// The recycling of the IN channel does not go on without a reader.
+impl Drop for HttpReader {
+    fn drop(&mut self) {
+        if self.recycler.is_some() {
+            self.end();
+        }
+    }
+}
+
 impl HttpReader {
+    /// The OUT channel is no longer read, and the acknowledgments of the IN channel and the answers to its recycling
+    /// come there: who waits for one fails.
+    fn end(&self) {
+        self.in_window.close();
+        if let Some(recycler) = &self.recycler {
+            recycler.in_a4.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+
     async fn receive_pdu(&mut self) -> Result<Vec<u8>> {
         loop {
             // While the OUT channel recycles, the proxy owes the next step: bounded, as the IN channel's is.
@@ -984,14 +1068,16 @@ impl InRecycling {
         request.extend_from_slice(&a1);
         let (answered, answer) = oneshot::channel();
         *recycler.in_a4.lock().unwrap_or_else(PoisonError::into_inner) = Some(answered);
+        if self.in_window.is_closed() {
+            return Err(Error::protocol(
+                "the OUT channel ended: the IN channel cannot be recycled",
+            ));
+        }
         tracing::debug!(%successor, "recycling the IN channel");
         write.write_all(&request).await?;
         write.flush().await?;
         let reading = AbortOnDrop(tokio::spawn(drain(Box::new(read))));
-        let window = tokio::time::timeout(recycler.options.recycle_timeout, answer)
-            .await
-            .map_err(|_| Error::protocol("the proxy did not answer the IN channel recycling"))?
-            .map_err(|_| Error::protocol("the OUT channel ended during the IN channel recycling"))?;
+        let window = recycler.in_answer(answer).await?;
         let mut in_channel = self.in_channel.lock().await;
         in_channel.write(&RtsPdu::in_r1_a5(successor).encode()).await?;
         // The predecessor's connection closes once the proxy closes it (its reading half is drained).
@@ -1014,18 +1100,24 @@ impl InRecycling {
 
 impl TransportWriter for HttpWriter {
     async fn send(&mut self, pdu: &[u8]) -> Result<()> {
-        let mut in_cookie = match &self.in_recycling {
-            Some(recycling) => Some((recycling, recycling.in_cookie.lock().await)),
-            None => None,
-        };
-        if let Some((recycling, in_cookie)) = &mut in_cookie
-            && recycling.is_due((pdu.len() as u64).saturating_add(IN_RESERVE)).await
-        {
-            recycling.recycle(in_cookie).await?;
+        let deadline = SendWindow::deadline();
+        loop {
+            let mut in_cookie = match &self.in_recycling {
+                Some(recycling) => Some((recycling, recycling.in_cookie.lock().await)),
+                None => None,
+            };
+            if let Some((recycling, in_cookie)) = &mut in_cookie
+                && recycling.is_due((pdu.len() as u64).saturating_add(IN_RESERVE)).await
+            {
+                recycling.recycle(in_cookie).await?;
+            }
+            // RPC PDUs only: RTS PDUs are not flow controlled.
+            let Some(changed) = self.in_window.try_reserve(pdu.len(), deadline)? else {
+                return self.in_channel.lock().await.write(pdu).await;
+            };
+            drop(in_cookie);
+            changed.await;
         }
-        // RPC PDUs only: RTS PDUs are not flow controlled.
-        self.in_window.reserve(pdu.len()).await?;
-        self.in_channel.lock().await.write(pdu).await
     }
 
     async fn close(self) -> Result<()> {
@@ -1035,8 +1127,16 @@ impl TransportWriter for HttpWriter {
 
 /// RPC over HTTP v1 straight to the server's `ncacn_http` endpoint: plain RPC after the legacy server response.
 pub async fn connect_v1(host: &str, port: u16) -> Result<TcpTransport> {
-    let mut stream = TcpStream::connect((host, port)).await?;
+    let stream = TcpStream::connect((host, port)).await?;
     stream.set_nodelay(true)?;
+    open_v1(stream).await
+}
+
+/// [`connect_v1`] on a connection that is open.
+pub(crate) async fn open_v1<S>(mut stream: S) -> Result<StreamTransport<S>>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
     read_legacy_response(&mut stream).await?;
     Ok(StreamTransport::new(stream))
 }
@@ -1178,5 +1278,181 @@ mod tests {
             assert_eq!(reader.receive().await.unwrap(), data_pdu(1000));
         }
         proxy.await.unwrap();
+    }
+
+    type ProxyEnd = BufReader<tokio::io::DuplexStream>;
+
+    /// Connections in memory to a proxy that the test plays.
+    struct Scripted(tokio::sync::mpsc::UnboundedSender<ProxyEnd>);
+
+    impl ProxyConnector for Scripted {
+        fn connect(&self) -> ProxyConnecting<'_> {
+            let (client, proxy) = tokio::io::duplex(1 << 20);
+            self.0.send(BufReader::new(proxy)).unwrap();
+            Box::pin(async move { Ok(ProxyConnection::new(client)) })
+        }
+    }
+
+    /// A virtual connection whose IN channel, of 128 KiB, has carried 125 000 bytes in PDUs: a little more is left
+    /// than what it keeps for itself. The time-out of a recycling is one second.
+    struct NearlyUsedUp {
+        reader: HttpReader,
+        /// Taken by a test that sends on a task of its own.
+        writer: Option<HttpWriter>,
+        in_channel: ProxyEnd,
+        out_channel: ProxyEnd,
+        connections: tokio::sync::mpsc::UnboundedReceiver<ProxyEnd>,
+    }
+
+    impl NearlyUsedUp {
+        /// The proxy acknowledges the first `acknowledged` PDUs of 5000 bytes.
+        async fn new(acknowledged: u32) -> Self {
+            let (accepted, mut connections) = tokio::sync::mpsc::unbounded_channel();
+            let mut options = ProxyOptions::new("proxy", "server", 593);
+            options.channel_lifetime = MIN_CHANNEL_LIFETIME;
+            options.recycle_timeout = Duration::from_secs(1);
+            let proxy = async {
+                let mut out_channel = connections.recv().await.unwrap();
+                read_request(&mut out_channel).await;
+                read_pdu(&mut out_channel).await.unwrap();
+                let mut in_channel = connections.recv().await.unwrap();
+                read_request(&mut in_channel).await;
+                let b1 = RtsPdu::decode(&read_pdu(&mut in_channel).await.unwrap()).unwrap();
+                let mut response = b"HTTP/1.1 200 Success\r\nContent-Length: 1073741824\r\n\r\n".to_vec();
+                let timeout = RtsCommand::ConnectionTimeout(120_000);
+                response.extend_from_slice(&RtsPdu::new(rts::flags::NONE, vec![timeout.clone()]).encode());
+                let c2 = vec![RtsCommand::Version(1), RtsCommand::ReceiveWindowSize(0x1_0000), timeout];
+                response.extend_from_slice(&RtsPdu::new(rts::flags::NONE, c2).encode());
+                out_channel.write_all(&response).await.unwrap();
+                (in_channel, out_channel, crate::flow::channel_cookie(&b1).unwrap())
+            };
+            let opening = HttpTransport::connect_proxy(Arc::new(Scripted(accepted)), &options);
+            let (transport, (mut in_channel, mut out_channel, channel_cookie)) = tokio::join!(opening, proxy);
+            let (mut reader, mut writer) = transport.unwrap().split();
+            for sent in 1..=25 {
+                writer.send(&data_pdu(5000)).await.unwrap();
+                read_pdu(&mut in_channel).await.unwrap();
+                if sent <= acknowledged {
+                    let ack = FlowControlAck {
+                        bytes_received: sent * 5000,
+                        available_window: 0x1_0000,
+                        channel_cookie,
+                    };
+                    out_channel
+                        .write_all(&RtsPdu::flow_control_ack(ack).encode())
+                        .await
+                        .unwrap();
+                    // The reader takes the acknowledgment on its way to a PDU.
+                    out_channel.write_all(&data_pdu(24)).await.unwrap();
+                    reader.receive().await.unwrap();
+                }
+            }
+            Self {
+                reader,
+                writer: Some(writer),
+                in_channel,
+                out_channel,
+                connections,
+            }
+        }
+
+        /// Responses, until their acknowledgments have used the IN channel up; then takes its successor, up to
+        /// IN_R1/A4 and a last response, which are not received.
+        async fn download(&mut self) -> ProxyEnd {
+            let mut successor = loop {
+                for _ in 0..7 {
+                    self.out_channel.write_all(&data_pdu(5000)).await.unwrap();
+                    self.reader.receive().await.unwrap();
+                }
+                tokio::select! {
+                    acknowledgment = read_pdu(&mut self.in_channel) => assert!(is_acknowledgment(&acknowledgment.unwrap())),
+                    successor = self.connections.recv() => break successor.unwrap(),
+                }
+            };
+            read_request(&mut successor).await;
+            let a1 = RtsPdu::decode(&read_pdu(&mut successor).await.unwrap()).unwrap();
+            assert_ne!(a1.flags & rts::flags::RECYCLE_CHANNEL, 0);
+            self.out_channel
+                .write_all(&RtsPdu::in_r1_a4(1, 0x1_0000, 120_000).encode())
+                .await
+                .unwrap();
+            self.out_channel.write_all(&data_pdu(24)).await.unwrap();
+            successor
+        }
+    }
+
+    fn is_acknowledgment(pdu: &[u8]) -> bool {
+        let is_ack = |command: &RtsCommand| matches!(command, RtsCommand::FlowControlAck(_));
+        RtsPdu::is_rts(pdu) && RtsPdu::decode(pdu).unwrap().commands.iter().any(is_ack)
+    }
+
+    /// The acknowledgments use the IN channel up while a sender waits for room in the window of the proxy, which takes
+    /// nothing before the client acknowledged the response. The recycling used to wait for the sender, for 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_that_waits_for_room_lets_the_in_channel_recycle() {
+        let mut proxied = NearlyUsedUp::new(12).await;
+        // The window has room for 536 bytes, and the channel for this PDU and its reserve.
+        let mut writer = proxied.writer.take().unwrap();
+        let sending = tokio::spawn(async move { writer.send(&data_pdu(1000)).await });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!sending.is_finished());
+        let recycled = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut successor = proxied.download().await;
+            proxied.reader.receive().await.unwrap();
+            assert!(is_acknowledgment(&read_pdu(&mut successor).await.unwrap()));
+            assert_eq!(read_pdu(&mut successor).await.unwrap(), data_pdu(1000));
+            sending.await.unwrap().unwrap();
+        });
+        recycled.await.expect("the recycling waits for the sender");
+    }
+
+    /// A caller that takes its time with a response stops receiving, also while the IN channel recycles: the answer of
+    /// the proxy waits for it. The virtual connection used to fail after the time-out of the recycling.
+    #[tokio::test(start_paused = true)]
+    async fn a_recycling_waits_for_a_caller_that_does_not_receive() {
+        let mut proxied = NearlyUsedUp::new(25).await;
+        let mut successor = proxied.download().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(proxied.reader.receive().await.unwrap(), data_pdu(24));
+        assert!(is_acknowledgment(&read_pdu(&mut successor).await.unwrap()));
+        proxied.writer.as_mut().unwrap().send(&data_pdu(24)).await.unwrap();
+        assert_eq!(read_pdu(&mut successor).await.unwrap(), data_pdu(24));
+    }
+
+    /// Nobody will take the answer once the reader is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_recycling_ends_with_the_reader() {
+        let mut proxied = NearlyUsedUp::new(25).await;
+        let mut writer = proxied.writer.take().unwrap();
+        let sending = tokio::spawn(async move { writer.send(&data_pdu(5000)).await });
+        let _successor = proxied.connections.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!sending.is_finished());
+        drop(proxied.reader);
+        let sent = tokio::time::timeout(Duration::from_millis(500), sending).await;
+        assert!(sent.expect("the sender still waits").unwrap().is_err());
+    }
+
+    /// While a caller receives, the proxy has to answer in time.
+    #[tokio::test(start_paused = true)]
+    async fn a_recycling_that_the_proxy_does_not_answer_fails() {
+        let mut proxied = NearlyUsedUp::new(25).await;
+        let successor = async {
+            for _ in 0..7 * 100 {
+                proxied.out_channel.write_all(&data_pdu(5000)).await.unwrap();
+            }
+            let successor = proxied.connections.recv().await.unwrap();
+            core::future::pending::<()>().await;
+            drop(successor);
+        };
+        let received = async { while proxied.reader.receive().await.is_ok() {} };
+        let ended = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                () = successor => {}
+                () = received => {}
+            }
+        });
+        ended.await.expect("the reader still waits");
+        assert!(proxied.writer.as_mut().unwrap().send(&data_pdu(24)).await.is_err());
     }
 }

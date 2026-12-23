@@ -78,6 +78,19 @@ impl Server {
         StreamTransport::new(client)
     }
 
+    /// Like [`connect_in_memory`](Self::connect_in_memory), one connection to the `ncacn_http` endpoint that
+    /// [`serve_http`](Self::serve_http) runs. The connections of a virtual connection share `channels`.
+    pub fn connect_http_in_memory(&self, channels: &HttpChannels) -> DuplexStream {
+        let (client, stream) = tokio::io::duplex(IN_MEMORY_BUFFER);
+        let (server, channels) = (self.clone(), channels.clone());
+        tokio::spawn(async move {
+            if let Err(error) = server.serve_channel(stream, &channels).await {
+                tracing::debug!(%error, "in-memory ncacn_http connection ended");
+            }
+        });
+        client
+    }
+
     /// Like [`connect_in_memory`](Self::connect_in_memory), one HTTP connection to the RPC over HTTP proxy that
     /// [`serve_rpc_proxy`](Self::serve_rpc_proxy) runs. The connections of a virtual connection share `channels`.
     pub fn connect_rpc_proxy_in_memory(&self, channels: &RpcProxyChannels) -> DuplexStream {
@@ -128,15 +141,21 @@ impl Server {
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
-                let result = match channels.offer(tcp).await {
-                    Ok(Some(transport)) => server.serve(transport).await,
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(transport_error(error)),
-                };
-                if let Err(error) = result {
+                if let Err(error) = server.serve_channel(tcp, &channels).await {
                     tracing::debug!(%peer, %error, "ncacn_http connection ended");
                 }
             });
+        }
+    }
+
+    /// Takes one `ncacn_http` connection, and serves the virtual connection that it completes.
+    async fn serve_channel<S>(&self, stream: S, channels: &HttpChannels) -> ServerResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        match channels.offer(stream).await.map_err(transport_error)? {
+            Some(transport) => self.serve(transport).await,
+            None => Ok(()),
         }
     }
 

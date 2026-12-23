@@ -1,4 +1,4 @@
-//! The runtime-agnostic client against the test server of ironmsrpc-server: directly over TCP, and through an
+//! The runtime-agnostic client against the test server of ironmsrpc-server: directly, and through an
 //! in-process stand-in for Devolutions Gateway's `/jet/fwd/tcp` WebSocket route, as a browser client goes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -12,14 +12,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use common::{Compat, WsClient, start_gateway};
+use common::{Compat, WsClient, memory, start_gateway};
 use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
 use ironmsrpc_async::{AsyncRpcClient, Error, epm};
 use ironmsrpc_core::Uuid;
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, SyntaxId, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use tokio::net::TcpStream;
 
 const ECHO: SyntaxId = SyntaxId::new(Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]), 1, 0);
 const OTHER: SyntaxId = SyntaxId::new(Uuid::new(0x8765_4321, 0x0FED, 0xCBA9, [8, 7, 6, 5, 4, 3, 2, 1]), 2, 0);
@@ -79,12 +78,12 @@ impl Service for Echo {
     }
 }
 
-async fn start_server() -> SocketAddr {
+fn start_server() -> SocketAddr {
     let mapper = EndpointMapper::new().with_endpoint(ECHO, Endpoint::Tcp(Ipv4Addr::LOCALHOST, 4242));
     let services = Services::new(vec![Arc::new(mapper), Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
     let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
-    Server::new(services, config).spawn_local().await.unwrap().0
+    memory::start(Server::new(services, config))
 }
 
 fn binder(level: AuthLevel, interfaces: Vec<SyntaxId>) -> Binder {
@@ -196,16 +195,16 @@ where
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn over_tcp() {
-    let server = start_server().await;
-    exercise(async || Compat(TcpStream::connect(server).await.unwrap())).await;
+async fn over_a_byte_stream() {
+    let server = start_server();
+    exercise(async || Compat(memory::connect(server).unwrap())).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn through_a_gateway_websocket() {
-    let server = start_server().await;
+    let server = start_server();
     // Messages of 7 bytes towards the client: PDUs span many of them, headers included.
-    let (gateway, stats) = start_gateway(server, 7).await;
+    let (gateway, stats) = start_gateway(server, 7);
     exercise(async || {
         WsClient::connect(gateway, "/jet/fwd/tcp/00000000-0000-0000-0000-000000000001?token=test")
             .await

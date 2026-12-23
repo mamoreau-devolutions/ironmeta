@@ -1,6 +1,6 @@
 //! The ironmsrpc-tokio client against the test server: binds with and without authentication (NTLM, SPNEGO)
 //! at each level, fragmentation both ways, alter_context, the endpoint mapper, concurrent calls and failures,
-//! over TCP and RPC over HTTP.
+//! over a byte stream and RPC over HTTP, in memory but for the listeners.
 
 #![cfg(feature = "tokio")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -19,7 +19,7 @@ use ironmsrpc_pdu::verification::{CLIENT_SUPPORT_HEADER_SIGNING, Header2};
 use ironmsrpc_pdu::{AuthLevel, MIN_MAX_FRAG, NDR64, SyntaxId, VerificationTrailer, status};
 use ironmsrpc_server::epm::{Endpoint, EndpointMapper};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Service, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::http::RpcProxyChannels;
+use ironmsrpc_tokio::http::{HttpChannels, HttpTransport, RpcProxyChannels};
 use ironmsrpc_tokio::{Error, RpcClient, StreamTransport, epm, sspi_binder};
 use tokio::io::DuplexStream;
 
@@ -213,10 +213,7 @@ fn dropped(error: &std::io::Error) -> bool {
 
 /// Connects again when the machine dropped the connection. A loaded Windows machine was seen to drop every
 /// loopback connection for about 20 s (other processes' too): that says nothing of the code under test.
-async fn retry_dropped<T, Fut>(mut connect: impl FnMut() -> Fut) -> Result<T, Error>
-where
-    Fut: Future<Output = Result<T, Error>>,
-{
+async fn retry_dropped<T>(connect: impl AsyncFn() -> Result<T, Error>) -> Result<T, Error> {
     for _ in 0..2 {
         match connect().await {
             Err(Error::Io(error)) if dropped(&error) => tracing::warn!(%error, "connecting again"),
@@ -621,11 +618,11 @@ async fn minimum_authentication_level() {
 async fn rpc_over_http() {
     let services = Services::new(vec![Arc::new(Echo(ECHO)), Arc::new(Echo(OTHER))]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
-    let (address, _task) = Server::new(services, config).spawn_local_http().await.unwrap();
+    let server = Server::new(services, config);
     for level in [AuthLevel::NONE, AuthLevel::PKT_PRIVACY] {
-        let transport = retry_dropped(|| ironmsrpc_tokio::http::HttpTransport::direct("127.0.0.1", address.port()))
-            .await
-            .unwrap();
+        let channels = HttpChannels::new();
+        let connect = || server.connect_http_in_memory(&channels);
+        let transport = HttpTransport::direct_on(connect(), connect()).await.unwrap();
         let mut config = BindConfig::new(vec![ECHO, OTHER]).with_auth_level(level);
         config.max_xmit_frag = MIN_MAX_FRAG;
         config.max_recv_frag = MIN_MAX_FRAG;
@@ -650,17 +647,48 @@ async fn rpc_over_http() {
     }
 }
 
+/// The three listeners, on TCP as what they do is to accept connections.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listeners() {
+    async fn call<T: ironmsrpc_tokio::Transport>(transport: T) -> Result<(), Error> {
+        let rpc = RpcClient::bind(transport, Binder::new(BindConfig::new(vec![ECHO])).unwrap()).await?;
+        assert_eq!(rpc.call(&ECHO, OP_ECHO, None, b"hello").await?, b"hello");
+        rpc.close().await
+    }
+
+    let server = Server::new(
+        Services::new(vec![Arc::new(Echo(ECHO))]),
+        ConnectionConfig::new(Vec::new()),
+    );
+    let (tcp, _task) = server.clone().spawn_local().await.unwrap();
+    retry_dropped(async || call(ironmsrpc_tokio::TcpTransport::connect("127.0.0.1", tcp.port()).await?).await)
+        .await
+        .unwrap();
+    let (http, _task) = server.clone().spawn_local_http().await.unwrap();
+    retry_dropped(async || call(HttpTransport::direct("127.0.0.1", http.port()).await?).await)
+        .await
+        .unwrap();
+    let (proxy, _task) = server.spawn_local_rpc_proxy(RpcProxyChannels::new()).await.unwrap();
+    let connector = Arc::new(ironmsrpc_tokio::http::TcpProxyConnector::new("127.0.0.1", proxy.port()));
+    let options = ironmsrpc_tokio::http::ProxyOptions::new("127.0.0.1", "server.example.com", 593);
+    let through = async || {
+        let connector = Arc::clone(&connector) as Arc<dyn ironmsrpc_tokio::http::ProxyConnector>;
+        call(HttpTransport::connect_proxy(connector, &options).await?).await
+    };
+    retry_dropped(through).await.unwrap();
+}
+
 /// Two connections to the RPC proxy of `server`, then the virtual connection through it.
 async fn through_proxy(
     server: &Server,
     channels: &RpcProxyChannels,
     auth: Option<ironmsrpc_tokio::http::ProxyAuth>,
-) -> Result<ironmsrpc_tokio::http::HttpTransport, Error> {
+) -> Result<HttpTransport, Error> {
     let in_channel = server.connect_rpc_proxy_in_memory(channels);
     let out_channel = server.connect_rpc_proxy_in_memory(channels);
     let mut options = ironmsrpc_tokio::http::ProxyOptions::new("proxy.example.com", "server.example.com", 593);
     options.auth = auth;
-    ironmsrpc_tokio::http::HttpTransport::through_proxy(in_channel, out_channel, &options).await
+    HttpTransport::through_proxy(in_channel, out_channel, &options).await
 }
 
 /// Connects in memory to the RPC proxy of a server.
@@ -683,7 +711,7 @@ fn proxy_auth(package: AuthPackage, password: &str) -> ironmsrpc_tokio::http::Pr
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_over_http_through_a_proxy() {
-    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyOptions};
+    use ironmsrpc_tokio::http::{ChannelRecycling, ProxyOptions};
 
     let services = Services::new(vec![Arc::new(Echo(ECHO))]);
     let config = ConnectionConfig::new(Vec::new()).with_authenticator(authenticator());
@@ -770,7 +798,7 @@ async fn rpc_over_http_through_a_proxy() {
 /// connection used to fail when one response took more of them than the channel had left.
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_recycle_the_in_channel() {
-    use ironmsrpc_tokio::http::{HttpTransport, ProxyOptions};
+    use ironmsrpc_tokio::http::ProxyOptions;
 
     let channels = RpcProxyChannels::new();
     let server = Server::new(
@@ -807,7 +835,7 @@ async fn downloads_recycle_the_in_channel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_whose_in_channel_cannot_be_recycled() {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use ironmsrpc_tokio::http::{HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions};
+    use ironmsrpc_tokio::http::{ProxyConnecting, ProxyConnector, ProxyOptions};
 
     struct TwoOnly(InMemory, AtomicUsize);
 
@@ -946,7 +974,7 @@ async fn streaming_pipes() {
 async fn rpc_over_http_recycling_with_a_failed_connection() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use ironmsrpc_tokio::http::{ChannelRecycling, HttpTransport, ProxyConnecting, ProxyConnector, ProxyOptions};
+    use ironmsrpc_tokio::http::{ChannelRecycling, ProxyConnecting, ProxyConnector, ProxyOptions};
 
     #[derive(Debug, Clone, Copy)]
     enum Failure {
