@@ -5,6 +5,7 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::cim::Reference;
 use crate::error::{Error, Result};
 
 /// An XML element.
@@ -93,6 +94,19 @@ fn entity(name: &str) -> Option<char> {
 /// overflow the stack.
 pub const MAX_DEPTH: usize = 256;
 
+/// How deep endpoint references are accepted in the selectors of endpoint references: the key of an association can
+/// refer to another one. As the value of a selector is text, a reference there is read as an object path, and each
+/// level doubles the escapes of the paths below.
+pub const MAX_NESTED_REFERENCES: usize = 4;
+
+/// The longest object path of a reference in a selector, in octets.
+const MAX_NESTED_PATH: usize = 1024 * 1024;
+
+/// Whether an element named `name`, below the elements of `stack`, is the reference of a selector.
+fn is_nested_reference(stack: &[Element], name: &str) -> bool {
+    name == "EndpointReference" && stack.last().is_some_and(|parent| parent.name == "Selector")
+}
+
 /// Parses a document into its root element.
 pub fn parse(document: &str) -> Result<Element> {
     let mut reader = Reader::from_str(document);
@@ -104,7 +118,18 @@ pub fn parse(document: &str) -> Result<Element> {
                 if stack.len() >= MAX_DEPTH {
                     return Err(Error::Xml(format!("elements nested deeper than {MAX_DEPTH}")));
                 }
-                stack.push(start(&e)?);
+                let element = start(&e)?;
+                if is_nested_reference(&stack, &element.name) {
+                    let depth = (1..stack.len())
+                        .filter(|&i| is_nested_reference(&stack[..i], &stack[i].name))
+                        .count();
+                    if depth >= MAX_NESTED_REFERENCES {
+                        return Err(Error::Protocol(format!(
+                            "references nested deeper than {MAX_NESTED_REFERENCES}"
+                        )));
+                    }
+                }
+                stack.push(element);
             }
             Event::Empty(e) => {
                 let element = start(&e)?;
@@ -115,6 +140,14 @@ pub fn parse(document: &str) -> Result<Element> {
             }
             Event::End(_) => {
                 let element = stack.pop().ok_or_else(|| Error::Xml("unbalanced end tag".into()))?;
+                // The references within this one are checked already.
+                if is_nested_reference(&stack, &element.name)
+                    && Reference::from_element(&element).is_some_and(|r| r.to_path().len() > MAX_NESTED_PATH)
+                {
+                    return Err(Error::Protocol(format!(
+                        "a nested reference longer than {MAX_NESTED_PATH} octets"
+                    )));
+                }
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),
                     None => return Ok(element),

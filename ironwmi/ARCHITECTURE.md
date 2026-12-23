@@ -61,6 +61,8 @@ The encoding is a resolved object model, not a mirror of the wire layout:
 - `object`: `EncodingUnit`, `ObjectBlock` (flags, decoration, `Encoding::Class` / `Encoding::Instance`),
   `InstanceNoClass`. Embedded objects (object values, method signatures) recurse through
   `ObjectBlock::decode_embedded`, with a depth limit (`MAX_DEPTH`).
+- `budget`: heap references can share strings, arrays, qualifier sets and embedded objects, so what an object
+  decodes to is bounded (`MAX_DECODED_BYTES`), and so is what all the objects of a message do (`PageBudget`).
 - `class`: `ClassPart` (header, derivation list, qualifier set, PropertyLookupTable, NdTable, ValueTable,
   class heap), `Property`, `NdFlags`, and the methods part (`Method`, method heap).
 - `instance`: `InstancePart` (NdTable, values, instance qualifier set, per-property qualifier sets, instance
@@ -134,7 +136,8 @@ connections and TLS handshakes 30 s.
 `query_with_references` asks for `EnumerateObjectAndEPR` (DSP0226 8.7, [MS-WSMV] 3.1.4.1.17): WMI gives
 each instance's endpoint reference, also for projections and singletons, so object paths need no class
 definition. A reference-valued key comes as a nested endpoint reference (DSP0226 5.1.2.2); the selectors
-of `Reference` are text, so it is kept as the object path it names.
+of `Reference` are text, so it is kept as the object path it names (`xml::parse` refuses references nested
+deeper than 4 levels, as each doubles the escapes of the path).
 
 `identify` (no credentials, `WSMANIDENTIFY: unauthenticated`) and `WinRmClient::identify` send the DSP0226
 `Identify` request; WinRM answers the first with its stack version only, and the second with its OS

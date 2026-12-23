@@ -9,7 +9,7 @@
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, Uuid};
 use ironmsrpc_dcom::{MInterfacePointer, ObjRef, OrpcResponse, OrpcThis, orpc_request};
 use ironmsrpc_ndr::{AnsiString, NdrDecoder, WideString, ndr_struct, ndr_union};
-use ironwmi_wmio::{ClassPart, EncodingUnit, InstancePart, ReadCursor, WriteBuf};
+use ironwmi_wmio::{ClassPart, EncodingUnit, InstancePart, PageBudget, ReadCursor, WriteBuf};
 
 use crate::calls::class_object_from_interface;
 use crate::context::WbemContext;
@@ -274,6 +274,7 @@ impl RefreshedObject {
     pub fn instances(&self, class: &ClassPart) -> DecodeResult<Vec<InstancePart>> {
         const CTX: &str = "WBEM_REFRESHED_OBJECT";
         let blob = self.blob.as_deref().unwrap_or_default();
+        let _budget = PageBudget::new(blob.len());
         let decode = |bytes: &[u8]| {
             InstancePart::decode_refreshed(bytes, class)
                 .map_err(|e| DecodeError::invalid_field(CTX, "m_pbBlob", e.to_string()))

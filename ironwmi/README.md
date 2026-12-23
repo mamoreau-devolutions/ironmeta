@@ -36,6 +36,20 @@ Live tests run against a Windows server when `IRONWMI_TEST_SERVER`, `IRONWMI_TES
 - Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
 - A test server for self-tests, and integration tests against Windows
 
+Next:
+
+- Associations as methods of the DCOM client: the objects associated with one, and those that refer to it
+- Connection and call timeouts over DCOM, and dates and intervals as native types
+- Signing in as the current Windows user
+- A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached
+- The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
+- Null elements in arrays
+- Methods that return a job: wait for it, with its progress, its error and cancellation
+- Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
+- Restart and shutdown, and the registry in its 64-bit view
+- HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
+- Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
+
 ## Crates
 
 | Crate | Purpose |

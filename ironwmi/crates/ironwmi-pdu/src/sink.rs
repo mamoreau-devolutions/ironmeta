@@ -10,7 +10,7 @@
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult};
 use ironmsrpc_dcom::{MInterfacePointer, ObjRef, OrpcThis, orpc_request};
 use ironmsrpc_ndr::{NdrDecode, NdrDecoder, NdrEncode, NdrEncoder, NdrSyntax, NdrType};
-use ironwmi_wmio::EncodingUnit;
+use ironwmi_wmio::{EncodingUnit, PageBudget};
 
 use crate::bstr::Bstr;
 use crate::calls::class_object_from_interface;
@@ -226,6 +226,8 @@ impl Indicate {
                 format!("{count} objects announced, {} transmitted", pointers.0.len()),
             ));
         }
+        let length = pointers.0.iter().flatten().map(|p| p.data.len()).sum();
+        let _budget = PageBudget::new(length);
         let objects = pointers
             .0
             .iter()

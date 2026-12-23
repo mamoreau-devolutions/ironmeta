@@ -289,6 +289,8 @@ pub(crate) fn decode_value(
                 format!("{count} elements do not fit in the heap"),
             ));
         }
+        // References can share one array: count each.
+        crate::budget::spend(CTX, count.saturating_mul(element_size.max(4)))?;
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             let value = decode_value(CimType::scalar(ty.base), &mut items, heap, depth)?

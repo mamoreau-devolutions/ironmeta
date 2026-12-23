@@ -53,6 +53,10 @@ tracing-subscriber = { workspace = true }
 workspace = true
 
 [[test]]
+name = "winrm_credssp"
+required-features = ["winrm-credssp"]
+
+[[test]]
 name = "winrm_server"
 required-features = ["winrm"]
 

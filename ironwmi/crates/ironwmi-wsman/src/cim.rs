@@ -2,6 +2,7 @@
 //! [`ironwmi_wmio::CimValue`].
 
 use core::fmt::Write as _;
+use std::collections::HashMap;
 
 use ironwmi_wmio::{CimBaseType, CimType, CimValue};
 
@@ -93,9 +94,11 @@ impl Instance {
             name => Some(name.to_owned()),
         };
         let mut properties: Vec<(String, Value)> = Vec::new();
+        let mut positions = HashMap::new();
         for child in &element.children {
             let value = Value::from_element(child);
-            match properties.iter_mut().find(|(name, _)| *name == child.name) {
+            let position = *positions.entry(child.name.as_str()).or_insert(properties.len());
+            match properties.get_mut(position) {
                 Some((_, Value::Array(items))) => items.push(value),
                 Some((_, existing)) => {
                     let first = core::mem::replace(existing, Value::Null);
@@ -152,6 +155,11 @@ impl Value {
         if element.is_nil() {
             return Self::Null;
         }
+        // The type of an embedded instance is `<class>_Type`. Its properties can have any name, those of the elements
+        // of dates and references too (`Interval` of `MSFT_TaskRepetitionPattern`).
+        if !element.children.is_empty() && element.attribute("type").is_some_and(|t| t.ends_with("_Type")) {
+            return Self::embedded(element);
+        }
         if let Some(datetime) = element.child("Datetime") {
             return Self::DateTime(datetime.text.trim().to_owned());
         }
@@ -164,6 +172,10 @@ impl Value {
         if element.children.is_empty() {
             return Self::Text(element.text.clone());
         }
+        Self::embedded(element)
+    }
+
+    fn embedded(element: &Element) -> Self {
         let mut instance = Instance::from_element(element);
         instance.class_name = element
             .attribute("type")

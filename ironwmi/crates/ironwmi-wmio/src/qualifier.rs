@@ -90,6 +90,8 @@ pub(crate) fn decode_qualifier_set(
         .checked_sub(4)
         .ok_or_else(|| DecodeError::invalid_field(CTX, "EncodingLength", format!("{length} is below 4")))?;
     let mut body = src.split(body_len)?;
+    // References can share one set: count each.
+    crate::budget::spend(CTX, length)?;
     let mut qualifiers = Vec::new();
     while !body.is_empty() {
         let name = heap.required_string(CTX, "QualifierName", body.read_u32()?)?;

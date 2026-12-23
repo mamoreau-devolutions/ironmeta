@@ -6,7 +6,7 @@
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeResult};
 use ironmsrpc_dcom::{MInterfacePointer, ObjRef, ObjRefKind, OrpcResponse, OrpcThis, orpc_request};
 use ironmsrpc_ndr::{ConformantVaryingArray, NdrDecoder, WideString};
-use ironwmi_wmio::{Decode as _, EncodingUnit, ReadCursor};
+use ironwmi_wmio::{Decode as _, EncodingUnit, PageBudget, ReadCursor};
 
 use crate::bstr::Bstr;
 use crate::context::WbemContext;
@@ -114,6 +114,8 @@ impl EnumNextResponse {
                 format!("{returned} objects announced, {} transmitted", pointers.items.len()),
             ));
         }
+        let length = pointers.items.iter().flatten().map(|p| p.data.len()).sum();
+        let _budget = PageBudget::new(length);
         let objects = pointers
             .items
             .iter()

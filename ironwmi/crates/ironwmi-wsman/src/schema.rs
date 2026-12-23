@@ -1,6 +1,8 @@
 //! Class definitions in CIM-XML (DSP0201), as WinRM returns them for [`crate::request::get_class`], and the
 //! typing of [`Instance`] values with them.
 
+use std::collections::HashMap;
+
 use ironwmi_wmio::{CimBaseType, CimType, CimValue};
 
 use crate::cim::{Instance, Value};
@@ -297,10 +299,15 @@ impl MethodSchema {
 }
 
 fn type_values(schema: &[PropertySchema], instance: &Instance) -> Vec<(String, Option<CimValue>)> {
+    // As `Instance::get` finds them: the first, whatever the case.
+    let mut values = HashMap::new();
+    for (name, value) in &instance.properties {
+        values.entry(name.to_ascii_lowercase()).or_insert(value);
+    }
     schema
         .iter()
         .filter_map(|p| {
-            let value = instance.get(&p.name)?;
+            let value = *values.get(&p.name.to_ascii_lowercase())?;
             let typed = match (value, p.embedded) {
                 (Value::Instance(_), _) | (_, true) => None,
                 (value, false) => value.to_cim(p.ty),

@@ -10,7 +10,7 @@ mod path;
 mod qualifier;
 pub mod string;
 
-pub use budget::MAX_DECODED_BYTES;
+pub use budget::{MAX_DECODED_BYTES, PageBudget};
 pub use cim::{CimBaseType, CimType, CimValue};
 pub use class::{ClassAndMethods, ClassPart, EncodedClassPart, Method, MethodFlags, NdFlags, Property, nd_table_len};
 pub use heap::{HIGH_BIT, NULL_REF};

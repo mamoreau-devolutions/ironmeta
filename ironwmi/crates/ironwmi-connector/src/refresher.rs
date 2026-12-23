@@ -6,6 +6,8 @@
 //! Entries the server cannot refresh ([`RefreshMode::Fallback`]) are read by the client with `GetObject`
 //! or `CreateInstanceEnum` instead, as [MS-WMI] requires.
 
+use std::collections::BTreeMap;
+
 use ironmsrpc_core::Uuid;
 use ironmsrpc_dcom::{ObjRef, OrpcThis};
 use ironmsrpc_ndr::WideString;
@@ -17,7 +19,7 @@ use ironwmi_pdu::{
     add_enum_to_refresher_request, add_object_by_template_request, add_object_to_refresher_request, decode_status,
     get_remote_refresher_request, reconnect_remote_refresher_request, remote_refresh_request, stop_refreshing_request,
 };
-use ironwmi_wmio::{ClassPart, Encoding, EncodingUnit, InstanceType};
+use ironwmi_wmio::{ClassPart, Encoding, EncodingUnit, InstanceType, PageBudget};
 
 use crate::error::{Error, Result, check};
 
@@ -104,7 +106,11 @@ pub struct RefresherState {
     id: RefresherId,
     entries: Vec<RefreshEntry>,
     next_id: u32,
+    /// The current remote refresher.
     remote_guid: Option<Uuid>,
+    /// The remote refresher that gave each remote entry its `server_id`, by entry id: another one gives the same
+    /// numbers to other entries.
+    origins: BTreeMap<u32, Uuid>,
 }
 
 impl RefresherState {
@@ -121,6 +127,7 @@ impl RefresherState {
             entries: Vec::new(),
             next_id: 1,
             remote_guid: None,
+            origins: BTreeMap::new(),
         }
     }
 
@@ -194,6 +201,9 @@ impl RefresherState {
         };
         let id = self.next_id;
         self.next_id += 1;
+        if mode == RefreshMode::Remote {
+            self.origins.extend(self.remote_guid.map(|guid| (id, guid)));
+        }
         self.entries.push(RefreshEntry {
             id,
             enumeration,
@@ -217,16 +227,19 @@ impl RefresherState {
         Ok(remote_refresh_request(orpc_this)?)
     }
 
-    /// The instances of the remote entries, decoded with the class of their template.
+    /// The instances of the remote entries, decoded with the class of their template. Entries that the server lost
+    /// have none until they are added back (see [`RefresherState::get_remote_response`]).
     pub fn refresh_response(&self, stub: &[u8]) -> Result<Vec<Refreshed>> {
         let response = RemoteRefreshResponse::decode(stub)?;
         check("IWbemRemoteRefresher::RemoteRefresh", response.status)?;
+        let length = response.objects.iter().flat_map(|o| &o.blob).map(Vec::len).sum();
+        let _budget = PageBudget::new(length);
         let mut refreshed = Vec::with_capacity(response.objects.len());
         for object in &response.objects {
             let Some(entry) = self
                 .entries
                 .iter()
-                .find(|e| e.mode == RefreshMode::Remote && e.server_id == object.request_id)
+                .find(|e| self.is_current(e) && e.server_id == object.request_id)
             else {
                 // An entry stopped since, or of another client of the same refresher.
                 continue;
@@ -250,17 +263,20 @@ impl RefresherState {
         Ok(refreshed)
     }
 
-    /// Forgets the entry `id`; for a remote entry, the stub of the `StopRefreshing` call to make.
+    /// Forgets the entry `id`; for a remote entry that the server has, the stub of the `StopRefreshing` call to make.
     pub fn remove(&mut self, orpc_this: &OrpcThis, id: u32) -> Result<Option<Vec<u8>>> {
         let index = self
             .entries
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| Error::Protocol(format!("no refresher entry {id}")))?;
+        let current = self.is_current(&self.entries[index]);
         let entry = self.entries.remove(index);
-        Ok(match entry.mode {
-            RefreshMode::Remote => Some(stop_refreshing_request(orpc_this, &[entry.server_id])?),
-            RefreshMode::Fallback { .. } => None,
+        self.origins.remove(&id);
+        Ok(if current {
+            Some(stop_refreshing_request(orpc_this, &[entry.server_id])?)
+        } else {
+            None
         })
     }
 
@@ -275,7 +291,8 @@ impl RefresherState {
     }
 
     /// The remote refresher, and whether it is a new one: its entries are then gone, and must be added back
-    /// with [`RefresherState::reconnect_request`].
+    /// with [`RefresherState::reconnect_request`]. It is new until they are, so a reconnection that failed is made
+    /// again.
     pub fn get_remote_response(&mut self, stub: &[u8]) -> Result<(ObjRef, bool)> {
         let response = RemoteRefresherResponse::decode(stub)?;
         check("IWbemRefreshingServices::GetRemoteRefresher", response.status)?;
@@ -284,7 +301,8 @@ impl RefresherState {
             .ok_or_else(|| Error::Protocol("GetRemoteRefresher returned no refresher".into()))?;
         let new = self.remote_guid != Some(response.guid);
         self.remote_guid = Some(response.guid);
-        Ok((refresher, new))
+        let lost = self.remote_entries().any(|e| !self.is_current(e));
+        Ok((refresher, new || lost))
     }
 
     /// The stub of `ReconnectRemoteRefresher`, which adds back the remote entries.
@@ -317,12 +335,19 @@ impl RefresherState {
                 failed.push((id, status));
             } else if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
                 entry.server_id = result.id;
+                self.origins.extend(self.remote_guid.map(|guid| (id, guid)));
             }
         }
         self.entries.retain(|e| {
             !failed.iter().any(|(id, _)| *id == e.id) && (e.mode != RefreshMode::Remote || e.reconnect.is_some())
         });
+        self.origins.retain(|id, _| self.entries.iter().any(|e| e.id == *id));
         Ok(failed)
+    }
+
+    /// Whether the current remote refresher has `entry`.
+    fn is_current(&self, entry: &RefreshEntry) -> bool {
+        entry.mode == RefreshMode::Remote && self.origins.get(&entry.id) == self.remote_guid.as_ref()
     }
 
     fn remote_entries(&self) -> impl Iterator<Item = &RefreshEntry> {

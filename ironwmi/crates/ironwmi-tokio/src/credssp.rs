@@ -21,6 +21,8 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConnection, DigitallySignedStruct, SignatureScheme};
 
+use ironwmi_wsman::encryption;
+
 use crate::error::{Error, Result};
 
 fn tls_error(e: impl core::fmt::Display) -> Error {
@@ -134,6 +136,24 @@ impl CredSspSession {
             }
         }
         Ok(plain)
+    }
+
+    /// Decrypts the body of a response: its parts, each with the records of a piece of the envelope.
+    pub(crate) fn open(&mut self, body: &[u8]) -> Result<Vec<u8>> {
+        let mut envelope = Vec::new();
+        for part in encryption::decode_all(body).map_err(Error::WsMan)? {
+            let mut records = part.signature.to_vec();
+            records.extend_from_slice(part.sealed);
+            let plain = self.incoming(&records)?;
+            // The length is not protected, unlike the records.
+            if plain.len() != part.plain_length {
+                return Err(Error::Http(
+                    "a CredSSP part does not have the length that it says".to_owned(),
+                ));
+            }
+            envelope.extend_from_slice(&plain);
+        }
+        Ok(envelope)
     }
 
     /// Seals `plain` into TLS records.

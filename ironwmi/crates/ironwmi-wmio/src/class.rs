@@ -210,11 +210,18 @@ pub struct EncodedClassPart {
     layout: ValueLayout,
     /// The class as decoded, to detect changes.
     decoded: Arc<ClassPart>,
+    decoded_len: usize,
 }
 
 impl EncodedClassPart {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// About what a copy of the class costs, in octets: its encoding, and the strings, arrays, qualifiers and
+    /// embedded objects that it decoded to (as [`MAX_DECODED_BYTES`](crate::MAX_DECODED_BYTES) counts them).
+    pub fn decoded_len(&self) -> usize {
+        self.decoded_len
     }
 }
 
@@ -260,6 +267,7 @@ impl ClassPart {
     pub(crate) fn decode_with_layout(src: &mut ReadCursor<'_>, depth: usize) -> DecodeResult<(Self, ValueLayout)> {
         let ctx = Self::CTX;
         let start = src.remaining();
+        let spent = crate::budget::spent();
         let length = src.read_u32()? as usize;
         let body_len = length
             .checked_sub(4)
@@ -364,6 +372,7 @@ impl ClassPart {
             bytes: bytes.into(),
             layout: layout.clone(),
             decoded: Arc::new(class.clone()),
+            decoded_len: length.saturating_add(crate::budget::spent().wrapping_sub(spent)),
         });
         Ok((class, layout))
     }

@@ -14,6 +14,18 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 | `ironwmi-cli` | `Devolutions.IronWmi.Cli` (`ironwmi`) | done |
 | `ironwmi-web` | none: the client takes any `Stream` | |
 
+## Planned scope
+
+- Associations as methods of the DCOM client: the objects associated with one, and those that refer to it
+- A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached
+- The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
+- Null elements in arrays, and a synchronous API over DCOM
+- Methods that return a job: wait for it, with its progress, its error and cancellation
+- Hyper-V: the state of a virtual machine and its checkpoints, and instances written as CIM-XML text
+- Restart and shutdown, and the registry in its 64-bit view
+- HTTP Digest authentication, and out-of-band management (Intel AMT) over WS-Management
+- Live tests of the classes for inventory, Hyper-V, DNS, Remote Desktop Services, TPM, security products and clusters
+
 ## Design
 
 - **XML** is read with `XmlReader`, with DTDs forbidden, no resolver, and size and depth limits. It is written with
@@ -107,8 +119,7 @@ Some tests need more, and are skipped without it:
 
 WMIO:
 
-- The decoding budget is an object passed down by each public decoder, not a thread-local. It also counts arrays and sets of
-  qualifiers, which references can share too, and all the objects of a page or refresh have a common bound.
+- The decoding budget is an object passed down by each public decoder, not a thread-local.
 - `PropertyError` is an exception (`UnknownPropertyException`, `PropertyTypeException`). `CimValue.TryConform` gives back
   the original value on failure, where Rust returns a partly converted array.
 - `ObjectPath.ToString()` returns the class name when a key value cannot be written in a path; Rust's `Display` fails.
@@ -119,8 +130,6 @@ WS-Management:
 
 - A document with a DOCTYPE is refused; Rust ignores the DOCTYPE. `Xml.Parse` also refuses documents over 64 Mi
   characters, which only the HTTP layer bounds in Rust.
-- An element whose `xsi:type` ends in `_Type` is an embedded instance even with a property named `Interval` or `Datetime`, which
-  Rust takes for a date. References within the selectors of references are refused beyond 4 levels.
 - `Encryption` refuses an `OriginalContent` length above `long.MaxValue`.
 
 WinRM:
@@ -137,8 +146,6 @@ DCOM:
 
 - Calls have a time limit, 60 s by default; Rust waits without one. After a page that timed out or was canceled,
   `WmiQueryResults` refuses to go on, since results may be lost. So it does after one that it could not read.
-- A refresher keeps which remote refresher gave the number of each entry: values never go to an entry of an earlier one, and a
-  reconnection that failed is made again.
 - `WmiSubscription.NextAsync` asks for one event, then takes the others without waiting: Windows answers only once it has as
   many as asked for.
 - The context belongs to a client: `WithContext` gives a copy with another one.

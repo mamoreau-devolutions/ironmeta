@@ -717,14 +717,8 @@ impl WinRmClient {
             return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
         }
         let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
-        let mut envelope = Vec::new();
-        for part in encryption::decode_all(&reply.body).map_err(Error::WsMan)? {
-            let mut records = part.signature.to_vec();
-            records.extend_from_slice(part.sealed);
-            let mut plain = session.incoming(&records)?;
-            plain.truncate(part.plain_length);
-            envelope.extend_from_slice(&plain);
-        }
+        // After an error, the TLS session has not read all the records: a new connection is needed.
+        let envelope = session.open(&reply.body).inspect_err(|_| self.broken = true)?;
         String::from_utf8(envelope).map_err(|_| http_error("response envelope is not UTF-8"))
     }
 

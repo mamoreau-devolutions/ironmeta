@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use ironmsrpc_core::{DecodeError, DecodeResult, EncodeError, EncodeResult, Uuid};
 use ironmsrpc_dcom::{OrpcResponse, OrpcThis, orpc_request};
 use ironwmi_wmio::{
-    ClassPart, Decode as _, Encoding, EncodingUnit, InstanceNoClass, InstanceType, ObjectBlock, ReadCursor, WriteBuf,
-    encode_vec,
+    ClassPart, Decode as _, Encoding, EncodingUnit, InstanceNoClass, InstanceType, ObjectBlock, PageBudget, ReadCursor,
+    WriteBuf, encode_vec,
 };
 
 use crate::status::WbemStatus;
@@ -116,6 +116,7 @@ impl ObjectArrayDecoder {
 
         let mut objects = Vec::with_capacity(count.min(1024));
         let mut class_copies = 0usize;
+        let _budget = PageBudget::new(buffer.len());
         for _ in 0..count {
             let header = src.read_u32().map_err(wmio)? as usize;
             let size = src.read_u32().map_err(wmio)? as usize;
@@ -127,7 +128,7 @@ impl ObjectArrayDecoder {
         Ok(objects)
     }
 
-    /// `class_copies` counts the octets of the classes given to instances sent without theirs.
+    /// `class_copies` counts what the classes decode to that are given to instances sent without theirs.
     fn decode_object(
         &mut self,
         kind: u8,
@@ -158,9 +159,13 @@ impl ObjectArrayDecoder {
                     DecodeError::invalid_field(CTX, "classID", "an instance without class of an unknown class")
                 })?;
                 // Each instance gets a copy of its class: one large class and many small instances would
-                // otherwise decode to an unbounded amount.
-                *class_copies =
-                    class_copies.saturating_add(class.encoded.as_ref().map_or(0, |encoded| encoded.as_bytes().len()));
+                // otherwise decode to an unbounded amount. Ordinary classes decode to at most four times their
+                // length; more counts as a longer one.
+                let copy = class
+                    .encoded
+                    .as_ref()
+                    .map_or(0, |encoded| encoded.as_bytes().len().max(encoded.decoded_len() / 4));
+                *class_copies = class_copies.saturating_add(copy);
                 if *class_copies > ironwmi_wmio::MAX_DECODED_BYTES {
                     return Err(DecodeError::unsupported(
                         CTX,

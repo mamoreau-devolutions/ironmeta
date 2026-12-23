@@ -150,7 +150,8 @@ impl InstanceType {
         self.class
             .properties
             .iter()
-            .map(|property| (property.name.as_str(), self.get(&property.name)))
+            .enumerate()
+            .map(|(index, property)| (property.name.as_str(), self.value_at(index)))
     }
 
     /// The name of the class of the instance.
@@ -188,7 +189,10 @@ impl InstanceType {
     /// The effective value of the property `name`: the class default for a property flagged
     /// [`NdFlags::DEFAULT`], `None` for a NULL or unknown property.
     pub fn get(&self, name: &str) -> Option<&CimValue> {
-        let index = self.class.position(name)?;
+        self.value_at(self.class.position(name)?)
+    }
+
+    fn value_at(&self, index: usize) -> Option<&CimValue> {
         let slot = self.instance.values.get(index)?;
         if slot.nd.contains(NdFlags::NULL) {
             None
