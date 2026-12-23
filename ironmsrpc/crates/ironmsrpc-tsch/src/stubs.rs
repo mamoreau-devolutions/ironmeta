@@ -22,6 +22,7 @@ pub const OPNUM_HIGHEST_VERSION: u16 = 0;
 pub const OPNUM_RETRIEVE_TASK: u16 = 2;
 pub const OPNUM_ENUM_FOLDERS: u16 = 6;
 pub const OPNUM_ENUM_TASKS: u16 = 7;
+pub const OPNUM_SCHEDULED_RUNTIMES: u16 = 15;
 pub const OPNUM_GET_LAST_RUN_INFO: u16 = 16;
 pub const OPNUM_REGISTER_TASK: u16 = 1;
 pub const OPNUM_RUN: u16 = 12;
@@ -66,7 +67,6 @@ pub mod run_flags {
 /// Enumeration flag: include hidden tasks.
 pub const TASK_ENUM_HIDDEN: u32 = 0x1;
 
-/// HRESULTs the methods return.
 /// `TASK_STATE` values `SchRpcGetTaskInfo` returns.
 pub mod task_state {
     pub const UNKNOWN: u32 = 0;
@@ -76,12 +76,17 @@ pub mod task_state {
     pub const RUNNING: u32 = 4;
 }
 
+/// HRESULTs the methods return.
 pub mod hresult {
     pub const S_OK: u32 = 0;
     /// More names follow from the returned start index.
     pub const S_FALSE: u32 = 1;
     /// `SCHED_S_TASK_HAS_NOT_RUN`.
     pub const TASK_HAS_NOT_RUN: u32 = 0x0004_1303;
+    /// `SCHED_S_TASK_NO_MORE_RUNS`.
+    pub const TASK_NO_MORE_RUNS: u32 = 0x0004_1304;
+    /// `SCHED_S_TASK_NOT_SCHEDULED`.
+    pub const TASK_NOT_SCHEDULED: u32 = 0x0004_1305;
     pub const E_ACCESSDENIED: u32 = 0x8007_0005;
     /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: no such task or folder.
     pub const FILE_NOT_FOUND: u32 = 0x8007_0002;
@@ -173,6 +178,31 @@ pub fn retrieve_task_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(O
     let mut d = NdrDecoder::new(syntax, stub);
     let xml: Option<WideString> = d.read_value()?;
     Ok((xml.map(|x| x.0), d.read_value()?))
+}
+
+/// `SchRpcScheduledRuntimes` request: the first `requested` runs from `start` to `end`.
+pub fn scheduled_runtimes_stub(
+    syntax: NdrSyntax,
+    path: &str,
+    start: Option<SystemTime>,
+    end: Option<SystemTime>,
+    requested: u32,
+) -> EncodeResult<Vec<u8>> {
+    let mut e = NdrEncoder::new(syntax);
+    e.write_value(&WideString::from(path))?;
+    e.write_value(&start)?;
+    e.write_value(&end)?;
+    e.write_value(&0u32)?;
+    e.write_value(&requested)?;
+    Ok(e.into_inner())
+}
+
+/// `SchRpcScheduledRuntimes` response: the runs and the HRESULT.
+pub fn scheduled_runtimes_response(syntax: NdrSyntax, stub: &[u8]) -> DecodeResult<(Vec<SystemTime>, u32)> {
+    let mut d = NdrDecoder::new(syntax, stub);
+    let _count: u32 = d.read_value()?;
+    let runs: Option<Vec<SystemTime>> = d.read_value()?;
+    Ok((runs.unwrap_or_default(), d.read_value()?))
 }
 
 /// `SchRpcGetLastRunInfo` request.

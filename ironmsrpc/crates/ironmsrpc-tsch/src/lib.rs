@@ -19,7 +19,7 @@ mod tests;
 pub use actions::{ActionKind, ComHandlerAction, ExecAction, TaskAction};
 
 #[cfg(feature = "tokio")]
-pub use client::{LastRun, TaskSchedulerClient};
+pub use client::{LastRun, TaskFailure, TaskOverview, TaskSchedulerClient};
 pub use definition::{
     PrincipalLogonType, ProcessTokenSidType, RunLevel, TaskDefinition, TaskPrincipal, TaskRegistrationInfo,
 };

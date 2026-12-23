@@ -8,9 +8,9 @@
 use ironmsrpc_tokio::connector::{BindConfig, Credentials};
 use ironmsrpc_tokio::{Error, RpcClient, smb, sspi_binder};
 use ironmsrpc_tsch::{
-    BootTrigger, ExecAction, PIPE, RunLevel, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskCredentials, TaskDateTime,
-    TaskDefinition, TaskPrincipal, TaskSchedulerClient, TaskTrigger, TimeTrigger, TriggerKind, hresult, logon_type,
-    register_flags, task_state, version,
+    BootTrigger, ExecAction, PIPE, RunLevel, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskCredentials,
+    TaskDateTime, TaskDefinition, TaskPrincipal, TaskSchedulerClient, TaskTrigger, TimeTrigger, TriggerKind, hresult,
+    logon_type, register_flags, task_state, version,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -173,6 +173,47 @@ async fn list_and_read_tasks() {
             .any(|f| f.eq_ignore_ascii_case(&folder_name))
     );
 
+    // A task that is due every day at 3:00, from a day far away. All times are in the server's own.
+    let path = format!(r"\ironmsrpc-test-{}-daily", std::process::id());
+    let time = |year, day, hour, minute| SystemTime {
+        year,
+        month: 1,
+        day,
+        hour,
+        minute,
+        ..SystemTime::default()
+    };
+    let daily = tasks
+        .register_task(
+            Some(&path),
+            &DAILY_XML,
+            register_flags::CREATE,
+            logon_type::SERVICE_ACCOUNT,
+        )
+        .await
+        .expect("SchRpcRegisterTask, a daily task");
+    let next = tasks.next_run(&daily, time(2026, 1, 0, 0)).await;
+    let before = tasks.next_run(&daily, time(2100, 1, 2, 30)).await;
+    let after = tasks.next_run(&daily, time(2100, 1, 3, 30)).await;
+    let runs = tasks.scheduled_runs(&daily, None, Some(time(2100, 4, 4, 0)), 100).await;
+    let ended = tasks.scheduled_runs(&daily, None, Some(time(2099, 1, 0, 0)), 100).await;
+    tasks.delete(&daily).await.expect("SchRpcDelete, a daily task");
+    let day = |run: &SystemTime| (run.year, run.month, run.day, run.hour, run.minute);
+    assert_eq!(next.unwrap().as_ref().map(day), Some((2100, 1, 1, 3, 0)));
+    assert_eq!(before.unwrap().as_ref().map(day), Some((2100, 1, 1, 3, 0)));
+    assert_eq!(after.unwrap().as_ref().map(day), Some((2100, 1, 2, 3, 0)));
+    assert_eq!(runs.unwrap().iter().map(|r| r.day).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert!(ended.unwrap().is_empty());
+
+    // All the tasks at once.
+    let (all, failures) = tasks
+        .all_tasks(r"\", TASK_ENUM_HIDDEN, time(2026, 1, 0, 0))
+        .await
+        .expect("all the tasks");
+    assert!(all.len() + failures.len() >= read, "{} {}", all.len(), failures.len());
+    assert!(failures.len() * 10 < all.len(), "{failures:?}");
+    assert!(all.iter().any(|t| t.next_run.is_some()) && all.iter().any(|t| t.last_run.is_some()));
+
     // Register a task that runs `cmd /c exit 3` as Local System, disable and enable it, run it, read its exit
     // code, delete it.
     let path = format!(r"\ironmsrpc-test-{}", std::process::id());
@@ -257,6 +298,15 @@ async fn list_and_read_tasks() {
 
     tasks.into_rpc().close().await.unwrap();
 }
+
+/// [`TASK_XML`] every day at 3:00.
+static DAILY_XML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    TASK_XML.replace(
+        "<Principals>",
+        "<Triggers><CalendarTrigger><StartBoundary>2100-01-01T03:00:00</StartBoundary><ScheduleByDay>\
+         <DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers><Principals>",
+    )
+});
 
 /// No triggers: the task runs only when asked.
 const TASK_XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>

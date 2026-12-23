@@ -18,9 +18,9 @@ use ironmsrpc_tokio::{Error, RpcClient, sspi_binder};
 use ironmsrpc_tsch::{
     ActionKind, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
-    OPNUM_RUN, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER, TaskCredentials,
-    TaskDateTime, TaskSchedulerClient, TaskTrigger, TaskUserCredential, TaskXmlErrorInfo, TimeTrigger, TriggerKind,
-    hresult, logon_type, register_flags, task_state, version,
+    OPNUM_RUN, OPNUM_SCHEDULED_RUNTIMES, RunArgument, SCH_FLAG_STATE, SystemTime, TASK_ENUM_HIDDEN, TASK_SCHEDULER,
+    TaskCredentials, TaskDateTime, TaskSchedulerClient, TaskTrigger, TaskUserCredential, TaskXmlErrorInfo, TimeTrigger,
+    TriggerKind, hresult, logon_type, register_flags, task_state, version,
 };
 
 /// Names per enumeration response, so that the client pages.
@@ -314,6 +314,39 @@ impl Scheduler {
                     }
                 }
             }
+            OPNUM_SCHEDULED_RUNTIMES => {
+                let path: WideString = d.read_value()?;
+                let start: Option<SystemTime> = d.read_value()?;
+                let end: Option<SystemTime> = d.read_value()?;
+                let flags: u32 = d.read_value()?;
+                let requested: u32 = d.read_value()?;
+                assert!(flags == 0 && d.remaining().is_empty());
+                // The backup runs on three days, the report ran for the last time, the synchronization is for others.
+                let (runs, result) = match path.0.to_lowercase().as_str() {
+                    "\\backup" => {
+                        let due: Vec<SystemTime> = [21, 22, 23]
+                            .into_iter()
+                            .filter(|day| start.is_none_or(|s| *day >= s.day) && end.is_none_or(|e| *day <= e.day))
+                            .map(|day| SystemTime { day, ..RUN_TIME })
+                            .collect();
+                        let count = due.len().min(requested as usize);
+                        let more = if count < due.len() {
+                            hresult::S_FALSE
+                        } else {
+                            hresult::S_OK
+                        };
+                        (Some(due[..count].to_vec()), more)
+                    }
+                    "\\report" => (None, hresult::TASK_NO_MORE_RUNS),
+                    "\\contoso\\sync" => (None, hresult::E_ACCESSDENIED),
+                    path if self.state.lock().unwrap().tasks.contains_key(path) => (None, hresult::TASK_NOT_SCHEDULED),
+                    _ => (None, hresult::FILE_NOT_FOUND),
+                };
+                e.write_value(&u32::try_from(runs.as_ref().map_or(0, Vec::len)).unwrap())
+                    .unwrap();
+                e.write_value(&runs).unwrap();
+                e.write_value(&result).unwrap();
+            }
             OPNUM_GET_LAST_RUN_INFO => {
                 let path: WideString = d.read_value()?;
                 let state = self.state.lock().unwrap();
@@ -456,6 +489,36 @@ async fn task_scheduler_against_the_test_server() {
         assert!(tsch.tasks("\\Microsoft\\Windows", 0).await.unwrap().is_empty());
         let missing = tsch.tasks("\\Nope", 0).await.unwrap_err();
         assert_eq!(status_of(missing), hresult::FILE_NOT_FOUND);
+
+        // When tasks are due.
+        let on = |day| SystemTime { day, ..RUN_TIME };
+        assert_eq!(
+            tsch.scheduled_runs("\\Backup", None, None, 2).await.unwrap(),
+            [on(21), on(22)]
+        );
+        assert_eq!(
+            tsch.scheduled_runs("\\Backup", Some(on(22)), Some(on(22)), 9)
+                .await
+                .unwrap(),
+            [on(22)]
+        );
+        assert_eq!(tsch.next_run("\\Backup", on(23)).await.unwrap(), Some(on(23)));
+        assert_eq!(tsch.next_run("\\Report", on(1)).await.unwrap(), None);
+        assert_eq!(tsch.next_run("\\Cleanup", on(1)).await.unwrap(), None);
+        let missing = tsch.next_run("\\Nope", on(1)).await.unwrap_err();
+        assert_eq!(status_of(missing), hresult::FILE_NOT_FOUND);
+
+        // All of them, but for one that the server refuses.
+        let (all, failures) = tsch.all_tasks("\\", TASK_ENUM_HIDDEN, on(22)).await.unwrap();
+        let paths: Vec<&str> = all.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(paths, ["\\Backup", "\\Cleanup", "\\Indexer", "\\Report"]);
+        assert_eq!((all[0].next_run, all[0].state), (Some(on(22)), task_state::READY));
+        assert_eq!(all[0].last_run.unwrap().time, RUN_TIME);
+        assert!(all[1].enabled && all[1].last_run.is_none() && all[1].xml.contains("cleanmgr.exe"));
+        let [failure] = failures.try_into().unwrap();
+        assert_eq!(failure.path, "\\Contoso\\Sync");
+        assert_eq!(status_of(failure.error), hresult::E_ACCESSDENIED);
+        assert!(tsch.all_tasks("\\Contoso", 0, on(1)).await.unwrap().0.is_empty());
 
         // A server that never moves on: the client asked for ever, and kept every page.
         scheduler.stuck.store(true, Ordering::SeqCst);

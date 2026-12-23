@@ -6,6 +6,10 @@ XML), `SchRpcGetLastRunInfo`, `SchRpcGetTaskInfo` (enabled and state; its `SCH_F
 to change tasks `SchRpcRegisterTask` (from XML, with the password of an account or without), `SchRpcEnableTask`, `SchRpcRun`,
 `SchRpcCreateFolder` and `SchRpcDelete`.
 
+`SchRpcScheduledRuntimes` gives the runs that Windows has planned (`next_run`, `scheduled_runs`), and `all_tasks` reads
+all the tasks of a folder and the folders in it in one call, with their definitions, states, last and next runs. What the
+server refuses to a caller is in a list of its own, and the rest is read.
+
 The stubs are sans-I/O functions of the transfer syntax (NDR20 or NDR64); with the `tokio` feature (on by
 default), `TaskSchedulerClient` makes the calls on an `ironmsrpc-tokio` connection: the `\PIPE\atsvc` named pipe
 (where Windows also serves the interface) or TCP through the endpoint mapper. Windows wants an authenticated

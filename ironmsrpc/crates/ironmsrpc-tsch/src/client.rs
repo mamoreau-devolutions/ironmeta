@@ -9,10 +9,11 @@ use crate::definition::TaskDefinition;
 use crate::stubs::{
     EnumResponse, OPNUM_CREATE_FOLDER, OPNUM_DELETE, OPNUM_ENABLE_TASK, OPNUM_ENUM_FOLDERS, OPNUM_ENUM_TASKS,
     OPNUM_GET_LAST_RUN_INFO, OPNUM_GET_TASK_INFO, OPNUM_HIGHEST_VERSION, OPNUM_REGISTER_TASK, OPNUM_RETRIEVE_TASK,
-    OPNUM_RUN, SystemTime, TASK_SCHEDULER, TaskCredentials, create_folder_stub, delete_stub, dword_response,
-    empty_stub, enable_task_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub,
+    OPNUM_RUN, OPNUM_SCHEDULED_RUNTIMES, SystemTime, TASK_SCHEDULER, TaskCredentials, create_folder_stub, delete_stub,
+    dword_response, empty_stub, enable_task_stub, enum_stub, get_last_run_info_response, get_last_run_info_stub,
     get_task_info_response, get_task_info_stub, hresult, hresult_response, register_task_response, register_task_stub,
-    retrieve_task_response, retrieve_task_stub, run_response, run_stub,
+    retrieve_task_response, retrieve_task_stub, run_response, run_stub, scheduled_runtimes_response,
+    scheduled_runtimes_stub,
 };
 
 /// How many names an enumeration asks for at once.
@@ -27,6 +28,28 @@ pub struct LastRun {
     pub return_code: u32,
 }
 
+/// A task with what the server knows of it, from [`TaskSchedulerClient::all_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOverview {
+    pub path: String,
+    /// The definition, for [`TaskDefinition::parse`] or [`TaskDefinition::parse_lenient`].
+    pub xml: String,
+    pub enabled: bool,
+    /// A [`task_state`](crate::task_state).
+    pub state: u32,
+    /// `None` for a task that no time starts, or not any more.
+    pub next_run: Option<SystemTime>,
+    /// `None` for a task that never ran.
+    pub last_run: Option<LastRun>,
+}
+
+/// A task or a folder that the server did not show, from [`TaskSchedulerClient::all_tasks`].
+#[derive(Debug)]
+pub struct TaskFailure {
+    pub path: String,
+    pub error: Error,
+}
+
 /// A task scheduler client on a connection bound to [`TASK_SCHEDULER`].
 #[derive(Debug)]
 pub struct TaskSchedulerClient<T: Transport> {
@@ -38,6 +61,21 @@ fn check(operation: &'static str, status: u32) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Status { operation, status })
+    }
+}
+
+/// The value of a call about `path`, or its refusal by the server, which goes to `failures`.
+fn tolerate<V>(path: &str, result: Result<V>, failures: &mut Vec<TaskFailure>) -> Result<Option<V>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ (Error::Status { .. } | Error::Fault { .. })) => {
+            failures.push(TaskFailure {
+                path: path.to_owned(),
+                error,
+            });
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -127,6 +165,75 @@ impl<T: Transport> TaskSchedulerClient<T> {
         }
         check("SchRpcGetLastRunInfo", status)?;
         Ok(Some(LastRun { time, return_code }))
+    }
+
+    /// `SchRpcScheduledRuntimes`: when the task at `path` is due, the first `maximum` times from `start` to `end`, or
+    /// from the first and to the last without them. In the local time of the server, like them. Empty for a task that no
+    /// time starts.
+    pub async fn scheduled_runs(
+        &self,
+        path: &str,
+        start: Option<SystemTime>,
+        end: Option<SystemTime>,
+        maximum: u32,
+    ) -> Result<Vec<SystemTime>> {
+        let (syntax, stub) = self
+            .call(OPNUM_SCHEDULED_RUNTIMES, |s| {
+                scheduled_runtimes_stub(s, path, start, end, maximum)
+            })
+            .await?;
+        let (runs, status) = scheduled_runtimes_response(syntax, &stub)?;
+        match status {
+            // There may be more than `maximum`.
+            hresult::S_FALSE => Ok(runs),
+            hresult::TASK_NO_MORE_RUNS | hresult::TASK_NOT_SCHEDULED => Ok(Vec::new()),
+            status => check("SchRpcScheduledRuntimes", status).map(|()| runs),
+        }
+    }
+
+    /// The next time that the task at `path` is due after `now`, which is in the local time of the server.
+    pub async fn next_run(&self, path: &str, now: SystemTime) -> Result<Option<SystemTime>> {
+        Ok(self.scheduled_runs(path, Some(now), None, 1).await?.first().copied())
+    }
+
+    /// All the tasks in the folder `path` (`\` is the root) and the folders under it, with their definition, status and
+    /// next run after `now`: see [`next_run`](Self::next_run). The `flags` are those of [`tasks`](Self::tasks).
+    ///
+    /// Several calls for each task. A task or folder that the caller may not read, or that was deleted meanwhile, is a
+    /// failure in the second list; only one that ends the connection is an error.
+    pub async fn all_tasks(
+        &self,
+        path: &str,
+        flags: u32,
+        now: SystemTime,
+    ) -> Result<(Vec<TaskOverview>, Vec<TaskFailure>)> {
+        let (mut tasks, mut failures) = (Vec::new(), Vec::new());
+        let mut folders = vec![path.to_owned()];
+        while let Some(folder) = folders.pop() {
+            let prefix = folder.trim_end_matches('\\');
+            if let Some(names) = tolerate(&folder, self.folders(&folder).await, &mut failures)? {
+                folders.extend(names.iter().rev().map(|name| format!(r"{prefix}\{name}")));
+            }
+            for name in tolerate(&folder, self.tasks(&folder, flags).await, &mut failures)?.unwrap_or_default() {
+                let path = format!(r"{prefix}\{name}");
+                let task = self.overview(&path, now).await;
+                tasks.extend(tolerate(&path, task, &mut failures)?);
+            }
+        }
+        Ok((tasks, failures))
+    }
+
+    async fn overview(&self, path: &str, now: SystemTime) -> Result<TaskOverview> {
+        let xml = self.task_xml(path).await?;
+        let (enabled, state) = self.task_info(path).await?;
+        Ok(TaskOverview {
+            next_run: self.next_run(path, now).await?,
+            last_run: self.last_run(path).await?,
+            path: path.to_owned(),
+            xml,
+            enabled,
+            state,
+        })
     }
 
     /// `SchRpcRegisterTask`: registers (or, with [`register_flags::UPDATE`](crate::register_flags::UPDATE),

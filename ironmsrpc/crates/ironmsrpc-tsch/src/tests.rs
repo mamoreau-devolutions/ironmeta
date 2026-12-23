@@ -96,3 +96,35 @@ fn task_info_and_enable() {
     // No SDDL, no flags.
     assert_eq!(&stub[stub.len() - 8..], &[0; 8]);
 }
+
+#[test]
+fn scheduled_runtimes() {
+    use crate::{scheduled_runtimes_response, scheduled_runtimes_stub};
+
+    let time = SystemTime {
+        year: 2026,
+        month: 12,
+        day_of_week: 2,
+        day: 22,
+        hour: 3,
+        ..SystemTime::default()
+    };
+    let ndr20 = "0500000000000000050000005C0041005C0074000000000000000200\
+                 EA070C00020016000300000000000000000000000000000005000000";
+    let ndr64 = "0500000000000000000000000000000005000000000000005C0041005C00740000000000000000000000020000000000\
+                 EA070C0002001600030000000000000000000000000000000000000005000000";
+    for (syntax, expected) in [(NdrSyntax::Ndr20, ndr20), (NdrSyntax::Ndr64, ndr64)] {
+        let stub = scheduled_runtimes_stub(syntax, "\\A\\t", Some(time), None, 5).unwrap();
+        assert_eq!(stub.iter().map(|b| format!("{b:02X}")).collect::<String>(), expected);
+        let mut e = NdrEncoder::new(syntax);
+        e.write_value(&2u32).unwrap();
+        e.write_value(&Some(vec![time, SystemTime { day: 23, ..time }]))
+            .unwrap();
+        e.write_value(&hresult::S_FALSE).unwrap();
+        let (runs, status) = scheduled_runtimes_response(syntax, &e.into_inner()).unwrap();
+        assert_eq!(
+            (runs.len(), runs[0], runs[1].day, status),
+            (2, time, 23, hresult::S_FALSE)
+        );
+    }
+}
