@@ -1,6 +1,8 @@
 //! WMI over WinRM: WS-Management messages ([`ironwmi_wsman`]) over HTTP on port 5985, authenticated with NTLM
 //! (`Authorization: Negotiate`) and protected with WinRM message encryption ([MS-WSMV] 2.2.9.1).
 
+#[cfg(feature = "winrm-credssp")]
+use ironmsrpc_tokio::connector::SspiBackend;
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption;
 use ironwmi_wsman::robust::{self, Repeatable, ResourceKind, RobustOperation};
@@ -393,6 +395,10 @@ fn denied(message: &str) -> Error {
     Error::Http(HttpError::with_hresult(message, hresult::ACCESS_DENIED))
 }
 
+fn refused(message: &str) -> Error {
+    Error::Http(HttpError::with_hresult(message, hresult::INVALID_ARGUMENT))
+}
+
 fn unexpected_status(status: u16) -> Error {
     Error::Http(ironwmi_winrm::status_error(status))
 }
@@ -492,6 +498,11 @@ impl WinRmClient {
                 if connector.digest {
                     return Err(http_error("CredSSP and Digest cannot be used together"));
                 }
+                if connector.credentials.checked_backend().ok() == Some(SspiBackend::System) {
+                    return Err(refused(
+                        "CredSSP works with sspi-rs only, which needs an account and its password",
+                    ));
+                }
                 let security = HttpSecurity::new(&connector.credentials, connector.spn())?;
                 let credssp = crate::credssp::CredSspSession::new(&server)?;
                 let mut client = Self::new(stream, security, "http", connector, namespace);
@@ -548,6 +559,9 @@ impl WinRmClient {
         client.encrypt = !tls;
         if client.connector.digest {
             let account = &client.connector.credentials;
+            if account.username.is_empty() {
+                return Err(refused("Digest needs an account and its password"));
+            }
             let user = match &account.domain {
                 Some(domain) if !domain.is_empty() => format!("{domain}\\{}", account.username),
                 _ => account.username.clone(),
@@ -1497,7 +1511,7 @@ impl Connector {
         Self {
             server: server.to_owned(),
             port,
-            credentials,
+            credentials: credentials.with_current_logon(),
             transport,
             kdc_proxy: KdcProxyConfig::default(),
             spn: None,

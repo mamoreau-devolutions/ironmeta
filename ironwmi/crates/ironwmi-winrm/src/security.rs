@@ -1,5 +1,5 @@
-//! The security context of a WinRM HTTP connection: NTLM, Kerberos or SPNEGO through sspi-rs, and the sealing
-//! of messages for WinRM message encryption ([MS-WSMV] 2.2.9.1).
+//! The security context of a WinRM HTTP connection: NTLM, Kerberos or SPNEGO through sspi-rs or the SSPI of
+//! Windows ([`SspiBackend`](ironmsrpc_connector::SspiBackend)), and the sealing of messages for WinRM message encryption ([MS-WSMV] 2.2.9.1).
 //!
 //! sspi-rs reaches the KDC through network requests: [`HttpSecurity::step`] makes them with a blocking
 //! [`NetworkClient`] (a native client on a thread of its own), [`HttpSecurity::step_async`] with a
@@ -16,13 +16,20 @@ use ironmsrpc_connector::sspi::{
     EncryptionFlags, Kerberos, KerberosConfig, Negotiate, NegotiateConfig, Ntlm, SecurityBuffer, SecurityBufferRef,
     SecurityStatus, Sspi as _, SspiImpl as _, Username,
 };
-use ironmsrpc_connector::{AuthPackage, Credentials};
+use ironmsrpc_connector::{AuthPackage, Credentials, SspiBackend};
+use ironwmi_pdu::hresult;
 use ironwmi_wsman::encryption::Protocol;
 
 use crate::error::{Error, HttpError, Result};
 
 fn sspi_error(e: sspi::Error) -> Error {
     Error::Http(HttpError::security("SSPI", &e))
+}
+
+#[cfg(windows)]
+#[expect(clippy::needless_pass_by_value, reason = "for map_err")]
+fn system_error(e: system_sspi::Error) -> Error {
+    Error::Http(HttpError::system_security(&e))
 }
 
 /// Sends sspi-rs's KDC requests asynchronously: KDC proxy POSTs (`http(s)://` KDC URLs), or anything the
@@ -59,10 +66,18 @@ impl KdcSender for Blocking<'_> {
     }
 }
 
+enum Engine {
+    Portable {
+        context: Box<SspiContext>,
+        credentials: Option<CredentialsBuffers>,
+    },
+    #[cfg(windows)]
+    System(Box<system_sspi::Context>),
+}
+
 /// The client side of the HTTP authentication of a WinRM connection.
 pub struct HttpSecurity {
-    context: SspiContext,
-    credentials: Option<CredentialsBuffers>,
+    engine: Engine,
     target: String,
     complete: bool,
     /// A `SEC_CHANNEL_BINDINGS` structure, sent with every step over TLS.
@@ -82,8 +97,18 @@ impl core::fmt::Debug for HttpSecurity {
 }
 
 impl HttpSecurity {
-    /// A client context for the SPN `target` (`HTTP/server.example.com`), with the package of `credentials`.
+    /// A client context for the SPN `target` (`HTTP/server.example.com`), with the package and the security library of
+    /// `credentials`. The current user is that of the calling thread, unless
+    /// [`with_current_logon`](Credentials::with_current_logon) said before who that is.
     pub fn new(credentials: &Credentials, target: String) -> Result<Self> {
+        let backend = credentials.checked_backend();
+        let backend =
+            backend.map_err(|e| Error::Http(HttpError::with_hresult(e.to_string(), hresult::INVALID_ARGUMENT)))?;
+        #[cfg(windows)]
+        if backend == SspiBackend::System {
+            return Self::system(credentials, target);
+        }
+        debug_assert_eq!(backend, SspiBackend::Portable, "only Windows has another one");
         let username = match credentials.username.split_once('\\') {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
             None => Username::new(&credentials.username, credentials.domain.as_deref()),
@@ -130,8 +155,47 @@ impl HttpSecurity {
             .map_err(sspi_error)?
             .credentials_handle;
         Ok(Self {
-            context,
-            credentials: handle,
+            engine: Engine::Portable {
+                context: Box::new(context),
+                credentials: handle,
+            },
+            target,
+            complete: false,
+            channel_bindings: None,
+            scheme,
+            protocol,
+        })
+    }
+
+    #[cfg(windows)]
+    fn system(credentials: &Credentials, target: String) -> Result<Self> {
+        use system_sspi::{Context, CurrentUser, Identity, Options, Package, Protection};
+
+        let user;
+        let identity = if !credentials.username.is_empty() {
+            Identity::account(
+                &credentials.username,
+                credentials.domain.as_deref(),
+                &credentials.password,
+            )
+        } else if let Some(logon) = &credentials.logon {
+            let current = logon
+                .run(CurrentUser::new)
+                .map_err(|e| Error::Http(HttpError::with_hresult(e.to_string(), hresult::ACCESS_DENIED)))?;
+            user = current.map_err(system_error)?;
+            Identity::User(&user)
+        } else {
+            Identity::CurrentUser
+        };
+        let (package, scheme, protocol) = match credentials.package {
+            AuthPackage::Ntlm => (Package::Ntlm, "Negotiate", Protocol::Spnego),
+            AuthPackage::Kerberos => (Package::Kerberos, "Kerberos", Protocol::Kerberos),
+            AuthPackage::Negotiate => (Package::Negotiate, "Negotiate", Protocol::Spnego),
+        };
+        let options = Options::new(Protection::IntegrityAndPrivacy);
+        let context = Context::new(identity, package, &target, options).map_err(system_error)?;
+        Ok(Self {
+            engine: Engine::System(Box::new(context)),
             target,
             complete: false,
             channel_bindings: None,
@@ -194,19 +258,30 @@ impl HttpSecurity {
     /// One step of the exchange, with KDC requests sent by `kdc` (which may await).
     pub async fn step_async(&mut self, server_token: Option<&[u8]>, kdc: &mut impl KdcSender) -> Result<Vec<u8>> {
         let mut input = self.input(server_token);
+        let (context, credentials) = match &mut self.engine {
+            Engine::Portable { context, credentials } => (context, credentials),
+            // It finds the KDC by itself.
+            #[cfg(windows)]
+            Engine::System(context) => {
+                if server_token.is_none() {
+                    context.set_channel_bindings(self.channel_bindings.clone());
+                }
+                let step = context.step(server_token).map_err(system_error)?;
+                self.complete = step.complete;
+                return Ok(step.token);
+            }
+        };
         let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
         let status = {
-            let mut builder = self
-                .context
+            let mut builder = context
                 .initialize_security_context()
-                .with_credentials_handle(&mut self.credentials)
+                .with_credentials_handle(credentials)
                 .with_context_requirements(requirements())
                 .with_target_data_representation(DataRepresentation::Native)
                 .with_target_name(&self.target)
                 .with_input(&mut input)
                 .with_output(&mut output);
-            let mut generator = self
-                .context
+            let mut generator = context
                 .initialize_security_context_impl(&mut builder)
                 .map_err(sspi_error)?;
             let mut state = generator.start();
@@ -249,13 +324,27 @@ impl HttpSecurity {
 
     /// Seals `data` in place and returns the security trailer.
     pub fn seal(&mut self, data: &mut [u8]) -> Result<Vec<u8>> {
-        let size = self.context.query_context_sizes().map_err(sspi_error)?.security_trailer;
+        let context = match &mut self.engine {
+            Engine::Portable { context, .. } => context,
+            #[cfg(windows)]
+            Engine::System(context) => {
+                use system_sspi::Buffer;
+
+                let mut trailer = vec![0; context.sizes().map_err(system_error)?.security_trailer];
+                let lengths = context
+                    .encrypt(&mut [Buffer::Token(&mut trailer), Buffer::Data(data)])
+                    .map_err(system_error)?;
+                trailer.truncate(lengths.token);
+                return Ok(trailer);
+            }
+        };
+        let size = context.query_context_sizes().map_err(sspi_error)?.security_trailer;
         let mut trailer = vec![0; usize::try_from(size).map_err(|_| Error::Http("trailer size".to_owned().into()))?];
         let mut buffers = [
             SecurityBufferRef::token_buf(&mut trailer),
             SecurityBufferRef::data_buf(data),
         ];
-        self.context
+        context
             .encrypt_message(EncryptionFlags::empty(), &mut buffers)
             .map_err(sspi_error)?;
         Ok(trailer)
@@ -263,11 +352,22 @@ impl HttpSecurity {
 
     /// Unseals `sealed` in place, with its security trailer.
     pub fn unseal(&mut self, trailer: &mut [u8], sealed: &mut [u8]) -> Result<()> {
+        let context = match &mut self.engine {
+            Engine::Portable { context, .. } => context,
+            #[cfg(windows)]
+            Engine::System(context) => {
+                use system_sspi::Buffer;
+
+                return context
+                    .decrypt(&mut [Buffer::Token(trailer), Buffer::Data(sealed)])
+                    .map_err(system_error);
+            }
+        };
         let mut buffers = [
             SecurityBufferRef::token_buf(trailer),
             SecurityBufferRef::data_buf(sealed),
         ];
-        self.context.decrypt_message(&mut buffers).map_err(sspi_error)?;
+        context.decrypt_message(&mut buffers).map_err(sspi_error)?;
         Ok(())
     }
 }

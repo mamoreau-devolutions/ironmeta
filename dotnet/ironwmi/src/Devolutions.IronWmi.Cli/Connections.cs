@@ -22,25 +22,16 @@ internal static class Connections
             (host, port) = (name, ParsePort(number) ?? throw new ToolException($"bad port in {args.Host}"));
         }
 
-        if (args.Backend == SecurityBackend.System)
-        {
-            throw new ToolException("--sspi system is not supported over DCOM: use -t winrm or -t https");
-        }
-
-        var kdc = Kdc(args);
-        if (kdc?.Scheme == Uri.UriSchemeHttps && args.KdcAuthority is not null && args.Package != SecurityPackage.Ntlm)
-        {
-            throw new ToolException(
-                "--kdc-ca is not supported over DCOM: have the system trust the certificate of the KDC proxy");
-        }
-
         var options = new WmiClientOptions
         {
             ServerName = host,
             Connector = Connector(args, log),
             Authentication = args.Package,
             Credential = args.Credential,
-            KdcUrl = kdc,
+            UseCurrentUser = args.IsCurrentUser,
+            Backend = args.Backend,
+            KdcUrl = Kdc(args),
+            KdcCertificateAuthorities = KdcAuthorities(args),
             Namespace = args.Namespace,
             Context = Context(args),
 
@@ -64,9 +55,7 @@ internal static class Connections
         }
 
         // Without a CA of its own, the KDC proxy is trusted as the server is.
-        var kdcAuthorities = args.KdcAuthority is { } kdcAuthority
-            ? Certificates(kdcAuthority, "CA certificate of the KDC proxy")
-            : authorities;
+        var kdcAuthorities = KdcAuthorities(args) ?? authorities;
         return new WinRmOptions
         {
             ServerName = host,
@@ -88,6 +77,7 @@ internal static class Connections
                 _ => WinRmAuthentication.Negotiate,
             },
             Credential = args.Credential,
+            UseCurrentUser = args.IsCurrentUser,
             Backend = args.Backend,
             KdcUrl = Kdc(args),
             KdcCertificateAuthorities = kdcAuthorities,
@@ -119,6 +109,9 @@ internal static class Connections
 
     private static IStreamConnector Connector(Arguments args, TextWriter log) =>
         args.IsVerbose ? new LoggingConnector(log) : TcpStreamConnector.Instance;
+
+    private static X509Certificate2Collection? KdcAuthorities(Arguments args) =>
+        args.KdcAuthority is { } authority ? Certificates(authority, "CA certificate of the KDC proxy") : null;
 
     /// <summary>The message leaves the URL out: that of a gateway has a token in it.</summary>
     private static Uri? Kdc(Arguments args) => args.Kdc is not { } url ? null

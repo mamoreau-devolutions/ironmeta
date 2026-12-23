@@ -133,7 +133,10 @@ public class WinRmLiveTests
         };
         if (!isCurrentUser)
         {
-            await CheckAsync(options);
+            // Outside of the domain, Windows finds no KDC for its short name.
+            var account = options.Credential!;
+            var domain = options.ServerName.Split('.', 2)[^1];
+            await CheckAsync(options with { Credential = new(account.UserName, account.Password, domain) });
             return;
         }
 

@@ -21,6 +21,7 @@ pub use callback::{AsyncOperation, SinkEvent};
 pub use client::{EventSubscription, ObjectSink, PendingCall, PendingNamespace, QueryResults, WmiClient};
 pub use error::{Error, Result};
 pub use hyperv::{Checkpoint, HyperV, MachineAction, VirtualMachine};
+pub use ironmsrpc_tokio::connector::SspiBackend;
 pub use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 pub use ironmsrpc_tokio::dcom::DcomClient;
 pub use ironmsrpc_tokio::pdu::AuthLevel;

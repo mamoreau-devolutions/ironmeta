@@ -49,6 +49,10 @@ picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "test-util"] }
 tracing-subscriber = { workspace = true }
 
+# A process with other credentials, for `tests/system_sspi.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
 [lints]
 workspace = true
 
@@ -63,6 +67,10 @@ required-features = ["winrm"]
 [[test]]
 name = "query_client"
 required-features = ["winrm"]
+
+[[test]]
+name = "system_sspi"
+required-features = ["winrm-tls"]
 
 [[test]]
 name = "winrm_server"

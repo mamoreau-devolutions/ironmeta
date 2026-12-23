@@ -95,8 +95,8 @@ DCOM itself ([MS-DCOM]: activation, OXID resolution, `IRemUnknown`, pinging) liv
 
 `WinRmClient` (feature `winrm` of `ironwmi-tokio`) keeps one HTTP/1.1 connection to port 5985. It
 authenticates on empty POSTs with the package of the credentials: NTLM (raw tokens under the `Negotiate`
-scheme), Kerberos (`Kerberos` scheme, SPN `HTTP/fqdn`) or SPNEGO (`Negotiate`), through its own sspi-rs
-context (`http_auth`: no DCE style, unlike RPC), and completes mutual authentication with the token of the
+scheme), Kerberos (`Kerberos` scheme, SPN `HTTP/fqdn`) or SPNEGO (`Negotiate`), through its own context of
+sspi-rs, or of Windows' SSPI (`HttpSecurity` of `ironwmi-winrm`: no DCE style, unlike RPC), and completes mutual authentication with the token of the
 final response. It then sends every envelope sealed with that context in a `multipart/encrypted` body
 (`application/HTTP-SPNEGO-session-encrypted`, or `HTTP-Kerberos-session-encrypted` for raw Kerberos), as WinRM requires when unencrypted traffic is not allowed.
 Queries use `Enumerate` with `w:OptimizeEnumeration` and then `Pull` until `EndOfSequence`. Values arrive as

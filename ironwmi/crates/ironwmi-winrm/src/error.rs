@@ -47,6 +47,17 @@ impl HttpError {
         )
     }
 
+    /// The SSPI of Windows failed.
+    #[cfg(windows)]
+    pub(crate) fn system_security(error: &system_sspi::Error) -> Self {
+        Self::with_hresult(
+            format!("SSPI of Windows: {error}"),
+            error.status().map_or(hresult::INVALID_DATA, |status| {
+                hresult::from_security_status(status.cast_unsigned())
+            }),
+        )
+    }
+
     pub fn hresult(&self) -> u32 {
         self.hresult
     }

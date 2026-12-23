@@ -53,6 +53,19 @@ for service in client.query("SELECT State FROM Win32_Service WHERE Name = 'W32Ti
 }
 ```
 
+`Credentials` have the security library, for DCOM and WinRM: sspi-rs by default, for an account and its password, or that of
+Windows with `with_backend(SspiBackend::System)`. The latter also logs in as the current user, without a password:
+
+```rust,ignore
+let credentials = Credentials::current_user().with_package(AuthPackage::Negotiate);
+let client = WinRmConnector::http("server.example.com", credentials).connect("root\\cimv2").await?;
+```
+
+The current user is that of the thread that makes the connector, also on the connections it opens later. Windows finds the KDC by
+itself, so it takes no KDC URL; outside of the domain, give the account as `user@dns.domain`. CredSSP has sspi-rs only. The
+library is the same for a whole client: a failure of one is never tried with the other. `--sspi` of the tool has `auto` (the
+default: that of Windows for the current user only), `sspi-rs` and `system`.
+
 What `New-CimSessionOption` of PowerShell sets for a session is here:
 
 | `New-CimSessionOption` | Here |
@@ -88,7 +101,7 @@ firewall lets DCOM in.
 - Windows: restart and shutdown, and reading the registry in its 64-bit or 32-bit view, over DCOM
 - Transports: DCOM ([MS-DCOM] over MS-RPC, with `ironmsrpc-dcom` of [ironmsrpc]) and WS-Management ([MS-WSMV], `ironwmi-wsman`, over HTTP
   with WinRM message encryption)
-- Authentication: NTLM, Kerberos and Negotiate through [sspi-rs], packet privacy
+- Authentication: NTLM, Kerberos and Negotiate through [sspi-rs] or, by choice, the SSPI of Windows, packet privacy
 - HTTP Digest (RFC 7616, MD5 and SHA-256) for servers of WS-Management that are not Windows, such as Intel AMT, in
   `ironwmi-tokio`, the test server and the proxy: `WinRmConnector::amt`. Tried with the test server only, not on real
   computers yet. The browser client does not have it

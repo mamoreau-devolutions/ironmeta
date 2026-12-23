@@ -1,4 +1,5 @@
 using System.Net;
+using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronWmi.Connector;
@@ -61,6 +62,37 @@ public class WmiClientLiveTests
         Assert.IsType<CimValue.Uint32>(os.Get("NumberOfUsers"));
         Assert.IsType<CimValue.Array>(os.Get("MUILanguages"));
         Assert.Equal("Win32_OperatingSystem=@", os.RelativePath());
+    }
+
+    /// <summary>The SSPI of Windows, with the account, or as a current user who has it for the network.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task WithTheSspiOfWindows(SecurityPackage package, bool isCurrentUser)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        var options = Options() with { Authentication = package, Backend = SecurityBackend.System };
+
+        var account = options.Credential!;
+        if (isCurrentUser)
+        {
+            await NetworkUser.RunAsync(account, () => RunAsync(options with { Credential = null, UseCurrentUser = true }));
+            return;
+        }
+
+        // Outside of the domain, Windows finds no KDC for its short name.
+        var domain = options.ServerName.Split('.', 2)[^1];
+        await RunAsync(options with { Credential = new NetworkCredential(account.UserName, account.Password, domain) });
+
+        static async Task RunAsync(WmiClientOptions options)
+        {
+            await using var client = await WmiClient.ConnectAsync(options);
+            await CheckOperatingSystemAsync(client);
+        }
     }
 
     /// <summary>Calls that are signed and not encrypted, and a language.</summary>

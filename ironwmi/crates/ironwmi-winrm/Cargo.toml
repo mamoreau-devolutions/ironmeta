@@ -32,6 +32,10 @@ picky-asn1-x509 = "0.16"
 sha1 = "0.11"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
+[target.'cfg(windows)'.dependencies]
+# Windows' own SSPI, as an option.
+system-sspi = { workspace = true }
+
 [dev-dependencies]
 ironwmi-server = { workspace = true }
 # The live test's KDC proxy client.

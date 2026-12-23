@@ -41,6 +41,16 @@ public class ArgumentsTests
     {
         var args = Parse(["query", "h", "-u", "u", "-p", "p", "-t", "winrm", .. options]);
         Assert.Equal(expected, Connections.WinRm(args, TextWriter.Null).Backend);
+        Assert.Equal(expected, Connections.Dcom(args, TextWriter.Null).Backend);
+    }
+
+    [Fact]
+    public void TheCurrentUser()
+    {
+        var args = Parse("query", "h", "--sspi", "system");
+        var (dcom, winRm) = (Connections.Dcom(args, TextWriter.Null), Connections.WinRm(args, TextWriter.Null));
+        Assert.True(dcom is { UseCurrentUser: true, Credential: null, Backend: SecurityBackend.System });
+        Assert.True(winRm is { UseCurrentUser: true, Credential: null, Backend: SecurityBackend.System });
     }
 
     [Fact]
@@ -113,8 +123,7 @@ public class ArgumentsTests
     [InlineData("https needs --ca <file> or --insecure", "class", "-t", "https")]
     [InlineData("https needs --ca <file> or --insecure", "identify", "-t", "https")]
     [InlineData("the value of --kdc is not a URL", "class", "--kdc", "token-of-a-gateway")]
-    [InlineData("--kdc-ca is not supported over DCOM", "class", "--kdc", "https://kdc.invalid/KdcProxy", "--kdc-ca", "")]
-    [InlineData("--sspi system is not supported over DCOM", "class", "--sspi", "system")]
+    [InlineData("CA certificate of the KDC proxy: ", "class", "--kdc", "https://kdc.invalid/KdcProxy", "--kdc-ca", "")]
     [InlineData("CA certificate: ", "class", "-t", "https", "--ca", "")]
     public async Task Refusals(string error, string command, params string[] options)
     {

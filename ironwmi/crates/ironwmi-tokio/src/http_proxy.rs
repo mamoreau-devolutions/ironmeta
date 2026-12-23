@@ -71,7 +71,7 @@ impl HttpProxy {
     /// Authenticates to the proxy with the package of `credentials`: NTLM, Kerberos (SPN `HTTP/proxy`) or Negotiate.
     #[must_use]
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
-        self.login = Login::Package(Box::new(credentials));
+        self.login = Login::Package(Box::new(credentials.with_current_logon()));
         self
     }
 

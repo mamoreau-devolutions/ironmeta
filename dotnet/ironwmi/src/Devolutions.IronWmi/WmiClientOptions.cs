@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
@@ -49,8 +50,19 @@ public sealed record WmiClientOptions
     /// <summary>Authenticates as the current Windows user: see <see cref="ClientSecurityOptions.UseCurrentUser"/>.</summary>
     public bool UseCurrentUser { get; init; }
 
+    /// <summary>
+    /// The security library: by default, that of Windows for the current user, and the portable one for an account. What the
+    /// chosen one cannot do is an error when a connection authenticates: see <see cref="RpcConnectionOptions.Backend"/>.
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
     /// <summary>The KDC or the KDC proxy: see <see cref="ClientSecurityOptions.KdcUrl"/>.</summary>
     public Uri? KdcUrl { get; init; }
+
+    /// <summary>
+    /// More authorities to trust for a KDC proxy: see <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
 
     /// <summary>The namespace to log in to.</summary>
     public string Namespace { get; init; } = "root\\cimv2";
@@ -127,7 +139,9 @@ public sealed record WmiClientOptions
             UseCurrentUser = UseCurrentUser,
             Package = Authentication,
             TargetName = $"host/{ServerName}",
+            Backend = Backend,
             KdcUrl = KdcUrl,
+            KdcCertificateAuthorities = KdcCertificateAuthorities,
             Connector = new CredentialCheck(this),
             Bind = new BindConfig { AuthLevel = AuthenticationLevel },
         };

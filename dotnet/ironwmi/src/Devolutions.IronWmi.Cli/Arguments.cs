@@ -43,17 +43,17 @@ internal sealed class Arguments
                                             unauthenticated, which tells only the stack version
 
         Options:
-          -u, --user <user>          DOMAIN\user, user@REALM or user
+          -u, --user <user>          DOMAIN\user, user@REALM or user; none for the current user, with --sspi system
           -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
           -n, --namespace <ns>       WMI namespace (default: root\cimv2)
           -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                                      or credssp (HTTP with CredSSP, which gives the password to the server)
               --auth <package>       negotiate (default), ntlm or kerberos; not for credssp
-              --sspi <library>       WinRM: the security library, auto (default), sspi-rs or system (that of Windows,
+              --sspi <library>       the security library, auto (default), sspi-rs or system (that of Windows,
                                      which finds the KDC itself); not system for credssp
               --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
                                      such as https://gateway.example.com/KdcProxy
-              --kdc-ca <file>        WinRM: trust this CA certificate (PEM or DER) for an https:// KDC proxy
+              --kdc-ca <file>        trust this CA certificate (PEM or DER) for an https:// KDC proxy
               --ca <file>            HTTPS: trust this CA certificate (PEM or DER)
               --insecure             HTTPS: accept any server certificate
               --count <n>            watch: stop after n events
@@ -98,6 +98,9 @@ internal sealed class Arguments
     public SecurityPackage Package { get; private set; } = SecurityPackage.Negotiate;
 
     public SecurityBackend Backend { get; private set; }
+
+    /// <summary>Whether the user is that of the process, whom only the library of Windows can log in.</summary>
+    public bool IsCurrentUser { get; private set; }
 
     /// <summary>The URL of the KDC, as given: it may have a token in it.</summary>
     public string? Kdc { get; private set; }
@@ -344,6 +347,12 @@ internal sealed class Arguments
             {
                 return;
             }
+        }
+
+        if (_user is null && Backend == SecurityBackend.System)
+        {
+            IsCurrentUser = true;
+            return;
         }
 
         var user = _user ?? throw new UsageException("--user is required");

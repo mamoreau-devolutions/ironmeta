@@ -161,12 +161,11 @@ job. `HyperVManager` uses it, on the namespace `root\virtualization\v2`, to star
 rename and delete their checkpoints. It is written from the classes of Windows and not tried on virtual machines yet.
 `InstanceType.ToCimXml` gives an instance as text, which some methods take.
 
-`WinRmOptions.Backend` chooses the security library at run time, for the login and for the encryption of the messages:
+`WinRmOptions.Backend` and `WmiClientOptions.Backend` choose the security library at run time, for the login and for the encryption of the messages:
 `Portable` (sspi-rs, with an account and its password), `System` (that of Windows, for the current user or an account) or
 `Auto` (the default), which is Windows for the current user and portable for an account; `--sspi` of the tool has `sspi-rs`,
 `system` and `auto`. [dotnet/README.md](../README.md#portable-or-windows-sspi) tells what each can do. All the connections of a
-transport have it, also those of a proxy to its server. CredSSP is portable only: with `System` it is an error. DCOM does not
-have the choice.
+transport have it, also those of a proxy to its server. CredSSP is portable only: with `System` it is an error.
 
 ```csharp
 var options = new WinRmOptions
@@ -271,7 +270,6 @@ WinRM:
   and those of one `WinRmServer` the answers that it keeps; in Rust, the clones of a connector and of a `RobustConnections`.
 - `WinRmTlsOptions.RevocationMode` asks the authorities if a certificate was revoked; in Rust, the application gives rustls the
   revocation lists.
-- `WinRmOptions.Backend` and `--sspi` choose the SSPI of Windows; the Rust client has sspi-rs only.
 - One transport can have several connections and is safe for concurrent use; the Rust client has one connection and takes
   `&mut self`.
 - Queries are `IAsyncEnumerable`. When the caller stops before the end, the client releases the enumeration.
@@ -328,7 +326,7 @@ WinRM proxy:
 
 Command-line tool:
 
-- `--kdc-ca` works over WinRM only. A KDC proxy may also have a certificate that the system trusts, and `--insecure` does not
+- A KDC proxy may also have a certificate that the system trusts, and `--insecure` does not
   apply to it.
 - `--verbose` tells about the connections only; `RUST_LOG` has no effect.
 - Ctrl+C ends the subscription on the server before the tool; a second one ends the tool at once.

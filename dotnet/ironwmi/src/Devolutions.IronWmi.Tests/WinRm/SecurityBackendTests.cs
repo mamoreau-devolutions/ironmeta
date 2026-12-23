@@ -111,6 +111,41 @@ public sealed class SecurityBackendTests : IDisposable
         Assert.Equal([SecurityBackend.System], factory.Backends);
     }
 
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task OverDcom(SecurityPackage package, bool isCurrentUser)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "only Windows has its SSPI");
+        await using var server = new DcomHost(account: s_alice);
+        var options = server.Client with
+        {
+            Authentication = package,
+            Credential = isCurrentUser ? null : s_alice,
+            UseCurrentUser = isCurrentUser,
+            Backend = SecurityBackend.System,
+        };
+        await (isCurrentUser ? NetworkUser.RunAsync(s_alice, RunAsync) : RunAsync());
+
+        async Task RunAsync()
+        {
+            await using var client = await WmiClient.ConnectAsync(options);
+            Assert.NotEmpty(await client.QueryAsync("SELECT * FROM Win32_Process").ToListAsync());
+        }
+    }
+
+    /// <summary>What the chosen library cannot do never goes to the other one, over DCOM either.</summary>
+    [Fact]
+    public async Task RefusalsOverDcom()
+    {
+        await using var server = new DcomHost();
+        var options = server.Client with { Backend = SecurityBackend.System, KdcUrl = new Uri("tcp://kdc.example.com") };
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => WmiClient.ConnectAsync(options));
+        Assert.IsType(OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
+    }
+
     /// <summary>What Devolutions Gateway gives with a connection is not for Windows.</summary>
     [Fact]
     public async Task TheCredentialOfAConnectionIsForThePortableOne()

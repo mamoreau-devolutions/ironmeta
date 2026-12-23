@@ -104,6 +104,7 @@ fn connector_hresult(error: &ironmsrpc_tokio::connector::ConnectorError) -> u32 
     match error {
         ConnectorError::Decode(_) | ConnectorError::Encode(_) => hresult::BAD_STUB_DATA,
         ConnectorError::Sspi(e) => hresult::from_security_status(e.error_type as u32),
+        ConnectorError::SystemSspi { status, .. } => hresult::from_security_status(status.cast_unsigned()),
         ConnectorError::NoContextAccepted => hresult::UNKNOWN_INTERFACE,
         ConnectorError::Fault { status, .. } => hresult::from_rpc_status(*status),
         ConnectorError::Config(_) | ConnectorError::InvalidState(_) => hresult::INVALID_ARGUMENT,

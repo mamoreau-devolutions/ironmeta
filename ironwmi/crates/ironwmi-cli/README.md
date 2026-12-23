@@ -40,6 +40,8 @@ an `IWbemContext` over DCOM, a typed `wmi:` option over WinRM, which Windows tur
 `--arch 32` (or `64`) sets `__ProviderArchitecture` and `__RequiredArchitecture`: `StdRegProv` then works in
 the 32-bit registry view (`SOFTWARE\WOW6432Node`), checked over both transports against a Windows 11 host.
 
+`--sspi system` logs in with the security library of Windows, and as the current user without `-u`.
+
 `--kdc` takes a KDC proxy URL ([MS-KKDCP]) as well as `tcp://` / `udp://`, over DCOM and WinRM;
 `--kdc-ca` is the CA its certificate is trusted through (over `-t https`, `--ca` serves when it is not given).
 

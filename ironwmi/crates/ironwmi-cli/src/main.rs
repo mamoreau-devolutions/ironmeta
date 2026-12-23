@@ -10,7 +10,8 @@ use ironwmi::pdu::flags;
 use ironwmi::wmio::{AssociationQuery, CimValue, InstanceType, PathParts};
 use ironwmi::wsman::{AssociationFilter, ClassSchema, Instance, PropertySchema, Value, cim_type_name};
 use ironwmi::{
-    AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, WinRmClient, WinRmConnector, WmiClient,
+    AuthPackage, ContextValue, Credentials, DcomClient, KdcProxyConfig, SspiBackend, WinRmClient, WinRmConnector,
+    WmiClient,
 };
 
 const USAGE: &str = "\
@@ -34,12 +35,14 @@ Commands:
                                     unauthenticated, which tells only the stack version
 
 Options:
-  -u, --user <user>          DOMAIN\\user, user@REALM or user
+  -u, --user <user>          DOMAIN\\user, user@REALM or user; none for the current user, with --sspi system
   -p, --password <pass>      password (default: $IRONWMI_PASSWORD)
   -n, --namespace <ns>       WMI namespace (default: root\\cimv2)
   -t, --transport <t>        dcom (default), winrm (HTTP, port 5985, message encryption), https (port 5986)
                              or credssp (HTTP with CredSSP, which delegates the credentials)
       --auth <package>       negotiate (default), ntlm or kerberos
+      --sspi <library>       the security library, auto (default), sspi-rs or system (that of Windows, which
+                             finds the KDC itself); not system for credssp
       --kdc <url>            KDC URL for Kerberos, such as tcp://dc.example.com:88, or a KDC proxy
                              such as https://gateway.example.com/KdcProxy
       --kdc-ca <file>        trust this CA certificate (PEM or DER) for an https:// KDC proxy
@@ -101,6 +104,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut namespace = "root\\cimv2".to_owned();
     let mut transport = Transport::Dcom;
     let mut package = AuthPackage::Negotiate;
+    let mut backend = SspiBackend::Auto;
     let mut kdc = None;
     let mut kdc_ca = None;
     let mut ca = None;
@@ -137,6 +141,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "ntlm" => AuthPackage::Ntlm,
                     "kerberos" => AuthPackage::Kerberos,
                     other => return Err(format!("unknown authentication package {other}")),
+                }
+            }
+            "--sspi" => {
+                backend = match value(&arg)?.to_ascii_lowercase().as_str() {
+                    "sspi-rs" => SspiBackend::Portable,
+                    "system" => SspiBackend::System,
+                    "auto" => SspiBackend::Auto,
+                    other => return Err(format!("--sspi is one of auto, sspi-rs, system, not {other}")),
                 }
             }
             "--kdc" => kdc = Some(value(&arg)?),
@@ -191,17 +203,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if command == "identify" && transport == Transport::Dcom {
         transport = Transport::WinRm;
     }
-    let user = if anonymous {
-        String::new()
-    } else {
-        user.ok_or("--user is required")?
+    if transport == Transport::CredSsp && backend == SspiBackend::System {
+        return Err("credssp works with --sspi sspi-rs only".to_owned());
+    }
+    let credentials = match user {
+        Some(user) => Credentials::new(user, password.ok_or("--password or $IRONWMI_PASSWORD is required")?),
+        None if anonymous || backend == SspiBackend::System => Credentials::new("", ""),
+        None => return Err("--user is required".to_owned()),
     };
-    let password = if anonymous {
-        String::new()
-    } else {
-        password.ok_or("--password or $IRONWMI_PASSWORD is required")?
-    };
-    let mut credentials = Credentials::new(user, password).with_package(package);
+    let mut credentials = credentials.with_package(package).with_backend(backend);
     if let Some(kdc) = kdc {
         credentials = credentials.with_kdc_url(kdc);
     }
@@ -1031,6 +1041,26 @@ mod tests {
             parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "300"].map(String::from)).unwrap();
         assert_eq!(with_timeout.timeout, Some(300));
         assert!(parse_args(["query", "h", "-u", "u", "-p", "p", "--timeout", "0"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn security_library() {
+        let parse = |options: &[&str]| parse_args(["query", "h"].iter().chain(options).map(|&arg| arg.to_owned()));
+        let account = ["-u", "u", "-p", "p"];
+        for (name, expected) in [
+            ("auto", SspiBackend::Auto),
+            ("SSPI-RS", SspiBackend::Portable),
+            ("system", SspiBackend::System),
+        ] {
+            let args = parse(&[&account[..], &["--sspi", name]].concat()).unwrap();
+            assert_eq!(args.credentials.backend, expected);
+        }
+        assert_eq!(parse(&account).unwrap().credentials.backend, SspiBackend::Auto);
+        let current = parse(&["--sspi", "system"]).unwrap().credentials;
+        assert_eq!((current.username.as_str(), current.password.as_str()), ("", ""));
+        assert_eq!(parse(&[]).err().unwrap(), "--user is required");
+        assert!(parse(&["--sspi", "windows"]).is_err());
+        assert!(parse(&["--sspi", "system", "-t", "credssp"]).is_err());
     }
 
     #[test]
