@@ -94,6 +94,8 @@ enum CallState {
     /// Forwarded: the server's answer is followed.
     Forwarded {
         info: RequestInfo,
+        /// Whether the last fragment of the request was forwarded.
+        sent: bool,
         /// The response so far, when it is reassembled for the filter.
         response: Option<Vec<u8>>,
         /// The response was too long to keep.
@@ -101,6 +103,8 @@ enum CallState {
     },
     /// Denied: the remaining fragments are dropped; `close` once the last one is in.
     Dropped { close: bool },
+    /// Answered before its last fragment: the rest is forwarded.
+    Answered,
 }
 
 /// A bind or alter_context the server has not answered.
@@ -205,6 +209,33 @@ impl<F: Filter> Relay<F> {
             _ => {}
         }
         call
+    }
+
+    /// Ends a call that the server answered, if it is followed: forgotten once its request is whole. A server may answer
+    /// before that, as when it refuses the call, while the rest is on its way.
+    fn answered(&mut self, call_id: u32) -> Option<(RequestInfo, Option<Vec<u8>>)> {
+        if !matches!(self.calls.get(&call_id), Some(CallState::Forwarded { .. })) {
+            return None;
+        }
+        let Some(CallState::Forwarded {
+            info, sent, response, ..
+        }) = self.forget(call_id)
+        else {
+            unreachable!()
+        };
+        if !sent {
+            self.calls.insert(call_id, CallState::Answered);
+        }
+        Some((info, response))
+    }
+
+    /// Makes room: a client may leave a request unfinished once it has the answer.
+    fn forget_answered(&mut self) -> bool {
+        let answered = self
+            .calls
+            .iter()
+            .find_map(|(id, call)| matches!(call, CallState::Answered).then_some(*id));
+        answered.is_some_and(|call_id| self.calls.remove(&call_id).is_some())
     }
 
     /// Refuses the binds and alter_contexts that could make the relay and the server disagree about a context, and
@@ -327,7 +358,7 @@ impl<F: Filter> Relay<F> {
                     }
                     Some(CallState::Dropped { .. }) => Ok(Output::default()),
                     // The server may never answer it: nothing is kept for it any more, and what still comes passes.
-                    Some(CallState::Forwarded { .. }) if orphaned => {
+                    Some(CallState::Forwarded { .. } | CallState::Answered) if orphaned => {
                         self.forget(call_id);
                         Ok(Output {
                             to_server: vec![pdu.to_vec()],
@@ -373,7 +404,7 @@ impl<F: Filter> Relay<F> {
                 return Err(RelayError::Protocol(format!("call ID {call_id} is in use")));
             }
             self.forget(call_id);
-            if self.calls.len() >= MAX_CALLS {
+            if self.calls.len() >= MAX_CALLS && !self.forget_answered() {
                 return Err(RelayError::Protocol(String::from("too many calls without an answer")));
             }
             let context = self.contexts.get(&request.context_id).copied();
@@ -410,11 +441,22 @@ impl<F: Filter> Relay<F> {
             }
         }
         match self.calls.get_mut(&call_id) {
-            Some(CallState::Forwarded { .. }) => Ok(Output {
-                to_server: vec![bytes.to_vec()],
-                to_client: Vec::new(),
-                close: false,
-            }),
+            Some(CallState::Forwarded { sent, .. }) => {
+                *sent = pdu.is_last_frag();
+                Ok(Output {
+                    to_server: vec![bytes.to_vec()],
+                    ..Output::default()
+                })
+            }
+            Some(CallState::Answered) => {
+                if pdu.is_last_frag() {
+                    self.calls.remove(&call_id);
+                }
+                Ok(Output {
+                    to_server: vec![bytes.to_vec()],
+                    ..Output::default()
+                })
+            }
             Some(CallState::Dropped { close }) => {
                 let close = *close && pdu.is_last_frag();
                 if pdu.is_last_frag() {
@@ -486,7 +528,7 @@ impl<F: Filter> Relay<F> {
         };
         match verdict {
             Verdict::Allow => {
-                self.forwarded(info);
+                self.forwarded(info, held.is_some());
                 Ok(held.map(|fragments| Output {
                     to_server: fragments,
                     to_client: Vec::new(),
@@ -511,7 +553,7 @@ impl<F: Filter> Relay<F> {
             }
             Verdict::Rewrite(stub) => {
                 let fragments = self.fragments(&info, &stub)?;
-                self.forwarded(info);
+                self.forwarded(info, true);
                 Ok(Some(Output {
                     to_server: fragments,
                     to_client: Vec::new(),
@@ -521,10 +563,11 @@ impl<F: Filter> Relay<F> {
         }
     }
 
-    fn forwarded(&mut self, info: RequestInfo) {
+    fn forwarded(&mut self, info: RequestInfo, sent: bool) {
         let call_id = info.call_id;
         let state = CallState::Forwarded {
             info,
+            sent,
             response: None,
             too_long: false,
         };
@@ -621,7 +664,7 @@ impl<F: Filter> Relay<F> {
                         }
                     }
                     if decoded.is_last_frag()
-                        && let Some(CallState::Forwarded { info, response, .. }) = self.forget(call_id)
+                        && let Some((info, response)) = self.answered(call_id)
                     {
                         self.filter.on_response(&info, Ok(response.as_deref()));
                     }
@@ -630,7 +673,7 @@ impl<F: Filter> Relay<F> {
             PduBody::Fault(fault) => {
                 // An alter_context may be answered by a fault.
                 self.offers.remove(&call_id);
-                if let Some(CallState::Forwarded { info, .. }) = self.forget(call_id) {
+                if let Some((info, _)) = self.answered(call_id) {
                     self.filter.on_response(&info, Err(fault.status));
                 }
             }
@@ -1029,6 +1072,41 @@ mod tests {
         }
         send(crate::AllowAll);
         send(Seen::default());
+    }
+
+    /// A server may answer before it has the whole request, as when it refuses it: the rest of it, which the client had
+    /// already sent, was of an unknown call, and ended the connection.
+    #[test]
+    fn a_call_answered_before_its_last_fragment() {
+        let fault = |call_id| fault(call_id, 0, 5).unwrap();
+        let response = |call_id| {
+            let response = ironmsrpc_pdu::Response {
+                alloc_hint: 0,
+                context_id: 0,
+                cancel_count: 0,
+                stub_data: vec![1],
+            };
+            encode_vec(&Pdu::new(call_id, PduBody::Response(response))).unwrap()
+        };
+        for answer in [fault(1), response(1)] {
+            let mut relay = Relay::new(crate::AllowAll);
+            relay.from_client(&fragment(1, PfcFlags::FIRST_FRAG, b"a")).unwrap();
+            assert_eq!(relay.from_server(&answer).unwrap().to_client, [answer]);
+            for flags in [PfcFlags::empty(), PfcFlags::LAST_FRAG] {
+                let rest = fragment(1, flags, b"b");
+                assert_eq!(relay.from_client(&rest).unwrap().to_server, [rest]);
+            }
+            assert!(relay.calls.is_empty());
+            assert!(relay.from_client(&fragment(1, PfcFlags::LAST_FRAG, b"b")).is_err());
+
+            // A client may also leave its requests there: they do not add up.
+            for call_id in 0..=u32::try_from(MAX_CALLS).unwrap() {
+                relay
+                    .from_client(&fragment(call_id, PfcFlags::FIRST_FRAG, b""))
+                    .unwrap();
+                relay.from_server(&response(call_id)).unwrap();
+            }
+        }
     }
 
     /// A cancel leaves a held call as it is, and follows it; an orphaned one is dropped, and ends a connection whose

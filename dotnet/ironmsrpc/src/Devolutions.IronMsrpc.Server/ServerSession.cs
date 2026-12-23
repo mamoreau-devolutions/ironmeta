@@ -49,6 +49,11 @@ internal sealed class ServerSession(RpcServer server, ServerConnection connectio
             await stop.CancelAsync().ConfigureAwait(false);
             await transport.DisposeAsync().ConfigureAwait(false);
             await reading.ConfigureAwait(false);
+            if (_arrival is { } arrival)
+            {
+                // A streaming call left it: it may hold the failure that ended the receiving, which was reported already.
+                await ((Task)arrival).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
         }
     }
 

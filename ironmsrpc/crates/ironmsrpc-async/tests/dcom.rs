@@ -463,3 +463,64 @@ async fn connections_are_shared() {
     assert_eq!(*ports.lock().unwrap(), [135, address.port(), address.port()]);
     adder.release().await.unwrap();
 }
+
+/// A server of which the first connection binds, and then stops answering.
+struct SilentFirst {
+    address: SocketAddr,
+    connections: AtomicUsize,
+}
+
+impl Connect for SilentFirst {
+    type Stream = Compat<tokio::io::DuplexStream>;
+
+    fn connect(&self, _port: u16) -> LocalBoxFuture<'_, std::io::Result<Self::Stream>> {
+        Box::pin(async move {
+            let is_first = self.connections.fetch_add(1, Ordering::SeqCst) == 0;
+            let (mut from_server, mut to_server) = tokio::io::split(memory::connect(self.address)?);
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (mut from_client, mut to_client) = tokio::io::split(gateway);
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+            tokio::spawn(async move {
+                if is_first {
+                    let mut bind_ack = [0; 1024];
+                    let len = tokio::io::AsyncReadExt::read(&mut from_server, &mut bind_ack)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::write_all(&mut to_client, &bind_ack[..len])
+                        .await
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                }
+                tokio::io::copy(&mut from_server, &mut to_client).await
+            });
+            Ok(Compat(client))
+        })
+    }
+}
+
+/// A caller gives up an activation that the resolver does not answer: every later one waited on the same connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activation_given_up() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || {
+        Arc::new(Adder::default())
+    })]);
+    let address = memory::start(Server::new(
+        Services::new(server.services()),
+        ConnectionConfig::new(Vec::new()),
+    ));
+    server.set_endpoint("testserver", address.port());
+    let connect = SilentFirst {
+        address,
+        connections: AtomicUsize::new(0),
+    };
+    let make_binder = Box::new(|interfaces| Binder::new(BindConfig::new(interfaces).with_ndr64(false)));
+    let dcom = DcomClient::new(connect, make_binder, None);
+    let limit = std::time::Duration::from_secs(20);
+    let given_up = tokio::time::timeout(limit / 20, dcom.activate(CLSID_ADDER, IID_IADDER)).await;
+    assert!(given_up.is_err());
+    let adder = tokio::time::timeout(limit, dcom.activate(CLSID_ADDER, IID_IADDER))
+        .await
+        .expect("another connection")
+        .expect("activation");
+    adder.release().await.unwrap();
+}

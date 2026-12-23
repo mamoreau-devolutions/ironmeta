@@ -37,6 +37,11 @@ public sealed class RpcClient : IAsyncDisposable
 
     /// <summary>One alter_context at a time: held until its answer, even when its caller gave up.</summary>
     private readonly SemaphoreSlim _altering = new(1);
+
+    /// <summary>
+    /// Canceled when the connection is closed, ends or fails: whoever waits for a turn, or for a server that stopped reading,
+    /// learns it.
+    /// </summary>
     private readonly CancellationTokenSource _closing = new();
 
     private RpcClient(IRpcTransport transport, Association association)
@@ -161,11 +166,11 @@ public sealed class RpcClient : IAsyncDisposable
     public async Task<PresentationContext> AlterContextAsync(
         SyntaxId syntax, bool ndr64 = true, CancellationToken cancellationToken = default)
     {
-        await _altering.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await WaitForTurnAsync(_altering, cancellationToken).ConfigureAwait(false);
         TaskCompletionSource<Received> waiter;
         try
         {
-            await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForTurnAsync(_sending, cancellationToken).ConfigureAwait(false);
             byte[] pdu;
             try
             {
@@ -205,14 +210,24 @@ public sealed class RpcClient : IAsyncDisposable
     /// Calls <paramref name="opnum"/> of <paramref name="syntax"/> with a marshaled stub; returns the response stub.
     /// </summary>
     /// <param name="objectId">The object UUID (an IPID for DCOM).</param>
-    public async Task<byte[]> CallAsync(
+    public Task<byte[]> CallAsync(
         SyntaxId syntax,
         ushort opnum,
         ReadOnlyMemory<byte> stub,
         Guid? objectId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        CallAsync(syntax, null, opnum, stub, objectId, cancellationToken);
+
+    /// <param name="contextId">The presentation context; that of <paramref name="syntax"/> when the call is sent if null.</param>
+    private async Task<byte[]> CallAsync(
+        SyntaxId syntax,
+        ushort? contextId,
+        ushort opnum,
+        ReadOnlyMemory<byte> stub,
+        Guid? objectId,
+        CancellationToken cancellationToken)
     {
-        await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await WaitForTurnAsync(_sending, cancellationToken).ConfigureAwait(false);
         Call call;
         TaskCompletionSource<Received> waiter;
         try
@@ -220,7 +235,7 @@ public sealed class RpcClient : IAsyncDisposable
             lock (_association)
             {
                 ThrowIfFailed();
-                call = _association.Request(Context(syntax).ContextId, opnum, objectId, stub.Span);
+                call = _association.Request(contextId ?? Context(syntax).ContextId, opnum, objectId, stub.Span);
                 waiter = NewWaiter();
                 _calls.Add(call.CallId, waiter);
             }
@@ -265,12 +280,14 @@ public sealed class RpcClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(encode);
         ArgumentNullException.ThrowIfNull(decode);
-        var transferSyntax = Context(syntax).Syntax;
-        var encoder = new NdrEncoder(transferSyntax);
+
+        // The request goes out on the context it is encoded for, even if another one replaces it meanwhile.
+        var context = Context(syntax);
+        var encoder = new NdrEncoder(context.Syntax);
         encode(encoder);
-        var response = await CallAsync(syntax, opnum, encoder.ToArray(), objectId, cancellationToken)
+        var response = await CallAsync(syntax, context.ContextId, opnum, encoder.ToArray(), objectId, cancellationToken)
             .ConfigureAwait(false);
-        return decode(new NdrDecoder(transferSyntax, response));
+        return decode(new NdrDecoder(context.Syntax, response));
     }
 
     /// <summary>
@@ -300,7 +317,7 @@ public sealed class RpcClient : IAsyncDisposable
     public async Task<StreamingCall> StartCallAsync(
         SyntaxId syntax, ushort opnum, Guid? objectId = null, CancellationToken cancellationToken = default)
     {
-        await _sending.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await WaitForTurnAsync(_sending, cancellationToken).ConfigureAwait(false);
         try
         {
             lock (_association)
@@ -410,8 +427,40 @@ public sealed class RpcClient : IAsyncDisposable
 
     private async Task SendOrphanedAsync(byte[] pdu)
     {
-        await _sending.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _sending.WaitAsync(_closing.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The connection ended.
+            return;
+        }
+
         await WriteAsync([pdu], release: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Waits for a turn, which the caller then holds. Fails with <see cref="RpcError.ConnectionClosed"/> when the connection
+    /// ends first: whoever holds the turn may keep it.
+    /// </summary>
+    private async Task WaitForTurnAsync(SemaphoreSlim turn, CancellationToken cancellationToken)
+    {
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
+        try
+        {
+            await turn.WaitAsync(ending.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_association)
+            {
+                ThrowIfFailed();
+            }
+
+            throw;
+        }
     }
 
     /// <summary>Reads until the connection ends, and hands each answer to its call.</summary>
@@ -424,6 +473,7 @@ public sealed class RpcClient : IAsyncDisposable
             {
                 Received received;
                 Channel<Received>? stream = null;
+                uint? lastOf = null;
                 lock (_association)
                 {
                     received = _association.Receive(pdu);
@@ -461,7 +511,7 @@ public sealed class RpcClient : IAsyncDisposable
                     }
                     else if (_streams.TryGetValue(callId, out stream) && isLast)
                     {
-                        _streams.Remove(callId);
+                        lastOf = callId;
                     }
                 }
 
@@ -476,6 +526,15 @@ public sealed class RpcClient : IAsyncDisposable
                     catch (ChannelClosedException)
                     {
                         // The call was abandoned meanwhile.
+                    }
+
+                    // Not before: whoever gives up the call, or closes the connection, must find the stream to end this wait.
+                    if (lastOf is { } answered)
+                    {
+                        lock (_association)
+                        {
+                            _streams.Remove(answered);
+                        }
                     }
                 }
             }
@@ -524,6 +583,9 @@ public sealed class RpcClient : IAsyncDisposable
             foreach (var waiter in _calls.Values)
             {
                 waiter.TrySetException(Closed(_failure));
+
+                // Its caller may have given up: nobody else observes it then.
+                _ = waiter.Task.Exception;
             }
 
             _calls.Clear();
@@ -539,5 +601,8 @@ public sealed class RpcClient : IAsyncDisposable
                 _altering.Release();
             }
         }
+
+        // On another thread: what waits goes on with the code of its caller. It does not fail.
+        _ = _closing.CancelAsync();
     }
 }

@@ -129,6 +129,9 @@ struct PendingAlter {
 #[derive(Debug)]
 pub struct Association {
     contexts: Vec<PresentationContext>,
+    /// The contexts that others of the same interface replaced: the server still knows them, and calls that started on
+    /// them go on.
+    replaced: Vec<PresentationContext>,
     assoc_group_id: u32,
     secondary_address: String,
     max_xmit_frag: u16,
@@ -160,6 +163,7 @@ impl Association {
     ) -> Self {
         Self {
             contexts,
+            replaced: Vec::new(),
             assoc_group_id: ack.assoc_group_id,
             secondary_address: ack.secondary_address.clone(),
             // The server receives at most its max_recv_frag and sends at most its max_xmit_frag.
@@ -252,11 +256,17 @@ impl Association {
         Ok(ironmsrpc_ndr::decode(syntax, stub_data)?)
     }
 
-    /// The transfer syntax of a context.
-    pub fn context_syntax(&self, context_id: u16) -> ConnectorResult<NdrSyntax> {
+    /// A presentation context by its number, even if another one replaced it.
+    fn context_by_id(&self, context_id: u16) -> Option<&PresentationContext> {
         self.contexts
             .iter()
+            .chain(&self.replaced)
             .find(|c| c.context_id == context_id)
+    }
+
+    /// The transfer syntax of a context.
+    pub fn context_syntax(&self, context_id: u16) -> ConnectorResult<NdrSyntax> {
+        self.context_by_id(context_id)
             .map(|c| c.syntax)
             .ok_or_else(|| ConnectorError::protocol(format!("no presentation context {context_id}")))
     }
@@ -271,7 +281,7 @@ impl Association {
             .security
             .as_ref()
             .filter(|s| s.protects_packets() && s.verification_trailer)?;
-        let context = self.contexts.iter().find(|c| c.context_id == context_id)?;
+        let context = *self.context_by_id(context_id)?;
         let mut trailer = VerificationTrailer::default();
         if !self.sent_bitmask && security.offered_header_sign {
             trailer.bitmask = Some(verification::CLIENT_SUPPORT_HEADER_SIGNING);
@@ -618,7 +628,8 @@ impl Association {
                     result => result?,
                 };
                 for context in &added {
-                    self.contexts.retain(|c| c.interface != context.interface);
+                    self.replaced
+                        .extend(self.contexts.extract_if(.., |c| c.interface == context.interface));
                     self.contexts.push(*context);
                 }
                 Ok(Received::ContextsAltered(added))

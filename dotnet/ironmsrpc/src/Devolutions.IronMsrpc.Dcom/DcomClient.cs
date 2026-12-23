@@ -32,6 +32,12 @@ public sealed class DcomClient : IAsyncDisposable
 
     /// <summary>The connections that live objects share, by OXID, guarded by itself.</summary>
     private readonly Dictionary<ulong, Exporter> _exporters = [];
+
+    /// <summary>
+    /// Every connection to an exporter, guarded by <see cref="_exporters"/>. An OXID may have several: one that failed and that
+    /// objects still hold, or those of objects made at the same time.
+    /// </summary>
+    private readonly HashSet<Exporter> _open = [];
     private bool _isDisposed;
 
     /// <param name="host">The server: every connection goes to it, whatever names its bindings hold.</param>
@@ -68,14 +74,17 @@ public sealed class DcomClient : IAsyncDisposable
     /// <summary>Why the last ping failed; null if it succeeded.</summary>
     public Exception? LastPingError => _pinger.LastError;
 
-    /// <summary>The number of object exporter connections open, each shared by the live objects of one OXID.</summary>
+    /// <summary>
+    /// The number of object exporter connections open, each shared by live objects of one OXID. Objects made at the same time may
+    /// have one each.
+    /// </summary>
     public int ExporterConnections
     {
         get
         {
             lock (_exporters)
             {
-                return _exporters.Count;
+                return _open.Count(exporter => !exporter.Client.IsClosed);
             }
         }
     }
@@ -161,7 +170,8 @@ public sealed class DcomClient : IAsyncDisposable
         lock (_exporters)
         {
             _isDisposed = true;
-            exporters = [.. _exporters.Values];
+            exporters = [.. _open];
+            _open.Clear();
             _exporters.Clear();
         }
 
@@ -202,11 +212,15 @@ public sealed class DcomClient : IAsyncDisposable
         }
     }
 
-    /// <summary>Holds an exporter for one more object.</summary>
-    internal void Hold(Exporter exporter)
+    /// <summary>
+    /// Holds an exporter for one more object, made from <paramref name="holder"/>: fails if that was released, and the exporter
+    /// with it.
+    /// </summary>
+    internal void Hold(Exporter exporter, ComObject holder)
     {
         lock (_exporters)
         {
+            ObjectDisposedException.ThrowIf(exporter.Holders == 0, holder);
             exporter.Holders++;
         }
     }
@@ -221,6 +235,7 @@ public sealed class DcomClient : IAsyncDisposable
                 return;
             }
 
+            _open.Remove(exporter);
             if (_exporters.TryGetValue(exporter.Oxid, out var current) && current == exporter)
             {
                 _exporters.Remove(exporter.Oxid);
@@ -318,6 +333,7 @@ public sealed class DcomClient : IAsyncDisposable
         {
             if (!_isDisposed)
             {
+                _open.Add(exporter);
                 _exporters[oxid] = exporter;
                 return exporter;
             }

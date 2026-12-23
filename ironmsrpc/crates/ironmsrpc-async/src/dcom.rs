@@ -164,8 +164,8 @@ impl<C: Connect> DcomClient<C> {
     }
 
     /// Calls `opnum` of `interface` on the kept object resolver connection: opened (bound to `interface`) if there
-    /// is none, the interface added with an alter_context if it lacks it. A failed call drops the connection, which
-    /// the next call opens again.
+    /// is none, the interface added with an alter_context if it lacks it. A call that fails, or that its caller gives
+    /// up, drops the connection, which the next call opens again.
     async fn resolver_call(
         &self,
         interface: SyntaxId,
@@ -173,11 +173,11 @@ impl<C: Connect> DcomClient<C> {
         stub: impl FnOnce(NdrSyntax) -> Result<Vec<u8>>,
     ) -> Result<(NdrSyntax, Vec<u8>)> {
         let mut resolver = self.inner.resolver.lock().await;
-        let result = self.resolver_call_on(&mut resolver, interface, opnum, stub).await;
-        if result.is_err() {
-            *resolver = None;
-        }
-        result
+        // Kept again only after the call: its server may have stopped answering.
+        let mut client = resolver.take();
+        let answer = self.resolver_call_on(&mut client, interface, opnum, stub).await?;
+        *resolver = client;
+        Ok(answer)
     }
 
     async fn resolver_call_on(
@@ -393,7 +393,9 @@ impl<C: Connect> DcomClient<C> {
     /// failure the next ping reconnects and creates a new set.
     pub async fn ping(&self) -> Result<bool> {
         let mut resolver = self.inner.resolver.lock().await;
-        let mut result = self.ping_on(&mut resolver).await;
+        // Kept again only after the ping, as in `resolver_call`.
+        let mut client = resolver.take();
+        let mut result = self.ping_on(&mut client).await;
         if matches!(
             result,
             Err(Error::Status {
@@ -404,11 +406,11 @@ impl<C: Connect> DcomClient<C> {
         {
             // An object is gone. A new set takes the others, without waiting for the next ping.
             self.pings().restart();
-            result = self.ping_on(&mut resolver).await;
+            result = self.ping_on(&mut client).await;
         }
-        if result.is_err() {
-            *resolver = None;
-            self.pings().restart();
+        match result {
+            Ok(_) => *resolver = client,
+            Err(_) => self.pings().restart(),
         }
         result
     }

@@ -13,7 +13,7 @@ use ironmsrpc_core::Uuid;
 use ironmsrpc_ndr::{NdrDecode, NdrEncode};
 use ironmsrpc_pdu::SyntaxId;
 
-use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, mpsc, oneshot, watch};
 
 use crate::transport::{SessionKey, TcpTransport, Transport, TransportReader, TransportWriter};
 use crate::{Error, Result};
@@ -86,6 +86,8 @@ type Waiter = oneshot::Sender<Result<Received>>;
 struct Shared {
     association: StdMutex<Association>,
     waiters: StdMutex<Waiters>,
+    /// Whether the connection ended or failed, for those that wait for something else than an answer.
+    ended: watch::Sender<bool>,
 }
 
 type StreamWaiter = mpsc::Sender<Result<Received>>;
@@ -174,6 +176,23 @@ impl Shared {
             let _ = waiter.send(Err(failure.error()));
         }
         waiters.failure.get_or_insert(failure);
+        drop(waiters);
+        self.ended.send_replace(true);
+    }
+
+    /// Waits until the connection ended or failed.
+    async fn ended(&self) {
+        // The sender is in `self`: it cannot be gone.
+        let _ = self.ended.subscribe().wait_for(|ended| *ended).await;
+    }
+
+    /// Waits for `other`, but not longer than the connection lasts.
+    async fn unless_ended<R>(&self, other: impl Future<Output = R>) -> Result<R> {
+        tokio::select! {
+            biased;
+            result = other => Ok(result),
+            () = self.ended() => Err(lock(&self.waiters).failure.as_ref().map_or(Error::Closed, Failure::error)),
+        }
     }
 
     /// Registers a waiter for `call_id`, an alter_context when it has the turn of one, unless the connection failed.
@@ -228,7 +247,8 @@ async fn read_loop<R: TransportReader>(mut reader: R, shared: Arc<Shared>) {
     shared.fail(failure);
 }
 
-/// Writes what the calls queue, whole, until the queue closes; returns the writing half.
+/// Writes what the calls queue, whole, until the queue closes; returns the writing half. Once the connection ended, a
+/// server that no longer reads is not waited for.
 async fn write_loop<W: TransportWriter>(
     mut writer: W,
     mut queue: mpsc::UnboundedReceiver<Outgoing>,
@@ -236,10 +256,14 @@ async fn write_loop<W: TransportWriter>(
 ) -> W {
     while let Some(outgoing) = queue.recv().await {
         for pdu in &outgoing.pdus {
-            if let Err(error) = writer.send(pdu).await {
-                tracing::debug!(%error, "RPC connection failed while writing");
-                shared.fail(Failure::Other(error.to_string()));
-                return writer;
+            match shared.unless_ended(writer.send(pdu)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "RPC connection failed while writing");
+                    shared.fail(Failure::Other(error.to_string()));
+                    return writer;
+                }
+                Err(_) => return writer,
             }
         }
         if let Some(written) = outgoing.written {
@@ -333,6 +357,7 @@ impl<T: Transport> RpcClient<T> {
         let shared = Arc::new(Shared {
             association: StdMutex::new(association),
             waiters: StdMutex::new(Waiters::default()),
+            ended: watch::Sender::new(false),
         });
         let reader = tokio::spawn(read_loop(reader, Arc::clone(&shared)));
         let (queue, outgoing) = mpsc::unbounded_channel();
@@ -365,6 +390,11 @@ impl<T: Transport> RpcClient<T> {
             .context(interface)
             .copied()
             .ok_or(Error::InterfaceNotBound)
+    }
+
+    /// Waits for the turn to send. A streaming call may keep it for longer than the connection lasts.
+    async fn turn(&self) -> Result<AsyncMutexGuard<'_, ()>> {
+        self.shared.unless_ended(self.sending.lock()).await
     }
 
     /// Queues PDUs built under the queue's lock, so that they go out in the order they were protected.
@@ -410,8 +440,11 @@ impl<T: Transport> RpcClient<T> {
 
     /// Adds `interface` to the association; fails with [`Error::InterfaceNotBound`] if the server rejects it.
     pub async fn alter_context(&self, interface: SyntaxId, ndr64: bool) -> Result<PresentationContext> {
-        let turn = Arc::clone(&self.altering).lock_owned().await;
-        let sending = self.sending.lock().await;
+        let turn = self
+            .shared
+            .unless_ended(Arc::clone(&self.altering).lock_owned())
+            .await?;
+        let sending = self.turn().await?;
         let answer = self.send_with(|shared| {
             let pdu = lock(&shared.association).alter_context(interface, ndr64)?;
             let answer = shared.wait(call_id_of(&pdu), Some(turn))?;
@@ -428,8 +461,18 @@ impl<T: Transport> RpcClient<T> {
     /// Calls `opnum` of `interface` with a marshaled stub, on `object` (an IPID for DCOM); returns the response
     /// stub.
     pub async fn call(&self, interface: &SyntaxId, opnum: u16, object: Option<Uuid>, stub: &[u8]) -> Result<Vec<u8>> {
-        let context = self.context(interface)?;
-        let sending = self.sending.lock().await;
+        self.call_on(self.context(interface)?, opnum, object, stub).await
+    }
+
+    /// Calls on `context`, even if another one replaces it before the request is sent.
+    async fn call_on(
+        &self,
+        context: PresentationContext,
+        opnum: u16,
+        object: Option<Uuid>,
+        stub: &[u8],
+    ) -> Result<Vec<u8>> {
+        let sending = self.turn().await?;
         let (call_id, answer) = self.send_with(|shared| {
             let call = lock(&shared.association).request(context.context_id, opnum, object, stub)?;
             let answer = shared.wait(call.call_id, None)?;
@@ -457,10 +500,10 @@ impl<T: Transport> RpcClient<T> {
         opnum: u16,
         request: &Q,
     ) -> Result<R> {
-        let syntax = self.context(interface)?.syntax;
-        let stub = ironmsrpc_ndr::encode(syntax, request)?;
-        let response = self.call(interface, opnum, None, &stub).await?;
-        Ok(ironmsrpc_ndr::decode(syntax, &response)?)
+        let context = self.context(interface)?;
+        let stub = ironmsrpc_ndr::encode(context.syntax, request)?;
+        let response = self.call_on(context, opnum, None, &stub).await?;
+        Ok(ironmsrpc_ndr::decode(context.syntax, &response)?)
     }
 
     /// Starts a call whose request and response stream, for `[in]` and `[out]` pipes: send the request's stub
@@ -480,7 +523,7 @@ impl<T: Transport> RpcClient<T> {
         object: Option<Uuid>,
     ) -> Result<StreamingCall<'_, T>> {
         let context = self.context(interface)?;
-        let sending = self.sending.lock().await;
+        let sending = self.turn().await?;
         let outgoing = lock(&self.outgoing);
         if outgoing.is_none() {
             return Err(Error::Closed);
@@ -580,7 +623,8 @@ impl<'a, T: Transport> StreamingCall<'a, T> {
     /// a fast producer does not queue more than a send ahead of the connection.
     pub async fn send(&mut self, stub: &[u8]) -> Result<()> {
         if let Some(in_flight) = self.in_flight.take() {
-            in_flight.await.map_err(|_| Error::Closed)?;
+            let written = self.client.shared.unless_ended(in_flight).await?;
+            written.map_err(|_| Error::Closed)?;
         }
         let request = self.request.as_mut().ok_or(Error::Closed)?;
         let (written, in_flight) = oneshot::channel();

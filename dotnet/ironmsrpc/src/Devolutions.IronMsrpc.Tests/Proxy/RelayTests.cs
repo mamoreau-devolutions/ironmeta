@@ -88,6 +88,40 @@ public class RelayTests
         }
     }
 
+    /// <summary>
+    /// A server may answer before it has the whole request, as when it refuses it: the rest of it, which the client had already
+    /// sent, was of an unknown call, and ended the connection.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ACallAnsweredBeforeItsLastFragment(bool isFault)
+    {
+        var relay = new Relay(new RpcFilter());
+        relay.FromClient(Fragment(1, PfcFlags.FirstFragment, [1]));
+        Assert.True(relay.IsAwaitingServer);
+        var answer = isFault
+            ? new RpcPdu(1, new Fault { Status = 5 }).Encode()
+            : Response(1, PfcFlags.SingleFragment, 1);
+        Assert.Equal([answer], relay.FromServer(answer).ToClient);
+        Assert.False(relay.IsAwaitingServer);
+        foreach (var flags in new[] { PfcFlags.None, PfcFlags.LastFragment })
+        {
+            var rest = Fragment(1, flags, [2]);
+            Assert.Equal([rest], relay.FromClient(rest).ToServer);
+        }
+
+        Assert.Equal(0, relay.CallCount);
+        Assert.Throws<WireFormatException>(() => relay.FromClient(Fragment(1, PfcFlags.LastFragment, [2])));
+
+        // A client may also leave its requests there: they do not add up.
+        for (var i = 0u; i <= Relay.MaxCalls; i++)
+        {
+            relay.FromClient(Fragment(i, PfcFlags.FirstFragment, []));
+            relay.FromServer(Response(i, PfcFlags.SingleFragment, 1));
+        }
+    }
+
     [Fact]
     public void WhatIsForwardedIsNoLongerHeld()
     {

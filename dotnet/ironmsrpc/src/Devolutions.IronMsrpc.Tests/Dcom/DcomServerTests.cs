@@ -247,6 +247,51 @@ public class DcomServerTests
         Assert.Equal(2, network.Count(ResolverPort));
     }
 
+    /// <summary>
+    /// Two activations at the same time each connect to the exporter: the end of the client left the first connection open.
+    /// </summary>
+    [Fact]
+    public async Task EveryExporterConnectionEndsWithTheClient()
+    {
+        var server = CreateAdders();
+        var network = new Network(server) { ExporterConnections = new Barrier(2) };
+        var dcom = Connect(network);
+        var adders = await Task.WhenAll(
+            Task.Run(() => dcom.ActivateAsync(ClsidAdder, IidAdder)), Task.Run(() => dcom.ActivateAsync(ClsidAdder, IidAdder)));
+        foreach (var adder in adders)
+        {
+            Assert.Equal(3u, await AddAsync(adder, 1, 2));
+        }
+
+        await dcom.DisposeAsync();
+        await UntilAsync(() => network.IsOver);
+        Assert.Equal(0, dcom.ExporterConnections);
+    }
+
+    /// <summary>
+    /// The last object of an exporter is released while another interface of it is asked for: the connection closed under the
+    /// new object.
+    /// </summary>
+    [Fact]
+    public async Task AnObjectReleasedWhileAnotherIsMadeFromIt()
+    {
+        var server = CreateAdders();
+        var network = new Network(server);
+        await using var dcom = Connect(network);
+        var adder = await dcom.ActivateAsync(ClsidAdder, IidAdder);
+        Assert.Equal(3u, await AddAsync(adder, 1, 2));
+        var resume = network.HoldAnswers();
+        var asking = adder.QueryInterfaceAsync(IidAdder);
+
+        // It lets go of the connection at once.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adder.ReleaseAsync(new CancellationToken(true)));
+        resume.SetResult();
+        await using var other = await asking.WaitAsync(EchoService.Limit);
+        Assert.Equal(7u, await AddAsync(other, 3, 4));
+        await other.ReleaseAsync();
+        Assert.Equal(0, dcom.ExporterConnections);
+    }
+
     [Fact]
     public async Task CallsOnNoObject()
     {
@@ -409,7 +454,24 @@ public class DcomServerTests
                 SecurityContextFactory = SspiSecurityContextFactory.Instance,
             });
 
+        private int _served;
+        private volatile Task _held = Task.CompletedTask;
+
         public bool IsAuthenticating => isAuthenticating;
+
+        /// <summary>Where the connections to the exporter wait for each other.</summary>
+        public Barrier? ExporterConnections { get; init; }
+
+        /// <summary>Whether every connection ended.</summary>
+        public bool IsOver => Volatile.Read(ref _served) == _connections.Count;
+
+        /// <summary>Keeps what the server sends from the client, until the result is set.</summary>
+        public TaskCompletionSource HoldAnswers()
+        {
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _held = resume.Task;
+            return resume;
+        }
 
         public int Count(int port) => _connections.Count(c => c.Port == port);
 
@@ -425,9 +487,14 @@ public class DcomServerTests
         public ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default)
         {
+            if (port == ExporterPort)
+            {
+                ExporterConnections?.SignalAndWait(EchoService.Limit, cancellationToken);
+            }
+
             var (client, other) = DuplexStream.Create();
             _connections.Enqueue((port, other));
-            _ = ServeAsync(new StreamTransport(other));
+            _ = ServeAsync(new HeldTransport(new StreamTransport(other), () => _held));
             return new(new ConnectedStream(client));
         }
 
@@ -441,6 +508,23 @@ public class DcomServerTests
             {
                 // The client sees it.
             }
+
+            Interlocked.Increment(ref _served);
+        }
+
+        /// <summary>The server's end of a connection, whose answers may be held.</summary>
+        private sealed class HeldTransport(StreamTransport inner, Func<Task> held) : IRpcTransport
+        {
+            public ValueTask<byte[]?> ReceiveAsync(CancellationToken cancellationToken = default) =>
+                inner.ReceiveAsync(cancellationToken);
+
+            public async ValueTask SendAsync(ReadOnlyMemory<byte> pdu, CancellationToken cancellationToken = default)
+            {
+                await held().WaitAsync(cancellationToken);
+                await inner.SendAsync(pdu, cancellationToken);
+            }
+
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
         }
     }
 }

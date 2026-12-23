@@ -91,6 +91,12 @@ public sealed class Association : IDisposable
 
     private readonly BindConfig _config;
     private readonly List<PresentationContext> _contexts;
+
+    /// <summary>
+    /// The contexts that others of the same interface replaced: the server still knows them, and calls that started on them go
+    /// on.
+    /// </summary>
+    private readonly List<PresentationContext> _replaced = [];
     private readonly PacketProtection? _protection;
     private readonly Dictionary<uint, Outstanding> _outstanding = [];
 
@@ -174,10 +180,7 @@ public sealed class Association : IDisposable
     /// </summary>
     public RequestStream StartRequest(ushort contextId, ushort opnum, Guid? objectId)
     {
-        if (!_contexts.Exists(c => c.ContextId == contextId))
-        {
-            throw new ArgumentException($"no presentation context {contextId}", nameof(contextId));
-        }
+        _ = ContextOf(contextId) ?? throw new ArgumentException($"no presentation context {contextId}", nameof(contextId));
 
         _ = ChunkSize(objectId is not null);
         var callId = NextCallId();
@@ -358,6 +361,7 @@ public sealed class Association : IDisposable
                 var added = Binder.SelectAltered(alter.Offered, ack.Results);
                 foreach (var context in added)
                 {
+                    _replaced.AddRange(_contexts.Where(c => c.Interface == context.Interface));
                     _contexts.RemoveAll(c => c.Interface == context.Interface);
                     _contexts.Add(context);
                 }
@@ -482,13 +486,12 @@ public sealed class Association : IDisposable
             return null;
         }
 
-        var context = _contexts.Find(c => c.ContextId == request.ContextId);
         var trailer = new VerificationTrailer
         {
             Bitmask = !_statedBitmask && _config.HeaderSigning
                 ? VerificationTrailer.ClientSupportHeaderSigning
                 : null,
-            PresentationContext = _statedContexts.Add(request.ContextId)
+            PresentationContext = ContextOf(request.ContextId) is { } context && _statedContexts.Add(request.ContextId)
                 ? (context.Interface, SyntaxId.From(context.Syntax))
                 : null,
             Header = protection.SignsHeader
@@ -502,6 +505,20 @@ public sealed class Association : IDisposable
         };
         _statedBitmask = true;
         return trailer.IsEmpty ? null : trailer;
+    }
+
+    /// <summary>A presentation context by its number, even if another one replaced it.</summary>
+    private PresentationContext? ContextOf(ushort contextId)
+    {
+        foreach (var context in _contexts.Concat(_replaced))
+        {
+            if (context.ContextId == contextId)
+            {
+                return context;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>The stub data of each fragment of a request but the last one.</summary>

@@ -136,7 +136,7 @@ public sealed class Relay
                     && _calls.GetValueOrDefault(pdu.CallId) is { State: CallState.Forwarded } answered)
                 {
                     var stub = answered.Response?.WrittenMemory;
-                    Forget(pdu.CallId);
+                    End(answered);
                     _filter.OnResponse(answered.Info, null, stub);
                 }
 
@@ -146,7 +146,7 @@ public sealed class Relay
                 _offers.Remove(pdu.CallId);
                 if (_calls.GetValueOrDefault(pdu.CallId) is { State: CallState.Forwarded } failed)
                 {
-                    Forget(pdu.CallId);
+                    End(failed);
                     _filter.OnResponse(failed.Info, fault.Status, null);
                 }
 
@@ -286,7 +286,15 @@ public sealed class Relay
         switch (call.State)
         {
             case CallState.Forwarded:
+                call.IsSent = pdu.IsLastFragment;
                 if (pdu.IsLastFragment && call.IsMaybe)
+                {
+                    Forget(pdu.CallId);
+                }
+
+                return new RelayOutput { ToServer = [bytes] };
+            case CallState.Answered:
+                if (pdu.IsLastFragment)
                 {
                     Forget(pdu.CallId);
                 }
@@ -315,7 +323,7 @@ public sealed class Relay
         }
 
         Forget(pdu.CallId);
-        if (_calls.Count >= MaxCalls)
+        if (_calls.Count >= MaxCalls && !ForgetAnswered())
         {
             throw new WireFormatException("too many calls without an answer");
         }
@@ -404,7 +412,7 @@ public sealed class Relay
 
         if (!call.IsMaybe)
         {
-            _calls.Add(info.CallId, new Call(info) { State = CallState.Forwarded });
+            _calls.Add(info.CallId, new Call(info) { State = CallState.Forwarded, IsSent = true });
         }
 
         return new RelayOutput
@@ -443,7 +451,7 @@ public sealed class Relay
 
     private RelayOutput Orphan(byte[] bytes, uint callId)
     {
-        if (_calls.GetValueOrDefault(callId) is { State: not CallState.Forwarded } call)
+        if (_calls.GetValueOrDefault(callId) is { State: CallState.Held or CallState.Dropped } call)
         {
             // The server never saw it, and misses its PDUs if they are numbered.
             return EndDropped(callId, call);
@@ -493,6 +501,33 @@ public sealed class Relay
         call.Response.WriteBytes(pdu.StubData.Span);
     }
 
+    /// <summary>
+    /// A call that the server answered: forgotten once its request is whole. A server may answer before that, as when it refuses
+    /// the call, while the rest is on its way.
+    /// </summary>
+    private void End(Call call)
+    {
+        Forget(call.Info.CallId);
+        if (!call.IsSent)
+        {
+            _calls.Add(call.Info.CallId, new Call(call.Info) { State = CallState.Answered });
+        }
+    }
+
+    /// <summary>Makes room: a client may leave a request unfinished once it has the answer.</summary>
+    private bool ForgetAnswered()
+    {
+        foreach (var (callId, call) in _calls)
+        {
+            if (call.State == CallState.Answered)
+            {
+                return _calls.Remove(callId);
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>Forgets a call, and what is held of it.</summary>
     private void Forget(uint callId)
     {
@@ -513,6 +548,9 @@ public sealed class Relay
 
         /// <summary>Denied: the rest of its fragments are dropped.</summary>
         Dropped,
+
+        /// <summary>Answered before its last fragment: the rest is forwarded.</summary>
+        Answered,
     }
 
     /// <summary>A bind or alter_context that the server has not answered.</summary>
@@ -526,6 +564,9 @@ public sealed class Relay
 
         /// <summary>The client wants no answer, and gets none: nothing is followed after the request.</summary>
         public bool IsMaybe { get; init; }
+
+        /// <summary>Whether its last fragment was forwarded.</summary>
+        public bool IsSent { get; set; }
 
         public List<byte[]> Fragments { get; } = [];
 

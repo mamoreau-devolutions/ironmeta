@@ -51,6 +51,10 @@ const OR_INVALID_SET: u32 = 1912;
 /// How often the pinger pings by default: objects are collected after three missed periods of 120 s.
 pub const PING_PERIOD: Duration = Duration::from_secs(120);
 
+/// How long a ping may take at least, connection included: a period if that is longer. Then the next one takes another
+/// connection.
+const MIN_PING_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A fresh causality ID for an `ORPCTHIS`.
 pub fn new_cid() -> Uuid {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -327,8 +331,8 @@ impl DcomClient {
     }
 
     /// Calls `opnum` of `interface` on the kept object resolver connection: opened (bound to `interface`) if there
-    /// is none, the interface added with an alter_context if it lacks it. A failed call drops the connection, which
-    /// the next call opens again.
+    /// is none, the interface added with an alter_context if it lacks it. A call that fails, or that its caller gives
+    /// up, drops the connection, which the next call opens again.
     async fn resolver_call(
         &self,
         interface: SyntaxId,
@@ -336,32 +340,23 @@ impl DcomClient {
         stub: impl FnOnce(NdrSyntax) -> Result<Vec<u8>>,
     ) -> Result<(NdrSyntax, Vec<u8>)> {
         let mut resolver = self.connections.resolver.lock().await;
-        // Closed while it was idle: opened again, instead of failing this call.
-        if resolver.as_ref().is_some_and(RpcClient::is_closed) {
-            *resolver = None;
-        }
-        let result = async {
-            let client = match &mut *resolver {
-                Some(client) => client,
-                None => {
-                    let binder = self.settings.binder(vec![interface])?;
-                    let client = self.settings.connect(self.settings.resolver_port, binder).await?;
-                    resolver.insert(client)
-                }
-            };
-            if client.context(&interface).is_err() {
-                client.alter_context(interface, false).await?;
+        // Kept again only after the call: its server may have stopped answering.
+        let client = match resolver.take() {
+            Some(client) if !client.is_closed() => client,
+            // None, or one closed while it was idle: opened again, instead of failing this call.
+            _ => {
+                let binder = self.settings.binder(vec![interface])?;
+                self.settings.connect(self.settings.resolver_port, binder).await?
             }
-            let syntax = client.context(&interface)?.syntax;
-            let request = stub(syntax)?;
-            let response = client.call(&interface, opnum, None, &request).await?;
-            Ok((syntax, response))
+        };
+        if client.context(&interface).is_err() {
+            client.alter_context(interface, false).await?;
         }
-        .await;
-        if result.is_err() {
-            *resolver = None;
-        }
-        result
+        let syntax = client.context(&interface)?.syntax;
+        let request = stub(syntax)?;
+        let response = client.call(&interface, opnum, None, &request).await?;
+        *resolver = Some(client);
+        Ok((syntax, response))
     }
 
     /// Connects to an object exporter on `port`, binding `IRemUnknown2` and `iid`, unless a live object of `oxid`
@@ -756,14 +751,14 @@ impl PingState {
                     None => return,
                 },
                 _ = interval.tick() => {
-                    let mut result = self.ping().await;
+                    let mut result = self.timely_ping(period).await;
                     if self.set_id != 0 && matches!(
                         result,
                         Err(Error::Status { status: OR_INVALID_OID | OR_INVALID_SET, .. })
                     ) {
                         // An object or the set is gone. A new set takes the others, without waiting for the next period.
                         self.restart_set();
-                        result = self.ping().await;
+                        result = self.timely_ping(period).await;
                     }
                     match result {
                         Ok(true) => {
@@ -787,6 +782,18 @@ impl PingState {
         self.set_id = 0;
         self.added = self.oids.keys().copied().collect();
         self.removed.clear();
+    }
+
+    /// [`Self::ping`], which must not wait for ever for a server that does not answer: the objects would go without a ping.
+    async fn timely_ping(&mut self, period: Duration) -> Result<bool> {
+        tokio::time::timeout(period.max(MIN_PING_TIMEOUT), self.ping())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the object resolver did not answer",
+                )))
+            })
     }
 
     /// Pings the set; returns `false` when there is nothing to ping.

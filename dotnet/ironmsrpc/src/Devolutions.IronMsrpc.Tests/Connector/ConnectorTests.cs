@@ -425,6 +425,24 @@ public class ConnectorTests
         Assert.Null((await TrailersAsync(AuthLevel.Connect, true, 10))[0]);
     }
 
+    /// <summary>
+    /// The context of an interface is replaced while a request goes out on it: the request ended with a trailer that states no
+    /// interface, which the server refuses.
+    /// </summary>
+    [Fact]
+    public async Task AContextReplacedDuringARequest()
+    {
+        var (association, server) = await BindProtectedAsync(AuthLevel.PacketPrivacy, true, 1432);
+        using var disposing = association;
+        var request = association.StartRequest(1, 5, null);
+        association.AlterContext(InterfaceA, ndr64: false, out var callId);
+        association.Receive(AlterAck(callId, ContextResult.Accepted(SyntaxId.Ndr20)));
+        Assert.NotEqual(1, association.Context(InterfaceA)!.Value.ContextId);
+        var last = Assert.Single(association.FinishRequest(request, new byte[10]));
+        var trailer = VerificationTrailer.Find(Open(server, last).StubData.Span, out _)!;
+        Assert.Equal((InterfaceA, SyntaxId.Ndr64), trailer.PresentationContext);
+    }
+
     [Fact]
     public async Task VerificationTrailerDisabled()
     {

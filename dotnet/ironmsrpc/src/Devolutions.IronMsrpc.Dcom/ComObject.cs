@@ -70,18 +70,24 @@ public sealed class ComObject : IAsyncDisposable
     {
         const string operation = "RemQueryInterface";
         ObjectDisposedException.ThrowIf(_isReleased != 0, this);
-        var response = RemQueryInterfaceResponse.Decode(await CallRemUnknownAsync(
-            RemUnknownOpnum.QueryInterface,
-            new RemQueryInterfaceRequest(Ipid, 1, [iid]).Encode(new OrpcThis()),
-            cancellationToken).ConfigureAwait(false));
-        if (response.Results is [var result, ..])
-        {
-            HResult.ThrowIfFailed(operation, result.HResult);
-            HResult.ThrowIfFailed(operation, response.HResult);
-            return await ShareExporterAsync(iid, result.Reference, cancellationToken).ConfigureAwait(false);
-        }
+        return await ShareExporterAsync(
+            iid,
+            async () =>
+            {
+                var response = RemQueryInterfaceResponse.Decode(await CallRemUnknownAsync(
+                    RemUnknownOpnum.QueryInterface,
+                    new RemQueryInterfaceRequest(Ipid, 1, [iid]).Encode(new OrpcThis()),
+                    cancellationToken).ConfigureAwait(false));
+                if (response.Results is [var result, ..])
+                {
+                    HResult.ThrowIfFailed(operation, result.HResult);
+                    HResult.ThrowIfFailed(operation, response.HResult);
+                    return result.Reference;
+                }
 
-        throw HResult.Error(operation, response.HResult);
+                throw HResult.Error(operation, response.HResult);
+            },
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -95,7 +101,7 @@ public sealed class ComObject : IAsyncDisposable
         ObjectDisposedException.ThrowIf(_isReleased != 0, this);
         var std = DcomClient.StandardPart(reference);
         return std.Oxid == Oxid
-            ? ShareExporterAsync(reference.Iid, std, cancellationToken)
+            ? ShareExporterAsync(reference.Iid, () => Task.FromResult(std), cancellationToken)
             : _client.UnmarshalAsync(reference, cancellationToken);
     }
 
@@ -141,10 +147,23 @@ public sealed class ComObject : IAsyncDisposable
     private Task<byte[]> CallRemUnknownAsync(ushort opnum, byte[] stub, CancellationToken cancellationToken) =>
         Exporter.Client.CallAsync(DcomId.RemUnknown2, opnum, stub, Exporter.RemUnknownIpid, cancellationToken);
 
-    private async Task<ComObject> ShareExporterAsync(Guid iid, StdObjRef reference, CancellationToken cancellationToken)
+    /// <summary>
+    /// An object on this one's connection, which is held from the start: this object may be released meanwhile.
+    /// </summary>
+    private async Task<ComObject> ShareExporterAsync(
+        Guid iid, Func<Task<StdObjRef>> getReference, CancellationToken cancellationToken)
     {
-        await DcomClient.EnsureContextAsync(Exporter.Client, iid, cancellationToken).ConfigureAwait(false);
-        _client.Hold(Exporter);
-        return _client.NewObject(Exporter, iid, reference);
+        _client.Hold(Exporter, this);
+        try
+        {
+            var reference = await getReference().ConfigureAwait(false);
+            await DcomClient.EnsureContextAsync(Exporter.Client, iid, cancellationToken).ConfigureAwait(false);
+            return _client.NewObject(Exporter, iid, reference);
+        }
+        catch
+        {
+            await _client.ReleaseAsync(Exporter).ConfigureAwait(false);
+            throw;
+        }
     }
 }

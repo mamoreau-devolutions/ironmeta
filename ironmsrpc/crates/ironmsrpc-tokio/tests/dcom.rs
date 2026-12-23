@@ -569,3 +569,78 @@ async fn a_forgotten_ping_set() {
     tokio::time::timeout(limit, pinged()).await.expect("the second set");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), connections);
 }
+
+/// An object resolver of which one connection, by its number from 0, never says anything.
+fn silent_once(address: SocketAddr, silent: usize) -> SocketAddr {
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    memory::serve(move |mut client| {
+        let number = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if number == silent {
+                std::future::pending::<()>().await;
+            }
+            let mut server = memory::connect(address).unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        }
+    })
+}
+
+/// A ping that the resolver never answers: the pinger waited for it for ever, and the server collected the objects.
+#[tokio::test(start_paused = true)]
+async fn a_ping_without_an_answer() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
+    // The first connection is that of the activation.
+    let resolver = silent_once(address, 1);
+    let dcom = in_memory(DcomClient::unauthenticated(HOST), resolver.port()).with_ping_period(Duration::from_secs(2));
+    let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !server.pinged_oids().contains(&adder.oid()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the pinger takes another connection");
+}
+
+/// A caller gives up an activation that the resolver does not answer: every later one waited on the same connection.
+#[tokio::test(start_paused = true)]
+async fn an_activation_given_up() {
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let address = export(&server, ConnectionConfig::new(Vec::new()));
+    // It binds, and then stops answering.
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let resolver = memory::serve(move |client| {
+        let number = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let (mut from_client, mut to_client) = tokio::io::split(client);
+            let (mut from_server, mut to_server) = tokio::io::split(memory::connect(address).unwrap());
+            let answers = async {
+                if number == 0 {
+                    let mut bind_ack = [0; 1024];
+                    let len = tokio::io::AsyncReadExt::read(&mut from_server, &mut bind_ack)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::write_all(&mut to_client, &bind_ack[..len])
+                        .await
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                }
+                let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+            };
+            tokio::select! {
+                _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                () = answers => {}
+            }
+        }
+    });
+    let dcom = in_memory(DcomClient::unauthenticated(HOST), resolver.port());
+    let limit = Duration::from_secs(10);
+    let given_up = tokio::time::timeout(limit, dcom.activate(CLSID_ADDER, IID_IADDER)).await;
+    assert!(given_up.is_err());
+    let adder = tokio::time::timeout(limit, dcom.activate(CLSID_ADDER, IID_IADDER))
+        .await
+        .expect("another connection")
+        .expect("activation");
+    adder.release().await.unwrap();
+}
