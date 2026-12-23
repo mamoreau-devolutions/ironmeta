@@ -175,7 +175,7 @@ impl SshSession {
             .await
             .map_err(js_error)?;
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = connection.run().await;
+            let _ = connection.run_with_timer(crate::timer::sleep).await;
         });
         Ok(Self {
             client: RefCell::new(Some(client)),

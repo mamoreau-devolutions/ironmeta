@@ -306,6 +306,59 @@ async fn a_disconnect_during_a_key_exchange_keeps_what_was_written() {
     }
 }
 
+/// With a timer, a disconnect waits for a full window of the server, unless nothing happens for five seconds.
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_with_a_timer_waits_for_the_window_of_the_server() {
+    // More than a window, though not so much that the writer waits.
+    const LENGTH: usize = 1_200_000;
+    const WINDOW: usize = 1 << 20;
+
+    for opened in [true, false] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let mut config = server_config();
+        config.auto_window_adjust = false;
+        let mut received = 0;
+        let stream = scripted(config, move |server, event| {
+            let ServerEvent::Data { channel, data } = event else {
+                return Duration::ZERO;
+            };
+            let full = received < WINDOW && received + data.len() >= WINDOW;
+            received += data.len();
+            let _ = report.send(received);
+            if full && opened {
+                // Long after the client left.
+                server.consume(channel, received).unwrap();
+                return Duration::from_secs(3);
+            }
+            Duration::ZERO
+        });
+        let config = Config::new(Credentials::password(USER, PASSWORD), HostKeyPolicy::AcceptAny);
+        let (client, connection) = ironssh_async::connect(Compat(stream), config, &NoNetwork)
+            .await
+            .unwrap();
+        let running = tokio::spawn(connection.run_with_timer(tokio::time::sleep));
+        let channel = client.open_direct_tcpip("echo", 7, ("127.0.0.1", 1)).await.unwrap();
+        channel.write(&vec![b'x'; LENGTH]).await.unwrap();
+        let start = tokio::time::Instant::now();
+        client.disconnect().await.unwrap();
+        running.await.unwrap().unwrap();
+        let mut received = 0;
+        while let Some(length) = reports.recv().await {
+            received = length;
+        }
+        assert_eq!(received, if opened { LENGTH } else { WINDOW });
+        let elapsed = start.elapsed().as_secs();
+        assert!(
+            if opened {
+                elapsed == 3
+            } else {
+                (5..=6).contains(&elapsed)
+            },
+            "{elapsed}"
+        );
+    }
+}
+
 /// Round 18 bug: when the call that closes dropped files was given up, only the first of them was closed.
 #[tokio::test]
 async fn every_dropped_file_is_closed() {

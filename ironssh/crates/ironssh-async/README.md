@@ -6,7 +6,8 @@ Tokio socket (through a compatibility wrapper), any other runtime's stream, or a
 
 ```rust,ignore
 let (client, connection) = ironssh_async::connect(stream, config, &ironssh_async::NoNetwork).await?;
-spawn(connection.run()); // tokio::spawn, wasm_bindgen_futures::spawn_local, or join with the work below
+// tokio::spawn, wasm_bindgen_futures::spawn_local, or join with the work below. Or `run()`, without a timer.
+spawn(connection.run_with_timer(tokio::time::sleep));
 let output = client.exec("whoami").await?;
 let sftp = client.sftp().await?;
 let data = sftp.read_file("/etc/hostname").await?;
@@ -14,7 +15,8 @@ let data = sftp.read_file("/etc/hostname").await?;
 
 - `connect` runs the key exchange and authentication inline, then returns a `Client` (cloneable handles) and
   the `Connection`, which the caller drives. Nothing is spawned and no timer is kept: keepalives are sent with
-  `Client::keepalive` from the caller's timer, and timeouts are the caller's.
+  `Client::keepalive` from the caller's timer, and timeouts are the caller's. With the timer given to
+  `Connection::run_with_timer`, a disconnect also waits, within limits, for a server whose window is full.
 - Logins: password, private keys, `keyboard-interactive` and `gssapi-with-mic`. Kerberos's KDC exchanges go
   through an `AsyncNetworkClient` (a KDC proxy over HTTP; `fetch` in a browser); `NoNetwork` refuses them.
   Agent-held keys are not supported here.

@@ -2,8 +2,10 @@
 //! the connector and answers the handles' commands.
 
 use core::future::poll_fn;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::collections::{HashMap, VecDeque};
 
 use futures_channel::{mpsc, oneshot};
@@ -107,6 +109,13 @@ const WRITE_HIGH_WATER: usize = 256 * 1024;
 /// Output waiting for the connection above which writers wait: the server may open a window as far as it likes.
 const MAX_UNWRITTEN: usize = 1 << 20;
 
+/// How often [`Connection::run_with_timer`] looks whether the end of a connection still goes on.
+const TICK: Duration = Duration::from_secs(1);
+/// The ticks that a server may do nothing at the end of a connection.
+const IDLE_TICKS: u32 = 5;
+/// The ticks that the end may take in all, when it goes on slowly.
+const LONGEST_TICKS: u32 = 120;
+
 /// The connection after authentication: run it ([`run`](Self::run)) for the [`Client`] and its channels to
 /// work. It spawns nothing and keeps no timer: drive it with the runtime's `spawn` (`tokio::spawn`,
 /// `wasm_bindgen_futures::spawn_local`) or next to the application's own future, and send keepalives with
@@ -184,9 +193,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
     }
 
+    /// Ends the connection for this side: writes what is queued, says goodbye, and closes the stream. What waits for the end
+    /// of a key exchange, or with `waits_for_windows` for a window, goes out once the server does its part. Tells `moved`
+    /// whenever something went out or came in.
+    async fn leave(&mut self, waits_for_windows: bool, moved: &AtomicBool) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            self.collect_output();
+            let waits = if waits_for_windows {
+                self.connector.awaits_server()
+            } else {
+                self.connector.kex_in_progress()
+            };
+            if !waits {
+                break;
+            }
+            match poll_fn(|cx| self.poll_step(cx, None, &mut buf)).await {
+                Ok(Step::Read(n)) if n > 0 => {
+                    if !self.receive_last(buf.get(..n).unwrap_or_default()) {
+                        break;
+                    }
+                }
+                Ok(Step::Wrote) => {}
+                // The server left.
+                _ => return,
+            }
+            moved.store(true, Ordering::Relaxed);
+        }
+        let _ = self.connector.disconnect("disconnected by the client");
+        self.finish(moved).await;
+    }
+
+    /// Takes what the server sends once this side is leaving. Its data goes nowhere, but is credited: a server that waits to
+    /// write may not read. Returns whether it can go on.
+    fn receive_last(&mut self, data: &[u8]) -> bool {
+        let mut can_go_on = self.connector.receive(data).is_ok();
+        while let Some(event) = self.connector.poll_event().filter(|_| can_go_on) {
+            if let Event::ChannelData { channel, data } | Event::ChannelExtendedData { channel, data, .. } = event {
+                can_go_on = self.connector.consume(channel, data.len()).is_ok();
+            }
+        }
+        can_go_on
+    }
+
     /// Writes all pending output at the end of the connection, and closes the stream. What still arrives is read
     /// and dropped: the server may write before it reads again.
-    async fn finish(&mut self) {
+    async fn finish(&mut self, moved: &AtomicBool) {
         self.collect_output();
         let mut dropped = vec![0u8; 16 * 1024];
         let mut reading = true;
@@ -208,6 +260,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 progress = true;
             }
             if progress {
+                moved.store(true, Ordering::Relaxed);
                 // Again, once the other tasks had their turn.
                 cx.waker().wake_by_ref();
             }
@@ -586,7 +639,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         true
     }
 
-    /// Waits for a command, if there are more to take, received bytes, or progress writing the pending output.
+    /// Waits for a command, if any are to be taken, received bytes, or progress writing the pending output.
     fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
@@ -782,18 +835,58 @@ where
     ))
 }
 
+/// Returns once the end of a connection stalled, or took too long. `moved` tells whether anything happened.
+async fn give_up<F, T>(mut sleep: F, moved: &AtomicBool)
+where
+    F: FnMut(Duration) -> T,
+    T: Future<Output = ()>,
+{
+    let mut idle = 0;
+    for _ in 0..LONGEST_TICKS {
+        sleep(TICK).await;
+        idle = if moved.swap(false, Ordering::Relaxed) {
+            0
+        } else {
+            idle + 1
+        };
+        if idle >= IDLE_TICKS {
+            return;
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Runs the session until the connection ends: `Ok` when every handle is gone or after
     /// [`Client::disconnect`], the reason otherwise. Pending calls then fail with [`Error::Closed`].
+    ///
+    /// Without a timer, the end drops what still waits for a window of the server, which may never open: see
+    /// [`run_with_timer`](Self::run_with_timer).
     pub async fn run(self) -> Result<()> {
+        self.drive(None::<fn(Duration) -> core::future::Ready<()>>).await
+    }
+
+    /// The same as [`run`](Self::run) with a timer, `tokio::time::sleep` for example: the end then also waits for the windows
+    /// of the server, so that everything written goes out. It leaves a server that does nothing for five seconds, and a slow
+    /// one after two minutes.
+    pub async fn run_with_timer<F, T>(self, sleep: F) -> Result<()>
+    where
+        F: FnMut(Duration) -> T,
+        T: Future<Output = ()>,
+    {
+        self.drive(Some(sleep)).await
+    }
+
+    async fn drive<F, T>(self, sleep: Option<F>) -> Result<()>
+    where
+        F: FnMut(Duration) -> T,
+        T: Future<Output = ()>,
+    {
         let Self {
             mut driver,
             mut commands,
         } = self;
         let mut buf = vec![0u8; 64 * 1024];
         let mut ignored_banners = Vec::new();
-        // Disconnected by the client, or every handle is gone.
-        let mut leaving = false;
         let result = loop {
             driver.dispatch(&mut ignored_banners);
             driver.release_writes();
@@ -802,14 +895,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             if let Some(e) = driver.failure.take() {
                 break Err(e);
             }
-            // What was written during a key exchange goes out at its end.
-            if leaving && !driver.connector.kex_in_progress() {
-                let _ = driver.connector.disconnect("disconnected by the client");
-                driver.finish().await;
-                break Ok(());
-            }
-            match poll_fn(|cx| driver.poll_step(cx, (!leaving).then_some(&mut commands), &mut buf)).await {
-                Ok(Step::Command(command)) => leaving = !command.is_some_and(|command| driver.command(command)),
+            match poll_fn(|cx| driver.poll_step(cx, Some(&mut commands), &mut buf)).await {
+                Ok(Step::Command(command)) => {
+                    if !command.is_some_and(|command| driver.command(command)) {
+                        // Disconnected by the client, or every handle is gone.
+                        let moved = AtomicBool::new(false);
+                        let leaving = driver.leave(sleep.is_some(), &moved);
+                        match sleep {
+                            Some(sleep) => {
+                                futures_util::future::select(pin!(leaving), pin!(give_up(sleep, &moved))).await;
+                            }
+                            None => leaving.await,
+                        }
+                        break Ok(());
+                    }
+                }
                 Ok(Step::Read(n)) => {
                     // The server is there, however many answers it still owes.
                     driver.keepalives_unanswered = 0;
@@ -822,7 +922,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 Err(e) => break Err(e),
             }
         };
-        let result = if leaving { Ok(()) } else { result };
         // What arrived before the end, such as the last output with a disconnect right behind it.
         driver.dispatch(&mut ignored_banners);
         let reason = match &result {

@@ -275,8 +275,9 @@ impl Client {
         call(&self.commands, |reply| Command::Rekey { reply }).await
     }
 
-    /// Sends `SSH_MSG_DISCONNECT` and closes the connection, without waiting for the end. What was written goes out before, except
-    /// what still waits for a window of the server: read a channel until its end to know that the server took it all.
+    /// Sends `SSH_MSG_DISCONNECT` and closes the connection, without waiting for the end. What was written goes out before. What
+    /// still waits for a window of the server does only with [`Connection::run_with_timer`]; without it, read a channel until
+    /// its end to know that the server took it all.
     pub async fn disconnect(self) -> Result<()> {
         call(&self.commands, |reply| Command::Disconnect { reply }).await
     }

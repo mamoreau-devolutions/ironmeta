@@ -3,6 +3,7 @@
 mod network;
 mod session;
 mod socket;
+mod timer;
 
 pub use network::FetchNetworkClient;
 pub use session::{ExecResult, RemoteListener, SftpSession, Shell, SshOptions, SshSession};
