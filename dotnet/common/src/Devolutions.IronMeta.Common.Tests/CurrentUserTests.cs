@@ -332,6 +332,37 @@ public sealed class CurrentUserTests
         Assert.Equal($"{live.Credential.UserName}@{service.Realm}", server.ClientName, ignoreCase: true);
     }
 
+    /// <summary>A context created later, on a thread of the process's user or of another one, is of the captured user.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, false)]
+    [InlineData(SecurityPackage.Ntlm, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task SignsInLaterAsTheCapturedUser(SecurityPackage package, bool asAnother)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw WindowsOnly();
+        }
+
+        CapturedUser captured;
+        using (var alice = LogOn(s_alice))
+        {
+            captured = RunAs(alice, CapturedUser.Capture);
+        }
+
+        using var bob = LogOn(s_bob);
+        ISecurityContext Create() => captured.CreateClient(SspiSecurityContextFactory.Instance, Options(package));
+        using var client = asAnother ? RunAs(bob, Create) : Create();
+        captured.Dispose();
+
+        // The disposed one takes nothing from the context.
+        using var server = SecurityContext.CreateServer(
+            new ServerSecurityOptions { Package = package, Accounts = [s_alice, s_bob] });
+        await AuthenticateAsync(client, server);
+        Assert.Equal(@"EXAMPLE\alice", server.ClientName);
+    }
+
     /// <summary>Whom a step runs as.</summary>
     public enum StepUser
     {
@@ -473,13 +504,17 @@ public sealed class CurrentUserTests
 
     [SupportedOSPlatform("windows")]
     private static ISecurityContext CreateAs(SafeAccessTokenHandle token, ClientSecurityOptions options) =>
+        RunAs(token, () => SecurityContext.CreateClient(options));
+
+    [SupportedOSPlatform("windows")]
+    private static T RunAs<T>(SafeAccessTokenHandle token, Func<T> run) =>
         WindowsIdentity.RunImpersonated(token, () =>
         {
             using var identity = WindowsIdentity.GetCurrent();
             Skip.If(
                 identity.ImpersonationLevel < TokenImpersonationLevel.Impersonation,
                 "Windows does not let this process act as another logon session");
-            return SecurityContext.CreateClient(options);
+            return run();
         });
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]

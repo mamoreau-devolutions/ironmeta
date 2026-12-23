@@ -36,7 +36,7 @@ public sealed class ClientSecurityOptions
     /// <para>
     /// A context keeps its user: its steps may run on any thread. Another context takes the user of its own thread, and an
     /// impersonation does not reach a timer, a callback or a loop that started before it. A client that authenticates again
-    /// later must create that context as the user of the first one.
+    /// later keeps the user of the first one with a <see cref="CapturedUser"/>.
     /// </para>
     /// </remarks>
     public bool UseCurrentUser { get; init; }
