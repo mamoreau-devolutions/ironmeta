@@ -13,7 +13,8 @@ SecurityExchange
    |-- SpnegoClient, SpnegoServer                choose one of the mechanisms they are given
    `-- Mechanism
          |-- NtlmClient, NtlmServer              keys and messages: NtlmProtection
-         `-- KerberosClient -> IKdcClient        keys and messages: KerberosProtection
+         |-- KerberosClient -> IKdcClient        keys and messages: KerberosProtection
+         `-- CurrentUserClient                   secur32.dll, in Devolutions.IronSspi
 ```
 
 - `SecurityExchangeContext` has the rules that every caller relies on, once for all mechanisms: one step at a time, none after a
@@ -63,6 +64,13 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | `picky-krb` | `Kerberos/` without `KerberosClient` and `KerberosProtection` |
 | `src/kerberos/client`, `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosClient.cs`, `Kerberos/KerberosProtection.cs` |
 | `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
+
+## The current Windows user
+
+`Devolutions.IronSspi/Windows/` is all that calls Windows' packages: `Secur32` has the functions and their structures,
+`SecurityPackages` gives them managed arguments, and `CurrentUserClient` is a `Mechanism` on top, for all three packages, as Windows
+does SPNEGO itself. The credentials are those of the thread that creates the context, whoever calls the steps. A step that may ask a
+KDC runs on a thread of its own, as the call blocks; when it is cancelled, the call goes on, and the handles live until it ends.
 
 ## Cryptography
 

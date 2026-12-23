@@ -1,6 +1,6 @@
 # ironsspi for .NET
 
-A port of [sspi-rs](https://github.com/Devolutions/sspi-rs) to C#: Windows authentication in managed code only, with no native
+A port of [sspi-rs](https://github.com/Devolutions/sspi-rs) to C#: Windows authentication in managed code, with no native
 library to build or to ship. It is an alternative to `Devolutions.IronMeta.Security`, which calls sspi-rs and stays what the
 projects use: both implement `ISecurityContextFactory`, so either one can be given to a client, a server or a proxy.
 [ARCHITECTURE.md](ARCHITECTURE.md) tells how it is made.
@@ -38,16 +38,24 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | Kerberos with a password, alone and in Negotiate | done | next |
 | CredSSP, PKINIT, PKU2U | planned | planned |
 
-What is not there is a `NotSupportedException` when the context is created: a server's Kerberos key, delegation and the current
-Windows user.
+What is not there is a `NotSupportedException` when the context is created: a server's Kerberos key, and the delegation of an
+account with a password.
+
+## The current Windows user
+
+Only the security packages of Windows have that user's credentials, so `ClientSecurityOptions.UseCurrentUser` calls them, in
+`secur32.dll`, as `Devolutions.IronMeta.Security` does: Negotiate, Kerberos and NTLM, with delegation. Elsewhere it is a
+`PlatformNotSupportedException`. Together with the DNS lookups on Windows (`dnsapi.dll`), this is all that calls native code
+directly.
 
 ## Kerberos
 
 - **The KDC** is that of `ClientSecurityOptions.KdcUrl`: `tcp://` or `udp://`, with the port 88 unless it has another, or
-  `https://` for a KDC proxy (MS-KKDCP). A reply that does not come over UDP is asked for again over TCP. It is for the user's own realm only. Without one, and for the realms of others, it is
-  looked up as sspi-rs does: the variable `SSPI_KDC_URL_<REALM>`, then `SSPI_KDC_URL`; the KDCs that `ksetup` wrote to the
-  registry on Windows, or `krb5.conf` elsewhere (`KRB5_CONFIG` names other files); then the `_kerberos._tcp` and `_kerberos._udp`
-  records of DNS. When one does not answer, the next one is asked.
+  `https://` for a KDC proxy (MS-KKDCP). A reply that does not come over UDP is asked for again over TCP. The URL is for the
+  user's own realm only. Without one, and for the realms of others, it is looked up as sspi-rs does: the variable
+  `SSPI_KDC_URL_<REALM>`, then `SSPI_KDC_URL`; the KDCs that `ksetup` wrote to the registry on Windows, or `krb5.conf` elsewhere
+  (`KRB5_CONFIG` names other files); then the `_kerberos._tcp` and `_kerberos._udp` records of DNS. When one does not answer, the
+  next one is asked.
 - **The realm** is the domain of the account, or what follows the `@` of its name, unless `[domain_realm]` of `krb5.conf` has
   another for it.
 - **Encryption**: AES-128 and AES-256, with HMAC-SHA-1 (RFC 3962), and with HMAC-SHA-2 (RFC 8009), which sspi-rs does not have.
@@ -60,8 +68,6 @@ Windows user.
 
 Not decided yet:
 
-- The current Windows user. Only the security packages of Windows know that user's password, so it takes calls to `secur32`, as in
-  `Devolutions.IronMeta.Security`, or .NET's `NegotiateAuthentication`, which gives no session key.
 - Remote Credential Guard and DPAPI-NG (`crates/dpapi*`), to be looked at once the Kerberos server is there.
 
 The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard`) are left out.

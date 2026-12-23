@@ -28,15 +28,8 @@ public static class ManagedSecurityContext
     public static ISecurityContext CreateClient(ClientSecurityOptions options, Func<IKdcClient> createKdcClient)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(options.TargetName, nameof(options));
         ArgumentNullException.ThrowIfNull(createKdcClient);
-
-        // Whatever the mechanism, it would be the name of another service for those who stop there.
-        if (options.TargetName.Contains('\0', StringComparison.Ordinal))
-        {
-            throw new ArgumentException("the target name has a null character", nameof(options));
-        }
-
+        CheckTargetName(options);
         if (options.UseCurrentUser)
         {
             throw new NotSupportedException("only the security packages of Windows can authenticate as its current user");
@@ -95,6 +88,17 @@ public static class ManagedSecurityContext
                 _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
             },
             isClient: false);
+    }
+
+    internal static void CheckTargetName(ClientSecurityOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options.TargetName, nameof(options));
+
+        // Whatever the mechanism, it would be the name of another service for those who stop there.
+        if (options.TargetName.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("the target name has a null character", nameof(options));
+        }
     }
 
     /// <summary>
