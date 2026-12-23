@@ -1,6 +1,9 @@
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Devolutions.IronLdap.Connector;
 using Devolutions.IronLdap.Pdu;
 using Devolutions.IronLdap.Server;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 using static Devolutions.IronLdap.Tests.Server.TestServer;
 
@@ -154,7 +157,7 @@ public class ReferralTests
         };
         var first = follower.ConnectAsync(LdapUrl.Parse(RemoteUrl));
         await connecting.Task;
-        var second = follower.ConnectAsync(LdapUrl.Parse("ldap://other.example.com"));
+        var second = follower.ConnectAsync(LdapUrl.Parse(RemoteUrl));
         var disposed = follower.DisposeAsync();
         disposing.SetResult();
         await disposed;
@@ -166,6 +169,72 @@ public class ReferralTests
             client,
             new SearchRequest(Base, SearchScope.WholeSubtree, Filter.MatchAll)));
         Assert.Equal(1, connections);
+    }
+
+    /// <summary>
+    /// A server that does not answer keeps nobody from the others; two callers of one server share a connection.
+    /// </summary>
+    [Fact]
+    public async Task FollowerConnectsToSeveralAtOnce()
+    {
+        await using var remote = Start(null, Elsewhere());
+        using var stop = new CancellationTokenSource();
+        var connections = 0;
+        await using var follower = new ReferralFollower(remote.Options(Simple))
+        {
+            AddressMap = (_, _) => ("127.0.0.1", remote.Port),
+            Configure = async (url, options, cancellationToken) =>
+            {
+                if (url.Host == "silent.example.com")
+                {
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                }
+
+                Interlocked.Increment(ref connections);
+                await Task.Yield();
+                return options;
+            },
+        };
+        var silent = follower.ConnectAsync(LdapUrl.Parse("ldap://silent.example.com"), stop.Token);
+        var other = LdapUrl.Parse("ldap://remote.example.com");
+        var both = await Task.WhenAll(follower.ConnectAsync(other), follower.ConnectAsync(other));
+        Assert.Same(both[0], both[1]);
+        Assert.Equal(1, connections);
+        Assert.False(silent.IsCompleted);
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => silent);
+    }
+
+    /// <summary>A connection of the current Windows user is not for another that the application impersonates.</summary>
+    [SkippableFact]
+    public async Task ConnectionsBelongToOneLogon()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.If(true, "only Windows has logon sessions");
+            return;
+        }
+
+        await using var remote = Start(null, Elsewhere());
+        await using var follower = new ReferralFollower(remote.Options(Simple))
+        {
+            AddressMap = (_, _) => ("127.0.0.1", remote.Port),
+        };
+        var url = LdapUrl.Parse(RemoteUrl);
+        var client = await follower.ConnectAsync(url);
+        Assert.Same(client, await follower.ConnectAsync(url));
+
+        // Nobody checks these credentials before they go to a server: another session of the same user.
+        const int newCredentials = 9;
+        const int winNt50 = 3;
+        Assert.True(LogonUserW("alice", "EXAMPLE", "secret", newCredentials, winNt50, out var token));
+        using (token)
+        {
+            var other = await WindowsIdentity.RunImpersonatedAsync(token, () => follower.ConnectAsync(url));
+            Assert.NotSame(client, other);
+        }
+
+        Assert.Same(client, await follower.ConnectAsync(url));
     }
 
     /// <summary>What a server found before its size limit is kept, whichever alternative it is.</summary>
@@ -220,4 +289,9 @@ public class ReferralTests
         Assert.Equal(all.Names(), phantom.Names());
         Assert.Single(phantom.References);
     }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern bool LogonUserW(
+        string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 }

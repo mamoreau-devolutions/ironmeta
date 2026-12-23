@@ -177,6 +177,39 @@ public class DomainValueTests
         Assert.Null(ActiveDirectory.Win32Error("no error: here"));
     }
 
+    [Theory]
+    [InlineData("alice", "alice", null, false)]
+    [InlineData(@"CORP\alice", "alice", "CORP", false)]
+    [InlineData(@"corp.example.com\a@b", "a@b", "corp.example.com", false)]
+    [InlineData("alice@example.com", "alice", "example.com", true)]
+    [InlineData("a@b@example.com", "a@b", "example.com", true)]
+    public void AccountNames(string name, string user, string? domain, bool isUserPrincipalName) =>
+        Assert.Equal(new AccountName(user, domain, isUserPrincipalName), AccountName.TryParse(name));
+
+    [Theory]
+    [InlineData("CN=a,dc=Example,DC=com", 0)]
+    [InlineData("DC=example,DC=com", 0)]
+    [InlineData("CN=a,CN=Users,DC=child,DC=example,DC=com", 1)]
+    [InlineData(@"CN=a\\,DC=child,DC=example,DC=com", 1)]
+    [InlineData(@"CN=a\,DC=child,DC=example,DC=com", 0)]
+    [InlineData(@"CN=a\,DC=example,DC=com", -1)]
+    [InlineData("CN=aDC=example,DC=com", -1)]
+    [InlineData("DC=com", -1)]
+    [InlineData("", -1)]
+    public void DomainOfAnEntry(string name, int expected)
+    {
+        ForestDomain[] domains = [new("", "", "DC=example,DC=com"), new("", "", "DC=child,DC=example,DC=com")];
+        Assert.Equal(expected, Array.IndexOf(domains, ForestDomain.OfEntry(domains, name)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(@"\alice")]
+    [InlineData(@"CORP\")]
+    [InlineData("@example.com")]
+    [InlineData("alice@")]
+    public void PartsOfAccountNames(string name) => Assert.Null(AccountName.TryParse(name));
+
     [Fact]
     public void LapsPasswords()
     {

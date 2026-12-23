@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using Devolutions.IronLdap.Connector;
@@ -65,7 +66,8 @@ public sealed class DomainControllerLocator
     /// <summary>
     /// The time for each server to accept the connection, start TLS and answer, if shorter than
     /// <see cref="LdapClientOptions.ConnectTimeout"/>, which is that of the bind here. It does not run while a
-    /// certificate callback waits for the user.
+    /// certificate callback waits for the user. Nothing limits the time of all of them: with many controllers out of
+    /// reach, cancel the whole call.
     /// </summary>
     public TimeSpan AttemptTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
@@ -253,10 +255,15 @@ public sealed class DomainControllerLocator
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var mayMove = domain is not null && SiteName is null;
         LdapClient? client = null;
+
+        // With a controller at hand, no closer one is tried after the time of one attempt.
+        var limit = AttemptTimeoutOf(options);
+        long? movingSince = null;
         var (name, answer) = ("", (NetlogonResponse?)null);
         try
         {
-            while (left.TryDequeue(out var server))
+            while (!(movingSince is { } since && Stopwatch.GetElapsedTime(since) >= limit)
+                && left.TryDequeue(out var server))
             {
                 if (!tried.Add(server))
                 {
@@ -301,6 +308,7 @@ public sealed class DomainControllerLocator
                 }
 
                 mayMove = false;
+                movingSince = Stopwatch.GetTimestamp();
                 left = new Queue<string>(await FindInSiteAsync(domain!, site, cancellationToken).ConfigureAwait(false));
             }
 
@@ -339,7 +347,7 @@ public sealed class DomainControllerLocator
                     .Where(target => IsIn(target, domain)),
             ];
         }
-        catch (Exception e) when (e is IOException or SocketException or ArgumentException)
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             return [];
         }
@@ -352,11 +360,10 @@ public sealed class DomainControllerLocator
         string? domain,
         CancellationToken cancellationToken)
     {
-        var isShorter = options.ConnectTimeout == Timeout.InfiniteTimeSpan || AttemptTimeout < options.ConnectTimeout;
         options = options with
         {
             Authentication = null,
-            ConnectTimeout = isShorter ? AttemptTimeout : options.ConnectTimeout,
+            ConnectTimeout = AttemptTimeoutOf(options),
         };
         using var timeout = new ConnectTimeout(options.ConnectTimeout, cancellationToken);
         ConnectedStream stream;
@@ -406,6 +413,11 @@ public sealed class DomainControllerLocator
             return (null, null, error);
         }
     }
+
+    private TimeSpan AttemptTimeoutOf(LdapClientOptions options) =>
+        options.ConnectTimeout == Timeout.InfiniteTimeSpan || AttemptTimeout < options.ConnectTimeout
+            ? AttemptTimeout
+            : options.ConnectTimeout;
 
     private string? Objection(NetlogonResponse? ping) => ping switch
     {

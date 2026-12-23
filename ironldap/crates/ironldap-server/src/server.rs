@@ -2926,6 +2926,17 @@ fn root_dse(directory: &Directory, netlogon: Option<&NetlogonResponse>) -> Entry
             contexts.iter().map(String::as_str),
         ));
         attributes.push(PartialAttribute::new("defaultNamingContext", [contexts[0].as_str()]));
+        // The configuration of a forest, when the directory has one.
+        if let Some(configuration) = contexts.iter().find(|context| {
+            dn::rdns(context)
+                .first()
+                .is_some_and(|rdn| rdn.eq_ignore_ascii_case("CN=Configuration"))
+        }) {
+            attributes.push(PartialAttribute::new(
+                "configurationNamingContext",
+                [configuration.as_str()],
+            ));
+        }
     }
     Entry {
         dn: String::new(),

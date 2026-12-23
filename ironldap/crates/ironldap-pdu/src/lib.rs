@@ -4,6 +4,7 @@ pub mod ad;
 mod common;
 pub mod controls;
 pub mod dns;
+mod domains;
 pub mod extended;
 mod filter;
 mod managed_password;

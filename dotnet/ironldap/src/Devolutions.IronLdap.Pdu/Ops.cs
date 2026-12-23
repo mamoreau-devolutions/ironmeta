@@ -329,6 +329,9 @@ public sealed record SearchResultEntry(string ObjectName, IReadOnlyList<PartialA
     /// <summary>The attribute whose description is <paramref name="name"/>, compared case-insensitively.</summary>
     public PartialAttribute? Attribute(string name) => Attributes.FirstOrDefault(a => a.Is(name));
 
+    /// <summary>The first value of an attribute, as text; null without one.</summary>
+    internal string? FirstText(string name) => Attribute(name)?.StringValues.FirstOrDefault();
+
     /// <summary>
     /// The values of <paramref name="attribute"/> in this entry and their range: a ranged description
     /// (<c>member;range=0-1499</c>), or the plain one, which holds every value (0 to the end). The ranged one wins when

@@ -204,6 +204,42 @@ async fn follower_configures_each_server() {
     }
 }
 
+/// A server that does not answer keeps nobody from the others; two callers of one server share a connection.
+#[tokio::test]
+async fn follower_connects_to_several_at_once() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use ironldap_pdu::LdapUrl;
+
+    let port = start(remote()).await;
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&opened);
+    let follower = ReferralFollower::new(config(port)).with_configure(move |url, mut given| {
+        let count = Arc::clone(&count);
+        async move {
+            if url.host.as_deref() == Some("silent.example.com") {
+                core::future::pending::<()>().await;
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            given.host = String::from("127.0.0.1");
+            given.port = Some(port);
+            Ok(given)
+        }
+    });
+    let silent = LdapUrl::parse("ldap://silent.example.com").unwrap();
+    let other = LdapUrl::parse("ldap://remote.example.com").unwrap();
+    tokio::select! {
+        biased;
+        _ = follower.connect(&silent) => panic!("connected to a server that does not answer"),
+        (first, second) = async { tokio::join!(follower.connect(&other), follower.connect(&other)) } => {
+            first.unwrap();
+            second.unwrap();
+        }
+    }
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn follower_across_servers() {
     let local_port = start(local()).await;

@@ -30,8 +30,7 @@ public sealed record FollowedSearch(
 public sealed class ReferralFollower : IAsyncDisposable
 {
     private readonly LdapClientOptions _template;
-    private readonly SemaphoreSlim _connecting = new(1, 1);
-    private readonly Dictionary<Target, LdapClient> _clients = [];
+    private readonly Dictionary<Target, Slot> _slots = [];
     private volatile bool _isDisposed;
 
     /// <param name="template">
@@ -89,7 +88,8 @@ public sealed class ReferralFollower : IAsyncDisposable
     }
 
     /// <summary>
-    /// A connection to the server of a URL, opened once and reused. It belongs to this object.
+    /// A connection to the server of a URL, opened once and reused. It belongs to this object. On Windows, each logon
+    /// session has its own: an application can impersonate several users.
     /// </summary>
     public async Task<LdapClient> ConnectAsync(LdapUrl url, CancellationToken cancellationToken = default)
     {
@@ -101,18 +101,29 @@ public sealed class ReferralFollower : IAsyncDisposable
 
         var options = OptionsFor(url);
 
-        // Two servers can map to one address, and what authenticates the first says nothing of the second.
+        // Two servers can map to one address, and what authenticates the first says nothing of the second. A connection of
+        // the current Windows user is not for another that the application impersonates.
         var target = new Target(
             options.ServerName.ToUpperInvariant(),
             (options.Host ?? options.ServerName).ToUpperInvariant(),
             options.PortOrDefault,
-            options.Tls);
-        await _connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
+            options.Tls,
+            CurrentLogon.Id());
+        Slot? slot;
+        lock (_slots)
+        {
+            if (!_slots.TryGetValue(target, out slot))
+            {
+                _slots.Add(target, slot = new Slot());
+            }
+        }
+
+        await slot.Connecting.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             // What would close a connection opened now has run.
             ObjectDisposedException.ThrowIf(_isDisposed, this);
-            if (_clients.TryGetValue(target, out var client))
+            if (slot.Client is { } client)
             {
                 if (!client.IsClosed)
                 {
@@ -120,7 +131,7 @@ public sealed class ReferralFollower : IAsyncDisposable
                 }
 
                 await client.DisposeAsync().ConfigureAwait(false);
-                _clients.Remove(target);
+                slot.Client = null;
             }
 
             if (Configure is { } configure)
@@ -129,12 +140,12 @@ public sealed class ReferralFollower : IAsyncDisposable
             }
 
             client = await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
-            _clients.Add(target, client);
+            slot.Client = client;
             return client;
         }
         finally
         {
-            _connecting.Release();
+            slot.Connecting.Release();
         }
     }
 
@@ -253,16 +264,31 @@ public sealed class ReferralFollower : IAsyncDisposable
     /// <summary>Closes the connections. A search that still follows references throws.</summary>
     public async ValueTask DisposeAsync()
     {
+        // Before any slot is looked at: a connection that starts later sees it.
         _isDisposed = true;
-        await _connecting.WaitAsync().ConfigureAwait(false);
-        try
+        List<Slot> slots;
+        lock (_slots)
         {
-            await Task.WhenAll(_clients.Values.Select(client => client.DisposeAsync().AsTask())).ConfigureAwait(false);
-            _clients.Clear();
+            slots = [.. _slots.Values];
         }
-        finally
+
+        await Task.WhenAll(slots.Select(CloseAsync)).ConfigureAwait(false);
+
+        static async Task CloseAsync(Slot slot)
         {
-            _connecting.Release();
+            await slot.Connecting.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (slot.Client is { } client)
+                {
+                    slot.Client = null;
+                    await client.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                slot.Connecting.Release();
+            }
         }
     }
 
@@ -295,5 +321,16 @@ public sealed class ReferralFollower : IAsyncDisposable
             .ConfigureAwait(false);
     }
 
-    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls);
+    /// <summary>
+    /// The connection to a server. Each has a lock of its own: a server that does not answer keeps nobody from the
+    /// others.
+    /// </summary>
+    private sealed class Slot
+    {
+        public SemaphoreSlim Connecting { get; } = new(1, 1);
+
+        public LdapClient? Client { get; set; }
+    }
+
+    private readonly record struct Target(string ServerName, string Host, int Port, LdapTlsMode Tls, long Logon);
 }

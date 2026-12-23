@@ -472,6 +472,13 @@ internal sealed partial class ServerConnection
         {
             attributes.Add(new PartialAttribute("namingContexts", [.. contexts]));
             attributes.Add(new PartialAttribute("defaultNamingContext", first));
+
+            // The configuration of a forest, when the directory has one.
+            if (contexts.FirstOrDefault(context => DistinguishedName.Split(context) is [var rdn, ..]
+                && rdn.Equals("CN=Configuration", StringComparison.OrdinalIgnoreCase)) is { } configuration)
+            {
+                attributes.Add(new PartialAttribute("configurationNamingContext", configuration));
+            }
         }
 
         if (Options.Netlogon is { DnsHostName: { Length: > 0 } name })

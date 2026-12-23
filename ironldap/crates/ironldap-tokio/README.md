@@ -39,6 +39,14 @@ The Tokio LDAP client on top of `ironldap-connector`:
   `connect_to` takes a list of servers instead. `locate` finds the same controller without a bind, as `DsGetDcName`
   does; nothing is cached, so each call looks again. `DnsResolver` asks the DNS servers of the system (Windows, or
   `/etc/resolv.conf`) or given ones; `SrvResolver` is the trait for another resolver.
+- `Client::find_principals_by_name`: the account of an exact name, `DOMAIN\user`, `user@domain` or `user`;
+  `Client::forest_domains`: the domains of the forest with both of their names; `Client::domain_trusts`: the trusts of a
+  domain, inside the forest and outside. `ForestDomain::of_entry` tells the domain of an account found on a global
+  catalog, whose own port does not list the domains: ask the LDAP port. They were tried on a forest of one domain without a trust: several domains and
+  trusts are tested with the test server only.
+- `Client::read_laps_password`: the password that Windows LAPS manages for a computer, from its attribute to the clear
+  text. The application decrypts the blob of an encrypted one (DPAPI-NG): this crate has no function for it. No value
+  that Windows LAPS stored has been read.
 - `Client::find_principals`: the users, computers and groups that a typed name may mean, for a window to select one, in
   a domain or, on a global catalog, in the forest. Accounts local to a computer are not in the directory.
 - `ClientConfig::connector` opens the connections in place of TCP, for tunnels and gateways that must open several:
@@ -48,7 +56,8 @@ The Tokio LDAP client on top of `ironldap-connector`:
   its references and referrals point to, with a hop limit, on connections opened from a template
   configuration (an `ldap` URL never drops a TLS template's protection), an optional address map, `with_configure`
   to give each server its own credentials or refuse it, as the URLs come from a server, and an
-  optional locator for URLs that name a domain, as those of Active Directory do.
+  optional locator for URLs that name a domain, as those of Active Directory do. On Windows, a connection is reused
+  within one logon session only, as threads can impersonate several users.
 - `proxy`: an LDAP proxy for one client connection at a time (`proxy::relay`, `proxy::relay_ldaps`). It
   connects to the server (`ProxyConfig::upstream`: plain, StartTLS or LDAPS) and runs the connector's `Relay`
   between the two, so a `MessageFilter` sees each message and forwards, rewrites, denies or drops it. TLS ends

@@ -32,3 +32,13 @@ pub use sasl::{DEFAULT_MAX_BUFFER, SASL_HEADER_LEN, SaslLayer, sasl_buffer_len};
 pub use sspi;
 pub use sspi_auth::KdcClient;
 pub use start_tls::{check_start_tls_response, start_tls_request};
+
+/// The logon session that the calling thread runs in, where threads can impersonate other users; `None` elsewhere. A
+/// connection of [`Credentials::current_user`] must not go from one to another.
+pub fn current_logon() -> ConnectorResult<Option<u64>> {
+    #[cfg(windows)]
+    let logon = Some(system_sspi::current_logon()?);
+    #[cfg(not(windows))]
+    let logon = None;
+    Ok(logon)
+}

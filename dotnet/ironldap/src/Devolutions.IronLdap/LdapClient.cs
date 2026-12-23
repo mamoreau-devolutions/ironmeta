@@ -214,6 +214,152 @@ public sealed class LdapClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// The users, computers and groups with exactly this name: <c>DOMAIN\user</c>, <c>user@domain</c>, or <c>user</c>
+    /// alone, below <paramref name="baseObject"/> as for <see cref="FindPrincipalsAsync"/>. More than one only for a
+    /// name alone in several domains.
+    /// </summary>
+    /// <param name="baseObject">Where to search for a name alone, or for a <c>userPrincipalName</c>.</param>
+    /// <param name="name">The name.</param>
+    /// <param name="domains">
+    /// Those of the forest (<see cref="GetForestDomainsAsync"/>), known by both of their names.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <remarks>
+    /// For a domain that this server does not hold, the error is a referral: ask a global catalog, with an empty base and
+    /// the same domains. For one that is not among them it finds nothing: ask a controller of that domain
+    /// (<see cref="GetDomainTrustsAsync"/>).
+    /// </remarks>
+    /// <exception cref="ArgumentException">A part of the name is missing.</exception>
+    public async Task<IReadOnlyList<Principal>> FindPrincipalsByNameAsync(
+        string baseObject,
+        string name,
+        IReadOnlyList<ForestDomain> domains,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(domains);
+        var account = AccountName.TryParse(name)
+            ?? throw new ArgumentException("no name of an account", nameof(name));
+        if (account.Domain is null)
+        {
+            return await PrincipalsAsync(Principal.AccountRequest(baseObject, name)).ConfigureAwait(false);
+        }
+
+        if (account.IsUserPrincipalName
+            && await PrincipalsAsync(Principal.UserPrincipalNameRequest(baseObject, name)).ConfigureAwait(false)
+                is { Count: > 0 } found)
+        {
+            return found;
+        }
+
+        // Every account also has the name of its domain, which its userPrincipalName need not say.
+        if (domains.FirstOrDefault(domain => domain.IsNamed(account.Domain)) is not { } known)
+        {
+            return [];
+        }
+
+        // On a global catalog, the search of a domain goes on in those below it.
+        var accounts = await PrincipalsAsync(Principal.AccountRequest(known.NamingContext, account.User))
+            .ConfigureAwait(false);
+        return [.. accounts.Where(p => ForestDomain.OfEntry(domains, p.DistinguishedName) == known)];
+
+        async Task<IReadOnlyList<Principal>> PrincipalsAsync(SearchRequest request) =>
+            await ReadAllAsync(request, Principal.FromEntry, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The password of the local administrator of a computer that Windows LAPS manages, from its entry: the clear one,
+    /// or else the encrypted one. Null when the entry has neither, or does not show them to this account.
+    /// </summary>
+    /// <param name="computerName">The distinguished name of the computer.</param>
+    /// <param name="decrypt">
+    /// Decrypts the blob: <c>DpapiNg.UnprotectAsync</c> of <c>Devolutions.IronMeta.Security</c>, with the options that
+    /// say how to reach a domain controller. Its result is cleared.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <remarks>The clear one is as visible as the connection: use TLS, or a bind that encrypts.</remarks>
+    /// <exception cref="LdapFormatException">A value is malformed.</exception>
+    public async Task<LapsPassword?> ReadLapsPasswordAsync(
+        string computerName,
+        Func<byte[], CancellationToken, Task<byte[]>> decrypt,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(decrypt);
+        var request = new SearchRequest(
+            computerName,
+            SearchScope.BaseObject,
+            new Filter.Present("objectClass"),
+            LapsPassword.AttributeName,
+            LapsEncryptedPassword.AttributeName);
+        var results = await SearchAsync(request, null, cancellationToken).ConfigureAwait(false);
+        var entry = results.Entries.FirstOrDefault();
+        if (entry?.Attribute(LapsPassword.AttributeName)?.FirstValue is { } json)
+        {
+            return LapsPassword.Parse(json);
+        }
+
+        if (entry?.Attribute(LapsEncryptedPassword.AttributeName)?.FirstValue is not { } value)
+        {
+            return null;
+        }
+
+        var plaintext = await decrypt(LapsEncryptedPassword.Decode(value).Blob, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return LapsPassword.ParseDecrypted(plaintext);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    /// <summary>
+    /// The domains of the forest, which every domain controller knows. Empty when the server has no configuration of a
+    /// forest.
+    /// </summary>
+    /// <exception cref="LdapProtocolException">
+    /// It shows none, as on the port of a global catalog: ask its LDAP port.
+    /// </exception>
+    public async Task<IReadOnlyList<ForestDomain>> GetForestDomainsAsync(CancellationToken cancellationToken = default)
+    {
+        var rootDse = await ReadRootDseAsync(cancellationToken).ConfigureAwait(false);
+        if (rootDse.ConfigurationNamingContext is not { } configuration)
+        {
+            return [];
+        }
+
+        var domains = await ReadAllAsync(ForestDomain.Request(configuration), ForestDomain.FromEntry, cancellationToken)
+            .ConfigureAwait(false);
+        return domains.Count > 0
+            ? domains
+            : throw new LdapProtocolException(
+                "the server shows no domain of the forest: a global catalog does so on its LDAP port only");
+    }
+
+    /// <summary>
+    /// The trusts of the domain of this domain controller, inside its forest and outside: whose accounts can be used here
+    /// (<see cref="DomainTrust.IsOutbound"/>), and where those of this domain can.
+    /// The port of a global catalog does not show their short names.
+    /// </summary>
+    public async Task<IReadOnlyList<DomainTrust>> GetDomainTrustsAsync(CancellationToken cancellationToken = default)
+    {
+        var rootDse = await ReadRootDseAsync(cancellationToken).ConfigureAwait(false);
+        var domain = rootDse.DefaultNamingContext ?? throw new LdapProtocolException("the server names no domain");
+        return await ReadAllAsync(DomainTrust.Request(domain), DomainTrust.FromEntry, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<T>> ReadAllAsync<T>(
+        SearchRequest request,
+        Func<SearchResultEntry, T?> read,
+        CancellationToken cancellationToken)
+        where T : class
+    {
+        var results = await SearchAsync(request, null, cancellationToken).ConfigureAwait(false);
+        return [.. results.Entries.Select(read).OfType<T>()];
+    }
+
+    /// <summary>
     /// A paged search: pages of <paramref name="pageSize"/> entries, each asked for as the previous one ends.
     /// </summary>
     /// <param name="request">The search.</param>

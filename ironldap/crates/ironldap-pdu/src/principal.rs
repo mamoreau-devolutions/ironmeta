@@ -56,16 +56,31 @@ impl Principal {
     ///
     /// [MS-ADTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/
     pub fn request(base: impl Into<String>, text: &str, kinds: &[PrincipalKind], limit: u32) -> SearchRequest {
+        let names = Filter::or([
+            Filter::eq("anr", text),
+            Filter::Substrings(SubstringFilter {
+                attr_type: String::from("userPrincipalName"),
+                substrings: vec![Substring::Initial(text.into())],
+            }),
+        ]);
+        Self::search(base, names, kinds, limit)
+    }
+
+    /// The search for the one with this `sAMAccountName`, below `base`: one at most in each domain.
+    pub fn account_request(base: impl Into<String>, account_name: &str) -> SearchRequest {
+        Self::search(base, Filter::eq("sAMAccountName", account_name), &PrincipalKind::ALL, 0)
+    }
+
+    /// The search for the one with this `userPrincipalName`, below `base`.
+    pub fn user_principal_name_request(base: impl Into<String>, name: &str) -> SearchRequest {
+        Self::search(base, Filter::eq("userPrincipalName", name), &PrincipalKind::ALL, 0)
+    }
+
+    fn search(base: impl Into<String>, names: Filter, kinds: &[PrincipalKind], limit: u32) -> SearchRequest {
         let types = kinds.iter().flat_map(|kind| kind.account_types());
         let filter = Filter::and([
             Filter::or(types.map(|value| Filter::eq("sAMAccountType", *value))),
-            Filter::or([
-                Filter::eq("anr", text),
-                Filter::Substrings(SubstringFilter {
-                    attr_type: String::from("userPrincipalName"),
-                    substrings: vec![Substring::Initial(text.into())],
-                }),
-            ]),
+            names,
         ]);
         SearchRequest {
             size_limit: limit,

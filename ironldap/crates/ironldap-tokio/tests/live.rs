@@ -3371,4 +3371,28 @@ async fn principals() {
             .unwrap();
         assert_eq!((some.principals.len(), some.has_more), (1, true));
     }
+
+    // The names with a domain, in each form, on both. A forest may have no trust: the search must only work.
+    let domains = client.forest_domains().await.unwrap();
+    catalog.forest_domains().await.unwrap_err();
+    let domain = domains.iter().find(|domain| domain.naming_context == base).unwrap();
+    for trust in client.domain_trusts().await.unwrap() {
+        assert!(!trust.partner.is_empty() && (trust.is_inbound || trust.is_outbound));
+    }
+    for name in [
+        format!("{}\\{account}", domain.netbios_name),
+        format!("{}\\{account}", domain.dns_name),
+        format!("{account}@{}", domain.dns_name),
+        account.to_owned(),
+    ] {
+        for (client, base) in [(&client, base.as_str()), (&catalog, "")] {
+            let found = client.find_principals_by_name(base, &name, &domains).await.unwrap();
+            assert_eq!(found.len(), 1);
+            assert!(found[0].account_name.eq_ignore_ascii_case(account));
+            assert_eq!(
+                ironldap_pdu::ad::ForestDomain::of_entry(&domains, &found[0].dn),
+                Some(domain)
+            );
+        }
+    }
 }

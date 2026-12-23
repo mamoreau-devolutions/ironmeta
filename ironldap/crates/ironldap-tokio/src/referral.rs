@@ -12,6 +12,7 @@ use core::pin::Pin;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use ironldap_connector::current_logon;
 use ironldap_pdu::{Control, LdapUrl, ResultCode, SearchRequest, SearchResultEntry};
 use tokio::sync::Mutex;
 
@@ -24,8 +25,9 @@ type Configuring = Pin<Box<dyn Future<Output = Result<ClientConfig>> + Send>>;
 type Configure = Box<dyn Fn(LdapUrl, ClientConfig) -> Configuring + Send + Sync>;
 
 /// What a connection is reused for: the address, port and TLS mode, and the name the server's certificate was checked
-/// for. Two hosts of referrals can map to one address, and a certificate for the first says nothing of the second.
-type ConnectionKey = (String, u16, TlsMode, Option<String>);
+/// for. Two hosts of referrals can map to one address, and a certificate for the first says nothing of the second. Then
+/// the logon session: one of the current Windows user is not for another that a thread impersonates.
+type ConnectionKey = (String, u16, TlsMode, Option<String>, Option<u64>);
 
 /// Follows referrals and continuation references, with a hop limit and a connection per server.
 ///
@@ -40,7 +42,8 @@ pub struct ReferralFollower {
     address_map: Option<AddressMap>,
     locator: Option<DomainControllerLocator>,
     configure: Option<Configure>,
-    clients: Mutex<HashMap<ConnectionKey, Client>>,
+    /// Each has a lock of its own: a server that does not answer keeps nobody from the others.
+    clients: Mutex<HashMap<ConnectionKey, Arc<Mutex<Option<Client>>>>>,
 }
 
 impl core::fmt::Debug for ReferralFollower {
@@ -141,7 +144,8 @@ impl ReferralFollower {
         config
     }
 
-    /// A connection to the server of `url`, opened once and reused.
+    /// A connection to the server of `url`, opened once and reused. On Windows, each logon session has its own: threads
+    /// can impersonate several users.
     pub async fn connect(&self, url: &LdapUrl) -> Result<Client> {
         if let Some(extension) = url.critical_extension() {
             return Err(Error::Config(format!(
@@ -151,9 +155,16 @@ impl ReferralFollower {
         }
         let mut config = self.config_for(url);
         let server_name = config.tls_options.server_name.as_deref().map(str::to_ascii_lowercase);
-        let key = (config.host.to_ascii_lowercase(), config.port(), config.tls, server_name);
-        let mut clients = self.clients.lock().await;
-        if let Some(client) = clients.get(&key)
+        let key = (
+            config.host.to_ascii_lowercase(),
+            config.port(),
+            config.tls,
+            server_name,
+            current_logon()?,
+        );
+        let slot = Arc::clone(self.clients.lock().await.entry(key).or_default());
+        let mut slot = slot.lock().await;
+        if let Some(client) = &*slot
             && !client.is_closed()
         {
             return Ok(client.clone());
@@ -162,7 +173,7 @@ impl ReferralFollower {
             config = configure(url.clone(), config).await?;
         }
         let client = self.connect_new(url, &config).await?;
-        clients.insert(key, client.clone());
+        *slot = Some(client.clone());
         Ok(client)
     }
 
@@ -305,5 +316,50 @@ impl Error {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Security::{ImpersonateAnonymousToken, RevertToSelf};
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+    use super::*;
+    use crate::Connector;
+
+    #[tokio::test]
+    #[expect(unsafe_code, reason = "impersonates a user")]
+    async fn connections_belong_to_one_user() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let mut template = ClientConfig::new("dc.example.com");
+        let count = Arc::clone(&opened);
+        template.connector = Some(Connector::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let (client, server) = tokio::io::duplex(1024);
+            // Stays open, and says nothing.
+            tokio::spawn(async move {
+                let _server = server;
+                core::future::pending::<()>().await;
+            });
+            async move { Ok(client) }
+        }));
+        let follower = ReferralFollower::new(template);
+        let url = LdapUrl::parse("ldap://dc.example.com").unwrap();
+        for _ in 0..2 {
+            follower.connect(&url).await.unwrap();
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+
+        // SAFETY: no arguments.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: the pseudo handle of this thread, the only one of the runtime.
+        assert_ne!(unsafe { ImpersonateAnonymousToken(thread) }, 0);
+        let connected = follower.connect(&url).await;
+        // SAFETY: no arguments.
+        assert_ne!(unsafe { RevertToSelf() }, 0);
+        connected.unwrap();
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
     }
 }

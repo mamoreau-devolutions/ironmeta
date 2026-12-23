@@ -73,18 +73,34 @@ public sealed record Principal
         }
 
         ArgumentOutOfRangeException.ThrowIfNegative(limit);
+        return Search(
+            baseObject,
+            Filter.AnyOf(
+                Filter.Equal("anr", text),
+                new Filter.Substrings("userPrincipalName", BerReader.StrictUtf8.GetBytes(text), [], null)),
+            kinds,
+            limit);
+    }
+
+    /// <summary>
+    /// The search for the one with this <c>sAMAccountName</c>: one at most in each domain.
+    /// </summary>
+    public static SearchRequest AccountRequest(string baseObject, string accountName) =>
+        Search(baseObject, Filter.Equal("sAMAccountName", accountName), PrincipalKinds.All, 0);
+
+    /// <summary>The search for the one with this <c>userPrincipalName</c>.</summary>
+    public static SearchRequest UserPrincipalNameRequest(string baseObject, string name) =>
+        Search(baseObject, Filter.Equal("userPrincipalName", name), PrincipalKinds.All, 0);
+
+    private static SearchRequest Search(string baseObject, Filter names, PrincipalKinds kinds, int limit)
+    {
         var types = AccountTypes
             .Where(type => kinds.HasFlag(type.Kind))
             .Select(type => Filter.Equal("sAMAccountType", type.AccountType));
-        var filter = Filter.AllOf(
-            Filter.AnyOf([.. types]),
-            Filter.AnyOf(
-                Filter.Equal("anr", text),
-                new Filter.Substrings("userPrincipalName", BerReader.StrictUtf8.GetBytes(text), [], null)));
         return new SearchRequest(
             baseObject,
             SearchScope.WholeSubtree,
-            filter,
+            Filter.AllOf(Filter.AnyOf([.. types]), names),
             "sAMAccountType",
             "sAMAccountName",
             "objectSid",
@@ -101,18 +117,17 @@ public sealed record Principal
     public static Principal? FromEntry(SearchResultEntry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
-        string? Text(string name) => entry.Attribute(name)?.StringValues.FirstOrDefault();
-        var type = Text("sAMAccountType");
+        var type = entry.FirstText("sAMAccountType");
         var kind = AccountTypes.FirstOrDefault(known => known.AccountType == type).Kind;
-        return kind != PrincipalKinds.None && Text("sAMAccountName") is { } account
+        return kind != PrincipalKinds.None && entry.FirstText("sAMAccountName") is { } account
             ? new Principal
             {
                 DistinguishedName = entry.ObjectName,
                 Kind = kind,
                 AccountName = account,
                 Sid = ActiveDirectory.SidString(entry.Attribute("objectSid")?.FirstValue),
-                DisplayName = Text("displayName"),
-                UserPrincipalName = Text("userPrincipalName"),
+                DisplayName = entry.FirstText("displayName"),
+                UserPrincipalName = entry.FirstText("userPrincipalName"),
             }
             : null;
     }

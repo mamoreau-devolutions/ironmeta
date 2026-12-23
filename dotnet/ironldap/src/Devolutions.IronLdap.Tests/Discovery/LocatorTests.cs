@@ -261,6 +261,28 @@ public class LocatorTests
         Assert.Equal("far.example.com", await HostAsync(locator));
     }
 
+    /// <summary>
+    /// A site whose controllers say nothing: with a controller at hand, the client does not wait for each of them.
+    /// </summary>
+    [Fact]
+    public async Task ClosestSiteThatIsSilent()
+    {
+        var far = Server(Ping("far.example.com", DomainControllerFlags.Writable));
+        await using var connector = new MemoryConnector(_ => far) { SilentHosts = "near" };
+        var locator = new DomainControllerLocator
+        {
+            AttemptTimeout = TimeSpan.FromSeconds(2),
+            Resolver = new Records
+            {
+                [Service] = [Record("far.example.com")],
+                ["_ldap._tcp.Here._sites.dc._msdcs.example.com"] =
+                    [.. Enumerable.Range(0, 20).Select(i => Record($"near{i}.example.com"))],
+            },
+        };
+        Assert.Equal("far.example.com", (await locator.LocateAsync(Options with { Connector = connector })).Name);
+        Assert.InRange(connector.Calls.Count, 2, 3);
+    }
+
     /// <summary>Where a controller is, without a bind, and again once it is gone.</summary>
     [Fact]
     public async Task Locate()
@@ -409,12 +431,15 @@ public class LocatorTests
         /// <summary>Connections open, and nobody answers.</summary>
         public bool IsSilent { get; init; }
 
+        /// <summary>The same, for the hosts whose name starts with this.</summary>
+        public string? SilentHosts { get; init; }
+
         public ValueTask<ConnectedStream> ConnectAsync(
             string host, int port, CancellationToken cancellationToken = default)
         {
             Calls.Add($"{host}:{port}");
             var (client, end) = Duplex.Create();
-            if (!IsSilent)
+            if (!IsSilent && !(SilentHosts is { } silent && host.StartsWith(silent, StringComparison.Ordinal)))
             {
                 // The error of an application's own tunnel, of a type the client does not know.
                 var server = map(host) ?? throw new InvalidOperationException($"the gateway cannot reach {host}");

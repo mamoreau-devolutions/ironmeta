@@ -61,6 +61,8 @@ await foreach (var item in client.SearchPaged(request).WithCancellation(cancella
   every bind on it but anonymous and `EXTERNAL` ones.
 - `LdapCredentials.KdcCertificateAuthorities` are for the certificate of a KDC proxy that the system does not trust.
 - `LdapCredentials.UseCurrentUser` binds as the current Windows user.
+- `ReferralFollower` reuses a connection within one Windows logon session only, as an application can impersonate several
+  users.
 - `ReferralFollower.Configure` gives each server its own credentials and connector, or refuses it; with a `Locator`, a URL
   that names a domain, as those of Active Directory do, reaches one of its domain controllers.
 - `Filter.ParseLenient` takes the filters that users type: spaces between components, `&(a=1)(b=2)`, `(!a=1)`. What it does
@@ -98,9 +100,15 @@ certificates trusted by thumbprint. `AdapterTests` has a test for each need of t
 
 - `LapsPassword` reads `msLAPS-Password`. `LapsEncryptedPassword` gives the blob of `msLAPS-EncryptedPassword`, for
   `DpapiNg.UnprotectAsync` of `Devolutions.IronMeta.Security`; `LapsPassword.ParseDecrypted` reads the result.
+  `LdapClient.ReadLapsPasswordAsync` does all of it, from the name of the computer to the clear password.
   This is tested with blobs that the tests encrypt themselves, for a real domain in the live one, which asks for the key
   directly, with a KDC proxy, and through a tunnel like that of Devolutions Gateway: no value that Windows LAPS stored has
   been read.
+- `LdapClient.FindPrincipalsByNameAsync` finds the account of an exact name, `DOMAIN\user`, `user@domain` or `user`;
+  `GetForestDomainsAsync` lists the domains of the forest with both of their names, and `GetDomainTrustsAsync` the trusts
+  of a domain, inside the forest and outside. `ForestDomain.OfEntry` tells the domain of an account found on a global
+  catalog, whose own port does not list the domains: ask the LDAP port. They were tried on a forest of one domain without a trust: several domains
+  and trusts are tested with the test server only.
 - `LdapClient.FindPrincipalsAsync` finds the users, computers and groups that a typed name may mean, for a window to select
   one, in a domain or, on a global catalog, in the forest. The accounts local to a computer are not in the directory: for
   them, use MS-SAMR.

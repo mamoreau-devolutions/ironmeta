@@ -146,13 +146,10 @@ public partial class LiveTests
             Dpapi(kdcUrl, [certificates.Authority], tunnel.Proxy),
         })
         {
-            var entry = await reader.ReadAsync(Computer, LapsEncryptedPassword.AttributeName);
-            var stored = entry.Attribute(LapsEncryptedPassword.AttributeName)!.FirstValue!;
             var requests = kdcProxy.Requests;
-            var plaintext = await DpapiNg.UnprotectAsync(LapsEncryptedPassword.Decode(stored).Blob, options);
-            var password = LapsPassword.ParseDecrypted(plaintext);
-            CryptographicOperations.ZeroMemory(plaintext);
-            Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password.AccountName, password.Password));
+            var password = await reader.ReadLapsPasswordAsync(
+                Computer, (encrypted, stop) => DpapiNg.UnprotectAsync(encrypted, options, stop));
+            Assert.Equal(("Administrator", "A6a3#7%eb!5"), (password!.AccountName, password.Password));
             Assert.Equal(options != direct, kdcProxy.Requests > requests);
         }
 
@@ -184,6 +181,26 @@ public partial class LiveTests
 
             var (some, hasMore) = await connection.FindPrincipalsAsync(root, "Domain", limit: 1);
             Assert.Equal((1, true), (some.Count, hasMore));
+        }
+
+        // The names with a domain, in each form, on both. A forest may have no trust: the search must only work.
+        var domains = await client.GetForestDomainsAsync();
+        await Assert.ThrowsAsync<LdapProtocolException>(() => catalog.GetForestDomainsAsync());
+        var own = domains.Single(d => d.NamingContext == domain);
+        Assert.All(
+            await client.GetDomainTrustsAsync(),
+            trust => Assert.True(trust.Partner.Length > 0 && (trust.IsInbound || trust.IsOutbound)));
+        foreach (var name in new[]
+        {
+            $@"{own.NetbiosName}\{Account}", $@"{own.DnsName}\{Account}", $"{Account}@{own.DnsName}", Account,
+        })
+        {
+            foreach (var (connection, root) in new[] { (client, domain), (catalog, "") })
+            {
+                var found = Assert.Single(await connection.FindPrincipalsByNameAsync(root, name, domains));
+                Assert.Equal(Account, found.AccountName, ignoreCase: true);
+                Assert.Equal(own, ForestDomain.OfEntry(domains, found.DistinguishedName));
+            }
         }
     }
 

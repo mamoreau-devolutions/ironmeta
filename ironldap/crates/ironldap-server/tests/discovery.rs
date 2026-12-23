@@ -356,6 +356,27 @@ async fn closest_site() {
     );
 }
 
+/// A site whose controllers say nothing: with a controller at hand, the client does not wait for each of them.
+#[tokio::test]
+async fn closest_site_that_is_silent() {
+    let network = Network::default();
+    network.add_dc("far.example.com", DomainControllerFlags::WRITABLE);
+    let near: Vec<String> = (0..20).map(|i| format!("near{i}.example.com")).collect();
+    for name in &near {
+        network.add(name, Host::Silent);
+    }
+    let of_site = near.iter().map(|name| record(name, 0, 0)).collect();
+    let mut locator = locator([
+        (SERVICE, Some(vec![record("far.example.com", 0, 0)])),
+        (SITE_SERVICE, Some(of_site)),
+    ]);
+    locator.attempt_timeout = Duration::from_secs(2);
+    let found = locator.locate(&network.config()).await.unwrap();
+    assert_eq!(found.name, "far.example.com");
+    let calls = network.calls();
+    assert!((2..=3).contains(&calls.len()), "{calls:?}");
+}
+
 /// Where a controller is, without a bind, and again once it is gone.
 #[tokio::test]
 async fn locate() {

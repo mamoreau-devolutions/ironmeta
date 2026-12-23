@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use ironldap_connector::{Bind, BindStep, RootDse, request_refusal};
 use ironldap_pdu::ad::{
-    DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, LDAP_SERVER_RANGE_OPTION_OID, NetlogonResponse,
-    Principal, PrincipalKind,
+    AccountName, DirSyncFlags, DirSyncRequest, DirSyncRequestValue, DirSyncResponse, DomainTrust, ForestDomain,
+    LDAP_SERVER_RANGE_OPTION_OID, LapsEncryptedPassword, LapsPassword, NetlogonResponse, Principal, PrincipalKind,
 };
 use ironldap_pdu::controls::PagedResults;
 use ironldap_pdu::extended::{BatchResponse, TtlRefreshResponse};
@@ -617,6 +617,110 @@ impl Client {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// The users, computers and groups with exactly this name: `DOMAIN\user`, `user@domain`, or `user` alone, below
+    /// `base` as for [`Client::find_principals`]. More than one only for a name alone in several domains.
+    ///
+    /// `domains` are those of the forest ([`Client::forest_domains`]), known by both of their names. For one that this
+    /// server does not hold, the error is a referral: ask a global catalog, with an empty `base` and the same
+    /// `domains`. For a domain that is not among them it finds nothing: ask a controller of that domain
+    /// ([`Client::domain_trusts`]).
+    pub async fn find_principals_by_name(
+        &self,
+        base: &str,
+        name: &str,
+        domains: &[ForestDomain],
+    ) -> Result<Vec<Principal>> {
+        let (domain, user) = match AccountName::parse(name) {
+            None => return Err(Error::Config(format!("{name:?} is no name of an account"))),
+            Some(AccountName::Local(user)) => {
+                return self.principals_of(Principal::account_request(base, &user)).await;
+            }
+            Some(AccountName::DownLevel { domain, user }) => (domain, user),
+            Some(AccountName::UserPrincipalName { user, suffix }) => {
+                let found = self
+                    .principals_of(Principal::user_principal_name_request(base, name))
+                    .await?;
+                if !found.is_empty() {
+                    return Ok(found);
+                }
+                // Every account also has the name of its domain, which `userPrincipalName` need not say.
+                (suffix, user)
+            }
+        };
+        let Some(domain) = domains.iter().find(|known| known.is_named(&domain)) else {
+            return Ok(Vec::new());
+        };
+        let mut found = self
+            .principals_of(Principal::account_request(&domain.naming_context, &user))
+            .await?;
+        // On a global catalog, the search of a domain goes on in those below it.
+        found.retain(|principal| ForestDomain::of_entry(domains, &principal.dn) == Some(domain));
+        Ok(found)
+    }
+
+    async fn principals_of(&self, request: SearchRequest) -> Result<Vec<Principal>> {
+        let (entries, _) = self.search(request, Vec::new()).await?.collect().await?;
+        Ok(entries.iter().filter_map(Principal::from_entry).collect())
+    }
+
+    /// The password of the local administrator of a computer that Windows LAPS manages, from its entry: the clear one,
+    /// or else the encrypted one, whose blob `decrypt` decrypts with DPAPI-NG (`NCryptUnprotectSecret`), for which this
+    /// library has no function in Rust. `None` when the entry has neither, or does not show them to this account.
+    ///
+    /// The clear one is as visible as the connection: use TLS, or a bind that encrypts.
+    pub async fn read_laps_password<F, D>(&self, computer: &str, decrypt: F) -> Result<Option<LapsPassword>>
+    where
+        F: FnOnce(Vec<u8>) -> D,
+        D: Future<Output = Result<Vec<u8>>>,
+    {
+        let request = SearchRequest::new(computer, SearchScope::BaseObject, Filter::present("objectClass"))
+            .with_attributes([LapsPassword::ATTRIBUTE, LapsEncryptedPassword::ATTRIBUTE]);
+        let (entries, _) = self.search(request, Vec::new()).await?.collect().await?;
+        let value = |name| {
+            let attribute = entries.first()?.attribute(name)?;
+            attribute.first_value()
+        };
+        if let Some(json) = value(LapsPassword::ATTRIBUTE) {
+            return Ok(Some(LapsPassword::parse(json)?));
+        }
+        let Some(encrypted) = value(LapsEncryptedPassword::ATTRIBUTE) else {
+            return Ok(None);
+        };
+        let plaintext = decrypt(LapsEncryptedPassword::decode(encrypted)?.blob).await?;
+        Ok(Some(LapsPassword::parse_decrypted(&plaintext)?))
+    }
+
+    /// The domains of the forest, which every domain controller knows. None when the server has no configuration of a
+    /// forest; an error on the port of a global catalog, which does not show them.
+    pub async fn forest_domains(&self) -> Result<Vec<ForestDomain>> {
+        let Some(configuration) = self.root_dse().await?.configuration_naming_context else {
+            return Ok(Vec::new());
+        };
+        let search = self.search(ForestDomain::request(&configuration), Vec::new()).await?;
+        let (entries, _) = search.collect().await?;
+        let domains: Vec<_> = entries.iter().filter_map(ForestDomain::from_entry).collect();
+        if domains.is_empty() {
+            return Err(Error::Protocol(String::from(
+                "the server shows no domain of the forest: a global catalog does so on its LDAP port only",
+            )));
+        }
+        Ok(domains)
+    }
+
+    /// The trusts of the domain of this domain controller, inside its forest and outside: whose accounts can be used
+    /// here ([`DomainTrust::is_outbound`]), and where those of this domain can.
+    /// The port of a global catalog does not show their short names.
+    pub async fn domain_trusts(&self) -> Result<Vec<DomainTrust>> {
+        let domain = self
+            .root_dse()
+            .await?
+            .default_naming_context
+            .ok_or_else(|| Error::Protocol(String::from("the server names no domain")))?;
+        let search = self.search(DomainTrust::request(&domain), Vec::new()).await?;
+        let (entries, _) = search.collect().await?;
+        Ok(entries.iter().filter_map(DomainTrust::from_entry).collect())
     }
 
     /// Starts a search; its results arrive through the returned [`Search`]. Each must come within the operation

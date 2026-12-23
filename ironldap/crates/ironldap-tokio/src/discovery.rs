@@ -6,7 +6,7 @@ use core::fmt;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironldap_pdu::ResultCode;
 use ironldap_pdu::ad::{DomainControllerFlags, NetlogonResponse};
@@ -33,7 +33,8 @@ pub struct DomainControllerLocator {
     /// What the controller must be, such as [`DomainControllerFlags::WRITABLE`].
     pub required: DomainControllerFlags,
     /// The time for each server to accept the connection, start TLS and answer, if shorter than
-    /// [`ClientConfig::connect_timeout`], which is that of the bind here.
+    /// [`ClientConfig::connect_timeout`], which is that of the bind here. Nothing limits the time of all of them: with
+    /// many controllers out of reach, give the whole call a timeout.
     pub attempt_timeout: Duration,
 }
 
@@ -165,7 +166,13 @@ impl DomainControllerLocator {
         let mut tried: Vec<String> = Vec::new();
         let mut may_move = self.site_name.is_none();
         let mut connected = None;
+        // With a controller at hand, no closer one is tried after the time of one attempt.
+        let limit = self.attempt_timeout.min(config.connect_timeout);
+        let mut moving_since: Option<Instant> = None;
         while let Some(server) = left.pop_front() {
+            if moving_since.is_some_and(|since| since.elapsed() >= limit) {
+                break;
+            }
             if tried.iter().any(|known| known.eq_ignore_ascii_case(&server)) {
                 continue;
             }
@@ -196,6 +203,7 @@ impl DomainControllerLocator {
             };
             may_move = false;
             // There is a controller already: errors do not matter.
+            moving_since = Some(Instant::now());
             let records = self.resolver.resolve(&site_service(domain, &site)).await;
             left = records
                 .ok()

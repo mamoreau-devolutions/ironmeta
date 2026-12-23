@@ -61,6 +61,136 @@ public class PrincipalTests
             () => client.FindPrincipalsAsync(Base, "a", PrincipalKinds.None));
     }
 
+    /// <summary>The domains of a forest, its trusts, and names with a domain.</summary>
+    [Fact]
+    public async Task NamesWithADomain()
+    {
+        const string Configuration = $"CN=Configuration,{Base}";
+        const string Child = $"DC=child,{Base}";
+        var directory = TestServer.Directory()
+            .PutNamingContext(Configuration, new PartialAttribute("objectClass", "configuration"))
+            .PutNamingContext(Child, new PartialAttribute("objectClass", "domain"))
+            .Put($"CN=Partitions,{Configuration}", new PartialAttribute("objectClass", "crossRefContainer"))
+            .Put($"CN=System,{Base}", new PartialAttribute("objectClass", "container"));
+        void Partition(string name, string dns, string context, string flags) => directory.Put(
+            $"CN={name},CN=Partitions,{Configuration}",
+            new("objectClass", "crossRef"),
+            new("dnsRoot", dns),
+            new("nETBIOSName", name),
+            new("nCName", context),
+            new("systemFlags", flags));
+        void Trust(string partner, string name, string direction, string attributes) => directory.Put(
+            $"CN={partner},CN=System,{Base}",
+            new("objectClass", "trustedDomain"),
+            new("trustPartner", partner),
+            new("flatName", name),
+            new("trustDirection", direction),
+            new("trustAttributes", attributes));
+        Partition("EXAMPLE", "example.com", Base, "3");
+        Partition("CHILD", "child.example.com", Child, "3");
+        Partition("Schema", "example.com", "CN=Schema", "1");
+        Trust("child.example.com", "CHILD", "3", "32");
+        Trust("partner.test", "PARTNER", "2", "8");
+
+        // The same name in both domains, and another suffix.
+        const string First = $"CN=Martin,{Users}";
+        const string Second = $"CN=Martin,{Child}";
+        directory.Put(First, new("sAMAccountType", "805306368"), new("sAMAccountName", "amartin"));
+        directory.Put(
+            Second,
+            new("sAMAccountType", "805306368"),
+            new("sAMAccountName", "amartin"),
+            new("userPrincipalName", "alice@other.example"));
+        await using var server = Start(null, directory);
+        await using var client = await server.ConnectAsync(Simple);
+
+        var domains = await client.GetForestDomainsAsync();
+        Assert.Equal(
+            [new ForestDomain("child.example.com", "CHILD", Child), new("example.com", "EXAMPLE", Base)],
+            domains.OrderBy(d => d.DnsName, StringComparer.Ordinal));
+        Assert.Equal(
+            [
+                new DomainTrust
+                {
+                    Partner = "child.example.com",
+                    NetbiosName = "CHILD",
+                    IsInbound = true,
+                    IsOutbound = true,
+                    Attributes = TrustAttributes.WithinForest,
+                },
+                new DomainTrust
+                {
+                    Partner = "partner.test",
+                    NetbiosName = "PARTNER",
+                    IsOutbound = true,
+                    Attributes = TrustAttributes.ForestTransitive,
+                },
+            ],
+            (await client.GetDomainTrustsAsync()).OrderBy(t => t.Partner, StringComparer.Ordinal));
+
+        foreach (var (name, expected) in new[]
+        {
+            (@"EXAMPLE\AMartin", First),
+            (@"example.com\amartin", First),
+            (@"child\amartin", Second),
+            (@"child.example.com.\amartin", Second),
+            ("Alice@Other.example", Second),
+
+            // Without a userPrincipalName, and with another one.
+            ("amartin@example.com", First),
+            ("amartin@child.example.com", Second),
+            (@"PARTNER\amartin", null),
+            ("amartin@partner.test", null),
+
+            // Exact, and only text.
+            (@"EXAMPLE\amart", null),
+            (@"EXAMPLE\*", null),
+        })
+        {
+            var found = await client.FindPrincipalsByNameAsync(Base, name, domains);
+            Assert.Equal(expected, found.SingleOrDefault()?.DistinguishedName);
+        }
+
+        Assert.Equal(First, Assert.Single(await client.FindPrincipalsByNameAsync(Users, "amartin", [])).DistinguishedName);
+        foreach (var name in new[] { "", @"EXAMPLE\", "@example.com" })
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => client.FindPrincipalsByNameAsync(Base, name, domains));
+        }
+    }
+
+    /// <summary>
+    /// From the attribute to the clear password, with a decryption made up here: the live test has the real one.
+    /// </summary>
+    [Fact]
+    public async Task LapsPasswordOfAComputer()
+    {
+        const string Json = """{"n":"Administrator","t":"1d8161b41c41cde","p":"A6a3#7%eb!5"}""";
+        byte[] value = [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 7, 8, 9];
+        await using var server = Start(null, TestServer.Directory()
+            .Put($"CN=Clear,{Users}", new PartialAttribute(LapsPassword.AttributeName, Json))
+            .Put($"CN=Encrypted,{Users}", new PartialAttribute(LapsEncryptedPassword.AttributeName, [value]))
+            .Put($"CN=Cut,{Users}", new PartialAttribute(LapsEncryptedPassword.AttributeName, [value[..15]]))
+            .Put($"CN=None,{Users}", new PartialAttribute("cn", "None")));
+        await using var client = await server.ConnectAsync(Simple);
+        static Task<byte[]> Unused(byte[] blob, CancellationToken stop) =>
+            throw new InvalidOperationException("nothing to decrypt");
+        var plaintext = System.Text.Encoding.Unicode.GetBytes(Json + "\0");
+
+        var clear = await client.ReadLapsPasswordAsync($"CN=Clear,{Users}", Unused);
+        Assert.Equal("A6a3#7%eb!5", clear!.Password);
+        Assert.Equal(clear, await client.ReadLapsPasswordAsync($"CN=Encrypted,{Users}", (blob, _) =>
+        {
+            Assert.Equal([7, 8, 9], blob);
+            return Task.FromResult(plaintext);
+        }));
+        Assert.All(plaintext, b => Assert.Equal(0, b));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => client.ReadLapsPasswordAsync($"CN=Encrypted,{Users}", Unused));
+        await Assert.ThrowsAsync<LdapFormatException>(
+            () => client.ReadLapsPasswordAsync($"CN=Cut,{Users}", Unused));
+        Assert.Null(await client.ReadLapsPasswordAsync($"CN=None,{Users}", Unused));
+    }
+
     /// <summary>Ambiguous name resolution as the specification describes it.</summary>
     [Theory]
     [InlineData("(anr=ALI)", true)]
