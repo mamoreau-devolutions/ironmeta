@@ -22,20 +22,21 @@ public class HuntTests
     [InlineData(100L * 24 * 3600 * 1000)]
     public async Task KeepaliveIntervals(long milliseconds)
     {
-        var options = ClientFixture.Options();
+        var clock = new ManualClock();
+        var options = ClientFixture.Options() with { Clock = clock };
         options = options with
         {
             Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(milliseconds), KeepaliveCountMax = 0 },
         };
         await using var client = await ClientFixture.ConnectAsync(options: options);
-        await Task.Delay(300);
+        clock.Advance(TimeSpan.FromDays(99));
         Assert.False(client.Closed.IsCompleted);
         Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
     }
 
     /// <summary>
     /// Rust, round 20: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile. The server
-    /// says nothing until it has everything, which takes a few seconds.
+    /// says nothing until it has everything, which takes a few seconds of a clock that the link moves.
     /// </summary>
     [Theory]
     [InlineData(false)]
@@ -44,6 +45,7 @@ public class HuntTests
     {
         const int Length = 900_000;
         var received = 0;
+        var clock = new ManualClock();
         Stream Serve() => new SlowWrites(ScriptedServer.Start((server, e) =>
         {
             if (e is ServerEvent.ChannelData data && (received += data.Data.Length) == Length)
@@ -52,13 +54,17 @@ public class HuntTests
             }
 
             return Task.FromResult(true);
-        }).Client);
-        var options = ClientFixture.Options();
+        }).Client, clock);
+        var options = ClientFixture.Options() with { Clock = clock };
         options = options with
         {
             Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(400), KeepaliveCountMax = 3 },
         };
-        var proxy = new Proxy.ProxyFixture { Upstream = () => Proxy.ProxyFixture.Inject(Serve(), options.Config) };
+        var proxy = new Proxy.ProxyFixture
+        {
+            Clock = clock,
+            Upstream = () => Proxy.ProxyFixture.Inject(Serve(), options.Config),
+        };
         await using var client = isProxy ? await proxy.ConnectAsync() : await SshClient.ConnectAsync(Serve(), options);
         using var channel = await client.StartAsync("sink");
         await channel.StandardInput.WriteAsync(new byte[Length]).AsTask().WaitAsync(ClientFixture.Limit);

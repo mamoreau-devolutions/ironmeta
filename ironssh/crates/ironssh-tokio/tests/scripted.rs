@@ -799,7 +799,7 @@ async fn a_forward_keeps_the_last_output() {
 
 /// Round 17 bug: an interval of zero, which elsewhere means never, ended the connection after a few keepalives, and
 /// one too long for the clock panicked.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalive_intervals_that_mean_never() {
     for interval in [Duration::ZERO, Duration::MAX] {
         let mut config = common::injected_config();
@@ -1029,7 +1029,8 @@ impl AsyncWrite for SlowWrites {
     }
 }
 
-/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`].
+/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`]: of
+/// the paused time of the test, which goes on once every task waits.
 fn patient_server() -> SlowWrites {
     let mut received = 0;
     SlowWrites::new(scripted(server_config(), move |server, event| {
@@ -1067,7 +1068,7 @@ fn with_keepalives() -> Config {
 }
 
 /// Round 20 bug: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalives_during_a_slow_upload() {
     let client = Client::connect_stream(patient_server(), with_keepalives())
         .await
@@ -1076,7 +1077,7 @@ async fn keepalives_during_a_slow_upload() {
 }
 
 /// The same between the proxy and the server.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalives_of_the_proxy_during_a_slow_upload() {
     let filter = common::TestFilter {
         log: std::sync::Arc::default(),
@@ -1092,7 +1093,7 @@ async fn keepalives_of_the_proxy_during_a_slow_upload() {
 
 /// Round 20 bug: the proxy wrote its last output without reading, so what a client that left had sent did not get to a
 /// server that answers before it reads on.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_last_data_of_a_client_gets_to_a_server_that_answers() {
     const LENGTH: usize = 900_000;
 

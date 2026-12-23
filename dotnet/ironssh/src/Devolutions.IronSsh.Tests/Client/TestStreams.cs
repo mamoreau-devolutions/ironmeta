@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using Xunit;
+
 namespace Devolutions.IronSsh.Tests.Client;
 
 /// <summary>Holds what is written until a flush, which takes a while.</summary>
@@ -88,15 +91,59 @@ internal sealed class SlowReads(Stream inner) : StubbornStream(inner)
     }
 }
 
-/// <summary>A slow link: it takes a little, then nothing for a while.</summary>
-internal sealed class SlowWrites(Stream inner) : StubbornStream(inner)
+/// <summary>A slow link: it takes a little, then nothing for a while of <paramref name="clock"/>.</summary>
+internal sealed class SlowWrites(Stream inner, ManualClock clock) : StubbornStream(inner)
 {
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         for (; buffer.Length > 0; buffer = buffer[Math.Min(buffer.Length, 4096)..])
         {
             await base.WriteAsync(buffer[..Math.Min(buffer.Length, 4096)], cancellationToken);
-            await Task.Delay(20, cancellationToken);
+            await clock.AdvanceSlowlyAsync(TimeSpan.FromMilliseconds(20));
+            await Task.Yield();
         }
+    }
+}
+
+/// <summary>Counts the reads, and drops what the peer sends once it <see cref="IsCut"/>, as if the peer did not answer any more.</summary>
+internal sealed class CutStream(Stream inner) : StubbornStream(inner)
+{
+    private int _reads;
+    private volatile bool _isCut;
+
+    public bool IsCut
+    {
+        get => _isCut;
+        set => _isCut = value;
+    }
+
+    /// <summary>Has the keepalive timer of <paramref name="clock"/> run, again and again, each time until there is an answer.</summary>
+    public async Task KeepAliveAsync(ManualClock clock, int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            // Whoever reads again is done with the last answer.
+            var before = Volatile.Read(ref _reads);
+            await clock.AdvanceToNextAsync();
+            var time = Stopwatch.StartNew();
+            while (Volatile.Read(ref _reads) == before)
+            {
+                Assert.True(time.Elapsed < ClientFixture.Limit, "no answer to a keepalive");
+                await Task.Delay(1);
+            }
+        }
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _reads);
+        int count;
+        do
+        {
+            count = await base.ReadAsync(buffer, cancellationToken);
+        }
+        while (count != 0 && IsCut);
+
+        return count;
     }
 }

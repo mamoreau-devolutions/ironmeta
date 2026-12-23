@@ -400,7 +400,7 @@ async fn login_grace_time() {
 /// The proxy keeps the upstream connection checked with the upstream login's keepalives: an idle session
 /// lives on (the keepalive replies are the proxy's, the client never sees them), and once the server goes
 /// silent the session ends after `keepalive_count_max` unanswered keepalives.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn upstream_keepalives() {
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let valve = std::sync::Arc::clone(&cut);

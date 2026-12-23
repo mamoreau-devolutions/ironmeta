@@ -113,7 +113,7 @@ async fn concurrent_channels() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalives_are_answered() {
     let mut config = password_config();
     config.keepalive_interval = Some(Duration::from_millis(20));

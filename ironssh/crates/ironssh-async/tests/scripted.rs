@@ -480,7 +480,8 @@ impl AsyncWrite for SlowWrites {
     }
 }
 
-/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`].
+/// A server that says nothing until it has [`UPLOAD`] bytes, which takes a few seconds over [`SlowWrites`]: of
+/// the paused time of the test, which goes on once every task waits.
 fn patient_server() -> SlowWrites {
     let mut received = 0;
     SlowWrites::new(scripted(server_config(), move |server, event| {
@@ -503,7 +504,7 @@ fn with_keepalives(most: u32) -> Config {
 }
 
 /// Round 20 bug: the keepalives waited behind the data on a slow link, and counted as unanswered meanwhile.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalives_during_a_slow_upload() {
     let (client, connection) = ironssh_async::connect(Compat(patient_server()), with_keepalives(3), &NoNetwork)
         .await
@@ -523,7 +524,7 @@ async fn keepalives_during_a_slow_upload() {
 }
 
 /// Round 20 bug: the keepalives that a server owed counted against it, however much else it sent since.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_server_that_sends_is_there() {
     let (client_end, mut stream) = tokio::io::duplex(256 * 1024);
     let (more, mut wanted) = mpsc::unbounded_channel::<()>();

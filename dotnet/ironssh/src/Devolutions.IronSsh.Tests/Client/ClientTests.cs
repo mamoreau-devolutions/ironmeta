@@ -146,15 +146,15 @@ public class ClientTests
     [Fact]
     public async Task Keepalives()
     {
-        var options = ClientFixture.Options();
-        options = options with
-        {
-            Config = options.Config with { KeepaliveInterval = TimeSpan.FromMilliseconds(20), KeepaliveCountMax = 50 },
-        };
-        await using (var client = await ClientFixture.ConnectAsync(options: options))
+        var clock = new ManualClock();
+        var interval = TimeSpan.FromSeconds(10);
+        var options = ClientFixture.Options() with { Clock = clock };
+        options = options with { Config = options.Config with { KeepaliveInterval = interval, KeepaliveCountMax = 3 } };
+        var server = new CutStream(ClientFixture.Serve());
+        await using (var client = await SshClient.ConnectAsync(server, options).WaitAsync(ClientFixture.Limit))
         {
             // For more of them than may stay without an answer.
-            await Task.Delay(2500);
+            await server.KeepAliveAsync(clock, 20);
             Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
             await client.SendKeepaliveAsync().WaitAsync(ClientFixture.Limit);
         }
@@ -172,6 +172,7 @@ public class ClientTests
         });
         await using var lost = await SshClient.ConnectAsync(stream, options);
         var starting = lost.StartAsync("hang");
+        await clock.AdvanceUntilAsync(lost.Closed, interval);
         var error = await Assert.ThrowsAsync<SshException>(() => starting.WaitAsync(ClientFixture.Limit));
         Assert.Equal(SshError.Timeout, error.Error);
         Assert.Equal(SshError.Timeout, (await lost.Closed)!.Error);

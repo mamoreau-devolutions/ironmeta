@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -15,7 +14,8 @@ namespace Devolutions.IronSsh.Proxy;
 /// the channels in between. One loop does it all, so there is no lock.
 /// </summary>
 internal sealed class RelaySession(
-    RelaySide down, ServerConnector server, ProxyFilter filter, Func<ISecurityContext>? kerberosAcceptor) : IDisposable
+    RelaySide down, ServerConnector server, ProxyFilter filter, Func<ISecurityContext>? kerberosAcceptor, TimeProvider clock)
+    : IDisposable
 {
     /// <summary>
     /// The bytes that wait on a channel of one side above which the other side may not send more: a slow reader holds the writer
@@ -220,7 +220,7 @@ internal sealed class RelaySession(
 
                 // Anything from the server shows that it is alive.
                 _unansweredKeepalives = 0;
-                _lastActivity = Stopwatch.GetTimestamp();
+                _lastActivity = clock.GetTimestamp();
                 up.Connector.Receive(data.Span);
             }
 
@@ -248,10 +248,10 @@ internal sealed class RelaySession(
         if (_keepaliveTimer is null or { IsCompleted: true })
         {
             // Rounded up, as the delay itself is not: a wait of less than a millisecond would spin.
-            var wait = interval - Stopwatch.GetElapsedTime(_lastActivity) + TimeSpan.FromMilliseconds(1);
+            var wait = interval - clock.GetElapsedTime(_lastActivity) + TimeSpan.FromMilliseconds(1);
             // In steps, as it takes no more than some weeks.
             wait = TimeSpan.FromTicks(Math.Clamp(wait.Ticks, TimeSpan.TicksPerMillisecond, TimeSpan.TicksPerDay));
-            _keepaliveTimer = Task.Delay(wait, _ending.Token);
+            _keepaliveTimer = Task.Delay(wait, clock, _ending.Token);
         }
 
         return _keepaliveTimer;
@@ -261,7 +261,7 @@ internal sealed class RelaySession(
     {
         if (!up.IsAuthenticated
             || up.Connector.Config is not { KeepaliveInterval: { } interval, KeepaliveCountMax: var max }
-            || Stopwatch.GetElapsedTime(_lastActivity) < interval)
+            || clock.GetElapsedTime(_lastActivity) < interval)
         {
             return;
         }
@@ -269,7 +269,7 @@ internal sealed class RelaySession(
         if (up.Side.IsTakingOutput())
         {
             // The keepalives wait behind what still goes out, which shows as well that the server is there.
-            _lastActivity = Stopwatch.GetTimestamp();
+            _lastActivity = clock.GetTimestamp();
             return;
         }
 
@@ -281,7 +281,7 @@ internal sealed class RelaySession(
         up.Connector.SendKeepalive();
         _globals.Enqueue(new PendingGlobal(PendingGlobalKind.Keepalive));
         _unansweredKeepalives++;
-        _lastActivity = Stopwatch.GetTimestamp();
+        _lastActivity = clock.GetTimestamp();
     }
 
     /// <summary>Handles the events of both sides until there is none.</summary>
@@ -662,7 +662,7 @@ internal sealed class RelaySession(
         {
             case ClientEvent.Authenticated:
                 up.IsAuthenticated = true;
-                _lastActivity = Stopwatch.GetTimestamp();
+                _lastActivity = clock.GetTimestamp();
                 server.AcceptAuth();
                 break;
             case ClientEvent.HostKeyReceived:

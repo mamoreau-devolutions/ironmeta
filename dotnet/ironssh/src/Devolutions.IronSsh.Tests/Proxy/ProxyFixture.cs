@@ -46,6 +46,8 @@ internal sealed class ProxyFixture
 
     public TimeSpan GraceTime { get; init; } = TimeSpan.FromSeconds(120);
 
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <summary>How the proxy ended.</summary>
     public Task Ended { get; private set; } = Task.CompletedTask;
 
@@ -72,7 +74,7 @@ internal sealed class ProxyFixture
         var (client, stream) = DuplexStream.Create(capacity);
         ProxyFilter filter = new Filter(this);
         filter = Policy is null ? filter : new PolicyFilter(Policy, filter);
-        var proxy = new SshProxy(Config) { LoginGraceTime = GraceTime };
+        var proxy = new SshProxy(Config) { LoginGraceTime = GraceTime, Clock = Clock };
         Ended = Task.Run(() => proxy.ServeAsync(wrap?.Invoke(stream) ?? stream, filter));
         return client;
     }

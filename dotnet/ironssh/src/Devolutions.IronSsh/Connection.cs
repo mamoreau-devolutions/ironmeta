@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronSsh.Connector;
@@ -59,7 +58,7 @@ internal sealed class Connection
     private bool _answered;
     private SshException? _error;
     private byte[]? _lastOutput;
-    private long _lastActivity = Stopwatch.GetTimestamp();
+    private long _lastActivity;
     private uint _unansweredKeepalives;
 
     /// <summary>Output is on its way out.</summary>
@@ -293,7 +292,7 @@ internal sealed class Connection
         lock (Gate)
         {
             _isRunning = true;
-            _lastActivity = Stopwatch.GetTimestamp();
+            _lastActivity = _options.Clock.GetTimestamp();
             AfterChange();
         }
 
@@ -330,7 +329,7 @@ internal sealed class Connection
                         continue;
                     }
 
-                    _lastActivity = Stopwatch.GetTimestamp();
+                    _lastActivity = _options.Clock.GetTimestamp();
                     _unansweredKeepalives = 0;
                     try
                     {
@@ -481,12 +480,12 @@ internal sealed class Connection
                         return;
                     }
 
-                    wait = interval - Stopwatch.GetElapsedTime(_lastActivity);
+                    wait = interval - _options.Clock.GetElapsedTime(_lastActivity);
                     if (wait <= TimeSpan.Zero && _isWriting && _hasWritten)
                     {
                         // The keepalives wait behind what still goes out, which shows as well that the server is there.
                         _hasWritten = false;
-                        _lastActivity = Stopwatch.GetTimestamp();
+                        _lastActivity = _options.Clock.GetTimestamp();
                         wait = interval;
                     }
                     else if (wait <= TimeSpan.Zero)
@@ -499,7 +498,7 @@ internal sealed class Connection
                         }
 
                         _unansweredKeepalives++;
-                        _lastActivity = Stopwatch.GetTimestamp();
+                        _lastActivity = _options.Clock.GetTimestamp();
                         wait = interval;
                         SendKeepalive(CreateSource<bool>());
                     }
@@ -508,7 +507,7 @@ internal sealed class Connection
                 // Rounded up, as the delay itself is not: a wait of less than a millisecond would spin.
                 // In steps, as it takes no more than some weeks.
                 wait = wait < TimeSpan.FromDays(1) ? wait + TimeSpan.FromMilliseconds(1) : TimeSpan.FromDays(1);
-                await Task.Delay(wait, _stopping.Token).ConfigureAwait(false);
+                await Task.Delay(wait, _options.Clock, _stopping.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)

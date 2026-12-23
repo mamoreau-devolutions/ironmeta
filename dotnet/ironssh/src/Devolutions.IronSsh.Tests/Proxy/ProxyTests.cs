@@ -584,40 +584,24 @@ public class ProxyTests
     [Fact]
     public async Task Keepalives()
     {
-        var isCut = false;
+        var clock = new ManualClock();
+        var interval = TimeSpan.FromSeconds(10);
+        using var server = new CutStream(ClientFixture.Serve());
         var proxy = new ProxyFixture
         {
+            Clock = clock,
             Upstream = () => ProxyFixture.Inject(
-                new CutStream(ClientFixture.Serve(), () => Volatile.Read(ref isCut)),
-                ClientFixture.Options().Config with
-                {
-                    KeepaliveInterval = TimeSpan.FromMilliseconds(20),
-                    KeepaliveCountMax = 50,
-                }),
+                server, ClientFixture.Options().Config with { KeepaliveInterval = interval, KeepaliveCountMax = 3 }),
         };
         await using var client = await proxy.ConnectAsync();
-        await Task.Delay(2500);
+        await server.KeepAliveAsync(clock, 20);
         Assert.Equal(("alive\n", 0u), await client.RunAsync("echo alive"));
-        Volatile.Write(ref isCut, true);
-        await Assert.ThrowsAsync<SshException>(() => client.RunAsync("echo never"));
-        var error = await Assert.ThrowsAsync<IOException>(() => proxy.Ended.WaitAsync(ClientFixture.Limit));
+        server.IsCut = true;
+        var running = client.RunAsync("echo never");
+        await clock.AdvanceUntilAsync(proxy.Ended, interval);
+        await Assert.ThrowsAsync<SshException>(() => running);
+        var error = await Assert.ThrowsAsync<IOException>(() => proxy.Ended);
         Assert.Contains("keepalives", error.Message);
-    }
-
-    /// <summary>Drops what is read once it is cut, and stays open.</summary>
-    private sealed class CutStream(Stream inner, Func<bool> isCut) : StubbornStream(inner)
-    {
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            int count;
-            do
-            {
-                count = await base.ReadAsync(buffer, cancellationToken);
-            }
-            while (count != 0 && isCut());
-
-            return count;
-        }
     }
 
     /// <summary>Rust, round 5: the proxy left without the message that says why.</summary>

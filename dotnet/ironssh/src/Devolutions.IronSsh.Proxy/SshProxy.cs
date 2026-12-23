@@ -31,6 +31,9 @@ public sealed class SshProxy(ServerConfig config)
     /// </summary>
     public Func<ISecurityContext>? KerberosAcceptor { get; init; }
 
+    /// <summary>The clock of the keepalives. Tests change it.</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <summary>
     /// Serves one client until either side ends, and disposes of both connections. What is queued then still goes out, for a few
     /// seconds.
@@ -50,7 +53,7 @@ public sealed class SshProxy(ServerConfig config)
         ArgumentNullException.ThrowIfNull(filter);
         using var down = new RelaySide(client);
         using var session = new RelaySession(
-            down, new ServerConnector(config with { Delegate = true, AutoWindowAdjust = false }), filter, KerberosAcceptor);
+            down, new ServerConnector(config with { Delegate = true, AutoWindowAdjust = false }), filter, KerberosAcceptor, Clock);
         await session.RunAsync(LoginGraceTime, cancellationToken).ConfigureAwait(false);
     }
 }
