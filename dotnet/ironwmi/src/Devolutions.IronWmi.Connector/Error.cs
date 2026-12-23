@@ -10,6 +10,7 @@ public sealed class WmiException : Exception
     {
         Operation = operation;
         Status = status;
+        HResult = unchecked((int)status.Value);
     }
 
     /// <summary>The operation, such as <c>IWbemServices::ExecQuery</c>.</summary>

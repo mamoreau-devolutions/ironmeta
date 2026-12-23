@@ -2341,6 +2341,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "ironmsrpc-connector",
+ "ironwmi-pdu",
  "ironwmi-server",
  "ironwmi-tokio",
  "ironwmi-wmio",

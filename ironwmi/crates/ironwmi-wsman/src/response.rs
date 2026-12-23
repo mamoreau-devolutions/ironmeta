@@ -84,10 +84,17 @@ fn parse_fault(fault: &Element) -> Fault {
         code: text(&["Code", "Value"]).unwrap_or_default(),
         subcode: text(&["Code", "Subcode", "Value"]),
         reason: text(&["Reason", "Text"]).unwrap_or_default(),
-        wsman_code: wsman.and_then(|w| w.attribute("Code")).and_then(|code| {
-            code.strip_prefix("0x")
-                .map_or_else(|| code.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
-        }),
+        wsman_code: wsman
+            .and_then(|w| w.attribute("Code"))
+            .or_else(|| {
+                wmi_error
+                    .and_then(|e| e.child("error_Code"))
+                    .map(|code| code.text.trim())
+            })
+            .and_then(|code| {
+                code.strip_prefix("0x")
+                    .map_or_else(|| code.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())
+            }),
         message: wsman
             .and_then(|w| w.child("Message"))
             .map(deep_text)

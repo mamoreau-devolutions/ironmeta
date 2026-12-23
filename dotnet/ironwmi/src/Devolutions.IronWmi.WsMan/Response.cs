@@ -37,7 +37,7 @@ public static class Response
             Code = Text("Code", "Value") ?? "",
             Subcode = Text("Code", "Subcode", "Value"),
             Reason = Text("Reason", "Text") ?? "",
-            WsManCode = wsman?.Attribute("Code") is { } code ? ParseCode(code) : null,
+            WsManCode = (wsman?.Attribute("Code") ?? wmiError?.Child("error_Code")?.Text.Trim()) is { } code ? ParseCode(code) : null,
             Message = string.IsNullOrEmpty(message) ? null : message,
         };
     }

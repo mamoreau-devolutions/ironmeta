@@ -23,10 +23,12 @@ use rustls::{ClientConnection, DigitallySignedStruct, SignatureScheme};
 
 use ironwmi_wsman::encryption;
 
+use ironwmi_winrm::HttpError;
+
 use crate::error::{Error, Result};
 
 fn tls_error(e: impl core::fmt::Display) -> Error {
-    Error::Http(format!("CredSSP TLS: {e}"))
+    Error::Http(format!("CredSSP TLS: {e}").into())
 }
 
 /// Accepts the server certificate: CredSSP checks the server's public key itself.
@@ -148,7 +150,7 @@ impl CredSspSession {
             // The length is not protected, unlike the records.
             if plain.len() != part.plain_length {
                 return Err(Error::Http(
-                    "a CredSSP part does not have the length that it says".to_owned(),
+                    "a CredSSP part does not have the length that it says".to_owned().into(),
                 ));
             }
             envelope.extend_from_slice(&plain);
@@ -222,12 +224,12 @@ impl CredSspExchange {
         public_key: Vec<u8>,
         network: Arc<dyn NetworkClient + Send + Sync>,
     ) -> Result<Self> {
-        let sspi_error = |e: sspi::Error| Error::Http(format!("CredSSP: {e}"));
+        let sspi_error = |e: sspi::Error| Error::Http(HttpError::security("CredSSP", &e));
         let username = match credentials.username.split_once('\\') {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
             None => Username::new(&credentials.username, credentials.domain.as_deref()),
         }
-        .map_err(|e| Error::Http(format!("invalid user name: {e}")))?;
+        .map_err(|e| Error::Http(format!("invalid user name: {e}").into()))?;
         let identity = AuthIdentity {
             username,
             password: credentials.password.clone().into(),
@@ -253,14 +255,14 @@ impl CredSspExchange {
     /// and whether it is the last one.
     pub(crate) fn step(&mut self, server: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
         let request = match server {
-            Some(bytes) => TsRequest::from_buffer(bytes).map_err(|e| Error::Http(format!("CredSSP: {e}")))?,
+            Some(bytes) => TsRequest::from_buffer(bytes).map_err(|e| Error::Http(format!("CredSSP: {e}").into()))?,
             None => TsRequest::default(),
         };
         let state = self
             .client
             .process(request)
             .resolve_with_client(self.network.as_ref())
-            .map_err(|e| Error::Http(format!("CredSSP: {e}")))?;
+            .map_err(|e| Error::Http(format!("CredSSP: {e}").into()))?;
         let (reply, last) = match state {
             ClientState::ReplyNeeded(reply) => (reply, false),
             ClientState::FinalMessage(reply) => (reply, true),
@@ -268,7 +270,7 @@ impl CredSspExchange {
         let mut encoded = Vec::new();
         reply
             .encode_ts_request(&mut encoded)
-            .map_err(|e| Error::Http(format!("CredSSP: {e}")))?;
+            .map_err(|e| Error::Http(format!("CredSSP: {e}").into()))?;
         Ok((encoded, last))
     }
 }

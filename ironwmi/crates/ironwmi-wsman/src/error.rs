@@ -11,7 +11,8 @@ pub struct Fault {
     pub subcode: Option<String>,
     /// `s:Reason/s:Text`.
     pub reason: String,
-    /// The `Code` of the `WSManFault` detail: a Win32 error or an HRESULT such as `0x80041002`.
+    /// The `Code` of the `WSManFault` detail, or the `error_Code` of the `MSFT_WmiError` instance: a Win32 error or an
+    /// HRESULT such as `0x80041002`.
     pub wsman_code: Option<u32>,
     /// The `Message` of the `WSManFault` detail, or of the `MSFT_WmiError` instance.
     pub message: Option<String>,

@@ -91,7 +91,11 @@ internal sealed class Connection : IAsyncDisposable
 
             if (timeout.HasExpired && e is (OperationCanceledException or IOException or ObjectDisposedException))
             {
-                throw new TimeoutException($"connecting to {options.Endpoint} timed out", e);
+                throw new TimeoutException($"connecting to {options.Endpoint} timed out", e)
+                {
+                    // RPC_S_SERVER_UNAVAILABLE, as when the connection is refused.
+                    HResult = unchecked((int)0x8007_06BA),
+                };
             }
 
             throw;

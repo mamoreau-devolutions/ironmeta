@@ -21,7 +21,7 @@ use ironwmi_wsman::{
     request,
 };
 
-use crate::error::{Error, Result, http_error};
+use crate::error::{Error, Result, denied, http_error, unexpected_status};
 use crate::http::{self, Reply};
 use crate::security::{HttpSecurity, KdcSender};
 
@@ -193,7 +193,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
             });
             if reply.status == 401 {
                 if self.security.is_complete() || reply_token.is_none() {
-                    return Err(http_error("authentication failed (401)"));
+                    return Err(denied("authentication failed (401)"));
                 }
                 server_token = reply_token;
                 continue;
@@ -206,7 +206,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
             }
             return Ok(());
         }
-        Err(http_error("authentication did not complete"))
+        Err(denied("authentication did not complete"))
     }
 
     /// The WMI namespace of the queries.
@@ -274,7 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
                 .exchange(&[("Content-Type", "application/soap+xml;charset=UTF-8")], &plain)
                 .await?;
             if reply.status == 401 {
-                return Err(http_error("unauthorized (401)"));
+                return Err(denied("unauthorized (401)"));
             }
             return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
         }
@@ -288,7 +288,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WinRmClient<S> {
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
         {
-            return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
+            return Err(unexpected_status(reply.status));
         }
         let encrypted = encryption::decode(&reply.body).map_err(Error::WsMan)?;
         let mut signature = encrypted.signature.to_vec();
@@ -581,7 +581,7 @@ pub async fn identify<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, target:
     );
     let reply = http::exchange(stream, &message, &mut false).await?;
     if reply.status == 401 {
-        return Err(http_error("the server refuses unauthenticated Identify requests (401)"));
+        return Err(denied("the server refuses unauthenticated Identify requests (401)"));
     }
     let document = String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"))?;
     Ok(Identity::decode(&document)?)

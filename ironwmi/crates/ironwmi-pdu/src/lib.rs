@@ -5,6 +5,7 @@ mod bstr;
 mod calls;
 mod constants;
 mod context;
+pub mod hresult;
 pub mod inspect;
 mod refresher;
 mod services;

@@ -32,6 +32,26 @@ public class WinRmLiveTests
         };
     }
 
+    /// <summary>The codes that Windows' own client gives.</summary>
+    [SkippableFact]
+    public async Task ErrorCodes()
+    {
+        async Task FailsAsync(WinRmOptions options, string query, uint code)
+        {
+            await using var client = new WinRmClient(options);
+            var error = await Assert.ThrowsAnyAsync<Exception>(async () => await client.QueryAsync(query).ToListAsync());
+            Assert.Equal(code, (uint)WmiError.HResultOf(error));
+        }
+
+        var options = Options();
+        await FailsAsync(options, "SELECT * FROM Win32_Nope", 0x8033_801A);
+        await FailsAsync(options, "SELEKT", 0x8033_801A);
+        await FailsAsync(
+            options with { Credential = new("ironwmi-nobody", "wrong", options.Credential!.Domain) },
+            "SELECT * FROM Win32_Process",
+            0x8007_0005);
+    }
+
     private static async Task CheckAsync(WinRmOptions options, Action? whileConnected = null)
     {
         await using var client = new WinRmClient(options);

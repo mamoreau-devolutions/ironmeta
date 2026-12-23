@@ -3,7 +3,7 @@
 
 use futures_util::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-use crate::error::{Error, Result, http_error};
+use crate::error::{Error, Result, http_error, lost};
 
 /// The largest response head.
 pub const MAX_HEAD: usize = 64 * 1024;
@@ -83,7 +83,7 @@ pub async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, received: &mut boo
             let mut chunk = [0; 8192];
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
-                return Err(http_error(if buffer.is_empty() {
+                return Err(lost(if buffer.is_empty() {
                     CLOSED_BEFORE_REPLY
                 } else {
                     "connection closed in the response head"
@@ -154,7 +154,7 @@ pub async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S, received: &mut boo
             let mut chunk = vec![0; (length - rest.len()).min(65536)];
             let n = stream.read(&mut chunk).await?;
             if n == 0 {
-                return Err(http_error("connection closed in the body"));
+                return Err(lost("connection closed in the body"));
             }
             rest.extend_from_slice(&chunk[..n]);
         }
@@ -199,7 +199,7 @@ async fn fill<S: AsyncRead + Unpin>(stream: &mut S, buffer: &mut Vec<u8>) -> Res
     let mut chunk = [0; 8192];
     let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
     if n == 0 {
-        return Err(http_error("connection closed in a chunk"));
+        return Err(lost("connection closed in a chunk"));
     }
     buffer.extend_from_slice(&chunk[..n]);
     Ok(())
@@ -301,6 +301,6 @@ mod tests {
         assert!(read(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc").is_err());
         let mut received = true;
         let empty = futures_util::FutureExt::now_or_never(read_reply(&mut Cursor::new(Vec::new()), &mut received));
-        assert!(matches!(empty, Some(Err(Error::Http(m))) if m == CLOSED_BEFORE_REPLY));
+        assert!(matches!(empty, Some(Err(Error::Http(m))) if m.to_string() == CLOSED_BEFORE_REPLY));
     }
 }

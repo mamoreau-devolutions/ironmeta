@@ -18,6 +18,16 @@ async fn connect() -> Option<WinRmClient> {
     )
 }
 
+/// The codes that Windows' own client gives.
+#[tokio::test(flavor = "multi_thread")]
+async fn error_codes() {
+    let Some(mut client) = connect().await else { return };
+    for query in ["SELECT * FROM Win32_Nope", "SELEKT"] {
+        let error = client.query(query).await.expect_err(query);
+        assert_eq!(error.hresult(), 0x8033_801A, "{error}");
+    }
+}
+
 /// The same `Win32_OperatingSystem` query as over DCOM, then a `Get` and a method call.
 #[tokio::test(flavor = "multi_thread")]
 async fn operating_system_over_winrm() {

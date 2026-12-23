@@ -19,10 +19,10 @@ use ironmsrpc_connector::sspi::{
 use ironmsrpc_connector::{AuthPackage, Credentials};
 use ironwmi_wsman::encryption::Protocol;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, HttpError, Result};
 
 fn sspi_error(e: sspi::Error) -> Error {
-    Error::Http(format!("SSPI: {e}"))
+    Error::Http(HttpError::security("SSPI", &e))
 }
 
 /// Sends sspi-rs's KDC requests asynchronously: KDC proxy POSTs (`http(s)://` KDC URLs), or anything the
@@ -38,7 +38,7 @@ pub struct NoKdc;
 
 impl KdcSender for NoKdc {
     async fn send(&mut self, request: &NetworkRequest) -> Result<Vec<u8>> {
-        Err(Error::Http(format!("no KDC client for {}", request.url)))
+        Err(Error::Http(format!("no KDC client for {}", request.url).into()))
     }
 }
 
@@ -86,7 +86,7 @@ impl HttpSecurity {
             Some((domain, user)) => Username::new_down_level_logon_name(user, domain),
             None => Username::new(&credentials.username, credentials.domain.as_deref()),
         }
-        .map_err(|e| Error::Http(format!("invalid user name: {e}")))?;
+        .map_err(|e| Error::Http(format!("invalid user name: {e}").into()))?;
         let identity = AuthIdentity {
             username,
             password: credentials.password.clone().into(),
@@ -186,7 +186,7 @@ impl HttpSecurity {
 
         self.step_async(server_token, &mut Blocking(network))
             .now_or_never()
-            .ok_or_else(|| Error::Http("a blocking KDC request did not complete".into()))?
+            .ok_or_else(|| Error::Http("a blocking KDC request did not complete".to_owned().into()))?
     }
 
     /// One step of the exchange, with KDC requests sent by `kdc` (which may await).
@@ -239,7 +239,7 @@ impl HttpSecurity {
         self.complete = match status {
             SecurityStatus::Ok | SecurityStatus::CompleteNeeded => true,
             SecurityStatus::ContinueNeeded | SecurityStatus::CompleteAndContinue => false,
-            other => return Err(Error::Http(format!("unexpected SSPI status {other:?}"))),
+            other => return Err(Error::Http(format!("unexpected SSPI status {other:?}").into())),
         };
         let [output] = output;
         Ok(output.buffer)
@@ -248,7 +248,7 @@ impl HttpSecurity {
     /// Seals `data` in place and returns the security trailer.
     pub fn seal(&mut self, data: &mut [u8]) -> Result<Vec<u8>> {
         let size = self.context.query_context_sizes().map_err(sspi_error)?.security_trailer;
-        let mut trailer = vec![0; usize::try_from(size).map_err(|_| Error::Http("trailer size".into()))?];
+        let mut trailer = vec![0; usize::try_from(size).map_err(|_| Error::Http("trailer size".to_owned().into()))?];
         let mut buffers = [
             SecurityBufferRef::token_buf(&mut trailer),
             SecurityBufferRef::data_buf(data),

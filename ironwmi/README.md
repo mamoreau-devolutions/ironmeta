@@ -40,7 +40,6 @@ Next:
 
 - Connection and call timeouts over DCOM, and dates and intervals as native types
 - Signing in as the current Windows user
-- A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached
 - The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays
 - Methods that return a job: wait for it, with its progress, its error and cancellation

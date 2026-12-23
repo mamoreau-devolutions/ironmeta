@@ -110,7 +110,22 @@ async fn wrong_password_is_refused() {
         NAMESPACE,
     )
     .await;
-    assert!(matches!(result, Err(Error::Http(_))), "{result:?}");
+    assert!(
+        matches!(&result, Err(Error::Http(e)) if e.hresult() == 0x8007_0005),
+        "{result:?}"
+    );
+
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let result = WinRmClient::connect_ntlm(
+        &refused.to_string(),
+        Credentials::new("alice".to_owned(), "x".to_owned()),
+        NAMESPACE,
+    )
+    .await;
+    assert!(matches!(&result, Err(e) if e.hresult() == 0x8007_06BA), "{result:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -703,10 +718,7 @@ async fn reconnects() {
 
     client.set_timeout(std::time::Duration::from_millis(400));
     let slow = client.invoke("Win32_Process", &[("Handle", "1")], "Slow", &[]).await;
-    assert!(
-        matches!(&slow, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
-        "{slow:?}"
-    );
+    assert!(matches!(&slow, Err(Error::Timeout(_))), "{slow:?}");
     client.set_timeout(std::time::Duration::from_secs(30));
     let processes = client
         .query("SELECT * FROM Win32_Process")

@@ -24,26 +24,24 @@ struct FetchKdc;
 impl KdcSender for FetchKdc {
     async fn send(&mut self, request: &NetworkRequest) -> ironwmi_winrm::Result<Vec<u8>> {
         let url = request.url.as_str();
-        crate::check_kdc_url(url).map_err(ironwmi_winrm::Error::Http)?;
+        crate::check_kdc_url(url).map_err(|e| ironwmi_winrm::Error::Http(e.into()))?;
         let body = js_sys::Uint8Array::from(request.data.as_slice());
         let response = gloo_net::http::Request::post(url)
             .header("Content-Type", "application/kerberos")
             .body(body)
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))?
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))?
             .send()
             .await
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))?;
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))?;
         if !response.ok() {
-            return Err(ironwmi_winrm::Error::Http(format!(
-                "KDC proxy {url}: HTTP {} {}",
-                response.status(),
-                response.status_text()
-            )));
+            return Err(ironwmi_winrm::Error::Http(
+                format!("KDC proxy {url}: HTTP {} {}", response.status(), response.status_text()).into(),
+            ));
         }
         response
             .binary()
             .await
-            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}")))
+            .map_err(|e| ironwmi_winrm::Error::Http(format!("KDC proxy {url}: {e}").into()))
     }
 }
 

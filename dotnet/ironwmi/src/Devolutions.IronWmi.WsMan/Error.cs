@@ -16,7 +16,10 @@ public sealed record Fault
     /// <summary><c>s:Reason/s:Text</c>.</summary>
     public string Reason { get; init; } = "";
 
-    /// <summary>The <c>Code</c> of the <c>WSManFault</c> detail: a Win32 error or an HRESULT such as <c>0x80041002</c>.</summary>
+    /// <summary>
+    /// The <c>Code</c> of the <c>WSManFault</c> detail, or the <c>error_Code</c> of the <c>MSFT_WmiError</c> instance: a
+    /// Win32 error or an HRESULT such as <c>0x80041002</c>.
+    /// </summary>
     public uint? WsManCode { get; init; }
 
     /// <summary>The <c>Message</c> of the <c>WSManFault</c> detail, or of the <c>MSFT_WmiError</c> instance.</summary>

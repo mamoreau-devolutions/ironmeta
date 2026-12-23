@@ -492,9 +492,28 @@ async fn wrong_password() {
     let dcom = DcomClient::new("127.0.0.1", credentials("wrong"))
         .with_spn("host/testserver")
         .with_connector(server.connector());
-    WmiClient::connect_with(dcom, Login::new(NAMESPACE))
+    let error = WmiClient::connect_with(dcom, Login::new(NAMESPACE))
         .await
         .expect_err("refused");
+    assert_eq!(error.hresult(), 0x8007_0005, "{error}");
+}
+
+/// Failures have the codes that Windows' own client gives.
+#[tokio::test]
+async fn error_codes() {
+    let server = server().await;
+    let error = connect(&server, "root\\nope").await.expect_err("no namespace");
+    assert_eq!(error.hresult(), WbemStatus::WBEM_E_INVALID_NAMESPACE.0, "{error}");
+
+    let refused = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let dcom = DcomClient::new("127.0.0.1", credentials("s3cret!")).with_resolver_port(refused.port());
+    let error = WmiClient::connect_with(dcom, Login::new(NAMESPACE))
+        .await
+        .expect_err("nobody listens");
+    assert_eq!(error.hresult(), 0x8007_06BA, "{error}");
 }
 
 fn names(page: &ironwmi_tokio::connector::Page) -> Vec<String> {

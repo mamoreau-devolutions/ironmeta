@@ -16,7 +16,6 @@ It is a peer of the Rust code: [PORTING.md](../PORTING.md) has the rules.
 
 ## Planned scope
 
-- A Windows error code (`HRESULT`) on every failure, also when the server cannot be reached
 - The same query over WinRM, then over DCOM when WinRM does not answer, with the same results
 - Null elements in arrays, and a synchronous API over DCOM
 - Methods that return a job: wait for it, with its progress, its error and cancellation
@@ -67,6 +66,9 @@ values as CIM has them.
 `WinRmOptions` and `WmiClientOptions` have the rest: Kerberos and the KDC proxy, the current Windows user, the
 `IStreamConnector` of a tunnel or of Devolutions Gateway and timeouts; over WinRM, HTTPS with its certificate callback, and
 the number of connections. `WmiClient.WithContext(WbemContext.ForArchitecture(32))` asks for the 32-bit providers.
+
+`WmiError.HResultOf(exception)` gives the Windows error code of any failure of the clients: the server's own, or the one that
+Windows' client gives, such as `0x800706BA` when the server cannot be reached.
 
 A proxy that lets its clients read, with an account they do not have:
 

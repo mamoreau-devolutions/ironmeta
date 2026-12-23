@@ -91,6 +91,7 @@ public class WmiClientLiveTests
         options = options with { Credential = new("ironwmi-nobody", "wrong", options.Credential!.Domain) };
         var error = await Assert.ThrowsAsync<SecurityContextException>(() => WmiClient.ConnectAsync(options));
         Assert.Equal(SecurityError.LogonDenied, error.Error);
+        Assert.Equal(WmiError.AccessDenied, WmiError.HResultOf(error));
     }
 
     /// <summary>From a service to those that it needs, and back.</summary>

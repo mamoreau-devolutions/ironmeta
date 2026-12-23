@@ -20,7 +20,8 @@ use ironwmi_wsman::schema::{self, ClassSchema, TypedInstance};
 use crate::error::{Error, Result};
 use crate::kdc::{KdcNetwork, KdcProxyConfig};
 use ironmsrpc_tokio::connector::sspi::network_client::NetworkClient;
-use ironwmi_winrm::HttpSecurity;
+use ironwmi_pdu::hresult;
+use ironwmi_winrm::{HttpError, HttpSecurity};
 
 /// The default WinRM HTTP port.
 pub const HTTP_PORT: u16 = 5985;
@@ -268,7 +269,23 @@ impl core::fmt::Debug for WinRmClient {
 }
 
 fn http_error(message: impl Into<String>) -> Error {
-    Error::Http(message.into())
+    Error::Http(message.into().into())
+}
+
+fn no_answer() -> Error {
+    Error::Timeout("no response in time".to_owned())
+}
+
+fn denied(message: &str) -> Error {
+    Error::Http(HttpError::with_hresult(message, hresult::ACCESS_DENIED))
+}
+
+fn lost(message: &str) -> Error {
+    Error::Http(HttpError::with_hresult(message, hresult::CALL_FAILED))
+}
+
+fn unexpected_status(status: u16) -> Error {
+    Error::Http(ironwmi_winrm::status_error(status))
 }
 
 impl WinRmClient {
@@ -474,7 +491,7 @@ impl WinRmClient {
                 .await?;
             if last {
                 if reply.status == 401 {
-                    return Err(http_error("CredSSP authentication failed (401)"));
+                    return Err(denied("CredSSP authentication failed (401)"));
                 }
                 return Ok(());
             }
@@ -483,7 +500,7 @@ impl WinRmClient {
             let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
             server_request = Some(session.incoming(&token)?);
         }
-        Err(http_error("CredSSP authentication did not complete"))
+        Err(denied("CredSSP authentication did not complete"))
     }
 
     /// Connects with NTLM, whatever the package of `credentials`.
@@ -572,7 +589,7 @@ impl WinRmClient {
             });
             if reply.status == 401 {
                 if self.security.is_complete() || reply_token.is_none() {
-                    return Err(http_error("authentication failed (401)"));
+                    return Err(denied("authentication failed (401)"));
                 }
                 server_token = reply_token;
                 continue;
@@ -585,7 +602,7 @@ impl WinRmClient {
             }
             return Ok(());
         }
-        Err(http_error("authentication did not complete"))
+        Err(denied("authentication did not complete"))
     }
 
     /// Sends one request envelope, encrypted, and returns the decrypted response envelope.
@@ -655,7 +672,7 @@ impl WinRmClient {
                 .exchange(None, Some("application/soap+xml;charset=UTF-8"), &plain)
                 .await?;
             if reply.status == 401 {
-                return Err(http_error("unauthorized (401)"));
+                return Err(denied("unauthorized (401)"));
             }
             return String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"));
         }
@@ -672,7 +689,7 @@ impl WinRmClient {
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
         {
-            return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
+            return Err(unexpected_status(reply.status));
         }
         let encrypted = encryption::decode(&reply.body).map_err(Error::WsMan)?;
         let mut signature = encrypted.signature.to_vec();
@@ -714,7 +731,7 @@ impl WinRmClient {
             .header("content-type")
             .is_some_and(|t| t.starts_with("multipart/"))
         {
-            return Err(http_error(format!("unencrypted HTTP {} response", reply.status)));
+            return Err(unexpected_status(reply.status));
         }
         let session = self.credssp.as_mut().ok_or_else(|| http_error("no CredSSP session"))?;
         // After an error, the TLS session has not read all the records: a new connection is needed.
@@ -993,12 +1010,7 @@ impl WinRmClient {
             read_reply(stream).await
         })
         .await
-        .unwrap_or_else(|_| {
-            Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "no response in time",
-            )))
-        });
+        .unwrap_or_else(|_| Err(no_answer()));
         // A connection that failed, or that the server closed, is not used again.
         self.unsent = unsent && matches!(&result, Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::TimedOut);
         match &result {
@@ -1057,10 +1069,10 @@ async fn identify_on(mut stream: Stream, server: &str, port: u16) -> Result<Iden
         read_reply(&mut stream).await
     })
     .await
-    .map_err(|_| Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "no response in time")))??;
+    .map_err(|_| no_answer())??;
     let _ = stream.shutdown().await;
     if reply.status == 401 {
-        return Err(http_error("the server refuses unauthenticated Identify requests (401)"));
+        return Err(denied("the server refuses unauthenticated Identify requests (401)"));
     }
     let document = String::from_utf8(reply.body).map_err(|_| http_error("response envelope is not UTF-8"))?;
     Identity::decode(&document).map_err(Error::WsMan)
@@ -1155,7 +1167,7 @@ async fn read_reply(stream: &mut Stream) -> Result<Reply> {
             let mut chunk = [0; 8192];
             let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
             if n == 0 {
-                return Err(http_error(if buffer.is_empty() {
+                return Err(lost(if buffer.is_empty() {
                     "connection closed before the response"
                 } else {
                     "connection closed in the response head"
@@ -1223,7 +1235,7 @@ async fn read_reply(stream: &mut Stream) -> Result<Reply> {
             let mut chunk = vec![0; (length - rest.len()).min(65536)];
             let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
             if n == 0 {
-                return Err(http_error("connection closed in the body"));
+                return Err(lost("connection closed in the body"));
             }
             rest.extend_from_slice(&chunk[..n]);
         }
@@ -1268,7 +1280,7 @@ async fn fill(stream: &mut Stream, buffer: &mut Vec<u8>) -> Result<()> {
     let mut chunk = [0; 8192];
     let n = stream.read(&mut chunk).await.map_err(Error::Io)?;
     if n == 0 {
-        return Err(http_error("connection closed in a chunk"));
+        return Err(lost("connection closed in a chunk"));
     }
     buffer.extend_from_slice(&chunk[..n]);
     Ok(())

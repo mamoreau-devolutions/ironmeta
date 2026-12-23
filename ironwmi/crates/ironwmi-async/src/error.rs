@@ -1,5 +1,7 @@
 use core::fmt;
 
+use ironwmi_pdu::hresult;
+
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// An error of the WMI client.
@@ -21,6 +23,46 @@ impl Error {
             Self::Wmi(e) => e.status(),
             _ => None,
         }
+    }
+
+    /// The `HRESULT` of the failure: the server's own when it gave one, otherwise the one that Windows' client gives, such
+    /// as `0x800706BA` when the server cannot be reached.
+    pub fn hresult(&self) -> u32 {
+        match self {
+            Self::Rpc(e) => rpc_hresult(e),
+            Self::Wmi(ironwmi_connector::Error::Wbem { status, .. }) => status.0,
+            Self::Wmi(_) => hresult::INVALID_DATA,
+            Self::Property(_) => hresult::INVALID_ARGUMENT,
+        }
+    }
+}
+
+fn rpc_hresult(error: &ironmsrpc_async::Error) -> u32 {
+    use ironmsrpc_async::Error;
+
+    match error {
+        Error::Io(e) => hresult::from_io(e),
+        Error::Connector(e) => connector_hresult(e),
+        Error::Fault { status, .. } => hresult::from_rpc_status(*status),
+        Error::Status { status, .. } => hresult::from_win32(*status),
+        Error::Decode(_) | Error::Encode(_) => hresult::BAD_STUB_DATA,
+        Error::Closed => hresult::CALL_FAILED,
+        Error::EndpointNotFound => hresult::ENDPOINT_NOT_REGISTERED,
+        Error::InterfaceNotBound => hresult::UNKNOWN_INTERFACE,
+        _ => hresult::PROTOCOL_ERROR,
+    }
+}
+
+fn connector_hresult(error: &ironmsrpc_async::connector::ConnectorError) -> u32 {
+    use ironmsrpc_async::connector::ConnectorError;
+
+    match error {
+        ConnectorError::Decode(_) | ConnectorError::Encode(_) => hresult::BAD_STUB_DATA,
+        ConnectorError::Sspi(e) => hresult::from_security_status(e.error_type as u32),
+        ConnectorError::NoContextAccepted => hresult::UNKNOWN_INTERFACE,
+        ConnectorError::Fault { status, .. } => hresult::from_rpc_status(*status),
+        ConnectorError::Config(_) | ConnectorError::InvalidState(_) => hresult::INVALID_ARGUMENT,
+        _ => hresult::PROTOCOL_ERROR,
     }
 }
 

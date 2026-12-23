@@ -1,5 +1,7 @@
 use core::fmt;
 
+use ironwmi_pdu::hresult;
+
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// An error of the WMI client.
@@ -14,8 +16,11 @@ pub enum Error {
     Property(ironwmi_wmio::PropertyError),
     /// A socket failed (WinRM).
     Io(std::io::Error),
-    /// An unexpected HTTP exchange (WinRM).
-    Http(String),
+    /// The server did not answer a request in time.
+    Timeout(String),
+    /// An unexpected HTTP exchange, or an authentication that failed (WinRM).
+    #[cfg(feature = "winrm")]
+    Http(ironwmi_winrm::HttpError),
     /// A WS-Management message was malformed, or the server answered with a fault (WinRM).
     #[cfg(feature = "winrm")]
     WsMan(ironwmi_wsman::Error),
@@ -29,6 +34,60 @@ impl Error {
             _ => None,
         }
     }
+
+    /// The `HRESULT` of the failure: the server's own when it gave one, otherwise the one that Windows' client gives, such
+    /// as `0x800706BA` when the server cannot be reached.
+    pub fn hresult(&self) -> u32 {
+        match self {
+            Self::Rpc(e) => rpc_hresult(e),
+            Self::Wmi(ironwmi_connector::Error::Wbem { status, .. }) => status.0,
+            Self::Wmi(_) => hresult::INVALID_DATA,
+            Self::Property(_) => hresult::INVALID_ARGUMENT,
+            Self::Io(e) => io_hresult(e),
+            Self::Timeout(_) => hresult::TIMEOUT,
+            #[cfg(feature = "winrm")]
+            Self::Http(e) => e.hresult(),
+            #[cfg(feature = "winrm")]
+            Self::WsMan(e) => ironwmi_winrm::wsman_hresult(e),
+        }
+    }
+}
+
+fn rpc_hresult(error: &ironmsrpc_tokio::Error) -> u32 {
+    use ironmsrpc_tokio::Error;
+
+    match error {
+        Error::Io(e) => hresult::from_io(e),
+        Error::Connector(e) => connector_hresult(e),
+        Error::Fault { status, .. } => hresult::from_rpc_status(*status),
+        Error::Status { status, .. } => hresult::from_win32(*status),
+        Error::Decode(_) | Error::Encode(_) => hresult::BAD_STUB_DATA,
+        Error::Closed => hresult::CALL_FAILED,
+        Error::EndpointNotFound => hresult::ENDPOINT_NOT_REGISTERED,
+        Error::InterfaceNotBound => hresult::UNKNOWN_INTERFACE,
+        _ => hresult::PROTOCOL_ERROR,
+    }
+}
+
+fn connector_hresult(error: &ironmsrpc_tokio::connector::ConnectorError) -> u32 {
+    use ironmsrpc_tokio::connector::ConnectorError;
+
+    match error {
+        ConnectorError::Decode(_) | ConnectorError::Encode(_) => hresult::BAD_STUB_DATA,
+        ConnectorError::Sspi(e) => hresult::from_security_status(e.error_type as u32),
+        ConnectorError::NoContextAccepted => hresult::UNKNOWN_INTERFACE,
+        ConnectorError::Fault { status, .. } => hresult::from_rpc_status(*status),
+        ConnectorError::Config(_) | ConnectorError::InvalidState(_) => hresult::INVALID_ARGUMENT,
+        _ => hresult::PROTOCOL_ERROR,
+    }
+}
+
+fn io_hresult(error: &std::io::Error) -> u32 {
+    #[cfg(feature = "winrm-tls")]
+    if let Some(rustls::Error::InvalidCertificate(_)) = error.get_ref().and_then(|e| e.downcast_ref()) {
+        return hresult::CERTIFICATE_REFUSED;
+    }
+    hresult::from_io(error)
 }
 
 impl fmt::Display for Error {
@@ -38,6 +97,8 @@ impl fmt::Display for Error {
             Self::Wmi(e) => write!(f, "WMI: {e}"),
             Self::Property(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "I/O: {e}"),
+            Self::Timeout(e) => write!(f, "I/O: {e}"),
+            #[cfg(feature = "winrm")]
             Self::Http(e) => write!(f, "HTTP: {e}"),
             #[cfg(feature = "winrm")]
             Self::WsMan(e) => write!(f, "{e}"),
@@ -52,6 +113,8 @@ impl std::error::Error for Error {
             Self::Wmi(e) => Some(e),
             Self::Property(e) => Some(e),
             Self::Io(e) => Some(e),
+            Self::Timeout(_) => None,
+            #[cfg(feature = "winrm")]
             Self::Http(_) => None,
             #[cfg(feature = "winrm")]
             Self::WsMan(e) => Some(e),
@@ -80,10 +143,12 @@ impl From<ironwmi_connector::Error> for Error {
 #[cfg(feature = "winrm")]
 impl From<ironwmi_winrm::Error> for Error {
     fn from(e: ironwmi_winrm::Error) -> Self {
+        let hresult = e.hresult();
         match e {
             ironwmi_winrm::Error::Io(e) => Self::Io(e),
             ironwmi_winrm::Error::WsMan(e) => Self::WsMan(e),
-            other => Self::Http(other.to_string().trim_start_matches("HTTP: ").to_owned()),
+            ironwmi_winrm::Error::Http(e) => Self::Http(e),
+            other => Self::Http(ironwmi_winrm::HttpError::with_hresult(other.to_string(), hresult)),
         }
     }
 }

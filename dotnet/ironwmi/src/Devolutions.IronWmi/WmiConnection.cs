@@ -78,6 +78,7 @@ internal sealed class WmiConnection : IAsyncDisposable
                 ct => action(_dcom, ct),
                 Options.ConnectTimeout,
                 $"the connection to {Options.ServerName}",
+                WmiError.ServerUnavailable,
                 cancellationToken).ConfigureAwait(false);
         }
         catch (RpcException e) when (e is { Error: RpcError.Fault, Status: AccessDeniedFault }
@@ -92,20 +93,37 @@ internal sealed class WmiConnection : IAsyncDisposable
     /// <exception cref="TimeoutException">It took more than <see cref="WmiClientOptions.RequestTimeout"/>.</exception>
     public Task<T> CallAsync<T>(ComObject target, WmiOperation<T> operation, CancellationToken cancellationToken) =>
         LimitAsync(
-            ct => SendAsync(target, operation, ct), Options.RequestTimeout, operation.Name, cancellationToken);
+            ct => SendAsync(target, operation, ct),
+            Options.RequestTimeout,
+            operation.Name,
+            WmiError.Timeout,
+            cancellationToken);
 
     /// <summary>Makes a call that returns an interface of an object.</summary>
     /// <exception cref="TimeoutException">It took more than <see cref="WmiClientOptions.RequestTimeout"/>.</exception>
     public Task<ComObject> GetInterfaceAsync(
         ComObject target, WmiOperation<ObjRef> operation, CancellationToken cancellationToken) => LimitAsync(
-        ct => SendInterfaceAsync(target, operation, ct), Options.RequestTimeout, operation.Name, cancellationToken);
+        ct => SendInterfaceAsync(target, operation, ct),
+        Options.RequestTimeout,
+        operation.Name,
+        WmiError.Timeout,
+        cancellationToken);
 
     public Task<ComObject> UnmarshalAsync(ComObject source, ObjRef reference, CancellationToken cancellationToken) =>
         LimitAsync(
-            ct => source.UnmarshalAsync(reference, ct), Options.RequestTimeout, "the unmarshaling", cancellationToken);
+            ct => source.UnmarshalAsync(reference, ct),
+            Options.RequestTimeout,
+            "the unmarshaling",
+            WmiError.Timeout,
+            cancellationToken);
 
     public Task<ComObject> QueryInterfaceAsync(ComObject source, Guid iid, CancellationToken cancellationToken) =>
-        LimitAsync(ct => source.QueryInterfaceAsync(iid, ct), Options.RequestTimeout, "QueryInterface", cancellationToken);
+        LimitAsync(
+            ct => source.QueryInterfaceAsync(iid, ct),
+            Options.RequestTimeout,
+            "QueryInterface",
+            WmiError.Timeout,
+            cancellationToken);
 
     /// <summary>Makes a call, without a time limit of its own.</summary>
     public static async Task<T> SendAsync<T>(
@@ -143,7 +161,11 @@ internal sealed class WmiConnection : IAsyncDisposable
     public ValueTask DisposeAsync() => _dcom.DisposeAsync();
 
     private static async Task<T> LimitAsync<T>(
-        Func<CancellationToken, Task<T>> action, TimeSpan limit, string what, CancellationToken cancellationToken)
+        Func<CancellationToken, Task<T>> action,
+        TimeSpan limit,
+        string what,
+        int error,
+        CancellationToken cancellationToken)
     {
         using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         source.CancelAfter(limit);
@@ -154,7 +176,7 @@ internal sealed class WmiConnection : IAsyncDisposable
         catch (OperationCanceledException e)
             when (source.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException($"{what} took more than {limit.TotalSeconds} s", e);
+            throw new TimeoutException($"{what} took more than {limit.TotalSeconds} s", e) { HResult = error };
         }
     }
 }
