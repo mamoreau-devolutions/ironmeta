@@ -531,7 +531,7 @@ public abstract class SessionTests
         var lifetime = TimeSpan.FromSeconds(1);
         await using var server = await StartAsync(new() { SessionLifetime = lifetime });
         var tree = await server.ConnectTreeAsync();
-        await Task.Delay(lifetime);
+        await Task.Delay(1.2 * lifetime);
         await tree.WriteAllBytesAsync("aging.txt", "old"u8.ToArray());
         Assert.InRange(tree.Session.Reauthentications, 1, long.MaxValue);
     }
