@@ -20,8 +20,9 @@ public static class LastWrites
 
     /// <summary>
     /// Tells the peer that nothing more follows, then drops what it still sends until it closes its side too, or had
-    /// its time. Only a socket, or <see cref="TlsStream"/>, can tell: for another stream this only writes what is left. Leaves the stream to the caller
-    /// to dispose, as it may still have a read in progress. Fails only as <paramref name="write"/> does.
+    /// its time. Only a socket, or <see cref="TlsStream"/>, can tell: for another stream this only writes what is left.
+    /// Leaves the stream to the caller to dispose, as it may still have a read in progress. Fails only as
+    /// <paramref name="write"/> does.
     /// </summary>
     /// <param name="stream">The connection.</param>
     /// <param name="reading">A read in progress, or null.</param>
@@ -63,8 +64,11 @@ public static class LastWrites
     /// be in progress.
     /// </summary>
     /// <remarks>
+    /// The socket below a <see cref="TlsStream"/> ends its writing too, unless the stream leaves its transport open.
+    /// <para>
     /// An <see cref="SslStream"/> that is no <see cref="TlsStream"/> must not end its writing while a read may be in progress.
     /// Its peer is not told, but gets the same time: it closes the connection by itself, or the time runs out.
+    /// </para>
     /// </remarks>
     public static async Task<bool> EndWritingAsync(Stream stream, CancellationToken cancellationToken)
     {
@@ -77,7 +81,7 @@ public static class LastWrites
                     return true;
                 case TlsStream tls:
                     await tls.ShutdownAsync().WaitAsync(Patience, cancellationToken).ConfigureAwait(false);
-                    if (tls.Transport is NetworkStream transport)
+                    if (tls is { LeavesTransportOpen: false, Transport: NetworkStream transport })
                     {
                         transport.Socket.Shutdown(SocketShutdown.Send);
                     }

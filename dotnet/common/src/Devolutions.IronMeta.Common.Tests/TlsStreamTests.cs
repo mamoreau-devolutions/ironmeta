@@ -63,8 +63,9 @@ public sealed class TlsStreamTests : IDisposable
     }
 
     /// <summary>
-    /// One side ends its writing while it decrypts what the other sends without a pause, many times over. The memory of this
-    /// program is what is tested: it ends here if the two run at the same time.
+    /// One side ends its writing while it writes, and decrypts what the other sends, without a pause, many times over. What it
+    /// wrote before is whole, and followed by the end. The memory of this program is tested too: it ends here if they run at the
+    /// same time.
     /// </summary>
     [Theory]
     [MemberData(nameof(Reads))]
@@ -100,12 +101,23 @@ public sealed class TlsStreamTests : IDisposable
                 {
                 }
             });
+            var writing = Task.Run(async () =>
+            {
+                var data = new byte[1000];
+                while (true)
+                {
+                    await tls.WriteAsync(data);
+                }
+            });
+            var draining = peer.CopyToAsync(Stream.Null);
             while (near.Received < enough)
             {
                 await Task.Yield();
             }
 
             await tls.ShutdownAsync().WaitAsync(s_patience);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => writing.WaitAsync(s_patience));
+            await draining.WaitAsync(s_patience);
             await stop.CancelAsync();
             near.End();
             await EndedAsync(reading);
@@ -519,6 +531,26 @@ public sealed class TlsStreamTests : IDisposable
         Assert.Equal("last"u8.ToArray(), await peer.WaitAsync(s_patience));
     }
 
+    [Fact]
+    public async Task TheEndOfTlsIsNotThatOfATransportThatStaysOpen()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var one = new TcpClient();
+        var connecting = one.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+        using var other = await listener.AcceptTcpClientAsync();
+        await connecting;
+        await using var tls = new TlsStream(one.GetStream(), leaveTransportOpen: true);
+        await using var peer = new SslStream(other.GetStream(), leaveInnerStreamOpen: true);
+        await ShakeHandsAsync(tls, peer);
+        Assert.True(await LastWrites.EndWritingAsync(tls, CancellationToken.None));
+        var buffer = new byte[4];
+        Assert.Equal(0, await peer.ReadAsync(buffer).AsTask().WaitAsync(s_patience));
+        await tls.Transport.WriteAsync("more"u8.ToArray());
+        await other.GetStream().ReadExactlyAsync(buffer).AsTask().WaitAsync(s_patience);
+        Assert.Equal("more"u8.ToArray(), buffer);
+    }
+
     private static int ReadByte(Stream stream, byte[] buffer)
     {
         if (stream.ReadByte() is >= 0 and var value)
@@ -567,7 +599,12 @@ public sealed class TlsStreamTests : IDisposable
     {
         var tls = Tls(near, isShared);
         var peer = new SslStream(far);
-        await Task.WhenAll(
+        await ShakeHandsAsync(tls, peer);
+        return (tls, peer);
+    }
+
+    private Task ShakeHandsAsync(SslStream tls, SslStream peer) =>
+        Task.WhenAll(
             peer.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = _server }),
             tls.AuthenticateAsClientAsync(
                 new SslClientAuthenticationOptions
@@ -575,8 +612,6 @@ public sealed class TlsStreamTests : IDisposable
                     TargetHost = "localhost",
                     RemoteCertificateValidationCallback = (_, _, _, _) => true,
                 })).WaitAsync(s_patience);
-        return (tls, peer);
-    }
 
     private static X509Certificate2 Certificate(string name)
     {
