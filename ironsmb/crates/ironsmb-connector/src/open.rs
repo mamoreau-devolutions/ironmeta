@@ -164,6 +164,13 @@ impl OpenOptions {
         self
     }
 
+    /// Opens a symbolic link, a junction or another reparse point itself, not what it leads to. Changes nothing for
+    /// other files.
+    pub fn link(mut self, link: bool) -> Self {
+        self.options.set(CreateOptions::OPEN_REPARSE_POINT, link);
+        self
+    }
+
     /// Deletes the file or directory when the last handle closes.
     pub fn delete_on_close(mut self, delete: bool) -> Self {
         self.options.set(CreateOptions::DELETE_ON_CLOSE, delete);

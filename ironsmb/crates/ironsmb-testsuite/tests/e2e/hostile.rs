@@ -16,7 +16,10 @@ use tokio::io::DuplexStream;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::common::{Fixture, PATIENCE, SHARE, credentials, patient};
-use crate::forger::{altering_relay, forging_relay, half_the_data, one_byte_more, unsigned_ioctls, without_last_token};
+use crate::forger::{
+    altering_relay, create_options_relay, forging_relay, half_the_data, one_byte_more, separators_in_names,
+    unsigned_ioctls, without_last_token,
+};
 use crate::raw::RawClient;
 
 fn request(message_id: u64, credit_charge: u16, body: RequestBody) -> Vec<u8> {
@@ -415,6 +418,54 @@ async fn short_reads_are_continued() {
     let read = tree.read_file("short.bin").await.expect("read");
     assert_eq!(read.len(), data.len());
     assert!(read == data, "the same bytes");
+}
+
+/// A name in a listing is one of a file in the directory: with a separator, a download would leave its folder.
+#[tokio::test]
+async fn listed_names_have_no_separators() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    std::fs::write(fixture.path("..#up.txt"), [1]).expect("write");
+    let (relay, altering) = altering_relay(fixture.connect(), separators_in_names);
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..patient(ClientConfig::default())
+    };
+    let client = Client::connect_stream(relay, "localhost", config)
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree");
+    assert_eq!(tree.list_directory("").await.expect("list")[0].file_name, "..#up.txt");
+    altering.store(true, Ordering::SeqCst);
+    let error = tree.list_directory("").await.expect_err("a separator");
+    assert!(error.to_string().contains("separator"), "{error}");
+}
+
+/// What is deleted or renamed is the link itself, as Windows clients do, not what it leads to.
+#[tokio::test]
+async fn links_are_not_followed_to_delete_them() {
+    let fixture = Fixture::start().await;
+    let (relay, opens) = create_options_relay(fixture.connect());
+    let client = Client::connect_stream(relay, "localhost", patient(ClientConfig::default()))
+        .await
+        .expect("connect");
+    let session = client.authenticate(&credentials()).await.expect("authenticate");
+    let tree = session.tree_connect(SHARE).await.expect("tree");
+    tree.create_directory("dir").await.expect("mkdir");
+    tree.write_file("a.txt", b"a").await.expect("write");
+    opens.lock().expect("lock").clear();
+    tree.rename("a.txt", "b.txt", false).await.expect("rename");
+    tree.remove_file("b.txt").await.expect("rm");
+    tree.remove_directory("dir").await.expect("rmdir");
+    let opens = opens.lock().expect("lock").clone();
+    // FILE_OPEN_REPARSE_POINT.
+    assert_eq!(opens.iter().filter(|options| *options & 0x0020_0000 != 0).count(), 3);
+    assert_eq!(opens.len(), 3);
 }
 
 /// The chunks of a file said to end at the largest offset do not go beyond it.

@@ -583,3 +583,53 @@ async fn nothing_goes_after_the_logoff() {
     held.write_at(0, b"still here").await.unwrap();
     fixture.shutdown().await;
 }
+
+/// As with the Tokio client: a name in a listing cannot lead out of its directory.
+#[tokio::test]
+async fn listed_names_have_no_separators() {
+    let fixture = Fixture::with_config(|mut config| {
+        config.require_signing = false;
+        config
+    })
+    .await;
+    std::fs::write(fixture.dir.path().join("..#up.txt"), [1]).unwrap();
+    let (stream, altering) = forger::altering_relay(fixture.connect(), forger::separators_in_names);
+    let config = ClientConfig {
+        require_signing: false,
+        always_sign: false,
+        ..ClientConfig::default()
+    };
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", config)
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    assert_eq!(tree.list_directory("").await.unwrap()[0].file_name, "..#up.txt");
+    altering.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = tree.list_directory("").await.unwrap_err();
+    assert!(error.to_string().contains("separator"), "{error}");
+}
+
+/// As with the Tokio client: what is deleted or renamed is the link itself, not what it leads to.
+#[tokio::test]
+async fn links_are_not_followed_to_delete_them() {
+    let fixture = Fixture::start().await;
+    let (stream, opens) = forger::create_options_relay(fixture.connect());
+    let (client, driver) = Client::connect(common::ws::Compat(stream), "localhost", ClientConfig::default())
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let session = client.authenticate(&credentials(), &NoNetwork).await.unwrap();
+    let tree = session.tree_connect(SHARE).await.unwrap();
+    tree.create_directory("dir").await.unwrap();
+    tree.write_file("a.txt", b"a").await.unwrap();
+    opens.lock().unwrap().clear();
+    tree.rename("a.txt", "b.txt", false).await.unwrap();
+    tree.remove_file("b.txt").await.unwrap();
+    tree.remove_directory("dir").await.unwrap();
+    let opens = opens.lock().unwrap().clone();
+    // FILE_OPEN_REPARSE_POINT.
+    assert_eq!(opens.iter().filter(|options| *options & 0x0020_0000 != 0).count(), 3);
+    assert_eq!(opens.len(), 3);
+}

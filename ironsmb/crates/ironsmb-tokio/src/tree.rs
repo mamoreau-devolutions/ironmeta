@@ -498,15 +498,17 @@ impl Tree {
 
     /// Deletes a file.
     pub async fn remove_file(&self, path: &str) -> Result<()> {
-        let options = OpenOptions::new().directory(false).delete_on_close(true);
+        let options = OpenOptions::new().directory(false).delete_on_close(true).link(true);
         self.open(path, &options).await?.close().await
     }
 
-    /// Deletes an empty directory.
+    /// Deletes an empty directory; for a junction or another link, the link itself. What deletes a directory with its
+    /// content must not go into those either (`FileAttributes::REPARSE_POINT` in the listing): that is the content of
+    /// another directory.
     pub async fn remove_directory(&self, path: &str) -> Result<()> {
         // With the delete-on-close option, Windows says nothing of a directory that is not empty, and keeps it.
         let file = self
-            .open(path, &OpenOptions::new().directory(true).delete(true))
+            .open(path, &OpenOptions::new().directory(true).delete(true).link(true))
             .await?;
         let result = file.set_delete_on_close(true).await;
         let closed = file.close().await;
@@ -516,7 +518,7 @@ impl Tree {
     /// Renames or moves a file or directory within the share.
     pub async fn rename(&self, from: &str, to: &str, replace_if_exists: bool) -> Result<()> {
         let target = normalize_share_path(to).map_err(|e| Error::InvalidInput(e.to_string()))?;
-        let file = self.open(from, &OpenOptions::new().delete(true)).await?;
+        let file = self.open(from, &OpenOptions::new().delete(true).link(true)).await?;
         let mut buffer = ironsmb_core::WriteBuf::new();
         FileRenameInformation {
             replace_if_exists,

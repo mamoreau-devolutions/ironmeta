@@ -757,7 +757,7 @@ impl DirectoryEntry {
         )
     }
 
-    /// Decodes a QUERY_DIRECTORY output buffer.
+    /// Decodes a QUERY_DIRECTORY output buffer. Refuses names with a separator.
     pub fn decode_list(class: FileInformationClass, buffer: &[u8]) -> DecodeResult<Vec<Self>> {
         if !Self::supports(class) {
             return Err(DecodeError::unsupported(
@@ -773,7 +773,16 @@ impl DirectoryEntry {
                 .ok_or_else(|| DecodeError::invalid_field(Self::CTX, "NextEntryOffset", "past the buffer"))?;
             let mut src = ReadCursor::new(rest);
             let next = src.read_u32()? as usize;
-            entries.push(Self::decode_one(class, &mut src)?);
+            let entry = Self::decode_one(class, &mut src)?;
+            // One would take whoever makes a path of it, for a download, out of the directory.
+            if entry.file_name.contains(['\\', '/']) {
+                return Err(DecodeError::invalid_field(
+                    Self::CTX,
+                    "FileName",
+                    "a separator in a name",
+                ));
+            }
+            entries.push(entry);
             if next == 0 {
                 return Ok(entries);
             }
