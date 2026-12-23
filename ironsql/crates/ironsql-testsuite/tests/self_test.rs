@@ -29,6 +29,11 @@ use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
 use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
 
+#[path = "../../ironsql-proxy/tests/common/net.rs"]
+mod net;
+
+use net::MemoryServer;
+
 const PASSWORD: &str = "Self-Test-Passw0rd";
 
 type QueryFn = dyn Fn(&mut Session, &Query) -> Vec<Reply> + Send + Sync;
@@ -179,8 +184,12 @@ async fn start(handler: Mock) -> ServerHandle {
 }
 
 fn config(server: &ServerHandle, encryption: EncryptionMode) -> Config {
+    config_at(&server.server(), encryption)
+}
+
+fn config_at(server: &str, encryption: EncryptionMode) -> Config {
     let mut config = Config::new();
-    config.set_server(&server.server()).unwrap();
+    config.set_server(server).unwrap();
     config.credentials = Credentials::SqlServer {
         username: String::from("app"),
         password: String::from(PASSWORD),
@@ -1304,13 +1313,19 @@ async fn mars_falls_back_when_the_server_declines() {
     assert_eq!(scalar_i32(&mut client, "SELECT 5").await, 5);
 }
 
+/// In memory: that many connections at once are more than a busy loopback interface always takes.
 #[tokio::test]
 async fn concurrent_clients() {
-    let server = start(numbers()).await;
+    let server_config = ServerConfig {
+        tls: Some(pki().tls),
+        ..ServerConfig::default()
+    };
+    let server = MemoryServer::start(server_config, numbers());
+    let port = server.address().port();
     let tasks = (0..16)
         .map(|n| {
-            let config = config(
-                &server,
+            let config = config_at(
+                &format!("127.0.0.1,{port}"),
                 if n % 2 == 0 {
                     EncryptionMode::On
                 } else {
@@ -1318,7 +1333,7 @@ async fn concurrent_clients() {
                 },
             );
             tokio::spawn(async move {
-                let mut client = Client::connect(config).await.unwrap();
+                let mut client = Client::connect_over(net::connect(port).unwrap(), config).await.unwrap();
                 for i in 0..20 {
                     assert_eq!(
                         scalar_i32(&mut client, &format!("SELECT {}", n * 100 + i)).await,

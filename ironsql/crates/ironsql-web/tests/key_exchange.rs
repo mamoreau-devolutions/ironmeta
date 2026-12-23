@@ -8,15 +8,15 @@ mod common;
 
 use std::sync::Arc;
 
+use common::net::{self, MemoryServer};
 use common::{Delivery, ServerHello, Tap, X25519, X25519_MLKEM768};
 use ironsql_async::{
     Client, Config, ConnectOptions, Credentials, EncryptionMode, NegotiatedEncryption, PreloginFramed, RustlsConnector,
     TlsConnector as _, TlsOptions,
 };
-use ironsql_server::{Handler, Query, Reply, Server, ServerConfig, ServerTlsConfig, Session};
+use ironsql_server::{Handler, Query, Reply, ServerConfig, ServerTlsConfig, Session};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::{HandshakeKind, NamedGroup};
-use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
 #[derive(Clone)]
@@ -37,12 +37,8 @@ async fn with_the_test_server() {
         tls: Some(ServerTlsConfig::new(vec![certificate], key).unwrap()),
         ..ServerConfig::default()
     };
-    let server = Server::bind("127.0.0.1:0", config, Echo)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
-    let tap = Tap::new(server.local_addr(), Delivery::AsSent).await;
+    let server = MemoryServer::start(config, Echo);
+    let tap = Tap::new(server.address(), Delivery::AsSent);
 
     let strict = (EncryptionMode::Strict, NegotiatedEncryption::Strict);
     let full = (EncryptionMode::On, NegotiatedEncryption::Full);
@@ -74,8 +70,7 @@ async fn with_the_test_server() {
             tls: Some(&tls),
             ..ConnectOptions::default()
         };
-        let stream = TcpStream::connect(tap.address).await.unwrap();
-        stream.set_nodelay(true).unwrap();
+        let stream = net::connect(tap.address.port()).unwrap();
         let mut client = Client::connect(stream.compat(), config, options).await.unwrap();
         assert_eq!(client.connection_info().encryption, encryption);
         if mode == EncryptionMode::Strict && hello == ServerHello::Tls13(X25519_MLKEM768) {

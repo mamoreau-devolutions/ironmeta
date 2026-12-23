@@ -9,13 +9,13 @@ mod common;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use common::net::{self, MemoryListener, MemoryServer};
 use common::{Delivery, ServerHello, Tap, X25519, X25519_MLKEM768};
 use ironsql_proxy::{ForwardAll, LoginDecision, LoginRequest, RelayOptions, TerminateConfig};
-use ironsql_server::{Handler, Query, Reply, Server, ServerConfig, ServerHandle, ServerTlsConfig, Session};
+use ironsql_server::{Handler, Query, Reply, ServerConfig, ServerTlsConfig, Session};
 use ironsql_tokio::{Client, Config, Credentials, EncryptionMode};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use tokio::net::{TcpListener, TcpStream};
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
 const POST_QUANTUM: ServerHello = ServerHello::Tls13(X25519_MLKEM768);
@@ -30,17 +30,13 @@ impl Handler for Echo {
     }
 }
 
-async fn server() -> ServerHandle {
+fn server() -> MemoryServer {
     let (certificate, key) = common::certificate();
     let config = ServerConfig {
         tls: Some(ServerTlsConfig::new(vec![certificate], key).unwrap()),
         ..ServerConfig::default()
     };
-    Server::bind("127.0.0.1:0", config, Echo)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap()
+    MemoryServer::start(config, Echo)
 }
 
 fn config(address: SocketAddr, encryption: EncryptionMode) -> Config {
@@ -63,9 +59,30 @@ fn config(address: SocketAddr, encryption: EncryptionMode) -> Config {
     config
 }
 
+/// As [`Client::connect`], in memory.
+async fn connect(config: Config) -> ironsql_tokio::Result<Client> {
+    Client::connect_over(net::connect(config.port.unwrap())?, config).await
+}
+
+/// As [`ironsql_proxy::terminate`], in memory.
+async fn terminate<S, A, F>(
+    client: S,
+    config: &TerminateConfig,
+    authenticator: A,
+    filter: F,
+) -> Result<F, ironsql_proxy::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    A: ironsql_proxy::Authenticator,
+    F: ironsql_proxy::MessageFilter,
+{
+    let upstream = net::connect(config.upstream.port.unwrap())?;
+    ironsql_proxy::terminate_streams(client, upstream, config, authenticator, filter).await
+}
+
 /// A login and a query with `ironsql-tokio`.
 async fn tokio_client(address: SocketAddr, encryption: EncryptionMode) {
-    let mut client = Client::connect(config(address, encryption)).await.unwrap();
+    let mut client = connect(config(address, encryption)).await.unwrap();
     let row = client
         .query("SELECT 1", &[])
         .await
@@ -85,8 +102,7 @@ async fn async_client(address: SocketAddr, encryption: EncryptionMode, provider:
         tls: Some(&tls),
         ..ironsql_async::ConnectOptions::default()
     };
-    let stream = TcpStream::connect(address).await.unwrap();
-    stream.set_nodelay(true).unwrap();
+    let stream = net::connect(address.port()).unwrap();
     let mut client = ironsql_async::Client::connect(stream.compat(), config(address, encryption), options)
         .await
         .unwrap();
@@ -108,24 +124,24 @@ fn accept_all(_: &LoginRequest) -> LoginDecision {
 }
 
 /// A terminating proxy in front of `upstream`, speaking TDS 8.0 to it.
-async fn terminating_proxy(upstream: SocketAddr) -> SocketAddr {
+fn terminating_proxy(upstream: SocketAddr) -> SocketAddr {
     let (certificate, key) = common::certificate();
     let config = TerminateConfig::new(config(upstream, EncryptionMode::Strict))
         .with_tls(ServerTlsConfig::new(vec![certificate], key).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let mut listener = MemoryListener::bind();
+    let address = listener.address();
     tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            client.set_nodelay(true).unwrap();
+        loop {
+            let client = listener.accept().await;
             let config = config.clone();
-            tokio::spawn(async move { ironsql_proxy::terminate(client, &config, accept_all, ForwardAll).await });
+            tokio::spawn(async move { terminate(client, &config, accept_all, ForwardAll).await });
         }
     });
     address
 }
 
 /// A TDS 8.0 server whose TLS has only `group`: this TLS in front of `server`, logged in to on each client's behalf.
-async fn classical_server(server: SocketAddr, group: &'static dyn SupportedKxGroup) -> SocketAddr {
+fn classical_server(server: SocketAddr, group: &'static dyn SupportedKxGroup) -> SocketAddr {
     let (certificate, key) = common::certificate();
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(classical_provider(group)))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -137,15 +153,15 @@ async fn classical_server(server: SocketAddr, group: &'static dyn SupportedKxGro
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let mut config = TerminateConfig::new(config(server, EncryptionMode::NotSupported));
     config.client_transport_is_tls = true;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let mut listener = MemoryListener::bind();
+    let address = listener.address();
     tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            client.set_nodelay(true).unwrap();
+        loop {
+            let client = listener.accept().await;
             let (acceptor, config) = (acceptor.clone(), config.clone());
             tokio::spawn(async move {
                 let client = acceptor.accept(client).await.unwrap();
-                ironsql_proxy::terminate(client, &config, accept_all, ForwardAll).await
+                terminate(client, &config, accept_all, ForwardAll).await
             });
         }
     });
@@ -155,9 +171,9 @@ async fn classical_server(server: SocketAddr, group: &'static dyn SupportedKxGro
 /// The test server, its ClientHello whole and in pieces.
 #[tokio::test]
 async fn post_quantum_in_tds8_only() {
-    let server = server().await;
+    let server = server();
     for delivery in [Delivery::AsSent, Delivery::Pieces] {
-        let tap = Tap::new(server.local_addr(), delivery).await;
+        let tap = Tap::new(server.address(), delivery);
         tokio_client(tap.address, EncryptionMode::Strict).await;
         // More than the 1,460 bytes of an Ethernet TCP segment.
         assert!(tap.client_hello_len() > 1_460, "{}", tap.client_hello_len());
@@ -176,11 +192,11 @@ async fn post_quantum_in_tds8_only() {
 /// Both sides of the terminating proxy, the client's ClientHello whole and in pieces.
 #[tokio::test]
 async fn post_quantum_on_both_sides_of_the_proxy() {
-    let server = server().await;
-    let upstream = Tap::new(server.local_addr(), Delivery::AsSent).await;
-    let proxy = terminating_proxy(upstream.address).await;
+    let server = server();
+    let upstream = Tap::new(server.address(), Delivery::AsSent);
+    let proxy = terminating_proxy(upstream.address);
     for delivery in [Delivery::AsSent, Delivery::Pieces] {
-        let client = Tap::new(proxy, delivery).await;
+        let client = Tap::new(proxy, delivery);
         tokio_client(client.address, EncryptionMode::Strict).await;
         assert_eq!(client.take_server_hello(), POST_QUANTUM, "{delivery:?}");
         assert_eq!(upstream.take_server_hello(), POST_QUANTUM, "{delivery:?}");
@@ -193,21 +209,21 @@ async fn post_quantum_on_both_sides_of_the_proxy() {
 /// Through the relay, which recognizes TDS 8.0 from the first byte and passes the handshake on.
 #[tokio::test]
 async fn post_quantum_through_the_relay() {
-    let server = server().await;
-    let upstream = server.local_addr();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay = listener.local_addr().unwrap();
+    let server = server();
+    let upstream = server.address();
+    let mut listener = MemoryListener::bind();
+    let relay = listener.address();
     tokio::spawn(async move {
-        while let Ok((client, _)) = listener.accept().await {
-            client.set_nodelay(true).unwrap();
+        loop {
+            let client = listener.accept().await;
             tokio::spawn(async move {
                 let options = RelayOptions::default();
-                ironsql_proxy::relay(client, "127.0.0.1", upstream.port(), options, ForwardAll).await
+                ironsql_proxy::relay_streams(client, net::connect(upstream.port()).unwrap(), options, ForwardAll).await
             });
         }
     });
     for delivery in [Delivery::AsSent, Delivery::Pieces] {
-        let tap = Tap::new(relay, delivery).await;
+        let tap = Tap::new(relay, delivery);
         tokio_client(tap.address, EncryptionMode::Strict).await;
         assert_eq!(tap.take_server_hello(), POST_QUANTUM, "{delivery:?}");
         async_client(tap.address, EncryptionMode::Strict, default_provider()).await;
@@ -219,9 +235,9 @@ async fn post_quantum_through_the_relay() {
 /// HelloRetryRequest. Servers with only P-256 or P-384 get it after one.
 #[tokio::test]
 async fn falls_back_with_a_classical_server() {
-    let server = server().await;
-    let x25519 = classical_server(server.local_addr(), kx_group::X25519).await;
-    let tap = Tap::new(x25519, Delivery::AsSent).await;
+    let server = server();
+    let x25519 = classical_server(server.address(), kx_group::X25519);
+    let tap = Tap::new(x25519, Delivery::AsSent);
     tokio_client(tap.address, EncryptionMode::Strict).await;
     assert_eq!(tap.take_server_hello(), CLASSICAL);
     // ironsql-async sends what its caller's provider prefers: rustls's own order has P-384 before X25519.
@@ -229,13 +245,13 @@ async fn falls_back_with_a_classical_server() {
     assert_eq!(tap.take_server_hello(), ServerHello::Tls13Retried(X25519));
 
     // As the server of the terminating proxy: each side has its own key exchange.
-    let client = Tap::new(terminating_proxy(tap.address).await, Delivery::AsSent).await;
+    let client = Tap::new(terminating_proxy(tap.address), Delivery::AsSent);
     tokio_client(client.address, EncryptionMode::Strict).await;
     assert_eq!(client.take_server_hello(), POST_QUANTUM);
     assert_eq!(tap.take_server_hello(), CLASSICAL);
 
     for (group, number) in [(kx_group::SECP256R1, 0x0017), (kx_group::SECP384R1, 0x0018)] {
-        let tap = Tap::new(classical_server(server.local_addr(), group).await, Delivery::AsSent).await;
+        let tap = Tap::new(classical_server(server.address(), group), Delivery::AsSent);
         tokio_client(tap.address, EncryptionMode::Strict).await;
         assert_eq!(tap.take_server_hello(), ServerHello::Tls13Retried(number));
     }
@@ -244,8 +260,8 @@ async fn falls_back_with_a_classical_server() {
 /// A client with X25519 only, with the server and the terminating proxy.
 #[tokio::test]
 async fn falls_back_with_a_classical_client() {
-    let server = server().await;
-    let upstream = Tap::new(server.local_addr(), Delivery::AsSent).await;
+    let server = server();
+    let upstream = Tap::new(server.address(), Delivery::AsSent);
     async_client(
         upstream.address,
         EncryptionMode::Strict,
@@ -254,7 +270,7 @@ async fn falls_back_with_a_classical_client() {
     .await;
     assert_eq!(upstream.take_server_hello(), CLASSICAL);
 
-    let client = Tap::new(terminating_proxy(upstream.address).await, Delivery::AsSent).await;
+    let client = Tap::new(terminating_proxy(upstream.address), Delivery::AsSent);
     async_client(
         client.address,
         EncryptionMode::Strict,

@@ -1,4 +1,4 @@
-//! `ironsql-async` against `ironsql-server`, over Tokio sockets seen through futures I/O, with TLS on the pure-Rust
+//! `ironsql-async` against `ironsql-server`, over Tokio streams seen through futures I/O, with TLS on the pure-Rust
 //! `rustls-rustcrypto` provider (the one a browser build uses).
 
 #![expect(clippy::unwrap_used, reason = "tests")]
@@ -14,7 +14,7 @@ use ironsql_server::pdu::token::{ColumnFlags, ColumnMetadata, RoutingInfo};
 use ironsql_server::pdu::types::param_type_info;
 use ironsql_server::{
     AcceptorConfig, BulkLoad, Handler, LoginDecision, LoginRequest, Procedure, Query, Reply, Server, ServerConfig,
-    ServerEncryption, ServerHandle, ServerTlsConfig, Session,
+    ServerEncryption, ServerTlsConfig, Session,
 };
 use picky::hash::HashAlgorithm;
 use picky::key::{EcCurve, PrivateKey};
@@ -22,8 +22,13 @@ use picky::signature::SignatureAlgorithm;
 use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
 use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::DuplexStream;
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
+
+#[path = "../../ironsql-proxy/tests/common/net.rs"]
+mod net;
+
+use net::{MemoryListener, MemoryServer};
 
 #[derive(Clone)]
 struct Echo;
@@ -146,7 +151,7 @@ fn create_tls() -> (Vec<u8>, ServerTlsConfig) {
     (der, config)
 }
 
-async fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> ServerHandle {
+fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> MemoryServer {
     let config = ServerConfig {
         acceptor: AcceptorConfig {
             encryption,
@@ -158,11 +163,7 @@ async fn server(encryption: ServerEncryption, tls: Option<ServerTlsConfig>) -> S
         },
         tls,
     };
-    Server::bind("127.0.0.1:0", config, Echo)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap()
+    MemoryServer::start(config, Echo)
 }
 
 fn config(address: &str, encryption: EncryptionMode) -> Config {
@@ -181,18 +182,16 @@ fn config(address: &str, encryption: EncryptionMode) -> Config {
     config
 }
 
-fn address(handle: &ServerHandle) -> String {
-    format!("127.0.0.1,{}", handle.local_addr().port())
+fn address(handle: &MemoryServer) -> String {
+    format!("127.0.0.1,{}", handle.address().port())
 }
 
 fn rustls() -> RustlsConnector {
     RustlsConnector::new(Arc::new(rustls_rustcrypto::provider()))
 }
 
-async fn connect(handle: &ServerHandle, config: Config, tls: Option<&RustlsConnector>) -> Result<Client, Error> {
-    let stream = TcpStream::connect(handle.local_addr()).await.unwrap();
-    // Each packet is a write of its own: with Nagle's algorithm they wait for delayed acknowledgements.
-    stream.set_nodelay(true).unwrap();
+async fn connect(handle: &MemoryServer, config: Config, tls: Option<&RustlsConnector>) -> Result<Client, Error> {
+    let stream = net::connect(handle.address().port()).unwrap();
     let stream = stream.compat();
     let options = ConnectOptions {
         tls: tls.map(|tls| tls as &dyn ironsql_async::TlsConnector),
@@ -242,7 +241,7 @@ async fn exercise(client: &mut Client) {
 
 #[tokio::test]
 async fn without_encryption() {
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -252,10 +251,35 @@ async fn without_encryption() {
     client.close().await.unwrap();
 }
 
+/// Over a socket, as an application would: the other tests are in memory.
+#[tokio::test]
+async fn over_a_socket() {
+    let config = ServerConfig {
+        tls: Some(tls().1),
+        ..ServerConfig::default()
+    };
+    let server = Server::bind("127.0.0.1:0", config, Echo)
+        .await
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let stream = tokio::net::TcpStream::connect(server.local_addr()).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let connector = rustls();
+    let options = ConnectOptions {
+        tls: Some(&connector),
+        ..ConnectOptions::default()
+    };
+    let config = self::config(&server.server(), EncryptionMode::On);
+    let mut client = Client::connect(stream.compat(), config, options).await.unwrap();
+    exercise(&mut client).await;
+    client.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn tds7_full_encryption_inside_prelogin() {
     let (_, tls) = tls();
-    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let handle = server(ServerEncryption::Off, Some(tls));
     let connector = rustls();
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::On), Some(&connector))
         .await
@@ -269,7 +293,7 @@ async fn tds7_full_encryption_inside_prelogin() {
 #[tokio::test]
 async fn tds7_login_only_encryption() {
     let (_, tls) = tls();
-    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let handle = server(ServerEncryption::Off, Some(tls));
     let connector = rustls();
     let mut client = connect(
         &handle,
@@ -287,10 +311,10 @@ async fn tds7_login_only_encryption() {
 #[tokio::test]
 async fn tds8_strict_with_a_trusted_certificate() {
     let (certificate, tls) = tls();
-    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let handle = server(ServerEncryption::Required, Some(tls));
     let connector = rustls().with_roots([certificate]);
     let mut config = config(
-        &format!("localhost,{}", handle.local_addr().port()),
+        &format!("localhost,{}", handle.address().port()),
         EncryptionMode::Strict,
     );
     config.trust_server_certificate = false;
@@ -304,11 +328,11 @@ async fn tds8_strict_with_a_trusted_certificate() {
 #[tokio::test]
 async fn untrusted_certificates_are_refused() {
     let (_, tls) = tls();
-    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let handle = server(ServerEncryption::Required, Some(tls));
     let (other, _) = create_tls();
     let connector = rustls().with_roots([other]);
     let mut config = config(
-        &format!("localhost,{}", handle.local_addr().port()),
+        &format!("localhost,{}", handle.address().port()),
         EncryptionMode::Strict,
     );
     config.server_certificate_sha256 = None;
@@ -329,9 +353,9 @@ async fn pinned_certificate() {
     use ironsql_async::connector::certificate::sha256;
 
     let (certificate, tls) = tls();
-    let handle = server(ServerEncryption::Required, Some(tls)).await;
+    let handle = server(ServerEncryption::Required, Some(tls));
     for mode in [EncryptionMode::On, EncryptionMode::Strict] {
-        let mut config = config(&format!("localhost,{}", handle.local_addr().port()), mode);
+        let mut config = config(&format!("localhost,{}", handle.address().port()), mode);
         config.trust_server_certificate = false;
         config.server_certificate_sha256 = Some(sha256(&certificate));
         let mut client = connect(&handle, config.clone(), Some(&rustls())).await.unwrap();
@@ -346,7 +370,7 @@ async fn pinned_certificate() {
 #[tokio::test]
 async fn encryption_needs_a_tls_connector() {
     let (_, tls) = tls();
-    let handle = server(ServerEncryption::Off, Some(tls)).await;
+    let handle = server(ServerEncryption::Off, Some(tls));
     let error = connect(&handle, config(&address(&handle), EncryptionMode::On), None)
         .await
         .unwrap_err();
@@ -358,14 +382,14 @@ async fn encryption_needs_a_tls_connector() {
 #[tokio::test]
 async fn strict_over_a_transport_that_already_is_tls() {
     let (certificate, tls) = tls();
-    let handle = server(ServerEncryption::Required, Some(tls)).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gateway_address = listener.local_addr().unwrap();
-    let server_address = handle.local_addr();
+    let handle = server(ServerEncryption::Required, Some(tls));
+    let mut listener = MemoryListener::bind();
+    let gateway_address = listener.address();
+    let server_address = handle.address();
 
     let gateway = async move {
-        let (client_side, _) = listener.accept().await.unwrap();
-        let upstream = TcpStream::connect(server_address).await.unwrap().compat();
+        let client_side = listener.accept().await;
+        let upstream = net::connect(server_address.port()).unwrap().compat();
         let connector = rustls().with_roots([certificate]);
         let options = TlsOptions {
             server_name: String::from("localhost"),
@@ -388,7 +412,7 @@ async fn strict_over_a_transport_that_already_is_tls() {
     };
 
     let client = async move {
-        let stream = TcpStream::connect(gateway_address).await.unwrap().compat();
+        let stream = net::connect(gateway_address.port()).unwrap().compat();
         let mut config = config(&format!("localhost,{}", server_address.port()), EncryptionMode::Strict);
         config.trust_server_certificate = false;
         config.server_certificate_sha256 = None; // The gateway checks the certificate.
@@ -410,7 +434,7 @@ async fn strict_over_a_transport_that_already_is_tls() {
 
 #[tokio::test]
 async fn sql_values_round_trip() {
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -543,11 +567,7 @@ async fn encrypted_output_parameter() {
             algorithm: String::from(RSA_OAEP),
         }],
     });
-    let handle = Server::bind("127.0.0.1:0", ServerConfig::default(), Encrypted { key, cek })
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
+    let handle = MemoryServer::start(ServerConfig::default(), Encrypted { key, cek });
     let mut config = config(&address(&handle), EncryptionMode::NotSupported);
     config.column_encryption = Some(ColumnEncryption::new().with_provider(Arc::new(
         RsaKeyStoreProvider::new(CERTIFICATE_STORE).with_key(PATH, master),
@@ -580,7 +600,7 @@ async fn encrypted_output_parameter() {
 async fn streaming_and_cancellation() {
     use ironsql_async::QueryItem;
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -653,7 +673,7 @@ async fn streaming_and_cancellation() {
     client.close().await.unwrap();
 }
 
-/// A TCP forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
+/// A forwarder in front of `server` that can hold back what goes through it, to choose when it arrives.
 struct Link {
     address: std::net::SocketAddr,
     held: tokio::sync::watch::Sender<bool>,
@@ -664,8 +684,8 @@ impl Link {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         async fn pump(
-            mut from: tokio::net::tcp::OwnedReadHalf,
-            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut from: tokio::io::ReadHalf<DuplexStream>,
+            mut to: tokio::io::WriteHalf<DuplexStream>,
             mut held: tokio::sync::watch::Receiver<bool>,
         ) {
             let mut buf = [0u8; 4096];
@@ -675,16 +695,18 @@ impl Link {
                     break;
                 }
             }
+            let _ = to.shutdown().await;
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let mut listener = MemoryListener::bind();
+        let address = listener.address();
         let (held, watch) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(server).await.unwrap();
-                let (client_read, client_write) = client.into_split();
-                let (server_read, server_write) = server.into_split();
+            loop {
+                let client = listener.accept().await;
+                let server = net::connect(server.port()).unwrap();
+                let (client_read, client_write) = tokio::io::split(client);
+                let (server_read, server_write) = tokio::io::split(server);
                 // Requests always go through; `held` is for the responses.
                 let (_, open) = tokio::sync::watch::channel(false);
                 tokio::spawn(pump(client_read, server_write, open));
@@ -705,9 +727,9 @@ impl Link {
 async fn abandoned_cancellation() {
     use std::time::Duration;
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
-    let link = Link::new(handle.local_addr()).await;
-    let stream = TcpStream::connect(link.address).await.unwrap().compat();
+    let handle = server(ServerEncryption::NotSupported, None);
+    let link = Link::new(handle.address()).await;
+    let stream = net::connect(link.address.port()).unwrap().compat();
     let config = config(&address(&handle), EncryptionMode::NotSupported);
     let mut client = Client::connect(stream, config, ConnectOptions::default())
         .await
@@ -732,7 +754,7 @@ async fn abandoned_cancellation() {
 /// A reset asked for before the rest of a dropped response was read ends the transaction that response began.
 #[tokio::test]
 async fn reset_after_a_dropped_response() {
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -747,15 +769,15 @@ async fn reset_after_a_dropped_response() {
 /// A request given up while it was being written leaves the connection out of step: nothing more is sent on it.
 #[tokio::test]
 async fn half_written_request_closes_the_connection() {
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     // The login goes through; a request larger than the pipe does not, as nothing reads the rest.
     let (near, far) = tokio::io::duplex(64 * 1024);
-    let backend = handle.local_addr();
+    let backend = handle.address();
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopped = Arc::clone(&stop);
     tokio::spawn(async move {
         let mut far = far;
-        let mut server = TcpStream::connect(backend).await.unwrap();
+        let mut server = net::connect(backend.port()).unwrap();
         tokio::select! {
             _ = tokio::io::copy_bidirectional(&mut far, &mut server) => {}
             () = stopped.notified() => {}
@@ -786,7 +808,7 @@ async fn half_written_request_closes_the_connection() {
 async fn bulk_insert() {
     use ironsql_async::{BulkOptions, SortOrder};
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -879,7 +901,7 @@ async fn bulk_insert() {
 /// their handle kept when a stream is dropped) and savepoints.
 #[tokio::test]
 async fn prepared_statements_and_savepoints() {
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let mut client = connect(&handle, config(&address(&handle), EncryptionMode::NotSupported), None)
         .await
         .unwrap();
@@ -950,50 +972,46 @@ impl Handler for Router {
     }
 }
 
-async fn router(port: u16, database: Option<&str>) -> ServerHandle {
+fn router(port: u16, database: Option<&str>) -> MemoryServer {
     let handler = Router {
         port,
         database: database.map(str::to_owned),
     };
-    Server::bind("127.0.0.1:0", ServerConfig::default(), handler)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap()
+    MemoryServer::start(ServerConfig::default(), handler)
 }
 
 /// A routing redirection is an error carrying the target with `connect`; `connect_following` opens a stream to
 /// the target and logs in there, and gives up on a server that routes in circles.
 #[tokio::test]
 async fn routing() {
-    let target = server(ServerEncryption::NotSupported, None).await;
-    let gateway = router(target.local_addr().port(), None).await;
+    let target = server(ServerEncryption::NotSupported, None);
+    let gateway = router(target.address().port(), None);
     let config = || config(&address(&gateway), EncryptionMode::NotSupported);
 
     match connect(&gateway, config(), None).await {
-        Err(Error::Routed(routing)) => assert_eq!(routing.port, target.local_addr().port()),
+        Err(Error::Routed(routing)) => assert_eq!(routing.port, target.address().port()),
         other => panic!("{other:?}"),
     }
 
     let mut opened = Vec::new();
     let mut client = Client::connect_following(config(), ConnectOptions::default(), |config: &Config| {
         opened.push(config.port.unwrap());
-        let address = format!("{}:{}", config.host, config.port.unwrap());
-        async move { Ok(TcpStream::connect(address).await?.compat()) }
+        let port = config.port.unwrap();
+        async move { Ok(net::connect(port)?.compat()) }
     })
     .await
     .unwrap();
-    assert_eq!(opened, [gateway.local_addr().port(), target.local_addr().port()]);
+    assert_eq!(opened, [gateway.address().port(), target.address().port()]);
     assert_eq!(scalar(&mut client, "routed").await, "routed");
     client.close().await.unwrap();
 
     // Enhanced Routing also names the database.
-    let to_sales = router(target.local_addr().port(), Some("sales")).await;
+    let to_sales = router(target.address().port(), Some("sales"));
     let mut seen = None;
     let client = Client::connect_following(config_for(&to_sales), ConnectOptions::default(), |config: &Config| {
         seen = config.database.clone();
-        let address = format!("{}:{}", config.host, config.port.unwrap());
-        async move { Ok(TcpStream::connect(address).await?.compat()) }
+        let port = config.port.unwrap();
+        async move { Ok(net::connect(port)?.compat()) }
     })
     .await
     .unwrap();
@@ -1001,12 +1019,12 @@ async fn routing() {
     client.close().await.unwrap();
 
     // A server routing to itself is given up on.
-    let looping = router(0, None).await;
-    let port = looping.local_addr().port();
+    let looping = router(0, None);
+    let port = looping.address().port();
     let error = Client::connect_following(
         config_for(&looping),
         ConnectOptions::default(),
-        |_: &Config| async move { Ok(TcpStream::connect(("127.0.0.1", port)).await?.compat()) },
+        |_: &Config| async move { Ok(net::connect(port)?.compat()) },
     )
     .await
     .unwrap_err();
@@ -1016,7 +1034,7 @@ async fn routing() {
     );
 }
 
-fn config_for(handle: &ServerHandle) -> Config {
+fn config_for(handle: &MemoryServer) -> Config {
     config(&address(handle), EncryptionMode::NotSupported)
 }
 
@@ -1032,11 +1050,7 @@ async fn mars_sessions() {
         },
         tls: None,
     };
-    let handle = Server::bind("127.0.0.1:0", server_config, Echo)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
+    let handle = MemoryServer::start(server_config, Echo);
     let mut config = config(&address(&handle), EncryptionMode::NotSupported);
     config.mars = true;
     let mut first = connect(&handle, config, None).await.unwrap();
@@ -1113,11 +1127,7 @@ async fn mars_session_outlives_an_abandoned_poll() {
         },
         tls: None,
     };
-    let handle = Server::bind("127.0.0.1:0", server_config, Echo)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
+    let handle = MemoryServer::start(server_config, Echo);
     let mut config = config_for(&handle);
     config.mars = true;
     let local = tokio::task::LocalSet::new();
@@ -1146,12 +1156,12 @@ async fn mars_session_outlives_an_abandoned_poll() {
 
 /// A server that answers PRELOGIN without encryption, then answers LOGIN7 with a response that never ends: packets
 /// without END_OF_MESSAGE, 16 MiB of them, then nothing. Returns its address.
-async fn endless_login_response() -> std::net::SocketAddr {
+fn endless_login_response() -> std::net::SocketAddr {
     use ironsql_server::pdu::packet::{PacketHeader, PacketStatus, PacketType, write_message};
     use ironsql_server::pdu::prelogin::{Encryption, PreLogin};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    async fn read_message(tcp: &mut TcpStream) {
+    async fn read_message(tcp: &mut DuplexStream) {
         loop {
             let mut header = [0u8; 8];
             tcp.read_exact(&mut header).await.unwrap();
@@ -1163,10 +1173,10 @@ async fn endless_login_response() -> std::net::SocketAddr {
         }
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let mut listener = MemoryListener::bind();
+    let address = listener.address();
     tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut tcp = listener.accept().await;
         read_message(&mut tcp).await;
         let prelogin = ironsql_server::pdu::encode_vec(&PreLogin {
             encryption: Encryption::NotSupported,
@@ -1201,8 +1211,8 @@ async fn endless_login_response() -> std::net::SocketAddr {
 
 #[tokio::test]
 async fn endless_login_response_is_refused() {
-    let address = endless_login_response().await;
-    let stream = TcpStream::connect(address).await.unwrap().compat();
+    let address = endless_login_response();
+    let stream = net::connect(address.port()).unwrap().compat();
     let config = config(&format!("127.0.0.1,{}", address.port()), EncryptionMode::NotSupported);
     // The client gives up once the response is larger than a login response can be.
     let connect = Client::connect(stream, config, ConnectOptions::default());
@@ -1229,8 +1239,8 @@ async fn connections_of_the_current_user_stay_theirs() {
     }
     const CURRENT_THREAD: isize = -2;
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
-    let (address, mut config) = (handle.local_addr(), config_for(&handle));
+    let handle = server(ServerEncryption::NotSupported, None);
+    let (address, mut config) = (handle.address(), config_for(&handle));
     config.credentials = Credentials::Sspi(SspiCredentials::default());
     let options = PoolOptions {
         max_size: 1,
@@ -1239,7 +1249,7 @@ async fn connections_of_the_current_user_stay_theirs() {
     let pool = Pool::new(options, move || {
         let config = config.clone();
         async move {
-            let stream = TcpStream::connect(address).await.map_err(Error::Io)?.compat();
+            let stream = net::connect(address.port()).map_err(Error::Io)?.compat();
             Client::connect(stream, config, ConnectOptions::default()).await
         }
     });
@@ -1273,12 +1283,12 @@ async fn connections_of_the_current_user_stay_theirs() {
 async fn pool_keeps_no_open_transaction() {
     use ironsql_async::{Pool, PoolOptions};
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
-    let (address, config) = (handle.local_addr(), config_for(&handle));
+    let handle = server(ServerEncryption::NotSupported, None);
+    let (address, config) = (handle.address(), config_for(&handle));
     let pool = Pool::new(PoolOptions::default(), move || {
         let config = config.clone();
         async move {
-            let stream = TcpStream::connect(address).await.map_err(Error::Io)?.compat();
+            let stream = net::connect(address.port()).map_err(Error::Io)?.compat();
             Client::connect(stream, config, ConnectOptions::default()).await
         }
     });
@@ -1300,8 +1310,8 @@ async fn pool_get_cancelled_while_testing() {
     use futures_util::FutureExt as _;
     use ironsql_async::{Pool, PoolOptions};
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
-    let (address, config) = (handle.local_addr(), config_for(&handle));
+    let handle = server(ServerEncryption::NotSupported, None);
+    let (address, config) = (handle.address(), config_for(&handle));
     let options = PoolOptions {
         max_size: 2,
         test_on_checkout: true,
@@ -1310,7 +1320,7 @@ async fn pool_get_cancelled_while_testing() {
     let pool = Pool::new(options, move || {
         let config = config.clone();
         async move {
-            let stream = TcpStream::connect(address).await.unwrap().compat();
+            let stream = net::connect(address.port()).unwrap().compat();
             Client::connect(stream, config, ConnectOptions::default()).await
         }
     });
@@ -1333,15 +1343,15 @@ async fn pool() {
     use futures_util::FutureExt as _;
     use ironsql_async::{Pool, PoolOptions, PoolStatus};
 
-    let handle = server(ServerEncryption::NotSupported, None).await;
+    let handle = server(ServerEncryption::NotSupported, None);
     let connects = Rc::new(Cell::new(0));
     let open = {
-        let (address, config, connects) = (handle.local_addr(), config_for(&handle), Rc::clone(&connects));
+        let (address, config, connects) = (handle.address(), config_for(&handle), Rc::clone(&connects));
         move || {
             let config = config.clone();
             connects.set(connects.get() + 1);
             async move {
-                let stream = TcpStream::connect(address).await.unwrap().compat();
+                let stream = net::connect(address.port()).unwrap().compat();
                 Client::connect(stream, config, ConnectOptions::default()).await
             }
         }
@@ -1489,12 +1499,8 @@ async fn recovers_the_session() {
             row.get("recovered").unwrap(),
         )
     }
-    let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
-    let open = || async { TcpStream::connect(server.local_addr()).await.unwrap().compat() };
+    let server = MemoryServer::start(ServerConfig::default(), Stateful);
+    let open = || async { net::connect(server.address().port()).unwrap().compat() };
     let mut client = connect(&server, config_for(&server), None).await.unwrap();
     client.simple_query("USE inventory").await.unwrap();
     client.simple_query("SET X 5").await.unwrap();
@@ -1565,7 +1571,7 @@ async fn reconnects_before_a_request() {
                     self.failures.set(self.failures.get() - 1);
                     return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
                 }
-                let stream: BoxStream = Box::new(TcpStream::connect(self.addr).await?.compat());
+                let stream: BoxStream = Box::new(net::connect(self.addr.port())?.compat());
                 Ok(stream)
             })
         }
@@ -1581,17 +1587,13 @@ async fn reconnects_before_a_request() {
             row.get("recovered").unwrap(),
         )
     }
-    let server = Server::bind("127.0.0.1:0", ServerConfig::default(), Stateful)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
+    let server = MemoryServer::start(ServerConfig::default(), Stateful);
     let mut config = config_for(&server);
     config.connect_retry_count = 2;
     let mut client = connect(&server, config, None).await.unwrap();
     let (failures, attempts) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
     client.set_reconnector(Opener {
-        addr: server.local_addr(),
+        addr: server.address(),
         failures: Rc::clone(&failures),
         attempts: Rc::clone(&attempts),
     });
@@ -1634,7 +1636,7 @@ async fn reconnects_before_a_request() {
 }
 
 /// The server drops its connections, and the client sees it: over a busy loopback interface, that may take a while.
-async fn outage(server: &ServerHandle, client: &mut Client) {
+async fn outage(server: &MemoryServer, client: &mut Client) {
     use std::time::Duration;
 
     server.drop_connections();
@@ -1664,7 +1666,7 @@ async fn entra_login_with_a_token_source() {
     }
 
     // `Encrypt=Optional` is raised to full encryption: the token would be sent in clear text.
-    let handle = server(ServerEncryption::Off, Some(tls().1)).await;
+    let handle = server(ServerEncryption::Off, Some(tls().1));
     let config = Config::from_connection_string(&format!(
         "Server={};Authentication=ActiveDirectoryInteractive;User ID=user@contoso.com;Encrypt=Optional;\
          TrustServerCertificate=true",
@@ -1678,7 +1680,7 @@ async fn entra_login_with_a_token_source() {
     assert!(error.to_string().contains("token source"), "{error}");
 
     let source = Source(Mutex::default());
-    let stream = TcpStream::connect(handle.local_addr()).await.unwrap().compat();
+    let stream = net::connect(handle.address().port()).unwrap().compat();
     let options = ConnectOptions {
         tls: Some(&rustls),
         token_source: Some(&source),
@@ -1739,11 +1741,7 @@ async fn requests_fit_in_tls_records() {
         },
         tls: Some(tls().1),
     };
-    let handle = Server::bind("127.0.0.1:0", server_config, Lengths)
-        .await
-        .unwrap()
-        .spawn()
-        .unwrap();
+    let handle = MemoryServer::start(server_config, Lengths);
     let rustls = rustls();
     for (encryption, mars, limit) in [
         (EncryptionMode::On, false, 16_383),

@@ -1,4 +1,4 @@
-//! A TCP hop that shows what a TLS handshake negotiated, and can deliver the client's side in small pieces; also used
+//! A hop that shows what a TLS handshake negotiated, and can deliver the client's side in small pieces; also used
 //! by ironsql-web's tests.
 
 use std::net::SocketAddr;
@@ -12,7 +12,10 @@ use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
 use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
+
+use net::MemoryListener;
+
+pub(crate) mod net;
 
 pub(crate) const X25519: u16 = 0x001D;
 pub(crate) const X25519_MLKEM768: u16 = 0x11EC;
@@ -43,21 +46,20 @@ pub(crate) struct Tap {
 }
 
 impl Tap {
-    pub(crate) async fn new(target: SocketAddr, delivery: Delivery) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    pub(crate) fn new(target: SocketAddr, delivery: Delivery) -> Self {
+        let mut listener = MemoryListener::bind();
         let tap = Self {
-            address: listener.local_addr().unwrap(),
+            address: listener.address(),
             from_client: Arc::default(),
             from_server: Arc::default(),
         };
         let (from_client, from_server) = (Arc::clone(&tap.from_client), Arc::clone(&tap.from_server));
         tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(target).await.unwrap();
-                client.set_nodelay(true).unwrap();
-                server.set_nodelay(true).unwrap();
-                let (client_reader, client_writer) = client.into_split();
-                let (server_reader, server_writer) = server.into_split();
+            loop {
+                let client = listener.accept().await;
+                let server = net::connect(target.port()).unwrap();
+                let (client_reader, client_writer) = tokio::io::split(client);
+                let (server_reader, server_writer) = tokio::io::split(server);
                 tokio::spawn(copy(client_reader, server_writer, Arc::clone(&from_client), delivery));
                 tokio::spawn(copy(
                     server_reader,

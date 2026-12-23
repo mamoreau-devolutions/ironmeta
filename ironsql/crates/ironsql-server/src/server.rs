@@ -520,13 +520,14 @@ impl Drop for ServerHandle {
 }
 
 /// Serves one client over a stream the caller opened, such as [`tokio::io::duplex`], until it closes: a server without
-/// a listener or a socket.
+/// a listener or a socket. Each connection has a session id of its own.
 pub async fn serve_stream<S, H>(stream: S, config: &ServerConfig, handler: Arc<H>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Handler,
 {
-    serve(stream, config, handler, FIRST_SESSION_ID).await
+    static NEXT_ID: AtomicU16 = AtomicU16::new(FIRST_SESSION_ID);
+    serve(stream, config, handler, NEXT_ID.fetch_add(1, Ordering::Relaxed)).await
 }
 
 /// Runs a connection: login, then requests.
