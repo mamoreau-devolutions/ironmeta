@@ -50,6 +50,12 @@ public sealed record SmbServerOptions
     /// </summary>
     public TimeSpan? SessionLifetime { get; init; }
 
+    /// <summary>
+    /// How long a client may take to log in, 45 seconds by default as on Windows: a connection on which nobody has by
+    /// then is closed ([MS-SMB2] 3.3.6.3). <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
+
     /// <summary>Grants leases (<c>SMB2_GLOBAL_CAP_LEASING</c>) for 2.1 and later.</summary>
     public bool Leasing { get; init; } = true;
 

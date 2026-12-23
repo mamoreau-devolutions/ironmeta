@@ -86,6 +86,7 @@ public static class SmbProxy
     /// <param name="cancellationToken">Ends the connection.</param>
     /// <exception cref="WireFormatException">The client broke the protocol.</exception>
     /// <exception cref="IOException">The stream of the client failed.</exception>
+    /// <exception cref="TimeoutException">Nobody logged in within <see cref="InboundOptions.LoginTimeout"/>.</exception>
     public static Task TerminateAsync(
         Stream client,
         IRequestSession upstream,
@@ -111,6 +112,7 @@ public static class SmbProxy
     /// <param name="cancellationToken">Ends the connection, and cancels the services at once.</param>
     /// <exception cref="WireFormatException">The client broke the protocol.</exception>
     /// <exception cref="IOException">The stream of the client failed.</exception>
+    /// <exception cref="TimeoutException">Nobody logged in within <see cref="InboundOptions.LoginTimeout"/>.</exception>
     public static Task TerminateAsync(
         Stream client,
         IRequestSession upstream,

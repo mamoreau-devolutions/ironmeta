@@ -245,6 +245,28 @@ internal static class Forger
         return IsOf(frame, Command.Read) ? [.. frame, 0] : frame;
     }
 
+    /// <summary>
+    /// Makes the output of an IOCTL, QUERY_DIRECTORY, CHANGE_NOTIFY or QUERY_INFO response 65537 bytes long.
+    /// </summary>
+    public static byte[] LengthenOutputs(byte[] frame)
+    {
+        const int Longer = 65537;
+
+        // OutputOffset and OutputCount of an IOCTL, OutputBufferOffset and OutputBufferLength of the others ([MS-SMB2]
+        // 2.2.32, 2.2.34, 2.2.36, 2.2.38).
+        var (offset, count) = IsSuccess(frame, Command.Ioctl) ? (Header.Size + 32, Header.Size + 36)
+            : IsSuccess(frame, Command.QueryDirectory) || IsSuccess(frame, Command.ChangeNotify)
+                || IsSuccess(frame, Command.QueryInfo) ? (Header.Size + 2, Header.Size + 4)
+            : (0, 0);
+        if (offset != 0)
+        {
+            Array.Resize(ref frame, BinaryPrimitives.ReadUInt16LittleEndian(frame.AsSpan(offset)) + Longer);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(count), Longer);
+        }
+
+        return frame;
+    }
+
     /// <summary>A READ response that carries half of the data it had.</summary>
     public static byte[] HalveReads(byte[] frame)
     {

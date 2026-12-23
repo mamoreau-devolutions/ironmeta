@@ -20,6 +20,14 @@ internal sealed record Response(Header Header, ResponseBody Body, ReadOnlyMemory
         ? throw new SmbStatusException(command, Header.Status)
         : this;
 
+    /// <summary>
+    /// The output of the response, which must not be longer than what was asked for: a caller counts on that.
+    /// </summary>
+    public ReadOnlyMemory<byte> Within(uint limit, ReadOnlyMemory<byte> output) => output.Length <= limit
+        ? output
+        : throw new SmbProtocolException(
+            $"a {Header.Command} for at most {limit} bytes returned {output.Length}");
+
     /// <summary>The body of a response that must be a success.</summary>
     public T Expect<T>(Command command)
         where T : ResponseBody => Check(command).Body as T
@@ -122,6 +130,11 @@ internal sealed class Connection
     /// <summary>Credit balance the client asks for: enough for a few pipelined 8 MiB requests.</summary>
     private const uint TargetCredits = 512;
 
+    /// <summary>
+    /// Break acknowledgments that may wait for their answers, on top of one for each open that has something to break.
+    /// </summary>
+    private const int ExtraAcknowledgments = 64;
+
     private readonly Stream _stream;
 
     /// <summary>
@@ -142,6 +155,9 @@ internal sealed class Connection
     private List<Pending> _cancels = [];
     private ulong _nextMessageId;
     private uint _credits = 1;
+
+    /// <summary>The break acknowledgments without an answer.</summary>
+    private int _acknowledging;
 
     /// <summary>The most credits held at once, since they were last too few for a request.</summary>
     private uint _mostCredits = 1;
@@ -805,6 +821,11 @@ internal sealed class Connection
         {
             var encrypted = encryptedBy == pending.SessionId;
             Codec.VerifyResponse(message.Span, header, session, encrypted);
+            if (header.Command != pending.Command)
+            {
+                throw new SmbProtocolException($"the response to a {pending.Command} is for a {header.Command}");
+            }
+
             var decoded = ResponseMessage.Decode(message);
             response = new Response(decoded.Header, decoded.Body, message, encrypted);
         }
@@ -843,6 +864,13 @@ internal sealed class Connection
             session = _sessions.GetValueOrDefault(record.SessionId);
         }
 
+        // A server that breaks the same lease again and again, and answers none of the acknowledgments.
+        if (Interlocked.Increment(ref _acknowledging) > Breaks.OpenCount + ExtraAcknowledgments)
+        {
+            Close("the server leaves too many break acknowledgments unanswered");
+            return;
+        }
+
         // On the open's session and tree ([MS-SMB2] 3.2.4.25 and 3.2.4.26).
         SendInBackground(
             new Request(acknowledgment)
@@ -859,10 +887,12 @@ internal sealed class Connection
                     // 3.2.5.19.3 and 3.2.5.19.4: the oplock or lease is gone.
                     record.Caching = default;
                 }
-            });
+            },
+            () => Interlocked.Decrement(ref _acknowledging));
     }
 
-    private void SendInBackground(Request request, Action<Response>? answered = null) => _ = Task.Run(async () =>
+    private void SendInBackground(
+        Request request, Action<Response>? answered = null, Action? ended = null) => _ = Task.Run(async () =>
     {
         try
         {
@@ -873,6 +903,10 @@ internal sealed class Connection
             e is IOException or WireFormatException or TimeoutException or ObjectDisposedException)
         {
             // Nobody waits for it, and a connection that failed takes its opens along.
+        }
+        finally
+        {
+            ended?.Invoke();
         }
     });
 

@@ -36,6 +36,7 @@ internal sealed class TerminatedSession : IDisposable
     private readonly IRequestFilter _filter;
     private readonly IPipeInterceptor? _interceptor;
     private readonly CancellationToken _cancellationToken;
+    private readonly TimeSpan _loginTimeout;
     private readonly Terminator _terminator;
     private readonly CancellationTokenSource _stop;
     private readonly Channel<byte[]> _answers = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
@@ -74,6 +75,7 @@ internal sealed class TerminatedSession : IDisposable
         _filter = filter;
         _interceptor = interceptor;
         _cancellationToken = cancellationToken;
+        _loginTimeout = options.LoginTimeout;
 
         // The server would refuse a larger request.
         var maxIO = (int)Math.Min((uint)options.MaxIOSize, upstream.MaxIOSize);
@@ -84,6 +86,8 @@ internal sealed class TerminatedSession : IDisposable
     /// <summary>Serves the client until it closes the connection.</summary>
     public async Task RunAsync()
     {
+        using var login = new Timer(
+            static state => ((TerminatedSession)state!).EndWithoutLogin(), this, _loginTimeout, Timeout.InfiniteTimeSpan);
         var writing = WriteAnswersAsync();
         Exception? error = null;
         try
@@ -182,6 +186,14 @@ internal sealed class TerminatedSession : IDisposable
         }
 
         _ = _stop.CancelAsync();
+    }
+
+    private void EndWithoutLogin()
+    {
+        if (!_terminator.HasLoggedIn)
+        {
+            Fail(new TimeoutException("nobody logged in in time"));
+        }
     }
 
     private void Handle(ClientEvent item)

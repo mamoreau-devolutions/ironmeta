@@ -281,6 +281,7 @@ internal sealed partial class ServerConnection
         session.Acceptor?.Dispose();
         session.Acceptor = null;
         session.ExpiresAt = _options.SessionLifetime is { } lifetime ? Clock.Now + lifetime : null;
+        _isLoggedIn = true;
         EndPreviousSession(request.PreviousSessionId, session);
         return reply;
     }
@@ -399,6 +400,7 @@ internal sealed partial class ServerConnection
             var channel = SessionKeys.Derive(
                 Settled.Dialect, sessionKey, binding.Preauth, cipher: null, Settled.Signing);
             session.Channels.Add(this, channel);
+            _isLoggedIn = true;
             return SessionReply(NtStatus.Success, step) with { Signer = channel.Signer };
         }
         finally

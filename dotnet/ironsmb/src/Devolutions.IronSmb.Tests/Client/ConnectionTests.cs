@@ -320,6 +320,57 @@ public class ConnectionTests
         await echo;
     }
 
+    /// <summary>A server that answers with another command has not done what it was asked.</summary>
+    [Fact]
+    public async Task AResponseToAnotherCommandIsRefused()
+    {
+        using var peer = new Peer();
+        var flush = peer.SendAsync(new FlushRequest { FileId = new FileId(1, 2) });
+        var request = await peer.ReceiveAsync();
+        await peer.AnswerAsync(
+            request with { Header = new Header(Command.Echo) { MessageId = request.Header.MessageId } },
+            new EchoResponse());
+        await Assert.ThrowsAsync<SmbProtocolException>(() => flush.WaitAsync(TestServer.Patience));
+    }
+
+    /// <summary>
+    /// A server that breaks a lease for ever, and answers no acknowledgment, does not get as many tasks as it likes.
+    /// </summary>
+    [Fact]
+    public async Task UnansweredBreakAcknowledgmentsAreLimited()
+    {
+        using var peer = new Peer();
+        var key = Guid.NewGuid();
+        peer.Connection.RegisterOpen(new OpenRecord(
+            new FileId(1, 2), 0, 1, false, new Caching(OplockLevel.Lease, key, LeaseState.ReadWrite)));
+        var header = new Header(Command.OplockBreak)
+        {
+            MessageId = Header.UnsolicitedMessageId,
+            Flags = HeaderFlags.ServerToRedir,
+        };
+        var notice = new ResponseMessage(header, new LeaseBreakNotification
+        {
+            LeaseKey = key,
+            CurrentState = LeaseState.ReadWrite,
+            NewState = LeaseState.Read,
+            AckRequired = true,
+        }).Encode();
+        for (var i = 0; i < 200 && !peer.Connection.IsClosed; i++)
+        {
+            try
+            {
+                await SmbTransport.WriteFrameAsync(peer.Stream, notice);
+            }
+            catch (IOException)
+            {
+                break;
+            }
+        }
+
+        await Task.Delay(Moment);
+        Assert.True(peer.Connection.IsClosed);
+    }
+
     /// <summary>Lease epochs wrap around ([MS-SMB2] 3.2.5.19.2).</summary>
     [Fact]
     public void Epochs()

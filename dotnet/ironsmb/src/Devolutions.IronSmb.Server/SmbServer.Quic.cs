@@ -86,7 +86,9 @@ public sealed partial class SmbServer
     {
         await using (connection.ConfigureAwait(false))
         {
-            var stream = await connection.AcceptInboundStreamAsync(cancellationToken).ConfigureAwait(false);
+            // The time that the client has to log in starts again with the stream.
+            var stream = await connection.AcceptInboundStreamAsync(cancellationToken).AsTask()
+                .WaitAsync(Options.LoginTimeout, cancellationToken).ConfigureAwait(false);
             await ServeAsync(SmbQuic.AsStream(connection, stream), connection.LocalEndPoint, true, cancellationToken)
                 .ConfigureAwait(false);
         }

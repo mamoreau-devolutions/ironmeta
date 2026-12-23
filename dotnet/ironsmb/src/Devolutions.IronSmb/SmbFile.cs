@@ -501,7 +501,7 @@ public sealed class SmbFile : IAsyncDisposable
             },
             cancellationToken).ConfigureAwait(false);
         return response.Body is QueryInfoResponse { Buffer: var output }
-            ? output
+            ? response.Within(maxOutput, output)
             : throw new SmbStatusException(Command.QueryInfo, response.Header.Status);
     }
 
@@ -636,7 +636,7 @@ public sealed class SmbFile : IAsyncDisposable
                 Flags = IoctlFlags.IsFsctl,
             },
             cancellationToken).ConfigureAwait(false);
-        return response.Expect<IoctlResponse>(Command.Ioctl).Output;
+        return response.Within(maxOutput, response.Expect<IoctlResponse>(Command.Ioctl).Output);
     }
 
     /// <summary>
@@ -679,7 +679,8 @@ public sealed class SmbFile : IAsyncDisposable
         {
             (NtStatus.NotifyEnumDir, _) => new DirectoryChanges([], true),
             (NtStatus.Success, ChangeNotifyResponse { Buffer: var output }) =>
-                new DirectoryChanges(FileNotifyInformation.DecodeList(output.Span), false),
+                new DirectoryChanges(
+                    FileNotifyInformation.DecodeList(response.Within(maxOutput, output).Span), false),
             var (status, _) => throw new SmbStatusException(Command.ChangeNotify, status),
         };
     }
@@ -715,7 +716,8 @@ public sealed class SmbFile : IAsyncDisposable
                         yield break;
                     }
 
-                    foreach (var entry in DirectoryEntry.DecodeList(Class, output.Span))
+                    foreach (var entry in DirectoryEntry.DecodeList(
+                        Class, response.Within(maxOutput, output).Span))
                     {
                         yield return entry;
                     }

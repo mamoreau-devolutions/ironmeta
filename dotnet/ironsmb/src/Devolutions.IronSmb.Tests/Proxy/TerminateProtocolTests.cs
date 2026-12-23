@@ -97,6 +97,29 @@ public sealed class TerminateProtocolTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// [MS-SMB2] 3.3.6.3: a connection on which nobody logs in ends; one with a session stays, however quiet.
+    /// </summary>
+    [Fact]
+    public async Task EndsConnectionsWithoutALogin()
+    {
+        var inbound = ProxyFixture.Inbound with { LoginTimeout = TimeSpan.FromSeconds(3) };
+        var policy = new SmbPolicy { AllowAnyShare = true };
+        await using var quiet = ProxyFixture.Terminate(policy, inbound);
+        using var client = await ConnectAsync(quiet);
+        await using var fixture = ProxyFixture.Terminate(policy, inbound);
+        using var halfWay = await RawClient.ConnectAsync(
+            fixture.Address, fixture.Server.Options, ProxyFixture.ProxyCredential);
+        Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+        await Assert.ThrowsAsync<TimeoutException>(() => fixture.Proxying.WaitAsync(Client.TestServer.Patience));
+        Assert.True(fixture.Proxying.IsFaulted);
+
+        await client.SendEncryptedAsync((client.NextHeader(), new EchoRequest()));
+        Assert.Equal([NtStatus.Success], Statuses(await FinalsAsync(client, 1)));
+        client.Dispose();
+        await quiet.FinishAsync();
+    }
+
     /// <summary>[MS-SMB2] 3.3.5.2.3: a client that spends credits it was not granted is ended.</summary>
     [Fact]
     public async Task EndsClientsThatOverspendCredits()

@@ -20,16 +20,26 @@ public sealed class SmbRelay
     /// <summary>The command of an SMB1 NEGOTIATE.</summary>
     private const byte Smb1Negotiate = 0x72;
 
+    /// <summary>What a request without an answer costs on top of its bytes.</summary>
+    private const int PendingCost = 1024;
+
     private readonly IRequestFilter _filter;
     private readonly Dictionary<(ulong SessionId, uint TreeId), Tree> _trees = [];
     private readonly Dictionary<FileId, Open> _opens = [];
     private readonly Dictionary<ulong, Pending> _pending = [];
+    private long _pendingSize;
 
     public SmbRelay(IRequestFilter filter)
     {
         ArgumentNullException.ThrowIfNull(filter);
         _filter = filter;
     }
+
+    /// <summary>
+    /// The bytes of the requests without an answer that the relay keeps: 8192 credits, the most a Windows server
+    /// grants, of 64 KiB each.
+    /// </summary>
+    internal long MaxPending { get; init; } = 8192 * 65536;
 
     /// <summary>
     /// What to send the server for a frame of the client (each without its transport header); null to close both
@@ -81,7 +91,7 @@ public sealed class SmbRelay
         foreach (var raw in Framing.SplitCompound(plain))
         {
             var header = Header.Decode(raw.Span);
-            if (!_pending.Remove(header.MessageId, out var pending))
+            if (Take(header.MessageId) is not { } pending)
             {
                 rebuilt.Add(Detach(raw));
                 continue;
@@ -106,7 +116,7 @@ public sealed class SmbRelay
             if (header is { Status: NtStatus.Pending, IsAsync: true })
             {
                 // The final response is still to come.
-                _pending.Add(header.MessageId, pending);
+                Keep(header.MessageId, pending);
             }
             else
             {
@@ -168,11 +178,11 @@ public sealed class SmbRelay
                         MessageId = header.MessageId,
                     }));
                     var denied = request.Info with { SessionId = header.SessionId, TreeId = header.TreeId };
-                    _pending[header.MessageId] = new Pending(denied)
+                    Keep(header.MessageId, new Pending(denied)
                     {
                         Denied = status,
                         CreditCharge = header.CreditCharge,
-                    };
+                    });
                     break;
                 default:
                     rebuilt.Add(Detach(request.Raw));
@@ -270,8 +280,33 @@ public sealed class SmbRelay
     {
         if (info.Command != Command.Cancel)
         {
-            _pending[info.MessageId] = new Pending(info) { Opener = request.Opener };
+            Keep(info.MessageId, new Pending(info) { Opener = request.Opener, Size = request.Raw.Length });
         }
+    }
+
+    /// <summary>
+    /// Fails when there would be too many: a server that answers nothing has no say in what the relay holds.
+    /// </summary>
+    private void Keep(ulong messageId, Pending request)
+    {
+        Take(messageId);
+        _pendingSize += request.Size + PendingCost;
+        if (_pendingSize > MaxPending)
+        {
+            throw new WireFormatException("too many requests without an answer");
+        }
+
+        _pending.Add(messageId, request);
+    }
+
+    private Pending? Take(ulong messageId)
+    {
+        if (_pending.Remove(messageId, out var request))
+        {
+            _pendingSize -= request.Size + PendingCost;
+        }
+
+        return request;
     }
 
     /// <summary>Follows the trees and opens from a final response.</summary>
@@ -394,6 +429,8 @@ public sealed class SmbRelay
         public NtStatus? Denied { get; init; }
 
         public ushort CreditCharge { get; init; }
+
+        public int Size { get; init; }
     }
 }
 

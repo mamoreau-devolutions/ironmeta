@@ -806,6 +806,7 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
     private async Task<ReadOnlyMemory<byte>> IpcControlAsync(
         ControlCode code, ReadOnlyMemory<byte> input, uint maxOutput, CancellationToken cancellationToken)
     {
+        maxOutput = Math.Min(maxOutput, Client.MaxTransactSize);
         var ipc = await ConnectTreeAsync("IPC$", cancellationToken).ConfigureAwait(false);
         await using (ipc.ConfigureAwait(false))
         {
@@ -815,11 +816,11 @@ public sealed class SmbSession : IRequestSession, IAsyncDisposable
                     ControlCode = code,
                     FileId = FileId.Related,
                     Input = input,
-                    MaxOutputResponse = Math.Min(maxOutput, Client.MaxTransactSize),
+                    MaxOutputResponse = maxOutput,
                     Flags = IoctlFlags.IsFsctl,
                 },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
-            return response.Expect<IoctlResponse>(Command.Ioctl).Output;
+            return response.Within(maxOutput, response.Expect<IoctlResponse>(Command.Ioctl).Output);
         }
     }
 

@@ -1,6 +1,9 @@
+using System.Net.Sockets;
 using Devolutions.IronMeta.Core;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
+using Devolutions.IronSmb.Server;
 using Devolutions.IronSmb.Tests.Client;
 using static Devolutions.IronSmb.Tests.Client.FileTests;
 using static Devolutions.IronSmb.Tests.Client.SessionTests;
@@ -15,6 +18,55 @@ public abstract class HostileTests
     {
         private protected override Task<TestServer> StartAsync(ServerSetup? setup = null) =>
             Task.FromResult<TestServer>(LocalServer.Start(setup));
+
+        // [MS-SMB2] 3.3.6.3: connections on which nobody logs in end, wherever they stopped; the others stay.
+        [Fact]
+        public async Task ConnectionsWithoutALoginEnd()
+        {
+            await using var server = LocalServer.Start(
+                customize: options => options with { LoginTimeout = TimeSpan.FromSeconds(3) });
+            using var loggedIn = await RawClient.AuthenticateAsync(server);
+            using var silent = await RawClient.OpenAsync(server);
+            using var halfWay = await RawClient.ConnectAsync(server);
+            Assert.Equal(1, await halfWay.StartSessionsAsync(1));
+            await silent.ExpectEndAsync();
+            await halfWay.ExpectEndAsync();
+            Assert.Equal(NtStatus.Success, await loggedIn.RequestAsync(loggedIn.NextHeader(), new EchoRequest()));
+        }
+
+        // A client that does not read the NEGOTIATE response.
+        [Fact]
+        public async Task ConnectionsThatAreNotReadEndToo()
+        {
+            await using var server = LocalServer.Start();
+            var (client, stream) = DuplexStream.CreatePair(16);
+            using var smb = new SmbServer(new SmbServerOptions
+            {
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+                LoginTimeout = TimeSpan.FromSeconds(1),
+            });
+            var serving = smb.ServeAsync(stream);
+            var negotiator = new Negotiator(server.Options, "localhost");
+            await SmbTransport.WriteFrameAsync(client, negotiator.Request.EncodeRequest(new Header { Credits = 1 }));
+            await serving.WaitAsync(TestServer.Patience);
+        }
+
+        // On Linux, an accept tells what the network had to say of the connection it was to return.
+        [Fact]
+        public void ErrorsOfOneConnectionDoNotStopTheListener()
+        {
+            foreach (var error in new[]
+            {
+                SocketError.ConnectionReset, SocketError.NetworkDown, SocketError.HostUnreachable,
+                SocketError.AccessDenied, SocketError.TooManyOpenSockets, SocketError.TimedOut,
+            })
+            {
+                Assert.False(SmbServer.IsOfListener(error), $"{error}");
+            }
+
+            Assert.True(SmbServer.IsOfListener(SocketError.OperationAborted));
+            Assert.True(SmbServer.IsOfListener(SocketError.NotSocket));
+        }
 
         // [MS-SMB2] 3.3.5.18: no directory listing larger than MaxTransactSize.
         [Fact]
@@ -296,6 +348,27 @@ public abstract class HostileTests
         relay.OnResponse = Forger.AddOneByte;
         await Assert.ThrowsAsync<SmbProtocolException>(() => file.WriteAsync(0, "data"u8.ToArray()));
         await Assert.ThrowsAsync<SmbProtocolException>(() => file.ReadBlockAsync(0, 4));
+    }
+
+    // Nor can it return more than the client has room for.
+    [SkippableFact]
+    public async Task OutputsBeyondTheRequestAreRefused()
+    {
+        await using var server = await StartAsync();
+        var relay = new RelayConnector();
+        var tree = await server.ConnectTreeAsync(o => o with { Connector = relay, AlwaysSign = false });
+        await using var file = await tree.OpenAsync("output.txt", ReadWrite);
+        await using var directory = await tree.OpenAsync(
+            "", SmbOpenOptions.Read with { Options = CreateOptions.DirectoryFile });
+        relay.OnResponse = Forger.LengthenOutputs;
+        await Assert.ThrowsAsync<SmbProtocolException>(() => file.GetMetadataAsync());
+        await Assert.ThrowsAsync<SmbProtocolException>(() => tree.Session.GetNetworkInterfacesAsync());
+        await Assert.ThrowsAsync<SmbProtocolException>(() => FileTests.ToListAsync(directory.ListAsync()));
+        var changes = directory.WaitForChangesAsync(CompletionFilter.FileName, false);
+        await Task.Delay(100);
+        await File.WriteAllBytesAsync(server.PathOf("new.txt"), new byte[1]);
+        await using var other = await tree.OpenAsync("another.txt", ReadWrite);
+        await Assert.ThrowsAsync<SmbProtocolException>(() => changes.WaitAsync(TestServer.Patience));
     }
 
     // Nothing signs the guest flag of a SESSION_SETUP response: it is no reason to go on in clear.

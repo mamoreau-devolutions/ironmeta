@@ -124,6 +124,32 @@ public class RelayTests
     }
 
     /// <summary>
+    /// The relay does not hold any amount of requests that the server leaves unanswered; those answered cost nothing.
+    /// </summary>
+    [Fact]
+    public void RequestsWithoutAnAnswerAreLimited()
+    {
+        static Header Echo(ulong messageId) => new(Command.Echo) { MessageId = messageId };
+        var relay = new SmbRelay(new SmbPolicy()) { MaxPending = 10 * 1024 };
+        ulong id = 0;
+        for (; id < 100; id++)
+        {
+            Assert.NotNull(relay.FromClient(new EchoRequest().EncodeRequest(Echo(id))));
+            relay.FromServer(new ResponseMessage(
+                Echo(id) with { Flags = HeaderFlags.ServerToRedir }, new EchoResponse()).Encode());
+        }
+
+        Assert.Throws<WireFormatException>(() =>
+        {
+            for (; id < 200; id++)
+            {
+                relay.FromClient(new EchoRequest().EncodeRequest(Echo(id)));
+            }
+        });
+        Assert.Equal(109u, id);
+    }
+
+    /// <summary>
     /// The relay forgets a handle opened and closed in one compound, where the CLOSE does not name it, and those of a
     /// tree the client disconnects.
     /// </summary>

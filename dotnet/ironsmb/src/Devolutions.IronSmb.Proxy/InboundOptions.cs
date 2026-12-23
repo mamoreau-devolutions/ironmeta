@@ -78,4 +78,10 @@ public sealed record InboundOptions
     /// The largest read, write and transaction offered (2.1 and later), at most what the session to the server takes.
     /// </summary>
     public int MaxIOSize { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// How long a client may take to log in, 45 seconds by default as on Windows: a connection on which nobody has by
+    /// then is closed ([MS-SMB2] 3.3.6.3). <see cref="Timeout.InfiniteTimeSpan"/> for no limit.
+    /// </summary>
+    public TimeSpan LoginTimeout { get; init; } = TimeSpan.FromSeconds(45);
 }

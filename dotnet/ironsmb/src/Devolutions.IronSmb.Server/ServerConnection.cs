@@ -136,6 +136,9 @@ internal sealed partial class ServerConnection
     private readonly CancellationTokenSource _closing;
     private ulong _nextAsyncId = 1;
 
+    /// <summary>Somebody authenticated on this connection. Under the gate.</summary>
+    private bool _isLoggedIn;
+
     public ServerConnection(
         ServerState state,
         Stream stream,
@@ -161,6 +164,13 @@ internal sealed partial class ServerConnection
 
         // Reading on its own never leaves a frame half read.
         var frames = Channel.CreateBounded<byte[]>(4);
+
+        // Whatever the connection is doing: a client that does not read holds up the writes.
+        using var login = new Timer(
+            static state => ((ServerConnection)state!).EndWithoutLogin(),
+            this,
+            _options.LoginTimeout,
+            Timeout.InfiniteTimeSpan);
         var reading = ReadFramesAsync(frames.Writer);
         try
         {
@@ -188,6 +198,17 @@ internal sealed partial class ServerConnection
         if (_state.Connections.Contains(this))
         {
             _ = _closing.CancelAsync();
+        }
+    }
+
+    private void EndWithoutLogin()
+    {
+        lock (_state.Gate)
+        {
+            if (!_isLoggedIn)
+            {
+                Close();
+            }
         }
     }
 

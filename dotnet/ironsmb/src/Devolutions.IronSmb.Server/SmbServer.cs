@@ -165,19 +165,24 @@ public sealed partial class SmbServer : IDisposable
             {
                 return await listener.AcceptSocketAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (SocketException e) when (e.SocketErrorCode
-                is SocketError.ConnectionAborted or SocketError.ConnectionReset or SocketError.Interrupted
-                or SocketError.WouldBlock)
+            catch (SocketException e) when (!IsOfListener(e.SocketErrorCode))
             {
-            }
-            catch (SocketException e) when (e.SocketErrorCode
-                is SocketError.TooManyOpenSockets or SocketError.NoBufferSpaceAvailable)
-            {
-                // Some connection has to end first.
-                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                if (e.SocketErrorCode is not (SocketError.ConnectionAborted or SocketError.ConnectionReset))
+                {
+                    // Out of sockets or memory: some connection has to end first.
+                    await Task.Delay(50, cancellationToken).ConfigureAwait(false);
+                }
             }
         }
     }
+
+    /// <summary>
+    /// Whether an error of an accept is one of the listener, which stopped or never listened. The others concern one
+    /// connection: on Linux, whatever its network had to say, unreachable hosts and refusals of a firewall included.
+    /// </summary>
+    internal static bool IsOfListener(SocketError error) => error
+        is SocketError.OperationAborted or SocketError.Shutdown or SocketError.NotSocket or SocketError.InvalidArgument
+        or SocketError.Fault or SocketError.NotInitialized or SocketError.OperationNotSupported;
 
     private async Task ServeAsync(Socket client, CancellationToken cancellationToken)
     {

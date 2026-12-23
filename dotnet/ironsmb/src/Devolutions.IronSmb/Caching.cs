@@ -128,6 +128,18 @@ internal sealed class BreakRegistry
     private readonly Queue<(long Received, ResponseBody Notice)> _earlyBreaks = new();
     private readonly List<BreakSubscription> _subscriptions = [];
 
+    /// <summary>How many opens hold an oplock or a lease.</summary>
+    public int OpenCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _opens.Count;
+            }
+        }
+    }
+
     public BreakSubscription Subscribe()
     {
         var subscription = new BreakSubscription(this);

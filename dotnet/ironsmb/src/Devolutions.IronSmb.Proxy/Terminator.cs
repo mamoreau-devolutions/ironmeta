@@ -73,6 +73,9 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
     private ulong _nextSessionId = 0x0000_1000_0000_0041;
     private ulong _nextAsyncId = 1;
 
+    /// <summary>Whether somebody has logged in, since the start.</summary>
+    public bool HasLoggedIn { get; private set; }
+
     /// <summary>Handles a frame of the client. One frame at a time.</summary>
     /// <exception cref="WireFormatException">The connection has to end.</exception>
     public async ValueTask<List<ClientEvent>> ReceiveAsync(byte[] frame, CancellationToken cancellationToken)
@@ -596,6 +599,7 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
             negotiated.Dialect, sessionKey, session.Preauth, negotiated.Cipher, negotiated.Signing);
         CryptographicOperations.ZeroMemory(sessionKey);
         session.User = identity.User;
+        HasLoggedIn = true;
         session.SigningRequired =
             options.RequireSigning || (setup.SecurityMode & SecurityMode.SigningRequired) != 0;
         session.EncryptData = options.EncryptSessions;
