@@ -148,7 +148,7 @@ public class PolicyBypassTests
             Assert.Equal(25, (await direct.QueryAsync(HiddenFrom).ToListAsync()).Count);
         }
 
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port), Policy);
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host), Policy);
         await using var client = await WmiClient.ConnectAsync(proxy.Client(host.Port));
         var error = await Assert.ThrowsAsync<RpcException>(async () => await client.QueryAsync(HiddenFrom).ToListAsync());
         Assert.Equal(RpcStatus.ErrorAccessDenied, error.Status);

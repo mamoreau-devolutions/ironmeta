@@ -25,7 +25,7 @@ public class WmiDcomProxyTests
     public async Task InjectsCredentials()
     {
         await using var host = new DcomHost();
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port));
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host));
         await using (var client = await WmiClient.ConnectAsync(proxy.Client(host.Port) with { BatchSize = 7 }))
         {
             Assert.Equal(25, (await client.QueryAsync("SELECT * FROM Win32_Process").ToListAsync()).Count);
@@ -65,7 +65,7 @@ public class WmiDcomProxyTests
     public async Task ReadsOnly()
     {
         await using var host = new DcomHost();
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port), new ReadOnlyPolicy());
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host), new ReadOnlyPolicy());
         await using var client = await WmiClient.ConnectAsync(proxy.Client(host.Port));
         var process = (await client.GetClassAsync("Win32_Process")).SpawnInstance();
         process.Set("Handle", new CimValue.String("77"));
@@ -90,7 +90,7 @@ public class WmiDcomProxyTests
     {
         await using var host = new DcomHost();
         host.Repository.SetKeys(DcomHost.Namespace, "Win32_Share", "Name");
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port), new DeniedClassesPolicy("win32_share"));
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host), new DeniedClassesPolicy("win32_share"));
         await using var client = await WmiClient.ConnectAsync(proxy.Client(host.Port));
         await DeniedAsync(async () => await client.QueryAsync("SELECT * FROM Win32_Share").ToListAsync());
         await DeniedAsync(async () => await client.EnumerateAsync("WIN32_SHARE").ToListAsync());
@@ -110,7 +110,7 @@ public class WmiDcomProxyTests
     public async Task ClientsMustAuthenticate()
     {
         await using var host = new DcomHost();
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port));
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host));
         var error = await Assert.ThrowsAsync<SecurityContextException>(() => WmiClient.ConnectAsync(
             proxy.Client(host.Port) with { Credential = new("bob", "wrong", "TEST") }));
         Assert.Equal(SecurityError.LogonDenied, error.Error);
@@ -136,7 +136,7 @@ public class WmiDcomProxyTests
     public async Task OnlyWmiGoesThrough()
     {
         await using var host = new DcomHost();
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port));
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host));
         await using var dcom = Dcom(proxy, host.Port, AuthLevel.PacketIntegrity);
         await DeniedAsync(() => dcom.ActivateAsync(Guid.NewGuid(), WmiId.IidWbemLevel1Login));
         await using var login = await dcom.ActivateAsync(WmiId.ClsidWbemLevel1Login, WmiId.IidWbemLevel1Login);
@@ -158,7 +158,7 @@ public class WmiDcomProxyTests
     public async Task UpstreamFailures()
     {
         await using var host = new DcomHost();
-        await using (var refused = new DcomProxyHost(DcomProxyHost.To(host.Port, "wrong upstream")))
+        await using (var refused = new DcomProxyHost(DcomProxyHost.To(host, "wrong upstream")))
         {
             // The server refuses NTLM at the first call: the client gets its fault.
             var error = await Assert.ThrowsAsync<SecurityContextException>(
@@ -175,7 +175,7 @@ public class WmiDcomProxyTests
             Assert.Equal(RpcStatus.RpcSServerUnavailable, error.Status);
         }
 
-        Assert.DoesNotContain(TestServer.Password, $"{DcomProxyHost.To(host.Port)}", StringComparison.Ordinal);
+        Assert.DoesNotContain(TestServer.Password, $"{DcomProxyHost.To(host)}", StringComparison.Ordinal);
     }
 
     /// <summary>Over sockets, with a listener for each port of the server.</summary>
@@ -183,10 +183,15 @@ public class WmiDcomProxyTests
     public async Task Listens()
     {
         await using var host = new DcomHost();
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port), new ReadOnlyPolicy());
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host), new ReadOnlyPolicy());
         var address = proxy.Listen(host.Port);
         host.Server.SetEndpoint(address, host.Port);
-        await using var client = await WmiClient.ConnectAsync(host.Client with { Host = address, Credential = DcomProxyHost.Bob });
+        await using var client = await WmiClient.ConnectAsync(host.Client with
+        {
+            Host = address,
+            Credential = DcomProxyHost.Bob,
+            Connector = TcpStreamConnector.Instance,
+        });
         Assert.Equal(25, (await client.QueryAsync("SELECT * FROM Win32_Process").ToListAsync()).Count);
         await DeniedAsync(() => client.DeleteAsync("Win32_Process.Handle=\"1000\""));
         Assert.Empty(proxy.Failures);

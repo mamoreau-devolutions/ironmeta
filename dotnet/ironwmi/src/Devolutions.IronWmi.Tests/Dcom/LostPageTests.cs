@@ -25,7 +25,8 @@ public class LostPageTests
         }
 
         await using var host = new DcomHost(repository);
-        await using var client = await WmiClient.ConnectAsync(host.Client with { BatchSize = 200 });
+        await using var client = await WmiClient.ConnectAsync(
+            host.Client with { BatchSize = 200, RequestTimeout = TimeSpan.FromMinutes(5) });
         await using var results = await client.OpenQueryAsync("SELECT * FROM A");
         Assert.True(results.IsSmart);
         await Assert.ThrowsAnyAsync<WireFormatException>(() => results.NextPageAsync());

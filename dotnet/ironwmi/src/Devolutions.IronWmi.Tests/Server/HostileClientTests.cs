@@ -50,14 +50,16 @@ public class HostileClientTests
     {
         const int Size = 1024 * 1024;
         var service = new ScriptedService((_, _) => Task.FromResult(new string('x', Size)));
-        var (stream, _) = Connect(service, TimeSpan.FromSeconds(2));
+        var (stream, _) = Connect(service, TimeSpan.FromSeconds(8));
         await using var client = new RawClient(stream);
         await client.SendAsync("one"u8.ToArray(), RawClient.Basic("alice", TestServer.Password), RawClient.Soap);
+
+        // At least 32 reads: longer than the limit in all, and much shorter each.
         var buffer = new byte[32 * 1024];
         var total = 0;
         while (total < Size)
         {
-            await Task.Delay(100);
+            await Task.Delay(300);
             var count = await stream.ReadAsync(buffer);
             Assert.NotEqual(0, count);
             total += count;

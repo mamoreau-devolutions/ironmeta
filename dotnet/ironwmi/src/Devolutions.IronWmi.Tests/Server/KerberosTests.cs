@@ -10,7 +10,8 @@ using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Server;
 
-/// <summary>Kerberos clients of the WinRM server and proxy, with the tickets of a KDC on this machine.</summary>
+/// <summary>Kerberos clients of the WinRM server and proxy, with the tickets of a KDC in memory.</summary>
+[Collection(NativeHttpTests.Name)]
 public class KerberosTests
 {
     private const string Query = "SELECT * FROM Win32_OperatingSystem";
@@ -40,7 +41,7 @@ public class KerberosTests
         {
             Authentication = authentication,
             Credential = TestKdc.Client,
-            KdcUrl = kdc.Url,
+            KdcUrl = kdc.MemoryUrl,
             TlsOptions = new WinRmTlsOptions { TrustServerCertificate = true },
         };
 

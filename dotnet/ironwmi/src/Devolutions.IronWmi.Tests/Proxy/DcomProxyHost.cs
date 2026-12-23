@@ -73,14 +73,19 @@ internal sealed class DcomProxyHost : IStreamConnector, IAsyncDisposable
     public ConcurrentQueue<int> Ports { get; } = [];
 
     /// <summary>A test server, with its own account.</summary>
-    public static DcomUpstream To(int port, string password = TestServer.Password) => new(
+    public static DcomUpstream To(DcomHost host, string password = TestServer.Password) => To(host.Port, host, password);
+
+    /// <summary>A test server of another process.</summary>
+    public static DcomUpstream To(int port) => To(port, TcpStreamConnector.Instance, TestServer.Password);
+
+    private static DcomUpstream To(int port, IStreamConnector connector, string password) => new(
         "127.0.0.1",
         new RpcConnectionOptions
         {
             Credential = new("alice", password, "TEST"),
             Package = SecurityPackage.Ntlm,
             TargetName = "host/testserver",
-            Connector = new Redirect(port),
+            Connector = new Redirect(port, connector),
         });
 
     /// <summary>For a client that goes through the proxy.</summary>
@@ -145,11 +150,11 @@ internal sealed class DcomProxyHost : IStreamConnector, IAsyncDisposable
     }
 
     /// <summary>Checks the port that the proxy goes to.</summary>
-    private sealed class Redirect(int expected) : IStreamConnector
+    private sealed class Redirect(int expected, IStreamConnector connector) : IStreamConnector
     {
         public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default) =>
             port == expected
-                ? TcpStreamConnector.Instance.ConnectAsync(host, port, cancellationToken)
+                ? connector.ConnectAsync(host, port, cancellationToken)
                 : throw new IOException($"the proxy connects to port {port}");
     }
 }

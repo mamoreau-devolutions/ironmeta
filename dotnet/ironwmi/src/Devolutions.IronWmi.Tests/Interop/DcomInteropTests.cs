@@ -154,7 +154,7 @@ public class DcomInteropTests
     {
         Setting("IRONWMI_TEST_RUST_CLI");
         await using var host = new DcomHost(CreateRepository());
-        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host.Port), new DeniedClassesPolicy("Win32_Share"));
+        await using var proxy = new DcomProxyHost(DcomProxyHost.To(host), new DeniedClassesPolicy("Win32_Share"));
         var address = $"{proxy.Listen(host.Port)}:{host.Port}";
         host.Server.SetEndpoint("127.0.0.2", host.Port);
         await CommandsAsync(address, DcomProxyHost.Bob, host.Repository);

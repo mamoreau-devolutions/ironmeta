@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronMsrpc;
 using Devolutions.IronMsrpc.Dcom;
@@ -7,11 +9,12 @@ using Devolutions.IronMsrpc.Pdu;
 using Devolutions.IronMsrpc.Server;
 using Devolutions.IronWmi.Server;
 using Devolutions.IronWmi.WsCim;
+using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Server;
 
 /// <summary>A <see cref="WmiDcomServer"/> on a free port of the loopback interface, for the account of the Rust server.</summary>
-internal sealed class DcomHost : IAsyncDisposable
+internal sealed class DcomHost : IStreamConnector, IAsyncDisposable
 {
     public const string Namespace = "root\\cimv2";
 
@@ -49,6 +52,7 @@ internal sealed class DcomHost : IAsyncDisposable
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _running;
+    private readonly ConcurrentBag<Task> _connections = [];
 
     /// <param name="repository">The data; <see cref="CreateRepository"/> by default.</param>
     /// <param name="maxObjects">The objects that clients may have.</param>
@@ -83,7 +87,7 @@ internal sealed class DcomHost : IAsyncDisposable
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-    /// <summary>For a client of this server.</summary>
+    /// <summary>For a client of this server, which connects in memory.</summary>
     public WmiClientOptions Client => new()
     {
         ServerName = "testserver",
@@ -91,9 +95,30 @@ internal sealed class DcomHost : IAsyncDisposable
         ResolverPort = Port,
         Authentication = SecurityPackage.Ntlm,
         Credential = Account,
+        Connector = this,
     };
 
-    /// <summary>A client of the objects themselves.</summary>
+    public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+    {
+        Assert.Equal(("127.0.0.1", Port), (host, port));
+        var (client, server) = Duplex.Create();
+        _connections.Add(ServeAsync(server));
+        return ValueTask.FromResult(new ConnectedStream(client));
+    }
+
+    private async Task ServeAsync(Stream stream)
+    {
+        try
+        {
+            await Server.ServeAsync(new StreamTransport(stream), _stop.Token);
+        }
+        catch (Exception)
+        {
+            // As over TCP: a client that fails ends its own connection only.
+        }
+    }
+
+    /// <summary>A client of the objects themselves, over TCP.</summary>
     public DcomClient CreateDcom() => new(
         "127.0.0.1",
         new RpcConnectionOptions { Credential = Account, Package = SecurityPackage.Ntlm, TargetName = "host/testserver" },
@@ -134,7 +159,7 @@ internal sealed class DcomHost : IAsyncDisposable
         await _stop.CancelAsync();
         try
         {
-            await _running.WaitAsync(TimeSpan.FromMinutes(1));
+            await Task.WhenAll([_running, .. _connections]).WaitAsync(TimeSpan.FromMinutes(1));
         }
         catch (OperationCanceledException)
         {

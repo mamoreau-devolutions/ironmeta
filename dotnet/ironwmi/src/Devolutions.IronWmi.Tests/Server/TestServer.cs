@@ -1,20 +1,26 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronWmi.WinRm;
 using Devolutions.IronWmi.WinRm.Server;
+using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Server;
 
-/// <summary>A <see cref="WinRmServer"/> on a free port of the loopback interface.</summary>
-internal sealed class TestServer : IAsyncDisposable
+/// <summary>
+/// A <see cref="WinRmServer"/> on a free port of the loopback interface, for the clients of other processes and
+/// <see cref="ConnectAsync()"/>. Those of <see cref="Client"/> connect in memory.
+/// </summary>
+internal sealed class TestServer : IStreamConnector, IAsyncDisposable
 {
     public const string Password = "s3cret!";
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _running;
+    private readonly ConcurrentBag<Task> _connections = [];
 
     public TestServer(IWinRmService service, WinRmServerOptions? options = null)
     {
@@ -48,7 +54,29 @@ internal sealed class TestServer : IAsyncDisposable
         Authentication = WinRmAuthentication.Ntlm,
         Credential = new NetworkCredential(user, password, domain),
         SecurityContextFactory = SspiSecurityContextFactory.Instance,
+        Connector = this,
     };
+
+    public ValueTask<ConnectedStream> ConnectAsync(string host, int port, CancellationToken cancellationToken = default)
+    {
+        Assert.Equal(("127.0.0.1", Port), (host, port));
+        var (client, server) = Duplex.Create();
+        _connections.Add(ServeAsync(server));
+        return ValueTask.FromResult(new ConnectedStream(client));
+    }
+
+    private async Task ServeAsync(Stream stream)
+    {
+        try
+        {
+            var tls = UsesTls ? WinRmServerTls.Accept : WinRmServerTls.None;
+            await Server.ServeAsync(stream, tls, cancellationToken: _stop.Token);
+        }
+        catch (Exception)
+        {
+            // As over TCP: a client that fails ends its own connection only.
+        }
+    }
 
     public async Task<Stream> ConnectAsync()
     {
@@ -62,7 +90,7 @@ internal sealed class TestServer : IAsyncDisposable
         await _stop.CancelAsync();
         try
         {
-            await _running.WaitAsync(TimeSpan.FromMinutes(1));
+            await Task.WhenAll([_running, .. _connections]).WaitAsync(TimeSpan.FromMinutes(1));
         }
         catch (OperationCanceledException)
         {

@@ -11,7 +11,8 @@ using Xunit;
 
 namespace Devolutions.IronWmi.Tests.Server;
 
-/// <summary>Kerberos clients of the DCOM server and proxy, with the tickets of a KDC on this machine.</summary>
+/// <summary>Kerberos clients of the DCOM server and proxy, with the tickets of a KDC in memory.</summary>
+[Collection(NativeHttpTests.Name)]
 public class DcomKerberosTests
 {
     private const string Query = "SELECT * FROM Win32_Process";
@@ -33,7 +34,7 @@ public class DcomKerberosTests
         {
             Authentication = package,
             Credential = TestKdc.Client,
-            KdcUrl = kdc.Url,
+            KdcUrl = kdc.MemoryUrl,
         };
 
     [Theory]
@@ -74,7 +75,7 @@ public class DcomKerberosTests
     {
         await using var kdc = new TestKdc { Service = Key };
         await using var host = isKerberosUpstream ? new DcomHost(kerberosKey: Key, account: Account) : new DcomHost();
-        var upstream = DcomProxyHost.To(host.Port);
+        var upstream = DcomProxyHost.To(host);
         if (isKerberosUpstream)
         {
             upstream = upstream with
@@ -83,7 +84,7 @@ public class DcomKerberosTests
                 {
                     Package = SecurityPackage.Kerberos,
                     Credential = TestKdc.Client,
-                    KdcUrl = kdc.Url,
+                    KdcUrl = kdc.MemoryUrl,
                 },
             };
         }
@@ -107,7 +108,7 @@ public class DcomKerberosTests
     {
         await using var kdc = new TestKdc { Service = Key };
         await using var host = new DcomHost();
-        var upstream = DcomProxyHost.To(host.Port);
+        var upstream = DcomProxyHost.To(host);
         await using var proxy = new DcomProxyHost(
             (_, _) => ValueTask.FromResult<DcomUpstream?>(upstream),
             kerberosKey: Key,
