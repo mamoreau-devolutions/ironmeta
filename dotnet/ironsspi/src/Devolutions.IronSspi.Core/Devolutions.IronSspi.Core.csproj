@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <RootNamespace>Devolutions.IronSspi</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <Description>Windows authentication in managed code only: the messages and the exchanges of NTLM and SPNEGO, for clients and servers, without I/O.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Core\Devolutions.IronMeta.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSspi.Tests" />
+  </ItemGroup>
+
+</Project>

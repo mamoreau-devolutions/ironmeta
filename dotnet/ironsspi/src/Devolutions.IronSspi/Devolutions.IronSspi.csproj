@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <Description>Windows authentication in managed code only, as the security contexts of the ironmeta protocol libraries.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.IronSspi.Core\Devolutions.IronSspi.Core.csproj" />
+  </ItemGroup>
+
+</Project>
