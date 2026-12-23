@@ -29,6 +29,12 @@ public sealed class SmbRelay
     private readonly Dictionary<ulong, Pending> _pending = [];
     private long _pendingSize;
 
+    /// <summary>The client sent something that cannot be read: no telling whether it is answered.</summary>
+    private bool _isOpaque;
+
+    /// <summary>An SMB1 NEGOTIATE went to the server, which has said nothing since.</summary>
+    private bool _isNegotiating;
+
     public SmbRelay(IRequestFilter filter)
     {
         ArgumentNullException.ThrowIfNull(filter);
@@ -40,6 +46,9 @@ public sealed class SmbRelay
     /// grants, of 64 KiB each.
     /// </summary>
     internal long MaxPending { get; init; } = 8192 * 65536;
+
+    /// <summary>The server answered every request, as far as the relay can tell: nothing more is due to the client.</summary>
+    internal bool IsAnswered => _pending.Count == 0 && !_isOpaque && !_isNegotiating;
 
     /// <summary>
     /// What to send the server for a frame of the client (each without its transport header); null to close both
@@ -60,8 +69,10 @@ public sealed class SmbRelay
 
             // It may open an SMB2 connection ([MS-SMB2] 3.3.5.3).
             case FrameKind.Smb1 when frame.Length > 4 && frame[4] == Smb1Negotiate:
+                _isNegotiating = true;
                 return frame;
             default:
+                _isOpaque = true;
                 var encrypted = kind == FrameKind.Transform;
                 var opaque = new OpaqueFrame(
                     encrypted, encrypted ? EncryptionKey.TransformSessionId(frame) : null);
@@ -73,6 +84,7 @@ public sealed class SmbRelay
     /// <exception cref="WireFormatException">The server broke the protocol.</exception>
     public byte[] FromServer(byte[] frame)
     {
+        _isNegotiating = false;
         byte[] plain;
         switch (FrameKinds.Detect(frame))
         {

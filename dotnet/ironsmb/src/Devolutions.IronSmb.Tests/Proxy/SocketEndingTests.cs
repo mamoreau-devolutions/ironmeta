@@ -110,6 +110,33 @@ public class SocketEndingTests
     }
 
     /// <summary>
+    /// A client that leaves gets its last answer, after which the relay does not wait for the server to close the connection.
+    /// </summary>
+    [Fact]
+    public async Task TheRelayEndsWithTheLastAnswer()
+    {
+        await using var client = await PairAsync(Transport.Tcp);
+        await using var server = await PairAsync(Transport.Tcp);
+        var relaying = SmbProxy.RelayAsync(client.Far, server.Near, new SmbPolicy { AllowAnyShare = true });
+        var request = new Header(Command.Echo) { CreditCharge = 1, Credits = 1, MessageId = 1 };
+        await SmbTransport.WriteFrameAsync(client.Near, new EchoRequest().EncodeRequest(request));
+        await EndWritingAsync(client.Near);
+        Assert.NotNull(await SmbTransport.ReadFrameAsync(server.Far));
+        Assert.Null(await SmbTransport.ReadFrameAsync(server.Far));
+        await Task.Delay(100);
+        Assert.False(relaying.IsCompleted, "the server did not answer yet");
+
+        var clock = Stopwatch.StartNew();
+        await SmbTransport.WriteFrameAsync(
+            server.Far, new ResponseMessage(request with { Credits = 1 }, new EchoResponse()).Encode());
+        Assert.NotNull(await SmbTransport.ReadFrameAsync(client.Near));
+        Assert.Null(await SmbTransport.ReadFrameAsync(client.Near));
+        await client.Near.DisposeAsync();
+        await relaying.WaitAsync(TestServer.Patience);
+        Assert.InRange(clock.Elapsed, TimeSpan.Zero, SmbEnding.Patience - TimeSpan.FromMilliseconds(500));
+    }
+
+    /// <summary>
     /// A client that takes longer for its answers than a peer may do nothing, but goes on reading.
     /// </summary>
     [Fact]

@@ -31,13 +31,18 @@ public static class SmbProxy
         var relay = new SmbRelay(filter);
         var gate = new object();
         using var ending = new SmbEnding(cancellationToken);
+
+        // Canceled once the server has nothing more to say, whether it closes the connection or not.
+        using var answered = CancellationTokenSource.CreateLinkedTokenSource(ending.Token);
+        var hasClientLeft = false;
         await using (client.ConfigureAwait(false))
         await using (server.ConfigureAwait(false))
         {
             // Each direction on its own: a side that does not read holds up nothing but what it is sent.
-            var requests = PumpAsync(client, server, relay.FromClient);
-            var responses = PumpAsync(server, client, relay.FromServer);
-            var ended = Task.WhenAll(EndAsync(requests, client, server), EndAsync(responses, server, client));
+            var requests = PumpAsync(client, server, relay.FromClient, ending.Token);
+            var responses = PumpAsync(server, client, relay.FromServer, answered.Token);
+            var ended = Task.WhenAll(
+                EndRequestsAsync(requests), EndAsync(responses, server, client, answered.Token));
             var first = await Task.WhenAny(requests, responses).ConfigureAwait(false);
             ending.Begin();
             await ended.ConfigureAwait(false);
@@ -45,15 +50,42 @@ public static class SmbProxy
             await first.ConfigureAwait(false);
         }
 
+        async Task EndRequestsAsync(Task pumping)
+        {
+            await pumping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            lock (gate)
+            {
+                hasClientLeft = true;
+            }
+
+            await EndIfAnsweredAsync().ConfigureAwait(false);
+            await EndAsync(pumping, client, server, ending.Token).ConfigureAwait(false);
+        }
+
+        // An answer that is being written still gets to the client: only the reading ends.
+        async Task EndIfAnsweredAsync()
+        {
+            bool isOver;
+            lock (gate)
+            {
+                isOver = hasClientLeft && relay.IsAnswered;
+            }
+
+            if (isOver)
+            {
+                await answered.CancelAsync().ConfigureAwait(false);
+            }
+        }
+
         // Ends one direction: tells the side it goes to, which may have answers to give, and hears out the one it comes from.
-        async Task EndAsync(Task pumping, Stream from, Stream to)
+        async Task EndAsync(Task pumping, Stream from, Stream to, CancellationToken reading)
         {
             await pumping.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             try
             {
                 if (await SmbTransport.EndWritingAsync(to, ending.Token).ConfigureAwait(false))
                 {
-                    await SmbTransport.DrainAsync(from, ending, ending.Token).ConfigureAwait(false);
+                    await SmbTransport.DrainAsync(from, ending, reading).ConfigureAwait(false);
                 }
                 else
                 {
@@ -66,9 +98,10 @@ public static class SmbProxy
             }
         }
 
-        async Task PumpAsync(Stream from, Stream to, Func<byte[], byte[]?> step)
+        async Task PumpAsync(
+            Stream from, Stream to, Func<byte[], byte[]?> step, CancellationToken reading)
         {
-            while (await ReadFrameAsync(from, ending, ending.Token).ConfigureAwait(false) is { } frame)
+            while (await ReadFrameAsync(from, ending, reading).ConfigureAwait(false) is { } frame)
             {
                 byte[]? forwarded;
                 lock (gate)
@@ -81,6 +114,8 @@ public static class SmbProxy
                 {
                     return;
                 }
+
+                await EndIfAnsweredAsync().ConfigureAwait(false);
             }
         }
     }
