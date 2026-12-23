@@ -1641,8 +1641,10 @@ version = "0.1.0"
 dependencies = [
  "ironmsrpc-connector",
  "ironmsrpc-core",
+ "ironmsrpc-lsa",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
+ "ironmsrpc-proxy",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
  "tokio",

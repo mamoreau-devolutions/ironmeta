@@ -44,6 +44,24 @@ impl RpcSid {
         }
     }
 
+    /// Reads a SID in its binary form, at the start of `bytes`. `None` if there is none, or it is cut.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (&revision, &sub_authority_count) = (bytes.first()?, bytes.get(1)?);
+        let identifier_authority = bytes.get(2..8)?.try_into().ok()?;
+        let parts = bytes.get(8..8 + 4 * usize::from(sub_authority_count))?;
+        Some(Self {
+            revision,
+            sub_authority_count,
+            identifier_authority,
+            sub_authority: parts
+                .as_chunks()
+                .0
+                .iter()
+                .map(|part| u32::from_le_bytes(*part))
+                .collect(),
+        })
+    }
+
     /// This SID with `rid` appended: the SID of an account of a domain.
     #[must_use]
     pub fn with_rid(&self, rid: u32) -> Self {

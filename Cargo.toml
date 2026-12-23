@@ -54,6 +54,7 @@ ironmsrpc-tokio = { path = "ironmsrpc/crates/ironmsrpc-tokio", version = "0.1.0"
 ironmsrpc-server = { path = "ironmsrpc/crates/ironmsrpc-server", version = "0.1.0", default-features = false }
 ironmsrpc-async = { path = "ironmsrpc/crates/ironmsrpc-async", version = "0.1.0" }
 ironmsrpc-proxy = { path = "ironmsrpc/crates/ironmsrpc-proxy", version = "0.1.0", default-features = false }
+ironmsrpc-lsa = { path = "ironmsrpc/crates/ironmsrpc-lsa", version = "0.1.0", default-features = false }
 ironmsrpc-samr = { path = "ironmsrpc/crates/ironmsrpc-samr", version = "0.1.0", default-features = false }
 ironmsrpc-drsr = { path = "ironmsrpc/crates/ironmsrpc-drsr", version = "0.1.0", default-features = false }
 

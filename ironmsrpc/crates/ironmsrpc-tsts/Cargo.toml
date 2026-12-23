@@ -16,21 +16,39 @@ doctest = false
 
 [features]
 default = ["tokio"]
-# `TerminalServicesClient`: the calls on an `ironmsrpc-tokio` connection.
-tokio = ["dep:ironmsrpc-tokio"]
+# `TerminalServicesClient` and the others: the calls on an `ironmsrpc-tokio` connection.
+tokio = ["dep:ironmsrpc-lsa", "dep:ironmsrpc-tokio"]
 
 [dependencies]
 ironmsrpc-core = { workspace = true } # public
+ironmsrpc-lsa = { workspace = true, features = ["tokio"], optional = true }
 ironmsrpc-ndr = { workspace = true } # public
 ironmsrpc-pdu = { workspace = true } # public
 ironmsrpc-tokio = { workspace = true, optional = true } # public
 
 [dev-dependencies]
 ironmsrpc-connector = { workspace = true }
+ironmsrpc-proxy = { workspace = true, features = ["tokio"] }
 ironmsrpc-server = { workspace = true, features = ["tokio"] }
 ironmsrpc-tokio = { workspace = true, features = ["smb"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["io-util", "time", "rt", "rt-multi-thread", "macros"] }
 tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "sessions"
+required-features = ["tokio"]
+
+[[test]]
+name = "live"
+required-features = ["tokio"]
+
+[[test]]
+name = "server"
+required-features = ["tokio"]
+
+[[test]]
+name = "sessions"
+required-features = ["tokio"]
 
 [lints]
 workspace = true

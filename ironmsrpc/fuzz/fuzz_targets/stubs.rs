@@ -1,5 +1,6 @@
 #![no_main]
 use ironmsrpc_ndr::{NdrSyntax, RpcSid};
+use ironmsrpc_tsts::{Information as _, Message as _};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|input: &[u8]| {
@@ -15,7 +16,7 @@ fuzz_target!(|input: &[u8]| {
         u32::MAX >> (options >> 3)
     };
     let sids = [RpcSid::new(5, vec![32, 544]), RpcSid::new(5, vec![18])];
-    match which % 102 {
+    match which % 145 {
         0 => drop(ironmsrpc_drsr::bind_response(syntax, data)),
         1 => drop(ironmsrpc_drsr::unbind_response(syntax, data)),
         2 => drop(ironmsrpc_drsr::crack_names_response(syntax, data)),
@@ -118,6 +119,49 @@ fuzz_target!(|input: &[u8]| {
         99 => drop(ironmsrpc_wkst::get_join_information_response(syntax, data)),
         100 => drop(ironmsrpc_wkst::wksta_transport_enum_response(syntax, data)),
         101 => drop(ironmsrpc_wkst::enumerate_computer_names_response(syntax, data)),
+        102 => drop(ironmsrpc_tsts::GetUserNameResponse::decode(syntax, data)),
+        103 => drop(ironmsrpc_tsts::GetTerminalNameResponse::decode(syntax, data)),
+        104 => drop(ironmsrpc_tsts::GetTimesResponse::decode(syntax, data)),
+        105 => drop(ironmsrpc_tsts::GetSessionCountersResponse::decode(syntax, data)),
+        106 => drop(ironmsrpc_tsts::GetLoggedOnCountResponse::decode(syntax, data)),
+        107 => drop(ironmsrpc_tsts::GetSessionInformationExResponse::decode(syntax, data)),
+        108 => drop(ironmsrpc_tsts::GetActivityIdResponse::decode(syntax, data)),
+        109 => drop(ironmsrpc_tsts::GetEnumResultExResponse::decode(syntax, data)),
+        110 => drop(ironmsrpc_tsts::GetSessionIdsResponse::decode(syntax, data)),
+        111 => drop(ironmsrpc_tsts::GetAllSessionsResponse::decode(syntax, data)),
+        112 => drop(ironmsrpc_tsts::GetAllSessionsExResponse::decode(syntax, data)),
+        113 => drop(ironmsrpc_tsts::WaitAsyncNotificationResponse::decode(syntax, data)),
+        114 => drop(ironmsrpc_tsts::BufferResponse::decode(syntax, data)),
+        115 => drop(ironmsrpc_tsts::GetAllListenersResponse::decode(syntax, data)),
+        116 => drop(ironmsrpc_tsts::GetSessionProtocolLastInputTimeResponse::decode(syntax, data)),
+        117 => drop(ironmsrpc_tsts::GetUserCertificatesResponse::decode(syntax, data)),
+        118 => drop(ironmsrpc_tsts::QuerySessionDataResponse::decode(syntax, data)),
+        119 => drop(ironmsrpc_tsts::GetSessionIpResponse::decode(syntax, data)),
+        120 => drop(ironmsrpc_tsts::Shadow2Response::decode(syntax, data)),
+        121 => drop(ironmsrpc_tsts::WinStationResponse::decode(syntax, data)),
+        122 => drop(ironmsrpc_tsts::WinStationNumberResponse::decode(syntax, data)),
+        123 => drop(ironmsrpc_tsts::WinStationOpenServerResponse::decode(syntax, data)),
+        124 => drop(ironmsrpc_tsts::WinStationEnumerateResponse::decode(syntax, data)),
+        125 => drop(ironmsrpc_tsts::WinStationQueryInformationResponse::decode(syntax, data)),
+        126 => drop(ironmsrpc_tsts::WinStationSetInformationResponse::decode(syntax, data)),
+        127 => drop(ironmsrpc_tsts::WinStationNameFromLogonIdResponse::decode(syntax, data)),
+        128 => drop(ironmsrpc_tsts::WinStationEnumerateProcessesResponse::decode(syntax, data)),
+        129 => drop(ironmsrpc_tsts::WinStationGetAllProcessesResponse::decode(syntax, data)),
+        130 => drop(ironmsrpc_tsts::WinStationGetProcessSidResponse::decode(syntax, data)),
+        131 => drop(ironmsrpc_tsts::WinStationGetTermSrvCountersValueResponse::decode(syntax, data)),
+        132 => drop(ironmsrpc_tsts::WinStationGetLanAdapterNameResponse::decode(syntax, data)),
+        133 => drop(ironmsrpc_tsts::WinStationCloseServerExResponse::decode(syntax, data)),
+        134 => drop(ironmsrpc_tsts::WinStationGetMachinePolicyResponse::decode(syntax, data)),
+        135 => drop(ironmsrpc_tsts::WinStationInformation::from_buffer(data)),
+        136 => drop(ironmsrpc_tsts::WinStationConfig::from_buffer(data)),
+        137 => drop(ironmsrpc_tsts::ClientInformation::from_buffer(data)),
+        138 => drop(ironmsrpc_tsts::WdConfig::from_buffer(data)),
+        139 => drop(ironmsrpc_tsts::PdParams::from_buffer(data)),
+        140 => drop(ironmsrpc_tsts::PdInformation::from_buffer(data)),
+        141 => drop(ironmsrpc_tsts::ClientData::from_buffer(data)),
+        142 => drop(ironmsrpc_tsts::UserToken::from_buffer(data)),
+        143 => drop(ironmsrpc_tsts::WinStationRemoteAddress::from_buffer(data)),
+        144 => drop(ironmsrpc_tsts::SessionId::read_all(data, count)),
         _ => {}
     }
 });

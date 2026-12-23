@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+mod bytes;
+mod information;
+mod messages;
+
 use ironmsrpc_ndr::{ContextHandle, NdrEncoder, NdrSyntax, RpcUnicodeString, WideString};
 
 use crate::{

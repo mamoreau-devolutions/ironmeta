@@ -234,21 +234,6 @@ fn strings(b: &[u8], count: Option<usize>) -> (Vec<String>, usize) {
     (out, at)
 }
 
-/// Parses a binary SID (revision, count, 6-byte authority, sub-authorities).
-fn parse_sid(b: &[u8]) -> Option<RpcSid> {
-    let (&revision, &count) = (b.first()?, b.get(1)?);
-    let authority: [u8; 6] = b.get(2..8)?.try_into().ok()?;
-    let sub_authority = (0..usize::from(count))
-        .map(|i| u32_at(b, 8 + 4 * i).ok())
-        .collect::<Option<Vec<u32>>>()?;
-    Some(RpcSid {
-        revision,
-        sub_authority_count: count,
-        identifier_authority: authority,
-        sub_authority,
-    })
-}
-
 /// Parses one record at the start of `b`.
 pub fn parse_record(b: &[u8]) -> DecodeResult<EventLogRecord> {
     if u32_at(b, 4)? != SIGNATURE {
@@ -274,7 +259,7 @@ pub fn parse_record(b: &[u8]) -> DecodeResult<EventLogRecord> {
     let user_sid = if sid_length == 0 {
         None
     } else {
-        parse_sid(slice(b, u32_at(b, 44)?, sid_length)?)
+        RpcSid::from_bytes(slice(b, u32_at(b, 44)?, sid_length)?)
     };
     let data = slice(b, u32_at(b, 52)?, u32_at(b, 48)?)?.to_vec();
     let mut names = names.into_iter();

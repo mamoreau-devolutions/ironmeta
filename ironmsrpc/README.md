@@ -30,6 +30,10 @@ without replication (`ironmsrpc-drsr`), `dssetup` (`ironmsrpc-dssp`), terminal s
 - Transports: `ncacn_ip_tcp` with the endpoint mapper, `ncacn_np` over SMB named pipes (with [ironsmb]),
   `ncacn_http` ([MS-RPCH])
 - A test server for self-tests, and integration tests against Samba
+- Sign-in as the current Windows user, without a password, on Windows
+- Whole operations over the interfaces that exist: deleting a registry key with its subkeys, restarting a service with
+  those that depend on it, finding accounts by name, clearing event logs, shares with their permissions
+- New interfaces: DNS server management ([MS-DNSP]), and the server side of the group key service ([MS-GKDI])
 
 ## Testing
 
@@ -87,6 +91,7 @@ one. They pass without doing anything unless configured:
 | --- | --- |
 | `IRONMSRPC_TEST_SERVER` | a domain controller's host name or address |
 | `IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` | domain credentials: `DOMAIN\user` for NTLM, `user@REALM` for Kerberos |
+| `IRONMSRPC_TEST_SESSION_CLIENT` | the client computer name of one RDP session that was opened for the tests: `ironmsrpc-tsts` shows messages in it, disconnects it and logs it off |
 | `IRONMSRPC_TEST_KDC`, `IRONMSRPC_TEST_SPN` | `tcp://dc:88` and `host/dc.example.com`: enable the Kerberos and SPNEGO tests (the KDC proxy test of ironmsrpc-tokio defaults them to the server) |
 | `IRONMSRPC_TEST_KDC_PROXY`, `IRONMSRPC_TEST_KDC_PROXY_CA` | a KDC proxy URL (`https://dc.example.com/KdcProxy`) and a file with the root of its certificate: a Kerberos bind through it, trusting only that root |
 | `IRONMSRPC_TEST_SERVICE_SPN`, `IRONMSRPC_TEST_SERVICE_ACCOUNT`, `IRONMSRPC_TEST_SERVICE_PASSWORD` | an SPN registered on a domain account (`account@REALM`, AES256 allowed) and its password: the test server, and the proxy in front of Windows, accept Kerberos for it (with the KDC proxy variables) |
@@ -154,10 +159,10 @@ one. They pass without doing anything unless configured:
 | `ironmsrpc-nrpc` | [MS-NRPC] Netlogon without a secure channel: locate a DC, the site, the domain trusts |
 | `ironmsrpc-even` | [MS-EVEN] `eventlog`: open a classic event log, count and read its records, write events |
 | `ironmsrpc-even6` | [MS-EVEN6] `IEventService`: query and subscribe to the event logs since Windows Vista, their events as XML, channels, publishers and rendered messages |
-| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state; register, enable, run and delete tasks, create folders; a typed task definition |
+| `ironmsrpc-tsch` | [MS-TSCH] `ITaskSchedulerService`: folders, tasks, task XML, last run, state, planned runs; `all_tasks` in one call; register, enable, run and delete tasks, create folders; a typed task definition |
 | `ironmsrpc-drsr` | [MS-DRSR] `drsuapi` without replication: DsBind, name cracking, domain controller information |
 | `ironmsrpc-dssp` | [MS-DSSP] `dssetup`: the domain role of a machine and its domain's names and GUID |
-| `ironmsrpc-tsts` | [MS-TSTS] the sessions of a server, their states, types, users and clients, desktop lock, idle time, log-off, disconnection and messages; its processes and shutdown |
+| `ironmsrpc-tsts` | all of [MS-TSTS]: the sessions of a server, their states, users and clients, notifications, log-off, disconnection and messages, listeners, shadowing, processes and shutdown; `server_sessions` reads the sessions with their clients and processes in one call |
 | `ironmsrpc-rprn` | [MS-RPRN] `winspool`: enumerate printers, drivers and ports, open a printer, read its configuration, list, start and abort jobs |
 | `ironmsrpc-rsp` | [MS-RSP] remote shutdown: shut a computer down, restart it, abort it, over TCP or a named pipe |
 | `ironmsrpc` | meta crate |
@@ -189,5 +194,7 @@ option.
 [MS-RSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rsp/
 [MS-DSSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dssp/
 [MS-TSTS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tsts/
+[MS-DNSP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-dnsp/
+[MS-GKDI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-gkdi/
 [MS-RPRN]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rprn/
 [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
