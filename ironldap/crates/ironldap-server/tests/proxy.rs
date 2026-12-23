@@ -5,6 +5,8 @@
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 mod common;
+#[path = "common/memory.rs"]
+mod memory;
 
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +26,10 @@ use picky::signature::SignatureAlgorithm;
 use picky::x509::certificate::CertificateBuilder;
 use picky::x509::date::UtcDate;
 use picky::x509::name::{DirectoryName, GeneralName, GeneralNames};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::net::TcpListener;
+
+use self::memory::Listener;
 
 const BASE: &str = "DC=example,DC=com";
 const ADMIN: &str = "CN=Admin,DC=example,DC=com";
@@ -63,8 +67,7 @@ fn certificates() -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
     (ca.clone(), vec![leaf.to_der().unwrap(), ca], key.to_pkcs8().unwrap())
 }
 
-/// Starts the test server, with TLS when `tls` is given; returns its plain and LDAPS ports.
-async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
+fn test_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> Server {
     let directory = Directory::new()
         .with_naming_context(BASE, [("objectClass", vec!["domain"])])
         .with_entry(
@@ -93,12 +96,16 @@ async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
     if let Some((chain, key)) = tls {
         server = server.with_tls(chain, key, None).unwrap();
     }
-    let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ports = (plain.local_addr().unwrap().port(), ldaps.local_addr().unwrap().port());
-    let other = server.clone();
-    tokio::spawn(async move { server.listen(plain).await });
-    tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+    server
+}
+
+/// Starts the test server in memory, with TLS when `tls` is given; returns its plain and LDAPS ports.
+async fn start_server(tls: Option<(Vec<Vec<u8>>, Vec<u8>)>) -> (u16, u16) {
+    let server = test_server(tls);
+    let plain = Listener::bind();
+    let ldaps = Listener::bind();
+    let ports = (plain.port(), ldaps.port());
+    serve(server, plain, ldaps);
     ports
 }
 
@@ -131,17 +138,14 @@ fn filter(seen: Seen) -> impl FnMut(Direction, &LdapMessage) -> Verdict + Send +
 
 /// Starts the proxy; returns its port and what its filter sees.
 async fn start_proxy(config: ProxyConfig, ldaps: bool) -> (u16, Seen) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     let seen = Seen::default();
     let config = Arc::new(config);
     let shared = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
-            // A loaded machine fails some connections before they are accepted: the next one is served.
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
+            let stream = listener.accept().await;
             let config = Arc::clone(&config);
             let filter = filter(Arc::clone(&shared));
             tokio::spawn(async move {
@@ -156,6 +160,19 @@ async fn start_proxy(config: ProxyConfig, ldaps: bool) -> (u16, Seen) {
     (port, seen)
 }
 
+/// Serves the connections to two listeners, the second with LDAPS.
+fn serve(server: Server, mut plain: Listener, mut ldaps: Listener) {
+    tokio::spawn(async move {
+        loop {
+            let server = server.clone();
+            tokio::select! {
+                stream = plain.accept() => tokio::spawn(async move { server.serve(stream).await }),
+                stream = ldaps.accept() => tokio::spawn(async move { server.serve_ldaps(stream).await }),
+            };
+        }
+    });
+}
+
 fn simple() -> Auth {
     Auth::Simple {
         name: ADMIN.to_owned(),
@@ -164,10 +181,7 @@ fn simple() -> Auth {
 }
 
 fn client_config(port: u16, tls: TlsMode, ca: Option<&[u8]>, auth: Auth) -> ClientConfig {
-    let mut config = ClientConfig::new("127.0.0.1")
-        .with_port(port)
-        .with_tls(tls)
-        .with_auth(auth);
+    let mut config = memory::client_config(port).with_tls(tls).with_auth(auth);
     config.allow_cleartext_password = true;
     config.tls_options.server_name = Some(String::from("localhost"));
     config.tls_options.ca_certificate = ca.map(<[u8]>::to_vec);
@@ -231,21 +245,21 @@ async fn check_filtered(client: &Client, seen: &Seen) {
 #[tokio::test]
 async fn filters_messages() {
     let (server, _) = start_server(None).await;
-    let upstream = ClientConfig::new("127.0.0.1").with_port(server);
+    let upstream = memory::client_config(server);
     let (port, seen) = start_proxy(ProxyConfig::new(upstream), false).await;
-    let client = common::connect(&client_config(port, TlsMode::None, None, simple()))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, simple()))
         .await
         .unwrap();
     check_filtered(&client, &seen).await;
     // The delete never reached the server.
-    let direct = common::connect(&client_config(server, TlsMode::None, None, simple()))
+    let direct = Client::connect(&client_config(server, TlsMode::None, None, simple()))
         .await
         .unwrap();
     assert!(entries(&direct).await.iter().any(|(dn, _)| dn.starts_with("CN=Public")));
     client.unbind().unwrap();
 
     // Without the proxy's own TLS, StartTLS is unavailable.
-    let error = common::connect(&client_config(port, TlsMode::StartTls, None, simple()))
+    let error = Client::connect(&client_config(port, TlsMode::StartTls, None, simple()))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
@@ -259,7 +273,7 @@ async fn tls_at_the_proxy() {
     let proxy_tls = server_tls_config(&chain, &key).unwrap();
 
     let upstream = |port, tls| {
-        let mut config = ClientConfig::new("127.0.0.1").with_port(port).with_tls(tls);
+        let mut config = memory::client_config(port).with_tls(tls);
         config.tls_options.server_name = Some(String::from("localhost"));
         config.tls_options.ca_certificate = Some(ca.clone());
         config
@@ -277,7 +291,7 @@ async fn tls_at_the_proxy() {
     ] {
         let config = ProxyConfig::new(upstream).with_tls(Arc::clone(&proxy_tls));
         let (port, seen) = start_proxy(config, ldaps).await;
-        let client = common::connect(&client_config(port, tls, Some(&ca), simple()))
+        let client = Client::connect(&client_config(port, tls, Some(&ca), simple()))
             .await
             .unwrap();
         assert!(client.is_tls());
@@ -286,16 +300,68 @@ async fn tls_at_the_proxy() {
     }
 }
 
+/// The one test on real sockets: the listeners of the server, the relay and the terminating proxy, and connections
+/// without a connector, with and without TLS.
+#[tokio::test]
+async fn over_tcp() {
+    let (ca, chain, key) = certificates();
+    let server = test_server(Some((chain.clone(), key.clone())));
+    let bind = || TcpListener::bind("127.0.0.1:0");
+    let (plain, ldaps) = (bind().await.unwrap(), bind().await.unwrap());
+    let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
+    let upstreams = [(port(&plain), TlsMode::None), (port(&ldaps), TlsMode::Ldaps)];
+    let other = server.clone();
+    tokio::spawn(async move { server.listen(plain).await });
+    tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+
+    let proxy_tls = server_tls_config(&chain, &key).unwrap();
+    let config = |port, tls, auth| {
+        let mut config = client_config(port, tls, Some(&ca), auth);
+        config.connector = None;
+        config
+    };
+    for (server, tls) in upstreams {
+        for terminates in [false, true] {
+            let config_of_proxy = ProxyConfig::new(config(server, tls, simple())).with_tls(Arc::clone(&proxy_tls));
+            let listener = bind().await.unwrap();
+            let proxy = port(&listener);
+            let seen = Seen::default();
+            let shared = Arc::clone(&seen);
+            tokio::spawn(async move {
+                loop {
+                    // A loaded machine fails some connections before they are accepted: the next one is served.
+                    let Ok((stream, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let (config, filter) = (config_of_proxy.clone(), filter(Arc::clone(&shared)));
+                    tokio::spawn(async move {
+                        if terminates {
+                            let everyone = |_: &ironldap_pdu::BindRequest| Ok(());
+                            proxy::terminate(stream, &config, everyone, filter).await
+                        } else {
+                            proxy::relay(stream, &config, filter).await
+                        }
+                    });
+                }
+            });
+            let auth = if terminates { gateway("token") } else { simple() };
+            let client = common::connect(&config(proxy, TlsMode::StartTls, auth)).await.unwrap();
+            check_filtered(&client, &seen).await;
+            client.unbind().unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn sasl_layer_hides_the_messages() {
     let (server, _) = start_server(None).await;
-    let upstream = ClientConfig::new("127.0.0.1").with_port(server);
+    let upstream = memory::client_config(server);
     let ntlm = || Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
 
     let sicily = || Auth::Sicily(Credentials::new("EXAMPLE\\admin", PASSWORD));
     for auth in [ntlm(), sicily()] {
         let (port, seen) = start_proxy(ProxyConfig::new(upstream.clone()), false).await;
-        let client = common::connect(&client_config(port, TlsMode::None, None, auth))
+        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap();
         assert!(client.has_sasl_layer());
@@ -310,7 +376,7 @@ async fn sasl_layer_hides_the_messages() {
     let mut config = ProxyConfig::new(upstream);
     config.allow_sasl_layer = false;
     let (port, _) = start_proxy(config, false).await;
-    let client = common::connect(&client_config(port, TlsMode::None, None, ntlm()))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, ntlm()))
         .await
         .unwrap();
     assert!(client.who_am_i().await.is_err());
@@ -319,17 +385,14 @@ async fn sasl_layer_hides_the_messages() {
 /// Starts a credential-injection proxy: clients bind to it as `CN=Gateway` with `token`, and it reaches the server
 /// with `upstream`'s own bind. Returns its port and what its filter sees.
 async fn start_terminating_proxy(config: ProxyConfig) -> (u16, Seen) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     let seen = Seen::default();
     let config = Arc::new(config);
     let shared = Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
-            // A loaded machine fails some connections before they are accepted: the next one is served.
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
+            let stream = listener.accept().await;
             let config = Arc::clone(&config);
             let filter = filter(Arc::clone(&shared));
             let authenticator = |request: &ironldap_pdu::BindRequest| match &request.authentication {
@@ -358,14 +421,14 @@ async fn credential_injection() {
     let (ca, chain, key) = certificates();
     let (server, _) = start_server(None).await;
     // The proxy binds to the server with NTLM and a sealing layer; the client never sees those credentials.
-    let upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(Auth::Sasl(
+    let upstream = memory::client_config(server).with_auth(Auth::Sasl(
         Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm),
     ));
     let config = ProxyConfig::new(upstream).with_tls(server_tls_config(&chain, &key).unwrap());
     let (port, seen) = start_terminating_proxy(config).await;
 
     for tls in [TlsMode::None, TlsMode::StartTls] {
-        let client = common::connect(&client_config(port, tls, Some(&ca), gateway("token")))
+        let client = Client::connect(&client_config(port, tls, Some(&ca), gateway("token")))
             .await
             .unwrap();
         assert!(!client.has_sasl_layer());
@@ -374,14 +437,14 @@ async fn credential_injection() {
         client.unbind().unwrap();
     }
 
-    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
 
     // Other bind methods are refused; before a bind, only the rootDSE is readable.
     let ntlm = Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
-    let error = common::connect(&client_config(port, TlsMode::None, None, ntlm))
+    let error = Client::connect(&client_config(port, TlsMode::None, None, ntlm))
         .await
         .unwrap_err();
     assert_eq!(
@@ -389,7 +452,7 @@ async fn credential_injection() {
         Some(ResultCode::AUTH_METHOD_NOT_SUPPORTED),
         "{error}"
     );
-    let anonymous = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let anonymous = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     assert!(anonymous.root_dse().await.is_ok());
@@ -413,10 +476,7 @@ async fn credential_injection_over_given_streams() {
     let (server, server_ldaps) = start_server(Some((chain, key))).await;
     let ntlm = || Auth::Sasl(Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm));
     let upstream = |port, tls| {
-        let mut config = ClientConfig::new("127.0.0.1")
-            .with_port(port)
-            .with_tls(tls)
-            .with_auth(ntlm());
+        let mut config = memory::client_config(port).with_tls(tls).with_auth(ntlm());
         config.tls_options.server_name = Some(String::from("localhost"));
         config.tls_options.ca_certificate = Some(ca.clone());
         config
@@ -435,7 +495,7 @@ async fn credential_injection_over_given_streams() {
     ] {
         let seen = Seen::default();
         let config = Arc::new(ProxyConfig::new(upstream(port, tls)));
-        let outbound = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let outbound = memory::connect(port).unwrap();
         let (client_end, proxy_end) = tokio::io::duplex(16 * 1024);
         let filter = filter(Arc::clone(&seen));
         let proxy =
@@ -453,7 +513,7 @@ async fn credential_injection_over_given_streams() {
 
     // A wrong token is refused by the proxy; the server's credentials never reach the client.
     let config = Arc::new(ProxyConfig::new(upstream(server, TlsMode::None)));
-    let outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+    let outbound = memory::connect(server).unwrap();
     let (client_end, proxy_end) = tokio::io::duplex(16 * 1024);
     let seen = Seen::default();
     let filter = filter(seen);
@@ -470,7 +530,7 @@ async fn credential_injection_over_given_streams() {
 #[tokio::test]
 async fn credential_injection_with_client_ntlm() {
     let (server, _) = start_server(None).await;
-    let upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(Auth::Sasl(
+    let upstream = memory::client_config(server).with_auth(Auth::Sasl(
         Credentials::new("EXAMPLE\\admin", PASSWORD).with_package(SspiPackage::Ntlm),
     ));
     let mut config = ProxyConfig::new(upstream);
@@ -486,7 +546,7 @@ async fn credential_injection_with_client_ntlm() {
         Auth::Sasl(credentials("proxy-secret")),
         Auth::Sicily(credentials("proxy-secret")),
     ] {
-        let client = common::connect(&client_config(port, TlsMode::None, None, auth))
+        let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap();
         assert!(client.has_sasl_layer());
@@ -501,7 +561,7 @@ async fn credential_injection_with_client_ntlm() {
             ("Sicily", Auth::Sicily(system.clone())),
             ("GSS-SPNEGO", Auth::Sasl(system)),
         ] {
-            let client = common::connect(&client_config(port, TlsMode::None, None, auth))
+            let client = Client::connect(&client_config(port, TlsMode::None, None, auth))
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(client.has_sasl_layer());
@@ -511,7 +571,7 @@ async fn credential_injection_with_client_ntlm() {
     }
 
     for auth in [Auth::Sasl(credentials("wrong")), Auth::Sicily(credentials("wrong"))] {
-        let error = common::connect(&client_config(port, TlsMode::None, None, auth))
+        let error = Client::connect(&client_config(port, TlsMode::None, None, auth))
             .await
             .unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
@@ -525,22 +585,17 @@ async fn credential_injection_ignores_binds_without_password() {
     use ironldap_pdu::BindRequest;
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(server)
-        .with_auth(Auth::Simple {
-            name: format!("CN=Admin,{BASE}"),
-            password: PASSWORD.to_owned(),
-        });
+    let mut upstream = memory::client_config(server).with_auth(Auth::Simple {
+        name: format!("CN=Admin,{BASE}"),
+        password: PASSWORD.to_owned(),
+    });
     upstream.allow_cleartext_password = true;
     let config = Arc::new(ProxyConfig::new(upstream));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
         loop {
-            // A loaded machine fails some connections before they are accepted: the next one is served.
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
+            let stream = listener.accept().await;
             let config = Arc::clone(&config);
             let everyone = |_: &BindRequest| Ok(());
             let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
@@ -548,7 +603,7 @@ async fn credential_injection_ignores_binds_without_password() {
         }
     });
 
-    let client = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     let bind = |name: &str| ProtocolOp::BindRequest(BindRequest::simple(name, ""));
@@ -602,12 +657,10 @@ async fn credential_injection_timeouts() {
     use tokio::io::AsyncReadExt as _;
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(server)
-        .with_auth(Auth::Simple {
-            name: format!("CN=Admin,{BASE}"),
-            password: PASSWORD.to_owned(),
-        });
+    let mut upstream = memory::client_config(server).with_auth(Auth::Simple {
+        name: format!("CN=Admin,{BASE}"),
+        password: PASSWORD.to_owned(),
+    });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     let (init, idle) = (Duration::from_secs(1), Duration::from_millis(2500));
@@ -617,7 +670,7 @@ async fn credential_injection_timeouts() {
 
     // Silent: closed once the first request is overdue, not before.
     let start = Instant::now();
-    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut silent = memory::connect(port).unwrap();
     let mut byte = [0];
     let read = tokio::time::timeout(Duration::from_secs(30), silent.read(&mut byte)).await;
     assert_eq!(read.expect("a silent client stays connected").unwrap_or(0), 0);
@@ -627,7 +680,7 @@ async fn credential_injection_timeouts() {
     // limit, the proxy was right to close: start again.
     let client = 'busy: loop {
         let mut last = Instant::now();
-        let client = match common::connect(&client_config(port, TlsMode::None, None, gateway("token"))).await {
+        let client = match Client::connect(&client_config(port, TlsMode::None, None, gateway("token"))).await {
             Ok(client) => client,
             Err(_) if last.elapsed() >= init => continue,
             Err(error) => panic!("{error}"),
@@ -664,19 +717,18 @@ async fn ldaps_handshake_timeout() {
 
     let (_, chain, key) = certificates();
     let (server, _) = start_server(None).await;
-    let mut config = ProxyConfig::new(ClientConfig::new("127.0.0.1").with_port(server))
-        .with_tls(server_tls_config(&chain, &key).unwrap());
+    let mut config = ProxyConfig::new(memory::client_config(server)).with_tls(server_tls_config(&chain, &key).unwrap());
     config.init_recv_timeout = Some(Duration::from_millis(300));
     let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        let stream = listener.accept().await;
         let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
         proxy::relay_ldaps(stream, &config, forward).await
     });
     let start = std::time::Instant::now();
-    let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut stalled = memory::connect(port).unwrap();
     let mut byte = [0];
     // A generous bound, for a loaded machine; what is checked strictly is that the close does not come early.
     let read = tokio::time::timeout(Duration::from_secs(30), stalled.read(&mut byte)).await;
@@ -698,24 +750,22 @@ async fn credential_injection_connects_on_first_need() {
 
     let (server, _) = start_server(None).await;
     // Counts the proxy's connections to the server.
-    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let forwarded = forwarder.local_addr().unwrap().port();
+    let mut forwarder = Listener::bind();
+    let forwarded = forwarder.port();
     let connections = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&connections);
     tokio::spawn(async move {
         loop {
-            let Ok((mut inbound, _)) = forwarder.accept().await else {
-                continue;
-            };
+            let mut inbound = forwarder.accept().await;
             counted.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
-                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let mut outbound = memory::connect(server).unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             });
         }
     });
     let upstream = |port: u16| {
-        let mut upstream = ClientConfig::new("127.0.0.1").with_port(port).with_auth(Auth::Simple {
+        let mut upstream = memory::client_config(port).with_auth(Auth::Simple {
             name: format!("CN=Admin,{BASE}"),
             password: PASSWORD.to_owned(),
         });
@@ -726,8 +776,8 @@ async fn credential_injection_connects_on_first_need() {
     let count = || connections.load(Ordering::SeqCst);
 
     // Connected, then a wrong token: no connection to the server.
-    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
+    let _idle = memory::connect(port).unwrap();
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("wrong")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
@@ -735,7 +785,7 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(count(), 0);
 
     // The rootDSE before the bind: one connection, bound on the client's bind.
-    let client = common::connect(&client_config(port, TlsMode::None, None, Auth::None))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::None))
         .await
         .unwrap();
     assert!(client.root_dse().await.is_ok());
@@ -745,20 +795,20 @@ async fn credential_injection_connects_on_first_need() {
     assert_eq!(count(), 1);
 
     // A bind first: bound from the start.
-    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     assert_eq!(count(), 2);
     assert!(client.who_am_i().await.unwrap().contains("Admin"));
 
     // A server the proxy cannot reach: the client's bind fails.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let unreachable = closed.local_addr().unwrap().port();
+    let closed = Listener::bind();
+    let unreachable = closed.port();
     drop(closed);
     let mut config = upstream(unreachable);
     config.connect_timeout = Duration::from_secs(2);
     let (port, _) = start_terminating_proxy(ProxyConfig::new(config)).await;
-    let error = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let error = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNAVAILABLE), "{error}");
@@ -767,7 +817,7 @@ async fn credential_injection_connects_on_first_need() {
 /// A connection to a test server in memory, which can end without its user knowing it: until it sends something, which
 /// is lost.
 struct Link {
-    stream: tokio::io::DuplexStream,
+    stream: DuplexStream,
     lost: Arc<AtomicBool>,
     ended: bool,
 }
@@ -952,17 +1002,15 @@ async fn credential_injection_requests_in_flight() {
     use ironldap_pdu::{Control, ExtendedRequest};
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(server)
-        .with_auth(Auth::Simple {
-            name: format!("CN=Admin,{BASE}"),
-            password: PASSWORD.to_owned(),
-        });
+    let mut upstream = memory::client_config(server).with_auth(Auth::Simple {
+        name: format!("CN=Admin,{BASE}"),
+        password: PASSWORD.to_owned(),
+    });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     config.max_requests_in_flight = 2;
     let (port, _) = start_terminating_proxy(config).await;
-    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
 
@@ -1010,31 +1058,27 @@ async fn credential_injection_idle_after_slow_bind() {
 
     let (server, _) = start_server(None).await;
     // The proxy's connection to the server takes 3 s.
-    let forwarder = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let forwarded = forwarder.local_addr().unwrap().port();
+    let mut forwarder = Listener::bind();
+    let forwarded = forwarder.port();
     tokio::spawn(async move {
         loop {
-            let Ok((mut inbound, _)) = forwarder.accept().await else {
-                continue;
-            };
+            let mut inbound = forwarder.accept().await;
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                let mut outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let mut outbound = memory::connect(server).unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             });
         }
     });
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(forwarded)
-        .with_auth(Auth::Simple {
-            name: format!("CN=Admin,{BASE}"),
-            password: PASSWORD.to_owned(),
-        });
+    let mut upstream = memory::client_config(forwarded).with_auth(Auth::Simple {
+        name: format!("CN=Admin,{BASE}"),
+        password: PASSWORD.to_owned(),
+    });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     config.max_idle_time = Some(Duration::from_millis(1500));
     let (port, _) = start_terminating_proxy(config).await;
-    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     assert!(client.who_am_i().await.unwrap().contains("Admin"));
@@ -1103,12 +1147,10 @@ async fn credential_injection_by_identity() {
 
     let (ca, chain, key) = certificates();
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(server)
-        .with_auth(Auth::Simple {
-            name: ADMIN.to_owned(),
-            password: PASSWORD.to_owned(),
-        });
+    let mut upstream = memory::client_config(server).with_auth(Auth::Simple {
+        name: ADMIN.to_owned(),
+        password: PASSWORD.to_owned(),
+    });
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream).with_tls(server_tls_config(&chain, &key).unwrap());
     config.client_sasl = Some(proxy::ClientSasl::new(
@@ -1125,15 +1167,12 @@ async fn credential_injection_by_identity() {
     let mapper = Mapper::default();
     let mut ports = Vec::new();
     for ldaps in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        ports.push(listener.local_addr().unwrap().port());
+        let mut listener = Listener::bind();
+        ports.push(listener.port());
         let (config, mapper) = (Arc::clone(&config), mapper.clone());
         tokio::spawn(async move {
             loop {
-                // A loaded machine fails some connections before they are accepted: the next one is served.
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
-                };
+                let stream = listener.accept().await;
                 let (config, mapper) = (Arc::clone(&config), mapper.clone());
                 let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
                 tokio::spawn(async move {
@@ -1161,7 +1200,7 @@ async fn credential_injection_by_identity() {
         (ldaps, TlsMode::Ldaps),
     ] {
         // NTLM to the proxy (sealed without TLS), sealed NTLM from the proxy to the server.
-        let client = common::connect(&client_config(port, tls, Some(&ca), ntlm("operator")))
+        let client = Client::connect(&client_config(port, tls, Some(&ca), ntlm("operator")))
             .await
             .unwrap();
         assert_eq!(client.has_sasl_layer(), tls == TlsMode::None, "{tls:?}");
@@ -1179,20 +1218,20 @@ async fn credential_injection_by_identity() {
     // The same account name and password in another domain is another account, with either NTLM bind.
     let elsewhere = Credentials::new("OTHER\\operator", "operator-secret").with_package(SspiPackage::Ntlm);
     for auth in [Auth::Sasl(elsewhere.clone()), Auth::Sicily(elsewhere)] {
-        let error = common::connect(&client_config(plain, TlsMode::None, None, auth))
+        let error = Client::connect(&client_config(plain, TlsMode::None, None, auth))
             .await
             .unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
     }
 
     // An account the authenticator refuses, though its password is right.
-    let error = common::connect(&client_config(plain, TlsMode::None, None, ntlm("barred")))
+    let error = Client::connect(&client_config(plain, TlsMode::None, None, ntlm("barred")))
         .await
         .unwrap_err();
     assert_eq!(error.result_code(), Some(ResultCode::UNWILLING_TO_PERFORM), "{error}");
 
     // A verified client without server credentials is refused, and the server never sees it.
-    let error = common::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))
+    let error = Client::connect(&client_config(plain, TlsMode::None, None, ntlm("intruder")))
         .await
         .unwrap_err();
     assert_eq!(
@@ -1230,7 +1269,7 @@ async fn credential_injection_checks_channel_binding() {
     let (_, other_chain, _) = certificates();
     let (server, _) = start_server(None).await;
     let serve = |check: ChannelBindingCheck, certificate: Option<Vec<u8>>, ldaps: bool| {
-        let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+        let mut upstream = memory::client_config(server).with_auth(simple());
         upstream.allow_cleartext_password = true;
         let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
         config.client_channel_binding = check;
@@ -1242,10 +1281,11 @@ async fn credential_injection_checks_channel_binding() {
         ));
         let config = Arc::new(config);
         async move {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let mut listener = Listener::bind();
+            let port = listener.port();
             tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                loop {
+                    let stream = listener.accept().await;
                     let config = Arc::clone(&config);
                     let everyone = |_: &ironldap_pdu::BindRequest| Ok(());
                     let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
@@ -1268,7 +1308,7 @@ async fn credential_injection_checks_channel_binding() {
     let bind = |port: u16, tls: TlsMode, auth: &Auth, binding: bool| {
         let mut config = client_config(port, tls, Some(&ca), auth.clone());
         config.channel_binding = binding;
-        async move { common::connect(&config).await.map(|client| client.unbind().unwrap()) }
+        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
     };
     let refused = |result: ironldap_tokio::Result<()>| {
         let error = result.unwrap_err();
@@ -1314,7 +1354,7 @@ async fn credential_injection_behind_the_callers_tls() {
 
     let (ca, chain, key) = certificates();
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     config.client_transport_is_tls = true;
@@ -1328,10 +1368,11 @@ async fn credential_injection_behind_the_callers_tls() {
     let config = Arc::new(config);
     // The caller's TLS endpoint, then the proxy on the decrypted stream.
     let acceptor = tokio_rustls::TlsAcceptor::from(server_tls_config(&chain, &key).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = listener.accept().await;
             let (config, acceptor) = (Arc::clone(&config), acceptor.clone());
             tokio::spawn(async move {
                 let tls = acceptor.accept(stream).await.unwrap();
@@ -1342,7 +1383,7 @@ async fn credential_injection_behind_the_callers_tls() {
                 });
                 let everyone = |_: &ironldap_pdu::BindRequest| Ok(());
                 let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
-                let outbound = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                let outbound = memory::connect(server).unwrap();
                 proxy::terminate_streams(proxied, outbound, &config, everyone, forward).await
             });
         }
@@ -1359,7 +1400,7 @@ async fn credential_injection_behind_the_callers_tls() {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tcp = memory::connect(port).unwrap();
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let mut stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(name, tcp)
@@ -1382,12 +1423,12 @@ async fn credential_injection_behind_the_callers_tls() {
     let credentials = Credentials::new("GATEWAY\\operator", "proxy-secret").with_package(SspiPackage::Ntlm);
     for auth in [Auth::Sasl(credentials.clone()), Auth::Sicily(credentials)] {
         let mut bound = client_config(port, TlsMode::Ldaps, Some(&ca), auth.clone());
-        let client = common::connect(&bound).await.unwrap();
+        let client = Client::connect(&bound).await.unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"));
         client.unbind().unwrap();
         // Bindings are required here.
         bound.channel_binding = false;
-        let error = common::connect(&bound).await.unwrap_err();
+        let error = Client::connect(&bound).await.unwrap_err();
         assert_eq!(error.result_code(), Some(ResultCode::INVALID_CREDENTIALS), "{error}");
     }
 }
@@ -1419,12 +1460,10 @@ async fn server_checks_channel_binding() {
                 ..ServerConfig::default()
             };
             let server = Server::new(directory, config).with_tls(chain, key, None).unwrap();
-            let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let ldaps = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let ports = (plain.local_addr().unwrap().port(), ldaps.local_addr().unwrap().port());
-            let other = server.clone();
-            tokio::spawn(async move { server.listen(plain).await });
-            tokio::spawn(async move { other.listen_ldaps(ldaps).await });
+            let plain = Listener::bind();
+            let ldaps = Listener::bind();
+            let ports = (plain.port(), ldaps.port());
+            serve(server, plain, ldaps);
             ports
         }
     };
@@ -1433,7 +1472,7 @@ async fn server_checks_channel_binding() {
     let connect = |port: u16, tls: TlsMode, ca: &[u8], auth: &Auth, binding: bool| {
         let mut config = client_config(port, tls, Some(ca), auth.clone());
         config.channel_binding = binding;
-        async move { common::connect(&config).await.map(|client| client.unbind().unwrap()) }
+        async move { Client::connect(&config).await.map(|client| client.unbind().unwrap()) }
     };
     let bad_bindings = |result: ironldap_tokio::Result<()>| {
         let error = result.unwrap_err();
@@ -1453,9 +1492,7 @@ async fn server_checks_channel_binding() {
 
     // Behind the relay: StartTLS ends at the relay, which reaches the server with StartTLS of its own.
     let (plain, _) = start(ChannelBindingCheck::WhenSupported).await;
-    let mut upstream = ClientConfig::new("127.0.0.1")
-        .with_port(plain)
-        .with_tls(TlsMode::StartTls);
+    let mut upstream = memory::client_config(plain).with_tls(TlsMode::StartTls);
     upstream.tls_options.server_name = Some(String::from("localhost"));
     upstream.tls_options.ca_certificate = Some(ca.clone());
     let relay = ProxyConfig::new(upstream).with_tls(server_tls_config(&relay_chain, &relay_key).unwrap());
@@ -1480,21 +1517,19 @@ async fn credential_injection_by_certificate() {
     let (client_ca, client_chain, client_key) = certificates();
     let (_, other_chain, other_key) = certificates();
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let config = ProxyConfig::new(upstream).with_tls_certificate_and_client_ca(&chain, &key, &client_ca);
     let config = Arc::new(config.unwrap());
     let mapper = Mapper::default();
     let mut ports = Vec::new();
     for ldaps in [false, true] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        ports.push(listener.local_addr().unwrap().port());
+        let mut listener = Listener::bind();
+        ports.push(listener.port());
         let (config, mapper) = (Arc::clone(&config), mapper.clone());
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
-                };
+                let stream = listener.accept().await;
                 let (config, mapper) = (Arc::clone(&config), mapper.clone());
                 let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
                 tokio::spawn(async move {
@@ -1522,15 +1557,15 @@ async fn credential_injection_by_certificate() {
     let certificate = Some((client_chain[0].as_slice(), client_key.as_slice()));
 
     for (port, tls) in [(plain, TlsMode::StartTls), (ldaps, TlsMode::Ldaps)] {
-        let client = common::connect(&external(port, tls, None, certificate)).await.unwrap();
+        let client = Client::connect(&external(port, tls, None, certificate)).await.unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{ADMIN}"), "{tls:?}");
         client.unbind().unwrap();
-        let client = common::connect(&external(port, tls, Some("u:viewer"), certificate))
+        let client = Client::connect(&external(port, tls, Some("u:viewer"), certificate))
             .await
             .unwrap();
         assert_eq!(client.who_am_i().await.unwrap(), format!("dn:{READER}"), "{tls:?}");
         client.unbind().unwrap();
-        let error = common::connect(&external(port, tls, Some("u:root"), certificate))
+        let error = Client::connect(&external(port, tls, Some("u:root"), certificate))
             .await
             .unwrap_err();
         assert_eq!(
@@ -1547,7 +1582,7 @@ async fn credential_injection_by_certificate() {
     }));
 
     // Without a certificate (sent as a plain request: the client refuses EXTERNAL without one itself).
-    let client = common::connect(&client_config(ldaps, TlsMode::Ldaps, Some(&ca), Auth::Anonymous))
+    let client = Client::connect(&client_config(ldaps, TlsMode::Ldaps, Some(&ca), Auth::Anonymous))
         .await
         .unwrap();
     let bind = ProtocolOp::BindRequest(ironldap_pdu::BindRequest::sasl("EXTERNAL", None));
@@ -1560,7 +1595,7 @@ async fn credential_injection_by_certificate() {
     // A certificate from a CA the proxy does not trust ends the handshake.
     let untrusted = Some((other_chain[0].as_slice(), other_key.as_slice()));
     assert!(
-        common::connect(&external(ldaps, TlsMode::Ldaps, None, untrusted))
+        Client::connect(&external(ldaps, TlsMode::Ldaps, None, untrusted))
             .await
             .is_err()
     );
@@ -1575,7 +1610,7 @@ async fn proxy_bind_steps_stay_in_their_mechanism() {
     use ironldap_pdu::{Authentication, BindRequest};
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     config.client_sasl = Some(proxy::ClientSasl::new(
@@ -1584,10 +1619,11 @@ async fn proxy_bind_steps_stay_in_their_mechanism() {
         vec![NtlmUser::new("operator", "proxy-secret")],
     ));
     let config = Arc::new(config);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = listener.accept().await;
             let config = Arc::clone(&config);
             let everyone = |_: &BindRequest| Ok(());
             let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
@@ -1598,7 +1634,7 @@ async fn proxy_bind_steps_stay_in_their_mechanism() {
     // Before a bind, a message larger than 256 KiB closes the connection (its header is enough).
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut raw = memory::connect(port).unwrap();
         raw.write_all(&[0x30, 0x83, 0x04, 0x93, 0xE0, 0x02, 0x01, 0x01])
             .await
             .unwrap();
@@ -1608,7 +1644,7 @@ async fn proxy_bind_steps_stay_in_their_mechanism() {
     }
 
     for mechanism in ["GSS-SPNEGO", "GSSAPI"] {
-        let client = common::connect(&client_config(port, TlsMode::None, None, Auth::Anonymous))
+        let client = Client::connect(&client_config(port, TlsMode::None, None, Auth::Anonymous))
             .await
             .unwrap();
         let credentials = Credentials::new("GATEWAY\\operator", "wrong-password").with_package(SspiPackage::Ntlm);
@@ -1658,7 +1694,7 @@ async fn proxy_closes_on_clear_requests_after_start_tls_and_reused_ids() {
 
     let (_, chain, key) = certificates();
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream).with_tls_certificate(&chain, &key).unwrap();
     config.max_requests_in_flight = 1;
@@ -1682,11 +1718,9 @@ async fn proxy_closes_on_clear_requests_after_start_tls_and_reused_ids() {
         ("clear request", limited, vec![watch(2), start_tls, watch(5), abandon]),
         ("reused id", config, vec![watch(2), watch(2)]),
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
+        let mut listener = Listener::bind();
+        let mut client = memory::connect(listener.port()).unwrap();
+        let stream = listener.accept().await;
         let proxy = tokio::spawn(async move {
             let everyone = |_: &BindRequest| Ok(());
             let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
@@ -1727,20 +1761,21 @@ async fn proxy_long_lived_searches() {
     use ironldap_pdu::{Change, Control, ModifyOperation, ModifyRequest, PartialAttribute};
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     upstream.operation_timeout = Some(Duration::from_secs(1));
     let config = ProxyConfig::new(upstream);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = listener.accept().await;
             let config = config.clone();
             let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
             tokio::spawn(async move { proxy::terminate(stream, &config, Mapper::default(), forward).await });
         }
     });
-    let direct = common::connect(&client_config(server, TlsMode::None, None, simple()))
+    let direct = Client::connect(&client_config(server, TlsMode::None, None, simple()))
         .await
         .unwrap();
     let change = || ModifyRequest {
@@ -1751,7 +1786,7 @@ async fn proxy_long_lived_searches() {
         )],
     };
 
-    let client = common::connect(&client_config(port, TlsMode::None, None, gateway("token")))
+    let client = Client::connect(&client_config(port, TlsMode::None, None, gateway("token")))
         .await
         .unwrap();
     let request = SearchRequest::new(ADMIN, SearchScope::BaseObject, Filter::present("objectClass"));
@@ -1790,9 +1825,8 @@ async fn proxy_does_not_hold_large_results() {
         message_len,
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpStream;
 
-    async fn recv(stream: &mut TcpStream) -> LdapMessage {
+    async fn recv(stream: &mut DuplexStream) -> LdapMessage {
         let mut bytes = Vec::new();
         loop {
             if let Ok(len) = message_len(&bytes)
@@ -1805,13 +1839,13 @@ async fn proxy_does_not_hold_large_results() {
     }
 
     const MIB: usize = 1024 * 1024;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let server = listener.port();
     let sent = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&sent);
     // Accepts any bind, then answers a search with 256 MiB.
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut stream = listener.accept().await;
         let bind = recv(&mut stream).await;
         let response = BindResponse {
             result: LdapResult::success(),
@@ -1837,17 +1871,17 @@ async fn proxy_does_not_hold_large_results() {
         }
     });
 
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let config = ProxyConfig::new(upstream);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let mut listener = Listener::bind();
+    let port = listener.port();
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        let stream = listener.accept().await;
         let forward = |_: Direction, _: &LdapMessage| Verdict::Forward;
         proxy::terminate(stream, &config, Mapper::default(), forward).await
     });
-    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = memory::connect(port).unwrap();
     let bind = LdapMessage::new(1, ProtocolOp::BindRequest(BindRequest::simple("CN=Gateway", "token")));
     client.write_all(&encode_vec(&bind).unwrap()).await.unwrap();
     let ProtocolOp::BindResponse(bound) = recv(&mut client).await.protocol_op else {
@@ -1882,9 +1916,8 @@ async fn requests_in_clear_after_a_sealed_bind() {
     use ironldap_connector::{Bind, BindStep, KdcClient, SaslOptions, SecurityLayer};
     use ironldap_pdu::{ExtendedRequest, decode_exact, encode_vec, message_len};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
-    async fn read(stream: &mut TcpStream) -> Option<LdapMessage> {
+    async fn read(stream: &mut DuplexStream) -> Option<LdapMessage> {
         let mut bytes = Vec::new();
         loop {
             if let Ok(len) = message_len(&bytes)
@@ -1903,7 +1936,7 @@ async fn requests_in_clear_after_a_sealed_bind() {
     }
 
     let (server, _) = start_server(None).await;
-    let mut upstream = ClientConfig::new("127.0.0.1").with_port(server).with_auth(simple());
+    let mut upstream = memory::client_config(server).with_auth(simple());
     upstream.allow_cleartext_password = true;
     let mut config = ProxyConfig::new(upstream);
     config.client_sasl = Some(proxy::ClientSasl::new(
@@ -1927,7 +1960,7 @@ async fn requests_in_clear_after_a_sealed_bind() {
             (SecurityLayer::None, false),
         ] {
             let case = format!("{name}, {layer:?}, pipelined: {pipelined}");
-            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut stream = memory::connect(port).unwrap();
             let options = SaslOptions {
                 security_layer: layer,
                 ..SaslOptions::default()
