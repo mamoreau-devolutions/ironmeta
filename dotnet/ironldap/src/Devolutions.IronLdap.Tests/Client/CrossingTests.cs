@@ -187,6 +187,26 @@ public class CrossingTests
         Assert.Contains("shutting down", error.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A client that leaves gives up on a server that takes nothing, not on one that takes a large request slowly.
+    /// </summary>
+    [Fact]
+    public async Task UnbindBehindALargeRequest()
+    {
+        var (inner, serverEnd) = Duplex.Create();
+        var client = await LdapClient.ConnectAsync(new ConnectedStream(new SlowStream(inner)), Options);
+        var server = new ScriptedServer(serverEnd);
+        var photo = new Change(
+            ModifyOperation.Replace,
+            new PartialAttribute("thumbnailPhoto", [new byte[1024 * 1024]]));
+        var changing = client.ModifyAsync(new ModifyRequest("CN=a", [photo]));
+        var closing = client.DisposeAsync();
+        await server.ReceiveAsync<ModifyRequest>();
+        await server.ReceiveAsync<UnbindRequest>();
+        await closing;
+        await Assert.ThrowsAsync<LdapConnectionClosedException>(() => Soon(changing));
+    }
+
     /// <summary>One that never answers does not hold the follower that is disposed.</summary>
     [Fact]
     public async Task FollowerDisposedWhileItConnects()
@@ -286,6 +306,18 @@ public class CrossingTests
                 _ => _hasFailed.TrySetResult(),
                 TaskScheduler.Default);
             throw new IOException("broken pipe");
+        }
+    }
+
+    /// <summary>Takes about seven seconds for each megabyte.</summary>
+    private sealed class SlowStream(Stream inner) : DelegatingStream(inner)
+    {
+        public override async ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer,
+            CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(7) * ((double)buffer.Length / (1024 * 1024)), cancellationToken);
+            await base.WriteAsync(buffer, cancellationToken);
         }
     }
 

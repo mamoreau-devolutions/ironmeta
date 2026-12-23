@@ -19,6 +19,9 @@ internal sealed class Connection : IAsyncDisposable
     /// </summary>
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>How much is written at a time: a server that takes some of it in time is only slow.</summary>
+    private const int MaxWrite = 16 * 1024;
+
     /// <summary>How long to go on reading once a write failed.</summary>
     private static readonly TimeSpan LastReadTimeout = TimeSpan.FromSeconds(1);
 
@@ -356,14 +359,18 @@ internal sealed class Connection : IAsyncDisposable
             {
                 while (requests.TryRead(out var request))
                 {
-                    await _stream.WriteAsync(request, _stop.Token).ConfigureAwait(false);
+                    for (var start = 0; start < request.Length; start += MaxWrite)
+                    {
+                        var part = request.AsMemory(start, Math.Min(MaxWrite, request.Length - start));
+                        await _stream.WriteAsync(part, _stop.Token).ConfigureAwait(false);
+                        if (_leaving.IsCancellationRequested)
+                        {
+                            _stop.CancelAfter(CloseTimeout);
+                        }
+                    }
 
                     // It may hold a password.
                     CryptographicOperations.ZeroMemory(request);
-                    if (_leaving.IsCancellationRequested)
-                    {
-                        _stop.CancelAfter(CloseTimeout);
-                    }
                 }
 
                 await _stream.FlushAsync(_stop.Token).ConfigureAwait(false);

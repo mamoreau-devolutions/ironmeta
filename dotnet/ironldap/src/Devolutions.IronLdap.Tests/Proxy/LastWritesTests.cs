@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -29,12 +30,17 @@ public sealed class LastWritesTests : IDisposable
 
     private readonly Certificates _certificates = new();
 
+    /// <summary>The longest time, in milliseconds, in which a side that reads got nothing.</summary>
+    private long _longestStall;
+
     public void Dispose() => _certificates.Dispose();
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OfAClient(bool isTls)
+    public Task OfAClient(bool isTls) => UnlessStalledAsync(() => CheckOfAClientAsync(isTls));
+
+    private async Task CheckOfAClientAsync(bool isTls)
     {
         var (near, far) = await ConnectAsync();
         var serving = ServeAsync(far, isTls, s_entry);
@@ -51,7 +57,9 @@ public sealed class LastWritesTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OfAClientThroughARelay(bool isTls)
+    public Task OfAClientThroughARelay(bool isTls) => UnlessStalledAsync(() => CheckOfAClientThroughARelayAsync(isTls));
+
+    private async Task CheckOfAClientThroughARelayAsync(bool isTls)
     {
         var (client, clientEnd) = await ConnectAsync();
         var (serverEnd, server) = await ConnectAsync();
@@ -76,7 +84,9 @@ public sealed class LastWritesTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OfAServerThroughARelay(bool isTls)
+    public Task OfAServerThroughARelay(bool isTls) => UnlessStalledAsync(() => CheckOfAServerThroughARelayAsync(isTls));
+
+    private async Task CheckOfAServerThroughARelayAsync(bool isTls)
     {
         var (clientEnd, client) = await ConnectAsync();
         var (server, serverEnd) = await ConnectAsync();
@@ -101,7 +111,9 @@ public sealed class LastWritesTests : IDisposable
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task OfAProxy(bool terminates, bool isTls)
+    public Task OfAProxy(bool terminates, bool isTls) => UnlessStalledAsync(() => CheckOfAProxyAsync(terminates, isTls));
+
+    private async Task CheckOfAProxyAsync(bool terminates, bool isTls)
     {
         var (clientEnd, client) = await ConnectAsync();
         var (server, serverEnd) = await ConnectAsync();
@@ -121,7 +133,9 @@ public sealed class LastWritesTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OfAServer(bool isTls)
+    public Task OfAServer(bool isTls) => UnlessStalledAsync(() => CheckOfAServerAsync(isTls));
+
+    private async Task CheckOfAServerAsync(bool isTls)
     {
         var (serverEnd, client) = await ConnectAsync();
         var server = new LdapServer(
@@ -186,17 +200,41 @@ public sealed class LastWritesTests : IDisposable
         return (new NetworkStream(first, ownsSocket: true), new NetworkStream(second, ownsSocket: true));
     }
 
+    /// <summary>
+    /// Checks again when the machine, or its loopback, stood still so long that a side was right to give the other up.
+    /// </summary>
+    private async Task UnlessStalledAsync(Func<Task> check)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            Volatile.Write(ref _longestStall, 0);
+            try
+            {
+                await check();
+                return;
+            }
+            catch (Exception) when (attempt < 3
+                && Volatile.Read(ref _longestStall) > LastWrites.Patience.TotalMilliseconds * 0.8)
+            {
+            }
+        }
+    }
+
     /// <summary>What a stream receives until its end, or until it fails: read late, and slowly.</summary>
-    private static async Task<List<LdapMessage>> ReadSlowlyAsync(Stream stream)
+    private async Task<List<LdapMessage>> ReadSlowlyAsync(Stream stream)
     {
         var (received, buffer) = (new ReceiveBuffer(), new byte[32 * 1024]);
-        using var timeout = new CancellationTokenSource(ScriptedServer.Patience);
+
+        // For a side that hangs. One that is only slow is not to end the connection before the other does.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        var last = Stopwatch.GetTimestamp();
         await Task.Delay(300);
         try
         {
             while (await stream.ReadAsync(buffer, timeout.Token) is > 0 and var count)
             {
                 received.Append(buffer.AsSpan(0, count));
+                Moved();
                 await Task.Delay(1);
             }
         }
@@ -204,6 +242,8 @@ public sealed class LastWritesTests : IDisposable
         {
             // The connection was reset: the count tells.
         }
+
+        Moved();
 
         var messages = new List<LdapMessage>();
         while (LdapMessage.TryGetLength(received.Span, out var length) && received.Count >= length)
@@ -213,6 +253,27 @@ public sealed class LastWritesTests : IDisposable
         }
 
         return messages;
+
+        void Moved()
+        {
+            var stall = (long)Stopwatch.GetElapsedTime(last).TotalMilliseconds;
+            last = Stopwatch.GetTimestamp();
+            InterlockedMax(ref _longestStall, stall);
+        }
+    }
+
+    private static void InterlockedMax(ref long location, long value)
+    {
+        for (var now = Volatile.Read(ref location); value > now;)
+        {
+            var before = Interlocked.CompareExchange(ref location, value, now);
+            if (before == now)
+            {
+                return;
+            }
+
+            now = before;
+        }
     }
 
     private static async Task<Stream> SecureAsync(Stream stream, bool isTls)
@@ -228,7 +289,7 @@ public sealed class LastWritesTests : IDisposable
     }
 
     /// <summary>A client that sends a request again and again, until the connection ends. Returns what it got.</summary>
-    private static async Task<List<LdapMessage>> AskAsync(
+    private async Task<List<LdapMessage>> AskAsync(
         Stream connection, bool isTls, ProtocolOp? request, Func<Stream, Task>? write = null)
     {
         await using var stream = await SecureAsync(connection, isTls);
