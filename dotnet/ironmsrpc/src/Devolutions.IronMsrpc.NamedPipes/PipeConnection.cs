@@ -112,16 +112,26 @@ public static class PipeConnection
     {
         if (options.Credential is { } credential)
         {
-            return new SmbCredential(credential) { Package = options.Package, KdcUrl = options.KdcUrl };
+            return new SmbCredential(credential)
+            {
+                Package = options.Package,
+                Backend = options.Backend,
+                KdcUrl = options.KdcUrl,
+            };
         }
 
         if (options is { UseCurrentUser: true, CapturedUser: { } user })
         {
-            return new SmbCredential(user) { Package = options.Package };
+            return new SmbCredential(user) { Package = options.Package, Backend = options.Backend, KdcUrl = options.KdcUrl };
         }
 
         return options.UseCurrentUser
-            ? SmbCredential.CurrentUser with { Package = options.Package }
+            ? SmbCredential.CurrentUser with
+            {
+                Package = options.Package,
+                Backend = options.Backend,
+                KdcUrl = options.KdcUrl,
+            }
             : throw new ArgumentException("a named pipe needs an account for its SMB session", nameof(options));
     }
 

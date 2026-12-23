@@ -12,6 +12,10 @@ namespace Devolutions.IronMsrpc.Tests.Live;
 /// and <c>IRONMSRPC_TEST_KDC</c> (<c>tcp://dc:88</c>, or the URL of a KDC proxy) for Kerberos. See also
 /// <see cref="TestGateway"/>.
 /// </summary>
+/// <remarks>
+/// With <c>IRONMSRPC_TEST_SSPI=system</c>, the tests that authenticate as this account do it with the SSPI of Windows, which finds
+/// the KDC itself. On a machine outside of the domain, it needs <c>user@domain.example.com</c> for Kerberos.
+/// </remarks>
 internal static class LiveServer
 {
     public static string Host => Require("IRONMSRPC_TEST_SERVER");
@@ -19,11 +23,16 @@ internal static class LiveServer
     public static NetworkCredential Credential =>
         new(Require("IRONMSRPC_TEST_USER"), Require("IRONMSRPC_TEST_PASSWORD"));
 
+    public static SecurityBackend Backend => Environment.GetEnvironmentVariable("IRONMSRPC_TEST_SSPI") == "system"
+        ? SecurityBackend.System
+        : SecurityBackend.Portable;
+
     /// <summary>Authenticates with NTLM.</summary>
     public static RpcConnectionOptions Options => new()
     {
         Credential = Credential,
         Package = SecurityPackage.Ntlm,
+        Backend = Backend,
         Connector = TestGateway.Connector,
     };
 
@@ -34,7 +43,7 @@ internal static class LiveServer
     public static RpcConnectionOptions OptionsFor(SecurityPackage package) => Options with
     {
         Package = package,
-        KdcUrl = package == SecurityPackage.Ntlm ? null : Kdc,
+        KdcUrl = package == SecurityPackage.Ntlm || Backend == SecurityBackend.System ? null : Kdc,
     };
 
     /// <summary>

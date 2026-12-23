@@ -57,6 +57,11 @@ public sealed record HttpProxyOptions
 
     public HttpProxyAuthentication Authentication { get; init; } = HttpProxyAuthentication.Negotiate;
 
+    /// <summary>
+    /// The security library, as <see cref="RpcConnectionOptions.Backend"/> is for the server. Basic authentication uses none.
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
     /// <summary>The service principal name of the proxy: <c>HTTP/</c> and its host by default.</summary>
     public string? TargetName { get; init; }
 
@@ -134,6 +139,7 @@ public sealed record HttpProxyOptions
         var options = this with
         {
             Credential = connected.Credential ?? Credential,
+            Backend = RpcConnectionOptions.BackendFor(connected, Backend, UseCurrentUser),
             UseCurrentUser = UseCurrentUser && connected.Credential is null,
             KdcUrl = connected.KdcUrl ?? KdcUrl,
         };
@@ -216,6 +222,7 @@ public sealed record HttpProxyOptions
         {
             Credential = Credential,
             UseCurrentUser = UseCurrentUser,
+            Backend = Backend,
             Package = Authentication switch
             {
                 HttpProxyAuthentication.Ntlm => SecurityPackage.Ntlm,

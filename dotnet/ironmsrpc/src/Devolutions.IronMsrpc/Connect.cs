@@ -31,6 +31,14 @@ public sealed record RpcConnectionOptions
     public SecurityPackage Package { get; init; } = SecurityPackage.Negotiate;
 
     /// <summary>
+    /// The security library, also for the SMB session of a named pipe. By default, that of Windows for the current user, and
+    /// the portable one for an account. What the chosen one cannot do, such as <see cref="KdcUrl"/> for that of Windows, is an
+    /// error when a connection authenticates. A credential or a KDC that comes with a connection is for the portable one: see
+    /// <see cref="For"/>. Without effect with <see cref="SecurityContextFactory"/>.
+    /// </summary>
+    public SecurityBackend Backend { get; init; }
+
+    /// <summary>
     /// The service principal name of the server. By default <c>host/</c> and the host connected to, which most servers
     /// accept: set it when that is an address, or not the server's name.
     /// </summary>
@@ -75,15 +83,25 @@ public sealed record RpcConnectionOptions
     /// <summary>
     /// These options for one connection: with the <see cref="ConnectedStream.Credential"/> and the
     /// <see cref="ConnectedStream.KdcUrl"/> that its connector gave, each if it did. A credential also replaces
-    /// <see cref="UseCurrentUser"/> and <see cref="SecurityContextFactory"/>.
+    /// <see cref="UseCurrentUser"/> and <see cref="SecurityContextFactory"/>. What was given is for the portable security
+    /// library, whatever the <see cref="Backend"/>; a KDC alone does not change the current user, whom only Windows can
+    /// authenticate.
     /// </summary>
     public RpcConnectionOptions For(ConnectedStream connection) => this with
     {
         Credential = connection.Credential ?? Credential,
+        Backend = BackendFor(connection, Backend, UseCurrentUser),
         UseCurrentUser = UseCurrentUser && connection.Credential is null,
         KdcUrl = connection.KdcUrl ?? KdcUrl,
         SecurityContextFactory = connection.Credential is null ? SecurityContextFactory : null,
     };
+
+    /// <summary>As <see cref="ClientSecurityOptions.For"/> does.</summary>
+    internal static SecurityBackend BackendFor(ConnectedStream connection, SecurityBackend backend, bool useCurrentUser)
+    {
+        var isGiven = connection.Credential is not null || (connection.KdcUrl is not null && !useCurrentUser);
+        return isGiven && backend == SecurityBackend.System ? SecurityBackend.Portable : backend;
+    }
 
     /// <summary>
     /// With <see cref="UseCurrentUser"/>, the same for the user of the calling thread from now on, on any thread; itself
@@ -107,6 +125,7 @@ public sealed record RpcConnectionOptions
                 Credential = Credential,
                 UseCurrentUser = UseCurrentUser,
                 Package = Package,
+                Backend = Backend,
                 TargetName = target,
                 KdcUrl = KdcUrl,
                 KdcCertificateAuthorities = KdcCertificateAuthorities,

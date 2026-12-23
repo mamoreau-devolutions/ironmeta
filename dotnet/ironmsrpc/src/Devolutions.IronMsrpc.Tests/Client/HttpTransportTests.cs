@@ -460,6 +460,7 @@ public class HttpTransportTests
             Proxy = new Uri("https://proxy.example.com"),
             Credential = new NetworkCredential("user", "pass"),
             Authentication = HttpProxyAuthentication.Ntlm,
+            Backend = SecurityBackend.System,
             SecurityContextFactory = factory,
             CertificateValidationCallback = (_, presented, _, _) =>
                 presented!.GetRawCertData().AsSpan().SequenceEqual(certificate.RawData),
@@ -489,6 +490,7 @@ public class HttpTransportTests
         await using var transport = await connecting.WaitAsync(Limit);
         byte[] binding = [.. "tls-server-end-point:"u8, .. SHA384.HashData(certificate.RawData)];
         Assert.Equal(2, factory.Options.Count);
+        Assert.All(factory.Options, o => Assert.Equal(SecurityBackend.System, o.Backend));
         Assert.All(factory.Options, o => Assert.Equal(("HTTP/proxy.example.com", false), (o.TargetName, o.DceStyle)));
         Assert.All(factory.Options, o => Assert.Equal(binding, o.ChannelBinding!));
 

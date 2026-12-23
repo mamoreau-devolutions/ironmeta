@@ -23,7 +23,8 @@ dotnet test ironmsrpc/Devolutions.IronMsrpc.slnx --artifacts-path ../target/dotn
 ```
 
 Live tests run when the environment variables of the Rust ones are set: `IRONMSRPC_TEST_SERVER` (a domain controller),
-`IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. Those of `Services` also need
+`IRONMSRPC_TEST_USER`, `IRONMSRPC_TEST_PASSWORD` and, for Kerberos, `IRONMSRPC_TEST_KDC`. With `IRONMSRPC_TEST_SSPI=system`,
+the account logs in through the SSPI of Windows. Those of `Services` also need
 `IRONMSRPC_TEST_SCMR_TCP`, and a server whose firewall lets the service manager in over TCP. The one of `TerminalServices` that
 disconnects and logs off a session needs `IRONMSRPC_TEST_SESSION_CLIENT`: the name of the client computer of a Remote Desktop
 session that was opened for it. Those that clear an event log need `IRONMSRPC_TEST_EVENT_LOG`: the name of the log to clear.
@@ -58,6 +59,11 @@ without an account, unless the connection has one. `TargetName` is the SPN when 
 host connected to is not the name of the server. `UseCurrentUser` authenticates as the current Windows user, without a password.
 That is the user of the thread that starts to connect, or that makes a DCOM client, also for the connections opened later;
 `WithCapturedUser` keeps the user of a thread for connections made on another one.
+
+`RpcConnectionOptions.Backend`, and `HttpProxyOptions.Backend` for an RPC proxy, choose the security library at run time: the
+portable one or that of Windows, which also takes an account with its password. It holds for TCP, RPC over HTTP, DCOM and the
+SMB session of named pipes. By default Windows does the current user and the portable library does the accounts. What the
+library cannot do, such as a KDC URL with that of Windows, is an error.
 
 Two things to know about Devolutions Gateway:
 

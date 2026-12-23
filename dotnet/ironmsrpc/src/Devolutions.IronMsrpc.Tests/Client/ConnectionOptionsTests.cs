@@ -36,6 +36,88 @@ public class ConnectionOptionsTests
         Assert.Null(options.Credential);
     }
 
+    [Theory]
+    [InlineData(SecurityBackend.System, false, false, false, SecurityBackend.System)]
+    [InlineData(SecurityBackend.System, false, true, false, SecurityBackend.Portable)]
+    [InlineData(SecurityBackend.System, false, false, true, SecurityBackend.Portable)]
+    [InlineData(SecurityBackend.System, true, true, false, SecurityBackend.Portable)]
+    [InlineData(SecurityBackend.System, true, false, true, SecurityBackend.System)]
+    [InlineData(SecurityBackend.Auto, true, true, false, SecurityBackend.Auto)]
+    [InlineData(SecurityBackend.Portable, false, false, false, SecurityBackend.Portable)]
+    public void WhatTheConnectorGivesIsForThePortableLibrary(
+        SecurityBackend backend, bool useCurrentUser, bool givesCredential, bool givesKdc, SecurityBackend expected)
+    {
+        var options = new RpcConnectionOptions
+        {
+            Backend = backend,
+            UseCurrentUser = useCurrentUser,
+            Credential = useCurrentUser ? null : EchoService.Alice,
+        };
+        var connection = new ConnectedStream(Stream.Null)
+        {
+            Credential = givesCredential ? EchoService.Alice : null,
+            KdcUrl = givesKdc ? Kdc : null,
+        };
+        Assert.Equal(expected, options.For(connection).Backend);
+
+        // As the shared options do.
+        var shared = new ClientSecurityOptions
+        {
+            Backend = backend,
+            UseCurrentUser = useCurrentUser,
+            Credential = options.Credential,
+            TargetName = "host/server",
+        };
+        Assert.Equal(expected, shared.For(connection).Backend);
+    }
+
+    /// <summary>The library of Windows takes no KDC, and other systems do not have it.</summary>
+    [Fact]
+    public void WhatTheLibraryCannotDoIsAnError()
+    {
+        var options = new RpcConnectionOptions
+        {
+            Credential = EchoService.Alice,
+            Backend = SecurityBackend.System,
+            KdcUrl = Kdc,
+        };
+        var error = Record.Exception(() => options.CreateBinder("server", EchoService.First));
+        Assert.IsType(
+            OperatingSystem.IsWindows() ? typeof(NotSupportedException) : typeof(PlatformNotSupportedException), error);
+    }
+
+    /// <summary>An account with its password, by the SSPI of Windows, on a server that checks it.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Ntlm, AuthLevel.PacketPrivacy, true)]
+    [InlineData(SecurityPackage.Ntlm, AuthLevel.PacketPrivacy, false)]
+    [InlineData(SecurityPackage.Ntlm, AuthLevel.PacketIntegrity, true)]
+    [InlineData(SecurityPackage.Negotiate, AuthLevel.PacketPrivacy, true)]
+    public async Task AnAccountWithTheLibraryOfWindows(SecurityPackage package, AuthLevel level, bool headerSigning)
+    {
+        Skip.IfNot(OperatingSystem.IsWindows());
+        var server = new RpcServer(
+            [new EchoService(EchoService.First)], new RpcServerOptions
+            {
+                Accounts = [EchoService.Alice],
+                SecurityContextFactory = SspiSecurityContextFactory.Instance,
+            });
+        var options = new RpcConnectionOptions
+        {
+            Credential = EchoService.Alice,
+            Backend = SecurityBackend.System,
+            Package = package,
+            Connector = MemoryConnector.To(server),
+            Bind = new BindConfig { AuthLevel = level, HeaderSigning = headerSigning },
+        };
+        await using var client = await RpcConnection
+            .ConnectAsync("server", 49999, EchoService.First, options).WaitAsync(EchoService.Limit);
+        for (var i = 0; i < 3; i++)
+        {
+            var answer = await client.CallAsync(EchoService.First, EchoService.WhoAmI, default);
+            Assert.Equal(@"EXAMPLE\alice", Encoding.UTF8.GetString(answer.ToArray()), ignoreCase: true);
+        }
+    }
+
     [Fact]
     public void TheOptionsDoNotShowSecrets()
     {

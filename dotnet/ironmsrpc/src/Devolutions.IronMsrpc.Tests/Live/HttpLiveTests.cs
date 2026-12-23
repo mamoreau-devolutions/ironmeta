@@ -85,8 +85,11 @@ public class HttpLiveTests
         Server = LiveServer.Host,
         Connector = TestGateway.Connector,
         Credential = LiveServer.Credential,
+        Backend = LiveServer.Backend,
         Authentication = authentication,
-        KdcUrl = authentication == HttpProxyAuthentication.Ntlm ? null : LiveServer.Kdc,
+        KdcUrl = authentication == HttpProxyAuthentication.Ntlm || LiveServer.Backend == SecurityBackend.System
+            ? null
+            : LiveServer.Kdc,
         ChannelLifetime = 128 * 1024,
     };
 
