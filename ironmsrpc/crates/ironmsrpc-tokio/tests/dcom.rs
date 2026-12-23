@@ -14,9 +14,9 @@ use ironmsrpc_ndr::{NdrDecoder, NdrEncoder};
 use ironmsrpc_pdu::status;
 use ironmsrpc_server::dcom::{ComClass, ComObject, DcomServer, REGDB_E_CLASSNOTREG};
 use ironmsrpc_server::{CallInfo, ConnectionConfig, Server, Services, SspiAuthenticator, User};
-use ironmsrpc_tokio::Error;
 use ironmsrpc_tokio::connector::{AuthPackage, Credentials};
 use ironmsrpc_tokio::dcom::{DcomClient, orpc_this};
+use ironmsrpc_tokio::{ByteStream, Connecting, Connector, Error};
 
 const CLSID_ADDER: Uuid = Uuid::new(0xADD0_0001, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IADDER: Uuid = Uuid::new(0xADD0_0002, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
@@ -127,6 +127,64 @@ async fn dcom_against_the_test_server() {
     })
     .await
     .expect("the OID leaves the ping set");
+}
+
+/// A server in memory, and the ports that its client asked for.
+struct InMemory {
+    server: Server,
+    connected: std::sync::Mutex<Vec<(String, u16)>>,
+}
+
+impl Connector for InMemory {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> Connecting<'a> {
+        self.connected.lock().unwrap().push((host.to_owned(), port));
+        let (client, stream) = tokio::io::duplex(0x1_0000);
+        let server = self.server.clone();
+        tokio::spawn(async move { server.serve_stream(stream).await });
+        Box::pin(async move { Ok(Box::new(client) as Box<dyn ByteStream>) })
+    }
+}
+
+/// The connections to the resolver, the exporter and those of the pinger all come from the connector, whichever
+/// `with_` method follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_connection_comes_from_the_connector() {
+    const EXPORTER_PORT: u16 = 49_999;
+    let server = DcomServer::new(vec![ComClass::new(CLSID_ADDER, vec![IID_IADDER], || Arc::new(Adder))]);
+    let authenticator = SspiAuthenticator::new("TESTSERVER", vec![User::new("alice", "EXAMPLE", "Passw0rd!")]);
+    let config = ConnectionConfig::new(Vec::new()).with_authenticator(Arc::new(authenticator));
+    server.set_endpoint("testserver", EXPORTER_PORT);
+    let connector = Arc::new(InMemory {
+        server: Server::new(Services::new(server.services()), config),
+        connected: std::sync::Mutex::default(),
+    });
+
+    let mut credentials = Credentials::new("EXAMPLE\\alice", "Passw0rd!");
+    credentials.package = AuthPackage::Ntlm;
+    // The name does not exist: nothing may look it up.
+    let dcom = DcomClient::new("testserver.invalid", credentials)
+        .with_connector(Arc::clone(&connector) as Arc<dyn Connector>)
+        .with_spn("host/testserver")
+        .with_ping_period(Duration::from_millis(50));
+
+    let adder = dcom.activate(CLSID_ADDER, IID_IADDER).await.expect("activation");
+    assert_eq!(add(&adder.call(OPNUM_ADD, &add_stub(40, 2)).await.unwrap()), 42);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while dcom.pings() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the background pings");
+    adder.release().await.unwrap();
+
+    let mut connected = connector.connected.lock().unwrap().clone();
+    connected.sort();
+    let host = "testserver.invalid".to_owned();
+    assert_eq!(
+        connected,
+        [(host.clone(), 135), (host.clone(), 135), (host, EXPORTER_PORT)]
+    );
 }
 
 /// Objects whose client stops pinging are reclaimed after the ping time-out ([MS-DCOM] 3.1.2.6); those still

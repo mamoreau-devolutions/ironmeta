@@ -1,6 +1,7 @@
 //! Transports: they carry whole PDUs, in two halves so that responses are read while requests are written.
 
 use core::future::Future;
+use core::pin::Pin;
 #[cfg(feature = "smb")]
 use std::sync::Arc;
 
@@ -106,6 +107,34 @@ impl TcpTransport {
         let stream = TcpStream::connect((host, port)).await?;
         stream.set_nodelay(true)?;
         Ok(Self::new(stream))
+    }
+}
+
+/// Any byte stream that can carry a connection.
+pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
+
+/// The future of [`Connector::connect`].
+pub type Connecting<'a> = Pin<Box<dyn Future<Output = std::io::Result<Box<dyn ByteStream>>> + Send + 'a>>;
+
+/// Opens the connections of a client that needs several, on ports that it learns from the server, such as
+/// [`DcomClient`](crate::dcom::DcomClient): through a tunnel or a gateway, or in memory.
+pub trait Connector: Send + Sync {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> Connecting<'a>;
+}
+
+/// Plain TCP connections.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpConnector;
+
+impl Connector for TcpConnector {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> Connecting<'a> {
+        Box::pin(async move {
+            let stream = TcpStream::connect((host, port)).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(stream) as Box<dyn ByteStream>)
+        })
     }
 }
 

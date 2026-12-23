@@ -6,6 +6,8 @@
 //! `ComplexPing` and `SimplePing` on the object resolver ([MS-DCOM] 3.2.6.2).
 
 use core::fmt;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,10 +34,11 @@ use ironmsrpc_dcom::{
     RemInterfaceRef, StdObjRef, hresult,
 };
 use ironmsrpc_pdu::{AuthLevel, SyntaxId};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 
 use crate::client::{RpcClient, default_network_client, sspi_binder_with};
-use crate::transport::TcpTransport;
+use crate::transport::{ByteStream, Connector, StreamTransport, TcpConnector};
 use crate::{Error, Result};
 use ironmsrpc_connector::sspi::network_client::NetworkClient;
 
@@ -70,6 +73,32 @@ pub fn orpc_this() -> OrpcThis {
     OrpcThis::new(new_cid())
 }
 
+/// A connection of the client. A type of its own, because rustc cannot prove that the futures of an
+/// `RpcClient` over a bare `Box<dyn ByteStream>` are `Send`.
+struct DcomStream(Box<dyn ByteStream>);
+
+type DcomTransport = StreamTransport<DcomStream>;
+
+impl AsyncRead for DcomStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DcomStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 struct Settings {
     host: String,
     /// `None` for unauthenticated connections.
@@ -79,9 +108,15 @@ struct Settings {
     network: Arc<dyn NetworkClient + Send + Sync>,
     /// The object resolver's port: 135, unless a test server listens elsewhere.
     resolver_port: u16,
+    connector: Arc<dyn Connector>,
 }
 
 impl Settings {
+    async fn connect(&self, port: u16, binder: Binder) -> Result<RpcClient<DcomTransport>> {
+        let stream = self.connector.connect(&self.host, port).await?;
+        RpcClient::bind(StreamTransport::new(DcomStream(stream)), binder).await
+    }
+
     /// An NDR20 binder for `interfaces`: DCOM interfaces reject NDR64.
     fn binder(&self, interfaces: Vec<SyntaxId>) -> Result<Binder> {
         let config = BindConfig::new(interfaces)
@@ -108,7 +143,7 @@ pub struct DcomClient {
 /// resolutions (the pinger has its own), one per object exporter while one of its objects lives.
 #[derive(Default)]
 struct Connections {
-    resolver: tokio::sync::Mutex<Option<RpcClient<TcpTransport>>>,
+    resolver: tokio::sync::Mutex<Option<RpcClient<DcomTransport>>>,
     exporters: StdMutex<BTreeMap<u64, Weak<Exporter>>>,
 }
 
@@ -131,6 +166,7 @@ impl DcomClient {
             auth_level: AuthLevel::PKT_PRIVACY,
             network: default_network_client(),
             resolver_port: OBJECT_RESOLVER_PORT,
+            connector: Arc::new(TcpConnector),
         })
     }
 
@@ -146,6 +182,7 @@ impl DcomClient {
             auth_level: AuthLevel::NONE,
             network: default_network_client(),
             resolver_port: OBJECT_RESOLVER_PORT,
+            connector: Arc::new(TcpConnector),
         })
     }
 
@@ -166,6 +203,7 @@ impl DcomClient {
             auth_level: self.settings.auth_level,
             network: Arc::clone(&self.settings.network),
             resolver_port: self.settings.resolver_port,
+            connector: Arc::clone(&self.settings.connector),
         };
         f(&mut settings);
         let period = self.pinger.period;
@@ -201,6 +239,14 @@ impl DcomClient {
     #[must_use]
     pub fn with_resolver_port(self, port: u16) -> Self {
         self.rebuild(|s| s.resolver_port = port)
+    }
+
+    /// What opens the connections to the object resolver and the object exporters (by default [`TcpConnector`]),
+    /// such as a tunnel or, in tests, a server in memory. It gets the host given to this client, and the port of the
+    /// resolver or the one that the server named for an exporter. Call before activating.
+    #[must_use]
+    pub fn with_connector(self, connector: Arc<dyn Connector>) -> Self {
+        self.rebuild(|s| s.connector = connector)
     }
 
     /// How often to ping the objects (by default [`PING_PERIOD`]). Call before activating.
@@ -299,8 +345,7 @@ impl DcomClient {
                 Some(client) => client,
                 None => {
                     let binder = self.settings.binder(vec![interface])?;
-                    let client =
-                        RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
+                    let client = self.settings.connect(self.settings.resolver_port, binder).await?;
                     resolver.insert(client)
                 }
             };
@@ -327,7 +372,7 @@ impl DcomClient {
         }
         // The bindings name the server by its own names: connect to the address the caller gave instead.
         let binder = self.settings.binder(vec![IREM_UNKNOWN2, SyntaxId::new(iid, 0, 0)])?;
-        let client = RpcClient::connect_tcp(&self.settings.host, port, binder).await?;
+        let client = self.settings.connect(port, binder).await?;
         if client.context(&SyntaxId::new(iid, 0, 0)).is_err() {
             tracing::debug!(%iid, "the object exporter rejected the interface");
         }
@@ -429,7 +474,7 @@ impl DcomClient {
 
 /// A connection to an object exporter (one OXID).
 struct Exporter {
-    client: RpcClient<TcpTransport>,
+    client: RpcClient<DcomTransport>,
     oxid: u64,
     ipid_rem_unknown: Uuid,
 }
@@ -671,7 +716,7 @@ impl Drop for Pinger {
 struct PingState {
     settings: Arc<Settings>,
     successes: Arc<AtomicU64>,
-    client: Option<RpcClient<TcpTransport>>,
+    client: Option<RpcClient<DcomTransport>>,
     set_id: u64,
     sequence: u16,
     /// The OIDs in the set with the number of live `ComObject`s on each, and the changes not sent yet.
@@ -753,7 +798,7 @@ impl PingState {
             Some(client) => client,
             None => {
                 let binder = self.settings.binder(vec![IOBJECT_EXPORTER])?;
-                let client = RpcClient::connect_tcp(&self.settings.host, self.settings.resolver_port, binder).await?;
+                let client = self.settings.connect(self.settings.resolver_port, binder).await?;
                 self.client.insert(client)
             }
         };

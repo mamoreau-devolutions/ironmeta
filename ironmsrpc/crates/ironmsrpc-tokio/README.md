@@ -15,7 +15,8 @@ The Tokio driver of IronMSRPC, on top of `ironmsrpc-connector` and `ironmsrpc-dc
 - `epm`: endpoint resolution through the endpoint mapper;
 - `dcom::DcomClient`: activation, ORPC calls, `QueryInterface`, `RemRelease`, and a background task that pings
   the live objects; `DcomClient::unauthenticated` (or `with_auth_level(AuthLevel::NONE)`) binds without
-  authentication, for servers and object sinks that allow it;
+  authentication, for servers and object sinks that allow it; `DcomClient::with_connector` opens its connections
+  with a `Connector`, such as a tunnel or a server in memory, instead of TCP;
 - `kdc_proxy` (feature `kdc-proxy`, on by default): Kerberos through a KDC proxy ([MS-KKDCP]). A KDC URL such as
   `https://gateway.example.com/KdcProxy` in `Credentials::kdc_url` works for every bind (`sspi_binder`,
   `DcomClient`): `KdcNetworkClient` POSTs the `KDC-PROXY-MESSAGE`s sspi-rs makes on the Tokio runtime, over
