@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Microsoft.Win32.SafeHandles;
 
@@ -45,15 +46,40 @@ internal static partial class CurrentUser
     }
 
     /// <summary>Runs <paramref name="action"/> as the user that <see cref="Keep"/> noted, if it did.</summary>
-    public static T Run<T>(SqlCredentials credentials, Func<T> action) =>
-        OperatingSystem.IsWindows()
-        && credentials is SqlCredentials.Integrated { Options: { UseCurrentUser: true, UserToken: { } token } }
-            ? WindowsIdentity.RunImpersonated(token, action)
-            : action();
+    public static T Run<T>(SqlCredentials credentials, Func<T> action)
+    {
+        if (!OperatingSystem.IsWindows()
+            || credentials is not SqlCredentials.Integrated { Options: { UseCurrentUser: true, UserToken: { } token } })
+        {
+            return action();
+        }
 
-    /// <summary>What tells <paramref name="identity"/> from those that log in to servers as others.</summary>
+        // RunImpersonated forgets a user whom the thread impersonates by Windows' own functions, and the application would go on
+        // as the process. This gives the thread its user back, and the context keeps nothing of either.
+        using var process = ProcessUser.Enter();
+        if (ExecutionContext.Capture() is not { } context)
+        {
+            return WindowsIdentity.RunImpersonated(token, action);
+        }
+
+        T result = default!;
+        ExecutionContext.Run(
+            context,
+            _ => result = OperatingSystem.IsWindows() ? WindowsIdentity.RunImpersonated(token, action) : action(),
+            null);
+        return result;
+    }
+
+    /// <summary>
+    /// What tells <paramref name="identity"/> from those that log in to servers as others, or cannot: a user whom the thread may
+    /// only identify gets no connection that the same user opened with more rights.
+    /// </summary>
     [SupportedOSPlatform("windows")]
-    internal static string Name(WindowsIdentity identity) => $"{identity.User?.Value}{FindNetworkLogon(identity)}";
+    internal static string Name(WindowsIdentity identity)
+    {
+        var limit = identity.ImpersonationLevel == TokenImpersonationLevel.Identification ? "/identified" : "";
+        return $"{identity.User?.Value}{limit}{FindNetworkLogon(identity)}";
+    }
 
     /// <summary>
     /// The logon session, when its credentials for the network may not be those of the user: <c>runas /netonly</c> keeps the

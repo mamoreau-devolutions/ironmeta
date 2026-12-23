@@ -31,6 +31,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Whom a test impersonates. -->
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\WindowsUser.cs" LinkBase="Common" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Recorded from SQL Server by the Rust test suite. -->
     <None Include="..\..\..\..\ironsql\fuzz\corpus\**\*" LinkBase="Corpus" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

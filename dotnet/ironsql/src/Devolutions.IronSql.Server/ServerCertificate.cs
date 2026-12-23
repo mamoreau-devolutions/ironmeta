@@ -1,6 +1,7 @@
 using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronSql.Server;
 
@@ -14,6 +15,8 @@ internal sealed class ServerCertificate : IDisposable
     /// <param name="intermediates">The authorities between it and the root, which clients are sent.</param>
     public ServerCertificate(X509Certificate2 certificate, X509Certificate2Collection? intermediates = null)
     {
+        // As TLS later: Windows may refuse the key and the chain to a user whom the caller impersonates.
+        using var process = ProcessUser.Enter();
         _given = certificate;
         _used = WithUsableKey(certificate);
         Context = SslStreamCertificateContext.Create(_used, intermediates, offline: true);

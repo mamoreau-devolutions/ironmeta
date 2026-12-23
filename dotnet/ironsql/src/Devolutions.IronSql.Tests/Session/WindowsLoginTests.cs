@@ -25,7 +25,10 @@ public sealed class WindowsLoginTests
     /// Loads all assemblies first. The runtime loads them when code first needs them, as the user of the thread: the
     /// anonymous user may not read them, and the runtime keeps that failure for the rest of the process.
     /// </summary>
-    static WindowsLoginTests()
+    static WindowsLoginTests() => LoadAssemblies();
+
+    /// <inheritdoc cref="WindowsLoginTests()"/>
+    internal static void LoadAssemblies()
     {
         var names = new HashSet<string>();
         var assemblies = new Stack<Assembly>([typeof(WindowsLoginTests).Assembly]);
@@ -465,7 +468,7 @@ public sealed class WindowsLoginTests
     private static extern bool LogonUserW(
         string user, string domain, string password, int type, int provider, out SafeAccessTokenHandle token);
 
-    private sealed class Factory(Func<ClientSecurityOptions, ISecurityContext> create) : ISecurityContextFactory
+    internal sealed class Factory(Func<ClientSecurityOptions, ISecurityContext> create) : ISecurityContextFactory
     {
         public ISecurityContext CreateClient(ClientSecurityOptions options) => create(options);
 

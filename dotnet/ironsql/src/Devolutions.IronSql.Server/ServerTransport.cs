@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 using Devolutions.IronSql.Pdu;
 
@@ -75,7 +76,8 @@ internal sealed class ServerTransport(Stream stream, SqlServerOptions options) :
             authentication.ApplicationProtocols = [new SslApplicationProtocol(TdsVersion.Tds8Alpn.ToArray())];
         }
 
-        await _tls.AuthenticateAsServerAsync(authentication, cancellationToken).ConfigureAwait(false);
+        // Windows may refuse TLS to a user whom the caller impersonates.
+        await ProcessUser.RunAsync(() => _tls.AuthenticateAsServerAsync(authentication, cancellationToken)).ConfigureAwait(false);
         await _raw.EndHandshakeAsync(cancellationToken).ConfigureAwait(false);
     }
 

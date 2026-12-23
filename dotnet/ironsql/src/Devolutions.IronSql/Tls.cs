@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSql.Connector;
 
 namespace Devolutions.IronSql;
@@ -53,15 +54,17 @@ internal static class Tls
         };
         try
         {
-            if (async)
+            // Windows may refuse TLS to a user whom the caller impersonates. There is no client certificate that would be theirs.
+            await ProcessUser.RunAsync(() =>
             {
-                await tls.AuthenticateAsClientAsync(authentication, deadline.Token).ConfigureAwait(false);
-            }
-            else
-            {
-                tls.AuthenticateAsClient(authentication);
-            }
+                if (async)
+                {
+                    return tls.AuthenticateAsClientAsync(authentication, deadline.Token);
+                }
 
+                tls.AuthenticateAsClient(authentication);
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
             await inner.StopWrapping(async).ConfigureAwait(false);
             return (tls, inner);
         }
@@ -101,7 +104,8 @@ internal static class Tls
 
         if (config.ServerCertificate is { } path)
         {
-            using var expected = LoadCertificate(path);
+            // A file that the user can read, not the process.
+            using var expected = ProcessUser.RunAsCaller(() => LoadCertificate(path));
             return expected.RawDataMemory.Span.SequenceEqual(der);
         }
 
@@ -127,7 +131,7 @@ internal static class Tls
         deadline.Pause();
         try
         {
-            return decide(sender, certificate, chain, errors);
+            return ProcessUser.RunAsCaller(() => decide(sender, certificate, chain, errors));
         }
         finally
         {
