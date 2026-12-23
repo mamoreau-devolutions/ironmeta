@@ -687,7 +687,7 @@ async fn kerberos_through_a_kdc_proxy() {
         assert_eq!(https.requests(), relayed);
 
         #[cfg(feature = "winrm-credssp")]
-        if std::env::var_os("IRONWMI_WINRM_CREDSSP").is_some() {
+        if std::env::var("IRONWMI_WINRM_CREDSSP").is_ok_and(|v| !v.is_empty()) {
             let mut client = ironwmi_tokio::WinRmConnector::credssp(&server, credentials(AuthPackage::Negotiate, url))
                 .with_kdc_proxy(trusting)
                 .connect("root\\cimv2")
@@ -777,7 +777,7 @@ async fn kerberos_through_a_real_kdc_proxy() {
     client.close().await.expect("close");
 
     #[cfg(feature = "winrm-credssp")]
-    if std::env::var_os("IRONWMI_WINRM_CREDSSP").is_some() {
+    if std::env::var("IRONWMI_WINRM_CREDSSP").is_ok_and(|v| !v.is_empty()) {
         let mut client = ironwmi_tokio::WinRmConnector::credssp(&server, credentials(AuthPackage::Negotiate))
             .with_kdc_proxy(config.clone())
             .connect("root\\cimv2")
@@ -997,5 +997,30 @@ async fn options_select_provider_architecture_over_winrm() {
     let deleted = registry(&mut client, "DeleteKey", &format!("SOFTWARE\\{name}")).await;
     assert_eq!(return_value(&deleted), Some(0));
     assert!(found, "{name} not in WOW6432Node");
+    client.close().await.expect("close");
+}
+
+/// Line ends and tabs of a value reach Windows and come back as they are: it reads no character reference, and writes none.
+#[tokio::test]
+async fn control_characters_over_winrm() {
+    let Some(mut client) = connect().await else { return };
+    let name = format!("IRONWMI_TEXT_{}", std::process::id());
+    let keys = [("Name", name.as_str()), ("UserName", "<SYSTEM>")];
+    let text = "a\r\nb\nc\rd\te<&>\"' \u{e9}\u{4e2d}\u{1f600} ";
+    client
+        .create(
+            "Win32_Environment",
+            &[
+                ("Name", Value::Text(name.clone())),
+                ("UserName", Value::Text("<SYSTEM>".into())),
+                ("VariableValue", Value::Text(text.into())),
+            ],
+        )
+        .await
+        .expect("create");
+    let query = format!("SELECT * FROM Win32_Environment WHERE Name = '{name}'");
+    let found = client.query(&query).await;
+    client.delete("Win32_Environment", &keys).await.expect("delete");
+    assert_eq!(found.expect("query")[0].text("VariableValue"), Some(text));
     client.close().await.expect("close");
 }

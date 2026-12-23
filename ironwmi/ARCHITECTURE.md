@@ -133,6 +133,10 @@ sent again: a connection that closes before the response may have carried one th
 method must not run twice. Requests wait at most the operation timeout plus 30 s (`set_timeout`), TCP
 connections and TLS handshakes 30 s.
 
+Texts cross WinRM as Windows writes them, not as XML has it: CR, LF and tab as they are, both ways. Windows reads no
+character reference: `&#13;` would be five characters of the value (checked on Windows). A proxy
+refuses requests with one, as its policy would judge another text than the one that Windows gets.
+
 `query_with_references` asks for `EnumerateObjectAndEPR` (DSP0226 8.7, [MS-WSMV] 3.1.4.1.17): WMI gives
 each instance's endpoint reference, also for projections and singletons, so object paths need no class
 definition. A reference-valued key comes as a nested endpoint reference (DSP0226 5.1.2.2); the selectors

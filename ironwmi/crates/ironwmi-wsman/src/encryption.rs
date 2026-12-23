@@ -99,7 +99,8 @@ fn decode_at(body: &[u8], from: usize) -> Result<(Encrypted<'_>, usize)> {
         .ok_or_else(|| bad("truncated"))?;
     let plain_length = core::str::from_utf8(&body[at..end])
         .ok()
-        .and_then(|s| s.parse().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|length| usize::try_from(length).ok())
         .ok_or_else(|| bad("bad length"))?;
     let octet = b"application/octet-stream\r\n";
     let start = find(body, octet, end).ok_or_else(|| bad("no octet-stream part"))? + octet.len();
@@ -127,6 +128,15 @@ fn decode_at(body: &[u8], from: usize) -> Result<(Encrypted<'_>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_length_over_32_bits_is_refused() {
+        for (length, is_read) in [("4294967295", true), ("4294967296", false), ("55555555555", false)] {
+            let body = String::from_utf8(encode(Protocol::Spnego, 5, b"abc", b"sealed")).unwrap();
+            let body = body.replace("Length=5", &format!("Length={length}"));
+            assert_eq!(decode(body.as_bytes()).is_ok(), is_read, "{length}");
+        }
+    }
 
     #[test]
     fn roundtrip() {

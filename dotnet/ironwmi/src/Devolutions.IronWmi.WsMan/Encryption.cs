@@ -133,7 +133,7 @@ public static class Encryption
             throw Bad("truncated");
         }
 
-        if (end == at || !long.TryParse(
+        if (end == at || !uint.TryParse(
                 Encoding.ASCII.GetString(body[at..end]),
                 NumberStyles.None,
                 CultureInfo.InvariantCulture,

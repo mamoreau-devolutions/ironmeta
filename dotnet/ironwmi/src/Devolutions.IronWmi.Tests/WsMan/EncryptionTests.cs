@@ -60,6 +60,7 @@ public class EncryptionTests
     [InlineData("Length=5")]
     [InlineData("Length=x\r\n")]
     [InlineData("Length=99999999999999999999999\r\n")]
+    [InlineData("Length=4294967296\r\napplication/octet-stream\r\n\u0001\u0000\u0000\u0000abc--Encrypted Boundary")]
     [InlineData("Length=5\r\n")]
     [InlineData("Length=5\r\napplication/octet-stream\r\n")]
     [InlineData("Length=5\r\napplication/octet-stream\r\n\u0001\u0000\u0000")]

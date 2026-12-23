@@ -170,6 +170,11 @@ fn check(envelope: &str) -> Result<()> {
     use quick_xml::events::Event;
     use quick_xml::name::{Namespace, ResolveResult};
 
+    // Windows reads `&#65;` as these five characters, others as `A`.
+    if envelope.contains("&#") {
+        return Err(Error::Xml("a character reference".to_owned()));
+    }
+
     // The open elements, from the root's parent down: the name and the children of those that are read.
     let mut open: Vec<Option<(String, HashSet<String>)>> = vec![Some((String::new(), HashSet::new()))];
     let mut reader = quick_xml::NsReader::from_str(envelope);
@@ -211,9 +216,7 @@ fn check(envelope: &str) -> Result<()> {
                             return Err(Error::Xml(format!("{name} is ambiguous")));
                         }
                         if name == "Selector" && local == "Name" {
-                            let value = attribute
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                .map_err(|error| Error::Xml(error.to_string()))?;
+                            let value = crate::xml::attribute_value(&attribute)?;
                             key = format!("{name} {}", value.to_ascii_uppercase());
                         }
                     }
@@ -238,7 +241,7 @@ impl RequestInfo {
     /// Reads the request envelope `envelope`.
     ///
     /// Refuses one that a server could read otherwise: an element it reads that comes twice, or that is not in its
-    /// namespace, and a DOCTYPE.
+    /// namespace, a DOCTYPE, and a character reference (`&#65;`).
     pub fn parse(envelope: &str) -> Result<Self> {
         let document = envelope;
         let envelope = parse(document)?;
@@ -623,6 +626,18 @@ mod tests {
     }
 
     // A policy reading the first of two same-named blocks would judge another request than the server runs.
+    // Windows does not read them: a policy would decide on another text than the one the server gets.
+    #[test]
+    fn character_references_are_refused() {
+        let request = |text: &str| {
+            envelope(&request::enumerate_wql("root/cimv2", "SELECT * FROM Win32_Share", 1)).replace("Win32_Share", text)
+        };
+        assert!(RequestInfo::parse(&request("Win32_Share")).is_ok());
+        for text in ["Win32_&#83;hare", "Win32_&#x53;hare"] {
+            assert!(RequestInfo::parse(&request(text)).is_err(), "{text}");
+        }
+    }
+
     #[test]
     fn duplicate_blocks_are_refused() {
         let service = crate::wmi_resource_uri("root\\cimv2", "Win32_Service");

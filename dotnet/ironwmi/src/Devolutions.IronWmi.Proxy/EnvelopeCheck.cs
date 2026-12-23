@@ -48,6 +48,12 @@ internal static class EnvelopeCheck
     /// <summary>Why the server may read the envelope otherwise; null when it does not.</summary>
     public static string? Problem(string envelope)
     {
+        // Windows reads `&#65;` as these five characters, others as `A`.
+        if (envelope.Contains("&#", StringComparison.Ordinal))
+        {
+            return "a character reference";
+        }
+
         // The open elements that are known, from the root down.
         var open = new List<(string Name, HashSet<string> Children)> { ("", []) };
         try

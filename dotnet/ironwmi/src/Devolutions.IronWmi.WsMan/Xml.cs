@@ -146,7 +146,10 @@ public static class Xml
             DtdProcessing = DtdProcessing.Prohibit,
             XmlResolver = null,
             Namespaces = false,
-            Normalization = true,
+
+            // Line ends stay as they are, where XML 1.0 (2.11, 3.3.3) makes them LF, or spaces in an attribute: Windows
+            // writes a CR of a value as it is, and its own client reads it so.
+            Normalization = false,
             WhitespaceHandling = WhitespaceHandling.All,
             EntityHandling = EntityHandling.ExpandEntities,
         };
@@ -221,7 +224,7 @@ public static class Xml
                 case XmlNodeType.SignificantWhitespace:
                     if (stack.Count > 0)
                     {
-                        stack[^1].Text.Append(reader.Value);
+                        stack[^1].Text.Append(Value(reader));
                     }
 
                     break;
@@ -246,6 +249,10 @@ public static class Xml
         return colon < 0 ? (null, raw) : (raw[..colon], raw[(colon + 1)..]);
     }
 
+    /// <summary>The value of a node. The reader takes <c>&amp;#0;</c> when it does not normalize.</summary>
+    private static string Value(XmlTextReader reader) =>
+        reader.Value.Contains('\0') ? throw WsManException.Xml("a null character") : reader.Value;
+
     private static Element Start(XmlTextReader reader)
     {
         var (prefix, name) = SplitName(reader.Name);
@@ -260,7 +267,7 @@ public static class Xml
                     continue;
                 }
 
-                element.Attributes.Add((local, reader.Value));
+                element.Attributes.Add((local, Value(reader)));
             }
             while (reader.MoveToNextAttribute());
 
@@ -271,6 +278,10 @@ public static class Xml
     }
 
     /// <summary>Escapes text for element content and attribute values.</summary>
+    /// <remarks>
+    /// CR, LF and tab stay as they are, as Windows' client sends them: Windows does not read character references,
+    /// <c>&amp;#13;</c> would be five characters of the value. Another parser than <see cref="Parse"/> reads CR LF as LF.
+    /// </remarks>
     public static string Escape(string text)
     {
         var escaped = new StringBuilder(text.Length);
@@ -292,18 +303,6 @@ public static class Xml
                     break;
                 case '\'':
                     escaped.Append("&apos;");
-                    break;
-
-                // As character references: a parser normalizes literal CR (and CR LF) to LF, and tab and LF to spaces
-                // in attribute values (XML 1.0 2.11, 3.3.3).
-                case '\r':
-                    escaped.Append("&#13;");
-                    break;
-                case '\n':
-                    escaped.Append("&#10;");
-                    break;
-                case '\t':
-                    escaped.Append("&#9;");
                     break;
                 default:
                     escaped.Append(c);

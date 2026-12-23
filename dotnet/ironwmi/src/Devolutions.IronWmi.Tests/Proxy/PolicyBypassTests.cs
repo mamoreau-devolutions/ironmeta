@@ -186,6 +186,9 @@ public class PolicyBypassTests
             good.Replace("<w:ResourceURI", "<x:ResourceURI xmlns:x=\"urn:x\"", StringComparison.Ordinal)
                 .Replace("</w:ResourceURI>", "</x:ResourceURI>", StringComparison.Ordinal),
 
+            // Windows would read the reference as five characters.
+            good.Replace("Win32_Service", "Win32_&#83;ervice", StringComparison.Ordinal),
+
             // Nothing below another root would be checked.
             envelope.Replace("<s:Envelope", "<s:Other", StringComparison.Ordinal)
                 .Replace("</s:Envelope>", "</s:Other>", StringComparison.Ordinal),

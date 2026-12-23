@@ -58,6 +58,9 @@ public class XmlTests
     public void ControlCharactersSurviveARoundTrip()
     {
         var text = "a\r\nb\tc\rd";
+
+        // Windows reads no character reference.
+        Assert.Equal(text, Xml.Escape(text));
         var element = Xml.Parse($"<e x=\"{Xml.Escape(text)}\">{Xml.Escape(text)}</e>");
         Assert.Equal(text, element.Text);
         Assert.Equal(text, element.Attribute("x"));
@@ -132,6 +135,7 @@ public class XmlTests
     [InlineData("</a>")]
     [InlineData("<a b='1' b='2'/>")]
     [InlineData("<a>&#0;</a>")]
+    [InlineData("<a b='&#0;'/>")]
     [InlineData("<a>&#xFFFFFFFF;</a>")]
     [InlineData("<a b=\"<\"/>")]
     [InlineData("text")]

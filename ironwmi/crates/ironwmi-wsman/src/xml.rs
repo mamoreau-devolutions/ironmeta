@@ -2,7 +2,7 @@
 //! (prefixes dropped), which is unambiguous in the messages WinRM sends.
 
 use quick_xml::Reader;
-use quick_xml::XmlVersion;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::cim::Reference;
@@ -56,6 +56,13 @@ fn split_name(raw: &str) -> Result<(Option<String>, String)> {
     })
 }
 
+/// The value of an attribute, as [`parse`] reads it.
+pub(crate) fn attribute_value(attribute: &Attribute<'_>) -> Result<String> {
+    quick_xml::escape::unescape(&attribute.value)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|error| Error::Xml(error.to_string()))
+}
+
 fn start(e: &BytesStart<'_>) -> Result<Element> {
     let (prefix, name) = split_name(e.name().as_ref())?;
     let mut attributes = Vec::new();
@@ -65,10 +72,7 @@ fn start(e: &BytesStart<'_>) -> Result<Element> {
         if prefix.as_deref() == Some("xmlns") || (prefix.is_none() && local == "xmlns") {
             continue;
         }
-        let value = attribute
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|err| Error::Xml(err.to_string()))?;
-        attributes.push((local, value.into_owned()));
+        attributes.push((local, attribute_value(&attribute)?));
     }
     Ok(Element {
         name,
@@ -149,6 +153,9 @@ impl Limits {
 }
 
 /// Parses a document into its root element.
+///
+/// Line ends stay as they are, where XML 1.0 (2.11, 3.3.3) makes them LF, or spaces in an attribute: Windows writes a CR of
+/// a value as it is, and its own client reads it so.
 pub fn parse(document: &str) -> Result<Element> {
     let mut reader = Reader::from_str(document);
     let mut limits = Limits::default();
@@ -200,12 +207,12 @@ pub fn parse(document: &str) -> Result<Element> {
             }
             Event::Text(t) => {
                 if let Some(element) = stack.last_mut() {
-                    element.text.push_str(&t.xml10_content());
+                    element.text.push_str(&t);
                 }
             }
             Event::CData(t) => {
                 if let Some(element) = stack.last_mut() {
-                    element.text.push_str(&t.xml10_content());
+                    element.text.push_str(&t);
                 }
             }
             Event::GeneralRef(r) => {
@@ -226,6 +233,9 @@ pub fn parse(document: &str) -> Result<Element> {
 }
 
 /// Escapes text for element content and attribute values.
+///
+/// CR, LF and tab stay as they are, as Windows' client sends them: Windows does not read character references, `&#13;` would
+/// be five characters of the value. Another parser than [`parse`] reads CR LF as LF.
 pub fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -235,11 +245,6 @@ pub fn escape(text: &str) -> String {
             '&' => escaped.push_str("&amp;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            // As character references: a parser normalizes literal CR (and CR LF) to LF, and tab and LF
-            // to spaces in attribute values (XML 1.0 2.11, 3.3.3).
-            '\r' => escaped.push_str("&#13;"),
-            '\n' => escaped.push_str("&#10;"),
-            '\t' => escaped.push_str("&#9;"),
             c => escaped.push(c),
         }
     }
@@ -276,6 +281,8 @@ mod tests {
     #[test]
     fn control_characters_survive_a_round_trip() {
         let text = "a\r\nb\tc\rd";
+        // Windows reads no character reference.
+        assert_eq!(escape(text), text);
         let element = parse(&format!("<e x=\"{0}\">{0}</e>", escape(text))).unwrap();
         assert_eq!(element.text, text);
         assert_eq!(element.attribute("x"), Some(text));

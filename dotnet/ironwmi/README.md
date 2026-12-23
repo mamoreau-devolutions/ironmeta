@@ -152,7 +152,8 @@ Some tests need more, and are skipped without it:
 - Live: `IRONWMI_TEST_SERVER` (the full name of a Windows host, for DCOM), `IRONWMI_WINRM_SERVER`,
   `IRONWMI_WINRM_HTTPS_SERVER`, `IRONWMI_WINRM_CREDSSP` (a server that allows CredSSP), `IRONWMI_TEST_USER` (`DOMAIN\user`), `IRONWMI_TEST_PASSWORD`, `IRONWMI_TEST_KDC`
   (`tcp://dc.example.com:88`, or the URL of a KDC proxy). `IRONWMI_TEST_WINDOWS_CLIENT=1` also runs the CIM cmdlets of
-  Windows PowerShell against the C# server and proxy.
+  Windows PowerShell against the C# server and proxy. `IRONWMI_TEST_GATEWAY` (`ws://127.0.0.1:7171`) is a Devolutions
+  Gateway that validates no tokens, for the same tests through it, with and without credential injection.
 
 ## Differences from Rust
 
