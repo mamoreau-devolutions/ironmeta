@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod accept;
 mod agent;
 mod config_file;
 mod driver;
@@ -200,7 +201,7 @@ impl Client {
     /// The next connection to `listener`, or an error once the connection to the server is gone.
     async fn accept_local(&self, listener: &TcpListener) -> TokioResult<(TcpStream, SocketAddr)> {
         tokio::select! {
-            accepted = listener.accept() => Ok(accepted?),
+            accepted = accept::next(|| listener.accept()) => Ok(accepted?),
             () = self.commands.closed() => Err(TokioError::closed()),
         }
     }

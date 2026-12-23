@@ -55,8 +55,7 @@ internal sealed partial class Tool
         {
             for (var number = 1; ; number++)
             {
-                var client = await listener.AcceptTcpClientAsync(cancellationToken);
-                client.NoDelay = true;
+                var client = await PortForward.AcceptAsync(listener.AcceptSocketAsync, cancellationToken);
                 connections.RemoveAll(connection => connection.IsCompleted);
                 connections.Add(ServeAsync(client, number));
             }
@@ -66,16 +65,19 @@ internal sealed partial class Tool
             await Task.WhenAll(connections);
         }
 
-        async Task ServeAsync(TcpClient client, int number)
+        async Task ServeAsync(Socket client, int number)
         {
             await Task.Yield();
             using (client)
             {
-                Log(number, $"connection from {client.Client.RemoteEndPoint}");
                 using var filter = new LoggingFilter(this, args, login, password, number);
                 try
                 {
-                    await proxy.ServeAsync(client.GetStream(), new PolicyFilter(policy, filter), cancellationToken);
+                    // These fail too when the client left already.
+                    Log(number, $"connection from {client.RemoteEndPoint}");
+                    client.NoDelay = true;
+                    await using var stream = new NetworkStream(client);
+                    await proxy.ServeAsync(stream, new PolicyFilter(policy, filter), cancellationToken);
                     Log(number, "ended");
                 }
                 catch (Exception e) when (e is IOException or WireFormatException or SocketException or TimeoutException

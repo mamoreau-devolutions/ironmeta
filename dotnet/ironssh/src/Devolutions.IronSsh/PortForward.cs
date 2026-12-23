@@ -54,26 +54,34 @@ public sealed class PortForward : IDisposable
         {
             while (true)
             {
-                Socket client;
-                try
-                {
-                    client = await socket.AcceptAsync(token).ConfigureAwait(false);
-                }
-                catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
-                {
-                    // That client left already.
-                    continue;
-                }
-                catch (SocketException e) when (e.SocketErrorCode is SocketError.TooManyOpenSockets or SocketError.NoBufferSpaceAvailable)
-                {
-                    await Task.Delay(100, token).ConfigureAwait(false);
-                    continue;
-                }
-
+                var client = await AcceptAsync(socket.AcceptAsync, token).ConfigureAwait(false);
                 _ = Task.Run(() => ServeAsync(client, () => serve(client, token)), CancellationToken.None);
             }
         });
         return forward;
+    }
+
+    /// <summary>
+    /// The next connection that <paramref name="accept"/> gives. A client that left before it was accepted is skipped, and a
+    /// shortage of sockets waits shortly: neither says anything about the listener, whose own failures are thrown.
+    /// </summary>
+    internal static async Task<Socket> AcceptAsync(Func<CancellationToken, ValueTask<Socket>> accept, CancellationToken token)
+    {
+        while (true)
+        {
+            try
+            {
+                return await accept(token).ConfigureAwait(false);
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            {
+                // That client left already.
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.TooManyOpenSockets or SocketError.NoBufferSpaceAvailable)
+            {
+                await Task.Delay(100, token).ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>Takes the connections of a remote forwarding to <paramref name="connect"/>.</summary>

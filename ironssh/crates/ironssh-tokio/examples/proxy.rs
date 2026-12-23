@@ -27,6 +27,9 @@ use ironssh_tokio::proxy::{
 };
 use ironssh_tokio::{ChannelId, Config, Credentials, HostKeyPolicy, UserKey};
 
+#[path = "../src/accept.rs"]
+mod accept;
+
 /// What every connection shares.
 struct Settings {
     proxy_password: String,
@@ -168,7 +171,7 @@ async fn run() -> Result<(), String> {
     let _ = writeln!(std::io::stderr(), "listening on {listen}");
     let login_slots = LoginSlots::default();
     for connection in 0.. {
-        let (socket, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+        let (socket, peer) = accept::next(|| listener.accept()).await.map_err(|e| e.to_string())?;
         log(connection, format_args!("connection from {peer}"));
         let filter = Filter {
             settings: Arc::clone(&settings),

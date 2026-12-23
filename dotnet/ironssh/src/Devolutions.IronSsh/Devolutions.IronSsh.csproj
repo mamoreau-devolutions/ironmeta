@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Devolutions.IronSsh.Tests" />
+    <InternalsVisibleTo Include="ironssh" />
     <ProjectReference Include="..\Devolutions.IronSsh.Connector\Devolutions.IronSsh.Connector.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Sftp\Devolutions.IronSsh.Sftp.csproj" />
     <ProjectReference Include="..\Devolutions.IronSsh.Native\Devolutions.IronSsh.Native.csproj" />

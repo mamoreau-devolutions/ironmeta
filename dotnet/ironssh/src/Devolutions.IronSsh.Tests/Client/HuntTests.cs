@@ -324,4 +324,23 @@ public class HuntTests
 
         Assert.Equal(expected.ToArray(), actual.ToArray());
     }
+
+    /// <summary>The proxy tool ended at the first connection that failed before it was accepted.</summary>
+    [Fact]
+    public async Task OnlyAFailureOfTheListenerEndsIt()
+    {
+        using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        var results = new Queue<SocketError>(
+        [
+            SocketError.ConnectionReset, SocketError.ConnectionAborted, SocketError.TooManyOpenSockets, SocketError.Success,
+            SocketError.InvalidArgument,
+        ]);
+        Task<Socket> NextAsync() => PortForward.AcceptAsync(
+            _ => results.Dequeue() is var error and not SocketError.Success
+                ? ValueTask.FromException<Socket>(new SocketException((int)error))
+                : ValueTask.FromResult(socket),
+            CancellationToken.None);
+        Assert.Same(socket, await NextAsync());
+        Assert.Equal(SocketError.InvalidArgument, (await Assert.ThrowsAsync<SocketException>(NextAsync)).SocketErrorCode);
+    }
 }
