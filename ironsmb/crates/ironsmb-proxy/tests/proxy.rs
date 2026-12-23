@@ -1607,7 +1607,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
-/// A server whose pipe `rpc` answers each write with `re:` and the write.
+/// A server whose pipe `rpc` answers each write that has data with `re:` and the data.
 async fn pipe_backend() -> (Backend, ServerPipe) {
     let pipe = ServerPipe::default();
     let seen = pipe.clone();
@@ -1616,6 +1616,9 @@ async fn pipe_backend() -> (Backend, ServerPipe) {
         async move {
             let _open = Counted::new(&seen.open);
             while let Some(data) = end.incoming.recv().await {
+                if data.is_empty() {
+                    continue;
+                }
                 seen.written.lock().unwrap().push(data.clone());
                 end.outgoing.send([b"re:", data.as_slice()].concat());
             }
@@ -1799,6 +1802,23 @@ async fn a_read_that_waits_moves_to_the_service() {
         pipe.close().await.unwrap();
     }
     drop(tree);
+    finish(task).await;
+    backend.handle.shutdown().await;
+}
+
+/// A transceive without input only reads: it moves too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_transceive_moves_to_the_service() {
+    let (backend, _) = pipe_backend().await;
+    let (proxy, task) = pipe_proxy(backend.connect(), AllowAll, TakeAuth::new(mark));
+    let tree = pipe_client(proxy).await;
+    let pipe = open_pipe(&tree).await;
+    let (read, ()) = tokio::join!(pipe.transceive(Vec::new(), 100), async {
+        tokio::time::sleep(A_WHILE).await;
+        pipe.write_all_at(0, b"auth").await.unwrap();
+    });
+    assert_eq!(read.unwrap(), b">re:<auth");
+    drop((pipe, tree));
     finish(task).await;
     backend.handle.shutdown().await;
 }

@@ -1,6 +1,7 @@
 //! The Tokio driver of the terminate-and-reoriginate mode.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -595,31 +596,27 @@ impl<F: Filter> CallContext<F> {
                 None => return self.outbound(call, body).await,
             },
             RequestBody::Read(read) => {
-                let service = match pipe.reader() {
-                    Reader::Service(service) => service,
-                    Reader::Server => return self.outbound(call, body).await,
-                    Reader::Nobody => return Err(NtStatus::PIPE_BROKEN.into()),
-                    Reader::ServerUntilTaken(mut taken) => {
-                        // Dropped before `taken`, which cancels it on the server.
-                        let request = self.outbound(call, body.clone());
-                        tokio::select! {
-                            biased;
-                            answer = request => return answer,
-                            () = pipe::taken(&mut taken) => {}
-                        }
-                        drop(taken);
-                        pipe.service().ok_or(NtStatus::PIPE_BROKEN)?
-                    }
+                let service = match self.reader(call, &body, &pipe).await? {
+                    ControlFlow::Continue(service) => service,
+                    ControlFlow::Break(answer) => return Ok(answer),
                 };
                 pipe::read_response(service.read(read.length as usize, commit).await?)
             }
             RequestBody::Ioctl(ioctl) if ioctl.ctl_code == fsctl::PIPE_TRANSCEIVE => {
-                let Some((service, written)) = pipe.writer(&self.outbound, &call.user, &ioctl.input)? else {
-                    return self.outbound(call, body).await;
+                let service = match pipe.writer(&self.outbound, &call.user, &ioctl.input)? {
+                    Some((service, written)) => {
+                        if !written {
+                            service.write(&ioctl.input).await?;
+                        }
+                        service
+                    }
+                    // It only reads, also while nobody has the pipe.
+                    None if ioctl.input.is_empty() => match self.reader(call, &body, &pipe).await? {
+                        ControlFlow::Continue(service) => service,
+                        ControlFlow::Break(answer) => return Ok(answer),
+                    },
+                    None => return self.outbound(call, body).await,
                 };
-                if !written {
-                    service.write(&ioctl.input).await?;
-                }
                 let output = service.read(ioctl.max_output_response as usize, commit).await?;
                 pipe::ioctl_response(ioctl.ctl_code, ioctl.file_id, output)
             }
@@ -638,6 +635,32 @@ impl<F: Filter> CallContext<F> {
             ..Header::default()
         };
         Ok((header, body))
+    }
+
+    /// The service that answers a read, or the answer of the server. A read that waits there when the pipe is taken is
+    /// cancelled, and goes to the service.
+    async fn reader(
+        &self,
+        call: &Call,
+        body: &RequestBody,
+        pipe: &Pipe,
+    ) -> Result<ControlFlow<(Header, ResponseBody), Arc<Taken>>, Failure> {
+        match pipe.reader() {
+            Reader::Service(service) => Ok(ControlFlow::Continue(service)),
+            Reader::Server => self.outbound(call, body.clone()).await.map(ControlFlow::Break),
+            Reader::Nobody => Err(NtStatus::PIPE_BROKEN.into()),
+            Reader::ServerUntilTaken(mut taken) => {
+                // Dropped before `taken`, which cancels it on the server.
+                let request = self.outbound(call, body.clone());
+                tokio::select! {
+                    biased;
+                    answer = request => return answer.map(ControlFlow::Break),
+                    () = pipe::taken(&mut taken) => {}
+                }
+                drop(taken);
+                Ok(ControlFlow::Continue(pipe.service().ok_or(NtStatus::PIPE_BROKEN)?))
+            }
+        }
     }
 
     /// Makes a request on the server.
