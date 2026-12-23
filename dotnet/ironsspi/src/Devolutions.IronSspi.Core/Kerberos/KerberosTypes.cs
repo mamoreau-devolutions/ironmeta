@@ -101,9 +101,10 @@ internal sealed record EncryptedData(int EncryptionType, byte[] Cipher)
     }
 }
 
-/// <summary>A ticket (RFC 4120 5.3). What it has for the service is not for the client to read.</summary>
+/// <summary>A ticket (RFC 4120 5.3).</summary>
+/// <param name="Part">What it has for the service, which the client cannot read: a <see cref="TicketPart"/>.</param>
 /// <param name="Encoded">The ticket as the KDC wrote it, which is how it is given to the service.</param>
-internal sealed record Ticket(string Realm, PrincipalName Service, ReadOnlyMemory<byte> Encoded)
+internal sealed record Ticket(string Realm, PrincipalName Service, EncryptedData Part, ReadOnlyMemory<byte> Encoded)
 {
     private const int Application = 1;
 
@@ -116,10 +117,109 @@ internal sealed record Ticket(string Realm, PrincipalName Service, ReadOnlyMemor
         ticket.ReadExpected(0, KerberosAsn.Version);
         var realm = ticket.ReadText(1);
         var service = PrincipalName.Read(ticket, 2);
-        _ = EncryptedData.Read(ticket, 3);
+        var part = EncryptedData.Read(ticket, 3);
         ticket.ThrowIfNotEmpty();
-        return new Ticket(realm, service, encoded);
+        return new Ticket(realm, service, part, encoded);
     }
+
+    internal static Ticket Create(string realm, PrincipalName service, EncryptedData part) => new(
+        realm,
+        service,
+        part,
+        KerberosAsn.Write(Application, writer =>
+        {
+            writer.WriteInteger(0, KerberosAsn.Version);
+            writer.WriteText(1, realm);
+            service.Write(writer, 2);
+            writer.WriteField(3, () => part.Write(writer));
+        }));
+}
+
+/// <summary>
+/// What a ticket has for its service (<c>EncTicketPart</c>, RFC 4120 5.3): whose it is, and for how long.
+/// </summary>
+internal sealed record TicketPart : IDisposable
+{
+    /// <summary>The KDC must validate the ticket before it can be used.</summary>
+    internal const uint Invalid = 0x01000000;
+
+    private const int Application = 3;
+    private const int NoTransitedRealms = 0;
+
+    internal required uint Flags { get; init; }
+
+    internal required KerberosKey SessionKey { get; init; }
+
+    internal required string ClientRealm { get; init; }
+
+    internal required PrincipalName Client { get; init; }
+
+    internal required DateTimeOffset AuthenticationTime { get; init; }
+
+    internal DateTimeOffset? StartTime { get; init; }
+
+    internal required DateTimeOffset EndTime { get; init; }
+
+    internal byte[] Encode() => KerberosAsn.Write(Application, writer =>
+    {
+        writer.WriteFlags(0, Flags);
+        SessionKeys.Write(writer, 1, SessionKey);
+        writer.WriteText(2, ClientRealm);
+        Client.Write(writer, 3);
+        writer.WriteField(4, () =>
+        {
+            using (writer.PushSequence())
+            {
+                // No other realm was on the way (RFC 4120 3.3.3.2).
+                writer.WriteInteger(0, NoTransitedRealms);
+                writer.WriteOctets(1, []);
+            }
+        });
+        writer.WriteTime(5, AuthenticationTime);
+        if (StartTime is { } time)
+        {
+            writer.WriteTime(6, time);
+        }
+
+        writer.WriteTime(7, EndTime);
+    });
+
+    internal static TicketPart Decode(ReadOnlyMemory<byte> message)
+    {
+        var fields = KerberosAsn.ReadMessage(message, Application);
+        var flags = fields.ReadFlags(0);
+        var key = SessionKeys.Read(fields, 1);
+        try
+        {
+            var realm = fields.ReadText(2);
+            var client = PrincipalName.Read(fields, 3);
+
+            // The realms on the way, which the KDC of the service has checked.
+            _ = fields.EnterRequired(4);
+            var authenticationTime = fields.ReadTime(5);
+            var startTime = fields.ReadOptionalTime(6);
+            var endTime = fields.ReadTime(7);
+
+            // Until when it can be renewed, addresses, and the groups of the client, which nothing here needs.
+            return new TicketPart
+            {
+                Flags = flags,
+                SessionKey = key,
+                ClientRealm = realm,
+                Client = client,
+                AuthenticationTime = authenticationTime,
+                StartTime = startTime,
+                EndTime = endTime,
+            };
+        }
+        catch
+        {
+            key.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose() => SessionKey.Dispose();
 }
 
 /// <summary>Data for or from the pre-authentication (RFC 4120 5.2.7).</summary>

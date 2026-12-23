@@ -35,11 +35,10 @@ do not. Those against Windows skip themselves elsewhere, and those against a dom
 | --- | --- | --- |
 | NTLM: NTLMv2, MIC, channel binding, signing, encryption | done | done, for the accounts that it is given |
 | Negotiate (SPNEGO) with NTLM | done | done |
-| Kerberos with a password, alone and in Negotiate | done | next |
+| Kerberos, alone and in Negotiate | done, with a password | done, with the key of the service |
 | CredSSP, PKINIT, PKU2U | planned | planned |
 
-What is not there is a `NotSupportedException` when the context is created: a server's Kerberos key, and the delegation of an
-account with a password.
+What is not there is a `NotSupportedException` when the context is created, such as the delegation of an account with a password.
 
 ## The current Windows user
 
@@ -66,9 +65,13 @@ directly.
 - Each context gets its own tickets: there is no cache. The user's own realm must be the one that is given: a KDC that refers the
   *user* to another realm is not followed, as in sspi-rs. Referrals to the realm of the *service* are, up to ten.
 
+- **A server** needs no KDC. It takes the tickets that `ServerSecurityOptions.KerberosKey` decrypts, for clocks that are at most five
+  minutes apart, each authenticator once: the whole process remembers them. The keys of the password are derived when the first
+  ticket needs one.
+
 Not decided yet:
 
-- Remote Credential Guard and DPAPI-NG (`crates/dpapi*`), to be looked at once the Kerberos server is there.
+- Remote Credential Guard and DPAPI-NG (`crates/dpapi*`).
 
 The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard`) are left out.
 
@@ -77,7 +80,10 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
 - A client names its computer only when `ClientSecurityOptions.Workstation` is set: sspi-rs has the name of this computer in
   NEGOTIATE in any case. That message has the name only if it is in ASCII, as the server does not know the client's character set.
 - A server's CHALLENGE repeats only the flags of the client that have a meaning.
-- A SPNEGO server always wants the client's `mechListMIC`.
+- A SPNEGO server always wants the client's `mechListMIC`, unless the client's first token was enough: that of Kerberos, as its first
+  choice. Between Kerberos and NTLM, the client chooses, where sspi-rs prefers Kerberos.
+- A Kerberos server refuses a GSS checksum that is malformed, and its own answer when it is sent back as the client's, in the DCE
+  style. It knows a used authenticator by the authenticator itself, where sspi-rs compares the names and the time in it.
 - `$NTLM$:` in front of a password announces its NT hash, as in sspi-rs. One that is malformed is an `ArgumentException` when the
   context is created. The names of the options have at most 4096 characters.
 - The DCE style implies encryption, in NTLM.

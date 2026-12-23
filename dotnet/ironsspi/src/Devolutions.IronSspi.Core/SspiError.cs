@@ -42,6 +42,11 @@ internal static class SspiError
     internal static SecurityContextException NoCommonEncryption(string message) =>
         new(SecurityError.Other, message, NoCommonEncryptionStatus);
 
+    internal static SecurityContextException WrongServiceKey() => new(
+        SecurityError.Other,
+        "the ticket cannot be decrypted: the password, the realm, or the name of the service's account is wrong",
+        MessageAlteredStatus);
+
     internal static SecurityContextException MutualAuthenticationFailed() =>
         new(SecurityError.Other, "the server failed to authenticate itself", MutualAuthenticationFailedStatus);
 

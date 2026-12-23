@@ -74,6 +74,9 @@ internal sealed class TestKdc : IKdcClient
 
     internal uint NonceOffset { get; init; }
 
+    /// <summary>For the client of sspi-rs, whose requests differ in their details.</summary>
+    internal bool IsForAnyClient { get; init; }
+
     internal string? Workstation { get; private set; }
 
     public string GetRealm(string domain) => domain.Equals("EXAMPLE", StringComparison.OrdinalIgnoreCase)
@@ -133,16 +136,18 @@ internal sealed class TestKdc : IKdcClient
 
         var body = new AsnReader(encodedBody, AsnEncodingRules.DER).ReadSequence();
         var options = Convert.ToHexString(body.EnterRequired(0).ReadBitString(out _));
-        Assert.Equal((type == KdcRequest.Authentication ? AuthenticationOptions : TicketGrantingOptions).ToString("X8"), options);
+        var expectedOptions = type == KdcRequest.Authentication ? AuthenticationOptions : TicketGrantingOptions;
+        Assert.True(IsForAnyClient || expectedOptions.ToString("X8") == options, options);
         var client = type == KdcRequest.Authentication ? PrincipalName.Read(body, 1) : null;
         Assert.Equal(realm, body.ReadText(2));
         var service = PrincipalName.Read(body, 3);
-        Assert.InRange(body.ReadTime(5) - Now, TimeSpan.FromDays(2.8), TimeSpan.FromDays(3.2));
+        var till = body.ReadTime(5) - Now;
+        Assert.True(IsForAnyClient || (till > TimeSpan.FromDays(2.8) && till < TimeSpan.FromDays(3.2)));
         body.Skip(6);
         var nonce = body.ReadUInt32(7);
         var types = KerberosAsn.ReadList(body.EnterSequence(8), static items => (int)items.ReadInteger());
-        Assert.Equal([20, 18, 19, 17], types);
-        if (body.Enter(9) is { } addresses)
+        Assert.True(IsForAnyClient || types is [20, 18, 19, 17]);
+        if (body.Enter(9) is { } addresses && !IsForAnyClient)
         {
             var address = addresses.ReadSequence().ReadSequence();
             address.ReadExpected(0, 20);
@@ -206,7 +211,7 @@ internal sealed class TestKdc : IKdcClient
     private byte[] Grant(
         string realm, PrincipalName service, Dictionary<int, byte[]> data, ReadOnlyMemory<byte> body, uint nonce)
     {
-        Assert.Contains(PreAuthenticationData.PacOptions, data.Keys);
+        Assert.True(IsForAnyClient || data.ContainsKey(PreAuthenticationData.PacOptions));
         using var key = ReadProof(data[PreAuthenticationData.TicketGrantingRequest], body.Span);
         if (key is null)
         {

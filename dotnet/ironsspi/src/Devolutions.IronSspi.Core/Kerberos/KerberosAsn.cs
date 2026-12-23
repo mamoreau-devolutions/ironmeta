@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Formats.Asn1;
 using System.Text;
 using Devolutions.IronMeta.Core;
@@ -219,6 +220,17 @@ internal static class KerberosAsn
 
     internal static DateTimeOffset ReadTime(this AsnReader fields, int tag) =>
         fields.ReadOptionalTime(tag) ?? throw new WireFormatException($"field {tag} of a Kerberos message is missing");
+
+    /// <summary>Flags, of which there are 32 (RFC 4120 5.2.8).</summary>
+    internal static uint ReadFlags(this AsnReader fields, int tag)
+    {
+        var field = fields.EnterRequired(tag);
+        var bytes = field.ReadBitString(out var unused);
+        field.ThrowIfNotEmpty();
+        return bytes.Length == sizeof(uint) && unused == 0
+            ? BinaryPrimitives.ReadUInt32BigEndian(bytes)
+            : throw new WireFormatException("the flags of a Kerberos message are not 32 bits");
+    }
 
     /// <summary>The only sequence of a field.</summary>
     internal static AsnReader ReadOnly(AsnReader field)

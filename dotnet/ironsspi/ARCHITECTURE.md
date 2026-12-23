@@ -13,7 +13,8 @@ SecurityExchange
    |-- SpnegoClient, SpnegoServer                choose one of the mechanisms they are given
    `-- Mechanism
          |-- NtlmClient, NtlmServer              keys and messages: NtlmProtection
-         |-- KerberosClient -> IKdcClient        keys and messages: KerberosProtection
+         |-- KerberosClient, KerberosServer      keys and messages: KerberosProtection
+         |     `-- KdcSession -> IKdcClient      the tickets of an account
          `-- CurrentUserClient                   secur32.dll, in Devolutions.IronSspi
 ```
 
@@ -30,14 +31,16 @@ SecurityExchange
 
 ## Kerberos
 
-`KerberosClient` has the whole exchange, and no I/O: `IKdcClient` takes a message for a realm and brings the reply. A step of the
-client is the AS exchange, the TGS exchanges from realm to realm, and the AP-REQ; the next one checks the AP-REP, and answers it in
-the DCE style.
+Nothing in the exchange does I/O: `IKdcClient` takes a message for a realm and brings the reply. The first step of `KerberosClient`
+is the AS exchange, the TGS exchanges from realm to realm, which are in `KdcSession`, and the AP-REQ; the next one checks the AP-REP,
+and answers it in the DCE style. `KerberosServer` checks the AP-REQ, answers it when the client asks for a proof of the server, and
+checks the client's third leg in the DCE style.
 
 | Class | What it has |
 | --- | --- |
 | `EncryptionType`, `KerberosKey` | RFC 3961, 3962 and 8009: the keys of a password and of each use, encryption and checksums |
 | `KerberosAsn`, `KerberosTypes`, `KdcMessages`, `ApplicationMessages` | the messages of RFC 4120, and the framing of RFC 4121 |
+| `ServiceKeys`, `ReplayCache` | the keys of a service, and the authenticators that were already used |
 | `KerberosProtection` | the tokens of messages (RFC 4121 4.2), in the layout of SSPI: all but the data comes first |
 
 In `Devolutions.IronSspi`:
@@ -61,8 +64,9 @@ a query goes to the servers of the system's interfaces, over UDP, and over TCP w
 | `src/ntlm/mod.rs` | `Ntlm/NtlmClient.cs`, `Ntlm/NtlmServer.cs`, `Ntlm/NtlmProtection.cs` |
 | `src/channel_bindings.rs` | `Ntlm/ChannelBindingHash.cs` |
 | `src/negotiate` | `Negotiate/` |
-| `picky-krb` | `Kerberos/` without `KerberosClient` and `KerberosProtection` |
-| `src/kerberos/client`, `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosClient.cs`, `Kerberos/KerberosProtection.cs` |
+| `picky-krb` | the messages in `Kerberos/` |
+| `src/kerberos/client`, `src/kerberos/server` | `Kerberos/KerberosClient.cs`, `Kerberos/KdcSession.cs`, `Kerberos/KerberosServer.cs` |
+| `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosProtection.cs` |
 | `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
 
 ## The current Windows user
@@ -84,6 +88,12 @@ Keys are cleared when a context is disposed, or fails. Signatures, proofs and MI
 In NTLM, in this order: the channel binding, the account, the client's proof of the password, then the MIC. The proof covers the
 target information, so the flag there that announces the MIC can be relied on, unlike the flags of the message. A client without a
 MIC is accepted, as in sspi-rs and Windows.
+
+In Kerberos, in this order: the name of the service, which only finds the key; the ticket, with that key, and its times; the
+authenticator, with the key in the ticket; that both name the same client; the channel binding; then the time of the authenticator
+and that it was never used. A client that announces channel bindings (`KERB_AP_OPTIONS_CBT`) must send one, if the server has one.
+The authenticators are remembered by the end of their MAC, in one place for the process: nobody can alter one without its key, so it
+does not matter under which name or to which server it is sent again.
 
 In SPNEGO, the client's signature of its list of mechanisms is what tells that nobody took the better ones off the list. The RC4
 stream of NTLM starts over after that signature, while its sequence number goes on (MS-SPNG 3.3.5.1).

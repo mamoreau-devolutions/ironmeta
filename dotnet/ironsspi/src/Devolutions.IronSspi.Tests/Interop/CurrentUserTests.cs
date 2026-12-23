@@ -5,19 +5,21 @@ using System.Security.Principal;
 using System.Text;
 using Devolutions.IronMeta.Common.Tests;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Tests.Kerberos;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace Devolutions.IronSspi.Tests.Interop;
 
 /// <summary>
-/// The client as the current Windows user, against our server and a domain controller. The user is a logon session with another
-/// account for the network, as <c>runas /netonly</c> makes, so that nothing depends on who runs the tests. Windows does not
-/// let every process act as one: an elevated one may, and elsewhere these are skipped.
+/// The client as the current Windows user, against our server and a domain controller. The user is a logon session with
+/// another account for the network, as <c>runas /netonly</c> makes, so that nothing depends on who runs the tests.
+/// Windows does not let every process act as one: an elevated one may, and elsewhere these are skipped.
 /// </summary>
 /// <remarks>
-/// They also run in a process that <c>runas /netonly</c> started, when <c>IRONMETA_TEST_CURRENT_USER</c> has the name that was
-/// given to it: <c>EXAMPLE\alice</c>, with the password below, or the live account with its realm as the domain.
+/// They also run in a process that <c>runas /netonly</c> started, when <c>IRONMETA_TEST_CURRENT_USER</c> has the name
+/// that was given to it: <c>EXAMPLE\alice</c>, with the password below, or the live account with its realm as the
+/// domain.
 /// </remarks>
 public sealed class CurrentUserTests
 {
@@ -164,6 +166,21 @@ public sealed class CurrentUserTests
         Assert.Contains("impersonat", refused.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>Windows' own Kerberos client against our server: see <see cref="LiveServer.GetService"/>.</summary>
+    [SkippableTheory]
+    [InlineData(SecurityPackage.Kerberos, false)]
+    [InlineData(SecurityPackage.Kerberos, true)]
+    [InlineData(SecurityPackage.Negotiate, false)]
+    [InlineData(SecurityPackage.Negotiate, true)]
+    public async Task AuthenticatesToOurKerberosServer(SecurityPackage package, bool dceStyle)
+    {
+        var live = LiveServer.Get();
+        var service = LiveServer.GetService();
+        using var client = CreateAs(
+            Account(live), Options(package, service.ServicePrincipalName, s_binding, dceStyle: dceStyle));
+        await KerberosServerTests.AuthenticatesAsync(client, service, package, dceStyle, live.Credential.UserName);
+    }
+
     /// <summary>The user is the one of the thread that creates the context, whoever calls the steps.</summary>
     [SkippableTheory]
     [InlineData(SecurityPackage.Ntlm)]
@@ -300,15 +317,17 @@ public sealed class CurrentUserTests
         });
 
     /// <summary>
-    /// The live account, in its realm when <c>IRONMETA_TEST_REALM</c> tells which: a machine of another domain does not find the
-    /// KDC from the short name of the domain.
+    /// The live account, in its realm when <c>IRONMETA_TEST_REALM</c> tells which: a machine of another domain does not
+    /// find the KDC from the short name of the domain.
     /// </summary>
     private static NetworkCredential Account(LiveServer live) =>
         Environment.GetEnvironmentVariable("IRONMETA_TEST_REALM") is { Length: > 0 } realm
             ? new NetworkCredential(live.Credential.UserName, live.Credential.Password, realm)
             : live.Credential;
 
-    /// <summary>Creates a context as this user, whose credentials it keeps: nothing after that is impersonated.</summary>
+    /// <summary>
+    /// Creates a context as this user, whose credentials it keeps: nothing after that is impersonated.
+    /// </summary>
     private static ISecurityContext CreateAs(NetworkCredential account, ClientSecurityOptions options)
     {
         if (!OperatingSystem.IsWindows())

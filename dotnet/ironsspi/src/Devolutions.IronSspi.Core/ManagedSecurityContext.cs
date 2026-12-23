@@ -13,7 +13,6 @@ namespace Devolutions.IronSspi;
 /// Creates security contexts that are managed code only. They do no I/O themselves: what an exchange needs is in the
 /// options, comes from the peer, or from an <see cref="IKdcClient"/>.
 /// </summary>
-/// <remarks>The servers do NTLM only, for now, alone or chosen by SPNEGO.</remarks>
 public static class ManagedSecurityContext
 {
     /// <summary>
@@ -54,25 +53,24 @@ public static class ManagedSecurityContext
                 SecurityPackage.Negotiate => CreateNegotiate(options, account, createKdcClient),
                 SecurityPackage.Kerberos when NtlmComputations.IsHash(options.Credential.Password) =>
                     throw new ArgumentException("Kerberos needs the password, not its NT hash", nameof(options)),
-                SecurityPackage.Kerberos => CreateKerberos(options, account, createKdcClient),
+                SecurityPackage.Kerberos => CreateKerberos(options, createKdcClient),
                 _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
             },
             isClient: true);
     }
 
     /// <summary>Creates the server side of an exchange.</summary>
-    /// <exception cref="NotSupportedException">The options ask for Kerberos, or have a key for it.</exception>
+    /// <exception cref="NotSupportedException">The options ask for Kerberos without a key for it.</exception>
     /// <exception cref="ArgumentException">
-    /// A name or the NT hash of an account cannot be used, or a required channel binding is missing.
+    /// A name, the NT hash of an account or the Kerberos key cannot be used, or a required channel binding is missing.
     /// </exception>
     public static ISecurityContext CreateServer(ServerSecurityOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Accounts, nameof(options));
-        if (options.Package == SecurityPackage.Kerberos
-            || (options.Package == SecurityPackage.Negotiate && options.KerberosKey is not null))
+        if (options.Package == SecurityPackage.Kerberos && options.KerberosKey is null)
         {
-            throw new NotSupportedException("Kerberos is not supported yet");
+            throw new NotSupportedException("a server without the key of its service cannot accept Kerberos");
         }
 
         if (options.RequireChannelBinding && options.ChannelBinding is null)
@@ -84,7 +82,8 @@ public static class ManagedSecurityContext
             options.Package switch
             {
                 SecurityPackage.Ntlm => new NtlmServer(options),
-                SecurityPackage.Negotiate => new SpnegoServer([new(SpnegoToken.NtlmOid, new NtlmServer(options))]),
+                SecurityPackage.Kerberos => new KerberosServer(options),
+                SecurityPackage.Negotiate => CreateNegotiate(options),
                 _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
             },
             isClient: false);
@@ -115,16 +114,28 @@ public static class ManagedSecurityContext
         }
 
         // Windows servers know Kerberos by both identifiers, and prefer the wrong one.
-        var kerberos = CreateKerberos(options, account, createKdcClient);
+        var kerberos = CreateKerberos(options, createKdcClient);
         return new SpnegoClient([new(KerberosFraming.MicrosoftOid, kerberos), new(KerberosFraming.Oid, kerberos), ntlm]);
     }
 
-    private static KerberosClient CreateKerberos(
-        ClientSecurityOptions options, AccountName account, Func<IKdcClient> createKdcClient)
+    /// <summary>NTLM is there even without accounts, to refuse who tries it.</summary>
+    private static SpnegoServer CreateNegotiate(ServerSecurityOptions options)
+    {
+        var ntlm = new SpnegoMechanism(SpnegoToken.NtlmOid, new NtlmServer(options));
+        if (options.KerberosKey is null)
+        {
+            return new SpnegoServer([ntlm]);
+        }
+
+        var kerberos = new KerberosServer(options);
+        return new SpnegoServer([new(KerberosFraming.MicrosoftOid, kerberos), new(KerberosFraming.Oid, kerberos), ntlm]);
+    }
+
+    private static KerberosClient CreateKerberos(ClientSecurityOptions options, Func<IKdcClient> createKdcClient)
     {
         // Before there is something to dispose.
         _ = KerberosClient.ParseService(options.TargetName);
-        return new KerberosClient(options, account, createKdcClient());
+        return new KerberosClient(options, createKdcClient());
     }
 
     private static bool IsAddress(string targetName)

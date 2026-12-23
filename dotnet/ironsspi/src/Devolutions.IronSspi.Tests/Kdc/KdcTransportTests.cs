@@ -381,9 +381,10 @@ public sealed class KdcTransportTests
                         await _serve(stream, _stop.Token);
                     }
                 }
-                catch (Exception e) when (e is IOException or OperationCanceledException or AuthenticationException)
+                catch (Exception e) when (e is IOException or OperationCanceledException or AuthenticationException
+                    || _stop.IsCancellationRequested)
                 {
-                    // The client left, as those that refuse a certificate do.
+                    // The client left, as those that refuse a certificate do, or the test is over.
                 }
             }
         }

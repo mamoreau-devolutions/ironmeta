@@ -115,6 +115,7 @@ internal static class KdcRequest
 internal static class KeyUsage
 {
     internal const int Timestamp = 1;
+    internal const int Ticket = 2;
     internal const int AuthenticationReply = 3;
     internal const int TicketGrantingRequestChecksum = 6;
     internal const int TicketGrantingRequestAuthenticator = 7;
@@ -202,6 +203,11 @@ internal static class SessionKeys
             ?? throw SspiError.InvalidToken($"a session key has the encryption type {id}, which is not supported");
         return new KerberosKey(type, value);
     }
+
+    /// <summary>The encryption type of the key that comes next, if any. It is left there to be read.</summary>
+    internal static int? PeekType(AsnReader fields, int tag) => fields.Clone().Enter(tag) is { } field
+        ? KerberosAsn.ReadOnly(field).ReadInt32(0)
+        : null;
 
     internal static void Write(AsnWriter writer, int tag, KerberosKey key) => writer.WriteField(tag, () =>
     {

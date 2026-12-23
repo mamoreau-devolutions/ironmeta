@@ -5,10 +5,14 @@ namespace Devolutions.IronSspi.Negotiate;
 
 /// <summary>The server side of SPNEGO (RFC 4178).</summary>
 /// <remarks>
-/// It asks for more than RFC 4178 5 does: the client's signature of its list of mechanisms is always required, and the
-/// exchange is complete only once it was verified.
+/// It asks for more than RFC 4178 5 does: the client's signature of its list of mechanisms is required, and the
+/// exchange is complete only once it was verified. The exception is a client whose first token is enough to
+/// authenticate it, as that of Kerberos is: it was made for the client's first choice, so nobody can have taken a
+/// better one off the list.
 /// </remarks>
-/// <param name="accepted">The mechanisms that the server accepts. Which one is the client's choice.</param>
+/// <param name="accepted">
+/// The mechanisms that the server accepts, of which the client chooses. One can have several identifiers.
+/// </param>
 internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : SecurityExchange
 {
     private byte[]? _mechanismList;
@@ -30,6 +34,8 @@ internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : Se
     }
 
     internal override Mechanism Active => _selected.Mechanism;
+
+    internal override bool MayWait { get; } = accepted.Any(static item => item.Mechanism.MayWait);
 
     internal override async ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
     {
@@ -88,7 +94,9 @@ internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : Se
             answer = await RunMechanismAsync(token, cancellationToken).ConfigureAwait(false);
         }
 
-        return new SecurityStep(new SpnegoResponse(SpnegoState.AcceptIncomplete, _selected.Oid, answer).Encode(), false);
+        var isComplete = _state == State.MechListMic;
+        var state = isComplete ? SpnegoState.AcceptCompleted : SpnegoState.AcceptIncomplete;
+        return new SecurityStep(new SpnegoResponse(state, _selected.Oid, answer).Encode(), isComplete);
     }
 
     private async ValueTask<SecurityStep> ContinueAsync(SpnegoResponse response, CancellationToken cancellationToken)
@@ -136,7 +144,11 @@ internal sealed class SpnegoServer(IReadOnlyList<SpnegoMechanism> accepted) : Se
         }
 
         Active.VerifyMechanismList(_mechanismList, signature);
-        return new SecurityStep(new SpnegoResponse(SpnegoState.AcceptCompleted).Encode(), true);
+
+        // A client that is done does not wait for more.
+        return new SecurityStep(
+            response.State == SpnegoState.AcceptCompleted ? default : new SpnegoResponse(SpnegoState.AcceptCompleted).Encode(),
+            true);
     }
 
     /// <summary>Gives the mechanism its token, and returns its answer, or null when it has none.</summary>

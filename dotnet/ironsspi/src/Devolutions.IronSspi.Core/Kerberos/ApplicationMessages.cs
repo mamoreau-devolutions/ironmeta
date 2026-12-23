@@ -4,13 +4,17 @@ using Devolutions.IronMeta.Core;
 
 namespace Devolutions.IronSspi.Kerberos;
 
+/// <summary>The checksum of an authenticator, or what GSS-API has in its place (RFC 4120 5.2.9).</summary>
+internal readonly record struct Checksum(int Type, byte[] Value);
+
 /// <summary>
 /// What proves that the client has the session key of its ticket (<c>Authenticator</c>, RFC 4120 5.5.1).
 /// </summary>
-internal sealed record Authenticator
+internal sealed record Authenticator : IDisposable
 {
     private const int Application = 2;
     private const int AuthenticatorVersion = 5;
+    private const int MaxMicroseconds = 999_999;
 
     /// <summary>
     /// <c>AD-AUTH-DATA-AP-OPTIONS</c> with <c>KERB_AP_OPTIONS_CBT</c> (MS-KILE 2.2.13): the client knows of channel
@@ -19,20 +23,26 @@ internal sealed record Authenticator
     private const int ApplicationOptionsType = 143;
     private const int ChannelBindingOption = 0x4000;
 
+    /// <summary><c>AD-IF-RELEVANT</c>: more authorization data, in which Windows has the options.</summary>
+    private const int IfRelevantType = 1;
+
     internal required string ClientRealm { get; init; }
 
     internal required PrincipalName Client { get; init; }
 
-    internal required int ChecksumType { get; init; }
+    internal required Checksum? Checksum { get; init; }
 
-    internal required byte[] Checksum { get; init; }
-
+    /// <summary>The time of the client. It is written in seconds, and what is left of it in microseconds.</summary>
     internal required DateTimeOffset Time { get; init; }
 
     internal KerberosKey? Subkey { get; init; }
 
-    internal required uint SequenceNumber { get; init; }
+    /// <summary>The type of a subkey that was left out because this type is not supported.</summary>
+    internal int? UnsupportedSubkeyType { get; init; }
 
+    internal required uint? SequenceNumber { get; init; }
+
+    /// <summary>Whether the client says that it knows of channel bindings.</summary>
     internal bool IsChannelBound { get; init; }
 
     internal byte[] Encode() => KerberosAsn.Write(Application, writer =>
@@ -40,14 +50,18 @@ internal sealed record Authenticator
         writer.WriteInteger(0, AuthenticatorVersion);
         writer.WriteText(1, ClientRealm);
         Client.Write(writer, 2);
-        writer.WriteField(3, () =>
+        if (Checksum is { } checksum)
         {
-            using (writer.PushSequence())
+            writer.WriteField(3, () =>
             {
-                writer.WriteInteger(0, ChecksumType);
-                writer.WriteOctets(1, Checksum);
-            }
-        });
+                using (writer.PushSequence())
+                {
+                    writer.WriteInteger(0, checksum.Type);
+                    writer.WriteOctets(1, checksum.Value);
+                }
+            });
+        }
+
         writer.WriteInteger(4, Time.GetMicroseconds());
         writer.WriteTime(5, Time);
         if (Subkey is not null)
@@ -55,7 +69,11 @@ internal sealed record Authenticator
             SessionKeys.Write(writer, 6, Subkey);
         }
 
-        writer.WriteInteger(7, SequenceNumber);
+        if (SequenceNumber is { } number)
+        {
+            writer.WriteInteger(7, number);
+        }
+
         if (IsChannelBound)
         {
             writer.WriteField(8, () =>
@@ -71,16 +89,98 @@ internal sealed record Authenticator
             });
         }
     });
+
+    internal static Authenticator Decode(ReadOnlyMemory<byte> message)
+    {
+        var fields = KerberosAsn.ReadMessage(message, Application);
+        fields.ReadExpected(0, AuthenticatorVersion);
+        var realm = fields.ReadText(1);
+        var client = PrincipalName.Read(fields, 2);
+        Checksum? checksum = null;
+        if (fields.Enter(3) is { } field)
+        {
+            var parts = KerberosAsn.ReadOnly(field);
+            checksum = new Checksum(parts.ReadInt32(0), parts.ReadOctets(1));
+            parts.ThrowIfNotEmpty();
+        }
+
+        var microseconds = fields.ReadUInt32(4);
+        if (microseconds > MaxMicroseconds)
+        {
+            throw new WireFormatException("the microseconds of a Kerberos message are more than a second");
+        }
+
+        var time = fields.ReadTime(5);
+
+        // Only some servers need this key, so an unknown type of it is not an error here.
+        var subkeyType = SessionKeys.PeekType(fields, 6);
+        var isUnsupported = subkeyType is { } type && EncryptionType.Find(type) is null;
+        if (isUnsupported)
+        {
+            fields.Skip(6);
+        }
+
+        var subkey = SessionKeys.ReadOptional(fields, 6);
+        try
+        {
+            var number = fields.ReadOptionalUInt32(7);
+            var isChannelBound = fields.Enter(8) is { } data && AnnouncesChannelBinding(KerberosAsn.ReadOnly(data), 1);
+            fields.ThrowIfNotEmpty();
+            return new Authenticator
+            {
+                ClientRealm = realm,
+                Client = client,
+                Checksum = checksum,
+                Time = time.AddTicks(microseconds * TimeSpan.TicksPerMicrosecond),
+                Subkey = subkey,
+                UnsupportedSubkeyType = isUnsupported ? subkeyType : null,
+                SequenceNumber = number,
+                IsChannelBound = isChannelBound,
+            };
+        }
+        catch
+        {
+            subkey?.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose() => Subkey?.Dispose();
+
+    /// <param name="depth">How many levels of authorization data may be inside of this one.</param>
+    private static bool AnnouncesChannelBinding(AsnReader data, int depth) => KerberosAsn.ReadList(data, items =>
+    {
+        var fields = items.ReadSequence();
+        var type = fields.ReadInt32(0);
+        var value = fields.ReadOctets(1);
+        fields.ThrowIfNotEmpty();
+        if (type == IfRelevantType && depth > 0)
+        {
+            var inner = new AsnReader(value, AsnEncodingRules.BER);
+            var list = inner.ReadSequence();
+            inner.ThrowIfNotEmpty();
+            return AnnouncesChannelBinding(list, depth - 1);
+        }
+
+        // sspi-rs has the two bytes that matter alone, and in the other order.
+        return type == ApplicationOptionsType
+            && (value is [0x40, 0]
+                || (value.Length >= sizeof(int)
+                    && (BinaryPrimitives.ReadInt32LittleEndian(value) & ChannelBindingOption) != 0));
+    }).Contains(true);
 }
 
 /// <summary>
 /// A ticket for a service, with the client's proof that it is its own (<c>AP-REQ</c>, RFC 4120 5.5.1).
 /// </summary>
-internal static class ApplicationRequest
+internal sealed record ApplicationRequest(uint Options, Ticket Ticket, EncryptedData Authenticator)
 {
     internal const uint MutualRequired = 0x20000000;
 
-    private const int MessageType = 14;
+    internal const int MessageType = 14;
+
+    /// <summary>These, one that is reserved, and that of a ticket for a user's session key.</summary>
+    private const uint KnownOptions = 0xE0000000;
 
     internal static byte[] Encode(uint options, Ticket ticket, EncryptedData authenticator) =>
         KerberosAsn.Write(MessageType, writer =>
@@ -91,6 +191,23 @@ internal static class ApplicationRequest
             writer.WriteField(3, () => writer.WriteEncodedValue(ticket.Encoded.Span));
             writer.WriteField(4, () => authenticator.Write(writer));
         });
+
+    internal static ApplicationRequest Decode(ReadOnlyMemory<byte> message)
+    {
+        var fields = KerberosAsn.ReadMessage(message, MessageType);
+        fields.ReadExpected(0, KerberosAsn.Version);
+        fields.ReadExpected(1, MessageType);
+        var options = fields.ReadFlags(2);
+        if ((options & ~KnownOptions) != 0)
+        {
+            throw new WireFormatException("a Kerberos request has unknown options");
+        }
+
+        var ticket = Ticket.Read(fields, 3);
+        var authenticator = EncryptedData.Read(fields, 4);
+        fields.ThrowIfNotEmpty();
+        return new ApplicationRequest(options, ticket, authenticator);
+    }
 }
 
 /// <summary>The proof of the other side that it has the session key too (<c>AP-REP</c>, RFC 4120 5.5.2).</summary>

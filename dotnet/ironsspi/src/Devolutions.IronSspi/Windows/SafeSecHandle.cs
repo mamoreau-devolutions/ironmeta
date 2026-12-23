@@ -4,8 +4,8 @@ using System.Runtime.Versioning;
 namespace Devolutions.IronSspi.Windows;
 
 /// <summary>
-/// A <see cref="SecHandle"/> in native memory, so that its address stays the same for its whole life. Windows may write to it
-/// even when a call fails, so releasing it looks at what it holds.
+/// A <see cref="SecHandle"/> in native memory, so that its address stays the same for its whole life. Windows may write
+/// to it even when a call fails, so releasing it looks at what it holds.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal abstract unsafe class SafeSecHandle : SafeHandle

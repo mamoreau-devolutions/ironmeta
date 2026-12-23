@@ -6,8 +6,8 @@ using Devolutions.IronMeta.Security;
 namespace Devolutions.IronSspi.Windows;
 
 /// <summary>
-/// The client side as the current Windows user, with Windows' own packages: only they have the user's credentials. They do
-/// SPNEGO, find the KDC and check the order of the messages themselves.
+/// The client side as the current Windows user, with Windows' own packages: only they have the user's credentials. They
+/// do SPNEGO, find the KDC and check the order of the messages themselves.
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class CurrentUserClient : Mechanism
@@ -84,8 +84,8 @@ internal sealed class CurrentUserClient : Mechanism
             return Step(token.Span);
         }
 
-        // On a thread of its own, as it blocks for as long as the KDC takes. When it is cancelled the call goes on, without
-        // the caller's buffer.
+        // On a thread of its own, as it blocks for as long as the KDC takes. When it is cancelled the call goes on,
+        // without the caller's buffer.
         var input = token.ToArray();
         var step = Task.Factory.StartNew(
             () => Step(input),
@@ -315,7 +315,9 @@ internal sealed class CurrentUserClient : Mechanism
         }
     }
 
-    /// <summary>The <c>SEC_CHANNEL_BINDINGS</c> of the application data: no addresses, then its length and offset.</summary>
+    /// <summary>
+    /// The <c>SEC_CHANNEL_BINDINGS</c> of the application data: no addresses, then its length and offset.
+    /// </summary>
     private static byte[]? EncodeBindings(byte[]? applicationData)
     {
         const int headerLength = 32;
