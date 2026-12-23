@@ -54,6 +54,7 @@ internal sealed class RelaySession(
     private long _lastActivity;
     private Task? _keepaliveTimer;
     private bool _hasClientLeft;
+    private bool _hasServerLeft;
 
     /// <summary>Cancelled when the client may not take longer to log in, or when the caller ends the connection.</summary>
     private CancellationToken _login;
@@ -114,23 +115,51 @@ internal sealed class RelaySession(
     {
         await _ending.CancelAsync().ConfigureAwait(false);
         var lastWrites = new LastWrites(clock, hasEnded ? LastWrites.Longest : LastWrites.Patience);
-        down.LastWrites = lastWrites;
-        var finishing = Task.CompletedTask;
-        if (_up is not null)
+        down.Target = null;
+        var finishing = FinishAsync(
+            down,
+            server.TakeOutput,
+            data =>
+            {
+                server.Receive(data.Span);
+
+                // What else the client sends has nowhere to go.
+                while (server.TryGetEvent(out _))
+                {
+                }
+            },
+            () => hasEnded && !_hasClientLeft && server.AwaitsClient,
+            lastWrites,
+            cancellationToken);
+        if (_up is { Connector: var connector, Side: var side })
         {
-            down.Target = null;
-            _up.Side.LastWrites = lastWrites;
-            _up.Side.Send(_up.Connector.TakeOutput());
-            finishing = _up.Side.FinishAsync();
+            side.Target = null;
+            finishing = Task.WhenAll(finishing, FinishAsync(
+                side,
+                connector.TakeOutput,
+                data =>
+                {
+                    connector.Receive(data.Span);
+                    while (connector.TryGetEvent(out var received))
+                    {
+                        // Nor has the data of the server, but one that waits to write may not read.
+                        switch (received)
+                        {
+                            case ClientEvent.ChannelData output:
+                                connector.Consume(output.Channel, output.Data.Length);
+                                break;
+                            case ClientEvent.ChannelExtendedData output:
+                                connector.Consume(output.Channel, output.Data.Length);
+                                break;
+                        }
+                    }
+                },
+                () => hasEnded && !_hasServerLeft && connector.AwaitsServer,
+                lastWrites,
+                cancellationToken));
         }
 
-        if (hasEnded && !_hasClientLeft)
-        {
-            await SendWhatWaitsAsync(lastWrites, cancellationToken).ConfigureAwait(false);
-        }
-
-        down.Send(server.TakeOutput());
-        await lastWrites.WaitAsync(Task.WhenAll(finishing, down.FinishAsync()), cancellationToken).ConfigureAwait(false);
+        await finishing.ConfigureAwait(false);
         foreach (var link in _links)
         {
             filter.OnChannelClosed(link.Down);
@@ -140,39 +169,51 @@ internal sealed class RelaySession(
     }
 
     /// <summary>
-    /// The output that waits for a window of the client goes out as the client opens it. What else the client sends has nowhere
-    /// to go.
+    /// The end of one side. What waits for a window goes out as the peer opens it. Waits for nothing but within the limits, so that
+    /// nothing uses the connector any more once this is over.
     /// </summary>
-    private async Task SendWhatWaitsAsync(LastWrites lastWrites, CancellationToken cancellationToken)
+    private static async Task FinishAsync(
+        RelaySide side,
+        Func<byte[]> takeOutput,
+        Action<ReadOnlyMemory<byte>> receive,
+        Func<bool> isWaiting,
+        LastWrites lastWrites,
+        CancellationToken cancellationToken)
     {
+        side.LastWrites = lastWrites;
         var tasks = new List<Task>();
         try
         {
-            while (server.AwaitsClient)
+            while (isWaiting())
             {
-                down.Send(server.TakeOutput());
+                side.Send(takeOutput());
                 tasks.Clear();
-                down.Start(tasks);
+                side.Start(tasks);
                 if (!await lastWrites.WaitAsync(Task.WhenAny(tasks), cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
 
-                await down.FinishWriteAsync().ConfigureAwait(false);
-                if (await ReceiveFromClientAsync().ConfigureAwait(false))
+                await side.FinishWriteAsync().ConfigureAwait(false);
+                if (await side.TakeReadAsync().ConfigureAwait(false) is { } data)
                 {
-                    return;
-                }
+                    if (data.IsEmpty)
+                    {
+                        break;
+                    }
 
-                while (server.TryGetEvent(out _))
-                {
+                    lastWrites.OnMoved();
+                    receive(data);
                 }
             }
         }
         catch (Exception)
         {
-            // It is over, whatever the client or its stream did.
+            // It is over, whatever the peer or its stream did.
         }
+
+        side.Send(takeOutput());
+        await lastWrites.WaitAsync(side.FinishAsync(), cancellationToken).ConfigureAwait(false);
     }
 
     // ---- The loop ----
@@ -243,7 +284,6 @@ internal sealed class RelaySession(
 
         try
         {
-            down.LastWrites?.OnMoved();
             server.Receive(data.Span);
             return false;
         }
@@ -269,7 +309,8 @@ internal sealed class RelaySession(
             {
                 if (data.IsEmpty)
                 {
-                    return up.IsAuthenticated ? true : throw new IOException("the server closed the connection");
+                    _hasServerLeft = up.IsAuthenticated;
+                    return _hasServerLeft ? true : throw new IOException("the server closed the connection");
                 }
 
                 // Anything from the server shows that it is alive.
@@ -283,6 +324,7 @@ internal sealed class RelaySession(
         }
         catch (SshConnectionException e) when (up.IsAuthenticated && e.Error == SshConnectionError.Disconnected)
         {
+            _hasServerLeft = true;
             return true;
         }
         catch (Exception e) when (IsLoginFailure(up, e))

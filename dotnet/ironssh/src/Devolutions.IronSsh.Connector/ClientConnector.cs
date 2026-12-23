@@ -1321,6 +1321,10 @@ public sealed class ClientConnector : IDisposable
     public int GetPendingLength(ChannelId id) =>
         _channels.TryGetValue(id.Number, out var channel) ? channel.Pending.Length : 0;
 
+    /// <summary>Whether something is queued until the server does its part: opens a window, or ends a key exchange.</summary>
+    public bool AwaitsServer =>
+        _kex is not null || _channels.Values.Any(channel => !channel.IsCloseSent && channel.Pending.Length != 0);
+
     private void EnsureAuthenticated()
     {
         if (!IsAuthenticated)

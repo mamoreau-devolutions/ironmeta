@@ -1494,3 +1494,65 @@ async fn a_slow_server_gets_the_end() {
         assert!(if in_time { seconds > 30 } else { seconds == 120 }, "{seconds}");
     }
 }
+
+/// The other way: the client leaves while its last data waits for the window of the server.
+#[tokio::test(start_paused = true)]
+async fn the_end_waits_for_the_window_of_the_server() {
+    // More than a window.
+    const LENGTH: usize = 1_500_000;
+    const WINDOW: usize = 1 << 20;
+
+    for opened in [true, false] {
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let filter = common::TestFilter {
+            log: std::sync::Arc::default(),
+            alice_key: None,
+            upstream: Box::new(move || {
+                let mut config = server_config();
+                config.auto_window_adjust = false;
+                let report = report.clone();
+                let mut received = 0;
+                let server = scripted(config, move |server, event| {
+                    let ServerEvent::Data { channel, data } = event else {
+                        return Duration::ZERO;
+                    };
+                    let full = received < WINDOW && received + data.len() >= WINDOW;
+                    received += data.len();
+                    let _ = report.send(received);
+                    if full && opened {
+                        // Long after the client left.
+                        server.consume(channel, received).unwrap();
+                        return Duration::from_secs(3);
+                    }
+                    Duration::ZERO
+                });
+                Some(Upstream::new(Box::new(server), common::injected_config()))
+            }),
+            recorders: std::collections::HashMap::new(),
+        };
+        let (client_end, proxy_end) = tokio::io::duplex(256 * 1024);
+        let proxy = tokio::spawn(relay(proxy_end, common::proxy_config(), filter));
+        let mut client = SlowClient::login(client_end, alice()).await;
+        let channel = client.open_session().await;
+        let start = tokio::time::Instant::now();
+        client.connector.exec(channel, "sink").unwrap();
+        client.connector.send_data(channel, &vec![b'x'; LENGTH]).unwrap();
+        client.send().await;
+        let mut buf = vec![0u8; 64 * 1024];
+        while client.connector.pending_data(channel) != 0 {
+            let n = client.stream.read(&mut buf).await.unwrap();
+            client.connector.receive(&buf[..n]).unwrap();
+            client.send().await;
+        }
+        client.connector.disconnect("bye").unwrap();
+        client.send().await;
+        drop(client);
+        proxy.await.unwrap().unwrap();
+        assert_eq!(start.elapsed().as_secs(), if opened { 3 } else { 5 });
+        let mut received = 0;
+        while let Some(length) = reports.recv().await {
+            received = length;
+        }
+        assert_eq!(received, if opened { LENGTH } else { WINDOW });
+    }
+}

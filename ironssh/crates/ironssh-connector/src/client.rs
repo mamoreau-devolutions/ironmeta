@@ -1990,6 +1990,15 @@ impl ClientConnector {
         self.channels.get(&id.0).map_or(0, |channel| channel.pending.len())
     }
 
+    /// Whether something is queued until the server does its part: opens a window, or ends a key exchange.
+    pub fn awaits_server(&self) -> bool {
+        !matches!(self.kex, KexState::Idle)
+            || self
+                .channels
+                .values()
+                .any(|channel| !channel.close_sent && !channel.pending.is_empty())
+    }
+
     /// Whether the server sent EOF on the channel.
     pub fn eof_received(&self, id: ChannelId) -> bool {
         self.channels.get(&id.0).is_some_and(|channel| channel.eof_received)

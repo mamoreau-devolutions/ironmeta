@@ -336,6 +336,8 @@ struct Relay<F> {
     down_waiting: usize,
     /// The client said goodbye: it takes nothing more.
     client_left: bool,
+    /// The same of the server.
+    server_left: bool,
 }
 
 /// Runs a proxy session on `downstream` (a client's connection) until either side ends. What is queued then
@@ -361,6 +363,7 @@ where
         x11_session: None,
         down_waiting: 0,
         client_left: false,
+        server_left: false,
     };
     let (mut down_reader, mut down_writer) = tokio::io::split(downstream);
     let mut down_out = Vec::new();
@@ -394,7 +397,25 @@ where
         let up = async {
             if let Some(up) = &mut relay.up {
                 up.out.extend(up.connector.take_output());
-                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved, |_, _| false).await;
+                // The same for the last data of the client. The server's own data is credited, though it goes nowhere: one
+                // that waits to write may not read.
+                let server = &mut up.connector;
+                let mut listening = ended && !relay.server_left;
+                let receive = |data: &[u8], out: &mut Vec<u8>| {
+                    listening = listening && out.len() < MAX_UNREAD && server.receive(data).is_ok();
+                    while let Some(event) = server.poll_event().filter(|_| listening) {
+                        if let Event::ChannelData { channel, data } | Event::ChannelExtendedData { channel, data, .. } =
+                            event
+                        {
+                            listening = server.consume(channel, data.len()).is_ok();
+                        }
+                    }
+                    if listening {
+                        out.extend(server.take_output());
+                    }
+                    listening && server.awaits_server()
+                };
+                crate::driver::write_last(&mut up.reader, &mut up.writer, &mut up.out, &moved, receive).await;
             }
         };
         tokio::join!(down, up);
@@ -605,6 +626,7 @@ impl<F: ProxyFilter> Relay<F> {
                         Err(TokioError::Closed { .. } | TokioError::Connector(ConnectorError::Disconnected { .. }))
                     );
                     if gone && self.up.as_ref().is_some_and(|up| up.authenticated) {
+                        self.server_left = true;
                         // What the server sent before still goes through.
                         return self.step().await;
                     }

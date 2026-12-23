@@ -93,6 +93,17 @@ public class ScriptedProxyTests
             }
         }
 
+        /// <summary>Exchanges bytes until the proxy has all the data of a channel.</summary>
+        public async Task SendAllAsync(ChannelId channel)
+        {
+            await SendAsync();
+            while (Connector.GetPendingLength(channel) != 0)
+            {
+                Connector.Receive(_buffer.AsSpan(0, await stream.ReadAsync(_buffer).AsTask().WaitAsync(ClientFixture.Limit)));
+                await SendAsync();
+            }
+        }
+
         /// <summary>Exchanges bytes until the proxy is quiet for a while.</summary>
         public async Task PumpAsync(TimeSpan quiet)
         {
@@ -604,6 +615,76 @@ public class ScriptedProxyTests
         });
         Assert.Equal(2 * Length, length);
         await proxy.Ended.WaitAsync(ClientFixture.Limit);
+    }
+
+    /// <summary>
+    /// The other way: the client leaves while its last data waits for the window of the server.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheEndWaitsForTheWindowOfTheServer(bool isOpened)
+    {
+        // More than a window.
+        const int Length = 1_500_000;
+        const int Window = 1 << 20;
+        var clock = new ManualClock();
+        var opening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = 0;
+        Task<Exception?>? ended = null;
+        var proxy = new ProxyFixture
+        {
+            Clock = clock,
+            Upstream = () =>
+            {
+                (var stream, ended) = ScriptedServer.Start(
+                    async (server, happened) =>
+                    {
+                        if (happened is ServerEvent.ChannelData data)
+                        {
+                            var isFull = received < Window && received + data.Data.Length >= Window;
+                            received += data.Data.Length;
+                            if (isFull)
+                            {
+                                await opening.Task;
+                                server.Consume(data.Channel, received);
+                            }
+                        }
+
+                        return true;
+                    },
+                    ClientFixture.ServerConfig() with { AutoWindowAdjust = false });
+                return ProxyFixture.Inject(stream);
+            },
+        };
+        using (var client = await SlowClient.LogInAsync(proxy))
+        {
+            var channel = await client.OpenSessionAsync();
+            client.Connector.SendChannelRequest(channel, new ChannelRequestKind.Exec("sink"), true);
+            client.Connector.SendData(channel, new byte[Length]);
+            await client.SendAllAsync(channel);
+            client.Connector.Disconnect("bye");
+            await client.SendAsync();
+        }
+
+        // The proxy is at its end once it measures the time.
+        await clock.WaitForTimerAsync();
+        var start = clock.GetTimestamp();
+        if (isOpened)
+        {
+            clock.Advance(TimeSpan.FromSeconds(3));
+            opening.SetResult();
+            await proxy.Ended.WaitAsync(ClientFixture.Limit);
+        }
+        else
+        {
+            await clock.AdvanceUntilAsync(proxy.Ended, TimeSpan.FromSeconds(1));
+            Assert.InRange(clock.GetElapsedTime(start).TotalSeconds, 5, 10);
+            opening.SetResult();
+        }
+
+        await ended!.WaitAsync(ClientFixture.Limit);
+        Assert.Equal(isOpened ? Length : Window, received);
     }
 
     /// <summary>
