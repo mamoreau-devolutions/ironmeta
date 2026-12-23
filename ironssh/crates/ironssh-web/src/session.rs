@@ -17,9 +17,9 @@ fn js_error(e: impl core::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
 }
 
-/// How to log in and which server keys to trust.
+/// How to log in and which server keys to trust. `Debug` does not print the password, the key or the path of the KDC proxy.
 #[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SshOptions {
     username: String,
     password: Option<ironssh_connector::Zeroizing<String>>,
@@ -29,6 +29,25 @@ pub struct SshOptions {
     accept_any_host_key: bool,
     update_host_keys: bool,
     compression: bool,
+}
+
+impl core::fmt::Debug for SshOptions {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kerberos = self
+            .kerberos
+            .as_ref()
+            .map(|(service_host, url)| (service_host, ironssh_connector::url_origin(url)));
+        f.debug_struct("SshOptions")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("private_key", &self.private_key.as_ref().map(|_| "<redacted>"))
+            .field("kerberos", &kerberos)
+            .field("host_key_fingerprints", &self.host_key_fingerprints.len())
+            .field("accept_any_host_key", &self.accept_any_host_key)
+            .field("update_host_keys", &self.update_host_keys)
+            .field("compression", &self.compression)
+            .finish()
+    }
 }
 
 #[wasm_bindgen]
@@ -631,5 +650,28 @@ impl SftpSession {
         #[wasm_bindgen(unchecked_param_type = "string | Uint8Array")] to: JsValue,
     ) -> Result<(), JsValue> {
         self.sftp.rename(path_of(&from)?, path_of(&to)?).await.map_err(js_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The private key, its passphrase and the token of the gateway were in the `Debug` output.
+    #[test]
+    fn debug_hides_the_secrets() {
+        let options = SshOptions::new("alice".to_owned())
+            .password("s3cr3t-password".to_owned())
+            .private_key("s3cr3t-key".to_owned(), Some("s3cr3t-passphrase".to_owned()))
+            .kerberos(
+                "server.test".to_owned(),
+                "https://gateway.test:7171/jet/KdcProxy/s3cr3t-token".to_owned(),
+            );
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(
+            debug.contains("alice") && debug.contains("https://gateway.test:7171"),
+            "{debug}"
+        );
     }
 }

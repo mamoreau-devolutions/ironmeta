@@ -15,11 +15,11 @@ use gloo_net::websocket::futures::WebSocket;
 pub(crate) struct Socket(Option<WebSocket>);
 
 impl Socket {
-    /// Opens a WebSocket to `url`; the error is the browser's, as text.
+    /// Opens a WebSocket to `url`; the error is the browser's, as text, without the token of the URL.
     pub(crate) fn open(url: &str) -> Result<Self, String> {
         WebSocket::open(url)
             .map(|socket| Self(Some(socket)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| crate::network::without_token(e, url))
     }
 
     fn inner(&mut self) -> io::Result<&mut WebSocket> {
