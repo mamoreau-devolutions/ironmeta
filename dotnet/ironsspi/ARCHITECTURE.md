@@ -5,24 +5,53 @@
 ```text
 ISecurityContextFactory, ISecurityContext        Devolutions.IronMeta.Core
         |
-IronSspiSecurityContextFactory                   Devolutions.IronSspi        I/O
+IronSspiSecurityContextFactory, KdcClient        Devolutions.IronSspi        I/O
         |
 ManagedSecurityContext -> SecurityExchangeContext Devolutions.IronSspi.Core   no I/O
         |
 SecurityExchange
    |-- SpnegoClient, SpnegoServer                choose one of the mechanisms they are given
    `-- Mechanism
-         `-- NtlmClient, NtlmServer              keys and messages: NtlmProtection
+         |-- NtlmClient, NtlmServer              keys and messages: NtlmProtection
+         `-- KerberosClient -> IKdcClient        keys and messages: KerberosProtection
 ```
 
 - `SecurityExchangeContext` has the rules that every caller relies on, once for all mechanisms: one step at a time, none after a
   failure or after the last, messages only after the last, and nothing more once a message was refused. It turns the exceptions of
   the parsers into `SecurityContextException`, clears data that was not authentic, and disposes the keys.
-- A `SecurityExchange` is one side of an exchange. `StepAsync` is asynchronous for the mechanisms that will ask a KDC; NTLM and
-  SPNEGO never wait.
+- A `SecurityExchange` is one side of an exchange. `StepAsync` is asynchronous for Kerberos, whose first step asks KDCs
+  (`MayWait`); NTLM never waits. Cancelling the step or disposing the context ends the wait.
 - A `Mechanism` is an exchange that can also protect messages. SPNEGO is not one: it hands over to the mechanism that was chosen
   (`Active`).
-- SPNEGO knows nothing of its mechanisms but their object identifiers. One mechanism can have several, as Kerberos will.
+- SPNEGO knows nothing of its mechanisms but their object identifiers. One mechanism can have several, as Kerberos has: Windows
+  offers it by a wrong one too. A mechanism that ends with a token of the server's, as Kerberos does, may leave the signatures of
+  the list to the server; one that ends with the client's, as NTLM does, does not.
+
+## Kerberos
+
+`KerberosClient` has the whole exchange, and no I/O: `IKdcClient` takes a message for a realm and brings the reply. A step of the
+client is the AS exchange, the TGS exchanges from realm to realm, and the AP-REQ; the next one checks the AP-REP, and answers it in
+the DCE style.
+
+| Class | What it has |
+| --- | --- |
+| `EncryptionType`, `KerberosKey` | RFC 3961, 3962 and 8009: the keys of a password and of each use, encryption and checksums |
+| `KerberosAsn`, `KerberosTypes`, `KdcMessages`, `ApplicationMessages` | the messages of RFC 4120, and the framing of RFC 4121 |
+| `KerberosProtection` | the tokens of messages (RFC 4121 4.2), in the layout of SSPI: all but the data comes first |
+
+In `Devolutions.IronSspi`:
+
+| Class | What it has |
+| --- | --- |
+| `KdcClient` | which KDC is asked: the one that answered last, then the others that were found, then a new search, once |
+| `KdcLocator`, `Krb5Config`, `DnsClient` | where they are found |
+| `KdcTransport`, `KdcProxyClient` | one exchange over TCP, UDP or HTTPS, with limits for its time and its size |
+
+`KdcClient` keeps the KDCs of the user's realm apart from the others: a KDC may tell the true name of the realm in its first reply,
+and a configured URL is for that realm under either name. The I/O runs as the process when the caller impersonates another user.
+
+DNS has no SRV records in .NET. On Windows, `dnsapi` is asked, as the system has rules of its own for names (NRPT, VPN); elsewhere
+a query goes to the servers of the system's interfaces, over UDP, and over TCP when the response is cut.
 
 | sspi-rs | Here |
 | --- | --- |
@@ -31,6 +60,9 @@ SecurityExchange
 | `src/ntlm/mod.rs` | `Ntlm/NtlmClient.cs`, `Ntlm/NtlmServer.cs`, `Ntlm/NtlmProtection.cs` |
 | `src/channel_bindings.rs` | `Ntlm/ChannelBindingHash.cs` |
 | `src/negotiate` | `Negotiate/` |
+| `picky-krb` | `Kerberos/` without `KerberosClient` and `KerberosProtection` |
+| `src/kerberos/client`, `encrypt_message` and others of `src/kerberos/mod.rs` | `Kerberos/KerberosClient.cs`, `Kerberos/KerberosProtection.cs` |
+| `src/kdc.rs`, `src/krb.rs`, `src/dns.rs`, `src/network_client.rs` | `Devolutions.IronSspi/Kdc/` |
 
 ## Cryptography
 
@@ -50,12 +82,18 @@ stream of NTLM starts over after that signature, while its sequence number goes 
 
 ## Hostile input
 
-Messages are read with `WireReader`, and SPNEGO with `AsnReader`; both check every length before it is used, and nothing is
+Messages are read with `WireReader`, and those in ASN.1 with `AsnReader`; both check every length before it is used, and nothing is
 allocated from a length alone. Beyond that, a list of mechanisms has at most 32, and an object identifier 64 bytes, as reading one
-takes a time that grows with the square of its size. The tests cut every token at every length, and alter them at random.
+takes a time that grows with the square of its size. A list in a Kerberos message has at most 64, a reply of a KDC 1 MiB, and a
+password at most a million iterations. The realm that a referral names becomes part of a DNS name and of a registry key only when it
+has nothing but the characters of a host name. The tests cut every token at every length, and alter them at random.
 
 ## Tests
 
 `NtlmClient` and `NtlmServer` take a clock and a source of random bytes from the tests. With those of an exchange of sspi-rs, they
 send the same bytes, which `NativeInteropTests` checks. `ManagedSecurityContextTests` are the tests that `dotnet/common` has for
 the contexts of sspi-rs.
+
+`TestKdc` is a KDC in memory, which checks the requests and answers wrongly on demand. `KerberosClientTests` has the client against
+it and against the server of sspi-rs, and `LiveTests` against Windows. The vectors are those of the RFCs, and a message of Windows
+from the tests of sspi-rs.

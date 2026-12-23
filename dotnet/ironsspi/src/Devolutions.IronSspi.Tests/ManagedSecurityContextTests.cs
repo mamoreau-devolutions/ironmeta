@@ -324,7 +324,7 @@ public sealed class ManagedSecurityContextTests
     [InlineData(SecurityPackage.Negotiate)]
     public async Task NtlmMessagesHaveTheNamesOfTheOptions(SecurityPackage package)
     {
-        using var client = ManagedSecurityContext.CreateClient(new ClientSecurityOptions
+        using var client = Client(new ClientSecurityOptions
         {
             Package = package,
             Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
@@ -477,7 +477,8 @@ public sealed class ManagedSecurityContextTests
         {
             together.SignalAndWait();
 
-            // NTLM waits for nobody, so the step is over when it returns. Throwing here would leave the other thread alone.
+            // NTLM waits for nobody, so the step is over when it returns. Throwing here would leave the other thread
+            // alone.
             var step = client.StepAsync(default).AsTask();
             return step.IsCompleted ? step.Exception?.InnerException : new TimeoutException();
         }
@@ -499,7 +500,7 @@ public sealed class ManagedSecurityContextTests
     [InlineData(SecurityPackage.Kerberos)]
     [InlineData(SecurityPackage.Negotiate)]
     public void RefusesATargetNameWithANullCharacter(SecurityPackage package) =>
-        Assert.Throws<ArgumentException>(() => ManagedSecurityContext.CreateClient(new ClientSecurityOptions
+        Assert.Throws<ArgumentException>(() => Client(new ClientSecurityOptions
         {
             Package = package,
             Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
@@ -516,13 +517,6 @@ public sealed class ManagedSecurityContextTests
 
         Assert.Throws<ArgumentException>(() => Client(SecurityPackage.Ntlm, new NetworkCredential(string.Empty, "x")));
         Assert.Throws<ArgumentException>(() => Server(SecurityPackage.Ntlm, requireBinding: true));
-        Assert.Throws<NotSupportedException>(() => ManagedSecurityContext.CreateClient(new ClientSecurityOptions
-        {
-            Credential = new NetworkCredential("alice", "x"),
-            TargetName = "host/server.example.com",
-            KdcUrl = new Uri("udp://kdc.example.com:88"),
-        }));
-
         client.Dispose();
         client.Dispose();
         await Assert.ThrowsAsync<ObjectDisposedException>(async () => await client.StepAsync(default));
@@ -532,7 +526,6 @@ public sealed class ManagedSecurityContextTests
     [Fact]
     public void RefusesWhatIsNotSupportedYet()
     {
-        Assert.Throws<NotSupportedException>(() => Client(SecurityPackage.Kerberos));
         Assert.Throws<NotSupportedException>(() => Server(SecurityPackage.Kerberos));
         foreach (var options in new ClientSecurityOptions[]
         {
@@ -540,14 +533,14 @@ public sealed class ManagedSecurityContextTests
             new() { TargetName = TargetName, Credential = Account, Delegate = true },
         })
         {
-            Assert.ThrowsAny<NotSupportedException>(() => ManagedSecurityContext.CreateClient(options));
+            Assert.ThrowsAny<NotSupportedException>(() => Client(options));
         }
     }
 
     [Fact]
     public async Task SignsOnlyWhenEncryptionIsNotAskedFor()
     {
-        using var client = ManagedSecurityContext.CreateClient(new ClientSecurityOptions
+        using var client = Client(new ClientSecurityOptions
         {
             Package = SecurityPackage.Ntlm,
             Credential = new NetworkCredential("alice", Password, "EXAMPLE"),
@@ -573,7 +566,7 @@ public sealed class ManagedSecurityContextTests
     [InlineData(SecurityPackage.Negotiate)]
     public async Task TellsWhenTheClientAskedForNoProtection(SecurityPackage package)
     {
-        using var client = ManagedSecurityContext.CreateClient(new ClientSecurityOptions
+        using var client = Client(new ClientSecurityOptions
         {
             Package = package,
             Credential = new NetworkCredential("alice", Password, "EXAMPLE"),

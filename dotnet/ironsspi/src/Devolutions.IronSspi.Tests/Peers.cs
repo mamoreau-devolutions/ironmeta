@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos;
 using Xunit;
 
 namespace Devolutions.IronSspi.Tests;
@@ -46,7 +47,11 @@ internal static class Peers
 
     internal static ISecurityContext Client(
         SecurityPackage package, NetworkCredential? credential = null, byte[]? binding = null, bool dceStyle = false) =>
-        ManagedSecurityContext.CreateClient(ClientOptions(package, credential, binding, dceStyle));
+        Client(ClientOptions(package, credential, binding, dceStyle));
+
+    /// <summary>A client without a KDC.</summary>
+    internal static ISecurityContext Client(ClientSecurityOptions options) =>
+        ManagedSecurityContext.CreateClient(options, static () => new NoKdc());
 
     internal static ISecurityContext Server(
         SecurityPackage package, byte[]? binding = null, bool requireBinding = false, bool dceStyle = false) =>
@@ -115,6 +120,20 @@ internal static class Peers
         Assert.Equal(sender.Sizes.SecurityTrailer, token.Length);
         receiver.Unseal(prefix, data, suffix, token);
         Assert.Equal(clear, data);
+    }
+}
+
+/// <summary>A network without a KDC.</summary>
+internal sealed class NoKdc : IKdcClient
+{
+    public string GetRealm(string domain) => domain.ToUpperInvariant();
+
+    public ValueTask<ReadOnlyMemory<byte>> SendAsync(
+        string realm, bool isHome, ReadOnlyMemory<byte> message, CancellationToken cancellationToken) =>
+        throw SspiError.NoAuthority("there is no KDC");
+
+    public void Dispose()
+    {
     }
 }
 

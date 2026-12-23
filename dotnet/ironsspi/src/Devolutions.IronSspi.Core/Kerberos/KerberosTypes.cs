@@ -1,0 +1,188 @@
+using System.Formats.Asn1;
+using System.Security.Cryptography;
+using Devolutions.IronMeta.Core;
+
+namespace Devolutions.IronSspi.Kerberos;
+
+/// <summary>The name of a user or of a service in its realm (RFC 4120 5.2.2).</summary>
+internal sealed record PrincipalName(int Type, IReadOnlyList<string> Components)
+{
+    internal const int Principal = 1;
+    internal const int Service = 2;
+
+    /// <summary>A user principal name, of which the KDC makes the client's true name (RFC 6806 5).</summary>
+    internal const int Enterprise = 10;
+
+    internal const string TicketGrantingService = "krbtgt";
+
+    private const int MaxComponents = 16;
+
+    /// <summary>The realm of the KDC that the ticket for this service is for; null for any other service.</summary>
+    internal string? TicketGrantingRealm =>
+        Components.Count == 2 && Components[0].Equals(TicketGrantingService, StringComparison.OrdinalIgnoreCase)
+            ? Components[1]
+            : null;
+
+    internal static PrincipalName OfTicketGranting(string realm) => new(Service, [TicketGrantingService, realm]);
+
+    internal void Write(AsnWriter writer, int tag) => writer.WriteField(tag, () =>
+    {
+        using (writer.PushSequence())
+        {
+            writer.WriteInteger(0, Type);
+            writer.WriteField(1, () =>
+            {
+                using (writer.PushSequence())
+                {
+                    foreach (var component in Components)
+                    {
+                        writer.WriteText(component);
+                    }
+                }
+            });
+        }
+    });
+
+    internal static PrincipalName Read(AsnReader fields, int tag)
+    {
+        var name = fields.EnterSequence(tag);
+        var type = name.ReadInt32(0);
+        var components = KerberosAsn.ReadList(name.EnterSequence(1), static items => items.ReadText());
+        name.ThrowIfNotEmpty();
+        return components.Count is 0 or > MaxComponents
+            ? throw new WireFormatException("a Kerberos name has no part, or too many")
+            : new PrincipalName(type, components);
+    }
+
+    /// <summary>Whether both are the same name, whose type says nothing (RFC 4120 6.2).</summary>
+    internal bool Names(PrincipalName other) => Components.SequenceEqual(other.Components, StringComparer.OrdinalIgnoreCase);
+
+    public override string ToString() => string.Join('/', Components);
+}
+
+/// <summary>Data that is encrypted with a key that both sides know (RFC 4120 5.2.9).</summary>
+internal sealed record EncryptedData(int EncryptionType, byte[] Cipher)
+{
+    internal static EncryptedData Encrypt(KerberosKey key, int usage, byte[] clear)
+    {
+        try
+        {
+            return new EncryptedData(key.Type.Id, key.Encrypt(usage, clear));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(clear);
+        }
+    }
+
+    internal byte[] Decrypt(KerberosKey key, int usage) => EncryptionType == key.Type.Id
+        ? key.Decrypt(usage, Cipher)
+        : throw SspiError.InvalidToken("a part of a Kerberos message is encrypted with an unexpected type of key");
+
+    internal void Write(AsnWriter writer)
+    {
+        using (writer.PushSequence())
+        {
+            writer.WriteInteger(0, EncryptionType);
+            writer.WriteOctets(2, Cipher);
+        }
+    }
+
+    internal static EncryptedData Read(AsnReader fields, int tag)
+    {
+        var data = fields.EnterSequence(tag);
+        var type = data.ReadInt32(0);
+
+        // The version of the key, which Windows also has as a negative number.
+        _ = data.ReadOptionalUInt32(1);
+        var cipher = data.ReadOctets(2);
+        data.ThrowIfNotEmpty();
+        return new EncryptedData(type, cipher);
+    }
+}
+
+/// <summary>A ticket (RFC 4120 5.3). What it has for the service is not for the client to read.</summary>
+/// <param name="Encoded">The ticket as the KDC wrote it, which is how it is given to the service.</param>
+internal sealed record Ticket(string Realm, PrincipalName Service, ReadOnlyMemory<byte> Encoded)
+{
+    private const int Application = 1;
+
+    internal static Ticket Read(AsnReader fields, int tag)
+    {
+        var field = fields.EnterRequired(tag);
+        var encoded = field.ReadEncodedValue();
+        field.ThrowIfNotEmpty();
+        var ticket = KerberosAsn.ReadMessage(encoded, Application);
+        ticket.ReadExpected(0, KerberosAsn.Version);
+        var realm = ticket.ReadText(1);
+        var service = PrincipalName.Read(ticket, 2);
+        _ = EncryptedData.Read(ticket, 3);
+        ticket.ThrowIfNotEmpty();
+        return new Ticket(realm, service, encoded);
+    }
+}
+
+/// <summary>Data for or from the pre-authentication (RFC 4120 5.2.7).</summary>
+internal readonly record struct PreAuthenticationData(int Type, byte[] Value)
+{
+    internal const int TicketGrantingRequest = 1;
+    internal const int EncryptedTimestamp = 2;
+    internal const int EncryptionTypeInfo = 19;
+    internal const int PacRequest = 128;
+    internal const int PacOptions = 167;
+
+    internal static void Write(AsnWriter writer, int tag, IReadOnlyList<PreAuthenticationData> items) =>
+        writer.WriteField(tag, () =>
+        {
+            using (writer.PushSequence())
+            {
+                foreach (var item in items)
+                {
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteInteger(1, item.Type);
+                        writer.WriteOctets(2, item.Value);
+                    }
+                }
+            }
+        });
+
+    internal static List<PreAuthenticationData> Read(AsnReader items) => KerberosAsn.ReadList(items, static items =>
+    {
+        var fields = items.ReadSequence();
+        var type = fields.ReadInt32(1);
+        var value = fields.ReadOctets(2);
+        fields.ThrowIfNotEmpty();
+        return new PreAuthenticationData(type, value);
+    });
+
+    /// <summary>
+    /// What the KDC says about the keys of the account: <c>METHOD-DATA</c>, in an error that asks for more.
+    /// </summary>
+    internal static List<PreAuthenticationData> Decode(ReadOnlyMemory<byte> data)
+    {
+        var outer = new AsnReader(data, AsnEncodingRules.BER);
+        var items = outer.ReadSequence();
+        outer.ThrowIfNotEmpty();
+        return Read(items);
+    }
+}
+
+/// <summary>An encryption type that the account has a key of (<c>ETYPE-INFO2-ENTRY</c>, RFC 4120 5.2.7.5).</summary>
+internal sealed record EncryptionTypeInfo(int Type, string? Salt, byte[] Parameters)
+{
+    internal static List<EncryptionTypeInfo> Decode(ReadOnlyMemory<byte> data)
+    {
+        var outer = new AsnReader(data, AsnEncodingRules.BER);
+        var items = outer.ReadSequence();
+        outer.ThrowIfNotEmpty();
+        return KerberosAsn.ReadList(items, static items =>
+        {
+            var fields = items.ReadSequence();
+            var info = new EncryptionTypeInfo(
+                fields.ReadInt32(0), fields.ReadOptionalText(1), fields.ReadOptionalOctets(2) ?? []);
+            fields.ThrowIfNotEmpty();
+            return info;
+        });
+    }
+}

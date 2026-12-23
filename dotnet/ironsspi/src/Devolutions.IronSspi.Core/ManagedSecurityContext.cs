@@ -1,32 +1,35 @@
 using System.Formats.Asn1;
+using System.Net;
 using System.Security.Cryptography;
 using Devolutions.IronMeta.Core;
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos;
 using Devolutions.IronSspi.Negotiate;
 using Devolutions.IronSspi.Ntlm;
 
 namespace Devolutions.IronSspi;
 
 /// <summary>
-/// Creates security contexts that are managed code only. They do no I/O: what an exchange needs is in the options, or
-/// comes from the peer.
+/// Creates security contexts that are managed code only. They do no I/O themselves: what an exchange needs is in the
+/// options, comes from the peer, or from an <see cref="IKdcClient"/>.
 /// </summary>
-/// <remarks>
-/// NTLM only, for now, alone or chosen by SPNEGO: what asks for Kerberos is a <see cref="NotSupportedException"/>.
-/// </remarks>
+/// <remarks>The servers do NTLM only, for now, alone or chosen by SPNEGO.</remarks>
 public static class ManagedSecurityContext
 {
     /// <summary>
     /// Creates the client side of an exchange. The first <see cref="ISecurityContext.StepAsync"/> takes an empty token.
     /// </summary>
-    /// <exception cref="NotSupportedException">
-    /// The options ask for Kerberos, for a KDC, for the current user or for delegation.
-    /// </exception>
+    /// <param name="createKdcClient">
+    /// Called at once when the exchange may use Kerberos. The context disposes the client, and stops what it is doing
+    /// by cancelling it.
+    /// </param>
+    /// <exception cref="NotSupportedException">The options ask for the current user or for delegation.</exception>
     /// <exception cref="ArgumentException">A name, the credential or its NT hash cannot be used.</exception>
-    public static ISecurityContext CreateClient(ClientSecurityOptions options)
+    public static ISecurityContext CreateClient(ClientSecurityOptions options, Func<IKdcClient> createKdcClient)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.TargetName, nameof(options));
+        ArgumentNullException.ThrowIfNull(createKdcClient);
 
         // Whatever the mechanism, it would be the name of another service for those who stop there.
         if (options.TargetName.Contains('\0', StringComparison.Ordinal))
@@ -36,14 +39,7 @@ public static class ManagedSecurityContext
 
         if (options.UseCurrentUser)
         {
-            if (options.Credential is not null)
-            {
-                throw new ArgumentException("the options have a credential and also ask for the current user", nameof(options));
-            }
-
-            throw OperatingSystem.IsWindows()
-                ? new NotSupportedException("only the security packages of Windows can authenticate as its current user")
-                : new PlatformNotSupportedException("only Windows can authenticate as its current user");
+            throw new NotSupportedException("only the security packages of Windows can authenticate as its current user");
         }
 
         if (options.Delegate)
@@ -58,17 +54,14 @@ public static class ManagedSecurityContext
             throw new ArgumentException("the credential has no user name", nameof(options));
         }
 
-        if (options.KdcUrl is not null && options.Package != SecurityPackage.Ntlm)
-        {
-            throw new NotSupportedException("Kerberos is not supported yet, and nothing else uses a KDC");
-        }
-
         return new SecurityExchangeContext(
             options.Package switch
             {
                 SecurityPackage.Ntlm => new NtlmClient(options, account),
-                SecurityPackage.Negotiate => new SpnegoClient([new(SpnegoToken.NtlmOid, new NtlmClient(options, account))]),
-                SecurityPackage.Kerberos => throw new NotSupportedException("Kerberos is not supported yet"),
+                SecurityPackage.Negotiate => CreateNegotiate(options, account, createKdcClient),
+                SecurityPackage.Kerberos when NtlmComputations.IsHash(options.Credential.Password) =>
+                    throw new ArgumentException("Kerberos needs the password, not its NT hash", nameof(options)),
+                SecurityPackage.Kerberos => CreateKerberos(options, account, createKdcClient),
                 _ => throw new ArgumentOutOfRangeException(nameof(options), options.Package, "unknown security package"),
             },
             isClient: true);
@@ -103,11 +96,48 @@ public static class ManagedSecurityContext
             },
             isClient: false);
     }
+
+    /// <summary>
+    /// Kerberos and NTLM, in this order. An address has no service principal name, and an NT hash is of no use to
+    /// Kerberos.
+    /// </summary>
+    private static SpnegoClient CreateNegotiate(
+        ClientSecurityOptions options, AccountName account, Func<IKdcClient> createKdcClient)
+    {
+        var ntlm = new SpnegoMechanism(SpnegoToken.NtlmOid, new NtlmClient(options, account));
+        if (IsAddress(options.TargetName) || NtlmComputations.IsHash(options.Credential!.Password))
+        {
+            return new SpnegoClient([ntlm]);
+        }
+
+        // Windows servers know Kerberos by both identifiers, and prefer the wrong one.
+        var kerberos = CreateKerberos(options, account, createKdcClient);
+        return new SpnegoClient([new(KerberosFraming.MicrosoftOid, kerberos), new(KerberosFraming.Oid, kerberos), ntlm]);
+    }
+
+    private static KerberosClient CreateKerberos(
+        ClientSecurityOptions options, AccountName account, Func<IKdcClient> createKdcClient)
+    {
+        // Before there is something to dispose.
+        _ = KerberosClient.ParseService(options.TargetName);
+        return new KerberosClient(options, account, createKdcClient());
+    }
+
+    private static bool IsAddress(string targetName)
+    {
+        // IPAddress also takes a plain number, which may be the name of a computer.
+        var host = targetName[(targetName.LastIndexOf('/') + 1)..];
+        return (host.Contains('.', StringComparison.Ordinal) || host.Contains(':', StringComparison.Ordinal))
+            && (IPAddress.TryParse(host, out _) || IPEndPoint.TryParse(host, out _));
+    }
 }
 
 /// <summary>A <see cref="SecurityExchange"/> with the rules of <see cref="ISecurityContext"/>.</summary>
 internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool isClient) : ISecurityContext
 {
+    /// <summary>Cancelled once this is disposed, for the steps that wait for others than the peer.</summary>
+    private readonly CancellationTokenSource? _disposing = exchange.MayWait ? new() : null;
+
     private bool _started;
     private bool _failed;
 
@@ -183,10 +213,16 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         {
             step = await RunAsync(token, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception e)
         {
             // Any failure is final, so the keys are of no more use.
-            exchange.Dispose();
+            End();
+            if (_disposed && !cancellationToken.IsCancellationRequested && e is not ObjectDisposedException)
+            {
+                // Such as that of an exchange with the KDC, which disposing ends.
+                throw new ObjectDisposedException("the security context was disposed during the authentication", e);
+            }
+
             throw;
         }
 
@@ -248,8 +284,24 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         // A step that runs disposes the exchange itself, at its end.
         if (Interlocked.Exchange(ref _busy, 1) == 0)
         {
-            exchange.Dispose();
+            End();
+            return;
         }
+
+        try
+        {
+            _disposing?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // It has ended already.
+        }
+    }
+
+    private void End()
+    {
+        exchange.Dispose();
+        _disposing?.Dispose();
     }
 
     private void Release()
@@ -281,13 +333,23 @@ internal sealed class SecurityExchangeContext(SecurityExchange exchange, bool is
         }
     }
 
-    /// <summary>
-    /// Runs a step as the process when the caller impersonates another Windows user, whom Windows may refuse the files
-    /// of its cryptography.
-    /// </summary>
     private ValueTask<SecurityStep> StartAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
     {
-        using var process = ProcessUser.Enter();
+        if (exchange.MayWait)
+        {
+            return new(exchange.RunsAsProcess
+                ? ProcessUser.RunAsync(() => WaitAsync(token, cancellationToken))
+                : WaitAsync(token, cancellationToken));
+        }
+
+        using var process = exchange.RunsAsProcess ? ProcessUser.Enter() : default;
         return exchange.StepAsync(token, cancellationToken);
+    }
+
+    /// <summary>A step that disposing the context also ends.</summary>
+    private async Task<SecurityStep> WaitAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
+    {
+        using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposing!.Token);
+        return await exchange.StepAsync(token, source.Token).ConfigureAwait(false);
     }
 }

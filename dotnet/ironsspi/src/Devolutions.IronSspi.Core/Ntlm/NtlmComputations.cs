@@ -35,10 +35,13 @@ internal static class NtlmComputations
         }
     }
 
+    /// <summary>Whether a password is really its NT hash.</summary>
+    internal static bool IsHash(string password) => password.StartsWith(HashPrefix, StringComparison.Ordinal);
+
     /// <summary>Refuses a password that <see cref="NtHash"/> would.</summary>
     internal static void CheckPassword(string password)
     {
-        if (password.StartsWith(HashPrefix, StringComparison.Ordinal)
+        if (IsHash(password)
             && (password.Length != HashPrefix.Length + (2 * KeyLength)
                 || password.AsSpan(HashPrefix.Length).ContainsAnyExcept(s_hexDigits)))
         {
@@ -51,7 +54,7 @@ internal static class NtlmComputations
     internal static byte[] NtHash(string password)
     {
         CheckPassword(password);
-        if (password.StartsWith(HashPrefix, StringComparison.Ordinal))
+        if (IsHash(password))
         {
             return Convert.FromHexString(password.AsSpan(HashPrefix.Length));
         }

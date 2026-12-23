@@ -1,4 +1,5 @@
 using Devolutions.IronMeta.Security;
+using Devolutions.IronSspi.Kerberos;
 
 namespace Devolutions.IronSspi;
 
@@ -8,6 +9,13 @@ internal static class SspiError
     private const uint InvalidTokenStatus = 0x80090308;
     private const uint LogonDeniedStatus = 0x8009030C;
     private const uint MessageAlteredStatus = 0x8009030F;
+    private const uint InternalErrorStatus = 0x80090304;
+    private const uint UnknownCredentialsStatus = 0x8009030D;
+    private const uint NoAuthorityStatus = 0x80090311;
+    private const uint TimeSkewStatus = 0x80090324;
+    private const uint NoCommonEncryptionStatus = 0x80090331;
+    private const uint KdcInvalidRequestStatus = 0x80090340;
+    private const uint MutualAuthenticationFailedStatus = 0x80090363;
     private const uint BadBindingsStatus = 0x80090346;
     private const uint DowngradeDetectedStatus = 0x80090350;
 
@@ -27,4 +35,60 @@ internal static class SspiError
         SecurityError.InvalidToken,
         "the server changed the mechanism without protecting the negotiation",
         DowngradeDetectedStatus);
+
+    internal static SecurityContextException NoAuthority(string message, Exception? innerException = null) =>
+        new(SecurityError.NoAuthority, message, NoAuthorityStatus, innerException);
+
+    internal static SecurityContextException NoCommonEncryption(string message) =>
+        new(SecurityError.Other, message, NoCommonEncryptionStatus);
+
+    internal static SecurityContextException MutualAuthenticationFailed() =>
+        new(SecurityError.Other, "the server failed to authenticate itself", MutualAuthenticationFailedStatus);
+
+    /// <summary>
+    /// Whether SPNEGO goes on without Kerberos after this failure of it: there is no KDC, its clock is too far, or it
+    /// does not know the account or the service. A wrong password is not one of those: the account could be locked out
+    /// for the next try.
+    /// </summary>
+    internal static bool AllowsAnotherMechanism(SecurityContextException exception) =>
+        exception.Status is NoAuthorityStatus or TimeSkewStatus or UnknownCredentialsStatus;
+
+    /// <summary>What a KDC or a server refused (RFC 4120 7.5.9).</summary>
+    internal static SecurityContextException OfKerberos(int code)
+    {
+        var (error, message, status) = Describe(code);
+        return new SecurityContextException(error, $"{message} (Kerberos error {code})", status);
+    }
+
+    private static (SecurityError Error, string Message, uint Status) Describe(int code) => code switch
+    {
+        KerberosErrorCode.ClientExpired => Refuse(SecurityError.LogonDenied, "the account has expired"),
+        KerberosErrorCode.ClientUnknown =>
+            Refuse(SecurityError.LogonDenied, "the KDC does not know the account", UnknownCredentialsStatus),
+        KerberosErrorCode.ServiceUnknown =>
+            Refuse(SecurityError.UnknownTarget, "the KDC does not know the service principal name", UnknownCredentialsStatus),
+        KerberosErrorCode.Policy => Refuse(SecurityError.LogonDenied, "the policy of the KDC does not allow the logon"),
+        KerberosErrorCode.EncryptionTypeUnsupported =>
+            Refuse(SecurityError.Other, "the KDC has no key of a type that is supported", NoCommonEncryptionStatus),
+        KerberosErrorCode.ClientRevoked =>
+            Refuse(SecurityError.LogonDenied, "the account is disabled or locked out", UnknownCredentialsStatus),
+        KerberosErrorCode.ServiceRevoked =>
+            Refuse(SecurityError.UnknownTarget, "the account of the service is disabled", UnknownCredentialsStatus),
+        KerberosErrorCode.KeyExpired => Refuse(SecurityError.LogonDenied, "the password has expired"),
+        KerberosErrorCode.PreAuthenticationFailed => Refuse(SecurityError.LogonDenied, "the password is wrong"),
+        KerberosErrorCode.PreAuthenticationRequired =>
+            Refuse(SecurityError.LogonDenied, "the KDC asks for more than the password"),
+        KerberosErrorCode.BadIntegrity or KerberosErrorCode.Modified => Refuse(
+            SecurityError.Other, "the server or the KDC could not decrypt the ticket or the authenticator", MessageAlteredStatus),
+        KerberosErrorCode.NotForServer or KerberosErrorCode.NoKey =>
+            Refuse(SecurityError.UnknownTarget, "the server does not have the key of the service"),
+        KerberosErrorCode.TimeSkew =>
+            Refuse(SecurityError.TimeSkew, "the clocks of the two sides are too far apart", TimeSkewStatus),
+        KerberosErrorCode.WrongRealm =>
+            Refuse(SecurityError.NoAuthority, "the KDC is not one of the realm of the account", NoAuthorityStatus),
+        _ => Refuse(SecurityError.Other, "the KDC or the server refused the request", InternalErrorStatus),
+    };
+
+    private static (SecurityError Error, string Message, uint Status) Refuse(
+        SecurityError error, string message, uint status = KdcInvalidRequestStatus) => (error, message, status);
 }

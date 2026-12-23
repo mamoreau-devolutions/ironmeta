@@ -8,7 +8,7 @@ projects use: both implement `ISecurityContextFactory`, so either one can be giv
 | Project | What it has |
 | --- | --- |
 | `Devolutions.IronSspi.Core` | the messages, the state machines and `ManagedSecurityContext`, without I/O |
-| `Devolutions.IronSspi` | what applications use: `IronSspiSecurityContextFactory`, and later the exchanges with a KDC |
+| `Devolutions.IronSspi` | what applications use: `IronSspiSecurityContextFactory`, and the exchanges with the KDCs |
 | `Devolutions.IronSspi.Tests` | the tests of sspi-rs with their vectors, and the port against sspi-rs and Windows |
 
 ```csharp
@@ -26,7 +26,8 @@ dotnet test ironsspi/Devolutions.IronSspi.slnx --artifacts-path ../target/dotnet
 ```
 
 The tests need `Devolutions.Sspi` in the local feed, as the other projects do ([Commands](../README.md#commands)); the libraries
-do not. Those against Windows skip themselves elsewhere.
+do not. Those against Windows skip themselves elsewhere, and those against a domain controller unless the variables of
+[`LiveServer`](../common/src/Devolutions.IronMeta.Common.Tests/LiveServer.cs) are set.
 
 ## State
 
@@ -34,17 +35,34 @@ do not. Those against Windows skip themselves elsewhere.
 | --- | --- | --- |
 | NTLM: NTLMv2, MIC, channel binding, signing, encryption | done | done, for the accounts that it is given |
 | Negotiate (SPNEGO) with NTLM | done | done |
-| Kerberos, alone and in Negotiate | next | then |
+| Kerberos with a password, alone and in Negotiate | done | next |
 | CredSSP, PKINIT, PKU2U | planned | planned |
 
-What is not there is a `NotSupportedException` when the context is created: Kerberos, a KDC's URL, a Kerberos key, delegation and
-the current Windows user. **Negotiate therefore means NTLM for now**, also for targets where sspi-rs would use Kerberos.
+What is not there is a `NotSupportedException` when the context is created: a server's Kerberos key, delegation and the current
+Windows user.
+
+## Kerberos
+
+- **The KDC** is that of `ClientSecurityOptions.KdcUrl`: `tcp://` or `udp://`, with the port 88 unless it has another, or
+  `https://` for a KDC proxy (MS-KKDCP). A reply that does not come over UDP is asked for again over TCP. It is for the user's own realm only. Without one, and for the realms of others, it is
+  looked up as sspi-rs does: the variable `SSPI_KDC_URL_<REALM>`, then `SSPI_KDC_URL`; the KDCs that `ksetup` wrote to the
+  registry on Windows, or `krb5.conf` elsewhere (`KRB5_CONFIG` names other files); then the `_kerberos._tcp` and `_kerberos._udp`
+  records of DNS. When one does not answer, the next one is asked.
+- **The realm** is the domain of the account, or what follows the `@` of its name, unless `[domain_realm]` of `krb5.conf` has
+  another for it.
+- **Encryption**: AES-128 and AES-256, with HMAC-SHA-1 (RFC 3962), and with HMAC-SHA-2 (RFC 8009), which sspi-rs does not have.
+  There is no RC4 and no DES: an account or a service that has nothing else is refused.
+- **Negotiate** offers Kerberos, then NTLM. It leaves Kerberos out for a target that is an address, for a password that is an NT
+  hash, and when there is no KDC, the KDC does not know the account or the service, or its clock is too far off. A wrong password is
+  final, so that one attempt does not count twice.
+- Each context gets its own tickets: there is no cache. The user's own realm must be the one that is given: a KDC that refers the
+  *user* to another realm is not followed, as in sspi-rs. Referrals to the realm of the *service* are, up to ten.
 
 Not decided yet:
 
 - The current Windows user. Only the security packages of Windows know that user's password, so it takes calls to `secur32`, as in
   `Devolutions.IronMeta.Security`, or .NET's `NegotiateAuthentication`, which gives no session key.
-- Remote Credential Guard and DPAPI-NG (`crates/dpapi*`), to be looked at once Kerberos is there.
+- Remote Credential Guard and DPAPI-NG (`crates/dpapi*`), to be looked at once the Kerberos server is there.
 
 The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard`) are left out.
 
@@ -60,7 +78,11 @@ The C interface of sspi-rs (`ffi`) and its emulated smart card (`crates/winscard
   Unicode, which differ for "ß", a Greek "ς" at the end of a name and Georgian letters, among others.
 - `$NTLM$:` in front of a password announces its NT hash, as in sspi-rs. One that is malformed is an `ArgumentException` when the
   context is created. The names of the options have at most 4096 characters.
-- The DCE style implies encryption.
+- The DCE style implies encryption, in NTLM.
+- A Kerberos client checks the time in the server's answer against the one that it sent (RFC 4120 3.2.5), and derives keys with the
+  iterations that the KDC tells, from the usual number up to a million.
+- Its first message has the number of its authenticator, and the peer's messages must follow one another without a gap from the
+  number that the peer announced.
 
 ## Limits
 

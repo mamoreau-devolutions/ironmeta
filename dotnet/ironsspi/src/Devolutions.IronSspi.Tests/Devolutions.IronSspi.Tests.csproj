@@ -13,6 +13,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The peers of the live tests: just enough of LDAP and of RPC. -->
+    <Compile Include="..\..\..\common\src\Devolutions.IronMeta.Common.Tests\LiveServer.cs" LinkBase="Interop" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Devolutions.IronSspi\Devolutions.IronSspi.csproj" />
     <!-- sspi-rs, only as the peer of the interoperability tests. -->
     <ProjectReference Include="..\..\..\common\src\Devolutions.IronMeta.Security\Devolutions.IronMeta.Security.csproj" />

@@ -4,7 +4,7 @@
     <TargetFrameworks>$(LibraryTargetFrameworks)</TargetFrameworks>
     <RootNamespace>Devolutions.IronSspi</RootNamespace>
     <IsPackable>true</IsPackable>
-    <Description>Windows authentication in managed code only: the messages and the exchanges of NTLM and SPNEGO, for clients and servers, without I/O.</Description>
+    <Description>Windows authentication in managed code only: the messages and the exchanges of NTLM, Kerberos and SPNEGO, without I/O.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -12,6 +12,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Devolutions.IronSspi" />
     <InternalsVisibleTo Include="Devolutions.IronSspi.Tests" />
   </ItemGroup>
 

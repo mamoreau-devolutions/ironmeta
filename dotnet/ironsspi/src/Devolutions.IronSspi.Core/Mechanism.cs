@@ -11,6 +11,15 @@ internal abstract class SecurityExchange : IDisposable
     /// <summary>The mechanism in use, which protects the messages.</summary>
     internal abstract Mechanism Active { get; }
 
+    /// <summary>Whether a step may have to wait for others than the peer, such as a KDC.</summary>
+    internal virtual bool MayWait => false;
+
+    /// <summary>
+    /// Whether the steps run as the process when the caller impersonates another Windows user, whom Windows may refuse
+    /// the files of its cryptography.
+    /// </summary>
+    internal virtual bool RunsAsProcess => true;
+
     /// <summary>
     /// Processes the peer's token. That of a client's first step is empty, and no other:
     /// <see cref="ManagedSecurityContext"/> checks it.
