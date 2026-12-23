@@ -14,6 +14,9 @@ public static class OutOfProcessServer
     /// <summary>How many packets are handled at the same time.</summary>
     private const int MaxRequests = 64;
 
+    /// <summary>The most pipelines that the client did not close.</summary>
+    private const int MaxPipelines = 1000;
+
     /// <summary>Serves one session over a stream that carries both directions.</summary>
     /// <inheritdoc cref="RunAsync(Stream, Stream, IPsrpTransport, CancellationToken)"/>
     public static Task RunAsync(Stream stream, IPsrpTransport shell, CancellationToken cancellationToken = default) =>
@@ -51,6 +54,9 @@ public static class OutOfProcessServer
         private readonly TaskCompletionSource _end = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Guid _poolId;
         private bool _isOpen;
+
+        /// <summary>Whether the shell has its session, and can have pipelines.</summary>
+        private volatile bool _isReady;
         private volatile bool _isClosing;
 
         public void Dispose() => _ending.Dispose();
@@ -117,6 +123,7 @@ public static class OutOfProcessServer
                         _poolId = PoolIdOf(packet.Data.Span);
                         _answers.Sending(packet.Data);
                         await shell.OpenAsync(_poolId, packet.Data, _ending.Token).ConfigureAwait(false);
+                        _isReady = true;
                         await AnswerAsync(OutOfProcessPacketKind.DataAck).ConfigureAwait(false);
                         break;
                     case OutOfProcessPacketKind.Data:
@@ -124,6 +131,16 @@ public static class OutOfProcessServer
                         await AnswerAsync(OutOfProcessPacketKind.DataAck).ConfigureAwait(false);
                         break;
                     case OutOfProcessPacketKind.Command:
+                        if (!_isReady)
+                        {
+                            throw new PsrpException("the client announced a pipeline before it opened the session");
+                        }
+
+                        if (_pipelines.Count >= MaxPipelines)
+                        {
+                            throw new PsrpException($"the client has more than {MaxPipelines} pipelines");
+                        }
+
                         if (packet.Id == Guid.Empty || !_pipelines.TryAdd(packet.Id, false))
                         {
                             throw new PsrpException($"the client announced the pipeline {packet.Id} again");

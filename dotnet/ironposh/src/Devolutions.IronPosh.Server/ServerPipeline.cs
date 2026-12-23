@@ -119,6 +119,17 @@ public sealed class ServerPipeline
         _ended.TrySetResult();
     }
 
+    /// <summary>Fails one that no handler runs.</summary>
+    internal void Refuse(string reason)
+    {
+        if (Interlocked.CompareExchange(ref _state, 2, 0) == 0)
+        {
+            var error = new PsErrorRecord(reason) { Category = PsErrorCategory.NotImplemented, FullyQualifiedErrorId = "NotSupported" };
+            _session.Post(PsrpMessageType.PipelineState, Id, new PipelineStateMessage(PsPipelineState.Failed, error).ToValue());
+            _ended.TrySetResult();
+        }
+    }
+
     /// <summary>Stops it, and waits until the handler has returned.</summary>
     internal async Task StopAsync()
     {
@@ -141,5 +152,6 @@ public sealed class ServerPipeline
         _stopping.Token.ThrowIfCancellationRequested();
         var key = await _session.KeyForAsync(value, _stopping.Token).ConfigureAwait(false);
         _session.Post(type, Id, value, key);
+        await _session.WaitForClientAsync(_stopping.Token).ConfigureAwait(false);
     }
 }

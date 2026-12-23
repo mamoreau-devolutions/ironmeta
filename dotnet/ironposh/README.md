@@ -62,7 +62,7 @@ await using var pool = await RunspacePool.OpenAsync(transport);
   PowerShell subsystem of an SSH server.
 - A script that prompts asks the `PsHost` in `RunspacePoolOptions`. Without one, prompts are errors for the script.
 - Canceling, or disposing a running pipeline, stops it on the server. A pipeline may stay silent for as long as it
-  wants; opening, closing and requests to the pool have time limits.
+  wants; opening, closing, starting a pipeline and requests to the pool have time limits.
 - `PipelineFailedException` and `RunspacePoolException` tell a script that failed from a session that is lost.
 
 ### Command line
@@ -78,7 +78,9 @@ computer runs them. The password is read from `IRONPOSH_PASSWORD`; `--help` list
 
 `SynchronousClient` in [the tests](src/Devolutions.IronPosh.Tests/Samples/SynchronousClient.cs) is a sample: commands with
 numbers, output that is asked for again and again, and prompts that are answered later, over a `RunspacePool`. Its tests
-run it with a process, WinRM, and a stream that something else opened.
+run it with a process, WinRM, and a stream that something else opened. `HyperVClient`, next to it, manages virtual
+machines with the Hyper-V module of the server, over either of them. `Tunnel` takes the connections of WinRM through
+WebSockets, as a gateway does, with a new token for each.
 
 ## Server
 
@@ -101,7 +103,9 @@ Clients sign in with NTLM, and with Kerberos when `WinRmServerOptions.KerberosKe
 ticket is not enough: the user must also be one of `Accounts`, and an account without a domain is for users of the
 service's own realm only.
 
-A session belongs to the user who opened it, on any connection, until it is deleted or idle for too long. A
+A session belongs to the user who opened it, on any connection, until it is deleted or idle for too long.
+`WinRmShellServiceOptions` limits the sessions, the pipelines of each, and the output that waits for a client: a pipeline
+whose client reads nothing is held up, not lost. A
 `SimulatedPowerShell` is a transport itself: tests can give it to a `RunspacePool` without any network.
 
 `OutOfProcessServer` offers a session over a stream instead, as `pwsh -s` does: for the `powershell` subsystem of an SSH
@@ -144,6 +148,7 @@ where there is none. Those against a server are skipped unless these variables a
 | Variable | Value |
 | --- | --- |
 | `IRONPOSH_TEST_SERVER`, `IRONPOSH_TEST_HTTPS_SERVER` | full names of servers with WinRM over HTTP and HTTPS |
+| `IRONPOSH_TEST_SSH_SERVER` | a server with OpenSSH, passwords, and PowerShell 7 as its `powershell` subsystem; needs the `ssh` program here |
 | `IRONPOSH_TEST_USER`, `IRONPOSH_TEST_PASSWORD` | an administrator, as `DOMAIN\user` |
 | `IRONPOSH_TEST_KDC` | the KDC, `tcp://dc.example.com:88`, or a KDC proxy |
 | `IRONPOSH_TEST_KDC_CA` | optional: the file of a certificate to trust for the KDC proxy |

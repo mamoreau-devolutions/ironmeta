@@ -25,6 +25,17 @@ public sealed record WinRmShellServiceOptions
     /// <summary>The most sessions at once, those whose clients are gone included.</summary>
     public int MaxShells { get; init; } = 100;
 
+    /// <summary>
+    /// The most pipelines of a session, those that have ended but that its client did not close included.
+    /// </summary>
+    public int MaxPipelines { get; init; } = 1000;
+
+    /// <summary>
+    /// How many bytes of output of a session wait for its client, about. Its PowerShell is not read further until the client
+    /// takes some.
+    /// </summary>
+    public int MaxWaitingOutput { get; init; } = 16 << 20;
+
     /// <summary>Ends a session after this time without any request.</summary>
     public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromHours(2);
 
@@ -43,6 +54,10 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
 {
     private readonly ShellFactory _factory;
     private readonly ConcurrentDictionary<string, ServerShell> _shells = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The sessions that are not among the shells yet; under a lock of the shells.</summary>
+    private int _opening;
+    private bool _isDisposed;
 
     /// <summary>The same PowerShell for each session.</summary>
     public WinRmShellService(Func<IPsrpTransport> factory, WinRmShellServiceOptions? options = null)
@@ -69,6 +84,11 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
     /// <summary>Ends all sessions.</summary>
     public async ValueTask DisposeAsync()
     {
+        lock (_shells)
+        {
+            _isDisposed = true;
+        }
+
         foreach (var shell in _shells.Values)
         {
             await RemoveAsync(shell).ConfigureAwait(false);
@@ -160,22 +180,43 @@ public sealed class WinRmShellService : IWinRmService, IAsyncDisposable
             throw Refuse("w:InvalidResourceURI", $"{resource} is not a PowerShell configuration");
         }
 
-        if (_shells.Count >= Options.MaxShells)
-        {
-            throw Refuse("w:QuotaLimit", $"there are {Options.MaxShells} shells already");
-        }
-
         var asked = request.Attribute("ShellId");
         var poolId = Guid.TryParse(asked, out var given) ? given : Guid.NewGuid();
         var creation = Convert.FromBase64String(request.Child("creationXml")?.Text
             ?? throw Refuse("w:SchemaValidationError", "expected creationXml"));
         var noProfile = header.Child("OptionSet")?.ChildrenNamed("Option")
             .Any(o => o.Attribute("Name") == "WINRS_NOPROFILE" && bool.TryParse(o.Text, out var isSet) && isSet) == true;
-        var transport = await _factory(
-            new ShellRequest(client, resource[Prefix.Length..], request.Attribute("Name"), noProfile), cancellationToken)
-            .ConfigureAwait(false) ?? throw new WsManFaultException(Inspect.AccessDenied("access is denied"));
-        var shell = new ServerShell(Shell.Format(poolId), client.Name, transport, this);
-        if (!_shells.TryAdd(shell.Id, shell))
+
+        // The factory may take a while, in which others ask as well.
+        lock (_shells)
+        {
+            if (_shells.Count + _opening >= Options.MaxShells)
+            {
+                throw Refuse("w:QuotaLimit", $"there are {Options.MaxShells} shells already");
+            }
+
+            _opening++;
+        }
+
+        ServerShell? shell = null;
+        bool isAdded;
+        try
+        {
+            var transport = await _factory(
+                new ShellRequest(client, resource[Prefix.Length..], request.Attribute("Name"), noProfile), cancellationToken)
+                .ConfigureAwait(false) ?? throw new WsManFaultException(Inspect.AccessDenied("access is denied"));
+            shell = new ServerShell(Shell.Format(poolId), client.Name, transport, this);
+        }
+        finally
+        {
+            lock (_shells)
+            {
+                _opening--;
+                isAdded = shell is not null && !_isDisposed && _shells.TryAdd(shell.Id, shell);
+            }
+        }
+
+        if (!isAdded)
         {
             await shell.DisposeAsync().ConfigureAwait(false);
             throw Refuse("w:AlreadyExists", $"there is a shell {shell.Id} already");

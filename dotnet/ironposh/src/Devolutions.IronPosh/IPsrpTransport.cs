@@ -20,7 +20,8 @@ public readonly record struct PsrpBlock(Guid PipelineId, ReadOnlyMemory<byte> Da
 /// </summary>
 /// <remarks>
 /// <para>The methods may run at the same time, for different pipelines and for the two streams of one. The caller sends the
-/// blocks of one stream one after the other.</para>
+/// blocks of one stream one after the other. A pipeline may be signaled or closed while the call that creates it is in
+/// progress, or was canceled: it must not run on.</para>
 /// <para>A canceled call may leave the session unusable: whoever gives up on a pipeline signals it.</para>
 /// <para>An <see cref="IOException"/> means that the session is lost, a <see cref="PowerShellException"/> that only this
 /// request failed.</para>

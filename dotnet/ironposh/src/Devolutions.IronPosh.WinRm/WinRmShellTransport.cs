@@ -34,6 +34,11 @@ public sealed class WinRmShellTransport : IPsrpTransport
     private static readonly TimeSpan s_keepAlive = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// How long it may take to delete a shell that nobody closed, and how much of that the caller waits for.
+    /// </summary>
+    private static readonly TimeSpan s_cleanUp = TimeSpan.FromSeconds(15), s_cleanUpWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>
     /// With few connections: the milliseconds between two polls for the session's own messages while a pipeline is silent.
     /// It may wait for one, such as the key for a secure string that it returns.
     /// </summary>
@@ -43,7 +48,9 @@ public sealed class WinRmShellTransport : IPsrpTransport
     private readonly WinRmTransport _connections;
     private readonly bool _isSingle;
     private readonly bool _pollsSession;
-    private readonly Channel<PsrpBlock> _received = Channel.CreateUnbounded<PsrpBlock>(new() { SingleReader = true });
+
+    /// <summary>Bounded: no more is asked for while nobody takes it, so that the server holds the pipelines up.</summary>
+    private readonly Channel<PsrpBlock> _received = Channel.CreateBounded<PsrpBlock>(new BoundedChannelOptions(64) { SingleReader = true });
 
     /// <summary>For the requests that wait for output: all connections but one, if there is more than one.</summary>
     private readonly SemaphoreSlim _polls;
@@ -54,7 +61,11 @@ public sealed class WinRmShellTransport : IPsrpTransport
     private volatile bool _expectsSessionData;
     private volatile bool _isPipelineSilent;
     private Task _sessionPoll = Task.CompletedTask;
-    private List<(string Name, string Value)> _shell = [];
+    private volatile List<(string Name, string Value)> _shell = [];
+
+    /// <summary>The request that creates the shell, for as long as its answer may come.</summary>
+    private Task _creating = Task.CompletedTask;
+    private volatile bool _isShellGone;
 
     /// <summary>How many polls run, or wait for their turn.</summary>
     private int _pollers;
@@ -71,6 +82,9 @@ public sealed class WinRmShellTransport : IPsrpTransport
         public string CommandId { get; set; } = Shell.Format(id);
 
         public volatile bool IsClosed;
+
+        /// <summary>Completes when the server has answered the request that creates it, or never will.</summary>
+        public TaskCompletionSource Created { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>Whether a message said how it ended. Only used by its poll.</summary>
         public bool HasEnded { get; set; }
@@ -106,11 +120,17 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
     /// <inheritdoc cref="WinRmTransport.SendAsync" path="/exception"/>
     /// <exception cref="WinRmFaultException">The server refused to create the session.</exception>
-    public async Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
+    public Task OpenAsync(Guid poolId, ReadOnlyMemory<byte> block, CancellationToken cancellationToken)
     {
-        // Nothing is lost here by canceling: there is no session yet.
-        var body = await ExchangeAsync(
-            Shell.CreateRequest(_options, poolId, block.Span), _options.OpenTimeout, cancellationToken).ConfigureAwait(false);
+        // Canceling only stops waiting: the server may have created the shell, and then it must be deleted.
+        var creating = CreateShellAsync(Shell.CreateRequest(_options, poolId, block.Span));
+        _creating = creating;
+        return creating.WaitAsync(cancellationToken);
+    }
+
+    private async Task CreateShellAsync(Request request)
+    {
+        var body = await ExchangeAsync(request, _options.OpenTimeout, CancellationToken.None).ConfigureAwait(false);
         var selectors = body.Path("ResourceCreated", "ReferenceParameters", "SelectorSet")?.ChildrenNamed("Selector")
             .Select(s => (Name: s.Attribute("Name") ?? "", Value: s.Text.Trim())).ToList() ?? [];
         if (selectors.Count == 0)
@@ -151,20 +171,22 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
         async Task CreateAsync()
         {
-            Element body;
             try
             {
-                body = await RequestAsync(request, CancellationToken.None).ConfigureAwait(false);
+                var body = await RequestAsync(request, CancellationToken.None).ConfigureAwait(false);
+                if (body.Path("CommandResponse", "CommandId")?.Text.Trim() is { Length: > 0 } id)
+                {
+                    pipeline.CommandId = id;
+                }
             }
             catch
             {
                 _pipelines.TryRemove(pipelineId, out _);
                 throw;
             }
-
-            if (body.Path("CommandResponse", "CommandId")?.Text.Trim() is { Length: > 0 } id)
+            finally
             {
-                pipeline.CommandId = id;
+                pipeline.Created.TrySetResult();
             }
 
             _ = PollPipelineAsync(pipeline);
@@ -173,7 +195,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
 
     public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
         _pipelines.TryGetValue(pipelineId, out var pipeline)
-            ? IgnoreGoneAsync(RequestAsync(Shell.SignalRequest(pipeline.CommandId, Shell.StopCode), cancellationToken))
+            ? SignalAsync(pipeline, Shell.StopCode, cancellationToken)
             : Task.CompletedTask;
 
     public Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
@@ -184,7 +206,22 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
 
         pipeline.IsClosed = true;
-        return IgnoreGoneAsync(RequestAsync(Shell.SignalRequest(pipeline.CommandId, Shell.TerminateCode), cancellationToken));
+        return SignalAsync(pipeline, Shell.TerminateCode, cancellationToken);
+    }
+
+    /// <summary>
+    /// On another connection the signal could overtake the request that creates the pipeline, which would run on with
+    /// nobody to end it. So it goes after it, even when nobody waits for either any more.
+    /// </summary>
+    private Task SignalAsync(Pipeline pipeline, string code, CancellationToken cancellationToken)
+    {
+        return IgnoreGoneAsync(SignalAsync()).WaitAsync(cancellationToken);
+
+        async Task SignalAsync()
+        {
+            await pipeline.Created.Task.ConfigureAwait(false);
+            await RequestAsync(Shell.SignalRequest(pipeline.CommandId, code), CancellationToken.None).ConfigureAwait(false);
+        }
     }
 
     /// <summary>A pipeline that ended may be gone: the request was for nothing then.</summary>
@@ -204,12 +241,17 @@ public sealed class WinRmShellTransport : IPsrpTransport
     {
         // The polls end with the shell.
         await _closing.CancelAsync().ConfigureAwait(false);
-        if (_shell.Count > 0)
+        await DeleteShellAsync(cancellationToken).ConfigureAwait(false);
+        _received.Writer.TryComplete();
+    }
+
+    private async Task DeleteShellAsync(CancellationToken cancellationToken)
+    {
+        if (_shell.Count > 0 && !_isShellGone)
         {
             await IgnoreGoneAsync(RequestAsync(new Request("", Actions.Delete), cancellationToken)).ConfigureAwait(false);
+            _isShellGone = true;
         }
-
-        _received.Writer.TryComplete();
     }
 
     public async ValueTask<PsrpBlock?> ReceiveAsync(CancellationToken cancellationToken)
@@ -238,9 +280,29 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
 
         await _closing.CancelAsync().ConfigureAwait(false);
+        await CleanUpAsync().WaitAsync(s_cleanUpWait).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _received.Writer.TryComplete();
+    }
+
+    /// <summary>
+    /// Deletes a shell that was not closed: after an error here, or when opening it took too long. The server would keep
+    /// it, and what runs in it, for hours. One that cannot be reached must not hold up the caller for long, though.
+    /// </summary>
+    private async Task CleanUpAsync()
+    {
+        using var limit = new CancellationTokenSource(s_cleanUp);
+        try
+        {
+            await _creating.WaitAsync(limit.Token).ConfigureAwait(false);
+            await DeleteShellAsync(limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // It ends when it has been idle for long enough.
+        }
+
         await _connections.DisposeAsync().ConfigureAwait(false);
         await _sessionPoll.ConfigureAwait(false);
-        _received.Writer.TryComplete();
     }
 
     #region Requests
@@ -350,7 +412,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
                 {
                     if (!pipeline.HasEnded)
                     {
-                        Fail(new RunspacePoolException("the server ended the pipeline without a word"));
+                        await FailAsync(new RunspacePoolException("the server ended the pipeline without a word")).ConfigureAwait(false);
                     }
 
                     return;
@@ -363,14 +425,24 @@ public sealed class WinRmShellTransport : IPsrpTransport
         }
         catch (WinRmFaultException e) when (e.Fault.WsManCode != Shell.ShellNotFound)
         {
-            Fail(e);
+            await FailAsync(e).ConfigureAwait(false);
         }
         catch (Exception e)
         {
             _received.Writer.TryComplete(e);
         }
 
-        void Fail(PowerShellException e) => _received.Writer.TryWrite(new PsrpBlock(pipeline.Id, default) { Failure = e });
+        async Task FailAsync(PowerShellException e)
+        {
+            try
+            {
+                await _received.Writer.WriteAsync(new PsrpBlock(pipeline.Id, default) { Failure = e }, _closing.Token).ConfigureAwait(false);
+            }
+            catch (Exception x) when (x is OperationCanceledException or ChannelClosedException)
+            {
+                // The session is over, which says enough.
+            }
+        }
     }
 
     /// <summary>Waits for output once.</summary>
@@ -395,7 +467,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
                 request.ResourceUri = _options.ResourceUri;
                 request.Selectors = _shell;
                 var body = await ExchangeAsync(request, TimeSpan.FromSeconds(seconds), CancellationToken.None).ConfigureAwait(false);
-                return Read(body, pipeline);
+                return await ReadAsync(body, pipeline).ConfigureAwait(false);
             }
             catch (WinRmFaultException e) when (Shell.IsTimeout(e.Fault))
             {
@@ -459,7 +531,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
         return false;
     }
 
-    private bool Read(Element body, Pipeline? pipeline)
+    private async Task<bool> ReadAsync(Element body, Pipeline? pipeline)
     {
         var response = body.Child("ReceiveResponse")
             ?? throw new WsManException(WsManErrorKind.Protocol, "expected rsp:ReceiveResponse");
@@ -482,7 +554,7 @@ public sealed class WinRmShellTransport : IPsrpTransport
                     pipeline.HasEnded |= HasState(data);
                 }
 
-                _received.Writer.TryWrite(new PsrpBlock(pipeline?.Id ?? Guid.Empty, data));
+                await _received.Writer.WriteAsync(new PsrpBlock(pipeline?.Id ?? Guid.Empty, data), _closing.Token).ConfigureAwait(false);
             }
         }
 

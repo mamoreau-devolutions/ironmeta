@@ -123,7 +123,15 @@ public sealed class RunningPipeline : IAsyncDisposable
             return;
         }
 
-        State = PsPipelineState.Stopping;
+        lock (_ended)
+        {
+            // It may have ended by now, and that is what counts.
+            if (!_ended.Task.IsCompleted)
+            {
+                State = PsPipelineState.Stopping;
+            }
+        }
+
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_pool.Options.OperationTimeout);
         try
@@ -246,14 +254,27 @@ public sealed class RunningPipeline : IAsyncDisposable
 
     private void End(PsPipelineState state, Exception? exception)
     {
-        if (exception is null ? !_ended.TrySetResult() : !_ended.TrySetException(exception))
+        lock (_ended)
         {
-            return;
+            if (_ended.Task.IsCompleted)
+            {
+                return;
+            }
+
+            // First: whoever waits for the end goes on at once.
+            State = state;
+            if (exception is null)
+            {
+                _ended.SetResult();
+            }
+            else
+            {
+                _ended.SetException(exception);
+            }
         }
 
         // It may have nobody who waits for it.
         _ = _ended.Task.Exception;
-        State = state;
         _records.Writer.TryComplete();
         _hostCalls.Complete();
 

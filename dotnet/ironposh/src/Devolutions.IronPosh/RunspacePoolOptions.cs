@@ -33,14 +33,17 @@ public sealed record RunspacePoolOptions
     public TimeSpan OpenTimeout { get; init; } = TimeSpan.FromMinutes(3);
 
     /// <summary>
-    /// How long the server may take to stop a pipeline, to exchange the session key or to close the session. Pipelines
-    /// themselves may run, and be silent, for as long as they like.
+    /// How long the server may take to accept a pipeline or to stop it, to exchange the session key or to close the session.
+    /// Pipelines themselves may run, and be silent, for as long as they like.
     /// </summary>
     public TimeSpan OperationTimeout { get; init; } = TimeSpan.FromMinutes(1);
 
     /// <summary>The largest message to accept.</summary>
     public int MaxMessageSize { get; init; } = 256 << 20;
 
-    /// <summary>Called for the events that the session forwards, from the thread that receives: do not block it.</summary>
+    /// <summary>
+    /// Called for the events that the session forwards, from the thread that receives: do not block it. An exception ends the
+    /// session.
+    /// </summary>
     public Action<PsUserEvent>? UserEvent { get; init; }
 }

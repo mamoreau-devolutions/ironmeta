@@ -20,8 +20,13 @@ public delegate Task PipelineHandler(ServerPipeline pipeline, CancellationToken 
 /// <param name="handler">Runs each pipeline.</param>
 public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTransport
 {
+    /// <summary>The blocks that may wait for the client before pipelines do.</summary>
+    private const int MaxWaiting = 256;
+
     private readonly PipelineHandler _handler = handler ?? throw new ArgumentNullException(nameof(handler));
-    private readonly Channel<PsrpBlock> _toClient = Channel.CreateUnbounded<PsrpBlock>(new() { SingleReader = true });
+
+    /// <summary>Not for a single reader: such a channel does not count what is in it.</summary>
+    private readonly Channel<PsrpBlock> _toClient = Channel.CreateUnbounded<PsrpBlock>();
     private readonly ConcurrentDictionary<Guid, ServerPipeline> _pipelines = new();
     private readonly ConcurrentDictionary<(Guid, PsrpStream), Defragmenter> _defragmenters = new();
     private readonly TaskCompletionSource<SessionKey> _key = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -74,14 +79,20 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
     }
 
     public Task SignalAsync(Guid pipelineId, CancellationToken cancellationToken) =>
-        _pipelines.TryGetValue(pipelineId, out var pipeline) ? pipeline.StopAsync() : Task.CompletedTask;
+        _pipelines.TryGetValue(pipelineId, out var pipeline) ? pipeline.StopAsync().WaitAsync(cancellationToken) : Task.CompletedTask;
 
     public async Task ClosePipelineAsync(Guid pipelineId, CancellationToken cancellationToken)
     {
-        await SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
-        _pipelines.TryRemove(pipelineId, out _);
-        _defragmenters.TryRemove((pipelineId, PsrpStream.Default), out _);
-        _defragmenters.TryRemove((pipelineId, PsrpStream.PromptResponse), out _);
+        try
+        {
+            await SignalAsync(pipelineId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pipelines.TryRemove(pipelineId, out _);
+            _defragmenters.TryRemove((pipelineId, PsrpStream.Default), out _);
+            _defragmenters.TryRemove((pipelineId, PsrpStream.PromptResponse), out _);
+        }
     }
 
     public async Task CloseAsync(CancellationToken cancellationToken)
@@ -194,6 +205,9 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
 
                 StartWaiting();
                 break;
+            case PsrpMessageType.GetCommandMetadata:
+                pipeline.Refuse("this server does not describe commands");
+                break;
             case PsrpMessageType.PipelineInput:
                 pipeline.AddInput(message.ReadValue(Key));
                 break;
@@ -257,6 +271,15 @@ public sealed class SimulatedPowerShell(PipelineHandler handler) : IPsrpTranspor
         }
 
         return Key;
+    }
+
+    /// <summary>Waits while there is much that the client did not take: a pipeline could write without end.</summary>
+    internal async Task WaitForClientAsync(CancellationToken cancellationToken)
+    {
+        while (_toClient.Reader.Count > MaxWaiting)
+        {
+            await Task.Delay(10, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Sends to the client.</summary>

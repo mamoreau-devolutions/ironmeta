@@ -25,8 +25,9 @@ public class OutOfProcessTransport : IPsrpTransport
 
     /// <summary>For the session and for each pipeline that is not closed: what lets one packet of data through.</summary>
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _dataLocks = new();
-    private readonly Channel<PsrpBlock> _received = Channel.CreateUnbounded<PsrpBlock>(
-        new UnboundedChannelOptions { SingleWriter = true });
+
+    /// <summary>Bounded: PowerShell waits when nobody takes its output.</summary>
+    private readonly Channel<PsrpBlock> _received = Channel.CreateBounded<PsrpBlock>(new BoundedChannelOptions(256) { SingleWriter = true });
 
     private Task _reading = Task.CompletedTask;
     private Exception? _failure;
@@ -205,7 +206,7 @@ public class OutOfProcessTransport : IPsrpTransport
             {
                 if (line.Length > 0)
                 {
-                    Handle(OutOfProcessPacket.Decode(line));
+                    await HandleAsync(OutOfProcessPacket.Decode(line)).ConfigureAwait(false);
                 }
             }
 
@@ -217,12 +218,12 @@ public class OutOfProcessTransport : IPsrpTransport
         }
     }
 
-    private void Handle(OutOfProcessPacket packet)
+    private async ValueTask HandleAsync(OutOfProcessPacket packet)
     {
         switch (packet.Kind)
         {
             case OutOfProcessPacketKind.Data:
-                _received.Writer.TryWrite(new PsrpBlock(packet.Id, packet.Data));
+                await _received.Writer.WriteAsync(new PsrpBlock(packet.Id, packet.Data), _disposing.Token).ConfigureAwait(false);
                 break;
             case OutOfProcessPacketKind.DataAck or OutOfProcessPacketKind.CommandAck or OutOfProcessPacketKind.CloseAck
                 or OutOfProcessPacketKind.SignalAck:

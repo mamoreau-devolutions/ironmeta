@@ -37,11 +37,15 @@ public sealed class RunspacePool : IAsyncDisposable
     private readonly object _stateLock = new();
 
     private SessionKeyExchange? _keyExchange;
+
+    /// <summary>The sending of the public key.</summary>
+    private Task? _publicKey;
     private Task _receiving = Task.CompletedTask;
     private RunspacePoolException? _failure;
     private long _lastRequest;
     private int _sessionAnswers;
     private bool _isClosing;
+    private Task _closed = Task.CompletedTask;
     private int _isDisposed;
 
     private RunspacePool(IPsrpTransport transport, RunspacePoolOptions options)
@@ -196,12 +200,19 @@ public sealed class RunspacePool : IAsyncDisposable
         {
             foreach (var item in input)
             {
+                // The input may have no end: nothing is sent, and so nothing waits, once the pipeline is over.
+                cancellationToken.ThrowIfCancellationRequested();
+                if (running.Completion.IsCompleted)
+                {
+                    return;
+                }
+
                 await running.WriteInputAsync(item, cancellationToken).ConfigureAwait(false);
             }
 
             await running.CompleteInputAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // An item that cannot be sent, or an error of the caller's enumerator: without its input the pipeline would
             // wait forever.
@@ -216,6 +227,9 @@ public sealed class RunspacePool : IAsyncDisposable
     /// </param>
     /// <param name="cancellationToken">Gives up starting it.</param>
     /// <exception cref="RunspacePoolException">The session is lost or closed.</exception>
+    /// <exception cref="TimeoutException">
+    /// The server does not take it; see <see cref="RunspacePoolOptions.OperationTimeout"/>.
+    /// </exception>
     public async Task<RunningPipeline> StartAsync(
         PsPipeline pipeline, bool hasInput = false, CancellationToken cancellationToken = default)
     {
@@ -225,14 +239,18 @@ public sealed class RunspacePool : IAsyncDisposable
         var key = await KeyForAsync(value, cancellationToken).ConfigureAwait(false);
         var running = new RunningPipeline(this, hasInput);
         _pipelines.TryAdd(running.Id, running);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         try
         {
             var blocks = _fragmenter.Fragment(Message(PsrpMessageType.CreatePipeline, running.Id, value, key));
             ThrowIfNotOpen();
-            await _transport.CreatePipelineAsync(running.Id, blocks[0], cancellationToken).ConfigureAwait(false);
+            timeout.CancelAfter(_options.OperationTimeout);
+            await _transport.CreatePipelineAsync(running.Id, blocks[0], timeout.Token).ConfigureAwait(false);
             foreach (var block in blocks.Skip(1))
             {
-                await _transport.SendAsync(running.Id, PsrpStream.Default, block, cancellationToken).ConfigureAwait(false);
+                // Each block has the time: a large script may take a while.
+                timeout.CancelAfter(_options.OperationTimeout);
+                await _transport.SendAsync(running.Id, PsrpStream.Default, block, timeout.Token).ConfigureAwait(false);
             }
 
             return running;
@@ -240,7 +258,15 @@ public sealed class RunspacePool : IAsyncDisposable
         catch (Exception e)
         {
             running.Abandon();
-            await ClosePipelineAsync(running).ConfigureAwait(false);
+            var closing = ClosePipelineAsync(running);
+            if (e is OperationCanceledException && _failure is null)
+            {
+                // The server may not answer this either, and nobody has to wait for it.
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new TimeoutException("the server did not take the pipeline in time", e);
+            }
+
+            await closing.ConfigureAwait(false);
             throw Translate(e);
         }
     }
@@ -308,18 +334,24 @@ public sealed class RunspacePool : IAsyncDisposable
     /// </summary>
     /// <exception cref="IOException">The connection is lost.</exception>
     /// <exception cref="TimeoutException">The server does not answer.</exception>
-    public async Task CloseAsync(CancellationToken cancellationToken = default)
+    public Task CloseAsync(CancellationToken cancellationToken = default)
     {
         lock (_stateLock)
         {
-            if (_isClosing || _failure is not null)
+            if (!_isClosing && _failure is null)
             {
-                return;
+                _isClosing = true;
+                _closed = CloseCoreAsync(cancellationToken);
             }
 
-            _isClosing = true;
+            // Someone else may be closing it: it is not closed before that is done.
+            return _closed.WaitAsync(cancellationToken);
         }
+    }
 
+    private async Task CloseCoreAsync(CancellationToken cancellationToken)
+    {
+        await Task.Yield();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_options.OperationTimeout);
         try
@@ -487,7 +519,7 @@ public sealed class RunspacePool : IAsyncDisposable
         ExpectSessionData(1);
         try
         {
-            await SendPublicKeyAsync(cancellationToken).ConfigureAwait(false);
+            await SendPublicKeyOnceAsync().WaitAsync(_options.OperationTimeout, cancellationToken).ConfigureAwait(false);
             return await _key.Task.WaitAsync(_options.OperationTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException e)
@@ -500,37 +532,31 @@ public sealed class RunspacePool : IAsyncDisposable
         }
     }
 
-    /// <summary>Starts the exchange, unless it was started before.</summary>
-    private async Task SendPublicKeyAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Starts the exchange, unless it was started before. Whoever needs the key only waits for it, and may give up: the
+    /// server answers a public key once it has it, and there is only one key for the session.
+    /// </summary>
+    private Task SendPublicKeyOnceAsync()
     {
-        SessionKeyExchange exchange;
         lock (_stateLock)
         {
-            if (_keyExchange is not null)
-            {
-                return;
-            }
-
-            exchange = _keyExchange = new SessionKeyExchange();
+            // One that was not sent may be sent again.
+            return _publicKey is null or { IsFaulted: true } or { IsCanceled: true } ? _publicKey = SendPublicKeyAsync() : _publicKey;
         }
+    }
 
-        try
+    private async Task SendPublicKeyAsync()
+    {
+        await Task.Yield();
+        var exchange = new SessionKeyExchange();
+        lock (_stateLock)
         {
-            var message = Message(
-                PsrpMessageType.PublicKey, Guid.Empty, new PublicKeyMessage(exchange.PublicKey).ToValue());
-            await SendSessionAsync(message, cancellationToken).ConfigureAwait(false);
+            _keyExchange?.Dispose();
+            _keyExchange = exchange;
         }
-        catch
-        {
-            // It was not sent: the next one may try again.
-            lock (_stateLock)
-            {
-                _keyExchange = null;
-            }
 
-            exchange.Dispose();
-            throw;
-        }
+        var message = Message(PsrpMessageType.PublicKey, Guid.Empty, new PublicKeyMessage(exchange.PublicKey).ToValue());
+        await SendAsync(Guid.Empty, PsrpStream.Default, _sessionLock, message, _closing.Token, _closing.Token).ConfigureAwait(false);
     }
 
     private void ExpectSessionData(int change)

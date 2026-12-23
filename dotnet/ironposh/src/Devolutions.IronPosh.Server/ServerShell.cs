@@ -26,6 +26,11 @@ internal sealed class ServerShell : IAsyncDisposable
     private int _uses;
     private int _isDisposed;
 
+    /// <summary>The bytes that wait for the client, how many requests need the shell to go on, and what tells of a change.</summary>
+    private long _waiting;
+    private int _urgent;
+    private readonly SemaphoreSlim _changed = new(0);
+
     public ServerShell(string id, string owner, IPsrpTransport transport, WinRmShellService service)
     {
         Id = id;
@@ -49,6 +54,7 @@ internal sealed class ServerShell : IAsyncDisposable
         private readonly Queue<ReadOnlyMemory<byte>> _blocks = new();
         private TaskCompletionSource _changed = New();
         private bool _isDone;
+        private bool _isAbandoned;
 
         /// <summary>Finds the end of the pipeline, which WinRM tells apart from the messages.</summary>
         public Defragmenter Messages { get; } = new();
@@ -56,17 +62,20 @@ internal sealed class ServerShell : IAsyncDisposable
         /// <summary>Whether a request has told the client that the command is over.</summary>
         public bool IsDoneTold { get; private set; }
 
-        public void Add(ReadOnlyMemory<byte> block, bool isDone)
+        /// <returns>The bytes that wait from now on.</returns>
+        public int Add(ReadOnlyMemory<byte> block, bool isDone)
         {
             lock (_blocks)
             {
-                if (!block.IsEmpty)
+                var isKept = !block.IsEmpty && !_isAbandoned;
+                if (isKept)
                 {
                     _blocks.Enqueue(block);
                 }
 
                 _isDone |= isDone;
                 _changed.TrySetResult();
+                return isKept ? block.Length : 0;
             }
         }
 
@@ -75,6 +84,19 @@ internal sealed class ServerShell : IAsyncDisposable
             lock (_blocks)
             {
                 return _changed.Task.WaitAsync(cancellationToken);
+            }
+        }
+
+        /// <summary>Drops what nobody will take, now or later.</summary>
+        /// <returns>The bytes that waited.</returns>
+        public long Abandon()
+        {
+            lock (_blocks)
+            {
+                var size = _blocks.Sum(b => (long)b.Length);
+                _blocks.Clear();
+                _isAbandoned = true;
+                return size;
             }
         }
 
@@ -142,8 +164,41 @@ internal sealed class ServerShell : IAsyncDisposable
         await _transport.OpenAsync(poolId, creation, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Tells the loop that receives that less waits, or that a request needs it.</summary>
+    private void Taken(long bytes)
+    {
+        Interlocked.Add(ref _waiting, -bytes);
+        if (_changed.CurrentCount == 0)
+        {
+            _changed.Release();
+        }
+    }
+
+    /// <summary>
+    /// The answer to a request may come after output that waits, and a client with a single connection takes no output before
+    /// it has the answer: the limit does not count for that long.
+    /// </summary>
+    private async Task UrgentAsync(Task request)
+    {
+        Interlocked.Increment(ref _urgent);
+        Taken(0);
+        try
+        {
+            await request.ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _urgent);
+        }
+    }
+
     public async Task CreateCommandAsync(Guid id, byte[] creation, CancellationToken cancellationToken)
     {
+        if (_outputs.Count > _service.Options.MaxPipelines)
+        {
+            throw WinRmShellService.Refuse("w:QuotaLimit", $"there are {_service.Options.MaxPipelines} pipelines already");
+        }
+
         if (id == Guid.Empty || !_outputs.TryAdd(id, new Output { ClientId = MessageIds.Read(creation)?.Pipeline ?? id }))
         {
             throw WinRmShellService.Refuse("w:AlreadyExists", $"there is a command {id} already");
@@ -152,12 +207,30 @@ internal sealed class ServerShell : IAsyncDisposable
         MessageIds.Write(creation, _poolId, id);
         try
         {
-            await _transport.CreatePipelineAsync(id, creation, cancellationToken).ConfigureAwait(false);
+            await UrgentAsync(_transport.CreatePipelineAsync(id, creation, cancellationToken)).ConfigureAwait(false);
         }
         catch
         {
-            _outputs.TryRemove(id, out _);
+            if (_outputs.TryRemove(id, out var output))
+            {
+                Taken(output.Abandon());
+            }
+
+            // The connection of the client may be gone, but not the request, and nobody else ends what it started.
+            _ = EndAbandonedAsync(id);
             throw;
+        }
+    }
+
+    private async Task EndAbandonedAsync(Guid id)
+    {
+        try
+        {
+            await UrgentAsync(_transport.ClosePipelineAsync(id, _closing.Token)).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // It ends with the session.
         }
     }
 
@@ -170,7 +243,7 @@ internal sealed class ServerShell : IAsyncDisposable
             _answers.Sending(data);
         }
 
-        return _transport.SendAsync(id, stream, data, cancellationToken);
+        return UrgentAsync(_transport.SendAsync(id, stream, data, cancellationToken));
     }
 
     public async Task SignalAsync(Guid id, bool isEnd, CancellationToken cancellationToken)
@@ -178,11 +251,12 @@ internal sealed class ServerShell : IAsyncDisposable
         var output = OutputOf(id);
         if (!isEnd)
         {
-            await _transport.SignalAsync(id, cancellationToken).ConfigureAwait(false);
+            await UrgentAsync(_transport.SignalAsync(id, cancellationToken)).ConfigureAwait(false);
             return;
         }
 
-        await _transport.ClosePipelineAsync(id, cancellationToken).ConfigureAwait(false);
+        Taken(output.Abandon());
+        await UrgentAsync(_transport.ClosePipelineAsync(id, cancellationToken)).ConfigureAwait(false);
         output.Add(default, isDone: true);
         _outputs.TryRemove(id, out _);
     }
@@ -204,6 +278,7 @@ internal sealed class ServerShell : IAsyncDisposable
         }
 
         var (blocks, isDone) = output.Take();
+        Taken(blocks.Sum(b => (long)b.Length));
         var command = id == Guid.Empty ? "" : $" CommandId=\"{Shell.Format(id)}\"";
         var result = new StringBuilder("<rsp:ReceiveResponse>");
         foreach (var block in blocks)
@@ -225,7 +300,7 @@ internal sealed class ServerShell : IAsyncDisposable
     {
         try
         {
-            await _transport.CloseAsync(cancellationToken).ConfigureAwait(false);
+            await UrgentAsync(_transport.CloseAsync(cancellationToken)).ConfigureAwait(false);
         }
         finally
         {
@@ -286,7 +361,12 @@ internal sealed class ServerShell : IAsyncDisposable
                         data = copy;
                     }
 
-                    output.Add(data, isDone);
+                    var waiting = Interlocked.Add(ref _waiting, output.Add(data, isDone));
+                    while (waiting > _service.Options.MaxWaitingOutput && Volatile.Read(ref _urgent) == 0)
+                    {
+                        await _changed.WaitAsync(_closing.Token).ConfigureAwait(false);
+                        waiting = Interlocked.Read(ref _waiting);
+                    }
                 }
             }
         }

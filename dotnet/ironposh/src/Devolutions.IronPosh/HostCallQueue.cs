@@ -74,28 +74,41 @@ internal sealed class HostCallQueue
         catch (Exception e) when (!cancellationToken.IsCancellationRequested)
         {
             // Whatever a host throws, the script gets it: it decides what happens.
-            response = new PsHostResponse(call.CallId, call.Method, Error: new PsErrorRecord(e.Message)
-            {
-                FullyQualifiedErrorId = e.GetType().Name,
-                Category = e is NotSupportedException or NotImplementedException
-                    ? PsErrorCategory.NotImplemented
-                    : PsErrorCategory.InvalidOperation,
-                CategoryReason = e.GetType().Name,
-            });
+            response = Failed(call, e);
         }
 
-        if (call.NeedsResponse)
+        if (!call.NeedsResponse)
         {
-            await _pool.SendAsync(
-                _pipelineId == Guid.Empty
-                    ? PsrpMessageType.RunspacePoolHostResponse
-                    : PsrpMessageType.PipelineHostResponse,
-                _pipelineId,
-                PsrpStream.PromptResponse,
-                _lock,
-                response.ToValue(),
-                cancellationToken,
-                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await AnswerAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (!RunspacePool.IsExpected(e) || e is TimeoutException)
+        {
+            // The answer cannot be written, or the key for the secret in it did not come. Nothing was sent, and the script
+            // waits.
+            await AnswerAsync(Failed(call, e), cancellationToken).ConfigureAwait(false);
         }
     }
+
+    private static PsHostResponse Failed(PsHostCall call, Exception e) => new(call.CallId, call.Method, Error: new PsErrorRecord(e.Message)
+    {
+        FullyQualifiedErrorId = e.GetType().Name,
+        Category = e is NotSupportedException or NotImplementedException
+            ? PsErrorCategory.NotImplemented
+            : PsErrorCategory.InvalidOperation,
+        CategoryReason = e.GetType().Name,
+    });
+
+    private Task AnswerAsync(PsHostResponse response, CancellationToken cancellationToken) => _pool.SendAsync(
+        _pipelineId == Guid.Empty ? PsrpMessageType.RunspacePoolHostResponse : PsrpMessageType.PipelineHostResponse,
+        _pipelineId,
+        PsrpStream.PromptResponse,
+        _lock,
+        response.ToValue(),
+        cancellationToken,
+        cancellationToken);
 }
