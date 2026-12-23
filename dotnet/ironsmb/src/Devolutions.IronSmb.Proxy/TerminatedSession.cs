@@ -61,6 +61,7 @@ internal sealed class TerminatedSession : IDisposable
     private readonly SemaphoreSlim _written = new(0, 1);
     private long _queued;
     private Exception? _failure;
+    private bool _hasClientLeft;
 
     public TerminatedSession(
         Stream client,
@@ -83,7 +84,7 @@ internal sealed class TerminatedSession : IDisposable
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 
-    /// <summary>Serves the client until it closes the connection.</summary>
+    /// <summary>Serves the client until it leaves.</summary>
     public async Task RunAsync()
     {
         using var login = new Timer(
@@ -92,7 +93,7 @@ internal sealed class TerminatedSession : IDisposable
         Exception? error = null;
         try
         {
-            while (await SmbTransport.ReadFrameAsync(_client, _stop.Token).ConfigureAwait(false) is { } frame)
+            while (await SmbProxy.ReadFrameAsync(_client, _stop.Token).ConfigureAwait(false) is { } frame)
             {
                 foreach (var item in await _terminator.ReceiveAsync(frame, _stop.Token).ConfigureAwait(false))
                 {
@@ -105,6 +106,10 @@ internal sealed class TerminatedSession : IDisposable
                     await _written.WaitAsync(_stop.Token).ConfigureAwait(false);
                 }
             }
+        }
+        catch (OperationCanceledException) when (_hasClientLeft)
+        {
+            // A write found out.
         }
         catch (Exception e)
         {
@@ -151,7 +156,12 @@ internal sealed class TerminatedSession : IDisposable
         {
             await foreach (var answer in _answers.Reader.ReadAllAsync(_stop.Token).ConfigureAwait(false))
             {
-                await SmbTransport.WriteFrameAsync(_client, answer, _stop.Token).ConfigureAwait(false);
+                if (!await SmbProxy.TryWriteFrameAsync(_client, answer, _stop.Token).ConfigureAwait(false))
+                {
+                    End(null);
+                    return;
+                }
+
                 Interlocked.Add(ref _queued, -answer.Length);
                 if (_written.CurrentCount == 0)
                 {
@@ -172,8 +182,10 @@ internal sealed class TerminatedSession : IDisposable
         _answers.Writer.TryWrite(frame);
     }
 
-    /// <summary>Ends the connection, unless it is ending.</summary>
-    private void Fail(Exception error)
+    private void Fail(Exception error) => End(error);
+
+    /// <summary>Ends the connection, unless it is ending: for an error, or because the client left.</summary>
+    private void End(Exception? error)
     {
         lock (_gate)
         {
@@ -183,6 +195,7 @@ internal sealed class TerminatedSession : IDisposable
             }
 
             _failure ??= error;
+            _hasClientLeft = _failure is null;
         }
 
         _ = _stop.CancelAsync();

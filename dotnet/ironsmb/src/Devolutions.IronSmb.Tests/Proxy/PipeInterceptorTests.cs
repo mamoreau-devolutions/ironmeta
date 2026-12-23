@@ -306,6 +306,10 @@ public class PipeInterceptorTests
     [InlineData("disconnect")]
     [InlineData("logoff")]
     [InlineData("cut")]
+    [InlineData(nameof(Departure.End))]
+    [InlineData(nameof(Departure.Middle))]
+    [InlineData(nameof(Departure.Reset))]
+    [InlineData(nameof(Departure.Write))]
     [InlineData("cancel")]
     public async Task ServicesDoNotOutliveTheirClient(string way)
     {
@@ -335,17 +339,24 @@ public class PipeInterceptorTests
             case "cut":
                 await fixture.FinishAsync();
                 break;
-            default:
+            case "cancel":
                 await stopping.CancelAsync();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(
                     () => fixture.Proxying.WaitAsync(TestServer.Patience));
+                break;
+            default:
+                // No error, whether a read of the proxy finds out or the answer to one more request.
+                fixture.Client!.Leave(Enum.Parse<Departure>(way));
+                var last = OpenAsync(tree);
+                await fixture.Proxying.WaitAsync(TestServer.Patience);
+                await Assert.ThrowsAsync<SmbConnectionClosedException>(() => last);
                 break;
         }
 
         // At once: nothing goes on after the answer, or the proxy.
         Assert.Equal(0, pipes.Running);
         await UntilAsync(() => target.Open == 0);
-        if (way is not ("cut" or "cancel"))
+        if (way is "close" or "disconnect" or "logoff")
         {
             await fixture.FinishAsync();
         }

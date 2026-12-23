@@ -29,6 +29,9 @@ internal sealed class ProxyFixture : IAsyncDisposable
     /// <summary>The proxy, which ends with its client.</summary>
     public Task Proxying { get; private set; } = Task.CompletedTask;
 
+    /// <summary>The proxy's end of the connection of its client, once there is one.</summary>
+    public LeavingStream? Client { get; private set; }
+
     public IPEndPoint Address => (IPEndPoint)_listener.LocalEndpoint;
 
     /// <summary>An account of the proxy, not of the server.</summary>
@@ -148,6 +151,7 @@ internal sealed class ProxyFixture : IAsyncDisposable
             return client.GetStream();
         }
 
-        await serve(await await Task.WhenAny(_inMemory.Task, AcceptTcpAsync()));
+        Client = new LeavingStream(await await Task.WhenAny(_inMemory.Task, AcceptTcpAsync()));
+        await serve(Client);
     }
 }

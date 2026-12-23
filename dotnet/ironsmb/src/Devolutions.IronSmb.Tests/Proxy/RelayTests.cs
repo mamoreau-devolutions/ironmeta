@@ -50,6 +50,54 @@ public class RelayTests
         Assert.True(filter.Seen > 4);
     }
 
+    /// <summary>
+    /// However a side leaves, and whether the proxy finds out by reading from it or by writing to it, the relay ends
+    /// without an error and closes the other side.
+    /// </summary>
+    [Theory]
+    [InlineData(true, Departure.End)]
+    [InlineData(true, Departure.Middle)]
+    [InlineData(true, Departure.Reset)]
+    [InlineData(true, Departure.Write)]
+    [InlineData(false, Departure.End)]
+    [InlineData(false, Departure.Middle)]
+    [InlineData(false, Departure.Reset)]
+    [InlineData(false, Departure.Write)]
+    public async Task EndsWhenASideLeaves(bool isClient, Departure departure)
+    {
+        var (client, clientSide) = DuplexStream.CreatePair();
+        var (server, serverSide) = DuplexStream.CreatePair();
+        await using var ends = client;
+        await using var others = server;
+        var leaving = new LeavingStream(isClient ? clientSide : serverSide);
+        var stays = isClient ? server : client;
+        var relaying = isClient
+            ? SmbProxy.RelayAsync(leaving, serverSide, new SmbPolicy())
+            : SmbProxy.RelayAsync(clientSide, leaving, new SmbPolicy());
+        leaving.Leave(departure);
+        if (departure == Departure.Write)
+        {
+            // An SMB1 NEGOTIATE, which goes through as it is.
+            await SmbTransport.WriteFrameAsync(stays, new byte[] { 0xFF, (byte)'S', (byte)'M', (byte)'B', 0x72 });
+        }
+
+        await relaying.WaitAsync(TestServer.Patience);
+        Assert.Null(await SmbTransport.ReadFrameAsync(stays).AsTask().WaitAsync(TestServer.Patience));
+    }
+
+    /// <summary>An error of the filter is no departure, even if it is one of I/O.</summary>
+    [Fact]
+    public async Task ErrorsOfTheFilterAreErrors()
+    {
+        var (client, clientSide) = DuplexStream.CreatePair();
+        var (server, serverSide) = DuplexStream.CreatePair();
+        await using var ends = client;
+        await using var others = server;
+        var relaying = SmbProxy.RelayAsync(clientSide, serverSide, new Failing());
+        await SmbTransport.WriteFrameAsync(client, new EchoRequest().EncodeRequest(new Header(Command.Echo)));
+        await Assert.ThrowsAsync<IOException>(() => relaying.WaitAsync(TestServer.Patience));
+    }
+
     [Fact]
     public async Task ClosesOnADeniedSignedRequest()
     {
@@ -273,6 +321,11 @@ public class RelayTests
 
         public void OnResponse(RequestInfo request, NtStatus status) =>
             Reads += request.Body is ReadRequest && status == NtStatus.Success ? 1 : 0;
+    }
+
+    private sealed class Failing : IRequestFilter
+    {
+        public Verdict OnRequest(RequestInfo request) => throw new IOException("the filter failed");
     }
 
     /// <summary>Remembers the path of each request.</summary>
