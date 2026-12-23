@@ -65,6 +65,9 @@ internal sealed record ServerSetup
     public IReadOnlyList<(string Name, string Password)> Users { get; init; } =
         [(TestServer.User, TestServer.Password)];
 
+    /// <summary>To accept Kerberos too.</summary>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
     public IReadOnlyList<ShareSetup> Shares { get; init; } = [new ShareSetup(TestServer.Share)];
 }
 
@@ -106,7 +109,6 @@ internal abstract class TestServer : IAsyncDisposable
         RequestTimeout = Patience,
     };
 
-    /// <summary>For Negotiate: the server takes NTLM inside SPNEGO only.</summary>
     public static SmbCredential CredentialOf(string user, string password) => new(user, password);
 
     /// <summary>The path of a file on the disk of the server.</summary>
@@ -211,6 +213,7 @@ internal sealed class LocalServer : TestServer
             Compression = setup.Compression ? CompressionContext.Supported : null,
             SessionLifetime = setup.SessionLifetime,
             Accounts = [.. setup.Users.Select(user => AccountOf(user.Name, user.Password))],
+            KerberosKey = setup.KerberosKey,
             Shares =
             [
                 .. setup.Shares.Select(share => new SmbShare(share.Name, DirectoryOf(share, root))
@@ -356,6 +359,15 @@ internal sealed class RustServer : TestServer
         foreach (var (name, password) in setup.Users)
         {
             arguments.AddRange(["--user", $"{name}:{password}"]);
+        }
+
+        if (setup.KerberosKey is { } key)
+        {
+            arguments.AddRange(
+            [
+                "--kerberos",
+                string.Join(',', key.ServicePrincipalName, key.Realm, key.Account.UserName, key.Account.Password),
+            ]);
         }
 
         foreach (var share in setup.Shares)

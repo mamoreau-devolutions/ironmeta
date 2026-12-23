@@ -17,6 +17,8 @@ ironsmb-tokio = { workspace = true, features = ["kdc-proxy", "quic"] }
 ironsmb-server = { workspace = true, features = ["quic"] }
 # A self-signed certificate for the QUIC test server.
 picky = { version = "7.0.0-rc.31", default-features = false, features = ["x509"] }
+# The KDC of the tests.
+picky-krb = "0.13"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }

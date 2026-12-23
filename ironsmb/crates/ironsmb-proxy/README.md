@@ -58,7 +58,7 @@ session the proxy set up with its own credentials (an ironsmb-tokio `Session`, `
 
 - `Terminator` (sans I/O) negotiates with the client (`InboundConfig`: dialects 2.0.2 to 3.1.1, ciphers, signing
   algorithms, signing required, session encryption), authenticates it (an `Authenticator`; `ntlm_users` accepts
-  NTLM for the proxy's own accounts), verifies and decrypts its requests and signs or encrypts the answers. It
+  NTLM for the proxy's own accounts, `kerberos_users` Kerberos too, for those of the same realm), verifies and decrypts its requests and signs or encrypts the answers. It
   answers NEGOTIATE, SESSION_SETUP, LOGOFF, ECHO and FSCTL_VALIDATE_NEGOTIATE_INFO itself, and hands every other
   request over as a `Call`.
 - The filter sees every call in the clear (`Visibility::Terminated`) and may deny or rewrite any of them; a denial

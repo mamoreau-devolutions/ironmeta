@@ -234,7 +234,7 @@ key exchange ([MS-SMB2] 2.2.3.1). Its signing and encryption keys come from the 
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
-- The test server is meant for tests: NTLM only, simplified oplock and lease rules, and blocking file I/O.
+- The test server is meant for tests: simplified oplock and lease rules, and blocking file I/O.
 
 ## License
 

@@ -158,6 +158,7 @@ public class ArgumentsTests
     [InlineData("--anonymous", "ls", @"\\files\data", "--anonymous", "-u", "me")]
     [InlineData("--anonymous", "ls", @"\\files\data", "--anonymous", "-p", "secret")]
     [InlineData("--kdc", "ls", @"\\files\data", "--current-user", "--kdc", "tcp://dc.example.com")]
+    [InlineData("cannot read", "ls", @"\\files\data", "-u", "me", "--kdc-ca", "no-such-file.pem")]
     [InlineData("needs a URL", "ls", @"\\files\data", "-u", "me", "--kdc", "dc")]
     [InlineData("negotiate, kerberos, ntlm", "ls", @"\\files\data", "-u", "me", "--package", "1")]
     [InlineData("dialect", "ls", @"\\files\data", "-u", "me", "--min", "4")]

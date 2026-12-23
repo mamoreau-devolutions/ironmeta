@@ -3,7 +3,7 @@
 A minimal SMB2/SMB3 file server on top of Tokio, backed by local directories.
 
 It exists to test SMB clients end to end (the `ironsmb` client is tested against it), not to serve files in
-production: it authenticates users with NTLM through [sspi-rs](https://github.com/Devolutions/sspi-rs), and
+production: it authenticates users with NTLM and Kerberos through [sspi-rs](https://github.com/Devolutions/sspi-rs), and
 implements the commands a file client needs.
 
 - Dialects 2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1, with preauthentication integrity for 3.1.1.
@@ -53,8 +53,10 @@ handle.shutdown().await;
 
 ## Limits
 
-- Users log in with NTLM (in SPNEGO), as `user`, or as `DOMAIN\user` when the user has a domain; Kerberos and
-  guest or anonymous sessions are not supported.
+- Users log in with NTLM (in SPNEGO or not), as `user`, or as `DOMAIN\user` when the user has a domain, and with Kerberos when
+  `ServerConfig::with_kerberos` gives the key of the service. A ticket is not enough: the client must be one of the
+  users, realm included, and a user without a domain is of the service's own realm. Guests and anonymous users are
+  refused by default (`ServerConfig::unknown_users_are_guests`, `ServerConfig::allow_anonymous`).
 - Requests of a connection are processed one at a time; file I/O is blocking.
 - Paths are confined to the share directory (`..`, stream names and drive letters are rejected), but symbolic
   links inside a share are followed.

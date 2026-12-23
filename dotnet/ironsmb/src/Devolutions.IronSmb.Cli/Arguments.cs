@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
@@ -38,6 +40,7 @@ internal sealed class Arguments
               --spn <name>          service principal name (default: cifs/<server>)
               --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
                                     (https://gateway.example.com/KdcProxy), whose certificate the system must trust
+              --kdc-ca <file>       extra trusted CA certificate (PEM or DER) for a KDC proxy; may be repeated
               --host <host>         connect to this host or address instead of the server's name
               --min <dialect>       lowest dialect to offer (2.0.2)
               --max <dialect>       highest dialect to offer (3.1.1)
@@ -73,6 +76,7 @@ internal sealed class Arguments
         var isAnonymous = false;
         var package = SecurityPackage.Negotiate;
         Uri? kdc = null;
+        X509Certificate2Collection? authorities = null;
         var (minimum, maximum) = (Dialect.Smb202, Dialect.Smb311);
         var options = new SmbClientOptions();
         for (var index = 0; index < args.Count; index++)
@@ -103,6 +107,10 @@ internal sealed class Arguments
                     kdc = Uri.TryCreate(Value(), UriKind.Absolute, out var url)
                         ? url
                         : throw new UsageException($"{name} needs a URL");
+                    break;
+                case "--kdc-ca":
+                    authorities ??= [];
+                    authorities.Add(LoadCertificate(Value()));
                     break;
                 case "--host":
                     options = options with { Host = Value() };
@@ -189,7 +197,13 @@ internal sealed class Arguments
             Target = positional[1],
             Path = path,
             SecondPath = takesSecond ? positional[2] : null,
-            Credential = credential with { Package = package, KdcUrl = kdc, ServicePrincipalName = spn },
+            Credential = credential with
+            {
+                Package = package,
+                KdcUrl = kdc,
+                KdcCertificateAuthorities = authorities,
+                ServicePrincipalName = spn,
+            },
             Options = options.WithDialectRange(minimum, maximum) with
             {
                 Port = path.Port ?? SmbClientOptions.DefaultPort,
@@ -202,6 +216,18 @@ internal sealed class Arguments
         ? Enum.Parse<T>(value, ignoreCase: true)
         : throw new UsageException(
             $"{option} is one of {string.Join(", ", Enum.GetNames<T>()).ToLowerInvariant()}, not {value}");
+
+    private static X509Certificate2 LoadCertificate(string file)
+    {
+        try
+        {
+            return X509CertificateLoader.LoadCertificateFromFile(file);
+        }
+        catch (CryptographicException e)
+        {
+            throw new UsageException($"cannot read {file}: {e.Message}");
+        }
+    }
 
     private static Dialect ParseDialect(string option, string value) => Dialects.TryParse(value, out var dialect)
         ? dialect

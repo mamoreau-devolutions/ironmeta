@@ -7,6 +7,8 @@ mod dfs;
 mod durable;
 mod forger;
 mod hostile;
+mod kdc;
+mod kerberos;
 mod leases;
 mod local;
 mod locks;

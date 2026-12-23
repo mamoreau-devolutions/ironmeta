@@ -602,6 +602,33 @@ async fn an_exclusive_durable_handle_gives_way_once_disconnected() {
 }
 
 /// Accounts of two domains may have the same name: one does not get the opens of the other.
+/// The client is the user whose password it knows, not another one of the same name.
+#[tokio::test]
+async fn a_password_is_that_of_one_user() {
+    let first = || User::new(BOB, "first");
+    let second = || User::new(BOB, "second").with_domain("SOUTH");
+    for users in [vec![first(), second()], vec![first().with_domain("NORTH"), second()]] {
+        let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig { users, ..config }).await;
+        let client = fixture.client(ClientConfig::default()).await;
+        let session = client
+            .authenticate(&credentials_for(BOB, "first"))
+            .await
+            .expect("first");
+        let error = session
+            .reauthenticate_with(&credentials_for("SOUTH\\bob", "second"))
+            .await
+            .expect_err("someone else");
+        assert!(error.to_string().contains("ACCESS_DENIED"), "{error}");
+        for (user, password) in [(BOB, "second"), ("SOUTH\\bob", "first")] {
+            let error = client
+                .authenticate(&credentials_for(user, password))
+                .await
+                .expect_err("the password of another");
+            assert!(error.to_string().contains("LOGON_FAILURE"), "{error}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn users_of_two_domains_are_not_the_same() {
     let fixture = Fixture::with_config(|config| ironsmb_server::ServerConfig {

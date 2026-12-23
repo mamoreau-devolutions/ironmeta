@@ -8,11 +8,12 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironsmb_server::{Cipher, Dialect, EchoPipe, Server, ServerConfig, Share, SigningAlgorithm, User};
+use ironsmb_server::{Cipher, Dialect, EchoPipe, KerberosService, Server, ServerConfig, Share, SigningAlgorithm, User};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 const USAGE: &str = "options:
   --user [DOMAIN\\]NAME:PASSWORD
+  --kerberos SERVICE,REALM,ACCOUNT,PASSWORD   takes tickets for this service principal name too
   --share NAME=PATH[,encrypt][,read-only][,compress][,continuous][,dfs-root]
   --link SHARE:PATH=TARGET[;TARGET...]
   --dialects MIN-MAX           hexadecimal, 0202-0311
@@ -81,6 +82,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, Error> {
                             Some((domain, user)) => User::new(user, password).with_domain(domain),
                             None => User::new(name, password),
                         });
+                    }
+                    "--kerberos" => {
+                        let &[service, realm, account, password] = value.split(',').collect::<Vec<_>>().as_slice()
+                        else {
+                            return Err("--kerberos takes four values".into());
+                        };
+                        let service = KerberosService::with_password(service, realm, account, password)?;
+                        config = config.with_kerberos(service);
                     }
                     "--share" => config.shares.push(parse_share(&value)?),
                     "--link" => {

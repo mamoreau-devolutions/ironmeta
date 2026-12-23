@@ -1,6 +1,5 @@
 //! Server configuration.
 
-use crate::pipe::PipeFactory;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,10 +7,13 @@ use std::time::Duration;
 use ironsmb_crypto::{Cipher, SigningAlgorithm};
 use ironsmb_pdu::Dialect;
 
+use crate::kerberos::KerberosService;
+use crate::pipe::PipeFactory;
+
 /// A user the server accepts.
 #[derive(Clone)]
 pub struct User {
-    /// User name, matched case-insensitively against the NTLM user name.
+    /// User name, matched case-insensitively against that of the client.
     pub username: String,
     /// Domain of the account: the user logs in as `user`, and also as `DOMAIN\user` when set.
     pub domain: Option<String>,
@@ -293,6 +295,8 @@ pub struct ServerConfig {
     /// (`SMB2_READFLAG_REQUEST_COMPRESSED`).
     pub compression: Option<ironsmb_pdu::compression::CompressionContext>,
     pub users: Vec<User>,
+    /// Accepts Kerberos clients that are one of `users`, realm included; NTLM only when `None`.
+    pub kerberos: Option<KerberosService>,
     /// Accepts anonymous logins ([MS-SMB2] 3.3.5.5.3), with the access of any user. Nothing protects their sessions:
     /// they are refused where the server or the share encrypts.
     pub allow_anonymous: bool,
@@ -313,6 +317,7 @@ impl core::fmt::Debug for ServerConfig {
             .field("encrypt_sessions", &self.encrypt_sessions)
             .field("ciphers", &self.ciphers)
             .field("users", &self.users)
+            .field("kerberos", &self.kerberos)
             .field("allow_anonymous", &self.allow_anonymous)
             .field("unknown_users_are_guests", &self.unknown_users_are_guests)
             .field("shares", &self.shares)
@@ -353,6 +358,7 @@ impl Default for ServerConfig {
             disable_encryption_over_secure_transport: false,
             compression: Some(ironsmb_pdu::compression::CompressionContext::supported()),
             users: Vec::new(),
+            kerberos: None,
             allow_anonymous: false,
             unknown_users_are_guests: false,
             shares: Vec::new(),
@@ -365,6 +371,13 @@ impl ServerConfig {
     #[must_use]
     pub fn with_user(mut self, user: User) -> Self {
         self.users.push(user);
+        self
+    }
+
+    /// Accepts the tickets of Kerberos clients for `service` too.
+    #[must_use]
+    pub fn with_kerberos(mut self, service: KerberosService) -> Self {
+        self.kerberos = Some(service);
         self
     }
 

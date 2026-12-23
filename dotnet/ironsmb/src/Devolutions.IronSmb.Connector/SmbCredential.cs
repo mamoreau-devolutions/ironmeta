@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Devolutions.IronMeta.Security;
 
 namespace Devolutions.IronSmb.Connector;
@@ -54,6 +55,12 @@ public sealed record SmbCredential
     /// </summary>
     public Uri? KdcUrl { get; init; }
 
+    /// <summary>
+    /// The root certificates to trust for a KDC proxy, besides those of the system. See
+    /// <see cref="ClientSecurityOptions.KdcCertificateAuthorities"/>.
+    /// </summary>
+    public X509Certificate2Collection? KdcCertificateAuthorities { get; init; }
+
     /// <summary>The service principal name; <c>cifs/&lt;server&gt;</c> when null.</summary>
     public string? ServicePrincipalName { get; init; }
 
@@ -67,6 +74,7 @@ public sealed record SmbCredential
             UseCurrentUser = Credential is null,
             TargetName = ServicePrincipalName ?? $"cifs/{serverName}",
             KdcUrl = KdcUrl,
+            KdcCertificateAuthorities = KdcCertificateAuthorities,
         });
 
     /// <summary>Without the password.</summary>

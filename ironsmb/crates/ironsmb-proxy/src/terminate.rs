@@ -24,7 +24,9 @@ const MAX_AUTHENTICATING: usize = 64;
 pub enum AuthStep {
     /// Send this token with `STATUS_MORE_PROCESSING_REQUIRED`.
     Continue(Vec<u8>),
-    /// The client is authenticated as `user`.
+    /// The client is authenticated as `user`, and may use the proxy's session, credentials included. A valid Kerberos
+    /// ticket is not enough for that: any user of the realm can get one, and so can those of the realms it trusts, where
+    /// the same user name is someone else. Compare the realm too.
     Done {
         token: Vec<u8>,
         user: String,

@@ -15,7 +15,7 @@ mod terminate;
 pub use driver::{ProxyError, relay_streams};
 pub use filter::{AllowAll, Filter, OpaqueFrame, RequestInfo, Verdict, Visibility, share_name};
 #[cfg(feature = "tokio")]
-pub use ntlm::ntlm_users;
+pub use ntlm::{kerberos_users, ntlm_users};
 pub use policy::{BASELINE_FSCTLS, Policy};
 pub use relay::{FrameReader, Output, Relay, RelayError, RelayResult};
 #[cfg(feature = "tokio")]

@@ -1,3 +1,5 @@
+using System.Net;
+using Devolutions.IronMeta.Security;
 using Devolutions.IronSmb.Connector;
 using Devolutions.IronSmb.Pdu;
 using Devolutions.IronSmb.Server;
@@ -61,6 +63,72 @@ public class AnonymousTests
     {
         await using var server = Start();
         await GuestsAsync(server, dialect);
+    }
+
+    /// <summary>Clients that use NTLM without SPNEGO.</summary>
+    [Fact]
+    public async Task RawNtlm()
+    {
+        await using var server = LocalServer.Start(new() { UnknownUsersAreGuests = true, Users = s_twoDomains });
+        await RawNtlmAsync(server);
+    }
+
+    [SkippableFact]
+    public async Task RawNtlmWithTheRustServer()
+    {
+        await using var server = await RustServer.StartAsync(
+            new() { UnknownUsersAreGuests = true, Users = s_twoDomains });
+        await RawNtlmAsync(server);
+    }
+
+    private static readonly (string, string)[] s_twoDomains = [(@"ONE\alice", "first"), (@"TWO\alice", "second")];
+
+    private static async Task RawNtlmAsync(TestServer server)
+    {
+        static SmbCredential Raw(string user, string password) =>
+            new(user, password) { Package = SecurityPackage.Ntlm };
+        var client = await server.ConnectAsync();
+        foreach (var credential in new[] { Raw(@"ONE\alice", "first"), Raw(@"TWO\ALICE", "second") })
+        {
+            var session = await client.AuthenticateAsync(credential);
+            Assert.False(session.Info.IsGuest);
+            await UseAsync(session);
+        }
+
+        foreach (var credential in new[] { Raw(@"ONE\alice", "second"), Raw(@"THREE\alice", "first") })
+        {
+            await FailsAsync(NtStatus.LogonFailure, () => client.AuthenticateAsync(credential));
+        }
+
+        var guest = await client.AuthenticateAsync(Raw("visitor", "anything"));
+        Assert.True(guest.Info.IsGuest);
+        await UseAsync(guest);
+    }
+
+    /// <summary>The client is the account whose password it knows.</summary>
+    [Theory]
+    [InlineData(SecurityPackage.Negotiate)]
+    [InlineData(SecurityPackage.Ntlm)]
+    public async Task TheAccountIsThatOfThePassword(SecurityPackage package)
+    {
+        await using var server = LocalServer.Start(
+            new() { UnknownUsersAreGuests = true },
+            options => options with
+            {
+                Accounts = [new NetworkCredential(@"A\alice", "first"), new NetworkCredential("alice", "second", "B")],
+            });
+        var client = await server.ConnectAsync();
+        async Task<SmbSession> LogInAsync(string user, string password) =>
+            await client.AuthenticateAsync(new SmbCredential(user, password) { Package = package });
+
+        Assert.False((await LogInAsync("alice", "first")).Info.IsGuest);
+        Assert.False((await LogInAsync(@"B\alice", "second")).Info.IsGuest);
+        await FailsAsync(NtStatus.LogonFailure, () => LogInAsync("alice", "second"));
+        await FailsAsync(NtStatus.LogonFailure, () => LogInAsync(@"B\alice", "first"));
+        var session = await LogInAsync("alice", "first");
+        await FailsAsync(
+            NtStatus.AccessDenied,
+            () => session.ReauthenticateAsync(new SmbCredential(@"B\alice", "second") { Package = package }));
     }
 
     private static async Task GuestsAsync(TestServer server, Dialect dialect)

@@ -18,8 +18,15 @@ internal sealed record Identity(string User, byte[] SessionKey, SessionFlags Fla
 /// </summary>
 internal sealed class Acceptor : IDisposable
 {
-    private readonly IReadOnlyList<NetworkCredential> _accounts;
-    private readonly ISecurityContext _context;
+    private static readonly byte[] s_kerberosOid = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02];
+
+    private readonly ISecurityContextFactory _factory;
+    private readonly ServerSecurityOptions _options;
+
+    /// <summary>Made for the first token.</summary>
+    private ISecurityContext? _context;
+
+    private bool _isRawNtlm;
 
     /// <summary>Set for a client that gets a session without proving anything.</summary>
     private Identity? _unproven;
@@ -30,10 +37,10 @@ internal sealed class Acceptor : IDisposable
     private bool _busy;
     private bool _disposed;
 
-    public Acceptor(ISecurityContextFactory factory, IReadOnlyList<NetworkCredential> accounts)
+    public Acceptor(ISecurityContextFactory factory, ServerSecurityOptions options)
     {
-        _accounts = accounts;
-        _context = factory.CreateServer(new ServerSecurityOptions { Accounts = accounts });
+        _factory = factory;
+        _options = options;
     }
 
     /// <summary>Takes a client without a name.</summary>
@@ -48,12 +55,13 @@ internal sealed class Acceptor : IDisposable
     /// <summary>Runs the step that began, without the lock.</summary>
     public ValueTask<SecurityStep> StepAsync(ReadOnlyMemory<byte> token, CancellationToken cancellationToken)
     {
+        _context ??= CreateContext(token.Span);
         if ((AllowAnonymous || UnknownUsersAreGuests)
             && NtlmClientName.Find(token.Span) is { } name
             && Unproven(name) is { } identity)
         {
             _unproven = identity;
-            return ValueTask.FromResult(new SecurityStep(s_acceptCompleted, true));
+            return ValueTask.FromResult(new SecurityStep(_isRawNtlm ? [] : s_acceptCompleted, true));
         }
 
         return _context.StepAsync(token, cancellationToken);
@@ -65,7 +73,7 @@ internal sealed class Acceptor : IDisposable
         _busy = false;
         if (_disposed)
         {
-            _context.Dispose();
+            _context?.Dispose();
         }
 
         return !_disposed;
@@ -74,7 +82,10 @@ internal sealed class Acceptor : IDisposable
     /// <summary>
     /// After the last step: who the client is. Null when it is none of the accounts.
     /// </summary>
-    /// <remarks>Accounts of two domains may have the same name: the domain tells them apart.</remarks>
+    /// <remarks>
+    /// Accounts of two domains may have the same name: the domain tells them apart, and a Kerberos client always has
+    /// one.
+    /// </remarks>
     public Identity? Result()
     {
         if (_unproven is not null)
@@ -82,22 +93,43 @@ internal sealed class Acceptor : IDisposable
             return _unproven;
         }
 
-        var client = _context.ClientName ?? "";
-        var (name, domain) = client.IndexOf('\\') is >= 0 and var slash ? (client[(slash + 1)..], client[..slash])
-            : client.LastIndexOf('@') is > 0 and var at ? (client[..at], client[(at + 1)..])
-            : (client, "");
-
-        // The domain the client gave picks one of the accounts with this name; without one, it is the first.
-        var account = _accounts
-            .FirstOrDefault(account => account.UserName.Equals(client, StringComparison.OrdinalIgnoreCase))
-            ?? _accounts.FirstOrDefault(account => account.UserName.Equals(name, StringComparison.OrdinalIgnoreCase)
-                && (domain.Length == 0 || account.Domain.Length == 0
-                    || account.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase)));
-        return account is null ? null
+        return _context is null || ClientAccounts.Find(_context, _options) is not { } account ? null
             : new Identity(
                 account.Domain.Length == 0 ? account.UserName : $@"{account.Domain}\{account.UserName}",
                 _context.GetSessionKey(),
                 SessionFlags.None);
+    }
+
+    /// <summary>
+    /// A client uses SPNEGO, or a mechanism without it, as this library's does when its credential names the package.
+    /// </summary>
+    private ISecurityContext CreateContext(ReadOnlySpan<byte> token)
+    {
+        _isRawNtlm = token.StartsWith("NTLMSSP\0"u8);
+        return _factory.CreateServer(new ServerSecurityOptions
+        {
+            Package = _isRawNtlm ? SecurityPackage.Ntlm
+                : _options.KerberosKey is not null && IsRawKerberos(token) ? SecurityPackage.Kerberos
+                : SecurityPackage.Negotiate,
+            Accounts = _options.Accounts,
+            KerberosKey = _options.KerberosKey,
+            NetBiosDomainName = _options.NetBiosDomainName,
+            NetBiosComputerName = _options.NetBiosComputerName,
+            DnsDomainName = _options.DnsDomainName,
+            DnsComputerName = _options.DnsComputerName,
+        });
+    }
+
+    /// <summary>Whether the first element of the token is the mechanism Kerberos (RFC 4121 4.1).</summary>
+    private static bool IsRawKerberos(ReadOnlySpan<byte> token)
+    {
+        if (token is not [0x60, var length, ..])
+        {
+            return false;
+        }
+
+        var header = length < 0x80 ? 2 : 2 + (length & 0x7F);
+        return header <= token.Length && token[header..].StartsWith(s_kerberosOid);
     }
 
     private Identity? Unproven(string name)
@@ -109,7 +141,7 @@ internal sealed class Acceptor : IDisposable
         }
 
         return UnknownUsersAreGuests
-            && !_accounts.Any(account => account.UserName.Equals(name, StringComparison.OrdinalIgnoreCase))
+            && !_options.Accounts.Any(account => ClientAccounts.IsNtlmClient(name, account))
                 ? new Identity("Guest", new byte[16], SessionFlags.IsGuest)
                 : null;
     }
@@ -121,7 +153,7 @@ internal sealed class Acceptor : IDisposable
             _disposed = true;
             if (!_busy)
             {
-                _context.Dispose();
+                _context?.Dispose();
             }
         }
     }

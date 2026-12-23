@@ -10,7 +10,7 @@ ironsmb-cli ──► ironsmb (meta) ──► ironsmb-tokio ──► ironsmb-c
                                    (futures I/O, no runtime) ◄── ironsmb-web (wasm-bindgen, gloo-net WebSocket, fetch)
 
 ironsmb-server ──► ironsmb-crypto, ironsmb-pdu, sspi-rs        (test server)
-ironsmb-proxy ──► ironsmb-pdu, ironsmb-crypto; tokio driver ──► ironsmb-tokio, ironsmb-server (inbound NTLM)
+ironsmb-proxy ──► ironsmb-pdu, ironsmb-crypto; tokio driver ──► ironsmb-tokio, ironsmb-server (inbound authentication)
 ironsmb-testsuite ──► ironsmb-tokio + ironsmb-server
 ```
 
@@ -168,7 +168,7 @@ waits in the connection's pending pipe reads, which the loop completes once the 
 the client's next write, for request/response RPC), on CANCEL, or with `STATUS_PIPE_BROKEN` when the handle
 closes. It negotiates
 every dialect (with configurable signing algorithms, ciphers and compression algorithms), authenticates users with the sspi-rs
-Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
+Negotiate acceptor (NTLM, and Kerberos with a service key), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a
 Windows or Samba server; `ironsmb-testsuite` drives both against each other, and against real servers.
 

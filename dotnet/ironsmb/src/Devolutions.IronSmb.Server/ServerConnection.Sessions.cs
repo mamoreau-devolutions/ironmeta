@@ -198,7 +198,7 @@ internal sealed partial class ServerConnection
             acceptor, request, step => Authenticated(session, request, step) with { SessionId = session.Id });
     }
 
-    private Acceptor NewAcceptor() => new(_options.SecurityContextFactory, _options.Accounts)
+    private Acceptor NewAcceptor() => new(_options.SecurityContextFactory, _options.Security)
     {
         AllowAnonymous = _options.AllowAnonymous,
         UnknownUsersAreGuests = _options.UnknownUsersAreGuests,

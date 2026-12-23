@@ -76,7 +76,8 @@ var options = new SmbClientOptions { Connector = new SmbQuicConnector(), Port = 
   signed requests (refusing one ends the connection) and cannot read encrypted ones.
 - `TerminateAsync` injects credentials: the client authenticates to the proxy with an account of the proxy
   (`InboundOptions.Accounts`), and each request is made again on an `SmbSession` that the proxy set up with the real ones. The
-  filter sees everything in the clear.
+  filter sees everything in the clear. With `InboundOptions.KerberosKey`, clients may use Kerberos too: they must be one of
+  those accounts, realm included.
 
 ```csharp
 await using var server = await SmbClient.ConnectAsync("fs1.example.com");
@@ -96,12 +97,13 @@ await SmbProxy.TerminateAsync(
 
 `dotnet run --project ironsmb/src/Devolutions.IronSmb.Cli -- --help` prints the commands, which are those of the Rust tool. The
 current user is `--current-user`, and nobody `--anonymous`: an empty user name is an error. There is no
-`--sspi`, `--kdc-ca` or `--verbose`.
+`--sspi`, `--kdc-ca-only` or `--verbose`.
 
 ## Test server
 
 `SmbServer` shares local directories and named pipes, with signing, encryption, compression, leases, durable handles,
-multichannel and DFS. It is for tests: see its remarks.
+multichannel and DFS. Clients use NTLM, and Kerberos when `SmbServerOptions.KerberosKey` is set. It is for tests: see its
+remarks.
 
 ```csharp
 using var server = new SmbServer(new SmbServerOptions

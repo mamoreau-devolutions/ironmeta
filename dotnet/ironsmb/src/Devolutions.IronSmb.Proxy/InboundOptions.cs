@@ -19,6 +19,42 @@ public sealed record InboundOptions
     /// </summary>
     public required IReadOnlyList<NetworkCredential> Accounts { get; init; }
 
+    /// <summary>
+    /// The service that Kerberos clients ask for, <c>cifs/proxy.example.com</c>, and its account; null to accept NTLM
+    /// only. The name is the one by which clients reach the proxy.
+    /// </summary>
+    /// <remarks>
+    /// A ticket is not enough: the client must also be one of <see cref="Accounts"/>, whose password Kerberos does not
+    /// check. The domain of the account is the realm of the client, or <see cref="NetBiosDomainName"/> for clients of
+    /// this service's realm. An account without a domain accepts this service's realm only: the user of that name in a
+    /// trusted realm is someone else, who must not get the session to the server.
+    /// </remarks>
+    public KerberosServiceKey? KerberosKey { get; init; }
+
+    /// <summary>
+    /// The names of this proxy that an NTLM client gets, before it has authenticated; each null to send an empty one.
+    /// </summary>
+    public string? NetBiosDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? NetBiosComputerName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsDomainName { get; init; }
+
+    /// <inheritdoc cref="NetBiosDomainName"/>
+    public string? DnsComputerName { get; init; }
+
+    internal ServerSecurityOptions Security => new()
+    {
+        Accounts = Accounts,
+        KerberosKey = KerberosKey,
+        NetBiosDomainName = NetBiosDomainName,
+        NetBiosComputerName = NetBiosComputerName,
+        DnsDomainName = DnsDomainName,
+        DnsComputerName = DnsComputerName,
+    };
+
     /// <summary>The dialects offered; the proxy selects the highest one the client also offers.</summary>
     public IReadOnlyList<Dialect> Dialects { get; init; } = Pdu.Dialects.All;
 

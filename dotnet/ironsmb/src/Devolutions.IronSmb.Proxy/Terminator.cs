@@ -522,7 +522,7 @@ internal sealed class Terminator(InboundOptions options) : IDisposable
 
                 header.SessionId = _nextSessionId++;
                 request = request with { Header = header };
-                session = new InboundSession(new Acceptor(options.SecurityContextFactory, options.Accounts))
+                session = new InboundSession(new Acceptor(options.SecurityContextFactory, options.Security))
                 {
                     Preauth = _preauth,
                 };

@@ -5,14 +5,18 @@
 #[path = "../../ironsmb-testsuite/tests/e2e/raw.rs"]
 mod raw;
 
+#[path = "../../ironsmb-testsuite/tests/e2e/kdc.rs"]
+mod kdc;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ironsmb_proxy::{
-    Filter, InboundConfig, Policy, Relay, RequestInfo, Verdict, Visibility, ntlm_users, relay_streams, reoriginate,
+    Filter, InboundConfig, Policy, Relay, RequestInfo, Verdict, Visibility, kerberos_users, ntlm_users, relay_streams,
+    reoriginate,
 };
-use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
+use ironsmb_server::{KerberosService, Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::SspiPackage;
 use ironsmb_tokio::pdu::fscc::{AccessMask, CreateDisposition, ShareAccess, fsctl};
 use ironsmb_tokio::pdu::{
@@ -401,6 +405,48 @@ async fn reoriginate_injects_credentials_and_filters_encrypted_sessions() {
     drop(tree);
     finish(task).await;
     backend.handle.shutdown().await;
+}
+
+/// A ticket gets the proxy's session, and so the target's credentials, only for a user of the proxy in the same realm.
+#[tokio::test(flavor = "multi_thread")]
+async fn reoriginate_checks_the_realm_of_kerberos_clients() {
+    for (realm, domain, accepted) in [
+        ("EXAMPLE.COM", None, true),
+        ("OTHER.COM", Some("example.com"), true),
+        ("OTHER.COM", None, false),
+        ("EXAMPLE.COM", Some("OTHER.COM"), false),
+    ] {
+        let backend = backend(|c| c).await;
+        let kdc = kdc::TestKdc::new("EXAMPLE.COM");
+        let spn = format!("cifs/{}", kdc::SERVICE_HOST);
+        let service = KerberosService::with_key(&spn, realm, kdc.service_key());
+        let user = User {
+            domain: domain.map(str::to_owned),
+            ..User::new(kdc::USER, "unrelated")
+        };
+        let inbound = InboundConfig::new(kerberos_users(vec![user], service, "PROXY"));
+        let policy = Policy::new().allow_any_share();
+        let (proxy, task) = terminating_proxy(backend.handle.local_addr(), inbound, policy).await;
+        let credentials = Credentials {
+            domain: Some("EXAMPLE.COM".to_owned()),
+            kdc_url: Some(kdc.start().await),
+            spn: Some(spn),
+            ..Credentials::new(kdc::USER, kdc::PASSWORD).with_package(SspiPackage::Kerberos)
+        };
+        let client = Client::connect(proxy, "127.0.0.1", patient(ClientConfig::default()))
+            .await
+            .unwrap();
+        let session = client.authenticate(&credentials).await;
+        if accepted {
+            let tree = session.unwrap().tree_connect("data").await.unwrap();
+            assert_eq!(tree.read_file(r"docs\real.txt").await.unwrap(), b"the real file");
+        } else {
+            let error = session.unwrap_err();
+            assert!(error.to_string().contains("LOGON_FAILURE"), "{error}");
+        }
+        task.abort();
+        backend.handle.shutdown().await;
+    }
 }
 
 #[tokio::test]
