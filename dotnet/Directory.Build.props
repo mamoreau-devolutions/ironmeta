@@ -5,7 +5,10 @@
     <Copyright>Copyright 2025-2026 Devolutions Inc.</Copyright>
     <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
-    <Version Condition="'$(Version)' == ''">0.1.0</Version>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/mamoreau-devolutions/ironmeta</RepositoryUrl>
+    <!-- A prerelease, like the Devolutions.Sspi package it depends on: NuGet refuses a release that needs a prerelease. -->
+    <Version Condition="'$(Version)' == ''">0.1.0-alpha.1</Version>
 
     <!-- Libraries. Test and command-line projects override this with TargetFramework net10.0. -->
     <LibraryTargetFrameworks>net8.0;net10.0</LibraryTargetFrameworks>
