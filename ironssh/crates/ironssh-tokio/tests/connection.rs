@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use ironssh_connector::{ClientConnector, ConnectorResult, Event, ServerConfig, ServerConnector, ServerEvent};
-use ironssh_pdu::{ChannelRequestKind, DisconnectReason};
+use ironssh_pdu::{ChannelRequestKind, ChannelType, DisconnectReason};
 use ironssh_tokio::proxy::Upstream;
 use ironssh_tokio::{Agent, AuthMethodKind, Client, Config, ConnectorError, Credentials, HostKeyPolicy, TokioError};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
@@ -242,48 +242,80 @@ async fn an_answer_goes_to_its_own_request() {
     channel.exec("accepted").await.expect("the answer to exec");
 }
 
-/// Round 5 bug: while one destination took its time to answer, `forward_local` served no other connection.
+/// Round 5 bug: while one destination took its time to answer, `forward_local` served no other connection. The channel of
+/// `fast` is only answered once that of `slow`, which never is, was asked for too: whichever comes first, both wait at once.
 #[tokio::test]
 async fn a_slow_destination_does_not_hold_other_forwards() {
-    common::over_sockets(async || {
-        let mut config = common::server_config(&[]);
-        config.delegate = true;
-        let mut opened = 0;
-        let (client_end, server_end) = tokio::io::duplex(256 * 1024);
-        tokio::spawn(serve_with(server_end, config, move |server, event| {
-            match event {
-                ServerEvent::AuthRequest { .. } => server.accept_auth()?,
-                ServerEvent::ChannelOpenRequest { channel, .. } => {
-                    opened += 1;
-                    // The first is never answered.
-                    if opened > 1 {
-                        server.accept_channel(channel)?;
-                        server.send_data(channel, b"hi")?;
-                        server.close(channel)?;
-                    }
-                }
-                _ => {}
+    for is_slow_first in [true, false] {
+        common::over_sockets(async || {
+            // Told apart by their ports: the system may hold a connection up on its way, for seconds.
+            let fast = tokio::net::TcpSocket::new_v4()?;
+            let slow = tokio::net::TcpSocket::new_v4()?;
+            for socket in [&fast, &slow] {
+                socket.bind(([127, 0, 0, 1], 0).into())?;
             }
-            Ok(true)
-        }));
-        let client = Client::connect_stream(client_end, password_config())
+            let fast_port = u32::from(fast.local_addr()?.port());
+            let mut config = common::server_config(&[]);
+            config.delegate = true;
+            let (asked, mut asked_ports) = tokio::sync::mpsc::unbounded_channel();
+            let mut fast_channel = None;
+            let mut is_slow_asked = false;
+            let (client_end, server_end) = tokio::io::duplex(256 * 1024);
+            tokio::spawn(serve_with(server_end, config, move |server, event| {
+                match event {
+                    ServerEvent::AuthRequest { .. } => server.accept_auth()?,
+                    ServerEvent::ChannelOpenRequest {
+                        channel,
+                        channel_type: ChannelType::DirectTcpip { originator_port, .. },
+                    } => {
+                        if originator_port == fast_port {
+                            fast_channel = Some(channel);
+                        } else {
+                            is_slow_asked = true;
+                        }
+                        if is_slow_asked && let Some(channel) = fast_channel.take() {
+                            server.accept_channel(channel)?;
+                            server.send_data(channel, b"hi")?;
+                            server.close(channel)?;
+                        }
+                        let _ = asked.send(originator_port);
+                    }
+                    _ => {}
+                }
+                Ok(true)
+            }));
+            let client = Client::connect_stream(client_end, password_config())
+                .await
+                .expect("connect");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let task = client.forward_local(listener, "slow", 80);
+            let (first, second) = if is_slow_first { (slow, fast) } else { (fast, slow) };
+            let mut streams = Vec::new();
+            for socket in [first, second] {
+                let port = u32::from(socket.local_addr()?.port());
+                streams.push(socket.connect(address).await?);
+                // Again if the system lost it, but a forwarding that holds it back does so each time.
+                let asked = tokio::time::timeout(Duration::from_secs(10), asked_ports.recv())
+                    .await
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "no channel for it"))?;
+                assert_eq!(asked, Some(port));
+            }
+
+            // Not until the end, which the system may lose as well: `stream::join` has its tests, without sockets.
+            let mut received = [0; 2];
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                streams[usize::from(is_slow_first)].read_exact(&mut received),
+            )
             .await
-            .expect("connect");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let task = client.forward_local(listener, "slow", 80);
-        let _first = tokio::net::TcpStream::connect(address).await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut second = tokio::net::TcpStream::connect(address).await?;
-        let mut received = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), second.read_to_end(&mut received))
-            .await
-            .expect("held back by the first")?;
-        assert_eq!(received, b"hi");
-        task.abort();
-        Ok(())
-    })
-    .await;
+            .expect("held back by the other")?;
+            assert_eq!(&received, b"hi");
+            task.abort();
+            Ok(())
+        })
+        .await;
+    }
 }
 
 fn alice() -> Config {
