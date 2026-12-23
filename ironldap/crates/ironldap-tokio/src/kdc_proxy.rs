@@ -87,8 +87,7 @@ impl NetworkClient for KdcNetworkClient {
     }
 }
 
-/// An HTTP POST of a `KDC-PROXY-MESSAGE`.
-#[derive(Debug)]
+/// An HTTP POST of a `KDC-PROXY-MESSAGE`. No `Debug`: the target of a gateway has a token.
 struct Post {
     host: String,
     port: u16,

@@ -265,7 +265,9 @@ impl LdapSession {
             options.bind(gateway_tls, None)?;
             None
         };
-        let socket = WebSocket::open(&url).map_err(js_error)?;
+        // Not the browser's text: it quotes the URL, and that of a gateway has a token.
+        let socket = WebSocket::open(&url)
+            .map_err(|error| js_error(format!("the browser refused the WebSocket's URL: {}", error.name)))?;
         let mut client = match tls {
             None => Client::new(socket).map_stream(Transport::Plain),
             Some((server_name, tls)) => match Client::new(socket).start_tls(&server_name, &tls).await {

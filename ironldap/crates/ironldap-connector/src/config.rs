@@ -150,7 +150,7 @@ impl Credentials {
 /// A URL up to its path: a gateway's KDC proxy URL has a token there.
 fn origin(url: &str) -> &str {
     let host = url.find("://").map_or(0, |at| at + 3);
-    let end = url.get(host..).and_then(|rest| rest.find(['/', '?']));
+    let end = url.get(host..).and_then(|rest| rest.find(['/', '?', '#']));
     end.and_then(|end| url.get(..host + end)).unwrap_or(url)
 }
 

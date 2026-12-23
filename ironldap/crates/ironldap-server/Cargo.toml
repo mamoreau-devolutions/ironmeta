@@ -31,6 +31,7 @@ picky = { version = "=7.0.0-rc.31", default-features = false, features = ["x509"
 ironldap-connector = { workspace = true, features = ["kdc-proxy"] }
 ironldap-tokio = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros"] }
+tracing-subscriber = { workspace = true }
 
 # Impersonation, for the tests of the current user.
 [target.'cfg(windows)'.dev-dependencies]

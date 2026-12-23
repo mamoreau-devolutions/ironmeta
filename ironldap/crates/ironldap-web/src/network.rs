@@ -13,6 +13,14 @@ fn error(message: impl Into<String>) -> sspi::Error {
     sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, message.into())
 }
 
+/// Why `fetch` failed. Only the kind of error when its text may quote the URL, as that of a gateway has a token.
+fn reason(error: &gloo_net::Error) -> String {
+    match error {
+        gloo_net::Error::JsError(error) if error.message.contains('/') => error.name.clone(),
+        error => error.to_string(),
+    }
+}
+
 /// Posts `KDC-PROXY-MESSAGE`s to a KDC proxy (`https://gateway/jet/KdcProxy/{token}`) with `fetch`; refuses
 /// `tcp://` and `udp://` KDCs, which a browser cannot reach.
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,10 +44,10 @@ impl AsyncNetworkClient for FetchNetworkClient {
             let response = gloo_net::http::Request::post(request.url.as_str())
                 .header("Content-Type", "application/kerberos")
                 .body(body)
-                .map_err(|e| error(format!("KDC proxy request: {e}")))?
+                .map_err(|e| error(format!("KDC proxy {proxy}: {}", reason(&e))))?
                 .send()
                 .await
-                .map_err(|e| error(format!("KDC proxy {proxy}: {e}")))?;
+                .map_err(|e| error(format!("KDC proxy {proxy}: {}", reason(&e))))?;
             if !response.ok() {
                 return Err(error(format!(
                     "KDC proxy {proxy} answered {} {}",
@@ -50,7 +58,7 @@ impl AsyncNetworkClient for FetchNetworkClient {
             let reply = response
                 .binary()
                 .await
-                .map_err(|e| error(format!("KDC proxy reply: {e}")))?;
+                .map_err(|e| error(format!("KDC proxy {proxy}, reply: {}", reason(&e))))?;
             if reply.len() > MAX_REPLY {
                 return Err(error("the KDC proxy reply is too large"));
             }

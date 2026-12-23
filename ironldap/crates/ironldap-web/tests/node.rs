@@ -44,6 +44,45 @@ fn first(entry: &JsValue, attribute: &str) -> Option<String> {
     Array::from(&values).get(0).as_string()
 }
 
+/// The browser quotes a URL that it refuses, or cannot reach, and the token of a gateway is in it.
+#[wasm_bindgen_test]
+async fn errors_hide_the_token_of_the_gateway() {
+    let failure = |error: JsValue| get(&error, "message").as_string().unwrap();
+    let message = failure(
+        LdapSession::connect(
+            "wss://gateway:port/jet/fwd/tcp/1?token=the-token".to_owned(),
+            LdapOptions::new(),
+        )
+        .await
+        .err()
+        .expect("not a URL"),
+    );
+    assert!(
+        message.contains("WebSocket") && !message.contains("the-token"),
+        "{message}"
+    );
+
+    let Some(url) = env("IRONLDAP_WEB_TEST_URL") else {
+        return;
+    };
+    // Port 1 is one that fetch refuses.
+    for proxy in [
+        "http://127.0.0.1:1/KdcProxy/the-token",
+        "http://user:the-token@127.0.0.1/KdcProxy",
+    ] {
+        let options = LdapOptions::new()
+            .credentials("alice@EXAMPLE.COM".to_owned(), "password".to_owned())
+            .package("kerberos".to_owned())
+            .kdc_proxy_url(proxy.to_owned())
+            .server_name("dc.example.com".to_owned());
+        let message = failure(LdapSession::connect(url.clone(), options).await.err().expect("no KDC"));
+        assert!(
+            message.contains("KDC proxy 127.0.0.1") && !message.contains("the-token"),
+            "{message}"
+        );
+    }
+}
+
 /// Without TLS nor a security layer, a password is not sent for the server to refuse.
 #[wasm_bindgen_test]
 async fn passwords_are_not_sent_in_clear() {
