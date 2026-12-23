@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use ironmsrpc_pdu::status;
 use ironmsrpc_tokio::http::{HttpChannels, RpcProxyChannels};
@@ -93,9 +94,7 @@ impl Server {
     /// Serves the connections of `listener`, each on a task of its own, until accepting fails.
     pub async fn serve_tcp(&self, listener: TcpListener) -> std::io::Result<()> {
         loop {
-            let Some((tcp, peer)) = accept(&listener).await? else {
-                continue;
-            };
+            let (tcp, peer) = accept(&listener).await?;
             let _ = tcp.set_nodelay(true);
             let server = self.clone();
             tokio::spawn(async move {
@@ -125,9 +124,7 @@ impl Server {
     pub async fn serve_http(&self, listener: TcpListener) -> std::io::Result<()> {
         let channels = HttpChannels::new();
         loop {
-            let Some((tcp, peer)) = accept(&listener).await? else {
-                continue;
-            };
+            let (tcp, peer) = accept(&listener).await?;
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
@@ -164,9 +161,7 @@ impl Server {
     /// [`spawn_local_rpc_proxy`](Self::spawn_local_rpc_proxy)), until accepting fails.
     pub async fn serve_rpc_proxy(&self, listener: TcpListener, channels: RpcProxyChannels) -> std::io::Result<()> {
         loop {
-            let Some((tcp, peer)) = accept(&listener).await? else {
-                continue;
-            };
+            let (tcp, peer) = accept(&listener).await?;
             let _ = tcp.set_nodelay(true);
             let (server, channels) = (self.clone(), channels.clone());
             tokio::spawn(async move {
@@ -451,23 +446,36 @@ impl Server {
     }
 }
 
-/// The next connection; `None` after an error about one client only (it reset the connection before it was
-/// accepted, as Windows reports), which ends no server.
-async fn accept(listener: &TcpListener) -> std::io::Result<Option<(tokio::net::TcpStream, SocketAddr)>> {
-    match listener.accept().await {
-        Ok(accepted) => Ok(Some(accepted)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            tracing::debug!(%error, "a client left before it was accepted");
-            Ok(None)
+/// The next connection. Errors of one connection (reset before it was accepted, as Windows reports), or a passing
+/// shortage of sockets, file handles or memory, do not end the listener.
+async fn accept(listener: &TcpListener) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    // EMFILE, ENFILE, ENOMEM and ENOBUFS.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SHORTAGES: &[i32] = &[24, 23, 12, 105];
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    const SHORTAGES: &[i32] = &[24, 23, 12, 55];
+    // WSAEMFILE and WSAENOBUFS.
+    #[cfg(not(unix))]
+    const SHORTAGES: &[i32] = &[10024, 10055];
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return Ok(accepted),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                tracing::debug!(%error, "a client left before it was accepted");
+            }
+            Err(error) if error.raw_os_error().is_some_and(|code| SHORTAGES.contains(&code)) => {
+                tracing::debug!(%error, "accepting again shortly");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
