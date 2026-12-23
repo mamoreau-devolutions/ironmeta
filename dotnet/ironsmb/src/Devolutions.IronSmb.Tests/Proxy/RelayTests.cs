@@ -85,6 +85,67 @@ public class RelayTests
         Assert.Null(await SmbTransport.ReadFrameAsync(stays).AsTask().WaitAsync(TestServer.Patience));
     }
 
+    /// <summary>
+    /// A client that leaves, or breaks the protocol, has the relay stop reading from a server that has nothing more to say.
+    /// The relay ends as the client did, even when that read ends before anything else knows of the client.
+    /// </summary>
+    [Theory]
+    [InlineData(Departure.End)]
+    [InlineData(Departure.Middle)]
+    [InlineData(Departure.Reset)]
+    [InlineData(null)]
+    public async Task EndsAsTheClientDidWhateverEndsFirst(Departure? departure)
+    {
+        var (client, clientSide) = DuplexStream.CreatePair();
+        await using var ends = client;
+        var leaving = new LeavingStream(clientSide);
+        var server = new SilentServer();
+        var relaying = SmbProxy.RelayAsync(leaving, server, new SmbPolicy());
+        if (departure is { } way)
+        {
+            leaving.Leave(way);
+            await relaying.WaitAsync(TestServer.Patience);
+        }
+        else
+        {
+            await SmbTransport.WriteFrameAsync(client, "this is not SMB"u8.ToArray());
+            await Assert.ThrowsAsync<WireFormatException>(() => relaying.WaitAsync(TestServer.Patience));
+        }
+
+        Assert.True(server.HasStoppedReading);
+    }
+
+    /// <summary>Only the caller cancels: the exception has its token, also when the client leaves too.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheCallerCancels(bool clientLeaves)
+    {
+        var (client, clientSide) = DuplexStream.CreatePair();
+        var (server, serverSide) = DuplexStream.CreatePair();
+        await using var ends = client;
+        await using var others = server;
+        using var stop = new CancellationTokenSource();
+        var leaving = new LeavingStream(clientSide);
+        var relaying = SmbProxy.RelayAsync(leaving, serverSide, new SmbPolicy(), stop.Token);
+        if (clientLeaves)
+        {
+            // The server does not answer this.
+            await SmbTransport.WriteFrameAsync(client, new EchoRequest().EncodeRequest(new Header(Command.Echo)));
+            Assert.NotNull(await SmbTransport.ReadFrameAsync(server));
+            await stop.CancelAsync();
+            leaving.Leave(Departure.End);
+        }
+        else
+        {
+            await stop.CancelAsync();
+        }
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => relaying.WaitAsync(TestServer.Patience));
+        Assert.Equal(stop.Token, error.CancellationToken);
+    }
+
     /// <summary>An error of the filter is no departure, even if it is one of I/O.</summary>
     [Fact]
     public async Task ErrorsOfTheFilterAreErrors()
@@ -321,6 +382,63 @@ public class RelayTests
 
         public void OnResponse(RequestInfo request, NtStatus status) =>
             Reads += request.Body is ReadRequest && status == NtStatus.Success ? 1 : 0;
+    }
+
+    /// <summary>
+    /// A server that says nothing. A read that is cancelled ends only when the relay ends its writing, and has whatever waits
+    /// for it go on at once.
+    /// </summary>
+    private sealed class SilentServer : Stream, IEndingStream
+    {
+        private readonly TaskCompletionSource<int> _read = new();
+        private CancellationToken _reading;
+
+        public bool HasStoppedReading => _read.Task.IsCanceled;
+
+        public override bool CanRead => true;
+
+        public override bool CanWrite => true;
+
+        public override bool CanSeek => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public Task EndWritingAsync(CancellationToken cancellationToken)
+        {
+            if (_reading.IsCancellationRequested)
+            {
+                _read.TrySetCanceled(_reading);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task WaitForPeerAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _reading = cancellationToken;
+            return new ValueTask<int>(_read.Task);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class Failing : IRequestFilter
